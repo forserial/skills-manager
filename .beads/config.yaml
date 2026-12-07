@@ -73,3 +73,9 @@
 
 sync:
     remote: "git+https://github.com/forserial/skills-manager.git"
+
+dolt.port: 13307
+
+no-git-ops: false
+
+no-push: false

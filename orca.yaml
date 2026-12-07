@@ -1,0 +1,21 @@
+# Local-only directories linked from the primary checkout into each Orca worktree.
+# Omitted intentionally:
+#   - .agents          (tracked in Git; already checked out in every worktree)
+#   - .beads           (tracked in Git; bd auto-resolves canonical .beads/dolt)
+#   - .claude          (holds .claude/worktrees/; linking wholesale would recurse)
+#   - node_modules     (installed per worktree via npm ci to preserve isolation)
+#   - src-tauri/target (per worktree; share Rust builds via RUSTC_WRAPPER=sccache)
+worktree:
+  sharedDirectories:
+    - .hindsight
+    - .codegraph
+
+# Wait so AGENTS.md, CLAUDE.md, .claude/settings.json, and node_modules are ready
+# before an agent reads instructions or runs lint/test/build.
+setupAgentStartupPolicy: wait-for-setup
+
+# Orca wraps each Windows setup line in `call` (breaking bare batch `if` blocks)
+# and runs POSIX hosts under `bash`. Delegating to Node keeps setup cross-platform.
+scripts:
+  setup: |
+    node scripts/setup-worktree.mjs
