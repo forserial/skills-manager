@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.48.1] - 2026-12-09
+
+### Release Overview
+- Fixes a startup update check that kept repeating, preset changes that altered deployed skills, and backups that failed over line endings.
+
+### User-facing
+
+- **The startup update check runs once** — After launch, Skills Manager checks your skills for updates and, if automatic updates are on, applies them. That round started again after every file change the app noticed, so a skill that could not be updated was retried over and over, and the repeats filled the activity history. It now runs once per launch.
+- **Creating or deleting a preset leaves deployed skills alone** — In the app, creating a preset removed the active preset's skills from your agents, and deleting the active preset replaced its skills with those of another preset. Both now change only the preset itself. A new preset opens in the sidebar without becoming the active one. If no preset is active the next time the app starts, it still activates the first one in the list and deploys its skills.
+- **Line endings no longer fail a backup** — When Git converts line endings on checkout, as Git for Windows does by default, files that differed only in their line endings could stop a sync or fail an automatic backup. Both now carry on.
+
+### Developer & Governance
+- Cherry-picks upstream `e1a17b4` (#681), `53f351b` (#688) and `c907d45`, and ports only the preset part of `24f74cd` (#684): the desktop `create_preset` and `delete_preset` commands now use the same organization-only functions as the CLI. Nothing else from upstream after `f374817` is included.
+
 ## [1.48.0] - 2026-11-17
 
 ### Release Overview
