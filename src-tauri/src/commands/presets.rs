@@ -637,6 +637,112 @@ mod tests {
         assert_eq!(repo.store.get_all_targets().unwrap().len(), 1);
     }
 
+    struct DeployedPreset {
+        repo: MetadataTestRepo,
+        _agent_tmp: TempDir,
+        agent_dir: PathBuf,
+    }
+
+    /// The preset `active` with its one skill deployed, next to a preset
+    /// `remaining` whose skill is not deployed anywhere.
+    fn deployed_active_preset(sync_mode: &str) -> DeployedPreset {
+        let repo = metadata_test_repo();
+        let agent_tmp = tempdir().unwrap();
+        let agent_dir = agent_tmp.path().join("agent-skills");
+        fs::create_dir_all(&agent_dir).unwrap();
+        configure_single_custom_tool(&repo.store, &agent_dir);
+        repo.store.set_setting("sync_mode", sync_mode).unwrap();
+
+        for (preset, skill) in [("active", "deployed"), ("remaining", "undeployed")] {
+            let skill_dir = write_skill_dir(&crate::core::central_repo::skills_dir(), skill);
+            repo.store
+                .insert_skill(&sample_skill(skill, skill, &skill_dir))
+                .unwrap();
+            repo.store
+                .insert_scenario(&sample_scenario(preset, preset))
+                .unwrap();
+            repo.store.add_skill_to_scenario(preset, skill).unwrap();
+        }
+        repo.store.set_active_scenario("active").unwrap();
+        sync_scenario_skills(&repo.store, "active").unwrap();
+
+        DeployedPreset {
+            repo,
+            _agent_tmp: agent_tmp,
+            agent_dir,
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct DeploymentSnapshot {
+        records: serde_json::Value,
+        /// Name, link destination (`None` for a copy) and `SKILL.md` content of
+        /// each entry in the agent's skills folder.
+        folders: Vec<(String, Option<PathBuf>, String)>,
+    }
+
+    impl DeployedPreset {
+        fn snapshot(&self) -> DeploymentSnapshot {
+            let mut folders: Vec<_> = fs::read_dir(&self.agent_dir)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        fs::read_link(&path).ok(),
+                        fs::read_to_string(path.join("SKILL.md")).unwrap(),
+                    )
+                })
+                .collect();
+            folders.sort();
+
+            DeploymentSnapshot {
+                records: serde_json::to_value(self.repo.store.get_all_targets().unwrap()).unwrap(),
+                folders,
+            }
+        }
+    }
+
+    /// Counterpart of the unix-only test above for every platform and for copy
+    /// deployments. Deleting the active preset also used to deploy the first
+    /// remaining one, so that preset has a skill here that must stay undeployed.
+    #[test]
+    fn creating_and_deleting_presets_leaves_deployments_as_they_were() {
+        for sync_mode in ["symlink", "copy"] {
+            let deployed = deployed_active_preset(sync_mode);
+            let store = &deployed.repo.store;
+            let before = deployed.snapshot();
+            assert_eq!(before.folders.len(), 1, "{sync_mode}: {before:?}");
+            assert_eq!(before.folders[0].0, "deployed", "{sync_mode}");
+
+            create_preset_internal(store, "Web Dev", None, None).unwrap();
+            assert_eq!(deployed.snapshot(), before, "{sync_mode}: after create");
+
+            delete_preset_internal(store, "active").unwrap();
+            assert_eq!(deployed.snapshot(), before, "{sync_mode}: after delete");
+        }
+    }
+
+    /// Every CLI command first runs `ensure_cli_scenario_state`, so this is the
+    /// state `presets current` reports after the active preset was deleted.
+    #[test]
+    fn cli_reports_a_remaining_preset_after_the_active_one_is_deleted() {
+        let deployed = deployed_active_preset("copy");
+        let store = &deployed.repo.store;
+        let before = deployed.snapshot();
+
+        delete_preset_internal(store, "active").unwrap();
+        assert_eq!(store.get_active_scenario_id().unwrap(), None);
+
+        scenario_service::ensure_cli_scenario_state(store).unwrap();
+        assert_eq!(
+            store.get_active_scenario_id().unwrap().as_deref(),
+            Some("remaining")
+        );
+        assert_eq!(deployed.snapshot(), before);
+    }
+
     #[cfg(unix)]
     #[test]
     fn switching_scenarios_keeps_overlapping_skill_target() {
