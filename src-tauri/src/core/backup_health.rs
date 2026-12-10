@@ -9,6 +9,7 @@ use chrono::Utc;
 use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path, sync::OnceLock, time::Duration};
 
 const SETTING: &str = "backup_push_health";
@@ -101,17 +102,76 @@ fn load(raw: Option<&str>, remote: &str, branch: &str) -> Result<Stored> {
     })
 }
 
+// Git keeps origin's tracking refs when its URL is replaced. Keep the last
+// observed tip separately, including an explicit observation of a missing
+// branch. Hash the URL so embedded credentials never enter this cache.
+const BRANCH_EVIDENCE: &str = "skillsmanager.backup-branch-evidence";
+
+fn evidence_prefix(url: &str, branch: &str) -> String {
+    let identity = Sha256::digest(format!("{url}\0{branch}").as_bytes());
+    format!("{identity:x} ")
+}
+
+fn local_config(repo: &git2::Repository) -> Result<git2::Config> {
+    Ok(repo.config()?.open_level(git2::ConfigLevel::Local)?)
+}
+
+pub(super) fn forget_branch_evidence(dir: &Path) -> Result<()> {
+    git_backup::run_git(dir, &["config", "--local", BRANCH_EVIDENCE, "unknown"])?;
+    Ok(())
+}
+
+fn cached_tip(repo: &git2::Repository, url: &str, branch: &str) -> Option<String> {
+    let value = local_config(repo).ok()?.get_string(BRANCH_EVIDENCE).ok()?;
+    value.strip_prefix(&evidence_prefix(url, branch)).map(str::to_owned)
+}
+
+fn cache_advertised_tip(
+    dir: &Path,
+    url: &str,
+    branch: &str,
+    refs: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mut config = local_config(&git2::Repository::open(dir)?)?;
+    let branch_ref = format!("refs/heads/{branch}");
+    let tip = refs.get(&branch_ref).map_or("absent", String::as_str);
+    let value = format!("{}{tip}", evidence_prefix(url, branch));
+    if config.get_string(BRANCH_EVIDENCE).ok().as_ref() != Some(&value) {
+        config.set_str(BRANCH_EVIDENCE, &value)?;
+    }
+    Ok(())
+}
+
+pub(super) fn refresh_branch_evidence(dir: &Path, url: &str, branch: &str) -> Result<()> {
+    let refs = advertised_backup_refs(dir, url, &format!("refs/heads/{branch}"))?;
+    cache_advertised_tip(dir, url, branch, &refs)
+}
+
+// A successful branch transfer can leave the same tracking tip we already
+// verified. Only contact the destination again when we need new evidence.
+fn refresh_transferred_tip(dir: &Path, url: &str, branch: &str) -> Result<()> {
+    let repo = git2::Repository::open(dir)?;
+    let cached = cached_tip(&repo, url, branch);
+    let tracking = repo.refname_to_id(&format!("refs/remotes/origin/{branch}"));
+    if tracking.is_ok_and(|oid| cached == Some(oid.to_string())) {
+        return Ok(());
+    }
+    refresh_branch_evidence(dir, url, branch)
+}
+
+fn pushes_to_fetch_branch(dir: &Path, branch: &str, fetch_url: &str) -> bool {
+    git_backup::run_git(dir, &["remote", "get-url", "--push", "--all", "origin"])
+        .is_ok_and(|urls| urls == fetch_url)
+        && pushes_current_branch_to_origin(dir, branch)
+}
+
 pub(super) fn commits_waiting(dir: &Path, branch: &str, fetch_url: &str) -> Option<u32> {
-    // Polling can use a cached count only if the tracking ref belongs to
-    // the same repository and remote branch as the backup push.
-    let push_urls =
-        git_backup::run_git(dir, &["remote", "get-url", "--push", "--all", "origin"]).ok()?;
-    if push_urls != fetch_url || !pushes_current_branch_to_origin(dir, branch) {
+    if !pushes_to_fetch_branch(dir, branch, fetch_url) {
         return None;
     }
     let repo = git2::Repository::open(dir).ok()?;
     let head = repo.head().ok()?;
-    if !head.is_branch() {
+    if head.name() != Some(&format!("refs/heads/{branch}")) {
         return None;
     }
     let head = head.target()?;
@@ -124,24 +184,17 @@ pub(super) fn commits_waiting(dir: &Path, branch: &str, fetch_url: &str) -> Opti
     {
         return None;
     }
-    let tip = match repo.refname_to_id(&tracking_ref) {
-        Ok(tip) => Some(tip),
-        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
-        Err(_) => return None,
+    let tip = cached_tip(&repo, fetch_url, branch)?;
+    let waiting = if tip == "absent" {
+        let mut walk = repo.revwalk().ok()?;
+        walk.push(head).ok()?;
+        walk.try_fold(0usize, |count, oid| oid.map(|_| count + 1))
+            .ok()?
+    } else {
+        let tip = git2::Oid::from_str(&tip).ok()?;
+        repo.graph_ahead_behind(head, tip).ok()?.0
     };
-    let waiting = match tip {
-        Some(tip) => repo
-            .graph_ahead_behind(head, tip)
-            .ok()
-            .map(|(ahead, _)| ahead),
-        None => {
-            let mut walk = repo.revwalk().ok()?;
-            walk.push(head).ok()?;
-            walk.try_fold(0usize, |count, oid| oid.map(|_| count + 1))
-                .ok()
-        }
-    };
-    waiting.and_then(|n| n.try_into().ok())
+    waiting.try_into().ok()
 }
 
 pub(super) fn record_push(dir: &Path, result: Result<()>) -> Result<()> {
@@ -158,13 +211,17 @@ pub(super) fn record_push(dir: &Path, result: Result<()>) -> Result<()> {
 }
 
 fn persist_push(dir: &Path, error: Option<&str>) -> Result<()> {
+    let url = git_backup::raw_remote_url(dir);
+    let branch = git_backup::current_branch(dir);
+    if let Some(url) = url.as_deref().filter(|url| {
+        error.is_none() && pushes_to_fetch_branch(dir, &branch, url)
+    }) {
+        let _ = refresh_transferred_tip(dir, url, &branch);
+    }
     let Some(mut conn) = connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
         return Ok(());
     };
-    let remote = git_backup::raw_remote_url(dir)
-        .map(|url| sanitize(&url))
-        .unwrap_or_default();
-    let branch = git_backup::current_branch(dir);
+    let remote = url.as_deref().map(sanitize).unwrap_or_default();
     let local_tags = local_snapshot_tags(dir)?;
     if error.is_none() {
         // A successful retry sent all current tags. If a previously failed
@@ -290,18 +347,22 @@ pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
 }
 
 pub(super) fn after_fetch(dir: &Path, branch: &str) -> Result<()> {
+    let Some(url) = git_backup::raw_remote_url(dir) else {
+        return Ok(());
+    };
     let Some(mut conn) = connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
+        let _ = refresh_transferred_tip(dir, &url, branch);
         return Ok(());
     };
-    let Some(remote) = git_backup::raw_remote_url(dir).map(|url| sanitize(&url)) else {
-        return Ok(());
-    };
+    let remote = sanitize(&url);
     let tx = conn.transaction()?;
     let (observed, _) = read(&tx, &remote, branch)?;
     tx.commit()?;
-    if observed.history.last_push_error.is_none()
-        || !confirmed_at_destination(dir, branch, &observed).unwrap_or(false)
-    {
+    if observed.history.last_push_error.is_none() {
+        let _ = refresh_transferred_tip(dir, &url, branch);
+        return Ok(());
+    }
+    if !confirmed_at_destination(dir, branch, &observed).unwrap_or(false) {
         return Ok(());
     }
 
@@ -340,6 +401,9 @@ fn confirmed_at_destination(dir: &Path, branch: &str, stored: &Stored) -> Result
     }
     for url in urls.lines() {
         let refs = advertised_backup_refs(dir, url, &branch_ref)?;
+        if check_origin_branch {
+            let _ = cache_advertised_tip(dir, url, branch, &refs);
+        }
         if tags.iter().any(|(name, oid)| refs.get(name) != Some(oid)) {
             return Ok(false);
         }

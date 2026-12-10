@@ -47,7 +47,83 @@ fn with_library(test: impl FnOnce(&Path, &Path, &SkillStore)) {
     git(&dir, &["remote", "add", "origin", "../remote.git"]);
     git(&dir, &["commit", "--allow-empty", "-m", "first"]);
     git(&dir, &["push", "-u", "origin", "main"]);
+    git_backup::fetch_remote(&dir).unwrap();
     test(&dir, &temp.path().join("remote.git"), &store);
+}
+
+#[test]
+fn replacing_origin_requires_evidence_from_the_replacement() {
+    with_library(|dir, _old, store| {
+        let old_tip = git(dir, &["rev-parse", "refs/remotes/origin/main"]);
+        let replacement = dir.parent().unwrap().join("replacement.git");
+        let url = replacement.to_str().unwrap();
+        git_backup::set_remote(dir, url).unwrap(); // Best-effort fetch while offline.
+        assert_eq!(git(dir, &["rev-parse", "refs/remotes/origin/main"]), old_tip);
+        assert_eq!(git_backup::get_status(dir).unwrap().commits_waiting, None);
+        git_backup::push(dir).unwrap_err();
+        let failure = store.get_setting(super::SETTING).unwrap();
+        let failed = status(dir);
+        assert_eq!(failed["upstream_health"], "push_failed");
+        assert_eq!(failed["commits_waiting"], Value::Null);
+        assert!(backup_status::render(dir, false).unwrap().contains("Commits waiting: unknown"));
+
+        // A remote change alone cannot reach either status surface.
+        git(dir, &["init", "--bare", "--initial-branch=main", url]);
+        git(dir, &["push", url, "main"]);
+        let fetch_head = fs::read(dir.join(".git/FETCH_HEAD")).unwrap();
+        let config = fs::read(dir.join(".git/config")).unwrap();
+        let desktop = git_backup::get_status(dir).unwrap();
+        assert_eq!(desktop.upstream_health, "push_failed");
+        assert_eq!(desktop.commits_waiting, None);
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        assert_eq!(store.get_setting(super::SETTING).unwrap(), failure);
+        assert_eq!(fs::read(dir.join(".git/FETCH_HEAD")).unwrap(), fetch_head);
+        assert_eq!(fs::read(dir.join(".git/config")).unwrap(), config);
+
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(git(&replacement, &["rev-parse", "main"]), old_tip);
+        let recovered = status(dir);
+        assert_eq!(recovered["upstream_health"], "healthy");
+        assert_eq!(recovered["commits_waiting"], 0);
+        assert_eq!(git_backup::get_status(dir).unwrap().commits_waiting, Some(0));
+    });
+}
+
+#[test]
+fn empty_replacement_counts_first_push_despite_the_old_tracking_ref() {
+    with_library(|dir, _old, _store| {
+        let replacement = dir.parent().unwrap().join("empty.git");
+        let url = replacement.to_str().unwrap();
+        git(dir, &["init", "--bare", "--initial-branch=main", url]);
+        git_backup::set_remote(dir, url).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
+        git_backup::push(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+    });
+}
+
+#[test]
+fn interrupted_remote_setup_keeps_the_old_tip_out_of_status() {
+    with_library(|dir, _old, _store| {
+        let replacement = dir.parent().unwrap().join("unrefreshed.git");
+        let url = replacement.to_str().unwrap();
+        git(dir, &["init", "--bare", "--initial-branch=main", url]);
+        git(dir, &["push", url, "main"]);
+        git(dir, &["commit", "--allow-empty", "-m", "on old remote only"]);
+        git_backup::push(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+
+        // Stop at the same URL write the managed setter performs before fetch.
+        git_backup::set_remote_url_only(dir, url).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::set_remote_url_only(dir, "../remote.git").unwrap();
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::set_remote_url_only(dir, url).unwrap();
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
+        git_backup::push(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+    });
 }
 
 #[test]

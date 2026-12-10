@@ -365,30 +365,23 @@ pub fn set_remote(skills_dir: &Path, url: &str) -> Result<()> {
 }
 
 pub(crate) fn set_remote_unlocked(skills_dir: &Path, url: &str) -> Result<()> {
-    ensure_repo(skills_dir)?;
+    set_remote_url_only(skills_dir, url)?;
+    let branch = current_branch(skills_dir);
 
-    let has_remote = run_git(skills_dir, &["remote", "get-url", "origin"]).is_ok();
-    if has_remote {
-        run_git_checked(skills_dir, &["remote", "set-url", "origin", url])?;
-    } else {
-        run_git_checked(skills_dir, &["remote", "add", "origin", url])?;
-    }
-
-    // Fetch remote to set up tracking
-    if git2_engine::applies_to(url) {
-        if let Err(e) = git2_engine::fetch(skills_dir, None, url) {
-            log::warn!("git set_remote: initial fetch failed (continuing): {e:#}");
-        }
+    let fetch = if git2_engine::applies_to(url) {
+        git2_engine::fetch(skills_dir, None, url)
     } else {
         let env = remote_credential_env(skills_dir);
-        if let Err(e) = run_git_env(skills_dir, &["fetch", "origin"], &env) {
-            log::warn!("git set_remote: initial fetch failed (continuing): {e}");
-        }
+        run_git_env_checked(skills_dir, &["fetch", "origin"], &env)
+    };
+    if let Err(e) = fetch {
+        log::warn!("git set_remote: initial fetch failed (continuing): {e:#}");
+    } else if let Some(destination) = raw_remote_url(skills_dir) {
+        // A full fetch may leave a stale tracking ref when the new remote is empty.
+        let _ = backup_health::refresh_branch_evidence(skills_dir, &destination, &branch);
     }
 
     // Set upstream tracking if branch exists on remote
-    let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .unwrap_or_else(|_| "main".to_string());
     let _ = run_git(
         skills_dir,
         &[
@@ -413,7 +406,12 @@ pub(crate) fn set_remote_unlocked(skills_dir: &Path, url: &str) -> Result<()> {
 /// Used by credential migration, which controls the verify step separately.
 pub(crate) fn set_remote_url_only(skills_dir: &Path, url: &str) -> Result<()> {
     ensure_repo(skills_dir)?;
-    if run_git(skills_dir, &["remote", "get-url", "origin"]).is_ok() {
+    let previous = raw_remote_url(skills_dir);
+    if previous.as_deref() != Some(url) {
+        // Invalidate before publishing the URL, even if setup stops before fetch.
+        backup_health::forget_branch_evidence(skills_dir)?;
+    }
+    if previous.is_some() {
         run_git_checked(skills_dir, &["remote", "set-url", "origin", url])
     } else {
         run_git_checked(skills_dir, &["remote", "add", "origin", url])
