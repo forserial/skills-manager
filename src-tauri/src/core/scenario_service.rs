@@ -1052,6 +1052,9 @@ pub fn sync_skill_to_active_scenario(
 }
 
 pub fn ensure_default_startup_scenario(store: &SkillStore) -> Result<(), AppError> {
+    if super::startup_preset::must_stay_without_active_preset(store)? {
+        return Ok(()); // sm-m4g: opening a library never chooses a preset
+    }
     let mut scenarios = store.get_all_scenarios().map_err(AppError::db)?;
     if scenarios.is_empty() {
         let now = chrono::Utc::now().timestamp_millis();
@@ -1097,6 +1100,9 @@ pub fn ensure_default_startup_scenario(store: &SkillStore) -> Result<(), AppErro
 }
 
 pub fn ensure_cli_scenario_state(store: &SkillStore) -> Result<(), AppError> {
+    if super::startup_preset::must_stay_without_active_preset(store)? {
+        return Ok(()); // sm-m4g: opening a library never chooses a preset
+    }
     let mut scenarios = store.get_all_scenarios().map_err(AppError::db)?;
     if scenarios.is_empty() {
         let now = chrono::Utc::now().timestamp_millis();

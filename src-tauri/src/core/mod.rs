@@ -48,6 +48,7 @@ pub mod skill_store;
 pub mod skill_update_merge;
 pub mod skillssh_api;
 pub mod sync_engine;
+pub(crate) mod startup_preset; // sm-m4g
 pub mod swap_leftovers; // sm-69q.23
 pub mod sync_metadata;
 pub mod timing;

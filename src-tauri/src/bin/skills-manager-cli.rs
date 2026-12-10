@@ -5639,6 +5639,11 @@ mod adapted_skills_tests;
 #[path = "../cli/tests/stale_db.rs"]
 mod stale_db_tests;
 
+// sm-m4g: a CLI command never chooses a preset.
+#[cfg(test)]
+#[path = "../cli/tests/no_active_preset.rs"]
+mod no_active_preset_tests;
+
 #[cfg(test)]
 mod project_tests {
     use super::*;

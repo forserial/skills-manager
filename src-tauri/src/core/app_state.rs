@@ -173,6 +173,12 @@ fn initialize_store_inner(
 
     timings.skill_count = store.get_all_skills().map(|s| s.len()).unwrap_or(0);
 
+    // sm-m4g: a new library gets its "Default" preset here, because a later step
+    // can write metadata, and a library with metadata no longer counts as new.
+    scenario_service::ensure_cli_scenario_state(&store)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))
+        .context("Failed to initialize the default preset")?;
+
     super::swap_leftovers::recover_at_startup(&store); // sm-69q.23: before the reindex looks for folders
     if sync_metadata::metadata_exists() {
         let step = Instant::now();

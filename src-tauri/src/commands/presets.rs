@@ -727,19 +727,15 @@ mod tests {
     /// Every CLI command first runs `ensure_cli_scenario_state`, so this is the
     /// state `presets current` reports after the active preset was deleted.
     #[test]
-    fn cli_reports_a_remaining_preset_after_the_active_one_is_deleted() {
+    fn cli_reports_no_active_preset_after_the_active_one_is_deleted() {
         let deployed = deployed_active_preset("copy");
         let store = &deployed.repo.store;
         let before = deployed.snapshot();
 
         delete_preset_internal(store, "active").unwrap();
-        assert_eq!(store.get_active_scenario_id().unwrap(), None);
-
         scenario_service::ensure_cli_scenario_state(store).unwrap();
-        assert_eq!(
-            store.get_active_scenario_id().unwrap().as_deref(),
-            Some("remaining")
-        );
+
+        assert_eq!(store.get_active_scenario_id().unwrap(), None);
         assert_eq!(deployed.snapshot(), before);
     }
 
