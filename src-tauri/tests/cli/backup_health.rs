@@ -567,6 +567,107 @@ fn a_successful_push_of_another_branch_is_not_a_successful_backup() {
 }
 
 #[test]
+fn system_git_reports_the_partial_push_before_another_fetch() {
+    verify_partial_push(|dir, _url| git_backup::push(dir));
+}
+
+#[test]
+fn libgit2_reports_the_partial_push_before_another_fetch() {
+    // The production selector reserves libgit2 for HTTP(S). Exercise its actual
+    // branch and tag pushes on a file URL, with the same history recorder.
+    verify_partial_push(|dir, url| {
+        super::record_push(dir, git_backup::push_via_git2(dir, "main", url))
+    });
+}
+
+fn verify_partial_push(push: impl Fn(&Path, &str) -> anyhow::Result<()>) {
+    with_library(|dir, remote, store| {
+        let url = reqwest::Url::from_file_path(remote).unwrap();
+        git_backup::set_remote(dir, url.as_str()).unwrap();
+        let owed = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["tag", "sm-v-partial"]);
+        git(dir, &["commit", "--allow-empty", "-m", "branch transfer"]);
+        let head = git(dir, &["rev-parse", "HEAD"]);
+        let tag_ref = "refs/tags/sm-v-partial";
+        git(dir, &["push", url.as_str(), "HEAD:refs/tags/sm-v-partial"]);
+        assert_eq!(status(dir)["commits_waiting"], 1);
+        let fetch_head = fs::read(dir.join(".git/FETCH_HEAD")).unwrap();
+
+        push(dir, url.as_str()).unwrap_err();
+        assert_eq!(git(remote, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(remote, &["rev-parse", tag_ref]), head);
+        let stored = store.get_setting(super::SETTING).unwrap().unwrap();
+        let history: super::Stored = serde_json::from_str(&stored).unwrap();
+        assert_eq!(history.snapshot_tags.unwrap()[tag_ref], owed);
+        let failed = status(dir);
+        assert_eq!(failed["consecutive_push_failures"], 1);
+        assert!(failed["last_push_error"].is_string());
+        assert!(failed["last_push_failure_at"].is_string());
+        assert!(failed["last_push_success_at"].is_null());
+        assert_eq!(failed["upstream_health"], "push_failed");
+        assert_eq!(failed["commits_waiting"], 0);
+        let plain = backup_status::render(dir, false).unwrap();
+        assert!(plain.contains("Backup status: push_failed"));
+        assert!(plain.contains("Commits waiting: 0"));
+        let desktop = git_backup::get_status(dir).unwrap();
+        assert_eq!(desktop.upstream_health, "push_failed");
+        assert_eq!(desktop.commits_waiting, Some(0));
+        assert_eq!(fs::read(dir.join(".git/FETCH_HEAD")).unwrap(), fetch_head);
+        assert_eq!(store.get_setting(super::SETTING).unwrap(), Some(stored));
+
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        git(remote, &["update-ref", tag_ref, &owed, &head]);
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        git_backup::fetch_remote(dir).unwrap();
+        let recovered = status(dir);
+        assert_eq!(recovered["upstream_health"], "healthy");
+        assert_eq!(
+            recovered["last_push_failure_at"],
+            failed["last_push_failure_at"]
+        );
+        assert_eq!(recovered["consecutive_push_failures"], 0);
+        let saved = store.get_setting(super::SETTING).unwrap().unwrap();
+        let history: super::Stored = serde_json::from_str(&saved).unwrap();
+        assert!(history.snapshot_tags.is_none());
+    });
+}
+
+#[test]
+fn unavailable_refresh_after_a_branch_push_discards_the_superseded_count() {
+    with_library(|dir, remote, _store| {
+        git(dir, &["commit", "--allow-empty", "-m", "transfer while connected"]);
+        assert_eq!(status(dir)["commits_waiting"], 1);
+        // The current push has already connected when Git runs pre-push. Make
+        // subsequent reads of the file remote fail without taking it offline.
+        let hook = dir.join(".git/hooks/pre-push");
+        fs::write(&hook, "#!/bin/sh\ngit config --local protocol.file.allow never\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_backup::push(dir).unwrap();
+        assert_eq!(
+            git(remote, &["rev-parse", "HEAD"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        assert!(super::advertised_backup_refs(dir, "../remote.git", "refs/heads/main").is_err());
+        let successful = status(dir);
+        assert_eq!(successful["commits_waiting"], Value::Null);
+        assert_eq!(successful["upstream_health"], "healthy");
+        assert!(successful["last_push_success_at"].is_string());
+        assert!(backup_status::render(dir, false)
+            .unwrap()
+            .contains("Commits waiting: unknown"));
+        assert_eq!(git_backup::get_status(dir).unwrap().commits_waiting, None);
+        git(dir, &["config", "--unset", "protocol.file.allow"]);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+    });
+}
+
+#[test]
 fn branch_success_does_not_clear_rejected_snapshot_on_a_separate_push_url() {
     with_library(|dir, fetch_remote, _store| {
         let destination = dir.parent().unwrap().join("push.git");

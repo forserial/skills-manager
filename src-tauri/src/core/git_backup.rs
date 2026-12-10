@@ -660,6 +660,9 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
     if !backup_health::push_included_branch(&receipt, &branch) {
         anyhow::bail!("Backup push did not confirm branch {branch} at every push destination");
     }
+    if pushes_to_origin {
+        backup_health::after_branch_push(skills_dir, &push_urls, &branch);
+    }
 
     // An identical tag is a no-op. A different object under the same name
     // must be reported as a rejection. Git applies this to every push URL.
@@ -676,12 +679,13 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
 }
 
 /// git2-engine variant of `push_unlocked`: branch first, then snapshot tags.
-fn push_via_git2(skills_dir: &Path, branch: &str, url: &str) -> Result<()> {
+pub(super) fn push_via_git2(skills_dir: &Path, branch: &str, url: &str) -> Result<()> {
     git2_engine::push_refs(
         skills_dir,
         &[format!("refs/heads/{branch}:refs/heads/{branch}")],
         url,
     )?;
+    backup_health::after_branch_push(skills_dir, url, branch);
     // Idempotent; makes ahead/behind and upstream-health work after the
     // first push, mirroring `push -u`.
     let _ = run_git(

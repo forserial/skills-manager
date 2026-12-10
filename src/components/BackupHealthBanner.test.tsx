@@ -42,17 +42,21 @@ it("shows the push failure on Settings, opens Backup and clears after recovery",
   expect(node.textContent).not.toContain("backup.pushFailure.title");
 });
 
-it("shows an unknown waiting count and polls only local status while the push is unresolved", async () => {
+it.each([
+  { waiting: null, copy: "backup.pushFailure.waitingUnknown" },
+  { waiting: 0, copy: "backup.pushFailure.waiting 0" },
+])("shows $copy and polls local status while the push is unresolved", async ({ waiting, copy }) => {
   vi.useFakeTimers();
   try {
-    invoke.mockReset().mockResolvedValue({ upstream_health: "push_failed", commits_waiting: null });
+    invoke.mockReset().mockResolvedValue({ upstream_health: "push_failed", commits_waiting: waiting });
     const node = mount(<MemoryRouter><Layout /></MemoryRouter>);
     await act(async () => {});
-    expect(node.textContent).toContain("backup.pushFailure.waitingUnknown");
+    expect(node.textContent).toContain("backup.pushFailure.title");
+    expect(node.textContent).toContain(copy);
     invoke.mockClear();
     await act(async () => { vi.advanceTimersByTime(60_000); });
     expect(invoke.mock.calls.map(([command]) => command)).toEqual(["git_backup_status"]);
-    expect(node.textContent).toContain("backup.pushFailure.waitingUnknown");
+    expect(node.textContent).toContain(copy);
   } finally {
     vi.useRealTimers();
   }
