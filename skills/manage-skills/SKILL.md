@@ -140,7 +140,7 @@ Each result has `install_ref` (paste straight into `skills install`), `installs`
 # Re-fetch one skill (git/skillssh re-clones, local/import re-imports source dir)
 "$SM" skills update <skill-name-or-id>
 
-# Re-fetch all eligible skills
+# Re-fetch all eligible skills. Website snapshots are reported as skipped.
 "$SM" skills update --all
 
 # Just probe remote revisions, don't touch files
@@ -196,16 +196,49 @@ file the update would change is held.
 
 ### Reading an update report
 
-`skills update --json` returns one row per skill. `refreshed: true` means files
-changed. These fields are omitted when empty, so test for their presence:
+`skills update --json` writes an array to stdout, including for a single
+named skill. Read each row's `outcome` before deciding what to do.
+
+| Outcome | Meaning and owner action |
+| --- | --- |
+| `applied` | The Git update installed new content, or the local source was reimported. No action is needed. |
+| `merged` | A named update combined upstream with local work. Review the result if desired. |
+| `unchanged` | The update had no new skill content to apply. No action is needed. |
+| `skipped` | `--all` passed over a source it cannot refresh, such as a website snapshot. Leave it as recorded or choose a refreshable source. |
+| `pinned` | The owner chose to keep this revision. Leave the pin in place unless the owner asks to unpin and update. A named request retains its explanatory `error` message. |
+| `held_removals` | Updating would delete listed paths. Review or rescue them before approving removals in the app. |
+| `held_overwrites` | Updating would replace local edits or files whose baseline is uncertain. Review the paths and `held_back_reason` below. |
+| `held_merge_conflict` | A named update left conflicts for the owner. Use `skills merge status`, then `resolve` and `apply` after reviewing the choices. |
+| `source_gone` | Reserved for a source confirmed gone. Keep the library copy or point the skill at a replacement source. |
+| `source_unreachable` | Reserved for a source that could not be reached. Check the URL, credentials and connection, then retry manually. |
+| `failed` | This skill could not be refreshed. Read its `error` and correct the cause. Naming a website snapshot explicitly produces this outcome. |
+
+The exit code describes the whole invocation.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Every requested skill was applied, merged, unchanged, skipped or pinned. |
+| `1` | The command could not run, for example because the named skill was unknown. |
+| `2` | The CLI rejected an argument or flag. Check the command's help. |
+| `3` | At least one skill needs the owner. The full report array is already on stdout, including successful updates. |
+
+Upstream exits `1` on failed skill updates. This fork uses `3` for per-skill
+failures and holds, and keeps `1` for command-level errors.
+
+`held_removals` takes precedence when an update would both remove and
+overwrite files. Review both path lists before approving.
+
+`skipped` is always present and is true only for an unrefreshable source
+passed over by `--all`. The following row excerpts show how the existing
+fields identify affected paths and reasons.
 
 ```jsonc
-{ "name": "a", "refreshed": true,  "merged": ["SKILL.md"] }            // merged three-way
-{ "name": "b", "refreshed": false, "pinned": true }                     // --all skipped a pin
-{ "name": "c", "refreshed": false, "held_back_removals": ["library: templates/mine.pptx"] }
-{ "name": "d", "refreshed": false, "held_back_overwrites": ["library: SKILL.md"],
+{ "name": "a", "outcome": "merged", "refreshed": true, "merged": ["SKILL.md"] }
+{ "name": "b", "outcome": "pinned", "refreshed": false, "pinned": true }
+{ "name": "c", "outcome": "held_removals", "refreshed": false, "held_back_removals": ["library: templates/mine.pptx"] }
+{ "name": "d", "outcome": "held_overwrites", "refreshed": false, "held_back_overwrites": ["library: SKILL.md"],
   "held_back_reason": "local_changes" }
-{ "name": "e", "refreshed": false, "merge_conflicts": [{ "path": "SKILL.md", "kind": "text" }] }
+{ "name": "e", "outcome": "held_merge_conflict", "refreshed": false, "merge_conflicts": [{ "path": "SKILL.md", "kind": "text" }] }
 ```
 
 - A held row (`held_back_removals`, `held_back_overwrites`, `merge_conflicts`)
@@ -738,7 +771,7 @@ The `preset_ids`, `presets`, `deployed_to`, `tags`, and `source_type` fields are
 "$SM" skills update --all    # apply
 ```
 
-Report which skills actually refreshed (`refreshed: true` in the JSON) vs which were already up-to-date. Skills reported with `pinned: true` were skipped on purpose; mention them, and don't unpin them unless the user asks. Skills with `held_back_removals` or `held_back_overwrites` were held for the user's decision; list the paths and say why (see [Reading an update report](#reading-an-update-report)). `--all` never merges local changes: for a skill held with `held_back_reason: "local_changes"`, offer `skills update <skill>`, which does.
+Report each skill's `outcome`, including on exit `3`. Leave pins in place unless the user asks to unpin. For held skills, list the paths and explain the reason (see [Reading an update report](#reading-an-update-report)). For a skill held by `--all` with `held_back_reason: "local_changes"`, offer a named `skills update <skill>` to merge its edits.
 
 ## Pitfalls
 

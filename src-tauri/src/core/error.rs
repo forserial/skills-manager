@@ -42,6 +42,10 @@ pub enum ErrorKind {
     Git,
     NotFound,
     InvalidInput,
+    /// Update reporters distinguish a pin refusal internally. Tauri callers
+    /// have always received an invalid_input error for this refusal.
+    #[serde(rename = "invalid_input")]
+    SkillPinned,
     Cancelled,
     Internal,
     /// A write was refused because the target is not ours to replace. Always

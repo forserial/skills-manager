@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use super::error::AppError;
+use super::error::{AppError, ErrorKind};
 use super::fork_files::{self, ForkConcern};
 use super::skill_store::{SkillRecord, SkillStore};
 use super::{baseline, git_fetcher};
@@ -84,10 +84,14 @@ pub fn refuse_update_if_pinned(skill: &SkillRecord) -> Result<(), AppError> {
         .as_deref()
         .map(|rev| format!(" at {}", short(rev)))
         .unwrap_or_default();
-    Err(AppError::invalid_input(format!(
-        "{} is pinned{at}; run `skills-manager-cli skills unpin {}` (or unpin it in the app) before updating",
-        skill.name, skill.name
-    )))
+    Err(AppError {
+        kind: ErrorKind::SkillPinned,
+        message: format!(
+            "{} is pinned{at}; run `skills-manager-cli skills unpin {}` (or unpin it in the app) before updating",
+            skill.name, skill.name
+        ),
+        details: None,
+    })
 }
 
 fn short(rev: &str) -> &str {

@@ -22,6 +22,7 @@ use app_lib::core::reindex_guard; // sm-69q.18
 mod orphans_cli;
 use orphans_cli::{run_orphans, OrphansArgs};
 use app_lib::core::pinning;
+use app_lib::core::update_outcome::UpdateOutcome;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
@@ -882,8 +883,11 @@ struct UpdateReport {
     skill_id: String,
     name: String,
     source_type: String,
+    outcome: UpdateOutcome,
     refreshed: bool,
     error: Option<String>,
+    /// `--all` passes over an unrefreshable source such as a website snapshot.
+    skipped: bool,
     /// Present when the update was held back because it would have removed
     /// these paths (#256). Nothing changed, and the CLI offers no way to
     /// accept: approving means seeing the list, which needs a person, so it
@@ -1065,7 +1069,15 @@ fn main() {
         .take_while(|a| a != "--")
         .any(|a| a == "--json" || a.starts_with("--json="));
 
-    let cli = match Cli::try_parse() {
+    finish_cli(Cli::try_parse(), json, run);
+}
+
+fn finish_cli(
+    parsed: Result<Cli, clap::Error>,
+    json: bool,
+    execute: impl FnOnce(Cli) -> anyhow::Result<()>,
+) {
+    let cli = match parsed {
         Ok(c) => c,
         Err(e) => {
             if !e.use_stderr() {
@@ -1086,13 +1098,13 @@ fn main() {
         }
     };
 
-    if let Err(err) = run(cli) {
+    if let Err(err) = execute(cli) {
         if json {
             eprintln!("{}", serde_json::to_string(&error_envelope(&err)).unwrap());
         } else {
             eprintln!("error: {err:#}");
         }
-        std::process::exit(1);
+        std::process::exit(if err.is::<UpdatesNeedOwner>() { 3 } else { 1 });
     }
 }
 
@@ -1305,6 +1317,13 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
         SkillsCommand::Update { reference, all } => {
             let reports = run_update(store, reference.as_deref(), all)?;
             print_json(&reports, json);
+            let count = reports.iter().filter(|r| r.outcome.needs_owner()).count();
+            if count > 0 {
+                bail!(UpdatesNeedOwner {
+                    count,
+                    total: reports.len(),
+                });
+            }
         }
         SkillsCommand::Check {
             reference,
@@ -2449,18 +2468,44 @@ impl PinReport {
 }
 
 impl UpdateReport {
-    /// `update --all` leaves a pinned skill alone and says so.
-    fn pinned(skill: &app_lib::core::skill_store::SkillRecord) -> Self {
+    /// Only batch pins set the legacy flag. A named pin carries its refusal message.
+    fn pinned(skill: &app_lib::core::skill_store::SkillRecord, refusal: Option<String>) -> Self {
+        Self {
+            pinned: refusal.is_none(),
+            error: refusal,
+            ..Self::new(skill, UpdateOutcome::Pinned)
+        }
+    }
+
+    fn new(skill: &app_lib::core::skill_store::SkillRecord, outcome: UpdateOutcome) -> Self {
         Self {
             skill_id: skill.id.clone(),
             name: skill.name.clone(),
             source_type: skill.source_type.clone(),
+            outcome,
             refreshed: false,
             error: None,
+            skipped: outcome == UpdateOutcome::Skipped,
             held_back_removals: Vec::new(),
-            pinned: true,
+            pinned: false,
             overwrites: HeldOverwrites::default(),
         }
+    }
+}
+
+#[derive(Debug)]
+struct UpdatesNeedOwner {
+    count: usize,
+    total: usize,
+}
+
+impl std::fmt::Display for UpdatesNeedOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Owner action required for {} of {} requested skills. See the per-skill reports.",
+            self.count, self.total
+        )
     }
 }
 
@@ -2809,86 +2854,65 @@ fn run_update(
     use app_lib::core::skill_update_merge::MergeMode;
     let targets = select_skill_ids(store, reference, all)?;
     let proxy_url = store.proxy_url();
+    // A named update may merge local changes. A batch cannot approve a merge.
+    let merge = if all {
+        MergeMode::Never
+    } else {
+        MergeMode::WhenLocallyChanged
+    };
     let mut reports = Vec::new();
 
     for skill in targets {
-        if all && pinning::holds(&skill.id) {
-            reports.push(UpdateReport::pinned(&skill)); // sm-69q.5
-            continue;
-        }
-        let report = match skill.source_type.as_str() {
-            "git" | "skillssh" => {
-                // sm-69q.6: one named skill is a person's request, so it merges
-                // local changes; `--all` never does.
-                let merge = if all { MergeMode::Never } else { MergeMode::WhenLocallyChanged };
-                match cmd::update_git_skill_with(store, &skill.id, proxy_url.as_deref(), None, None, merge) {
-                    Ok(r) => UpdateReport {
-                        skill_id: skill.id.clone(),
-                        name: skill.name.clone(),
-                        source_type: skill.source_type.clone(),
-                        refreshed: r.content_changed,
-                        error: None,
-                        held_back_removals: r
-                            .pending_removals
-                            .iter()
-                            .map(|p| format!("{}: {}", p.location, p.path))
-                            .collect(),
-                        pinned: false,
-                        overwrites: HeldOverwrites::of(&r),
-                    },
-                    Err(e) => UpdateReport {
-                        skill_id: skill.id.clone(),
-                        name: skill.name.clone(),
-                        source_type: skill.source_type.clone(),
-                        refreshed: false,
-                        error: Some(e.message.clone()),
-                        held_back_removals: Vec::new(),
-                        pinned: false,
-                        overwrites: HeldOverwrites::default(),
-                    },
-                }
+        if all || matches!(skill.source_type.as_str(), "git" | "skillssh") {
+            if let Err(refusal) = pinning::refuse_update_if_pinned(&skill) {
+                reports.push(UpdateReport::pinned(&skill, (!all).then_some(refusal.message)));
+                continue;
             }
-            "local" | "import" => match cmd::reimport_local_skill_internal(store, &skill.id, None) {
-                Ok(r) => UpdateReport {
-                    skill_id: skill.id.clone(),
-                    name: skill.name.clone(),
-                    source_type: skill.source_type.clone(),
-                    refreshed: r.pending_removals.is_empty(),
-                    error: None,
-                    held_back_removals: r
-                        .pending_removals
-                        .iter()
-                        .map(|p| format!("{}: {}", p.location, p.path))
-                        .collect(),
-                    pinned: false,
-                    overwrites: HeldOverwrites::default(),
-                },
-                Err(e) => UpdateReport {
-                    skill_id: skill.id.clone(),
-                    name: skill.name.clone(),
-                    source_type: skill.source_type.clone(),
-                    refreshed: false,
-                    error: Some(e.message.clone()),
-                    held_back_removals: Vec::new(),
-                    pinned: false,
-                    overwrites: HeldOverwrites::default(),
-                },
-            },
-            other => UpdateReport {
-                skill_id: skill.id.clone(),
-                name: skill.name.clone(),
-                source_type: skill.source_type.clone(),
-                refreshed: false,
-                error: Some(format!("source type '{other}' cannot be refreshed")),
-                held_back_removals: Vec::new(),
-                pinned: false,
-                overwrites: HeldOverwrites::default(),
-            },
-        };
-        reports.push(report);
-    }
+        }
 
+        let result = match skill.source_type.as_str() {
+            "git" | "skillssh" => {
+                #[cfg(test)]
+                adapted_skills_tests::update_outcomes::pin_after_precheck(store, &skill.id);
+                cmd::update_git_skill_with(store, &skill.id, proxy_url.as_deref(), None, None, merge)
+                    .map(|r| UpdateReport {
+                        refreshed: r.content_changed,
+                        held_back_removals: removal_paths(&r.pending_removals),
+                        overwrites: HeldOverwrites::of(&r),
+                        ..UpdateReport::new(&skill, UpdateOutcome::from_git_update(&r))
+                    })
+            }
+            "local" | "import" => {
+                cmd::reimport_local_skill_internal(store, &skill.id, None).map(|r| UpdateReport {
+                    refreshed: r.pending_removals.is_empty(),
+                    held_back_removals: removal_paths(&r.pending_removals),
+                    ..UpdateReport::new(&skill, UpdateOutcome::from_reimport(&r))
+                })
+            }
+            _ if all => Ok(UpdateReport::new(&skill, UpdateOutcome::Skipped)),
+            other => Err(AppError::invalid_input(format!(
+                "source type '{other}' cannot be refreshed"
+            ))),
+        };
+        reports.push(match result {
+            Ok(report) => report,
+            Err(err) if err.kind == app_lib::core::error::ErrorKind::SkillPinned => {
+                UpdateReport::pinned(&skill, (!all).then_some(err.message))
+            }
+            Err(err) => UpdateReport {
+                error: Some(err.message),
+                ..UpdateReport::new(&skill, UpdateOutcome::Failed)
+            },
+        });
+    }
     Ok(reports)
+}
+
+fn removal_paths(removals: &[cmd::PendingRemoval]) -> Vec<String> {
+    removals
+        .iter()
+        .map(|p| format!("{}: {}", p.location, p.path))
+        .collect()
 }
 
 fn run_check(
@@ -5467,15 +5491,13 @@ mod tests {
             last_checked_at: None,
             last_check_error: None,
         };
-        let value = serde_json::to_value(UpdateReport::pinned(&skill)).unwrap();
+        let value = serde_json::to_value(UpdateReport::pinned(&skill, None)).unwrap();
         assert_eq!(value["pinned"], true);
         assert_eq!(value["refreshed"], false);
         assert_eq!(value["name"], "pinned-one");
         assert!(value["error"].is_null());
 
-        // Unpinned reports keep their old shape.
-        let mut plain = UpdateReport::pinned(&skill);
-        plain.pinned = false;
+        let plain = UpdateReport::new(&skill, UpdateOutcome::Unchanged);
         assert!(serde_json::to_value(plain).unwrap().get("pinned").is_none());
     }
 
@@ -5568,21 +5590,23 @@ name: held
     // core::baseline::overwrites; this pins the CLI's JSON shape.
     #[test]
     fn update_reports_held_overwrites_beside_removals_and_omits_them_when_empty() {
-        let report = |overwrites| UpdateReport {
+        let report = |outcome, overwrites| UpdateReport {
             skill_id: "id".to_string(),
             name: "demo".to_string(),
             source_type: "git".to_string(),
+            outcome,
+            skipped: false,
             refreshed: false,
             error: None,
             held_back_removals: Vec::new(),
             pinned: false,
             overwrites,
         };
-        let plain = serde_json::to_value(report(HeldOverwrites::default())).unwrap();
+        let plain = serde_json::to_value(report(UpdateOutcome::Unchanged, HeldOverwrites::default())).unwrap();
         assert!(plain.get("held_back_overwrites").is_none(), "{plain}");
         assert!(plain.get("held_back_reason").is_none(), "{plain}");
 
-        let held = serde_json::to_value(report(HeldOverwrites {
+        let held = serde_json::to_value(report(UpdateOutcome::HeldOverwrites, HeldOverwrites {
             held_back_overwrites: vec!["library: SKILL.md".to_string()],
             held_back_reason: Some(app_lib::core::baseline::OverwriteReason::LocalChanges),
             ..Default::default()
@@ -5600,24 +5624,26 @@ name: held
     #[test]
     fn update_reports_merged_files_and_merge_conflicts() {
         use app_lib::core::skill_update_merge::{ConflictKind, MergeConflict};
-        let report = |overwrites| UpdateReport {
+        let report = |outcome, overwrites| UpdateReport {
             skill_id: "id".to_string(),
             name: "demo".to_string(),
             source_type: "git".to_string(),
-            refreshed: true,
+            outcome,
+            skipped: false,
+            refreshed: outcome == UpdateOutcome::Merged,
             error: None,
             held_back_removals: Vec::new(),
             pinned: false,
             overwrites,
         };
-        let merged = serde_json::to_value(report(HeldOverwrites {
+        let merged = serde_json::to_value(report(UpdateOutcome::Merged, HeldOverwrites {
             merged: vec!["SKILL.md".to_string()],
             ..Default::default()
         }))
         .unwrap();
         assert_eq!(merged["merged"][0], "SKILL.md");
         assert!(merged.get("merge_conflicts").is_none());
-        let held = serde_json::to_value(report(HeldOverwrites {
+        let held = serde_json::to_value(report(UpdateOutcome::HeldMergeConflict, HeldOverwrites {
             merge_conflicts: vec![MergeConflict {
                 path: "notes.md".to_string(),
                 kind: ConflictKind::Text,
