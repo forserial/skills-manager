@@ -1,7 +1,7 @@
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::audit_log::{AuditDraft, AuditEntry, MAX_ENTRIES as AUDIT_MAX_ENTRIES};
@@ -137,6 +137,45 @@ impl SkillStore {
     }
 
     // ── Skills CRUD ──
+
+    /// Older external CLI runs stored the root argument joined to the skill
+    /// directory. Repair only that column, preserving concurrent row edits.
+    pub(super) fn resolve_external_record_paths(
+        &self,
+        requested: &Path,
+        root: &Path,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let changes = {
+            let mut stmt = conn.prepare("SELECT id, central_path FROM skills")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut changes = Vec::new();
+            for row in rows {
+                let (id, recorded) = row?;
+                if let Some(path) = super::central_repo::resolve_external_record(
+                    Path::new(&recorded),
+                    requested,
+                    root,
+                ) {
+                    changes.push((id, recorded, path));
+                }
+            }
+            changes
+        };
+        if !changes.is_empty() {
+            let tx = conn.unchecked_transaction()?;
+            for (id, previous, path) in changes {
+                tx.execute(
+                    "UPDATE skills SET central_path = ?1 WHERE id = ?2 AND central_path = ?3",
+                    params![path.to_string_lossy(), id, previous],
+                )?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    }
 
     pub fn insert_skill(&self, skill: &SkillRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();

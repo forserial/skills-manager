@@ -1118,13 +1118,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Some(skills_root) = &cli.skills_root {
-        let base = central_repo::external_base_dir(skills_root);
-        central_repo::set_runtime_base_dir_override(Some(base));
-        central_repo::set_runtime_skills_dir_override(Some(skills_root.clone()));
-    }
-
-    let store = app_state::initialize_cli_store()?;
+    let store = match &cli.skills_root {
+        Some(root) => app_state::initialize_external_cli_store(root)?,
+        None => app_state::initialize_cli_store()?,
+    };
 
     match cli.command {
         Commands::Repo(args) => run_repo(args, &store, cli.json),

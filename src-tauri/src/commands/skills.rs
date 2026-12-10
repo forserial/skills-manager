@@ -3433,55 +3433,12 @@ fn resolve_install_target(
     }
 }
 
-/// Verify every existing component, including the leaf. A missing suffix is
-/// safe only after its nearest existing parent has passed the same check.
-fn is_strictly_inside(path: &Path, root: &Path) -> bool {
-    use std::path::Component;
-
-    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
-        return false;
-    }
-    let Ok(physical_root) = root.canonicalize() else { return false };
-    let prefix: PathBuf = path.components().take(root.components().count()).collect();
-    if prefix != root {
-        // Accept case variants only when the filesystem confirms the same
-        // root. An unrelated link pointing back into the library is not a record path.
-        let same_spelling = cfg!(windows) && prefix.components().zip(root.components()).all(|(a, b)| {
-            a.as_os_str().to_string_lossy().to_uppercase() == b.as_os_str().to_string_lossy().to_uppercase()
-        });
-        if !same_spelling || prefix.canonicalize().ok().as_ref() != Some(&physical_root) {
-            return false;
-        }
-    }
-    let Ok(suffix) = path.strip_prefix(&prefix) else { return false };
-    if suffix.as_os_str().is_empty()
-        || !suffix.components().all(|c| matches!(c, Component::Normal(_)))
-    {
-        return false;
-    }
-
-    let mut current = prefix;
-    for component in suffix.components() {
-        current.push(component);
-        match std::fs::symlink_metadata(&current) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
-            Err(_) => return false,
-            Ok(_) => {}
-        }
-        let Ok(resolved) = current.canonicalize() else { return false };
-        if resolved == physical_root || !resolved.starts_with(&physical_root) {
-            return false;
-        }
-    }
-    true
-}
-
 /// The library directory a record names, for an operation about to replace
 /// or delete it. A record that points outside the library (possible before
 /// skill ids were checked, #422) is refused, never followed.
 pub(crate) fn library_dir(central_path: &str) -> Result<PathBuf, AppError> {
     let path = PathBuf::from(central_path);
-    if is_strictly_inside(&path, &central_repo::skills_dir()) {
+    if central_repo::is_strictly_inside(&path, &central_repo::skills_dir()) {
         Ok(path)
     } else {
         Err(AppError::invalid_input(format!(

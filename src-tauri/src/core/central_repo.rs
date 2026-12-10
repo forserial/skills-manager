@@ -320,6 +320,115 @@ pub fn skills_dir() -> PathBuf {
     base_dir().join("skills")
 }
 
+/// Verify every existing component, including the leaf. A missing suffix is
+/// safe only after its nearest existing parent has passed the same check.
+pub(crate) fn is_strictly_inside(path: &Path, root: &Path) -> bool {
+    use std::path::Component;
+
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    let Ok(physical_root) = root.canonicalize() else {
+        return false;
+    };
+    let prefix: PathBuf = path.components().take(root.components().count()).collect();
+    if !same_root_spelling(&prefix, root, &physical_root) {
+        return false;
+    }
+    let Ok(suffix) = path.strip_prefix(&prefix) else {
+        return false;
+    };
+    if suffix.as_os_str().is_empty()
+        || !suffix
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return false;
+    }
+
+    let mut current = prefix;
+    for component in suffix.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+            Ok(_) => {}
+        }
+        let Ok(resolved) = current.canonicalize() else {
+            return false;
+        };
+        if resolved == physical_root || !resolved.starts_with(&physical_root) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_root_spelling(path: &Path, root: &Path, physical_root: &Path) -> bool {
+    // Accept case variants only when the filesystem confirms the same root.
+    // An unrelated link pointing back into the library is not a record path.
+    path == root
+        || (cfg!(windows)
+            && path.components().count() == root.components().count()
+            && path.components().zip(root.components()).all(|(a, b)| {
+                a.as_os_str().to_string_lossy().to_uppercase()
+                    == b.as_os_str().to_string_lossy().to_uppercase()
+            })
+            && path.canonicalize().ok().as_deref() == Some(physical_root))
+}
+
+/// An old external-library row contains the original root argument followed by
+/// a skill path. Only strip a prefix we can associate with this library. The
+/// rest must pass the same physical containment check as a current record.
+pub(super) fn resolve_external_record(
+    record: &Path,
+    requested: &Path,
+    root: &Path,
+) -> Option<PathBuf> {
+    if record.has_root() || matches!(record.components().next(), Some(Component::Prefix(_))) {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let physical_root = root.canonicalize().ok()?;
+    let mut resolved = None;
+    for prefix in record
+        .ancestors()
+        .skip(1)
+        .take_while(|p| !p.as_os_str().is_empty())
+    {
+        let suffix = record.strip_prefix(prefix).ok()?;
+        if !suffix
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            continue;
+        }
+        let from_cwd = lexically_normalize(&cwd.join(prefix));
+        let matches_root = prefix == requested
+            || (same_root_spelling(&from_cwd, root, &physical_root)
+                && dunce::canonicalize(prefix).ok().as_deref() == Some(root))
+            || matches_trailing_root(prefix, root, &physical_root);
+        if matches_root {
+            // Two possible root prefixes would name different skill folders.
+            if resolved.is_some() {
+                return None;
+            }
+            resolved = Some(root.join(suffix));
+        }
+    }
+    resolved.filter(|candidate| is_strictly_inside(candidate, root))
+}
+
+// From a different working directory, a stored "my-skills/skill" still
+// names the chosen root's own trailing "my-skills".
+fn matches_trailing_root(prefix: &Path, root: &Path, physical_root: &Path) -> bool {
+    let named = prefix.strip_prefix(".").unwrap_or(prefix);
+    !named.as_os_str().is_empty()
+        && named.components().all(|part| matches!(part, Component::Normal(_)))
+        && root.ancestors().nth(named.components().count())
+            .is_some_and(|base| same_root_spelling(&base.join(named), root, physical_root))
+}
+
 /// Derive a stable per-skills-root state directory under the user's default base.
 ///
 /// CLI's `--skills-root` lets agents operate on an external skills checkout
@@ -349,6 +458,24 @@ pub fn external_base_dir(skills_root: &Path) -> PathBuf {
             lexically_normalize(&absolute)
         }
     };
+    external_state_dir(&default_base_dir().join("external"), &canonical)
+}
+
+fn external_state_dir(parent: &Path, canonical: &Path) -> PathBuf {
+    let state = parent.join(external_namespace(canonical));
+    #[cfg(windows)]
+    {
+        // The first invocation of older versions hashed an absent root without
+        // the verbatim prefix. Reuse that database when it is the only one.
+        let legacy = parent.join(external_namespace(dunce::simplified(canonical)));
+        if !state.join(DB_FILE_NAME).is_file() && legacy.join(DB_FILE_NAME).is_file() {
+            return legacy;
+        }
+    }
+    state
+}
+
+fn external_namespace(canonical: &Path) -> String {
     let name = canonical
         .file_name()
         .and_then(|n| n.to_str())
@@ -357,9 +484,7 @@ pub fn external_base_dir(skills_root: &Path) -> PathBuf {
     hasher.update(canonical.to_string_lossy().as_bytes());
     let digest = hasher.finalize();
     let short_hash: String = digest.iter().take(5).map(|b| format!("{:02x}", b)).collect();
-    default_base_dir()
-        .join("external")
-        .join(format!("{}-{}", sanitize_dir_name(name), short_hash))
+    format!("{}-{}", sanitize_dir_name(name), short_hash)
 }
 
 /// Lexically normalize `.` and `..` segments without touching the filesystem.
@@ -416,8 +541,10 @@ pub fn logs_dir() -> PathBuf {
     base_dir().join("logs")
 }
 
+const DB_FILE_NAME: &str = "skills-manager.db";
+
 pub fn db_path() -> PathBuf {
-    base_dir().join("skills-manager.db")
+    base_dir().join(DB_FILE_NAME)
 }
 
 pub fn set_base_dir_override(path: Option<String>) -> Result<PathBuf> {
@@ -1429,6 +1556,52 @@ mod tests {
         fs::write(&path, "{ not json").unwrap();
         let state = load_config_state_from(&path);
         assert!(matches!(state, ConfigState::Invalid(_)), "{state:?}");
+    }
+
+    #[test]
+    fn legacy_external_record_requires_a_verified_root_and_contained_suffix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("my-skills");
+        fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let resolve = |old: &str| resolve_external_record(Path::new(old), &root, &root);
+        assert_eq!(
+            resolve("my-skills/nested/demo"),
+            Some(root.join("nested/demo"))
+        );
+        assert_eq!(resolve("./my-skills/demo"), Some(root.join("demo")));
+        assert_eq!(resolve("foreign/demo"), None);
+        assert_eq!(resolve("my-skills/../other/demo"), None);
+        assert_eq!(resolve("my-skills"), None);
+        #[cfg(windows)]
+        {
+            assert_eq!(resolve("MY-SKILLS/demo"), Some(root.join("demo")));
+            let outside = tmp.path().join("other");
+            fs::create_dir(&outside).unwrap();
+            junction::create(outside, root.join("link")).unwrap();
+            assert_eq!(resolve("my-skills/link"), None);
+            assert_eq!(resolve("my-skills/link/new"), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_external_namespace_from_before_root_creation_keeps_its_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("external");
+        let root = tmp.path().join("skills");
+        fs::create_dir(&root).unwrap();
+        let canonical = root.canonicalize().unwrap();
+        let current = parent.join(external_namespace(&canonical));
+        let legacy = parent.join(external_namespace(dunce::simplified(&canonical)));
+        assert_ne!(current, legacy);
+        assert_eq!(external_state_dir(&parent, &canonical), current);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(DB_FILE_NAME), []).unwrap();
+        assert_eq!(external_state_dir(&parent, &canonical), legacy);
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join(DB_FILE_NAME), []).unwrap();
+        assert_eq!(external_state_dir(&parent, &canonical), current);
     }
 
     #[test]
