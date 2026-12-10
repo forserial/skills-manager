@@ -27,8 +27,7 @@ fn status(dir: &Path) -> Value {
     serde_json::from_str(&backup_status::render(dir, true).unwrap()).unwrap()
 }
 
-#[test]
-fn failed_and_recovered_pushes_reach_both_cli_formats() {
+fn with_library(test: impl FnOnce(&Path, &Path, &SkillStore)) {
     let _lock = central_repo::test_base_dir_lock();
     let temp = tempfile::tempdir().unwrap();
     central_repo::set_test_home_dir_override(Some(temp.path().join("home")));
@@ -48,97 +47,271 @@ fn failed_and_recovered_pushes_reach_both_cli_formats() {
     git(&dir, &["remote", "add", "origin", "../remote.git"]);
     git(&dir, &["commit", "--allow-empty", "-m", "first"]);
     git(&dir, &["push", "-u", "origin", "main"]);
-    git(&dir, &["commit", "--allow-empty", "-m", "second"]);
+    test(&dir, &temp.path().join("remote.git"), &store);
+}
 
-    let remote = temp.path().join("remote.git");
-    let hook = remote.join("hooks/pre-receive");
-    fs::write(
-        &hook,
-        "#!/bin/sh\necho 'refused https://oauth2:secret@example.com/repo' >&2\nexit 1\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    for count in 1..=2 {
-        let err = git_backup::push(&dir).unwrap_err().to_string();
-        assert!(!err.contains("secret"));
-        let failed = status(&dir);
+#[test]
+fn failed_and_recovered_pushes_reach_both_cli_formats() {
+    with_library(|dir, remote, store| {
+        git(dir, &["commit", "--allow-empty", "-m", "second"]);
+
+        let hook = remote.join("hooks/pre-receive");
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho 'refused https://oauth2:secret@example.com/repo' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for count in 1..=2 {
+            let err = git_backup::push(dir).unwrap_err().to_string();
+            assert!(!err.contains("secret"));
+            let failed = status(dir);
+            assert_eq!(failed["upstream_health"], "push_failed");
+            assert_eq!(failed["consecutive_push_failures"], count);
+            assert_eq!(failed["commits_waiting"], 1);
+            assert!(failed["last_push_failure_at"].is_string());
+            assert!(failed["last_push_error"]
+                .as_str()
+                .unwrap()
+                .contains("https://example.com/repo"));
+            let plain = backup_status::render(dir, false).unwrap();
+            assert!(plain.contains("push_failed") && plain.contains("Commits waiting: 1"));
+            assert!(!plain.contains("secret"));
+        }
+        let failed_at = status(dir)["last_push_failure_at"].clone();
+        let stored = store.get_setting("backup_push_health").unwrap().unwrap();
+        assert!(!stored.contains("secret"));
+        fs::remove_file(hook).unwrap();
+        git_backup::push(dir).unwrap();
+        let recovered = status(dir);
+        assert_eq!(recovered["upstream_health"], "healthy");
+        assert_eq!(recovered["consecutive_push_failures"], 0);
+        assert!(recovered["last_push_error"].is_null());
+        assert_eq!(recovered["last_push_failure_at"], failed_at);
+        assert!(recovered["last_push_success_at"].is_string());
+
+        for key in [
+            "is_repo",
+            "remote_url",
+            "branch",
+            "has_changes",
+            "changed_skill_count",
+            "ahead",
+            "behind",
+            "last_commit",
+            "last_commit_time",
+            "current_snapshot_tag",
+            "restored_from_tag",
+            "upstream_health",
+        ] {
+            assert!(recovered.get(key).is_some(), "missing legacy field {key}");
+        }
+        assert_eq!(recovered["last_commit"], "second");
+        assert_eq!(recovered["ahead"], 0);
+
+        // Cached equality predates this failure. Only fresh evidence clears it.
+        git(
+            dir,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "../unavailable.git",
+            ],
+        );
+        git_backup::push(dir).unwrap_err();
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+
+        // Push via the bare path: unlike pushing to origin, this leaves the local
+        // remote-tracking ref stale until fetch, like an external machine's push.
+        git(dir, &["commit", "--allow-empty", "-m", "third"]);
+        git_backup::push(dir).unwrap_err();
+        let destination = dir.parent().unwrap().join("unavailable.git");
+        git(dir, &["init", "--bare", destination.to_str().unwrap()]);
+        git(dir, &["push", destination.to_str().unwrap(), "main"]);
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        git_backup::fetch_remote(dir).unwrap();
+        let external = status(dir);
+        assert_eq!(external["upstream_health"], "healthy");
+        assert_eq!(external["last_push_error"], Value::Null);
+        assert_eq!(external["consecutive_push_failures"], 0);
+        assert_eq!(
+            external["last_push_success_at"],
+            recovered["last_push_success_at"]
+        );
+        assert_eq!(git(dir, &["status", "--porcelain"]), "");
+    });
+}
+
+#[test]
+fn legacy_failure_survives_equal_or_changed_cached_refs_and_a_concurrent_writer() {
+    with_library(|dir, _remote, store| {
+        let key = crate::core::auto_backup::SETTING_LAST_ERROR;
+        store.set_setting(key, "previous push failed").unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        let writer = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let failed = status(dir);
         assert_eq!(failed["upstream_health"], "push_failed");
-        assert_eq!(failed["consecutive_push_failures"], count);
-        assert_eq!(failed["commits_waiting"], 1);
-        assert!(failed["last_push_failure_at"].is_string());
-        assert!(failed["last_push_error"]
-            .as_str()
+        assert_eq!(failed["commits_waiting"], 0);
+        assert_eq!(failed["consecutive_push_failures"], 1);
+        git(dir, &["commit", "--allow-empty", "-m", "only local"]);
+        git(dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        writer.rollback().unwrap();
+        drop(conn);
+        assert!(store.get_setting(super::SETTING).unwrap().is_none());
+        assert_eq!(
+            store.get_setting(key).unwrap().as_deref(),
+            Some("previous push failed")
+        );
+        let health_conn = super::connection(dir, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap()
-            .contains("https://example.com/repo"));
-        let plain = backup_status::render(&dir, false).unwrap();
-        assert!(plain.contains("push_failed") && plain.contains("Commits waiting: 1"));
-        assert!(!plain.contains("secret"));
-    }
-    let failed_at = status(&dir)["last_push_failure_at"].clone();
-    let stored = store.get_setting("backup_push_health").unwrap().unwrap();
-    assert!(!stored.contains("secret"));
-    fs::remove_file(hook).unwrap();
-    git_backup::push(&dir).unwrap();
-    let recovered = status(&dir);
-    assert_eq!(recovered["upstream_health"], "healthy");
-    assert_eq!(recovered["consecutive_push_failures"], 0);
-    assert!(recovered["last_push_error"].is_null());
-    assert_eq!(recovered["last_push_failure_at"], failed_at);
-    assert!(recovered["last_push_success_at"].is_string());
+            .unwrap();
+        let timeout: i64 = health_conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        git(dir, &["push", "origin", "main"]);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "healthy");
+        assert!(store.get_setting(key).unwrap().is_none());
+    });
+}
 
-    for key in [
-        "is_repo",
-        "remote_url",
-        "branch",
-        "has_changes",
-        "changed_skill_count",
-        "ahead",
-        "behind",
-        "last_commit",
-        "last_commit_time",
-        "current_snapshot_tag",
-        "restored_from_tag",
-        "upstream_health",
-    ] {
-        assert!(recovered.get(key).is_some(), "missing legacy field {key}");
-    }
-    assert_eq!(recovered["last_commit"], "second");
-    assert_eq!(recovered["ahead"], 0);
+#[test]
+fn repair_topology_precedes_failure_and_stops_automatic_changes() {
+    with_library(|dir, remote, store| {
+        git(dir, &["checkout", "--orphan", "unrelated"]);
+        git(dir, &["commit", "--allow-empty", "-m", "other root"]);
+        git(
+            dir,
+            &[
+                "push",
+                "--force",
+                remote.to_str().unwrap(),
+                "HEAD:refs/heads/main",
+            ],
+        );
+        git(dir, &["checkout", "main"]);
+        git_backup::fetch_remote(dir).unwrap();
+        for topology in ["unrelated_histories", "detached"] {
+            if topology == "detached" {
+                git(dir, &["checkout", "--detach"]);
+            }
+            git_backup::push(dir).unwrap_err();
+            let before = git(dir, &["rev-parse", "HEAD"]);
+            let current = status(dir);
+            assert_eq!(current["upstream_health"], topology);
+            assert!(current["last_push_error"].is_string());
+            assert_eq!(
+                crate::core::auto_backup::run_round_blocking(store),
+                crate::core::auto_backup::Outcome::Skipped("needs manual repair")
+            );
+            assert_eq!(git(dir, &["rev-parse", "HEAD"]), before);
+            assert_eq!(git(dir, &["status", "--porcelain"]), "");
+        }
+    });
+}
 
-    // Cached equality predates this failure. Only fresh evidence clears it.
-    git(
-        &dir,
-        &[
-            "remote",
-            "set-url",
-            "--push",
-            "origin",
-            "../unavailable.git",
-        ],
-    );
-    git_backup::push(&dir).unwrap_err();
-    assert_eq!(status(&dir)["upstream_health"], "push_failed");
-    git_backup::fetch_remote(&dir).unwrap();
-    assert_eq!(status(&dir)["upstream_health"], "healthy");
+#[test]
+fn imported_history_waits_for_the_branch_push_remote() {
+    with_library(|dir, _remote, store| {
+        let destination = dir.parent().unwrap().join("mirror.git");
+        git(dir, &["init", "--bare", destination.to_str().unwrap()]);
+        git(
+            dir,
+            &["remote", "add", "mirror", destination.to_str().unwrap()],
+        );
+        git(dir, &["config", "branch.main.pushRemote", "mirror"]);
+        // An older release imported this before recording a tracking baseline.
+        let old = serde_json::json!({
+            "remote": git(dir, &["remote", "get-url", "origin"]),
+            "branch": "main", "tracking_at_failure": null,
+            "last_push_success_at": null, "last_push_failure_at": null,
+            "consecutive_push_failures": 1, "last_push_error": "legacy push failed"
+        })
+        .to_string();
+        store.set_setting(super::SETTING, &old).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(
+            store.get_setting(super::SETTING).unwrap().as_deref(),
+            Some(old.as_str())
+        );
+        git(dir, &["push", "mirror", "main"]);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "healthy");
+    });
+}
 
-    // Push via the bare path: unlike pushing to origin, this leaves the local
-    // remote-tracking ref stale until fetch, like an external machine's push.
-    git(&dir, &["commit", "--allow-empty", "-m", "third"]);
-    git_backup::push(&dir).unwrap_err();
-    git(&dir, &["push", remote.to_str().unwrap(), "main"]);
-    assert_eq!(status(&dir)["upstream_health"], "push_failed");
-    git_backup::fetch_remote(&dir).unwrap();
-    let external = status(&dir);
-    assert_eq!(external["upstream_health"], "healthy");
-    assert_eq!(external["last_push_error"], Value::Null);
-    assert_eq!(external["consecutive_push_failures"], 0);
-    assert_eq!(
-        external["last_push_success_at"],
-        recovered["last_push_success_at"]
-    );
-    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+#[test]
+fn branch_success_does_not_clear_rejected_snapshot_on_a_separate_push_url() {
+    with_library(|dir, fetch_remote, _store| {
+        let destination = dir.parent().unwrap().join("push.git");
+        git(dir, &["init", "--bare", destination.to_str().unwrap()]);
+        git(
+            dir,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                destination.to_str().unwrap(),
+            ],
+        );
+        git(dir, &["tag", "sm-v-test"]);
+        git(
+            dir,
+            &[
+                "push",
+                fetch_remote.to_str().unwrap(),
+                "refs/tags/sm-v-test",
+            ],
+        );
+        git(dir, &["commit", "--allow-empty", "-m", "latest"]);
+        git(dir, &["push", fetch_remote.to_str().unwrap(), "main"]);
+        // Same tag name but wrong object at the push destination.
+        git(
+            dir,
+            &[
+                "push",
+                destination.to_str().unwrap(),
+                "HEAD:refs/tags/sm-v-test",
+            ],
+        );
+        git_backup::push(dir).unwrap_err();
+        assert_eq!(
+            git(&destination, &["rev-parse", "main"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        // A disappeared local tag is still owed to the destination.
+        git(dir, &["tag", "-d", "sm-v-test"]);
+        git_backup::push(dir).unwrap_err();
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        git(
+            dir,
+            &[
+                "push",
+                "--force",
+                destination.to_str().unwrap(),
+                "HEAD~1:refs/tags/sm-v-test",
+            ],
+        );
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "healthy");
+    });
 }

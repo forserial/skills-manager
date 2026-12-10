@@ -1,11 +1,15 @@
 //! Push outcomes live in the library's settings, outside the backed-up worktree.
-use super::{auto_backup::SETTING_LAST_ERROR, central_repo, git_backup::GitBackupStatus};
+use super::{
+    auto_backup::SETTING_LAST_ERROR,
+    central_repo,
+    git_backup::{self, GitBackupStatus},
+};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::OnceLock};
+use std::{collections::BTreeMap, path::Path, sync::OnceLock, time::Duration};
 
 const SETTING: &str = "backup_push_health";
 
@@ -29,24 +33,24 @@ pub struct PushHistory {
 struct Stored {
     remote: String,
     branch: String,
-    tracking_at_failure: Option<String>,
+    #[serde(default)]
+    snapshot_tags: Option<BTreeMap<String, String>>,
     #[serde(flatten)]
     history: PushHistory,
 }
 
 // Standalone repositories do not have manager settings. Never create a
 // database as a side effect of asking Git for status.
-fn connection(dir: &Path) -> Result<Option<Connection>> {
+fn connection(dir: &Path, flags: OpenFlags) -> Result<Option<Connection>> {
     let Some(path) = central_repo::backup_settings_path(dir) else {
         return Ok(None);
     };
     if !path.try_exists()? {
         return Ok(None);
     }
-    Ok(Some(Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?))
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(Some(conn))
 }
 
 fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
@@ -62,6 +66,21 @@ fn save(conn: &Connection, key: &str, value: &str) -> Result<()> {
         "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
         params![key, value],
     )?;
+    Ok(())
+}
+
+// Scrub errors from older versions at store startup so status polling never
+// needs a writer. The comparison preserves a newer error from another process.
+pub(super) fn sanitize_legacy_setting(conn: &Connection) -> Result<()> {
+    if let Some(raw) = setting(conn, SETTING_LAST_ERROR)? {
+        let clean = sanitize(&raw);
+        if clean != raw {
+            conn.execute(
+                "UPDATE settings SET value=?1 WHERE key=?2 AND value=?3",
+                params![clean, SETTING_LAST_ERROR, raw],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -82,29 +101,12 @@ fn load(raw: Option<&str>, remote: &str, branch: &str) -> Result<Stored> {
     })
 }
 
-struct Tracking {
-    tip: Option<String>,
-    waiting: Option<u32>,
-}
-
-fn tracking(dir: &Path, branch: &str, fetched: bool) -> Option<Tracking> {
+fn commits_waiting(dir: &Path, branch: &str) -> Option<u32> {
     let repo = git2::Repository::open(dir).ok()?;
     let head = repo.head().ok()?.target()?;
-    let tip = if fetched {
-        let mut fetched_tip = None;
-        let branch_ref = format!("refs/heads/{branch}");
-        repo.fetchhead_foreach(|name, _, oid, _| {
-            if name == branch_ref {
-                fetched_tip = Some(*oid);
-            }
-            true
-        })
-        .ok()?;
-        fetched_tip
-    } else {
-        repo.refname_to_id(&format!("refs/remotes/origin/{branch}"))
-            .ok()
-    };
+    let tip = repo
+        .refname_to_id(&format!("refs/remotes/origin/{branch}"))
+        .ok();
     let waiting = match tip {
         Some(tip) => repo
             .graph_ahead_behind(head, tip)
@@ -117,10 +119,7 @@ fn tracking(dir: &Path, branch: &str, fetched: bool) -> Option<Tracking> {
                 .ok()
         }
     };
-    Some(Tracking {
-        tip: tip.map(|id| id.to_string()),
-        waiting: waiting.and_then(|n| n.try_into().ok()),
-    })
+    waiting.and_then(|n| n.try_into().ok())
 }
 
 pub(super) fn record_push(dir: &Path, result: Result<()>) -> Result<()> {
@@ -137,25 +136,47 @@ pub(super) fn record_push(dir: &Path, result: Result<()>) -> Result<()> {
 }
 
 fn persist_push(dir: &Path, error: Option<&str>) -> Result<()> {
-    let Some(mut conn) = connection(dir)? else {
+    let Some(mut conn) = connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
         return Ok(());
     };
-    let remote = super::git_backup::raw_remote_url(dir)
+    let remote = git_backup::raw_remote_url(dir)
         .map(|url| sanitize(&url))
         .unwrap_or_default();
-    let branch = super::git_backup::current_branch(dir);
+    let branch = git_backup::current_branch(dir);
+    let local_tags = local_snapshot_tags(dir)?;
+    if error.is_none() {
+        // A successful retry sent all current tags. If a previously failed
+        // tag disappeared or moved locally, verify its original remote object.
+        let (previous, _) = read(&conn, &remote, &branch)?;
+        if previous.snapshot_tags.as_ref().is_some_and(|tags| {
+            tags.iter()
+                .any(|(name, oid)| local_tags.get(name) != Some(oid))
+        }) && !confirmed_at_destination(dir, &branch, &previous).unwrap_or(false)
+        {
+            anyhow::bail!("Previously failed snapshot tags are unconfirmed at the backup remote");
+        }
+    }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut stored = load(setting(&tx, SETTING)?.as_deref(), &remote, &branch)?;
+    let (mut stored, _) = read(&tx, &remote, &branch)?;
     let now = Utc::now().to_rfc3339();
     if let Some(msg) = error {
         stored.history.last_push_error = Some(msg.into());
         stored.history.last_push_failure_at = Some(now);
         stored.history.consecutive_push_failures =
             stored.history.consecutive_push_failures.saturating_add(1);
-        stored.tracking_at_failure = tracking(dir, &branch, false).and_then(|t| t.tip);
+        let pending = stored.snapshot_tags.get_or_insert_with(BTreeMap::new);
+        for (name, oid) in local_tags {
+            pending.entry(name).or_insert(oid);
+        }
     } else {
         stored.history.last_push_success_at = Some(now);
         stored.clear_failure();
+    }
+    if error.is_none()
+        || setting(&tx, SETTING_LAST_ERROR)?
+            .as_deref()
+            .is_some_and(looks_like_push_error)
+    {
         tx.execute("DELETE FROM settings WHERE key=?1", [SETTING_LAST_ERROR])?;
     }
     save(&tx, SETTING, &serde_json::to_string(&stored)?)?;
@@ -164,10 +185,32 @@ fn persist_push(dir: &Path, error: Option<&str>) -> Result<()> {
 
 impl Stored {
     fn clear_failure(&mut self) {
-        self.tracking_at_failure = None;
+        self.snapshot_tags = None;
         self.history.last_push_error = None;
         self.history.consecutive_push_failures = 0;
     }
+}
+
+fn local_snapshot_tags(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let refs = git_backup::run_git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/tags/sm-v-*",
+        ],
+    )?;
+    Ok(parse_refs(&refs))
+}
+
+fn parse_refs(list: &str) -> BTreeMap<String, String> {
+    list.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let oid = fields.next()?;
+            Some((fields.next()?.to_owned(), oid.to_owned()))
+        })
+        .collect()
 }
 
 // Older releases saved failures from the entire automatic round under one
@@ -187,95 +230,185 @@ fn looks_like_push_error(msg: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+fn read(conn: &Connection, remote: &str, branch: &str) -> Result<(Stored, Option<String>)> {
+    let raw = setting(conn, SETTING)?;
+    let mut stored = load(raw.as_deref(), remote, branch)?;
+    let mut auto_error = setting(conn, SETTING_LAST_ERROR)?
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| sanitize(&v));
+    if raw.is_none()
+        && !remote.is_empty()
+        && auto_error.as_deref().is_some_and(looks_like_push_error)
+    {
+        stored.history.last_push_error = auto_error.take();
+        stored.history.consecutive_push_failures = 1;
+    }
+    Ok((stored, auto_error))
+}
+
 pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
-    let Some(mut conn) = connection(dir)? else {
+    let Some(mut conn) = connection(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)? else {
         return Ok(());
     };
-    let (history, auto_error, waiting) = read(
-        &mut conn,
-        dir,
+    let branch = status.branch.as_deref().unwrap_or_default();
+    let tx = conn.transaction()?;
+    let (stored, auto_error) = read(
+        &tx,
         status.remote_url.as_deref().unwrap_or_default(),
-        status.branch.as_deref().unwrap_or_default(),
-        status.upstream_health == "no_upstream",
-        false,
+        branch,
     )?;
-    if history.last_push_error.is_some() && status.remote_url.is_some() {
+    tx.commit()?;
+    let failed = stored.history.last_push_error.is_some();
+    if failed || status.upstream_health == "no_upstream" {
+        status.commits_waiting = commits_waiting(dir, branch).unwrap_or(status.ahead);
+    }
+    if failed && matches!(status.upstream_health.as_str(), "healthy" | "no_upstream") {
         status.upstream_health = "push_failed".into();
     }
-    status.commits_waiting = waiting.unwrap_or(status.ahead);
-    status.push_history = history;
+    status.push_history = stored.history;
     status.last_auto_error = auto_error;
     Ok(())
 }
 
 pub(super) fn after_fetch(dir: &Path, branch: &str) -> Result<()> {
-    let Some(mut conn) = connection(dir)? else {
+    let Some(mut conn) = connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
         return Ok(());
     };
-    let Some(remote) = super::git_backup::raw_remote_url(dir) else {
+    let Some(remote) = git_backup::raw_remote_url(dir).map(|url| sanitize(&url)) else {
         return Ok(());
     };
-    read(&mut conn, dir, &sanitize(&remote), branch, false, true)?;
-    Ok(())
+    let tx = conn.transaction()?;
+    let (observed, _) = read(&tx, &remote, branch)?;
+    tx.commit()?;
+    if observed.history.last_push_error.is_none()
+        || !confirmed_at_destination(dir, branch, &observed).unwrap_or(false)
+    {
+        return Ok(());
+    }
+
+    // The network check ran without a SQLite write lock. A concurrent push
+    // may have recorded a newer failure while the remote was answering.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (mut current, auto_error) = read(&tx, &remote, branch)?;
+    if current == observed {
+        if auto_error.is_none() || auto_error == current.history.last_push_error {
+            tx.execute("DELETE FROM settings WHERE key=?1", [SETTING_LAST_ERROR])?;
+        }
+        current.clear_failure();
+        save(&tx, SETTING, &serde_json::to_string(&current)?)?;
+    }
+    Ok(tx.commit()?)
 }
 
-fn read(
-    conn: &mut Connection,
-    dir: &Path,
-    remote: &str,
-    branch: &str,
-    no_upstream: bool,
-    fetched: bool,
-) -> Result<(PushHistory, Option<String>, Option<u32>)> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let raw = setting(&tx, SETTING)?;
-    let legacy = setting(&tx, SETTING_LAST_ERROR)?;
-    let mut auto_error = legacy
-        .as_deref()
-        .filter(|v| !v.trim().is_empty())
-        .map(sanitize);
-    let mut stored = load(raw.as_deref(), remote, branch)?;
-    let had_history = stored.history != PushHistory::default();
-    if raw.is_none() && !remote.is_empty() {
-        if let Some(msg) = auto_error.as_ref().filter(|msg| looks_like_push_error(msg)) {
-            stored.history.last_push_error = Some(msg.clone());
-            stored.history.consecutive_push_failures = 1;
-            auto_error = None;
-        }
+fn confirmed_at_destination(dir: &Path, branch: &str, stored: &Stored) -> Result<bool> {
+    let repo = git2::Repository::open(dir)?;
+    let head = repo.head()?;
+    let branch_ref = format!("refs/heads/{branch}");
+    if head.name() != Some(branch_ref.as_str()) {
+        return Ok(false);
     }
-    let mut waiting = None;
-    if !remote.is_empty() && (stored.history.last_push_error.is_some() || no_upstream) {
-        if let Some(refs) = tracking(dir, branch, fetched) {
-            waiting = refs.waiting;
-            if stored.history.last_push_error.is_some()
-                && refs.waiting == Some(0)
-                && refs.tip.is_some()
-                && (fetched || refs.tip != stored.tracking_at_failure)
-            {
-                if auto_error == stored.history.last_push_error {
-                    auto_error = None;
-                }
-                stored.clear_failure();
+    let head = head.peel_to_commit()?.id();
+    let tags = match &stored.snapshot_tags {
+        Some(tags) => tags.clone(),
+        None => local_snapshot_tags(dir)?, // Pre-upgrade failures have no saved tag list.
+    };
+    let urls = git_backup::run_git(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+    let check_origin_branch =
+        uses_git2_for_push(dir, &urls) || pushes_current_branch_to_origin(dir, branch)?;
+    // For triangular workflows or custom refspecs, let git report the
+    // actual destination of the branch, independently of origin's tags.
+    if !check_origin_branch && !default_push_is_current(dir, &branch_ref)? {
+        return Ok(false);
+    }
+    for url in urls.lines() {
+        let refs = advertised_backup_refs(dir, url, &branch_ref)?;
+        if tags.iter().any(|(name, oid)| refs.get(name) != Some(oid)) {
+            return Ok(false);
+        }
+        if check_origin_branch {
+            let Some(tip) = refs.get(&branch_ref) else {
+                return Ok(false);
+            };
+            let tip = git2::Oid::from_str(tip)?;
+            if head != tip && !repo.graph_descendant_of(tip, head).unwrap_or(false) {
+                return Ok(false);
             }
         }
     }
-    if auto_error.as_deref().unwrap_or_default() != legacy.as_deref().unwrap_or_default() {
-        save(
-            &tx,
-            SETTING_LAST_ERROR,
-            auto_error.as_deref().unwrap_or_default(),
-        )?;
-    }
-    // Leave a different remote's history in place until this one has a push
-    // of its own. Read-only status checks should ordinarily write nothing.
-    if had_history || stored.history != PushHistory::default() {
-        let updated = serde_json::to_string(&stored)?;
-        if Some(updated.as_str()) != raw.as_deref() {
-            save(&tx, SETTING, &updated)?;
+    let current = repo.head()?;
+    Ok(!urls.is_empty()
+        && current.name() == Some(branch_ref.as_str())
+        && current.target() == Some(head))
+}
+
+// The libgit2 push uses the named origin. Let system git honor split or
+// multiple destinations and any pushInsteadOf rewrites in those setups.
+pub(super) fn uses_git2_for_push(dir: &Path, urls: &str) -> bool {
+    urls.lines().count() == 1
+        && super::git2_engine::applies_to(urls)
+        && git_backup::raw_remote_url(dir).as_deref() == Some(urls)
+}
+
+pub(super) fn pushes_current_branch_to_origin(dir: &Path, branch: &str) -> Result<bool> {
+    // Only use origin's advertisement as branch evidence when the configured
+    // system push uses origin and its same-named branch (including first push).
+    let repo = git2::Repository::open(dir)?;
+    let config = repo.config()?.snapshot()?;
+    let value = |key: &str| config.get_string(key).ok();
+    let remote = value(&format!("branch.{branch}.pushRemote"))
+        .or_else(|| value("remote.pushDefault"))
+        .or_else(|| value(&format!("branch.{branch}.remote")));
+    let merge = value(&format!("branch.{branch}.merge"));
+    Ok(remote.as_deref().unwrap_or("origin") == "origin"
+        && value("remote.origin.push").is_none()
+        && matches!(
+            value("push.default").as_deref(),
+            None | Some("simple" | "current" | "upstream")
+        )
+        && merge.is_none_or(|r| r == format!("refs/heads/{branch}")))
+}
+
+fn default_push_is_current(dir: &Path, branch_ref: &str) -> Result<bool> {
+    let output = git_backup::run_git(dir, &["push", "--dry-run", "--porcelain", "--no-verify"])?;
+    let mut confirmed = false;
+    for line in output.lines() {
+        if line.starts_with("To ") {
+            confirmed = false;
+        } else if let Some(refs) = line.strip_prefix("=\t").and_then(|l| l.split('\t').next()) {
+            confirmed |= refs
+                .split_once(':')
+                .is_some_and(|(src, _)| src == branch_ref);
+        } else if line == "Done" && !confirmed {
+            return Ok(false);
         }
     }
-    tx.commit()?;
-    Ok((stored.history, auto_error, waiting))
+    Ok(confirmed)
+}
+
+fn advertised_backup_refs(
+    dir: &Path,
+    url: &str,
+    branch_ref: &str,
+) -> Result<BTreeMap<String, String>> {
+    if super::git2_engine::applies_to(url) {
+        return Ok(super::git2_engine::ls_remote_oids(url)?
+            .into_iter()
+            .collect());
+    }
+    let env = super::git_credentials::credential_env_for_url(url);
+    let refs = git_backup::run_git_env(
+        dir,
+        &[
+            "ls-remote",
+            "--refs",
+            "--",
+            url,
+            branch_ref,
+            "refs/tags/sm-v-*",
+        ],
+        &env,
+    )?;
+    Ok(parse_refs(&refs))
 }
 
 #[cfg(test)]
@@ -313,6 +446,8 @@ mod tests {
         // Seed the exact bytes a pre-upgrade installation could contain.
         let legacy = "failed to push to ssh://old:secret@git.test/repo";
         save(&store.conn.lock().unwrap(), SETTING_LAST_ERROR, legacy).unwrap();
+        drop(store);
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
         let status = git_backup::get_status(&dir).unwrap();
         assert_eq!(status.upstream_health, "push_failed");
         assert_eq!(status.ahead, 0, "legacy count still requires an upstream");

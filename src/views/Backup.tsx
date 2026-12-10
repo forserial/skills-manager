@@ -287,7 +287,7 @@ export function Backup() {
   const statusMeta = useMemo(() => {
     // A failed backup stays visible (with a plain-language reason and a retry
     // action) instead of vanishing with the toast — §3.4 three-state language.
-    if (backupError) {
+    if (backupError && mode !== "needs_fix") {
       return {
         icon: XCircle,
         title: t("backup.status.failed"),

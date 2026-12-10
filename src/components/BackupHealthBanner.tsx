@@ -42,7 +42,7 @@ export function BackupHealthBanner() {
     };
   }, []);
 
-  if (status?.upstream_health !== "push_failed") return null;
+  if (!status || (!status.last_push_error && status.upstream_health !== "push_failed")) return null;
   return (
     <StatusBanner
       compact

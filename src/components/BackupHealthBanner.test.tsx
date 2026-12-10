@@ -3,15 +3,19 @@ import { act } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { Layout } from "./Layout";
+import { Backup } from "../views/Backup";
 import { cleanup, mount } from "../test-utils/mount";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
-vi.mock("../context/AppContext", () => ({ useApp: () => ({}) }));
+vi.mock("../context/AppContext", () => ({ useApp: () => ({ managedSkills: [] }) }));
 vi.mock("./Sidebar", () => ({ Sidebar: () => null }));
 vi.mock("./CommandPalette", () => ({ CommandPalette: () => null }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock("react-i18next", () => {
+  const t = (key: string) => key;
+  return { useTranslation: () => ({ t }) };
+});
 afterEach(cleanup);
 
 it("shows the push failure on Settings, opens Backup and clears after recovery", async () => {
@@ -34,4 +38,28 @@ it("shows the push failure on Settings, opens Backup and clears after recovery",
   invoke.mockResolvedValue({ upstream_health: "healthy", commits_waiting: 0 });
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(node.textContent).not.toContain("backup.pushFailure.title");
+});
+
+it.each(["detached", "unrelated_histories"])("keeps the recovery action for %s with a push error", async (topology) => {
+  invoke.mockReset();
+  invoke.mockImplementation(async (command: string) => {
+    if (command === "git_backup_status") {
+      return { is_repo: true, remote_url: "backup.git", upstream_health: topology, last_push_error: "push rejected" };
+    }
+    if (command === "git_backup_pending_conflicts" || command === "git_backup_list_versions") return [];
+    return null;
+  });
+  const node = mount(<MemoryRouter><Backup /></MemoryRouter>);
+  await act(async () => {});
+  expect(node.textContent).toContain("backup.status.needsFix");
+  const buttons = Array.from(node.querySelectorAll("button"));
+  expect(buttons.some(button => button.textContent === "backup.actions.retry")).toBe(false);
+  const repair = buttons.find(button => button.textContent === "settings.gitRecoveryTitle");
+  expect(repair).toBeDefined();
+  await act(async () => repair!.click());
+  expect(document.body.textContent).toContain("settings.gitRecoveryCardRecloneTitle");
+  expect(document.body.textContent).toContain(
+    topology === "detached" ? "settings.gitRecoverySubtitleDetached" : "settings.gitRecoverySubtitleUnrelated",
+  );
+  expect(invoke.mock.calls.some(([command]) => command === "git_backup_sync")).toBe(false);
 });

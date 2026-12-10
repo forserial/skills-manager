@@ -122,6 +122,7 @@ impl SkillStore {
 
         super::migrations::run_migrations(&conn)?;
         super::fork_schema::ensure_fork_schema(&conn)?;
+        super::backup_health::sanitize_legacy_setting(&conn)?;
 
         // Derive key file path from the database directory.
         let key_path = db_path

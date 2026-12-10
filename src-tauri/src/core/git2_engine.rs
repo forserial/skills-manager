@@ -181,6 +181,10 @@ pub fn push_refs(repo_dir: &Path, refspecs: &[String], url: &str) -> Result<()> 
 
 /// List remote ref names (heads and tags) for `url` without a local repo.
 pub fn ls_remote_refs(url: &str) -> Result<Vec<String>> {
+    Ok(ls_remote_oids(url)?.into_iter().map(|(name, _)| name).collect())
+}
+
+pub(super) fn ls_remote_oids(url: &str) -> Result<Vec<(String, String)>> {
     let mut remote =
         git2::Remote::create_detached(url).context("Failed to create detached remote")?;
     let connection = remote
@@ -194,7 +198,7 @@ pub fn ls_remote_refs(url: &str) -> Result<Vec<String>> {
         .list()
         .map_err(|e| normalize_err(e, "ls-remote"))?
         .iter()
-        .map(|head| head.name().to_string())
+        .map(|head| (head.name().to_string(), head.oid().to_string()))
         .collect();
     Ok(names)
 }

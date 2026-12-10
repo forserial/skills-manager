@@ -223,7 +223,8 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
 
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
 
-    let porcelain = run_git(skills_dir, &["status", "--porcelain"]).unwrap_or_default();
+    let porcelain = run_git(skills_dir, &["--no-optional-locks", "status", "--porcelain"])
+        .unwrap_or_default();
     let has_changes = !porcelain.is_empty();
     let changed_skill_count = count_changed_top_dirs(&porcelain);
 
@@ -610,77 +611,52 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
         .unwrap_or_else(|_| "main".to_string());
     log::info!("git push: starting on branch {branch}");
 
-    if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
-        return push_via_git2(skills_dir, &branch, &url);
+    let push_urls = run_git(skills_dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+    if backup_health::uses_git2_for_push(skills_dir, &push_urls) {
+        return push_via_git2(skills_dir, &branch, &push_urls);
     }
 
-    let env = remote_credential_env(skills_dir);
+    let origin_env = if push_urls.lines().count() == 1 {
+        git_credentials::credential_env_for_url(&push_urls)
+    } else {
+        Vec::new()
+    };
+    let branch_env = if origin_env.is_empty()
+        || backup_health::pushes_current_branch_to_origin(skills_dir, &branch).unwrap_or(false)
+    {
+        origin_env.as_slice()
+    } else {
+        &[]
+    };
 
     // Push branch first; if no upstream, set it. (reviewer point 3: only
     // retry with `-u` when no upstream is configured — an auth/network
     // failure with an existing upstream must surface, not re-push.)
-    let result = run_git_env(skills_dir, &["push"], &env);
+    let result = run_git_env(skills_dir, &["push"], branch_env);
     if result.is_err() {
         if run_git(skills_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() {
             log::info!("git push: no upstream tracking, retrying with -u origin {branch}");
-            run_git_env_checked(skills_dir, &["push", "-u", "origin", &branch], &env)?;
+            run_git_env_checked(skills_dir, &["push", "-u", "origin", &branch], &origin_env)?;
         } else {
             result?;
         }
     }
 
-    // Snapshot tags are lightweight (by design), so `--follow-tags` will not include them.
-    // Push only missing snapshot tags in a single network round-trip.
-    let local_snapshot_tags: Vec<String> = run_git(skills_dir, &["tag", "--list", "sm-v-*"])?
-        .lines()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_string())
-        .collect();
-
-    if !local_snapshot_tags.is_empty() {
-        let remote_snapshot_tags_raw = run_git_env(
+    // An identical tag is a no-op. A different object under the same name
+    // must be reported as a rejection. Git applies this to every push URL.
+    if !run_git(skills_dir, &["tag", "--list", "sm-v-*"])?.is_empty() {
+        run_git_env_checked(
             skills_dir,
-            &["ls-remote", "--tags", "--refs", "origin", "sm-v-*"],
-            &env,
-        )
-        .unwrap_or_default();
-
-        let remote_snapshot_tags: std::collections::HashSet<String> = remote_snapshot_tags_raw
-            .lines()
-            .filter_map(|line| line.split_whitespace().nth(1))
-            .filter_map(|ref_name| ref_name.strip_prefix("refs/tags/"))
-            .map(|tag| tag.to_string())
-            .collect();
-        let missing_tag_refs: Vec<String> = local_snapshot_tags
-            .into_iter()
-            .filter(|tag| !remote_snapshot_tags.contains(tag))
-            .map(|tag| format!("refs/tags/{tag}"))
-            .collect();
-
-        if !missing_tag_refs.is_empty() {
-            let pushed = missing_tag_refs.len();
-            let mut owned: Vec<String> =
-                vec!["push".to_string(), "origin".to_string()];
-            owned.extend(missing_tag_refs);
-            let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-            if let Err(e) = run_git_env(skills_dir, &refs, &env) {
-                let redacted = redact_urls_in_text(&e.to_string());
-                log::warn!("git push: snapshot tag push failed: {redacted}");
-                anyhow::bail!("git command failed: {}", redacted);
-            }
-            log::info!("git push: pushed {pushed} snapshot tag(s)");
-        }
+            &["push", "origin", "refs/tags/sm-v-*:refs/tags/sm-v-*"],
+            &origin_env,
+        )?;
     }
 
     log::info!("git push: done");
     Ok(())
 }
 
-/// git2-engine variant of `push_unlocked`: branch first, then any snapshot
-/// tags the remote is missing. Mirrors the system-git path's semantics,
-/// including treating a failed remote-tag listing as "push all tags"
-/// (re-pushing an existing identical tag is a no-op).
+/// git2-engine variant of `push_unlocked`: branch first, then snapshot tags.
 fn push_via_git2(skills_dir: &Path, branch: &str, url: &str) -> Result<()> {
     git2_engine::push_refs(
         skills_dir,
@@ -699,33 +675,12 @@ fn push_via_git2(skills_dir: &Path, branch: &str, url: &str) -> Result<()> {
         ],
     );
 
-    let local_snapshot_tags: Vec<String> = run_git(skills_dir, &["tag", "--list", "sm-v-*"])?
-        .lines()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_string())
+    let tags = run_git(skills_dir, &["tag", "--list", "sm-v-*"])?;
+    let refspecs: Vec<_> = tags.lines()
+        .map(|tag| format!("refs/tags/{tag}:refs/tags/{tag}"))
         .collect();
-
-    if !local_snapshot_tags.is_empty() {
-        let remote_snapshot_tags: std::collections::HashSet<String> =
-            git2_engine::ls_remote_refs(url)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|r| r.strip_prefix("refs/tags/").map(|t| t.to_string()))
-                .filter(|t| t.starts_with("sm-v-"))
-                .collect();
-
-        let missing_tag_refs: Vec<String> = local_snapshot_tags
-            .into_iter()
-            .filter(|tag| !remote_snapshot_tags.contains(tag))
-            .map(|tag| format!("refs/tags/{tag}:refs/tags/{tag}"))
-            .collect();
-
-        if !missing_tag_refs.is_empty() {
-            let pushed = missing_tag_refs.len();
-            git2_engine::push_refs(skills_dir, &missing_tag_refs, url)?;
-            log::info!("git push (git2): pushed {pushed} snapshot tag(s)");
-        }
+    if !refspecs.is_empty() {
+        git2_engine::push_refs(skills_dir, &refspecs, url)?;
     }
 
     log::info!("git push (git2): done");
@@ -1874,11 +1829,11 @@ where
     f()
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     run_git_env(dir, args, &[])
 }
 
-fn run_git_env(dir: &Path, args: &[&str], envs: &[(String, String)]) -> Result<String> {
+pub(super) fn run_git_env(dir: &Path, args: &[&str], envs: &[(String, String)]) -> Result<String> {
     // Network commands run under a killable wait: without it a wedged
     // SSH/HTTPS session blocks forever, and every caller holding the
     // central-repo lock wedges with it (the "repository is busy" storm).
