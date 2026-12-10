@@ -562,6 +562,19 @@ pub fn db_path() -> PathBuf {
     base_dir().join(DB_FILE_NAME)
 }
 
+/// A CLI-selected external skills root has a separate state directory.
+/// A standard library keeps its database beside the skills directory.
+pub(super) fn backup_settings_path(skills: &Path) -> Option<PathBuf> {
+    let external = SKILLS_DIR_OVERRIDE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if let Some(external) = external.as_deref() {
+        return (external == skills).then(db_path);
+    }
+    if skills.file_name()? != "skills" {
+        return None;
+    }
+    Some(skills.parent()?.join("skills-manager.db"))
+}
+
 pub fn set_base_dir_override(path: Option<String>) -> Result<PathBuf> {
     let mut config = load_config();
 

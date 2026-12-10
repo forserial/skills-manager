@@ -1,3 +1,4 @@
+import { BACKUP_PUSH_FINISHED, publishBackupStatus } from "./backupStatusEvents";
 import { invoke } from "@tauri-apps/api/core";
 import type { PinState } from "./pinningApi";
 import type { MergeReport } from "./mergeApi";
@@ -584,6 +585,7 @@ export const logStartupEvent = (label: string, elapsedMs: number) =>
 
 export type GitUpstreamHealth =
   | "healthy"
+  | "push_failed"
   | "no_remote"
   | "no_upstream"
   | "unrelated_histories"
@@ -602,6 +604,12 @@ export interface GitBackupStatus {
   current_snapshot_tag: string | null;
   restored_from_tag: string | null;
   upstream_health: GitUpstreamHealth;
+  commits_waiting: number | null;
+  last_push_success_at: string | null;
+  last_push_failure_at: string | null;
+  consecutive_push_failures: number;
+  last_push_error: string | null;
+  last_auto_error: string | null;
 }
 
 export interface GitBackupVersion {
@@ -621,8 +629,19 @@ export interface GitBackupSizeReport {
   repo_warn_bytes: number;
 }
 
-export const gitBackupStatus = () =>
-  invoke<GitBackupStatus>("git_backup_status");
+let latestBackupRead = 0;
+export async function gitBackupStatus() {
+  const read = ++latestBackupRead;
+  const status = await invoke<GitBackupStatus>("git_backup_status");
+  if (read === latestBackupRead) {
+    publishBackupStatus(status);
+  }
+  return status;
+}
+
+function notifyPushFinished() {
+  window.dispatchEvent(new Event(BACKUP_PUSH_FINISHED));
+}
 
 export const gitBackupFetch = () => invoke<void>("git_backup_fetch");
 
@@ -691,7 +710,7 @@ export const gitBackupRemoveRemote = () =>
 export const gitBackupCommit = (message: string) =>
   invoke<void>("git_backup_commit", { message });
 
-export const gitBackupPush = () => invoke<void>("git_backup_push");
+export const gitBackupPush = () => invoke<void>("git_backup_push").finally(notifyPushFinished);
 
 export interface MergeUpdatedSkill {
   skill_id: string;
@@ -726,7 +745,7 @@ export interface SyncOutcome {
 }
 
 export const gitBackupSync = (message: string) =>
-  invoke<SyncOutcome>("git_backup_sync", { message });
+  invoke<SyncOutcome>("git_backup_sync", { message }).finally(notifyPushFinished);
 
 /** One "needs attention" sync conflict (merge-engine design §4). */
 export interface PendingConflict {

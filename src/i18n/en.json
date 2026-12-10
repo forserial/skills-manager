@@ -93,6 +93,16 @@
     "errorGeneric": "Could not set this up."
   },
   "backup": {
+    "pushFailure": {
+      "title": "Backup push failed",
+      "waiting_one": "{{count}} commit is waiting to reach the backup remote.",
+      "waiting_other": "{{count}} commits are waiting to reach the backup remote.",
+      "waitingUnknown": "The number of commits waiting to reach the backup remote is unknown.",
+      "open": "Open Backup",
+      "history": "Consecutive failed pushes: {{count}}",
+      "lastSuccess": "Last successful push: {{time}}",
+      "lastFailure": "Last failed push: {{time}}"
+    },
     "title": "Backup",
     "subtitle": "Connect once, then back up or restore your skill library from one place.",
     "status": {

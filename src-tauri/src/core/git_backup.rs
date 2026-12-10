@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::backup_commit::{self, CommitOutcome};
+use super::backup_health::{self, sanitize as redact_urls_in_text, PushHistory};
 use super::git2_engine;
 use super::git_command::git_command;
 use super::git_credentials;
@@ -60,8 +61,13 @@ pub struct GitBackupStatus {
     /// Snapshot tag restored most recently (when HEAD is a restore commit)
     pub restored_from_tag: Option<String>,
     /// Health of the relationship to the configured remote.
-    /// One of: "healthy", "no_remote", "no_upstream", "unrelated_histories", "detached".
+    /// Includes "push_failed" while the last push is unresolved.
     pub upstream_health: String,
+    /// Local commit count relative to the backup destination, when its tracking ref is known.
+    pub commits_waiting: Option<u32>,
+    #[serde(flatten)]
+    pub push_history: PushHistory,
+    pub last_auto_error: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -163,13 +169,16 @@ pub fn fetch_remote(skills_dir: &Path) -> Result<()> {
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_else(|_| "main".to_string());
     if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
-        if let Err(e) = git2_engine::fetch(skills_dir, Some(&branch), &url) {
-            log::warn!("git fetch (git2, best-effort): {e:#}");
+        match git2_engine::fetch(skills_dir, Some(&branch), &url) {
+            Ok(()) => backup_health::after_fetch(skills_dir, &branch)?,
+            Err(e) => log::warn!("git fetch (git2, best-effort): {e:#}"),
         }
         return Ok(());
     }
     let env = remote_credential_env(skills_dir);
-    let _ = run_git_env(skills_dir, &["fetch", "--quiet", "origin", &branch], &env);
+    if run_git_env(skills_dir, &["fetch", "--quiet", "origin", &branch], &env).is_ok() {
+        backup_health::after_fetch(skills_dir, &branch)?;
+    }
     Ok(())
 }
 
@@ -203,16 +212,22 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
             current_snapshot_tag: None,
             restored_from_tag: None,
             upstream_health: "no_remote".to_string(),
+            commits_waiting: None,
+            push_history: PushHistory::default(),
+            last_auto_error: None,
         });
     }
 
-    let remote_url = run_git(skills_dir, &["remote", "get-url", "origin"])
-        .ok()
-        .map(|url| redact_url(&url));
+    let fetch_url = raw_remote_url(skills_dir);
+    let remote_url = fetch_url.as_deref().map(redact_urls_in_text);
 
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
+    let commits_waiting = branch.as_deref()
+        .zip(fetch_url.as_deref())
+        .and_then(|(branch, url)| backup_health::commits_waiting(skills_dir, branch, url));
 
-    let porcelain = run_git(skills_dir, &["status", "--porcelain"]).unwrap_or_default();
+    let porcelain = run_git(skills_dir, &["--no-optional-locks", "status", "--porcelain"])
+        .unwrap_or_default();
     let has_changes = !porcelain.is_empty();
     let changed_skill_count = count_changed_top_dirs(&porcelain);
 
@@ -248,7 +263,7 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
 
     let upstream_health = detect_upstream_health(skills_dir, remote_url.is_some());
 
-    Ok(GitBackupStatus {
+    let mut status = GitBackupStatus {
         is_repo: true,
         remote_url,
         branch,
@@ -261,7 +276,12 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
         current_snapshot_tag,
         restored_from_tag,
         upstream_health,
-    })
+        commits_waiting,
+        push_history: PushHistory::default(),
+        last_auto_error: None,
+    };
+    backup_health::apply(skills_dir, &mut status)?;
+    Ok(status)
 }
 
 /// Detect how the local repo relates to the configured remote.
@@ -345,30 +365,23 @@ pub fn set_remote(skills_dir: &Path, url: &str) -> Result<()> {
 }
 
 pub(crate) fn set_remote_unlocked(skills_dir: &Path, url: &str) -> Result<()> {
-    ensure_repo(skills_dir)?;
+    set_remote_url_only(skills_dir, url)?;
+    let branch = current_branch(skills_dir);
 
-    let has_remote = run_git(skills_dir, &["remote", "get-url", "origin"]).is_ok();
-    if has_remote {
-        run_git_checked(skills_dir, &["remote", "set-url", "origin", url])?;
-    } else {
-        run_git_checked(skills_dir, &["remote", "add", "origin", url])?;
-    }
-
-    // Fetch remote to set up tracking
-    if git2_engine::applies_to(url) {
-        if let Err(e) = git2_engine::fetch(skills_dir, None, url) {
-            log::warn!("git set_remote: initial fetch failed (continuing): {e:#}");
-        }
+    let fetch = if git2_engine::applies_to(url) {
+        git2_engine::fetch(skills_dir, None, url)
     } else {
         let env = remote_credential_env(skills_dir);
-        if let Err(e) = run_git_env(skills_dir, &["fetch", "origin"], &env) {
-            log::warn!("git set_remote: initial fetch failed (continuing): {e}");
-        }
+        run_git_env_checked(skills_dir, &["fetch", "origin"], &env)
+    };
+    if let Err(e) = fetch {
+        log::warn!("git set_remote: initial fetch failed (continuing): {e:#}");
+    } else if let Some(destination) = raw_remote_url(skills_dir) {
+        // A full fetch may leave a stale tracking ref when the new remote is empty.
+        let _ = backup_health::refresh_branch_evidence(skills_dir, &destination, &branch);
     }
 
     // Set upstream tracking if branch exists on remote
-    let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .unwrap_or_else(|_| "main".to_string());
     let _ = run_git(
         skills_dir,
         &[
@@ -393,7 +406,12 @@ pub(crate) fn set_remote_unlocked(skills_dir: &Path, url: &str) -> Result<()> {
 /// Used by credential migration, which controls the verify step separately.
 pub(crate) fn set_remote_url_only(skills_dir: &Path, url: &str) -> Result<()> {
     ensure_repo(skills_dir)?;
-    if run_git(skills_dir, &["remote", "get-url", "origin"]).is_ok() {
+    let previous = raw_remote_url(skills_dir);
+    if previous.as_deref() != Some(url) {
+        // Invalidate before publishing the URL, even if setup stops before fetch.
+        backup_health::forget_branch_evidence(skills_dir)?;
+    }
+    if previous.is_some() {
         run_git_checked(skills_dir, &["remote", "set-url", "origin", url])
     } else {
         run_git_checked(skills_dir, &["remote", "add", "origin", url])
@@ -584,89 +602,90 @@ pub fn push(skills_dir: &Path) -> Result<()> {
 }
 
 pub(crate) fn push_unlocked(skills_dir: &Path) -> Result<()> {
+    backup_health::record_push(skills_dir, push_branch_and_tags(skills_dir))
+}
+
+fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
     ensure_repo(skills_dir)?;
 
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_else(|_| "main".to_string());
     log::info!("git push: starting on branch {branch}");
 
-    if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
-        return push_via_git2(skills_dir, &branch, &url);
+    let push_urls = run_git(skills_dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+    let pushes_to_origin = backup_health::pushes_current_branch_to_origin(skills_dir, &branch);
+    if pushes_to_origin && backup_health::uses_git2_for_push(skills_dir, &push_urls) {
+        return push_via_git2(skills_dir, &branch, &push_urls);
     }
 
-    let env = remote_credential_env(skills_dir);
+    let origin_env = if push_urls.lines().count() == 1 {
+        git_credentials::credential_env_for_url(&push_urls)
+    } else {
+        Vec::new()
+    };
+    let branch_env = if origin_env.is_empty() || pushes_to_origin
+        || backup_health::default_push_remote_is_origin(skills_dir, &branch)
+    {
+        origin_env.as_slice()
+    } else {
+        &[]
+    };
 
     // Push branch first; if no upstream, set it. (reviewer point 3: only
     // retry with `-u` when no upstream is configured — an auth/network
     // failure with an existing upstream must surface, not re-push.)
-    let result = run_git_env(skills_dir, &["push"], &env);
-    if result.is_err() {
-        if run_git(skills_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() {
+    let result = run_git_env(skills_dir, &["push", "--porcelain"], branch_env);
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(original)
+            if run_git(skills_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() =>
+        {
             log::info!("git push: no upstream tracking, retrying with -u origin {branch}");
-            run_git_env_checked(skills_dir, &["push", "-u", "origin", &branch], &env)?;
-        } else {
-            result?;
+            let first_push = run_git_env(
+                skills_dir,
+                &["push", "--porcelain", "-u", "origin", &branch],
+                &origin_env,
+            )?;
+            // Establishing tracking sends just this branch. Any additional
+            // configured mappings from the original push still need proof.
+            if !pushes_to_origin
+                && !backup_health::default_push_is_current(skills_dir, &branch, &push_urls).unwrap_or(false)
+            {
+                return Err(original);
+            }
+            first_push
         }
+        Err(error) => return Err(error),
+    };
+    if !backup_health::push_included_branch(&receipt, &branch) {
+        anyhow::bail!("Backup push did not confirm branch {branch} at every push destination");
+    }
+    if pushes_to_origin {
+        backup_health::after_branch_push(skills_dir, &push_urls, &branch);
     }
 
-    // Snapshot tags are lightweight (by design), so `--follow-tags` will not include them.
-    // Push only missing snapshot tags in a single network round-trip.
-    let local_snapshot_tags: Vec<String> = run_git(skills_dir, &["tag", "--list", "sm-v-*"])?
-        .lines()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_string())
-        .collect();
-
-    if !local_snapshot_tags.is_empty() {
-        let remote_snapshot_tags_raw = run_git_env(
+    // An identical tag is a no-op. A different object under the same name
+    // must be reported as a rejection. Git applies this to every push URL.
+    if !run_git(skills_dir, &["tag", "--list", "sm-v-*"])?.is_empty() {
+        run_git_env_checked(
             skills_dir,
-            &["ls-remote", "--tags", "--refs", "origin", "sm-v-*"],
-            &env,
-        )
-        .unwrap_or_default();
-
-        let remote_snapshot_tags: std::collections::HashSet<String> = remote_snapshot_tags_raw
-            .lines()
-            .filter_map(|line| line.split_whitespace().nth(1))
-            .filter_map(|ref_name| ref_name.strip_prefix("refs/tags/"))
-            .map(|tag| tag.to_string())
-            .collect();
-        let missing_tag_refs: Vec<String> = local_snapshot_tags
-            .into_iter()
-            .filter(|tag| !remote_snapshot_tags.contains(tag))
-            .map(|tag| format!("refs/tags/{tag}"))
-            .collect();
-
-        if !missing_tag_refs.is_empty() {
-            let pushed = missing_tag_refs.len();
-            let mut owned: Vec<String> =
-                vec!["push".to_string(), "origin".to_string()];
-            owned.extend(missing_tag_refs);
-            let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-            if let Err(e) = run_git_env(skills_dir, &refs, &env) {
-                let redacted = redact_urls_in_text(&e.to_string());
-                log::warn!("git push: snapshot tag push failed: {redacted}");
-                anyhow::bail!("git command failed: {}", redacted);
-            }
-            log::info!("git push: pushed {pushed} snapshot tag(s)");
-        }
+            &["push", "origin", "refs/tags/sm-v-*:refs/tags/sm-v-*"],
+            &origin_env,
+        )?;
     }
 
     log::info!("git push: done");
     Ok(())
 }
 
-/// git2-engine variant of `push_unlocked`: branch first, then any snapshot
-/// tags the remote is missing. Mirrors the system-git path's semantics,
-/// including treating a failed remote-tag listing as "push all tags"
-/// (re-pushing an existing identical tag is a no-op).
-fn push_via_git2(skills_dir: &Path, branch: &str, url: &str) -> Result<()> {
+/// git2-engine variant of `push_unlocked`: branch first, then snapshot tags.
+pub(super) fn push_via_git2(skills_dir: &Path, branch: &str, url: &str) -> Result<()> {
     git2_engine::push_refs(
         skills_dir,
         &[format!("refs/heads/{branch}:refs/heads/{branch}")],
         url,
     )?;
+    backup_health::after_branch_push(skills_dir, url, branch);
     // Idempotent; makes ahead/behind and upstream-health work after the
     // first push, mirroring `push -u`.
     let _ = run_git(
@@ -679,33 +698,12 @@ fn push_via_git2(skills_dir: &Path, branch: &str, url: &str) -> Result<()> {
         ],
     );
 
-    let local_snapshot_tags: Vec<String> = run_git(skills_dir, &["tag", "--list", "sm-v-*"])?
-        .lines()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_string())
+    let tags = run_git(skills_dir, &["tag", "--list", "sm-v-*"])?;
+    let refspecs: Vec<_> = tags.lines()
+        .map(|tag| format!("refs/tags/{tag}:refs/tags/{tag}"))
         .collect();
-
-    if !local_snapshot_tags.is_empty() {
-        let remote_snapshot_tags: std::collections::HashSet<String> =
-            git2_engine::ls_remote_refs(url)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|r| r.strip_prefix("refs/tags/").map(|t| t.to_string()))
-                .filter(|t| t.starts_with("sm-v-"))
-                .collect();
-
-        let missing_tag_refs: Vec<String> = local_snapshot_tags
-            .into_iter()
-            .filter(|tag| !remote_snapshot_tags.contains(tag))
-            .map(|tag| format!("refs/tags/{tag}:refs/tags/{tag}"))
-            .collect();
-
-        if !missing_tag_refs.is_empty() {
-            let pushed = missing_tag_refs.len();
-            git2_engine::push_refs(skills_dir, &missing_tag_refs, url)?;
-            log::info!("git push (git2): pushed {pushed} snapshot tag(s)");
-        }
+    if !refspecs.is_empty() {
+        git2_engine::push_refs(skills_dir, &refspecs, url)?;
     }
 
     log::info!("git push (git2): done");
@@ -742,7 +740,8 @@ pub(crate) fn fetch_branch(skills_dir: &Path, branch: &str) -> Result<()> {
     } else {
         let env = remote_credential_env(skills_dir);
         run_git_env_checked(skills_dir, &["fetch", "origin", branch], &env)
-    }
+    }?;
+    backup_health::after_fetch(skills_dir, branch)
 }
 
 /// Line-level merge of the already-fetched remote branch via system git —
@@ -1121,7 +1120,7 @@ pub(crate) fn clone_into_unlocked(
 
     log::info!(
         "git clone: cloning {} (existing_local_content={has_existing})",
-        redact_url(url)
+        redact_urls_in_text(url)
     );
 
     // Clone
@@ -1853,11 +1852,11 @@ where
     f()
 }
 
-fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(super) fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
     run_git_env(dir, args, &[])
 }
 
-fn run_git_env(dir: &Path, args: &[&str], envs: &[(String, String)]) -> Result<String> {
+pub(super) fn run_git_env(dir: &Path, args: &[&str], envs: &[(String, String)]) -> Result<String> {
     // Network commands run under a killable wait: without it a wedged
     // SSH/HTTPS session blocks forever, and every caller holding the
     // central-repo lock wedges with it (the "repository is busy" storm).
@@ -1923,6 +1922,10 @@ fn run_git_env_killable_with_timeout(
     // test.
     let mut cmd = git_command();
     cmd.arg("-C").arg(dir);
+    let push_report = args.first() == Some(&"push") && args.contains(&"--porcelain");
+    if push_report {
+        cmd.env("LC_ALL", "C");
+    }
     for arg in network_runner_global_args() {
         cmd.arg(arg);
     }
@@ -1961,11 +1964,20 @@ fn run_git_env_killable_with_timeout(
                 anyhow::bail!("Failed to wait for git: {e:#}");
             }
             Ok(Some(status)) => {
-                let output = std::process::Output {
+                let mut output = std::process::Output {
                     status,
                     stdout: stdout_thread.join().unwrap_or_default(),
                     stderr: stderr_thread.join().unwrap_or_default().into_bytes(),
                 };
+                // Porcelain moves ref rejection reasons to stdout. Keep them
+                // in the same sanitized error used by CLI and desktop recovery.
+                if push_report && !output.status.success() {
+                    let report = String::from_utf8_lossy(&output.stdout);
+                    for row in report.lines().filter(|row| row.starts_with("!\t")) {
+                        output.stderr.push(b'\n');
+                        output.stderr.extend_from_slice(row.as_bytes());
+                    }
+                }
                 return check_git_output(&output);
             }
             Ok(None) => {
@@ -2093,41 +2105,6 @@ fn copy_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst).map(|_| ())
 }
 
-fn redact_urls_in_text(text: &str) -> String {
-    text.split_whitespace()
-        .map(redact_url)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Mask credentials embedded in a URL's userinfo (the `user:token@` before the
-/// host). Note: this only covers the userinfo form, not credentials passed as
-/// query parameters (e.g. `?token=…`); our remote URLs never use that form.
-fn redact_url(url: &str) -> String {
-    let Some(scheme_pos) = url.find("://") else {
-        return url.to_string();
-    };
-    let auth_start = scheme_pos + 3;
-    let rest = &url[auth_start..];
-
-    let end_auth = rest
-        .find(['/', '?', '#'])
-        .map(|idx| auth_start + idx)
-        .unwrap_or(url.len());
-    let auth_part = &url[auth_start..end_auth];
-
-    if let Some(at_rel) = auth_part.find('@') {
-        let at_pos = auth_start + at_rel;
-        let mut masked = String::with_capacity(url.len());
-        masked.push_str(&url[..auth_start]);
-        masked.push_str("***@");
-        masked.push_str(&url[at_pos + 1..]);
-        masked
-    } else {
-        url.to_string()
-    }
-}
-
 fn parse_restored_from_tag_message(message: &str) -> Option<String> {
     let prefix = "restore: switch skills library to ";
     let tag = message.strip_prefix(prefix)?.trim();
@@ -2148,36 +2125,36 @@ mod tests {
     #[test]
     fn redact_url_with_credentials() {
         assert_eq!(
-            redact_url("https://user:token@github.com/acme/repo.git"),
-            "https://***@github.com/acme/repo.git"
+            redact_urls_in_text("https://user:token@github.com/acme/repo.git"),
+            "https://github.com/acme/repo.git"
         );
     }
 
     #[test]
     fn redact_url_with_token_only() {
         assert_eq!(
-            redact_url("https://ghp_abc123@github.com/acme/repo.git"),
-            "https://***@github.com/acme/repo.git"
+            redact_urls_in_text("https://ghp_abc123@github.com/acme/repo.git"),
+            "https://github.com/acme/repo.git"
         );
     }
 
     #[test]
     fn redact_url_no_credentials_unchanged() {
         assert_eq!(
-            redact_url("https://github.com/acme/repo.git"),
+            redact_urls_in_text("https://github.com/acme/repo.git"),
             "https://github.com/acme/repo.git"
         );
     }
 
     #[test]
     fn redact_url_not_a_url_unchanged() {
-        assert_eq!(redact_url("just-a-string"), "just-a-string");
+        assert_eq!(redact_urls_in_text("just-a-string"), "just-a-string");
     }
 
     #[test]
     fn redact_url_ssh_no_scheme_unchanged() {
         assert_eq!(
-            redact_url("git@github.com:acme/repo.git"),
+            redact_urls_in_text("git@github.com:acme/repo.git"),
             "git@github.com:acme/repo.git"
         );
     }
@@ -2188,7 +2165,7 @@ mod tests {
     fn redact_urls_in_text_mixed_content() {
         let input = "failed to push to https://user:pass@github.com/repo.git (error)";
         let result = redact_urls_in_text(input);
-        assert!(result.contains("***@github.com/repo.git"));
+        assert!(result.contains("https://github.com/repo.git"));
         assert!(!result.contains("user:pass"));
     }
 

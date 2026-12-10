@@ -94,7 +94,7 @@ fn fetch_options(url: &str) -> git2::FetchOptions<'static> {
 /// Translate a libgit2 error into the marker vocabulary the frontend's git
 /// error mapping already understands.
 fn normalize_err(e: git2::Error, operation: &str) -> anyhow::Error {
-    let msg = e.message().to_string();
+    let msg = super::backup_health::sanitize(e.message());
     let lower = msg.to_ascii_lowercase();
     let marker = if e.code() == git2::ErrorCode::Auth
         || lower.contains("authentication")
@@ -172,7 +172,7 @@ pub fn push_refs(repo_dir: &Path, refspecs: &[String], url: &str) -> Result<()> 
         // Same vocabulary as system git so the UI routes to recovery.
         anyhow::bail!(
             "git2 push failed: non-fast-forward, failed to push some refs ({})",
-            rejected.join("; ")
+            super::backup_health::sanitize(&rejected.join("; "))
         );
     }
     log::info!("git2 push: pushed {} refspec(s)", refspecs.len());
@@ -181,6 +181,10 @@ pub fn push_refs(repo_dir: &Path, refspecs: &[String], url: &str) -> Result<()> 
 
 /// List remote ref names (heads and tags) for `url` without a local repo.
 pub fn ls_remote_refs(url: &str) -> Result<Vec<String>> {
+    Ok(ls_remote_oids(url)?.into_iter().map(|(name, _)| name).collect())
+}
+
+pub(super) fn ls_remote_oids(url: &str) -> Result<Vec<(String, String)>> {
     let mut remote =
         git2::Remote::create_detached(url).context("Failed to create detached remote")?;
     let connection = remote
@@ -194,7 +198,7 @@ pub fn ls_remote_refs(url: &str) -> Result<Vec<String>> {
         .list()
         .map_err(|e| normalize_err(e, "ls-remote"))?
         .iter()
-        .map(|head| head.name().to_string())
+        .map(|head| (head.name().to_string(), head.oid().to_string()))
         .collect();
     Ok(names)
 }

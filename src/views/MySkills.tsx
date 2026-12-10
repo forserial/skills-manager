@@ -1,3 +1,4 @@
+import { onBackupStatusChanged } from "../lib/backupStatusEvents";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Search,
@@ -518,6 +519,8 @@ export function MySkills() {
   // Grouped order is source order, not the preset's order, so dragging would
   // move a skill to a position the user cannot see.
   const canDrag = !!viewedPreset && !groupBySource;
+
+  useEffect(() => onBackupStatusChanged(setGitStatus), []);
 
   const refreshGitStatus = useCallback(async () => {
     try {
@@ -1142,6 +1145,14 @@ export function MySkills() {
   };
 
   const getGitStatusMeta = (mode: GitToolbarMode) => {
+    if (gitStatus?.upstream_health === "push_failed") {
+      return {
+        icon: ArrowUpCircle,
+        label: t("backup.pushFailure.title"),
+        className: "text-red-500",
+        iconClassName: "",
+      };
+    }
     if (mode === "loading") {
       return {
         icon: Loader2,
