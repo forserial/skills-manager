@@ -101,12 +101,34 @@ fn load(raw: Option<&str>, remote: &str, branch: &str) -> Result<Stored> {
     })
 }
 
-fn commits_waiting(dir: &Path, branch: &str) -> Option<u32> {
+pub(super) fn commits_waiting(dir: &Path, branch: &str, fetch_url: &str) -> Option<u32> {
+    // Polling can use a cached count only if the tracking ref belongs to
+    // the same repository and remote branch as the backup push.
+    let push_urls =
+        git_backup::run_git(dir, &["remote", "get-url", "--push", "--all", "origin"]).ok()?;
+    if push_urls != fetch_url || !pushes_current_branch_to_origin(dir, branch) {
+        return None;
+    }
     let repo = git2::Repository::open(dir).ok()?;
-    let head = repo.head().ok()?.target()?;
-    let tip = repo
-        .refname_to_id(&format!("refs/remotes/origin/{branch}"))
-        .ok();
+    let head = repo.head().ok()?;
+    if !head.is_branch() {
+        return None;
+    }
+    let head = head.target()?;
+    let tracking_ref = format!("refs/remotes/origin/{branch}");
+    let fetch_specs =
+        git_backup::run_git(dir, &["config", "--get-all", "remote.origin.fetch"]).ok()?;
+    let fetch_spec = fetch_specs.trim_start_matches('+');
+    if fetch_spec != "refs/heads/*:refs/remotes/origin/*"
+        && fetch_spec != format!("refs/heads/{branch}:{tracking_ref}")
+    {
+        return None;
+    }
+    let tip = match repo.refname_to_id(&tracking_ref) {
+        Ok(tip) => Some(tip),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => None,
+        Err(_) => return None,
+    };
     let waiting = match tip {
         Some(tip) => repo
             .graph_ahead_behind(head, tip)
@@ -259,9 +281,6 @@ pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
     )?;
     tx.commit()?;
     let failed = stored.history.last_push_error.is_some();
-    if failed || status.upstream_health == "no_upstream" {
-        status.commits_waiting = commits_waiting(dir, branch).unwrap_or(status.ahead);
-    }
     if failed && matches!(status.upstream_health.as_str(), "healthy" | "no_upstream") {
         status.upstream_health = "push_failed".into();
     }
@@ -313,11 +332,10 @@ fn confirmed_at_destination(dir: &Path, branch: &str, stored: &Stored) -> Result
         None => local_snapshot_tags(dir)?, // Pre-upgrade failures have no saved tag list.
     };
     let urls = git_backup::run_git(dir, &["remote", "get-url", "--push", "--all", "origin"])?;
-    let check_origin_branch =
-        uses_git2_for_push(dir, &urls) || pushes_current_branch_to_origin(dir, branch)?;
+    let check_origin_branch = pushes_current_branch_to_origin(dir, branch);
     // For triangular workflows or custom refspecs, let git report the
     // actual destination of the branch, independently of origin's tags.
-    if !check_origin_branch && !default_push_is_current(dir, &branch_ref)? {
+    if !check_origin_branch && !default_push_is_current(dir, branch, &urls)? {
         return Ok(false);
     }
     for url in urls.lines() {
@@ -349,40 +367,96 @@ pub(super) fn uses_git2_for_push(dir: &Path, urls: &str) -> bool {
         && git_backup::raw_remote_url(dir).as_deref() == Some(urls)
 }
 
-pub(super) fn pushes_current_branch_to_origin(dir: &Path, branch: &str) -> Result<bool> {
-    // Only use origin's advertisement as branch evidence when the configured
-    // system push uses origin and its same-named branch (including first push).
-    let repo = git2::Repository::open(dir)?;
-    let config = repo.config()?.snapshot()?;
-    let value = |key: &str| config.get_string(key).ok();
-    let remote = value(&format!("branch.{branch}.pushRemote"))
-        .or_else(|| value("remote.pushDefault"))
-        .or_else(|| value(&format!("branch.{branch}.remote")));
-    let merge = value(&format!("branch.{branch}.merge"));
-    Ok(remote.as_deref().unwrap_or("origin") == "origin"
-        && value("remote.origin.push").is_none()
-        && matches!(
-            value("push.default").as_deref(),
-            None | Some("simple" | "current" | "upstream")
-        )
-        && merge.is_none_or(|r| r == format!("refs/heads/{branch}")))
+pub(super) fn pushes_current_branch_to_origin(dir: &Path, branch: &str) -> bool {
+    // Ask the git executable that performs the push, including its conditional
+    // includes and environment config. A custom or ambiguous mapping needs a
+    // push report. The usual clone's fetch setting is present even before the
+    // first push has established branch tracking.
+    let keys = format!(
+        r"^(remote\.origin\.(fetch|push|mirror)|remote\.pushdefault|push\.(default|followtags)|branch\.{}\.(remote|pushremote|merge))$",
+        regex::escape(branch)
+    );
+    let Ok(settings) = git_backup::run_git(dir, &["config", "--null", "--get-regexp", &keys])
+    else {
+        return false;
+    };
+    let branch_ref = format!("refs/heads/{branch}");
+    settings.split_terminator('\0').all(|entry| {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        match key {
+            "remote.origin.fetch" => true,
+            "remote.origin.push" => false,
+            "push.default" => matches!(value, "simple" | "current" | "upstream"),
+            "remote.origin.mirror" | "push.followtags" => matches!(
+                value.to_ascii_lowercase().as_str(),
+                "false" | "no" | "off" | "0"
+            ),
+            _ if key.ends_with(".merge") => value == branch_ref,
+            _ => value == "origin",
+        }
+    })
 }
 
-fn default_push_is_current(dir: &Path, branch_ref: &str) -> Result<bool> {
-    let output = git_backup::run_git(dir, &["push", "--dry-run", "--porcelain", "--no-verify"])?;
-    let mut confirmed = false;
+pub(super) fn default_push_remote_is_origin(dir: &Path, branch: &str) -> bool {
+    let branch_ref = format!("refs/heads/{branch}");
+    git_backup::run_git(
+        dir,
+        &["for-each-ref", "--format=%(push:remotename)", &branch_ref],
+    )
+    .is_ok_and(|remote| remote == "origin")
+}
+
+pub(super) fn default_push_is_current(dir: &Path, branch: &str, urls: &str) -> Result<bool> {
+    let env = if urls.lines().count() == 1 && default_push_remote_is_origin(dir, branch) {
+        super::git_credentials::credential_env_for_url(urls)
+    } else {
+        Vec::new()
+    };
+    let output = git_backup::run_git_env(
+        dir,
+        &["push", "--dry-run", "--porcelain", "--no-verify"],
+        &env,
+    )?;
+    // A dry run can exit successfully while reporting refs it would update.
+    Ok(push_included_branch(&output, branch)
+        && output
+            .lines()
+            .all(|line| !line.contains('\t') || line.starts_with("=\t")))
+}
+
+pub(super) fn push_included_branch(output: &str, branch: &str) -> bool {
+    let branch_ref = format!("refs/heads/{branch}");
+    let mut destinations = 0;
+    let mut branch_seen = None;
     for line in output.lines() {
         if line.starts_with("To ") {
-            confirmed = false;
-        } else if let Some(refs) = line.strip_prefix("=\t").and_then(|l| l.split('\t').next()) {
-            confirmed |= refs
-                .split_once(':')
-                .is_some_and(|(src, _)| src == branch_ref);
-        } else if line == "Done" && !confirmed {
-            return Ok(false);
+            if branch_seen.is_some() {
+                return false;
+            }
+            branch_seen = Some(false);
+        } else if line == "Done" {
+            if branch_seen.take() != Some(true) {
+                return false;
+            }
+            destinations += 1;
+        } else if let Some((flag, row)) = line.split_once('\t') {
+            let Some(seen) = branch_seen.as_mut() else {
+                return false;
+            };
+            if !matches!(flag, "=" | " " | "*" | "+" | "-") {
+                return false;
+            }
+            let Some((src, dst)) = row
+                .split_once('\t')
+                .and_then(|(refs, _)| refs.split_once(':'))
+            else {
+                return false;
+            };
+            *seen |= (src == branch_ref || src == "HEAD" && branch != "HEAD")
+                && dst.starts_with("refs/heads/");
         }
     }
-    Ok(confirmed)
+    destinations > 0 && branch_seen.is_none()
 }
 
 fn advertised_backup_refs(
@@ -451,7 +525,7 @@ mod tests {
         let status = git_backup::get_status(&dir).unwrap();
         assert_eq!(status.upstream_health, "push_failed");
         assert_eq!(status.ahead, 0, "legacy count still requires an upstream");
-        assert_eq!(status.commits_waiting, 1);
+        assert_eq!(status.commits_waiting, Some(1));
         assert!(status.push_history.last_push_failure_at.is_none());
         assert_eq!(
             status.push_history.last_push_error.as_deref(),

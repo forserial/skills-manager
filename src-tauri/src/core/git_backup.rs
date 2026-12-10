@@ -63,7 +63,8 @@ pub struct GitBackupStatus {
     /// Health of the relationship to the configured remote.
     /// Includes "push_failed" while the last push is unresolved.
     pub upstream_health: String,
-    pub commits_waiting: u32,
+    /// Local commit count relative to the backup destination, when its tracking ref is known.
+    pub commits_waiting: Option<u32>,
     #[serde(flatten)]
     pub push_history: PushHistory,
     pub last_auto_error: Option<String>,
@@ -211,17 +212,19 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
             current_snapshot_tag: None,
             restored_from_tag: None,
             upstream_health: "no_remote".to_string(),
-            commits_waiting: 0,
+            commits_waiting: None,
             push_history: PushHistory::default(),
             last_auto_error: None,
         });
     }
 
-    let remote_url = run_git(skills_dir, &["remote", "get-url", "origin"])
-        .ok()
-        .map(|url| redact_urls_in_text(&url));
+    let fetch_url = raw_remote_url(skills_dir);
+    let remote_url = fetch_url.as_deref().map(redact_urls_in_text);
 
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
+    let commits_waiting = branch.as_deref()
+        .zip(fetch_url.as_deref())
+        .and_then(|(branch, url)| backup_health::commits_waiting(skills_dir, branch, url));
 
     let porcelain = run_git(skills_dir, &["--no-optional-locks", "status", "--porcelain"])
         .unwrap_or_default();
@@ -273,7 +276,7 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
         current_snapshot_tag,
         restored_from_tag,
         upstream_health,
-        commits_waiting: ahead,
+        commits_waiting,
         push_history: PushHistory::default(),
         last_auto_error: None,
     };
@@ -612,7 +615,8 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
     log::info!("git push: starting on branch {branch}");
 
     let push_urls = run_git(skills_dir, &["remote", "get-url", "--push", "--all", "origin"])?;
-    if backup_health::uses_git2_for_push(skills_dir, &push_urls) {
+    let pushes_to_origin = backup_health::pushes_current_branch_to_origin(skills_dir, &branch);
+    if pushes_to_origin && backup_health::uses_git2_for_push(skills_dir, &push_urls) {
         return push_via_git2(skills_dir, &branch, &push_urls);
     }
 
@@ -621,8 +625,8 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
     } else {
         Vec::new()
     };
-    let branch_env = if origin_env.is_empty()
-        || backup_health::pushes_current_branch_to_origin(skills_dir, &branch).unwrap_or(false)
+    let branch_env = if origin_env.is_empty() || pushes_to_origin
+        || backup_health::default_push_remote_is_origin(skills_dir, &branch)
     {
         origin_env.as_slice()
     } else {
@@ -632,14 +636,31 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
     // Push branch first; if no upstream, set it. (reviewer point 3: only
     // retry with `-u` when no upstream is configured — an auth/network
     // failure with an existing upstream must surface, not re-push.)
-    let result = run_git_env(skills_dir, &["push"], branch_env);
-    if result.is_err() {
-        if run_git(skills_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() {
+    let result = run_git_env(skills_dir, &["push", "--porcelain"], branch_env);
+    let receipt = match result {
+        Ok(receipt) => receipt,
+        Err(original)
+            if run_git(skills_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() =>
+        {
             log::info!("git push: no upstream tracking, retrying with -u origin {branch}");
-            run_git_env_checked(skills_dir, &["push", "-u", "origin", &branch], &origin_env)?;
-        } else {
-            result?;
+            let first_push = run_git_env(
+                skills_dir,
+                &["push", "--porcelain", "-u", "origin", &branch],
+                &origin_env,
+            )?;
+            // Establishing tracking sends just this branch. Any additional
+            // configured mappings from the original push still need proof.
+            if !pushes_to_origin
+                && !backup_health::default_push_is_current(skills_dir, &branch, &push_urls).unwrap_or(false)
+            {
+                return Err(original);
+            }
+            first_push
         }
+        Err(error) => return Err(error),
+    };
+    if !backup_health::push_included_branch(&receipt, &branch) {
+        anyhow::bail!("Backup push did not confirm branch {branch} at every push destination");
     }
 
     // An identical tag is a no-op. A different object under the same name
@@ -1899,6 +1920,10 @@ fn run_git_env_killable_with_timeout(
     // test.
     let mut cmd = git_command();
     cmd.arg("-C").arg(dir);
+    let push_report = args.first() == Some(&"push") && args.contains(&"--porcelain");
+    if push_report {
+        cmd.env("LC_ALL", "C");
+    }
     for arg in network_runner_global_args() {
         cmd.arg(arg);
     }
@@ -1937,11 +1962,20 @@ fn run_git_env_killable_with_timeout(
                 anyhow::bail!("Failed to wait for git: {e:#}");
             }
             Ok(Some(status)) => {
-                let output = std::process::Output {
+                let mut output = std::process::Output {
                     status,
                     stdout: stdout_thread.join().unwrap_or_default(),
                     stderr: stderr_thread.join().unwrap_or_default().into_bytes(),
                 };
+                // Porcelain moves ref rejection reasons to stdout. Keep them
+                // in the same sanitized error used by CLI and desktop recovery.
+                if push_report && !output.status.success() {
+                    let report = String::from_utf8_lossy(&output.stdout);
+                    for row in report.lines().filter(|row| row.starts_with("!\t")) {
+                        output.stderr.push(b'\n');
+                        output.stderr.extend_from_slice(row.as_bytes());
+                    }
+                }
                 return check_git_output(&output);
             }
             Ok(None) => {

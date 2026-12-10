@@ -603,7 +603,7 @@ export interface GitBackupStatus {
   current_snapshot_tag: string | null;
   restored_from_tag: string | null;
   upstream_health: GitUpstreamHealth;
-  commits_waiting: number;
+  commits_waiting: number | null;
   last_push_success_at: string | null;
   last_push_failure_at: string | null;
   consecutive_push_failures: number;

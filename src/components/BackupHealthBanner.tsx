@@ -21,8 +21,7 @@ export function BackupHealthBanner() {
       setStatus(next);
     });
     const refresh = () => { void gitBackupStatus().catch(() => {}); };
-    // External pushes have no app event. Refresh tracking refs while a
-    // failure is visible, including when returning from a terminal.
+    // Returning from a terminal can be the first indication of an external push.
     const check = () => {
       if (document.hidden) return;
       if (checkRemote.current) void gitBackupFetch().catch(() => {}).then(refresh);
@@ -31,7 +30,7 @@ export function BackupHealthBanner() {
     window.addEventListener(BACKUP_PUSH_FINISHED, refresh);
     window.addEventListener("focus", check);
     const unlisten = listen("backup-auto-completed", refresh);
-    const timer = window.setInterval(check, 60_000);
+    const timer = window.setInterval(() => { if (!document.hidden) refresh(); }, 60_000);
     refresh();
     return () => {
       window.clearInterval(timer);
@@ -48,7 +47,9 @@ export function BackupHealthBanner() {
       compact
       tone="danger"
       title={t("backup.pushFailure.title")}
-      description={t("backup.pushFailure.waiting", { count: status.commits_waiting })}
+      description={status.commits_waiting == null
+        ? t("backup.pushFailure.waitingUnknown")
+        : t("backup.pushFailure.waiting", { count: status.commits_waiting })}
       actionLabel={t("backup.pushFailure.open")}
       onAction={() => navigate("/backup")}
     />

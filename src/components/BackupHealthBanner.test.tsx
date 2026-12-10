@@ -13,7 +13,8 @@ vi.mock("../context/AppContext", () => ({ useApp: () => ({ managedSkills: [] }) 
 vi.mock("./Sidebar", () => ({ Sidebar: () => null }));
 vi.mock("./CommandPalette", () => ({ CommandPalette: () => null }));
 vi.mock("react-i18next", () => {
-  const t = (key: string) => key;
+  const t = (key: string, options?: { count?: number }) =>
+    options?.count === undefined ? key : `${key} ${options.count}`;
   return { useTranslation: () => ({ t }) };
 });
 afterEach(cleanup);
@@ -33,11 +34,28 @@ it("shows the push failure on Settings, opens Backup and clears after recovery",
   await act(async () => {});
   expect(node.querySelector("h1")?.textContent).toBe("Settings");
   expect(node.textContent).toContain("backup.pushFailure.title");
+  expect(node.textContent).toContain("backup.pushFailure.waiting 2");
   await act(async () => node.querySelector("button")!.click());
   expect(node.querySelector("h1")?.textContent).toBe("Backup");
   invoke.mockResolvedValue({ upstream_health: "healthy", commits_waiting: 0 });
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(node.textContent).not.toContain("backup.pushFailure.title");
+});
+
+it("shows an unknown waiting count and polls only local status while the push is unresolved", async () => {
+  vi.useFakeTimers();
+  try {
+    invoke.mockReset().mockResolvedValue({ upstream_health: "push_failed", commits_waiting: null });
+    const node = mount(<MemoryRouter><Layout /></MemoryRouter>);
+    await act(async () => {});
+    expect(node.textContent).toContain("backup.pushFailure.waitingUnknown");
+    invoke.mockClear();
+    await act(async () => { vi.advanceTimersByTime(60_000); });
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["git_backup_status"]);
+    expect(node.textContent).toContain("backup.pushFailure.waitingUnknown");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each(["detached", "unrelated_histories"])("keeps the recovery action for %s with a push error", async (topology) => {

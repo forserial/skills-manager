@@ -244,6 +244,7 @@ fn imported_history_waits_for_the_branch_push_remote() {
         .to_string();
         store.set_setting(super::SETTING, &old).unwrap();
         assert_eq!(status(dir)["upstream_health"], "push_failed");
+        assert!(status(dir)["commits_waiting"].is_null());
         git_backup::fetch_remote(dir).unwrap();
         assert_eq!(
             store.get_setting(super::SETTING).unwrap().as_deref(),
@@ -251,6 +252,240 @@ fn imported_history_waits_for_the_branch_push_remote() {
         );
         git(dir, &["push", "mirror", "main"]);
         git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "healthy");
+    });
+}
+
+#[test]
+fn recovery_waits_for_every_configured_push_mapping() {
+    with_library(|dir, remote, _store| {
+        let first = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["push", "origin", "main:refs/heads/secondary"]);
+        git(dir, &["commit", "--allow-empty", "-m", "waiting"]);
+        git(dir, &["push", "origin", "main"]);
+        let head = git(dir, &["rev-parse", "HEAD"]);
+        git(
+            dir,
+            &[
+                "config",
+                "--add",
+                "remote.origin.push",
+                "refs/heads/main:refs/heads/main",
+            ],
+        );
+        git(
+            dir,
+            &[
+                "config",
+                "--add",
+                "remote.origin.push",
+                "refs/heads/main:refs/heads/secondary",
+            ],
+        );
+        git(
+            dir,
+            &["remote", "set-url", "--push", "origin", "../offline.git"],
+        );
+        git_backup::push(dir).unwrap_err();
+        git(
+            dir,
+            &[
+                "remote",
+                "set-url",
+                "--delete",
+                "--push",
+                "origin",
+                "../offline.git",
+            ],
+        );
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(git(remote, &["rev-parse", "secondary"]), first);
+        let pending = status(dir);
+        assert_eq!(pending["upstream_health"], "push_failed");
+        assert!(pending["commits_waiting"].is_null());
+        assert!(backup_status::render(dir, false)
+            .unwrap()
+            .contains("Commits waiting: unknown"));
+        git(dir, &["push", "origin", "main:refs/heads/secondary"]);
+        // A different source selected by the same backup push is also pending.
+        git(dir, &["branch", "auxiliary"]);
+        git(
+            dir,
+            &[
+                "config",
+                "--add",
+                "remote.origin.push",
+                "refs/heads/auxiliary:refs/heads/auxiliary",
+            ],
+        );
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "push_failed");
+        git_backup::push(dir).unwrap();
+        assert_eq!(git(remote, &["rev-parse", "secondary"]), head);
+        assert_eq!(git(remote, &["rev-parse", "auxiliary"]), head);
+        assert_eq!(status(dir)["upstream_health"], "healthy");
+    });
+}
+
+#[test]
+fn current_fetch_remote_cannot_clear_a_second_push_url_with_an_outdated_branch() {
+    with_library(|dir, primary, _store| {
+        let secondary = dir.parent().unwrap().join("secondary.git");
+        git(dir, &["init", "--bare", secondary.to_str().unwrap()]);
+        git(dir, &["push", secondary.to_str().unwrap(), "main"]);
+        let old = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["commit", "--allow-empty", "-m", "primary only"]);
+        git(dir, &["push", "origin", "main"]);
+        git(
+            dir,
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                primary.to_str().unwrap(),
+            ],
+        );
+        git(
+            dir,
+            &["config", "--add", "remote.origin.pushurl", "../offline.git"],
+        );
+        git_backup::push(dir).unwrap_err();
+        git(
+            dir,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                secondary.to_str().unwrap(),
+                "../offline.git",
+            ],
+        );
+        git_backup::fetch_remote(dir).unwrap();
+        let pending = status(dir);
+        assert_eq!(pending["ahead"], 0);
+        assert_eq!(pending["upstream_health"], "push_failed");
+        assert!(pending["commits_waiting"].is_null());
+        assert_eq!(git(&secondary, &["rev-parse", "main"]), old);
+        assert!(backup_status::render(dir, false)
+            .unwrap()
+            .contains("Commits waiting: unknown"));
+        git_backup::push(dir).unwrap();
+        assert_eq!(
+            git(&secondary, &["rev-parse", "main"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(status(dir)["upstream_health"], "healthy");
+    });
+}
+
+#[test]
+fn first_push_fallback_keeps_a_rejected_secondary_mapping() {
+    with_library(|dir, remote, _store| {
+        git(dir, &["branch", "--unset-upstream"]);
+        git(dir, &["branch", "secondary-source"]);
+        git(
+            dir,
+            &["commit", "--allow-empty", "-m", "advanced elsewhere"],
+        );
+        git(dir, &["push", "origin", "main:refs/heads/secondary"]);
+        git(
+            dir,
+            &[
+                "config",
+                "--add",
+                "remote.origin.push",
+                "refs/heads/main:refs/heads/main",
+            ],
+        );
+        git(
+            dir,
+            &[
+                "config",
+                "--add",
+                "remote.origin.push",
+                "refs/heads/secondary-source:refs/heads/secondary",
+            ],
+        );
+        git_backup::push(dir).unwrap_err();
+        assert_eq!(
+            git(dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+            "origin/main"
+        );
+        assert_eq!(
+            git(remote, &["rev-parse", "main"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        let pending = status(dir);
+        assert_eq!(pending["upstream_health"], "push_failed");
+        assert!(pending["last_push_error"]
+            .as_str()
+            .unwrap()
+            .contains("non-fast-forward"));
+        assert!(pending["last_push_success_at"].is_null());
+        git(dir, &["branch", "-f", "secondary-source", "HEAD"]);
+        git_backup::push(dir).unwrap();
+        assert_eq!(status(dir)["upstream_health"], "healthy");
+    });
+}
+
+#[test]
+fn a_successful_push_of_another_branch_is_not_a_successful_backup() {
+    with_library(|dir, remote, _store| {
+        git_backup::push(dir).unwrap();
+        let last_success = status(dir)["last_push_success_at"].clone();
+        assert!(last_success.is_string());
+        let base = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["commit", "--allow-empty", "-m", "owed to main"]);
+        git(dir, &["branch", "other"]);
+        git(
+            dir,
+            &["remote", "set-url", "--push", "origin", "../offline.git"],
+        );
+        git_backup::push(dir).unwrap_err();
+        git(
+            dir,
+            &[
+                "remote",
+                "set-url",
+                "--delete",
+                "--push",
+                "origin",
+                "../offline.git",
+            ],
+        );
+        git(
+            dir,
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/other:refs/heads/other",
+            ],
+        );
+        git_backup::push(dir).unwrap_err();
+        assert_eq!(
+            git(remote, &["rev-parse", "other"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(git(remote, &["rev-parse", "main"]), base);
+        git_backup::fetch_remote(dir).unwrap();
+        let pending = status(dir);
+        assert_eq!(pending["upstream_health"], "push_failed");
+        assert_eq!(pending["last_push_success_at"], last_success);
+        git(
+            dir,
+            &[
+                "config",
+                "--add",
+                "remote.origin.push",
+                "refs/heads/main:refs/heads/main",
+            ],
+        );
+        git_backup::push(dir).unwrap();
+        assert_eq!(
+            git(remote, &["rev-parse", "main"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
         assert_eq!(status(dir)["upstream_health"], "healthy");
     });
 }
@@ -295,6 +530,10 @@ fn branch_success_does_not_clear_rejected_snapshot_on_a_separate_push_url() {
             git(&destination, &["rev-parse", "main"]),
             git(dir, &["rev-parse", "HEAD"])
         );
+        assert!(status(dir)["commits_waiting"].is_null());
+        assert!(backup_status::render(dir, false)
+            .unwrap()
+            .contains("Commits waiting: unknown"));
         git_backup::fetch_remote(dir).unwrap();
         assert_eq!(status(dir)["upstream_health"], "push_failed");
         // A disappeared local tag is still owed to the destination.
