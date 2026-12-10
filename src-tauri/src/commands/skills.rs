@@ -185,33 +185,31 @@ fn held_approval_token(
     removal_approval_token(revision, &rows)
 }
 
-/// Removes a staged directory unless the swap claimed it.
-struct StagedPathGuard<'a> {
-    path: &'a Path,
-    armed: std::cell::Cell<bool>,
+/// Owns all temporary files for a replacement, including the installer's
+/// partial copy. Dropping the guard removes both, even during unwinding.
+struct StagedSkill {
+    root: PathBuf,
 }
 
-impl<'a> StagedPathGuard<'a> {
-    fn new(path: &'a Path, armed: bool) -> Self {
-        Self {
-            path,
-            armed: std::cell::Cell::new(armed),
+impl StagedSkill {
+    fn new(central_path: &str) -> Result<Self, AppError> {
+        let root = staged_path_for(central_path)?;
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        std::fs::create_dir(&root)?;
+        Ok(Self { root })
     }
 
-    /// The swap has taken ownership of it; there is nothing left to clean.
-    fn release(&self) {
-        self.armed.set(false);
+    fn contents(&self) -> PathBuf {
+        self.root.join("skill")
     }
 }
 
-impl Drop for StagedPathGuard<'_> {
+impl Drop for StagedSkill {
     fn drop(&mut self) {
-        if self.armed.get() {
-            // Declining an update must leave nothing behind — a stray
-            // `.name.staged-<uuid>` inside the library is picked up by the
-            // metadata rebuild scan as a skill of its own.
-            let _ = remove_path_if_exists(self.path);
+        if let Err(error) = remove_path_if_exists(&self.root) {
+            log::warn!("could not remove {}: {error}", self.root.display());
         }
     }
 }
@@ -829,8 +827,24 @@ pub fn delete_managed_skills_by_ids(
                 continue;
             };
 
-            // sm-69q.21: move the folder out first; if that fails nothing has changed.
-            let central = PathBuf::from(&skill.central_path);
+            let central = match library_dir(&skill.central_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    let reason = error.message;
+                    store.log_audit(
+                        AuditDraft::new("remove")
+                            .skill(skill_id.clone(), skill.name.clone())
+                            .fail(reason.clone()),
+                    );
+                    failure_reasons.push(crate::core::folder_retire::DeleteFailure {
+                        skill_id: skill_id.clone(),
+                        reason,
+                    });
+                    failed.push(skill_id.clone());
+                    continue;
+                }
+            };
+            // Retire before deleting deployments or the record (sm-69q.21).
             let retired = match crate::core::folder_retire::retire(&central) {
                 Ok(retired) => retired,
                 Err(e) => {
@@ -1201,6 +1215,7 @@ pub async fn install_from_skillssh(
     cancel_registry: State<'_, Arc<InstallCancelRegistry>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), AppError> {
+    validate_install_id(&skill_id)?;
     let store = store.inner().clone();
     let proxy_url = store.proxy_url();
     let registry = cancel_registry.inner().clone();
@@ -1988,98 +2003,104 @@ pub async fn relink_local_skill_source(
 ) -> Result<ReimportSkillResult, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let skill = store
-            .get_skill_by_id(&skill_id)
-            .map_err(AppError::db)?
-            .ok_or_else(|| AppError::not_found("Skill not found"))?;
-
-        if !matches!(skill.source_type.as_str(), "local" | "import") {
-            return Err(AppError::invalid_input(
-                "Only local skills can relink source paths",
-            ));
-        }
-
-        let path = PathBuf::from(&source_path);
-        if !path.exists() {
-            return Err(AppError::not_found("Selected source path does not exist"));
-        }
-        if !is_valid_skill_dir(&path) {
-            return Err(AppError::invalid_input(
-                "Selected source path is not a valid skill directory",
-            ));
-        }
-
-        store
-            .update_skill_update_status(&skill_id, "updating")
-            .map_err(AppError::db)?;
-
-        let result = (|| -> Result<(Vec<PendingRemoval>, Option<String>), AppError> {
-            let _lock = RepoLock::acquire_foreground("relink local skill").map_err(AppError::db)?;
-            let staged_path = staged_path_for(&skill.central_path);
-            let install_result = installer::install_from_local_to_destination(
-                &path,
-                Some(&skill.name),
-                &staged_path,
-            )
-            .inspect_err(|_| {
-                let _ = remove_path_if_exists(&staged_path);
-            })
-            .map_err(AppError::io)?;
-            let staged_guard = StagedPathGuard::new(&staged_path, true);
-
-            // Picking a new source says which source to follow. It does not say
-            // to discard whatever has accumulated in the library since — same
-            // replacement, same guard.
-            let pending = pending_removals_for(&store, &skill, Some(&staged_path))?;
-            let approval = removal_approval_token(&source_path, &pending);
-            if !pending.is_empty() && approved_removals.as_deref() != Some(approval.as_str()) {
-                // Put back exactly what was there. Hardcoding a status loses
-                // `source_missing` — the only state relink is reachable from —
-                // so declining would hide the Relink and Detach buttons on the
-                // next refresh, and `check_state` would also clear the recorded
-                // error and check time that nothing here has re-established.
-                store
-                    .update_skill_update_status(&skill.id, &skill.update_status)
-                    .map_err(AppError::db)?;
-                return Ok((pending, Some(approval)));
-            }
-
-            swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
-            staged_guard.release();
-            store
-                .update_skill_after_reinstall(
-                    &skill.id,
-                    &skill.name,
-                    install_result.description.as_deref(),
-                    &skill.source_type,
-                    Some(&source_path),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(&install_result.content_hash),
-                    "local_only",
-                )
-                .map_err(AppError::db)?;
-            resync_copy_targets(&store, &skill.id)?;
-            sync_metadata::write_all_from_db_unlocked(&store).map_err(AppError::db)?;
-            Ok((Vec::new(), None))
-        })();
-
-        match result {
-            Ok((pending_removals, removal_approval)) => Ok(ReimportSkillResult {
-                skill: managed_skill_by_id(&store, &skill_id)?,
-                pending_removals,
-                removal_approval,
-            }),
-            Err(e) => {
-                let _ = store.update_skill_check_state(&skill_id, None, "error", Some(&e.message));
-                Err(e)
-            }
-        }
+        relink_local_skill_internal(&store, &skill_id, &source_path, approved_removals.as_deref())
     })
     .await?
+}
+
+fn relink_local_skill_internal(
+    store: &SkillStore,
+    skill_id: &str,
+    source_path: &str,
+    approved_removals: Option<&str>,
+) -> Result<ReimportSkillResult, AppError> {
+    let skill = store
+        .get_skill_by_id(skill_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found("Skill not found"))?;
+
+    library_dir(&skill.central_path)?;
+    if !matches!(skill.source_type.as_str(), "local" | "import") {
+        return Err(AppError::invalid_input(
+            "Only local skills can relink source paths",
+        ));
+    }
+
+    let path = PathBuf::from(source_path);
+    if !path.exists() {
+        return Err(AppError::not_found("Selected source path does not exist"));
+    }
+    if !is_valid_skill_dir(&path) {
+        return Err(AppError::invalid_input(
+            "Selected source path is not a valid skill directory",
+        ));
+    }
+
+    store
+        .update_skill_update_status(skill_id, "updating")
+        .map_err(AppError::db)?;
+
+    let result = (|| -> Result<(Vec<PendingRemoval>, Option<String>), AppError> {
+        let _lock = RepoLock::acquire_foreground("relink local skill").map_err(AppError::db)?;
+        let stage = StagedSkill::new(&skill.central_path)?;
+        let staged_path = stage.contents();
+        let install_result = installer::install_from_local_to_destination(
+            &path,
+            Some(&skill.name),
+            &staged_path,
+        )
+        .map_err(AppError::io)?;
+
+        // Picking a new source says which source to follow. It does not say
+        // to discard whatever has accumulated in the library since — same
+        // replacement, same guard.
+        let pending = pending_removals_for(store, &skill, Some(&staged_path))?;
+        let approval = removal_approval_token(source_path, &pending);
+        if !pending.is_empty() && approved_removals != Some(approval.as_str()) {
+            // Put back exactly what was there. Hardcoding a status loses
+            // `source_missing` — the only state relink is reachable from —
+            // so declining would hide the Relink and Detach buttons on the
+            // next refresh, and `check_state` would also clear the recorded
+            // error and check time that nothing here has re-established.
+            store
+                .update_skill_update_status(&skill.id, &skill.update_status)
+                .map_err(AppError::db)?;
+            return Ok((pending, Some(approval)));
+        }
+
+        swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
+        store
+            .update_skill_after_reinstall(
+                &skill.id,
+                &skill.name,
+                install_result.description.as_deref(),
+                &skill.source_type,
+                Some(source_path),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&install_result.content_hash),
+                "local_only",
+            )
+            .map_err(AppError::db)?;
+        resync_copy_targets(store, &skill.id)?;
+        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        Ok((Vec::new(), None))
+    })();
+
+    match result {
+        Ok((pending_removals, removal_approval)) => Ok(ReimportSkillResult {
+            skill: managed_skill_by_id(store, skill_id)?,
+            pending_removals,
+            removal_approval,
+        }),
+        Err(e) => {
+            let _ = store.update_skill_check_state(skill_id, None, "error", Some(&e.message));
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
@@ -2236,6 +2257,7 @@ pub fn update_git_skill_with(
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
 
+    library_dir(&skill.central_path)?;
     if !matches!(skill.source_type.as_str(), "git" | "skillssh") {
         return Err(AppError::invalid_input(
             "Only git-based skills can be updated",
@@ -2316,26 +2338,20 @@ pub fn update_git_skill_with(
         // installer's output, not the raw checkout — it drops `.git` and every
         // symlink — so comparing against the checkout would report a path as
         // surviving that the swap then removes.
-        let staged_path = staged_path_for(&skill.central_path);
-        let install_result = if content_changed {
-            Some(
-                installer::install_skill_dir_to_destination(staged_source, &skill.name, &staged_path)
-                    .inspect_err(|_| {
-                        let _ = remove_path_if_exists(&staged_path);
-                    })
-                    .map_err(AppError::io)?,
-            )
+        let staged_install = if content_changed {
+            let stage = StagedSkill::new(&skill.central_path)?;
+            let result = installer::install_skill_dir_to_destination(staged_source, &skill.name, &stage.contents())
+                .map_err(AppError::io)?;
+            Some((stage, result))
         } else {
             None
         };
-        let staged_guard = StagedPathGuard::new(&staged_path, install_result.is_some());
-
-        let pending = pending_removals_for(store, &skill, install_result.is_some().then_some(staged_path.as_path()))?;
-        // sm-69q.4: local edits the swap would replace. Nothing is replaced
-        // when nothing was staged, so there is nothing to compare then.
-        // A merged tree carries every local change over, so it replaces none.
-        let overwrites = match install_result {
-            Some(_) if prepared.is_none() => crate::core::baseline::pending_overwrites(store, &skill, &staged_path)
+        let staged_path = staged_install.as_ref().map(|(stage, _)| stage.contents());
+        let pending = pending_removals_for(store, &skill, staged_path.as_deref())?;
+        // A merged tree carries over local changes, and a metadata-only update
+        // never replaces them.
+        let overwrites = match staged_path.as_deref() {
+            Some(path) if prepared.is_none() => crate::core::baseline::pending_overwrites(store, &skill, path)
                 .map_err(AppError::internal)?,
             _ => Default::default(),
         };
@@ -2367,12 +2383,8 @@ pub fn update_git_skill_with(
             return Ok(UpdateOutcome::Held { pending, approval, overwrites });
         }
 
-        if let Some(install_result) = install_result {
-            swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
-            // Only now is it the library's. Releasing before the swap left the
-            // staged directory behind whenever its first rename failed.
-            staged_guard.release();
-
+        if let Some((stage, install_result)) = staged_install {
+            swap_skill_directory(&stage.contents(), Path::new(&skill.central_path))?;
             store
                 .update_skill_source_metadata(
                     &skill.id,
@@ -2549,6 +2561,7 @@ pub fn set_git_source_internal(
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
 
+    library_dir(&skill.central_path)?;
     // Validate before parsing: resolving a GitHub tree URL runs `ls-remote`, so
     // an unvalidated URL would reach the network first. `install` validates its
     // raw input the same way.
@@ -2634,12 +2647,10 @@ pub fn set_git_source_internal(
         // copy exactly the set of files `content_hash` covers, so the rewrite
         // could alter files while still reporting `content_changed: false`.
         let description = if content_changed {
-            let staged_path = staged_path_for(&skill.central_path);
+            let stage = StagedSkill::new(&skill.central_path)?;
+            let staged_path = stage.contents();
             let install_result =
                 installer::install_skill_dir_to_destination(&skill_dir, &skill.name, &staged_path)
-                    .inspect_err(|_| {
-                        let _ = std::fs::remove_dir_all(&staged_path);
-                    })
                     .map_err(AppError::io)?;
             swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
             install_result.description
@@ -2730,6 +2741,7 @@ pub fn reimport_local_skill_internal(
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
 
+    library_dir(&skill.central_path)?;
     if !matches!(skill.source_type.as_str(), "local" | "import") {
         return Err(AppError::invalid_input(
             "Only local skills can be reimported",
@@ -2759,14 +2771,11 @@ pub fn reimport_local_skill_internal(
 
     let result = (|| -> Result<(Vec<PendingRemoval>, Option<String>), AppError> {
         let _lock = RepoLock::acquire_foreground("reimport local skill").map_err(AppError::db)?;
-        let staged_path = staged_path_for(&skill.central_path);
+        let stage = StagedSkill::new(&skill.central_path)?;
+        let staged_path = stage.contents();
         let install_result =
             installer::install_from_local_to_destination(&path, Some(&skill.name), &staged_path)
-                .inspect_err(|_| {
-                    let _ = remove_path_if_exists(&staged_path);
-                })
                 .map_err(AppError::io)?;
-        let staged_guard = StagedPathGuard::new(&staged_path, true);
 
         // Same replacement, same guard. Re-importing is explicit about the
         // *source*, not about discarding whatever has accumulated in the
@@ -2789,8 +2798,6 @@ pub fn reimport_local_skill_internal(
         }
 
         swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
-        // Only now is it the library's; before this the guard still owns it.
-        staged_guard.release();
         store
             .update_skill_after_install(
                 &skill.id,
@@ -3372,6 +3379,18 @@ pub fn resolve_skillssh_install_target(
     resolve_install_target(store, "skillssh", source_ref, skill_id)
 }
 
+/// Validate before looking up a record or embedding a marketplace ID in a URL,
+/// since URL parsing can normalize an invalid ID into a different name.
+fn validate_install_id(skill_id: &str) -> Result<(), AppError> {
+    if skill_id.trim().is_empty() {
+        return Err(AppError::invalid_input("Skill id is empty"));
+    }
+    if !skill_metadata::is_portable_dir_name(skill_id) {
+        return Err(AppError::invalid_input(format!("Invalid skill id: '{skill_id}'")));
+    }
+    Ok(())
+}
+
 /// A reinstall keeps the directory its record already owns; a new skill takes
 /// the first name that is neither another record's (even with identical
 /// content) nor an existing folder, which installing would replace.
@@ -3381,24 +3400,23 @@ fn resolve_install_target(
     source_ref: &str,
     skill_id: &str,
 ) -> Result<(String, PathBuf), AppError> {
+    validate_install_id(skill_id)?;
+
     if let Some(existing) = store
         .get_skill_by_source_ref(source_type, source_ref)
         .map_err(AppError::db)?
     {
-        return Ok((existing.name, PathBuf::from(existing.central_path)));
-    }
-
-    let base_name = skill_id.trim();
-    if base_name.is_empty() {
-        return Err(AppError::invalid_input("Skill id is empty"));
+        // The installer replaces this directory wholesale.
+        let central_path = library_dir(&existing.central_path)?;
+        return Ok((existing.name, central_path));
     }
 
     let mut attempt = 1;
     loop {
         let candidate_name = if attempt == 1 {
-            base_name.to_string()
+            skill_id.to_string()
         } else {
-            format!("{base_name}-{attempt}")
+            format!("{skill_id}-{attempt}")
         };
         let candidate_path = central_repo::skills_dir().join(&candidate_name);
         let candidate_path_str = candidate_path.to_string_lossy().to_string();
@@ -3416,13 +3434,38 @@ fn resolve_install_target(
     }
 }
 
-pub fn staged_path_for(central_path: &str) -> PathBuf {
+/// `path` lies below `root` (not equal to it) by plain components, so no
+/// `..` can walk it back out.
+fn is_strictly_inside(path: &Path, root: &Path) -> bool {
+    use std::path::Component;
+    match path.strip_prefix(root) {
+        Ok(rest) => {
+            rest.components().next().is_some()
+                && rest.components().all(|c| matches!(c, Component::Normal(_)))
+        }
+        Err(_) => false,
+    }
+}
+
+/// The library directory a record names, for an operation about to replace
+/// or delete it. A record that points outside the library (possible before
+/// skill ids were checked, #422) is refused, never followed.
+pub(crate) fn library_dir(central_path: &str) -> Result<PathBuf, AppError> {
     let path = PathBuf::from(central_path);
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "skill".to_string());
-    path.with_file_name(format!(".{file_name}.staged-{}", uuid::Uuid::new_v4()))
+    if is_strictly_inside(&path, &central_repo::skills_dir()) {
+        Ok(path)
+    } else {
+        Err(AppError::invalid_input(format!(
+            "This skill is recorded outside the library ({central_path}); Skills Manager will not modify that folder"
+        )))
+    }
+}
+
+/// Where a replacement is built before it is swapped in: next to the
+/// library directory being replaced, which must lie inside the library.
+pub fn staged_path_for(central_path: &str) -> Result<PathBuf, AppError> {
+    let path = library_dir(central_path)?;
+    Ok(crate::core::skill_placement::staged_sibling(&path))
 }
 
 pub fn swap_skill_directory(staged_path: &Path, current_path: &Path) -> Result<(), AppError> {
@@ -5058,6 +5101,187 @@ mod tests {
         assert_eq!(other_result.name, "lark-im-2");
         let original = repo.store.get_skill_by_id(&id).unwrap().unwrap();
         assert_eq!(original.source_ref.as_deref(), Some(feishu));
+    }
+
+    /// A skills.sh id becomes a directory name in the library, so only one
+    /// plain path segment is accepted (#422), checked before any record is
+    /// looked up; ordinary names still install under their own name.
+    #[test]
+    fn a_skillssh_id_must_be_one_path_segment() {
+        let repo = test_repo();
+        for bad in [
+            "../escape", "../../escape", "a/b", "a\\b", "..", ".", "/abs", "  ../x  ",
+            "C:x", "a:b", "a\u{1}b", "a|b", "a*b", "CON", "nul.txt", "trailing.",
+            "demo ", " demo", "demo\n", "\tdemo", "COM¹", "lpt³.txt",
+        ] {
+            let result = resolve_skillssh_install_target(&repo.store, &format!("o/r/{bad}"), bad);
+            assert!(result.is_err(), "{bad:?} must be rejected, got {result:?}");
+        }
+        // A record for the same source does not let a bad id through.
+        let inside = write_skill_dir("evil");
+        let mut record = sample_skill("s-evil", "evil", &inside);
+        record.source_type = "skillssh".to_string();
+        record.source_ref = Some("o/r/../evil".to_string());
+        repo.store.insert_skill(&record).unwrap();
+        assert!(resolve_skillssh_install_target(&repo.store, "o/r/../evil", "../evil").is_err());
+
+        for good in ["frontend-design", "my_skill", "v1.2", "技能", "a b", "x@y", "(beta)"] {
+            let (name, path) =
+                resolve_skillssh_install_target(&repo.store, &format!("o/r/{good}"), good).unwrap();
+            assert_eq!(name, good);
+            assert_eq!(path, central_repo::skills_dir().join(good));
+        }
+    }
+
+    #[test]
+    fn an_invalid_skillssh_id_is_rejected_before_any_record_lookup() {
+        use crate::core::error::ErrorKind;
+
+        let repo = test_repo();
+        // Make every skill lookup fail, including a lookup that finds no record.
+        let db = rusqlite::Connection::open(central_repo::base_dir().join("test.db")).unwrap();
+        db.execute_batch("ALTER TABLE skills RENAME TO unavailable").unwrap();
+        let resolve = |id| resolve_skillssh_install_target(&repo.store, "o/r/demo", id);
+        assert_eq!(resolve("demo").unwrap_err().kind, ErrorKind::Database);
+        assert_eq!(resolve("demo ").unwrap_err().kind, ErrorKind::InvalidInput);
+    }
+
+    /// A record written before ids were checked can point outside the library;
+    /// reinstalling it would replace that directory wholesale, so it is refused
+    /// and the directory is left alone (#422).
+    #[test]
+    fn a_reinstall_recorded_outside_the_library_is_refused() {
+        let repo = test_repo();
+        // The shape an unchecked id left behind: lexically under the library.
+        let outside = central_repo::skills_dir().join("../outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "mine").unwrap();
+        let mut record = sample_skill("s-out", "escape", &outside);
+        record.source_type = "skillssh".to_string();
+        record.source_ref = Some("o/r/escape".to_string());
+        repo.store.insert_skill(&record).unwrap();
+
+        let result = resolve_skillssh_install_target(&repo.store, "o/r/escape", "escape");
+        assert!(result.is_err(), "got {result:?}");
+        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "mine");
+
+        let inside = write_skill_dir("fine");
+        let mut ok = sample_skill("s-in", "fine", &inside);
+        ok.source_type = "skillssh".to_string();
+        ok.source_ref = Some("o/r/fine".to_string());
+        repo.store.insert_skill(&ok).unwrap();
+        let (name, path) = resolve_skillssh_install_target(&repo.store, "o/r/fine", "fine").unwrap();
+        assert_eq!((name.as_str(), path), ("fine", inside));
+    }
+
+    /// Every replace-in-place (update, set-source, relink, reimport) stages
+    /// next to the directory it replaces through `staged_path_for`, which
+    /// refuses a directory outside the library (#422).
+    #[test]
+    fn staging_is_refused_outside_the_library() {
+        let repo = test_repo();
+        let outside = repo._tmp.path().join("outside");
+        assert!(staged_path_for(&outside.to_string_lossy()).is_err());
+        let lib = central_repo::skills_dir();
+        assert!(staged_path_for(&lib.join("../outside").to_string_lossy()).is_err());
+        assert!(staged_path_for(&lib.to_string_lossy()).is_err());
+        let staged = staged_path_for(&lib.join("cat/fine").to_string_lossy()).unwrap();
+        assert_eq!(staged.parent(), Some(lib.join("cat").as_path()));
+    }
+
+    /// A local reimport of a record that points outside the library fails
+    /// without creating anything next to, or touching, that directory.
+    #[test]
+    fn a_reimport_recorded_outside_the_library_leaves_it_alone() {
+        let repo = test_repo();
+        let outside = central_repo::skills_dir().join("../outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SKILL.md"), "---\nname: escape\n---\nmine\n").unwrap();
+        let source = repo._tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "---\nname: escape\n---\nnew\n").unwrap();
+        let mut record = sample_skill("s-out", "escape", &outside);
+        record.source_type = "local".to_string();
+        record.source_ref = Some(source.to_string_lossy().to_string());
+        repo.store.insert_skill(&record).unwrap();
+
+        let err = reimport_local_skill_internal(&repo.store, "s-out", None).unwrap_err();
+        assert!(err.message.contains("outside the library"), "{err}");
+        assert!(fs::read_to_string(outside.join("SKILL.md")).unwrap().ends_with("mine\n"));
+        let parent = central_repo::skills_dir().parent().unwrap().to_path_buf();
+        let siblings: Vec<_> = fs::read_dir(parent).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(
+            siblings.iter().all(|n| !n.to_string_lossy().contains("staged")),
+            "staging created next to the outside directory: {siblings:?}"
+        );
+    }
+
+    /// Deleting a record that points outside the library fails and removes
+    /// nothing: not the directory, not its deployments, not the record.
+    #[test]
+    fn deleting_a_skill_recorded_outside_the_library_removes_nothing() {
+        let repo = test_repo();
+        let outside = central_repo::skills_dir().join("../outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "mine").unwrap();
+        repo.store.insert_skill(&sample_skill("s-out", "escape", &outside)).unwrap();
+        let deployed = repo._tmp.path().join("agent/escape");
+        fs::create_dir_all(&deployed).unwrap();
+        fs::write(deployed.join("SKILL.md"), "copy").unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t-out".to_string(),
+                skill_id: "s-out".to_string(),
+                tool: "cursor".to_string(),
+                target_path: deployed.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let result = delete_managed_skills_by_ids(&repo.store, &["s-out".to_string()]).unwrap();
+        assert_eq!(result.deleted, 0);
+        assert!(result.failure_reasons.iter().any(|f| f.reason.contains("outside the library")));
+        assert_eq!(result.failed, vec!["s-out".to_string()]);
+        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "mine");
+        assert!(deployed.join("SKILL.md").exists(), "its deployment is left alone too");
+        assert!(repo.store.get_skill_by_id("s-out").unwrap().is_some());
+    }
+
+    #[test]
+    fn update_and_set_source_refuse_an_outside_record_before_fetching() {
+        let repo = test_repo();
+        let outside = repo._tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), "mine").unwrap();
+        let mut skill = sample_skill("s-out", "demo", &outside);
+        skill.source_type = "git".into();
+        repo.store.insert_skill(&skill).unwrap();
+
+        let update = update_git_skill_internal(&repo.store, &skill.id, None, None, None);
+        let set_source = set_git_source_internal(&repo.store, &skill.id, "", None, None, None, true, false);
+        assert!(update.unwrap_err().message.contains("outside the library"));
+        assert!(set_source.unwrap_err().message.contains("outside the library"));
+        assert_eq!(fs::read_to_string(outside.join("keep.txt")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn relinking_an_outside_record_preserves_its_folder_and_source() {
+        let repo = test_repo();
+        let outside = repo._tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("SKILL.md"), "mine").unwrap();
+        let source = write_skill_dir("new-source");
+        let skill = sample_skill("s-out", "demo", &outside);
+        repo.store.insert_skill(&skill).unwrap();
+
+        let result = relink_local_skill_internal(&repo.store, &skill.id, &source.to_string_lossy(), None);
+        assert!(result.unwrap_err().message.contains("outside the library"));
+        assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "mine");
+        assert_eq!(repo.store.get_skill_by_id(&skill.id).unwrap().unwrap().source_ref, skill.source_ref);
     }
 
     /// A folder already in the library that no record owns is not ours to

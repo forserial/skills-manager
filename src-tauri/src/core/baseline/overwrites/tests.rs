@@ -289,6 +289,11 @@ fn run_probe(probe: &str) {
     );
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
+        // An interrupted update can unwind before it releases its git checkout.
+        // Keep child-process scratch files under the parent's TempDir.
+        .env("TMPDIR", root.path())
+        .env("TMP", root.path())
+        .env("TEMP", root.path())
         .env(PROBE_ENV, root.path())
         .env("GIT_CONFIG_COUNT", "1")
         .env(
@@ -372,6 +377,44 @@ fn no_staged_leftovers() {
 }
 
 #[test]
+fn interrupted_update_cleans_up_a_partial_copy_of_a_locally_edited_skill() {
+    run_probe("interrupted_update_probe");
+}
+
+#[test]
+#[ignore = "run with a local upstream by interrupted_update_cleans_up_a_partial_copy_of_a_locally_edited_skill"]
+fn interrupted_update_probe() {
+    let Some(root) = std::env::var_os(PROBE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let repo = test_repo();
+    let (upstream, rev) = upstream(&root);
+    let (id, dest) = install(&repo.store, &format!("{FAKE_HOST}up"), &rev, "demo");
+    write(&dest, "notes.md", "local edits\n");
+    commit(&upstream, "notes.md", "upstream edits\n", "new notes");
+    let before = snapshot(&dest);
+
+    {
+        let _fail = crate::core::fail_points::arm("install.after_file_copy");
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cmd::update_git_skill_internal(&repo.store, &id, None, None, None)
+        }));
+        let panic = interrupted.expect_err("the copy must have started");
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some("injected crash: install.after_file_copy")
+        );
+    }
+
+    assert_eq!(snapshot(&dest), before);
+    no_staged_leftovers();
+    let held = cmd::update_git_skill_internal(&repo.store, &id, None, None, None).unwrap();
+    assert!(held.is_held());
+    assert_eq!(snapshot(&dest), before);
+    no_staged_leftovers();
+}
+
+#[test]
 fn a_manual_update_holds_local_edits_until_approved() {
     run_probe("manual_update_probe");
 }
@@ -444,7 +487,9 @@ fn manual_update_probe() {
     assert!(applied.pending_overwrites.is_empty());
     assert!(fs::read_to_string(dest.join("SKILL.md")).unwrap().contains("line 2"));
     assert_eq!(fs::read_to_string(dest.join("notes.md")).unwrap(), "notes v3\n");
-    assert_eq!(baseline::load(&id).unwrap().unwrap().revision, rev3);
+    let recorded = baseline::load(&id).unwrap().expect("accepted update kept the baseline file");
+    assert_eq!(recorded.revision, rev3);
+    assert_eq!(recorded.files, baseline::manifest_of(&up).unwrap());
     no_staged_leftovers();
     let _ = rev2;
 
