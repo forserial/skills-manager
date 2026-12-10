@@ -1049,7 +1049,7 @@ struct PresetMembershipReport {
 enum InstallKind {
     Local,
     Git,
-    Skillssh,
+    Skillssh { source: String, skill_id: String },
     WellKnown,
 }
 
@@ -2521,10 +2521,10 @@ fn classify_ref(
         return Ok(InstallKind::Git);
     }
     if force_skillssh {
-        return Ok(InstallKind::Skillssh);
+        return parse_skillssh_shorthand(reference);
     }
 
-    if well_known::is_site_ref(reference) {
+    if well_known::classify_site_ref(reference)?.is_some() {
         return Ok(InstallKind::WellKnown);
     }
 
@@ -2536,34 +2536,27 @@ fn classify_ref(
         return Ok(InstallKind::Local);
     }
 
-    if reference.contains("://") || reference.ends_with(".git") || reference.starts_with("git@") {
+    if reference.contains("://") || reference.starts_with("git@") {
         return Ok(InstallKind::Git);
     }
 
-    if is_skillssh_shorthand(reference) {
-        return Ok(InstallKind::Skillssh);
+    if let Some((owner, rest)) = reference.split_once('/') {
+        let repo = rest.split(['/', '@']).next().unwrap_or_default();
+        let repo_chars = |s: &str| {
+            !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        };
+        if repo_chars(owner) && repo_chars(repo) && (repo != rest || !repo.ends_with(".git")) {
+            return parse_skillssh_shorthand(reference);
+        }
+    }
+    if reference.ends_with(".git") {
+        return Ok(InstallKind::Git);
     }
 
     bail!(
         "ambiguous ref '{}'; pass --local, --git, or --skillssh to disambiguate",
         reference
     )
-}
-
-fn is_skillssh_shorthand(s: &str) -> bool {
-    // owner/repo, owner/repo/skill, owner/repo@skill
-    fn seg_ok(s: &str) -> bool {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
-    }
-    let (head, _at_skill) = match s.split_once('@') {
-        Some((h, t)) if seg_ok(t) => (h, Some(t)),
-        Some(_) => return false,
-        None => (s, None),
-    };
-    let parts: Vec<&str> = head.split('/').collect();
-    (parts.len() == 2 || parts.len() == 3) && parts.iter().all(|p| seg_ok(p))
 }
 
 fn resolve_sync_target(store: &SkillStore, target: &SyncTarget) -> anyhow::Result<Option<String>> {
@@ -2590,7 +2583,9 @@ fn run_install(
     let (skill_id, install_name, central_path, source_type) = match kind {
         InstallKind::Local => install_local_action(store, reference, name, preset_id.as_deref())?,
         InstallKind::Git => install_git_action(store, reference, name, preset_id.as_deref())?,
-        InstallKind::Skillssh => install_skillssh_action(store, reference, preset_id.as_deref())?,
+        InstallKind::Skillssh { source, skill_id } => {
+            install_skillssh_action(store, &source, &skill_id, preset_id.as_deref())?
+        }
         InstallKind::WellKnown => {
             install_well_known_action(store, reference, name, preset_id.as_deref())?
         }
@@ -2685,23 +2680,23 @@ fn install_git_action(
 
 fn install_skillssh_action(
     store: &SkillStore,
-    shorthand: &str,
+    source: &str,
+    skill_id_field: &str,
     active_scenario: Option<&str>,
 ) -> anyhow::Result<(String, String, String, String)> {
-    let (source, skill_id_field) = parse_skillssh_shorthand(shorthand)?;
     let proxy_url = store.proxy_url();
-    let repo_url = format!("https://github.com/{}.git", source);
+    let repo_url = format!("https://github.com/{}.git", skillssh_api::encoded_repo_path(source)?);
     let cancel = Arc::new(AtomicBool::new(false));
     let temp_dir =
         git_fetcher::clone_repo_ref(&repo_url, None, Some(&cancel), proxy_url.as_deref())?;
     let result = (|| -> anyhow::Result<(String, String, String)> {
         let _lock = RepoLock::acquire_foreground("cli install skillssh")?;
         let skill_dir =
-            cmd::resolve_skill_dir(&temp_dir, None, Some(&skill_id_field)).map_err(map_app_err)?;
+            cmd::resolve_skill_dir(&temp_dir, None, Some(skill_id_field)).map_err(map_app_err)?;
         let revision = git_fetcher::get_head_revision(&temp_dir)?;
         let source_ref = format!("{}/{}", source, skill_id_field);
         let (install_name, destination) =
-            cmd::resolve_skillssh_install_target(store, &source_ref, &skill_id_field)
+            cmd::resolve_skillssh_install_target(store, &source_ref, skill_id_field)
                 .map_err(map_app_err)?;
         let install_result =
             installer::install_skill_dir_to_destination(&skill_dir, &install_name, &destination)?;
@@ -2760,18 +2755,33 @@ fn install_well_known_action(
 
 /// Parse `owner/repo`, `owner/repo@skill`, or `owner/repo/skill` into
 /// (source = "owner/repo", skill_id) — matching SkillsMP / install_from_skillssh.
-fn parse_skillssh_shorthand(s: &str) -> anyhow::Result<(String, String)> {
-    if let Some((head, skill_id)) = s.split_once('@') {
-        if head.split('/').count() != 2 {
-            bail!("invalid shorthand: '{s}' (expected owner/repo@skill)");
+fn parse_skillssh_shorthand(s: &str) -> anyhow::Result<InstallKind> {
+    let (owner, rest) = s.split_once('/').context("Expected a skills.sh owner/repo")?;
+    let (repo, skill_id) = rest.split_once(['/', '@']).unwrap_or((rest, rest));
+    let source = format!("{owner}/{repo}");
+    skillssh_api::encoded_repo_path(&source)?;
+    skillssh_api::validate_install_id(skill_id)?;
+    Ok(InstallKind::Skillssh { source, skill_id: skill_id.to_owned() })
+}
+
+#[cfg(test)]
+mod marketplace_install_tests {
+    use super::*;
+
+    #[test]
+    fn forced_and_inferred_installs_validate_the_original_id() {
+        for forced in [false, true] {
+            for raw in ["demo ", "demo\n", "CON", "a/b"] {
+                assert!(classify_ref(&format!("o/r@{raw}"), false, false, forced).is_err());
+            }
+            for raw in ["é #50%2F@", "x@y", "skill.git"] {
+                for separator in ['@', '/'] {
+                    let kind = classify_ref(&format!("o/r{separator}{raw}"), false, false, forced).unwrap();
+                    assert!(matches!(kind, InstallKind::Skillssh { source, skill_id } if source == "o/r" && skill_id == raw));
+                }
+            }
         }
-        return Ok((head.to_string(), skill_id.to_string()));
-    }
-    let parts: Vec<&str> = s.split('/').collect();
-    match parts.len() {
-        2 => Ok((s.to_string(), parts[1].to_string())),
-        3 => Ok((format!("{}/{}", parts[0], parts[1]), parts[2].to_string())),
-        _ => bail!("invalid shorthand: '{s}'"),
+        assert!(matches!(classify_ref("o/r.git", false, false, false).unwrap(), InstallKind::Git));
     }
 }
 
@@ -3172,14 +3182,10 @@ fn run_search(
         .map(|s| {
             // A source with no `/` is a website, listed under /site/ on skills.sh;
             // that URL is also what `skills install` accepts for it.
-            let (install_ref, skills_sh_url) = if s.source.contains('/') {
-                (
-                    format!("{}/{}", s.source, s.skill_id),
-                    format!("https://skills.sh/{}/{}", s.source, s.skill_id),
-                )
+            let install_ref = if s.source.contains('/') {
+                s.id
             } else {
-                let url = format!("https://skills.sh/site/{}/{}", s.source, s.skill_id);
-                (url.clone(), url)
+                s.skills_sh_url.clone()
             };
             SearchHit {
                 install_ref,
@@ -3187,7 +3193,7 @@ fn run_search(
                 source: s.source,
                 skill_id: s.skill_id,
                 installs: s.installs,
-                skills_sh_url,
+                skills_sh_url: s.skills_sh_url,
             }
         })
         .collect())

@@ -129,6 +129,7 @@ export interface ScanResult {
 }
 
 export interface SkillsShSkill {
+  skills_sh_url: string;
   id: string;
   skill_id: string;
   name: string;

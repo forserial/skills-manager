@@ -2,14 +2,44 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use super::{error::AppError, skill_metadata::is_portable_dir_name, well_known::SiteRef};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillsShSkill {
     pub id: String,
     pub skill_id: String,
+    pub skills_sh_url: String,
     pub name: String,
     pub source: String,
     pub installs: u64,
+}
+
+pub fn validate_install_id(skill_id: &str) -> Result<(), AppError> {
+    if skill_id.trim().is_empty() {
+        return Err(AppError::invalid_input("Skill id is empty"));
+    }
+    if !is_portable_dir_name(skill_id) {
+        return Err(AppError::invalid_input(format!("Invalid skill id: '{skill_id}'")));
+    }
+    Ok(())
+}
+
+pub fn encoded_repo_path(source: &str) -> Result<String, AppError> {
+    let (owner, repo) = source.split_once('/').unwrap_or_default();
+    if [owner, repo].iter().any(|s| s.is_empty() || matches!(*s, "." | "..") || s.contains(['/', '\\'])) {
+        return Err(AppError::invalid_input("Expected a skills.sh owner/repo source"));
+    }
+    Ok(format!("{}/{}", urlencoding::encode(owner), urlencoding::encode(repo)))
+}
+
+pub fn marketplace_url(source: &str, skill_id: &str) -> Result<String, AppError> {
+    if source.contains('/') {
+        validate_install_id(skill_id)?;
+        let repo = encoded_repo_path(source)?;
+        Ok(format!("https://skills.sh/{repo}/{}", urlencoding::encode(skill_id)))
+    } else {
+        Ok(SiteRef::from_parts(source, skill_id)?.canonical_url())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -125,9 +155,9 @@ fn parse_skills_array(arr: &[serde_json::Value]) -> Vec<SkillsShSkill> {
             .unwrap_or("")
             .to_string();
 
-        if source.is_empty() || skill_id.is_empty() {
+        let Ok(skills_sh_url) = marketplace_url(&source, &skill_id) else {
             continue;
-        }
+        };
 
         let id = format!("{}/{}", source, skill_id);
         if !seen.insert(id.clone()) {
@@ -144,6 +174,7 @@ fn parse_skills_array(arr: &[serde_json::Value]) -> Vec<SkillsShSkill> {
 
         skills.push(SkillsShSkill {
             id,
+            skills_sh_url,
             skill_id,
             name,
             source,
@@ -186,6 +217,9 @@ fn parse_embedded_with_regex(html: &str, pattern: &Regex) -> Vec<SkillsShSkill> 
             Some(v) => v.as_str().replace(r#"\""#, "\""),
             None => continue,
         };
+        let Ok(skills_sh_url) = marketplace_url(&source, &skill_id) else {
+            continue;
+        };
 
         let id = format!("{}/{}", source, skill_id);
         if !seen.insert(id.clone()) {
@@ -204,6 +238,7 @@ fn parse_embedded_with_regex(html: &str, pattern: &Regex) -> Vec<SkillsShSkill> 
 
         skills.push(SkillsShSkill {
             id,
+            skills_sh_url,
             skill_id,
             name,
             source,
@@ -248,6 +283,24 @@ pub fn search_skills(
 #[cfg(test)]
 mod tests {
     use super::{parse_embedded_skill_objects, parse_next_data};
+
+    #[test]
+    fn marketplace_results_use_raw_ids_and_one_encoded_segment() {
+        let id = "技能 #50%2F@";
+        let items = serde_json::json!([
+            {"source": "o/r", "skillId": "trim "},
+            {"source": "o/r", "skillId": id},
+            {"source": "example.org", "skillId": id}
+        ]);
+        let skills = super::parse_skills_array(items.as_array().unwrap());
+        assert_eq!(skills.len(), 2);
+        let encoded = "%E6%8A%80%E8%83%BD%20%2350%252F%40";
+        assert_eq!(skills[0].skills_sh_url, format!("https://skills.sh/o/r/{encoded}"));
+        assert_eq!(skills[1].skills_sh_url, format!("https://skills.sh/site/example.org/{encoded}"));
+        let site = crate::core::well_known::parse_site_ref(&skills[1].skills_sh_url).unwrap();
+        assert_eq!(site.skill_name, id);
+        assert_eq!(site.canonical_url(), skills[1].skills_sh_url);
+    }
 
     #[test]
     fn parses_legacy_next_data_payload() {

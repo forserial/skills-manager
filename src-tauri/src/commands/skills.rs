@@ -18,6 +18,7 @@ use crate::core::{
     scanner, scenario_service,
     skill_metadata::{self, is_valid_skill_dir},
     skill_store::{SkillRecord, SkillStore, SkillTargetRecord},
+    skillssh_api::{self, validate_install_id},
     sync_engine, sync_metadata,
     timing::should_log_first_or_slow,
     well_known,
@@ -1107,6 +1108,7 @@ pub async fn install_git(
     cancel_registry: State<'_, Arc<InstallCancelRegistry>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), AppError> {
+    let is_site = well_known::classify_site_ref(&repo_url)?.is_some();
     let store = store.inner().clone();
     let proxy_url = store.proxy_url();
     let registry = cancel_registry.inner().clone();
@@ -1128,7 +1130,7 @@ pub async fn install_git(
                 .ok();
         };
 
-        if well_known::is_site_ref(&repo_url) {
+        if is_site {
             let outcome = install_site_skill(
                 &store,
                 &repo_url,
@@ -1215,7 +1217,7 @@ pub async fn install_from_skillssh(
     cancel_registry: State<'_, Arc<InstallCancelRegistry>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), AppError> {
-    validate_install_id(&skill_id)?;
+    let marketplace_url = skillssh_api::marketplace_url(&source, &skill_id)?;
     let store = store.inner().clone();
     let proxy_url = store.proxy_url();
     let registry = cancel_registry.inner().clone();
@@ -1241,10 +1243,9 @@ pub async fn install_from_skillssh(
         // skills.sh also lists skills that websites publish themselves; their
         // source is the site's domain, not a GitHub `owner/repo`.
         if !source.contains('/') {
-            let site_url = format!("https://skills.sh/site/{source}/{skill_id}");
             let outcome = install_site_skill(
                 &store,
-                &site_url,
+                &marketplace_url,
                 None,
                 proxy_url.as_deref(),
                 &emit_progress,
@@ -1258,7 +1259,7 @@ pub async fn install_from_skillssh(
 
         let outcome = (|| -> Result<(String, String), AppError> {
             emit_progress("cloning");
-            let repo_url = format!("https://github.com/{}.git", source);
+            let repo_url = format!("https://github.com/{}.git", skillssh_api::encoded_repo_path(&source)?);
             let app_for_progress = app_handle.clone();
             let skill_key_for_progress = skill_key.clone();
             let progress_cb: git_fetcher::ProgressCallback = Box::new(move |msg: &str| {
@@ -1334,6 +1335,7 @@ pub async fn preview_git_install(
     cancel_registry: State<'_, Arc<InstallCancelRegistry>>,
     app_handle: tauri::AppHandle,
 ) -> Result<GitPreviewResult, AppError> {
+    let is_site = well_known::classify_site_ref(&repo_url)?.is_some();
     let store = store.inner().clone();
     let proxy_url = store.get_setting("proxy_url").ok().flatten();
     let registry = cancel_registry.inner().clone();
@@ -1343,7 +1345,7 @@ pub async fn preview_git_install(
 
     tauri::async_runtime::spawn_blocking(move || {
         use tauri::Emitter;
-        if well_known::is_site_ref(&repo_url) {
+        if is_site {
             app_handle
                 .emit(
                     "install-progress",
@@ -1474,10 +1476,11 @@ pub async fn confirm_git_install(
     items: Vec<SkillInstallItem>,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<(), AppError> {
+    let is_site = well_known::classify_site_ref(&repo_url)?.is_some();
     let store = store.inner().clone();
     let proxy_url = store.proxy_url();
     tauri::async_runtime::spawn_blocking(move || {
-        if well_known::is_site_ref(&repo_url) {
+        if is_site {
             let temp_path = validate_clone_temp_path(&temp_dir)?;
             let result: Result<(), AppError> = (|| {
                 if items.is_empty() {
@@ -3195,12 +3198,16 @@ fn should_skip_update_check(
 }
 
 pub fn git_source_from_skill(skill: &SkillRecord) -> Result<GitSkillSource, AppError> {
+    let locator_skill_id = skill_ssh_id(skill);
+    if let Some(id) = &locator_skill_id {
+        validate_install_id(id)?;
+    }
     if let Some(resolved) = &skill.source_ref_resolved {
         return Ok(GitSkillSource {
             clone_url: resolved.clone(),
             branch: skill.source_branch.clone(),
             subpath: skill.source_subpath.clone(),
-            locator_skill_id: skill_ssh_id(skill),
+            locator_skill_id,
         });
     }
 
@@ -3228,7 +3235,7 @@ pub fn git_source_from_skill(skill: &SkillRecord) -> Result<GitSkillSource, AppE
                 .rsplit_once('/')
                 .ok_or_else(|| AppError::invalid_input("Invalid skills.sh source reference"))?;
             Ok(GitSkillSource {
-                clone_url: format!("https://github.com/{}.git", repo_source),
+                clone_url: format!("https://github.com/{}.git", skillssh_api::encoded_repo_path(repo_source)?),
                 branch: skill.source_branch.clone(),
                 subpath: skill.source_subpath.clone(),
                 locator_skill_id: Some(fallback_skill_id.to_string()),
@@ -3315,9 +3322,8 @@ pub fn validate_clone_temp_path(temp_dir: &str) -> Result<PathBuf, AppError> {
 ///
 /// Both inputs are attacker-reachable. `subpath` comes from the path segment of
 /// a `…/tree/<branch>/<path>` URL the user pasted, and `skill_id` from the part
-/// after `@` in a skills.sh shorthand, which `parse_skillssh_shorthand` does not
-/// constrain to a single path segment. `Path::join` returns an absolute argument
-/// verbatim and `..` segments climb out of the checkout, so both are checked for
+/// after `@` in a skills.sh shorthand or from a stored locator. `Path::join`
+/// returns an absolute argument verbatim and `..` segments climb out of the checkout, so both are checked for
 /// containment: without that, `install` copies the resolved directory into the
 /// library — which for a git-backed library can then be pushed to the user's
 /// backup remote.
@@ -3379,18 +3385,6 @@ pub fn resolve_skillssh_install_target(
     resolve_install_target(store, "skillssh", source_ref, skill_id)
 }
 
-/// Validate before looking up a record or embedding a marketplace ID in a URL,
-/// since URL parsing can normalize an invalid ID into a different name.
-fn validate_install_id(skill_id: &str) -> Result<(), AppError> {
-    if skill_id.trim().is_empty() {
-        return Err(AppError::invalid_input("Skill id is empty"));
-    }
-    if !skill_metadata::is_portable_dir_name(skill_id) {
-        return Err(AppError::invalid_input(format!("Invalid skill id: '{skill_id}'")));
-    }
-    Ok(())
-}
-
 /// A reinstall keeps the directory its record already owns; a new skill takes
 /// the first name that is neither another record's (even with identical
 /// content) nor an existing folder, which installing would replace.
@@ -3420,7 +3414,12 @@ fn resolve_install_target(
         };
         let candidate_path = central_repo::skills_dir().join(&candidate_name);
         let candidate_path_str = candidate_path.to_string_lossy().to_string();
-        let occupied = candidate_path.exists()
+        let has_entry = match std::fs::symlink_metadata(&candidate_path) {
+            Ok(_) => true, // A dangling link also owns its name.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(AppError::io(err)),
+        };
+        let occupied = has_entry
             || store
                 .get_skill_by_central_path(&candidate_path_str)
                 .map_err(AppError::db)?
@@ -3434,17 +3433,47 @@ fn resolve_install_target(
     }
 }
 
-/// `path` lies below `root` (not equal to it) by plain components, so no
-/// `..` can walk it back out.
+/// Verify every existing component, including the leaf. A missing suffix is
+/// safe only after its nearest existing parent has passed the same check.
 fn is_strictly_inside(path: &Path, root: &Path) -> bool {
     use std::path::Component;
-    match path.strip_prefix(root) {
-        Ok(rest) => {
-            rest.components().next().is_some()
-                && rest.components().all(|c| matches!(c, Component::Normal(_)))
-        }
-        Err(_) => false,
+
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return false;
     }
+    let Ok(physical_root) = root.canonicalize() else { return false };
+    let prefix: PathBuf = path.components().take(root.components().count()).collect();
+    if prefix != root {
+        // Accept case variants only when the filesystem confirms the same
+        // root. An unrelated link pointing back into the library is not a record path.
+        let same_spelling = cfg!(windows) && prefix.components().zip(root.components()).all(|(a, b)| {
+            a.as_os_str().to_string_lossy().to_uppercase() == b.as_os_str().to_string_lossy().to_uppercase()
+        });
+        if !same_spelling || prefix.canonicalize().ok().as_ref() != Some(&physical_root) {
+            return false;
+        }
+    }
+    let Ok(suffix) = path.strip_prefix(&prefix) else { return false };
+    if suffix.as_os_str().is_empty()
+        || !suffix.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return false;
+    }
+
+    let mut current = prefix;
+    for component in suffix.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+            Ok(_) => {}
+        }
+        let Ok(resolved) = current.canonicalize() else { return false };
+        if resolved == physical_root || !resolved.starts_with(&physical_root) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The library directory a record names, for an operation about to replace
@@ -3795,6 +3824,8 @@ mod tests {
 
     impl Drop for TestRepo {
         fn drop(&mut self) {
+            central_repo::set_test_config_path_override(None);
+            central_repo::set_test_home_dir_override(None);
             central_repo::set_test_base_dir_override(None);
         }
     }
@@ -3803,6 +3834,8 @@ mod tests {
         let lock = central_repo::test_base_dir_lock();
         let tmp = tempdir().unwrap();
         let base = tmp.path().join("repo");
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(tmp.path().join("config.json")));
         central_repo::set_test_base_dir_override(Some(base.clone()));
         fs::create_dir_all(central_repo::skills_dir()).unwrap();
         let store = SkillStore::new(&base.join("test.db")).unwrap();
@@ -4967,8 +5000,7 @@ mod tests {
 
     #[test]
     fn resolve_rejects_a_locator_that_escapes_the_checkout() {
-        // `owner/repo@../../x` survives parse_skillssh_shorthand, which only
-        // checks the owner/repo half, so the locator itself can climb out.
+        // Stored locators can predate marketplace input validation.
         let tmp = tempdir().unwrap();
         write_skill(&tmp.path().join("outside"), "outside");
         let repo = tmp.path().join("repo");
@@ -5103,6 +5135,17 @@ mod tests {
         assert_eq!(original.source_ref.as_deref(), Some(feishu));
     }
 
+    #[test]
+    fn website_install_keeps_the_decoded_id_as_its_directory_and_encoded_url_as_its_source() {
+        let repo = test_repo();
+        let source = site_skill_source("website content");
+        let name = "技能 #50%2F@";
+        let url = skillssh_api::marketplace_url("example.org", name).unwrap();
+        let (id, installed) = install_site_skill_dir(&repo.store, &url, source.path(), None, "r", None, None).unwrap();
+        assert_eq!(installed.central_path, central_repo::skills_dir().join(name));
+        assert_eq!(repo.store.get_skill_by_id(&id).unwrap().unwrap().source_ref, Some(url));
+    }
+
     /// A skills.sh id becomes a directory name in the library, so only one
     /// plain path segment is accepted (#422), checked before any record is
     /// looked up; ordinary names still install under their own name.
@@ -5187,6 +5230,64 @@ mod tests {
         assert!(staged_path_for(&lib.to_string_lossy()).is_err());
         let staged = staged_path_for(&lib.join("cat/fine").to_string_lossy()).unwrap();
         assert_eq!(staged.parent(), Some(lib.join("cat").as_path()));
+    }
+
+    #[test]
+    fn recorded_paths_check_linked_parents_and_leaves_before_staging_or_reinstall() {
+        let repo = test_repo();
+        let library = central_repo::skills_dir();
+        let outside = repo._tmp.path().join("other");
+        fs::create_dir_all(outside.join("existing")).unwrap();
+        fs::write(outside.join("existing/marker"), b"original").unwrap();
+        let link = library.join("linked");
+        #[cfg(windows)]
+        junction::create(&outside, &link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        for (i, path) in [link.clone(), link.join("existing"), link.join("absent")].iter().enumerate() {
+            let id = format!("example-{i}");
+            let source = format!("owner/repo/{id}");
+            let mut skill = sample_skill(&id, &id, path);
+            skill.source_type = "skillssh".into();
+            skill.source_ref = Some(source.clone());
+            repo.store.insert_skill(&skill).unwrap();
+            assert!(staged_path_for(&skill.central_path).is_err());
+            assert!(resolve_skillssh_install_target(&repo.store, &source, &id).is_err());
+        }
+        assert_eq!(fs::read(outside.join("existing/marker")).unwrap(), b"original");
+        assert!(!outside.join("absent").exists());
+
+        let dangling = library.join("dangling");
+        let target = repo._tmp.path().join("removed");
+        fs::create_dir(&target).unwrap();
+        #[cfg(windows)]
+        junction::create(&target, &dangling).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &dangling).unwrap();
+        fs::remove_dir(target).unwrap();
+        assert!(staged_path_for(&dangling.to_string_lossy()).is_err());
+        assert!(staged_path_for(&dangling.join("absent").to_string_lossy()).is_err());
+        let (name, _) = resolve_skillssh_install_target(&repo.store, "o/r/dangling", "dangling").unwrap();
+        assert_eq!(name, "dangling-2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recorded_paths_use_the_filesystems_root_casing() {
+        let _repo = test_repo();
+        let library = central_repo::skills_dir();
+        let alternate = library.with_file_name("SKILLS");
+        // A case-sensitive library parent distinguishes these two names.
+        fs::write(library.join("identity"), b"scratch library").unwrap();
+        let same_root = alternate.join("identity").is_file();
+        for leaf in ["present", "missing"] {
+            if leaf == "present" {
+                fs::create_dir(library.join(leaf)).unwrap();
+            }
+            assert_eq!(library_dir(&alternate.join(leaf).to_string_lossy()).is_ok(), same_root);
+        }
+        assert!(library_dir(&alternate.to_string_lossy()).is_err());
     }
 
     /// A local reimport of a record that points outside the library fails

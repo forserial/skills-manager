@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use super::error::AppError;
 use reqwest::blocking::Client;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -26,10 +27,22 @@ pub struct SiteRef {
 }
 
 impl SiteRef {
+    pub(super) fn from_parts(domain: &str, skill: &str) -> Result<Self, AppError> {
+        super::skillssh_api::validate_install_id(skill)?;
+        if !is_safe_segment(domain) {
+            return Err(AppError::invalid_input("Invalid skills.sh site domain"));
+        }
+        Ok(Self {
+            source_url: format!("https://{domain}/"),
+            domain: domain.to_owned(),
+            skill_name: skill.to_owned(),
+        })
+    }
+
     /// One spelling whether or not the link used `www.`, so the market, a
     /// pasted link and the CLI all record the same source.
     pub fn canonical_url(&self) -> String {
-        format!("https://skills.sh/site/{}/{}", self.domain, self.skill_name)
+        format!("https://skills.sh/site/{}/{}", self.domain, urlencoding::encode(&self.skill_name))
     }
 }
 
@@ -47,35 +60,35 @@ struct DiscoveryIndex {
 }
 
 pub fn parse_site_ref(input: &str) -> Result<SiteRef> {
-    let parsed = reqwest::Url::parse(input.trim()).context("Invalid skills.sh URL")?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("skills.sh URL is missing a host"))?;
-    if !SITE_HOSTS.contains(&host) {
-        bail!("Expected a skills.sh /site/<domain>/<skill> URL");
-    }
+    classify_site_ref(input)?.context("Expected a skills.sh /site/<domain>/<skill> URL")
+}
 
-    let Some(mut segments) = parsed.path_segments() else {
-        bail!("Expected a skills.sh /site/<domain>/<skill> URL");
+pub fn classify_site_ref(input: &str) -> Result<Option<SiteRef>, AppError> {
+    // URL parsers discard tabs/newlines and normalize dot segments. Split the
+    // original path first so validation sees the ID the caller supplied.
+    let Some(path) = site_path(input) else {
+        return Ok(None);
     };
-    let (Some("site"), Some(domain), Some(skill), None) =
-        (segments.next(), segments.next(), segments.next(), segments.next())
-    else {
-        bail!("Expected a skills.sh /site/<domain>/<skill> URL");
+    let Some((domain, encoded_skill)) = path.split_once('/') else {
+        return Err(AppError::invalid_input("Expected a skills.sh /site/<domain>/<skill> URL"));
     };
-    if !is_safe_segment(domain) || !is_safe_segment(skill) {
-        bail!("Invalid skills.sh site reference");
-    }
+    let skill = urlencoding::decode(encoded_skill)
+        .map_err(|_| AppError::invalid_input("Invalid UTF-8 in skills.sh ID"))?;
+    SiteRef::from_parts(domain, &skill).map(Some)
+}
 
-    Ok(SiteRef {
-        source_url: format!("https://{domain}/"),
-        domain: domain.to_string(),
-        skill_name: skill.to_string(),
-    })
+fn site_path(input: &str) -> Option<&str> {
+    let (scheme, rest) = input.split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let origin = reqwest::Url::parse(&format!("{scheme}://{authority}")).ok()?;
+    if !SITE_HOSTS.contains(&origin.host_str()?) {
+        return None;
+    }
+    path.split(['?', '#']).next()?.strip_prefix("site/")
 }
 
 pub fn is_site_ref(input: &str) -> bool {
-    parse_site_ref(input).is_ok()
+    matches!(classify_site_ref(input), Ok(Some(_)))
 }
 
 pub fn download_site_skill(input: &str, proxy_url: Option<&str>) -> Result<DownloadedSkill> {
@@ -180,7 +193,7 @@ fn download_v1_entry(
     let base = index
         .url
         .join("./")?
-        .join(&format!("{skill_name}/"))?;
+        .join(&format!("{}/", urlencoding::encode(skill_name)))?;
     if files.len() > MAX_ARCHIVE_ENTRIES {
         bail!("Skill contains too many files");
     }
@@ -198,7 +211,9 @@ fn download_v1_entry(
     for file in files {
         let file = file.as_str().expect("preflight checked file paths");
         let destination = skill_dir.join(safe_relative_path(file)?);
-        let url = base.join(file)?;
+        let mut url = base.clone();
+        url.path_segments_mut().map_err(|_| anyhow::anyhow!("Invalid website skill URL"))?
+            .pop_if_empty().extend(file.split('/'));
         let bytes = get_bytes_limited(client, &url, remaining)?;
         remaining -= bytes.len() as u64;
         if let Some(parent) = destination.parent() {
@@ -407,6 +422,15 @@ mod tests {
     }
 
     #[test]
+    fn site_ids_are_validated_before_url_normalization_and_after_decoding() {
+        for raw in ["demo ", "x\ty", "demo%20", "CON", "a%2Fb", "%FF", "a/../demo"] {
+            let url = format!("https://skills.sh/site/example.org/{raw}");
+            assert!(classify_site_ref(&url).is_err());
+            assert!(parse_site_ref(&url).is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn does_not_treat_github_urls_as_site_refs() {
         assert!(!is_site_ref("https://github.com/uizze/uizze"));
     }
@@ -588,10 +612,11 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = reqwest::Url::parse(&format!("http://{}/index.json", listener.local_addr().unwrap())).unwrap();
         let server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for expected in ["/demo%20%2350%25/SKILL.md", "/demo%20%2350%25/reference/guide%23two.md"] {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 4096];
-                stream.read(&mut request).unwrap();
+                let mut request = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut request).unwrap();
+                assert!(request.starts_with(&format!("GET {expected} HTTP/")), "{request}");
                 // Each file fits the per-download limit; their sum does not.
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", 26 * 1024 * 1024).unwrap();
                 for _ in 0..(26 * 1024 * 1024 / 8192) {
@@ -600,15 +625,15 @@ mod tests {
             }
         });
         let index = DiscoveryIndex { url, payload: Value::Null };
-        let entry = serde_json::json!({"files":["SKILL.md", "reference/guide.md"]});
+        let entry = serde_json::json!({"files":["SKILL.md", "reference/guide#two.md"]});
         let temp_path;
         {
             let temp = tempfile::tempdir().unwrap();
             temp_path = temp.path().to_path_buf();
-            let error = download_v1_entry(&Client::new(), &index, &entry, "demo", temp.path()).unwrap_err();
+            let error = download_v1_entry(&Client::new(), &index, &entry, "demo #50%", temp.path()).unwrap_err();
             assert!(error.to_string().contains("limit"), "{error}");
             assert_eq!(std::fs::metadata(temp.path().join("SKILL.md")).unwrap().len(), 26 * 1024 * 1024);
-            assert!(!temp.path().join("reference/guide.md").exists());
+            assert!(!temp.path().join("reference/guide#two.md").exists());
         }
         assert!(!temp_path.exists(), "partial download must never survive as an installable bundle");
         server.join().unwrap();
