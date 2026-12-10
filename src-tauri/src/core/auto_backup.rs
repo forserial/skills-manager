@@ -89,6 +89,7 @@ pub(crate) enum Outcome {
     /// §4 收窄阻尼: the remote touches a skill with an unresolved local
     /// conflict — deliberate backpressure until a manual decision.
     PausedOnConflict,
+    PushFailed(String),
     Failed(String),
 }
 
@@ -150,6 +151,7 @@ fn handle_outcome<R: Runtime>(app: &AppHandle<R>, store: &SkillStore, outcome: O
         had_error
     };
 
+    let push_failure_recorded = matches!(outcome, Outcome::PushFailed(_));
     match outcome {
         Outcome::Skipped(reason) => {
             if reason == "repo busy" {
@@ -184,12 +186,15 @@ fn handle_outcome<R: Runtime>(app: &AppHandle<R>, store: &SkillStore, outcome: O
             );
             emit(AutoBackupPayload { ok: false, pending: true, error: None });
         }
-        Outcome::Failed(msg) => {
+        Outcome::PushFailed(msg) | Outcome::Failed(msg) => {
+            let msg = super::backup_health::sanitize(&msg);
+            if !push_failure_recorded {
+                if let Err(e) = store.set_setting(SETTING_LAST_ERROR, &msg) {
+                    log::warn!("auto backup: failed to persist error: {e:#}");
+                }
+            }
             CONSECUTIVE_FAILURES.fetch_add(1, Ordering::AcqRel);
             log::warn!("auto backup: failed: {msg}");
-            if let Err(e) = store.set_setting(SETTING_LAST_ERROR, &msg) {
-                log::warn!("auto backup: failed to persist error: {e:#}");
-            }
             // Re-arm so the round retries after the (backed-off) quiet period.
             notify_central_change();
             emit(AutoBackupPayload { ok: false, pending: false, error: Some(msg) });
@@ -305,7 +310,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Outcome {
         Ok(status) => status,
         Err(e) => return Outcome::Failed(format!("{e:#}")),
     };
-    let needs_push = committed || status.ahead > 0 || status.upstream_health == "no_upstream";
+    let needs_push = committed || status.ahead > 0 || matches!(status.upstream_health.as_str(), "no_upstream" | "push_failed");
     if !needs_push {
         return Outcome::UpToDate;
     }
@@ -323,7 +328,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Outcome {
                 notify_central_change();
                 Outcome::RemoteAhead
             } else {
-                Outcome::Failed(msg)
+                Outcome::PushFailed(msg)
             }
         }
     }

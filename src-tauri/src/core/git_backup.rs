@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::backup_commit::{self, CommitOutcome};
+use super::backup_health::{self, sanitize as redact_urls_in_text, PushHistory};
 use super::git2_engine;
 use super::git_command::git_command;
 use super::git_credentials;
@@ -60,8 +61,12 @@ pub struct GitBackupStatus {
     /// Snapshot tag restored most recently (when HEAD is a restore commit)
     pub restored_from_tag: Option<String>,
     /// Health of the relationship to the configured remote.
-    /// One of: "healthy", "no_remote", "no_upstream", "unrelated_histories", "detached".
+    /// Includes "push_failed" while the last push is unresolved.
     pub upstream_health: String,
+    pub commits_waiting: u32,
+    #[serde(flatten)]
+    pub push_history: PushHistory,
+    pub last_auto_error: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -163,13 +168,16 @@ pub fn fetch_remote(skills_dir: &Path) -> Result<()> {
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_else(|_| "main".to_string());
     if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
-        if let Err(e) = git2_engine::fetch(skills_dir, Some(&branch), &url) {
-            log::warn!("git fetch (git2, best-effort): {e:#}");
+        match git2_engine::fetch(skills_dir, Some(&branch), &url) {
+            Ok(()) => backup_health::after_fetch(skills_dir, &branch)?,
+            Err(e) => log::warn!("git fetch (git2, best-effort): {e:#}"),
         }
         return Ok(());
     }
     let env = remote_credential_env(skills_dir);
-    let _ = run_git_env(skills_dir, &["fetch", "--quiet", "origin", &branch], &env);
+    if run_git_env(skills_dir, &["fetch", "--quiet", "origin", &branch], &env).is_ok() {
+        backup_health::after_fetch(skills_dir, &branch)?;
+    }
     Ok(())
 }
 
@@ -203,12 +211,15 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
             current_snapshot_tag: None,
             restored_from_tag: None,
             upstream_health: "no_remote".to_string(),
+            commits_waiting: 0,
+            push_history: PushHistory::default(),
+            last_auto_error: None,
         });
     }
 
     let remote_url = run_git(skills_dir, &["remote", "get-url", "origin"])
         .ok()
-        .map(|url| redact_url(&url));
+        .map(|url| redact_urls_in_text(&url));
 
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
 
@@ -248,7 +259,7 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
 
     let upstream_health = detect_upstream_health(skills_dir, remote_url.is_some());
 
-    Ok(GitBackupStatus {
+    let mut status = GitBackupStatus {
         is_repo: true,
         remote_url,
         branch,
@@ -261,7 +272,12 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
         current_snapshot_tag,
         restored_from_tag,
         upstream_health,
-    })
+        commits_waiting: ahead,
+        push_history: PushHistory::default(),
+        last_auto_error: None,
+    };
+    backup_health::apply(skills_dir, &mut status)?;
+    Ok(status)
 }
 
 /// Detect how the local repo relates to the configured remote.
@@ -584,6 +600,10 @@ pub fn push(skills_dir: &Path) -> Result<()> {
 }
 
 pub(crate) fn push_unlocked(skills_dir: &Path) -> Result<()> {
+    backup_health::record_push(skills_dir, push_branch_and_tags(skills_dir))
+}
+
+fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
     ensure_repo(skills_dir)?;
 
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -742,7 +762,8 @@ pub(crate) fn fetch_branch(skills_dir: &Path, branch: &str) -> Result<()> {
     } else {
         let env = remote_credential_env(skills_dir);
         run_git_env_checked(skills_dir, &["fetch", "origin", branch], &env)
-    }
+    }?;
+    backup_health::after_fetch(skills_dir, branch)
 }
 
 /// Line-level merge of the already-fetched remote branch via system git —
@@ -1121,7 +1142,7 @@ pub(crate) fn clone_into_unlocked(
 
     log::info!(
         "git clone: cloning {} (existing_local_content={has_existing})",
-        redact_url(url)
+        redact_urls_in_text(url)
     );
 
     // Clone
@@ -2093,41 +2114,6 @@ fn copy_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst).map(|_| ())
 }
 
-fn redact_urls_in_text(text: &str) -> String {
-    text.split_whitespace()
-        .map(redact_url)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Mask credentials embedded in a URL's userinfo (the `user:token@` before the
-/// host). Note: this only covers the userinfo form, not credentials passed as
-/// query parameters (e.g. `?token=…`); our remote URLs never use that form.
-fn redact_url(url: &str) -> String {
-    let Some(scheme_pos) = url.find("://") else {
-        return url.to_string();
-    };
-    let auth_start = scheme_pos + 3;
-    let rest = &url[auth_start..];
-
-    let end_auth = rest
-        .find(['/', '?', '#'])
-        .map(|idx| auth_start + idx)
-        .unwrap_or(url.len());
-    let auth_part = &url[auth_start..end_auth];
-
-    if let Some(at_rel) = auth_part.find('@') {
-        let at_pos = auth_start + at_rel;
-        let mut masked = String::with_capacity(url.len());
-        masked.push_str(&url[..auth_start]);
-        masked.push_str("***@");
-        masked.push_str(&url[at_pos + 1..]);
-        masked
-    } else {
-        url.to_string()
-    }
-}
-
 fn parse_restored_from_tag_message(message: &str) -> Option<String> {
     let prefix = "restore: switch skills library to ";
     let tag = message.strip_prefix(prefix)?.trim();
@@ -2148,36 +2134,36 @@ mod tests {
     #[test]
     fn redact_url_with_credentials() {
         assert_eq!(
-            redact_url("https://user:token@github.com/acme/repo.git"),
-            "https://***@github.com/acme/repo.git"
+            redact_urls_in_text("https://user:token@github.com/acme/repo.git"),
+            "https://github.com/acme/repo.git"
         );
     }
 
     #[test]
     fn redact_url_with_token_only() {
         assert_eq!(
-            redact_url("https://ghp_abc123@github.com/acme/repo.git"),
-            "https://***@github.com/acme/repo.git"
+            redact_urls_in_text("https://ghp_abc123@github.com/acme/repo.git"),
+            "https://github.com/acme/repo.git"
         );
     }
 
     #[test]
     fn redact_url_no_credentials_unchanged() {
         assert_eq!(
-            redact_url("https://github.com/acme/repo.git"),
+            redact_urls_in_text("https://github.com/acme/repo.git"),
             "https://github.com/acme/repo.git"
         );
     }
 
     #[test]
     fn redact_url_not_a_url_unchanged() {
-        assert_eq!(redact_url("just-a-string"), "just-a-string");
+        assert_eq!(redact_urls_in_text("just-a-string"), "just-a-string");
     }
 
     #[test]
     fn redact_url_ssh_no_scheme_unchanged() {
         assert_eq!(
-            redact_url("git@github.com:acme/repo.git"),
+            redact_urls_in_text("git@github.com:acme/repo.git"),
             "git@github.com:acme/repo.git"
         );
     }
@@ -2188,7 +2174,7 @@ mod tests {
     fn redact_urls_in_text_mixed_content() {
         let input = "failed to push to https://user:pass@github.com/repo.git (error)";
         let result = redact_urls_in_text(input);
-        assert!(result.contains("***@github.com/repo.git"));
+        assert!(result.contains("https://github.com/repo.git"));
         assert!(!result.contains("user:pass"));
     }
 

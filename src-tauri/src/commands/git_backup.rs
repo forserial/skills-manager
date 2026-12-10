@@ -18,7 +18,7 @@ static FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// context alone ("object merge aborted…") hides the actual reason (e.g.
 /// which validation rule failed), which is what the failure card must show.
 fn classify_git_chain(e: anyhow::Error) -> AppError {
-    AppError::classify_git_error(format!("{e:#}"))
+    AppError::classify_git_error(crate::core::backup_health::sanitize(&format!("{e:#}")))
 }
 
 /// Push the persisted engine choice (`git_backup_engine` = "git2" | "system")
@@ -365,16 +365,8 @@ pub async fn git_backup_commit(
 #[tauri::command]
 pub async fn git_backup_push(store: State<'_, Arc<SkillStore>>) -> Result<(), AppError> {
     sync_engine_pref(&store);
-    let store = store.inner().clone();
     let skills_dir = central_repo::skills_dir();
-    tokio::task::spawn_blocking(move || {
-        git_backup::push(&skills_dir).map_err(classify_git_chain)?;
-        // A successful manual push also resolves any lingering auto-backup
-        // failure — the persistent failure card must not outlive the problem.
-        let _ = store.set_setting(crate::core::auto_backup::SETTING_LAST_ERROR, "");
-        Ok(())
-    })
-    .await?
+    tokio::task::spawn_blocking(move || git_backup::push(&skills_dir).map_err(classify_git_chain)).await?
 }
 
 #[tauri::command]
@@ -486,7 +478,7 @@ pub(crate) fn run_sync_blocking(
 
         let status = git_backup::get_status(skills_dir)?;
         let needs_push =
-            committed || status.ahead > 0 || status.upstream_health == "no_upstream";
+            committed || status.ahead > 0 || matches!(status.upstream_health.as_str(), "no_upstream" | "push_failed");
         if !needs_push {
             break;
         }
@@ -512,10 +504,6 @@ pub(crate) fn run_sync_blocking(
         }
     }
 
-    if pushed {
-        // A successful sync also clears a lingering auto-backup failure card.
-        let _ = store.set_setting(crate::core::auto_backup::SETTING_LAST_ERROR, "");
-    }
     store.log_audit(
         crate::core::audit_log::AuditDraft::new("sync")
             .detail(format!(

@@ -93,6 +93,15 @@
     "errorGeneric": "启用失败。"
   },
   "backup": {
+    "pushFailure": {
+      "title": "备份推送失败",
+      "waiting_one": "{{count}} 个提交等待推送到备份远程仓库。",
+      "waiting_other": "{{count}} 个提交等待推送到备份远程仓库。",
+      "open": "打开备份",
+      "history": "连续推送失败次数：{{count}}",
+      "lastSuccess": "上次推送成功：{{time}}",
+      "lastFailure": "上次推送失败：{{time}}"
+    },
     "title": "备份",
     "subtitle": "连接一次后，就可以在一个页面完成备份、恢复和断开。",
     "status": {

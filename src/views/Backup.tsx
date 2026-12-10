@@ -1,3 +1,4 @@
+import { onBackupStatusChanged } from "../lib/backupStatusEvents";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -100,7 +101,7 @@ export function Backup() {
   const [restoreVersionTag, setRestoreVersionTag] = useState<string | null>(null);
   const [restoringVersionTag, setRestoringVersionTag] = useState<string | null>(null);
   const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState(false);
-  const [backupError, setBackupError] = useState<string | null>(null);
+  const [operationError, setBackupError] = useState<string | null>(null);
   const [sizeReport, setSizeReport] = useState<GitBackupSizeReport | null>(null);
   const [githubToken, setGithubToken] = useState("");
   const [githubRepoName, setGithubRepoName] = useState(DEFAULT_GITHUB_REPO);
@@ -120,7 +121,7 @@ export function Backup() {
   const [revokeConfirmOpen, setRevokeConfirmOpen] = useState(false);
   const [deleteRemoteConfirmOpen, setDeleteRemoteConfirmOpen] = useState(false);
   const [reconnectMode, setReconnectMode] = useState(false);
-  const [backupErrorRaw, setBackupErrorRaw] = useState("");
+  const [operationErrorRaw, setBackupErrorRaw] = useState("");
 
   // Abandon an in-flight device-flow poll loop when leaving the page.
   useEffect(() => () => {
@@ -131,6 +132,11 @@ export function Backup() {
     (error: unknown) => mapGitErrorMessage(error, t),
     [t],
   );
+  const storedError = gitStatus?.last_push_error || gitStatus?.last_auto_error;
+  const backupError = storedError ? mapGitError(storedError) : operationError;
+  const backupErrorRaw = storedError || operationErrorRaw;
+
+  useEffect(() => onBackupStatusChanged(setGitStatus), []);
 
   const isSyncConflictError = (error: unknown) => {
     const message = getErrorMessage(error, "");
@@ -201,17 +207,6 @@ export function Backup() {
           setAutoBackupEnabled(!["off", "false", "0", "no"].includes(normalized));
         })
         .catch(() => {});
-      // A failed automatic backup persists until a backup succeeds (§3.4) —
-      // resurface it when the page opens.
-      api.getSettings("backup_last_auto_error")
-        .then((v) => {
-          const raw = (v ?? "").trim();
-          if (raw) {
-            setBackupError(mapGitError(raw));
-            setBackupErrorRaw(raw);
-          }
-        })
-        .catch(() => {});
       api.getSettings("github_auth_method")
         .then((v) => setAuthMethod((v ?? "").trim()))
         .catch(() => {});
@@ -232,8 +227,8 @@ export function Backup() {
     const unlistenPromise = listen<{ ok: boolean; pending: boolean; error: string | null }>(
       "backup-auto-completed",
       (event) => {
-        setBackupError(event.payload.error ? mapGitError(event.payload.error) : null);
-        setBackupErrorRaw(event.payload.error ?? "");
+        setBackupError(null);
+        setBackupErrorRaw("");
         void refreshGitStatus();
         void refreshVersions();
         void refreshPendingConflicts();
@@ -499,8 +494,9 @@ export function Backup() {
       setBackupErrorRaw("");
       await Promise.all([refreshGitStatus(true), refreshVersions()]);
     } catch (error) {
-      setBackupError(mapGitError(error));
-      setBackupErrorRaw(getErrorMessage(error, ""));
+      const latest = await refreshGitStatus();
+      setBackupError(latest?.last_push_error ? null : mapGitError(error));
+      setBackupErrorRaw(latest?.last_push_error ? "" : getErrorMessage(error, ""));
       const message = getErrorMessage(error, "");
       if (message.includes("pending on both devices")) {
         // Object-merge block (§4 双侧声明): the fix is resolving the pending
@@ -508,7 +504,6 @@ export function Backup() {
         toast.error(t("backup.conflicts.blockedBothDevices"), { duration: 12000 });
       } else if (isRecoverableSetupError(error)) {
         toast.error(mapGitError(error));
-        const latest = await refreshGitStatus();
         setRecoveryReason(isSyncConflictError(error) ? "conflict" : (latest?.upstream_health ?? "unrelated_histories"));
         setRecoveryOpen(true);
       } else {
@@ -805,6 +800,15 @@ export function Backup() {
                 <div className="min-w-0">
                   <h2 className="text-[14px] font-semibold text-primary">{statusMeta.title}</h2>
                   <p className="mt-1 text-[13px] leading-5 text-muted">{statusMeta.description}</p>
+                  {gitStatus?.last_push_success_at && (
+                    <p className="text-[12px] text-muted">{t("backup.pushFailure.lastSuccess", { time: new Date(gitStatus.last_push_success_at).toLocaleString() })}</p>
+                  )}
+                  {gitStatus?.last_push_failure_at && (
+                    <p className="text-[12px] text-muted">{t("backup.pushFailure.lastFailure", { time: new Date(gitStatus.last_push_failure_at).toLocaleString() })}</p>
+                  )}
+                  {gitStatus?.upstream_health === "push_failed" && (
+                    <p className="text-[12px] text-muted">{t("backup.pushFailure.history", { count: gitStatus.consecutive_push_failures })}</p>
+                  )}
                   <div className="mt-3 grid gap-2 text-[12px] text-tertiary sm:grid-cols-2">
                     <div className="min-w-0">
                       <div className="text-faint">{t("backup.connection.repository")}</div>

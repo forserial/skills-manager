@@ -680,6 +680,16 @@ impl SkillStore {
             Some(v) => v,
         };
 
+        if key == super::auto_backup::SETTING_LAST_ERROR {
+            let clean = super::backup_health::sanitize(&value);
+            if clean != value {
+                self.conn.lock().unwrap().execute(
+                    "UPDATE settings SET value=?1 WHERE key=?2 AND value=?3",
+                    params![clean, key, value],
+                )?;
+            }
+            return Ok(Some(clean));
+        }
         if SENSITIVE_KEYS.contains(&key) {
             if crypto::is_encrypted(&value) {
                 // Happy path: already encrypted, just decrypt.
@@ -702,6 +712,8 @@ impl SkillStore {
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let stored = if SENSITIVE_KEYS.contains(&key) {
             crypto::encrypt(&self.secret_key, value)?
+        } else if key == super::auto_backup::SETTING_LAST_ERROR {
+            super::backup_health::sanitize(value)
         } else {
             value.to_string()
         };

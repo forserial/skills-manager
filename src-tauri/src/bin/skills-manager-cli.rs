@@ -15,6 +15,8 @@ use app_lib::core::{
 };
 use app_lib::core::watched_upstreams;
 use app_lib::core::reindex_guard; // sm-69q.18
+#[path = "../cli/backup_status.rs"]
+mod backup_status;
 // sm-69q.16: `skills orphans`. CLI-only modules live in src/cli/, not in a
 // folder under src/bin/: Tauri's bundler treats every src/bin/ subfolder as
 // a binary to package, and the release build fails looking for it.
@@ -4607,7 +4609,7 @@ fn run_git(
 ) -> anyhow::Result<()> {
     match args.command {
         GitCommand::Status => {
-            print_json(&git_backup::get_status(&central_repo::skills_dir())?, json)
+            println!("{}", backup_status::render(&central_repo::skills_dir(), json)?);
         }
         GitCommand::Init => {
             // No settings store on this path; the hostname default matches
