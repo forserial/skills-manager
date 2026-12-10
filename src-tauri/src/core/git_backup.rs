@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::backup_commit::{self, CommitOutcome};
 use super::git2_engine;
 use super::git_command::git_command;
 use super::git_credentials;
@@ -463,6 +464,14 @@ pub fn commit_all(skills_dir: &Path, message: &str) -> Result<()> {
 }
 
 pub(crate) fn commit_all_unlocked(skills_dir: &Path, message: &str) -> Result<()> {
+    match stage_and_commit_unlocked(skills_dir, message)? {
+        CommitOutcome::Committed => Ok(()),
+        CommitOutcome::Unchanged => anyhow::bail!("Nothing to commit"),
+    }
+}
+
+/// [`commit_all_unlocked`] for callers that go on when nothing is staged.
+pub(crate) fn stage_and_commit_unlocked(skills_dir: &Path, message: &str) -> Result<CommitOutcome> {
     ensure_repo(skills_dir)?;
     ensure_gitignore(skills_dir)?;
     // Cleanup, not a precondition: a failure here means the backup carries a few
@@ -489,7 +498,7 @@ pub(crate) fn commit_all_unlocked(skills_dir: &Path, message: &str) -> Result<()
     let status = run_git(skills_dir, &["status", "--porcelain"])?;
     if status.is_empty() {
         log::info!("git commit: working tree clean, nothing to commit");
-        anyhow::bail!("Nothing to commit");
+        return Ok(CommitOutcome::Unchanged);
     }
 
     run_git_checked(
@@ -497,7 +506,7 @@ pub(crate) fn commit_all_unlocked(skills_dir: &Path, message: &str) -> Result<()
         &["commit", "-m", &protocol::app_commit_message(message)],
     )?;
     log::info!("git commit: committed staged changes");
-    Ok(())
+    Ok(CommitOutcome::Committed)
 }
 
 /// Delete `refs/skills-manager/*` copies that a mirror / push-all style
@@ -884,10 +893,7 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
     // Safety point first (§3.5): the pre-restore state — including any
     // uncommitted edits — becomes a user-visible snapshot the user can return
     // to from the backup history. This is what makes restore always undoable.
-    let status = run_git(skills_dir, &["status", "--porcelain"])?;
-    if !status.is_empty() {
-        commit_all_unlocked(skills_dir, "backup before restore")?;
-    }
+    backup_commit::commit_pending_unlocked(skills_dir, "backup before restore")?;
     let safety_tag = create_snapshot_tag_unlocked(skills_dir)?;
 
     let restore_result: Result<()> = (|| {

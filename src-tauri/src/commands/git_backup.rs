@@ -2,6 +2,7 @@ use crate::core::{
     central_repo, error::AppError, git2_engine, git_backup, git_credentials, git_fetcher,
     github_api, merge, skill_metadata, sync_metadata,
 };
+use crate::core::backup_commit::{self, CommitOutcome};
 use anyhow::Context;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -444,7 +445,7 @@ pub async fn git_backup_sync(
 
 const SYNC_PUSH_ATTEMPTS: usize = 3;
 
-fn run_sync_blocking(
+pub(crate) fn run_sync_blocking(
     store: &SkillStore,
     skills_dir: &Path,
     message: &str,
@@ -461,11 +462,8 @@ fn run_sync_blocking(
     {
         log::warn!("backup size: exclusion scan failed (continuing): {e:#}");
     }
-    let mut committed = false;
-    if git_backup::has_uncommitted_changes(skills_dir)? {
-        git_backup::commit_all_unlocked(skills_dir, message)?;
-        committed = true;
-    }
+    let committed = backup_commit::commit_pending_unlocked(skills_dir, message)?
+        == CommitOutcome::Committed;
 
     // Best-effort initial fetch: a missing remote branch (fresh remote) or a
     // network failure must not block the local commit; push surfaces real

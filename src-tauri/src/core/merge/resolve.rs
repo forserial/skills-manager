@@ -15,7 +15,7 @@ use super::protocol::{self, TRAILER_RESOLVED};
 use super::snapshot;
 use crate::core::skill_store::SkillStore;
 use crate::core::sync_metadata::{self, SkillMetaFile, path_key};
-use crate::core::{git_backup, skill_metadata};
+use crate::core::{backup_commit, git_backup, skill_metadata};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveAction {
@@ -49,9 +49,7 @@ pub fn resolve_conflict_unlocked(
     // Protect the current state: flush the DB projection, commit anything
     // dirty, then take the user-visible safety snapshot (§4 先打快照 tag).
     sync_metadata::write_all_from_db_unlocked(store)?;
-    if git_backup::has_uncommitted_changes(skills_dir)? {
-        git_backup::commit_all_unlocked(skills_dir, "backup")?;
-    }
+    backup_commit::commit_pending_unlocked(skills_dir, "backup")?;
     let safety_tag = git_backup::create_snapshot_tag_unlocked(skills_dir)?;
 
     let repo = Repository::open(skills_dir).context("failed to open skills repository")?;

@@ -18,6 +18,8 @@ use crate::core::skill_store::SkillStore;
 use crate::core::sync_metadata::{self, SkillMetaFile, SourceMeta};
 use crate::core::{central_repo, git_backup};
 
+mod commit_step_tests; // sm-m4g
+
 struct Device {
     base: PathBuf,
     skills: PathBuf,
