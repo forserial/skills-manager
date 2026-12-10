@@ -8,16 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.48.1] - 2026-12-09
 
 ### Release Overview
-- Fixes a startup update check that kept repeating, preset changes that altered deployed skills, and backups that failed over line endings.
+- Fixes a startup update check that kept repeating, preset changes that altered deployed skills, presets that became active by themselves, and backups that failed over line endings.
 
 ### User-facing
 
 - **The startup update check runs once** — After launch, Skills Manager checks your skills for updates and, if automatic updates are on, applies them. That round started again after every file change the app noticed, so a skill that could not be updated was retried over and over, and the repeats filled the activity history. It now runs once per launch.
-- **Creating or deleting a preset leaves deployed skills alone** — In the app, creating a preset removed the active preset's skills from your agents, and deleting the active preset replaced its skills with those of another preset. Both now change only the preset itself. A new preset opens in the sidebar without becoming the active one. If no preset is active the next time the app starts, it still activates the first one in the list and deploys its skills.
-- **Line endings no longer fail a backup** — When Git converts line endings on checkout, as Git for Windows does by default, files that differed only in their line endings could stop a sync or fail an automatic backup. Both now carry on.
+- **Creating or deleting a preset leaves deployed skills alone** — In the app, creating a preset removed the active preset's skills from your agents, and deleting the active preset replaced its skills with those of another preset. Both now change only the preset itself. A new preset opens in the sidebar without becoming the active one.
+- **Opening your library no longer activates a preset** — With no preset active, starting the app activated the first one in the list and deployed its skills, which could replace an agent's own copy of a skill. Running any CLI command in that state also made that preset the active one. Having no active preset is now a normal state that lasts until you activate one: starting the app deploys and removes no preset's skills, and `presets current` reports none. A library whose presets you have all deleted stays without presets. A new library still starts with an active "Default" preset.
+- **Line endings no longer fail a backup** — When Git converts line endings on checkout, as Git for Windows does by default, files that differed only in their line endings could stop a sync, a conflict resolution or a restore of an earlier version, and could fail an automatic backup. All of these now carry on.
 
 ### Developer & Governance
 - Cherry-picks upstream `e1a17b4` (#681), `53f351b` (#688) and `c907d45`, and ports only the preset part of `24f74cd` (#684): the desktop `create_preset` and `delete_preset` commands now use the same organization-only functions as the CLI. Nothing else from upstream after `f374817` is included.
+- Fork-only follow-ups: sync, conflict resolution and restore learn from `core/backup_commit.rs` whether their commit step had anything to commit, so a commit that a Git hook refuses still fails them. `core/startup_preset.rs` holds the rule for opening a library: "Default" is created only when the library has no presets and no metadata.
 
 ## [1.48.0] - 2026-11-17
 
