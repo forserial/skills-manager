@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.48.1] - 2026-12-09
 
 ### Release Overview
-- Fixes a startup update check that kept repeating, preset changes that altered deployed skills, presets that became active by themselves, and backups that failed over line endings.
+- Fixes a startup update check that kept repeating, preset changes that altered deployed skills, presets that became active by themselves, backups that failed over line endings, and restores that could replace files kept out of the backup.
 
 ### User-facing
 
@@ -16,10 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Creating or deleting a preset leaves deployed skills alone** — In the app, creating a preset removed the active preset's skills from your agents, and deleting the active preset replaced its skills with those of another preset. Both now change only the preset itself. A new preset opens in the sidebar without becoming the active one.
 - **Opening your library no longer activates a preset** — With no preset active, starting the app activated the first one in the list and deployed its skills, which could replace an agent's own copy of a skill. Running any CLI command in that state also made that preset the active one. Having no active preset is now a normal state that lasts until you activate one: starting the app deploys and removes no preset's skills, and `presets current` reports none. A library whose presets you have all deleted stays without presets. A new library still starts with an active "Default" preset.
 - **Line endings no longer fail a backup** — When Git converts line endings on checkout, as Git for Windows does by default, files that differed only in their line endings could stop a sync, a conflict resolution or a restore of an earlier version, and could fail an automatic backup. All of these now carry on.
+- **Restore and "Use remote" no longer lose files kept out of the backup** — Ignore rules, such as a `.gitignore` inside a skill, keep some files out of every backup. Restoring an earlier version could replace such a file, and choosing "Use remote" for a skill changed on two devices deleted it along with the skill's folder. The safety snapshot taken first did not contain the file, so it could not be brought back. Both now stop before they change a skill and name the files. System and temporary files, such as `.DS_Store` and `__pycache__`, do not stop them.
 
 ### Developer & Governance
 - Cherry-picks upstream `e1a17b4` (#681), `53f351b` (#688) and `c907d45`, and ports only the preset part of `24f74cd` (#684): the desktop `create_preset` and `delete_preset` commands now use the same organization-only functions as the CLI. Nothing else from upstream after `f374817` is included.
-- Fork-only follow-ups: sync, conflict resolution and restore learn from `core/backup_commit.rs` whether their commit step had anything to commit, so a commit that a Git hook refuses still fails them. `core/startup_preset.rs` holds the rule for opening a library: "Default" is created only when the library has no presets and no metadata.
+- Fork-only follow-ups: sync, conflict resolution and restore learn from `core/backup_commit.rs` whether their commit step had anything to commit, so a commit that a Git hook refuses still fails them. `core/startup_preset.rs` holds the rule for opening a library: "Default" is created only when the library has no presets and no metadata. `core/local_only_files.rs` stops a restore or a "Use remote" that would replace or remove a file the safety snapshot does not hold.
 
 ## [1.48.0] - 2026-11-17
 
