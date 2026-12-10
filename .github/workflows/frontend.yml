@@ -30,6 +30,7 @@ on:
       - 'postcss.config.js'
       - 'scripts/check-ui-spec.mjs'
       - '.github/workflows/frontend.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -10,6 +10,7 @@ on:
     paths:
       - 'src-tauri/**'
       - '.github/workflows/test.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
