@@ -139,7 +139,7 @@ impl SkillStore {
     // ── Skills CRUD ──
 
     /// Older external CLI runs stored the root argument joined to the skill
-    /// directory. Repair only that column, preserving concurrent row edits.
+    /// directory. Adoption also stored that same path as the local source.
     pub(super) fn resolve_external_record_paths(
         &self,
         requested: &Path,
@@ -168,7 +168,10 @@ impl SkillStore {
             let tx = conn.unchecked_transaction()?;
             for (id, previous, path) in changes {
                 tx.execute(
-                    "UPDATE skills SET central_path = ?1 WHERE id = ?2 AND central_path = ?3",
+                    "UPDATE skills SET central_path = ?1,
+                         source_ref = CASE WHEN source_type IN ('local', 'import') AND source_ref = ?3
+                                           THEN ?1 ELSE source_ref END
+                     WHERE id = ?2 AND central_path = ?3",
                     params![path.to_string_lossy(), id, previous],
                 )?;
             }

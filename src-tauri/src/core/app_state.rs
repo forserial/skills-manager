@@ -436,6 +436,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn external_path_migration_updates_only_verified_local_self_sources() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("library");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let store = SkillStore::new(&fixture.path().join("test.db")).unwrap();
+        let cases = [
+            ("library/a", "local", Some("library/a"), true),
+            ("library/b", "import", Some("library/b"), true),
+            ("library/c", "local", Some("original/c"), false),
+            ("library/d", "git", Some("library/d"), false),
+            ("library/e", "import", None, false),
+            ("foreign/f", "import", Some("foreign/f"), false),
+        ];
+        for (path, kind, source, _) in cases {
+            let mut skill = skill_at(path, Path::new(path));
+            skill.source_type = kind.into();
+            skill.source_ref = source.map(str::to_owned);
+            store.insert_skill(&skill).unwrap();
+        }
+
+        for _ in 0..2 {
+            store.resolve_external_record_paths(&root, &root).unwrap();
+            for (path, _, source, self_source) in cases {
+                let row = store.get_skill_by_id(path).unwrap().unwrap();
+                let destination = match path.strip_prefix("library/") {
+                    Some(leaf) => root.join(leaf),
+                    None => PathBuf::from(path),
+                };
+                assert_eq!(Path::new(&row.central_path), destination);
+                let expected = if self_source {
+                    Some(row.central_path.as_str())
+                } else {
+                    source
+                };
+                assert_eq!(row.source_ref.as_deref(), expected, "{path}");
+            }
+        }
+    }
+
     /// Central repo with one skill dir and metadata whose skills/ is empty (#421).
     fn library_with_empty_metadata() -> (
         std::sync::MutexGuard<'static, ()>,

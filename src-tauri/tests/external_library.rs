@@ -139,3 +139,111 @@ fn relative_external_library_keeps_new_and_legacy_records_in_the_same_library() 
         assert!(source.join("demo/SKILL.md").is_file());
     }
 }
+
+#[test]
+fn legacy_local_sources_survive_reindex_and_reimport_from_another_directory() {
+    for (kind, db_only, adopted) in [
+        ("local", false, true),
+        ("import", true, true),
+        ("import", false, false),
+        ("local", true, false),
+    ] {
+        let fixture = tempfile::tempdir().unwrap();
+        let cwd = fixture.path().canonicalize().unwrap();
+        let home = cwd.join("home");
+        let source = cwd.join("original");
+        let root = cwd.join("my-skills");
+        let central = root.join("demo");
+        let other = cwd.join("other");
+        let legacy = "my-skills/demo";
+        let decoy = other.join(legacy);
+        for dir in [&home, &source, &decoy] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(source.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        fs::write(source.join("content"), "installed").unwrap();
+        fs::copy(source.join("SKILL.md"), decoy.join("SKILL.md")).unwrap();
+        fs::write(decoy.join("content"), "decoy").unwrap();
+        let installed = cli(
+            &home,
+            &cwd,
+            Path::new("my-skills"),
+            &[
+                "skills",
+                "install",
+                source.to_str().unwrap(),
+                "--local",
+                "--name",
+                "demo",
+            ],
+        );
+        let id = installed["skill_id"].as_str().unwrap();
+        let status = cli(&home, &cwd, &root, &["repo", "status"]);
+        let db = Connection::open(status["db_path"].as_str().unwrap()).unwrap();
+
+        // Adoption used the exact recorded path as the source. A separate
+        // original is stored only in the DB, even when metadata is present.
+        let old_source = if adopted {
+            legacy
+        } else {
+            source.to_str().unwrap()
+        };
+        assert_eq!(db.execute(
+            "UPDATE skills SET central_path = ?1, source_type = ?2, source_ref = ?3 WHERE id = ?4",
+            [legacy, kind, old_source, id],
+        ).unwrap(), 1);
+        let metadata = root.join(".skills-manager");
+        if db_only {
+            fs::rename(metadata, cwd.join("saved-metadata")).unwrap();
+        } else {
+            let file = metadata.join("skills").join(format!("{id}.json"));
+            let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert!(record["source"]["ref"].is_null());
+            record["source"]["type"] = kind.into();
+            fs::write(file, serde_json::to_vec(&record).unwrap()).unwrap();
+        }
+        fs::write(source.join("content"), "original changed").unwrap();
+
+        let expected_source = if adopted { &central } else { &source };
+        let read_paths = || {
+            db.query_row(
+                "SELECT central_path, source_ref FROM skills WHERE id = ?1",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap()
+        };
+        let check = cli(&home, &other, &root, &["skills", "check", id, "--force"]);
+        assert_eq!(
+            check[0]["update_status"],
+            if adopted {
+                "up_to_date"
+            } else {
+                "update_available"
+            }
+        );
+        let paths = read_paths();
+        assert_eq!(Path::new(&paths.0), central);
+        assert_eq!(Path::new(&paths.1), expected_source);
+        let update = cli(&home, &other, &root, &["skills", "update", id]);
+        assert_eq!(update[0]["refreshed"], true, "{update}");
+        assert_eq!(
+            fs::read_to_string(central.join("content")).unwrap(),
+            if adopted {
+                "installed"
+            } else {
+                "original changed"
+            }
+        );
+        assert_eq!(fs::read_to_string(decoy.join("content")).unwrap(), "decoy");
+
+        let check = cli(
+            &home,
+            &other,
+            Path::new("../my-skills"),
+            &["skills", "check", id, "--force"],
+        );
+        assert_eq!(check[0]["update_status"], "up_to_date");
+        assert_eq!(read_paths(), paths);
+    }
+}
