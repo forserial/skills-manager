@@ -41,9 +41,6 @@ const MARKET_SEARCH_STEP = 60;
 const MARKET_SEARCH_DEBOUNCE_MS = 450;
 const MARKET_SEARCH_CACHE_TTL_MS = 120_000;
 const MARKET_SEARCH_CACHE_MAX_ENTRIES = 150;
-// skills.sh lists skills a website publishes itself under /site/<domain>/<skill>;
-// their source is the domain, not a GitHub owner/repo.
-const SKILLS_SH_SITE_REF = /\/site\/([^/]+)\/([^/?#]+)\/?$/;
 
 export function InstallSkills() {
   const { t } = useTranslation();
@@ -142,8 +139,7 @@ export function InstallSkills() {
       if (skill.source_type === "skillssh" && skill.source_ref) {
         set.add(skill.source_ref);
       } else if (skill.source_type === "well-known" && skill.source_ref) {
-        const site = skill.source_ref.match(SKILLS_SH_SITE_REF);
-        if (site) set.add(`${site[1]}/${site[2]}`);
+        set.add(skill.source_ref.replace("https://www.skills.sh/", "https://skills.sh/"));
       }
     }
     return set;
@@ -475,7 +471,10 @@ export function InstallSkills() {
   const handleGitPreview = async () => {
     if (!gitUrl.trim()) return;
     setGitLoading(true);
-    const url = gitUrl.trim();
+    // A website skill's last path segment is its ID. Preserve it for backend validation.
+    const url = /^https?:\/\/(?:www\.)?skills\.sh(?::\d+)?\/site\//i.test(gitUrl.trimStart())
+      ? gitUrl.trimStart()
+      : gitUrl.trim();
     setGitCancelKey(url);
 
     const toastId = toast.loading(t("install.toast.cloning"));
@@ -1027,8 +1026,8 @@ export function InstallSkills() {
                       const displayName = skill.name || skill.skill_id;
                       const showSkillId = skill.skill_id.trim() !== displayName.trim();
                       const owner = skill.source.split("/")[0];
-                      const avatarUrl = `https://github.com/${owner}.png?size=32`;
-                      const sourceRef = `${skill.source}/${skill.skill_id}`;
+                      const avatarUrl = `https://github.com/${encodeURIComponent(owner)}.png?size=32`;
+                      const sourceRef = skill.source.includes("/") ? skill.id : skill.skills_sh_url;
                       const isInstalled = installedSourceRefs.has(sourceRef);
 
                       return (
@@ -1056,11 +1055,7 @@ export function InstallSkills() {
 
                           <div className="flex shrink-0 items-center gap-1">
                             <button
-                              onClick={() => openUrl(
-                                skill.source.includes("/")
-                                  ? `https://skills.sh/${skill.source}/${skill.skill_id}`
-                                  : `https://skills.sh/site/${skill.source}/${skill.skill_id}`
-                              )}
+                              onClick={() => openUrl(skill.skills_sh_url)}
                               className="rounded-md p-1 text-muted transition-colors hover:bg-surface-hover hover:text-secondary"
                               title={t("install.viewOnWeb")}
                             >

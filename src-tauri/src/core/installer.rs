@@ -298,6 +298,7 @@ fn copy_skill_dir(src: &Path, dst: &Path) -> Result<()> {
             copy_skill_dir(&entry.path(), &dest_path)?;
         } else {
             std::fs::copy(entry.path(), &dest_path)?;
+            super::fail_points::crash("install.after_file_copy");
         }
     }
     Ok(())

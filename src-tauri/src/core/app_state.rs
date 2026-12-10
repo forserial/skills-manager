@@ -52,11 +52,22 @@ impl Default for StartupTimings {
 }
 
 pub fn initialize_store() -> Result<(Arc<SkillStore>, StartupTimings)> {
-    initialize_store_inner(true, true)
+    initialize_store_inner(true, true, None)
 }
 
 pub fn initialize_cli_store() -> Result<Arc<SkillStore>> {
-    initialize_store_inner(false, false).map(|(store, _)| store)
+    initialize_store_inner(false, false, None).map(|(store, _)| store)
+}
+
+pub fn initialize_external_cli_store(requested: &Path) -> Result<Arc<SkillStore>> {
+    // Hash the existing root even on the first launch. On Windows an absent
+    // directory and its eventual canonical path have different spellings.
+    std::fs::create_dir_all(requested)
+        .with_context(|| format!("Cannot create external skills root {}", requested.display()))?;
+    let root = dunce::canonicalize(requested)?;
+    central_repo::set_runtime_base_dir_override(Some(central_repo::external_base_dir(&root)));
+    central_repo::set_runtime_skills_dir_override(Some(root));
+    initialize_store_inner(false, false, Some(requested)).map(|(store, _)| store)
 }
 
 fn reindex_or_rebuild_metadata(store: &SkillStore) -> Result<()> {
@@ -123,12 +134,13 @@ fn db_library_is_intact(store: &SkillStore) -> bool {
 /// For CLI `repo set-path` / `reset-path`: also carry out the move now, unless
 /// the app is running (it then moves at its next launch).
 pub fn initialize_cli_store_moving_repo() -> Result<Arc<SkillStore>> {
-    initialize_store_inner(false, true).map(|(store, _)| store)
+    initialize_store_inner(false, true, None).map(|(store, _)| store)
 }
 
 fn initialize_store_inner(
     apply_startup_default: bool,
     allow_migration: bool,
+    external_root: Option<&Path>,
 ) -> Result<(Arc<SkillStore>, StartupTimings)> {
     let total_start = Instant::now();
     let mut timings = StartupTimings::default();
@@ -140,6 +152,9 @@ fn initialize_store_inner(
     let db_path = central_repo::db_path();
     let step = Instant::now();
     let store = Arc::new(SkillStore::new(&db_path).context("Failed to initialize database")?);
+    if let Some(requested) = external_root {
+        store.resolve_external_record_paths(requested, &central_repo::skills_dir())?;
+    }
     timings.open_store_ms = step.elapsed().as_millis();
 
     let step = Instant::now();
@@ -418,6 +433,47 @@ mod tests {
             update_status: "unknown".into(),
             last_checked_at: None,
             last_check_error: None,
+        }
+    }
+
+    #[test]
+    fn external_path_migration_updates_only_verified_local_self_sources() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("library");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let store = SkillStore::new(&fixture.path().join("test.db")).unwrap();
+        let cases = [
+            ("library/a", "local", Some("library/a"), true),
+            ("library/b", "import", Some("library/b"), true),
+            ("library/c", "local", Some("original/c"), false),
+            ("library/d", "git", Some("library/d"), false),
+            ("library/e", "import", None, false),
+            ("foreign/f", "import", Some("foreign/f"), false),
+        ];
+        for (path, kind, source, _) in cases {
+            let mut skill = skill_at(path, Path::new(path));
+            skill.source_type = kind.into();
+            skill.source_ref = source.map(str::to_owned);
+            store.insert_skill(&skill).unwrap();
+        }
+
+        for _ in 0..2 {
+            store.resolve_external_record_paths(&root, &root).unwrap();
+            for (path, _, source, self_source) in cases {
+                let row = store.get_skill_by_id(path).unwrap().unwrap();
+                let destination = match path.strip_prefix("library/") {
+                    Some(leaf) => root.join(leaf),
+                    None => PathBuf::from(path),
+                };
+                assert_eq!(Path::new(&row.central_path), destination);
+                let expected = if self_source {
+                    Some(row.central_path.as_str())
+                } else {
+                    source
+                };
+                assert_eq!(row.source_ref.as_deref(), expected, "{path}");
+            }
         }
     }
 

@@ -22,12 +22,21 @@
 //! What is left open, and why, is listed on sm-69q.20.
 
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::fail_points;
 use super::skill_store::SkillStore;
 use super::sync_metadata;
 use crate::commands::skills as skill_cmd;
+
+/// Name a sibling for an installer-owned destination, including scratch directories.
+pub(crate) fn staged_sibling(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "skill".to_string());
+    path.with_file_name(format!(".{file_name}.staged-{}", uuid::Uuid::new_v4()))
+}
 
 /// Run `fill` on a fresh staged folder beside `destination`, then move the
 /// result into `destination`, replacing what is there. Returns `fill`'s value
@@ -40,7 +49,7 @@ pub(crate) fn place_copy<T>(
     fill: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<(T, bool)> {
     let existing = destination.symlink_metadata().ok();
-    let staged = skill_cmd::staged_path_for(&destination.to_string_lossy());
+    let staged = staged_sibling(destination);
 
     let filled = fill(&staged).and_then(|value| {
         fail_points::hit("place.after_copy")?;

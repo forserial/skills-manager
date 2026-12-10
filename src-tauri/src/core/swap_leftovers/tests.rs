@@ -56,7 +56,7 @@ fn only_names_this_app_makes_are_leftovers() {
     let id = uuid::Uuid::new_v4();
     assert_eq!(parse_name(&format!(".keep.staged-{id}")), Some((LeftoverKind::Staged, "keep")));
     assert_eq!(parse_name(&format!(".my.skill.backup-{id}")), Some((LeftoverKind::Backup, "my.skill")));
-    // The installer's own staging inside an update's staged folder.
+    // Older versions staged a second sibling at the library root.
     assert_eq!(
         parse_name(&format!("..keep.staged-{id}.staged-{id}")),
         Some((LeftoverKind::Staged, &*format!(".keep.staged-{id}")))
