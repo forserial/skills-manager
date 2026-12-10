@@ -210,6 +210,8 @@ fn a_pinned_skill_refuses_an_update_and_names_unpin() {
 
     // Refused before any network: the bogus host is never contacted.
     let err = cmd::update_git_skill_internal(&repo.store, "g", None, None, None).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::SkillPinned);
+    assert_eq!(serde_json::to_value(&err).unwrap()["kind"], "invalid_input");
     assert!(err.message.contains("is pinned at 1111111"), "{}", err.message);
     assert!(err.message.contains("skills unpin g"), "{}", err.message);
     let row = repo.store.get_skill_by_id("g").unwrap().unwrap();

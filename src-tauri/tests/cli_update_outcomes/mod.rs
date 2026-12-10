@@ -8,6 +8,20 @@ use serde_json::json;
 const CASE_ENV: &str = "SKILLS_MANAGER_CLI_OUTCOME_CASE";
 const OUTPUT_START: &str = "BEGIN CLI OUTPUT\n";
 
+thread_local! {
+    static LATE_PIN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn pin_after_precheck(store: &SkillStore, skill_id: &str) {
+    LATE_PIN.with(|target| {
+        if target.get() == Some(skill_id) {
+            target.set(None);
+            assert!(!pinning::holds(skill_id));
+            pinning::pin(store, skill_id, None).unwrap();
+        }
+    });
+}
+
 fn invoke(case: &str, target: &str, expected_status: i32) -> (String, String) {
     let temp = tempdir().unwrap();
     let probe = format!(
@@ -146,6 +160,43 @@ fn a_named_website_fails_and_a_named_pin_keeps_its_refusal_message() {
 }
 
 #[test]
+fn named_update_reports_a_pin_created_after_precheck() {
+    let rows = reports("late-pin", "late", 0);
+    assert_eq!(rows.len(), 1);
+    let row = &rows["late"];
+    assert_eq!(row["outcome"], "pinned");
+    assert_eq!(row["refreshed"], false);
+    assert_eq!(row["skipped"], false);
+    assert!(row.get("pinned").is_none());
+    assert!(row["error"].as_str().unwrap().contains("skills unpin late"));
+}
+
+#[test]
+fn batch_update_reports_a_pin_created_after_precheck_and_all_other_rows() {
+    for (case, exit_code) in [("late-pin", 0), ("late-pin-with-failure", 3)] {
+        let rows = reports(case, "--all", exit_code);
+        assert_eq!(
+            rows["late"],
+            json!({
+                "name": "late", "skill_id": "late", "source_type": "git", "outcome": "pinned",
+                "pinned": true, "refreshed": false, "skipped": false, "error": null
+            })
+        );
+        assert_eq!(rows["website"]["outcome"], "skipped");
+        if case == "late-pin-with-failure" {
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows["broken"]["outcome"], "failed");
+            assert_eq!(
+                rows["broken"]["error"],
+                "Git skill is missing its source URL"
+            );
+        } else {
+            assert_eq!(rows.len(), 2);
+        }
+    }
+}
+
+#[test]
 fn named_merge_and_conflict_have_distinct_exit_codes() {
     let merged = reports("merge", "edited", 0);
     assert_eq!(merged["edited"]["outcome"], "merged");
@@ -280,6 +331,14 @@ fn seed(store: &SkillStore, root: &Path, case: &str) {
                     up.commit(&[("SKILL.md", &original.replace(line, "upstream change"))]);
                 }
             }
+        }
+        "late-pin" | "late-pin-with-failure" => {
+            insert_record(store, "late", "git");
+            insert_record(store, "website", "well-known");
+            if case == "late-pin-with-failure" {
+                insert_record(store, "broken", "git");
+            }
+            LATE_PIN.set(Some("late"));
         }
         "website" | "pinned" | "empty" => {}
         _ => panic!("unknown case {case}"),

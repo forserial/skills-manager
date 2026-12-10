@@ -2865,6 +2865,8 @@ fn run_update(
 
         let result = match skill.source_type.as_str() {
             "git" | "skillssh" => {
+                #[cfg(test)]
+                adapted_skills_tests::update_outcomes::pin_after_precheck(store, &skill.id);
                 cmd::update_git_skill_with(store, &skill.id, proxy_url.as_deref(), None, None, merge)
                     .map(|r| UpdateReport {
                         refreshed: r.content_changed,
@@ -2885,10 +2887,16 @@ fn run_update(
                 "source type '{other}' cannot be refreshed"
             ))),
         };
-        reports.push(result.unwrap_or_else(|err| UpdateReport {
-            error: Some(err.message),
-            ..UpdateReport::new(&skill, UpdateOutcome::Failed)
-        }));
+        reports.push(match result {
+            Ok(report) => report,
+            Err(err) if err.kind == app_lib::core::error::ErrorKind::SkillPinned => {
+                UpdateReport::pinned(&skill, (!all).then_some(err.message))
+            }
+            Err(err) => UpdateReport {
+                error: Some(err.message),
+                ..UpdateReport::new(&skill, UpdateOutcome::Failed)
+            },
+        });
     }
     Ok(reports)
 }

@@ -25,7 +25,7 @@ const PROBE_ENV: &str = "SKILLS_MANAGER_CLI_ADAPTED_PROBE";
 const FAKE_HOST: &str = "https://adapted-cli-test.invalid/";
 
 #[path = "../../../tests/cli_update_outcomes/mod.rs"]
-mod update_outcomes;
+pub(crate) mod update_outcomes;
 
 fn git_in(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
