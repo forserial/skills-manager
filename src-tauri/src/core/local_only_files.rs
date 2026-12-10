@@ -1,0 +1,291 @@
+//! sm-tw2: files whose only copy is in the library folder.
+//!
+//! A snapshot restore and "Use remote" take a safety snapshot first, and the
+//! app then says that the step can be undone. Ignore rules keep some files out
+//! of every commit, the safety snapshot included, so for those files it cannot.
+//! Both operations ask here before they change anything, and stop with the
+//! paths of the files that would be lost.
+//!
+//! Only two kinds of file may be replaced or removed: those that the safety
+//! snapshot holds, and those that match the app's own standard ignore lines.
+//! Every other file stops the operation, whoever wrote the rule that ignores it
+//! and also when there is no rule: Git never lists the content of a repository
+//! inside a skill, for example.
+
+use std::collections::{BTreeSet, HashSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use git2::{Delta, FileMode, Repository};
+use unicode_normalization::UnicodeNormalization;
+
+use super::git_backup::STANDARD_IGNORES;
+use super::git_command::git_command;
+
+/// Part of both messages. `src/lib/gitErrors.ts` looks for these words, to show
+/// such a message as it is.
+const LOST_FILES: &str = "files that no backup holds";
+
+/// How many paths a message names before it only counts the rest.
+const MAX_NAMED_PATHS: usize = 5;
+
+/// Stops a restore of the snapshot `tag` that would replace a local-only file.
+/// Call it after the safety commit: HEAD has to be the safety snapshot.
+pub(crate) fn ensure_restore_loses_nothing(skills_dir: &Path, tag: &str) -> Result<()> {
+    let repo = open_repository(skills_dir)?;
+    let safety = SafetySnapshot::read(&repo, skills_dir)?;
+
+    let lost = safety.local_only_paths(&paths_in_the_way(&repo, &safety, tag)?)?;
+    if !lost.is_empty() {
+        bail!(
+            "Restore stopped: it would replace {LOST_FILES}: {} \
+             — move them out of the library, then try again",
+            name_paths(&lost)
+        );
+    }
+    Ok(())
+}
+
+/// Stops a "Use remote" that would remove a local-only file along with the
+/// local skill folder. Call it after the safety commit, as above.
+pub(crate) fn ensure_use_remote_loses_nothing(skills_dir: &Path, skill_path: &str) -> Result<()> {
+    let safety = SafetySnapshot::read(&open_repository(skills_dir)?, skills_dir)?;
+
+    let lost = safety.local_only_paths(&BTreeSet::from([PathBuf::from(skill_path)]))?;
+    if !lost.is_empty() {
+        bail!(
+            "\"Use remote\" stopped: it would delete {LOST_FILES}: {} \
+             — move them out of the library, then try again, or keep the local version \
+             with \"Keep mine\" or \"Keep both\"",
+            name_paths(&lost)
+        );
+    }
+    Ok(())
+}
+
+fn open_repository(skills_dir: &Path) -> Result<Repository> {
+    Repository::open(skills_dir).context("failed to open skills repository")
+}
+
+/// What is on disk where the snapshot `tag` has a path that HEAD does not have.
+fn paths_in_the_way(
+    repo: &Repository,
+    safety: &SafetySnapshot,
+    tag: &str,
+) -> Result<BTreeSet<PathBuf>> {
+    let head = repo.head()?.peel_to_tree()?;
+    let snapshot = repo
+        .find_reference(&format!("refs/tags/{tag}"))?
+        .peel_to_tree()?;
+    let diff = repo.diff_tree_to_tree(Some(&head), Some(&snapshot), None)?;
+
+    let mut in_the_way = BTreeSet::new();
+    for delta in diff.deltas().filter(|delta| delta.status() == Delta::Added) {
+        let added = delta.new_file();
+        let Some(needed) = added.path() else { continue };
+        match safety.occupant(needed)? {
+            // All Git needs for a nested repository is a folder. It leaves an
+            // existing one alone.
+            Some((_, OnDisk::Folder)) if added.mode() == FileMode::Commit => {}
+            Some((path, _)) => {
+                in_the_way.insert(path);
+            }
+            None => {}
+        }
+    }
+    Ok(in_the_way)
+}
+
+enum OnDisk {
+    File,
+    Folder,
+}
+
+/// The files that HEAD holds and the folders they are in, by [`Self::key`].
+/// After the safety commit, HEAD is the safety snapshot.
+struct SafetySnapshot<'a> {
+    skills_dir: &'a Path,
+    ignores_case: bool,
+    composes_unicode: bool,
+    files: HashSet<String>,
+    folders: HashSet<String>,
+}
+
+impl<'a> SafetySnapshot<'a> {
+    fn read(repo: &Repository, skills_dir: &'a Path) -> Result<Self> {
+        const NESTED_REPOSITORY: &str = "160000 ";
+
+        let config = repo.config()?;
+        let is_set = |name| config.get_bool(name).unwrap_or(false);
+        let mut safety = Self {
+            skills_dir,
+            ignores_case: is_set("core.ignorecase"),
+            composes_unicode: is_set("core.precomposeunicode"),
+            files: HashSet::new(),
+            folders: HashSet::new(),
+        };
+        for entry in git_records(skills_dir, &["ls-tree", "-r", "-z", "HEAD"])? {
+            // HEAD holds the commit id of a nested repository, not its files.
+            if entry.starts_with(NESTED_REPOSITORY) {
+                continue;
+            }
+            let (_, path) = entry
+                .split_once('\t')
+                .context("unexpected git ls-tree output")?;
+            for folder in parent_folders(path) {
+                safety.folders.insert(safety.key(folder));
+            }
+            safety.files.insert(safety.key(path));
+        }
+        Ok(safety)
+    }
+
+    /// Equal for two spellings that Git takes for one path in this library.
+    /// Without this, a file that HEAD holds under another spelling would look
+    /// local-only on Windows and macOS. It must not match more than Git does, or
+    /// a local-only file would pass for a file that HEAD holds.
+    fn key(&self, path: &str) -> String {
+        let path = if self.composes_unicode {
+            path.nfc().collect()
+        } else {
+            path.to_string()
+        };
+        if self.ignores_case {
+            path.to_ascii_lowercase()
+        } else {
+            path
+        }
+    }
+
+    /// What Git finds at `path`. It takes a link for a file, except that it goes
+    /// through a Windows junction and backs up the files behind it.
+    fn on_disk(&self, path: &Path) -> Result<Option<OnDisk>> {
+        let found = match std::fs::symlink_metadata(self.skills_dir.join(path)) {
+            Ok(found) => found,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
+        let is_folder = found.is_dir()
+            || (found.is_symlink() && self.folders.contains(&self.key(&with_slashes(path))));
+        Ok(Some(if is_folder { OnDisk::Folder } else { OnDisk::File }))
+    }
+
+    /// What has to go before something else can be written at `needed`: the file
+    /// or folder there, or a file where one of its parent folders has to be.
+    fn occupant(&self, needed: &Path) -> Result<Option<(PathBuf, OnDisk)>> {
+        let mut path = PathBuf::new();
+        for part in needed.components() {
+            path.push(part);
+            match self.on_disk(&path)? {
+                None => return Ok(None),
+                Some(OnDisk::File) => return Ok(Some((path, OnDisk::File))),
+                Some(OnDisk::Folder) => {}
+            }
+        }
+        Ok(Some((path, OnDisk::Folder)))
+    }
+
+    /// The local-only files at or below `paths`. A folder that has nothing in
+    /// the backup stands for all the files in it.
+    fn local_only_paths(&self, paths: &BTreeSet<PathBuf>) -> Result<BTreeSet<String>> {
+        let mut files = Vec::new();
+        for path in paths {
+            self.add_files_at(path, &mut files)?;
+        }
+        files.retain(|file| !self.files.contains(&self.key(file)));
+        if files.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+
+        let disposable: HashSet<String> = disposable_files(self.skills_dir)?
+            .iter()
+            .map(|file| self.key(file))
+            .collect();
+        Ok(files
+            .iter()
+            .filter(|file| !disposable.contains(&self.key(file)))
+            .map(|file| self.outermost_local_only(file))
+            .collect())
+    }
+
+    fn add_files_at(&self, path: &Path, files: &mut Vec<String>) -> Result<()> {
+        match self.on_disk(path)? {
+            None => {}
+            Some(OnDisk::File) => files.push(with_slashes(path)),
+            Some(OnDisk::Folder) => {
+                let folder = std::fs::read_dir(self.skills_dir.join(path))
+                    .with_context(|| format!("failed to read {}", path.display()))?;
+                for entry in folder {
+                    self.add_files_at(&path.join(entry?.file_name()), files)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The outermost folder around `file` that has nothing in the backup, with
+    /// a `/` at the end, or else the file itself.
+    fn outermost_local_only(&self, file: &str) -> String {
+        parent_folders(file)
+            .find(|folder| !self.folders.contains(&self.key(folder)))
+            .map_or_else(|| file.to_string(), |folder| format!("{folder}/"))
+    }
+}
+
+/// The files outside the backup that match the app's standard ignore lines. Git
+/// does the matching, so a line means the same here as in `.gitignore`.
+fn disposable_files(skills_dir: &Path) -> Result<Vec<String>> {
+    let mut args = vec!["ls-files", "--others", "--ignored", "-z"];
+    for line in STANDARD_IGNORES {
+        args.extend(["--exclude", line]);
+    }
+    git_records(skills_dir, &args)
+}
+
+/// Runs a Git command that prints records separated by NUL, which is also how
+/// it prints a path without quoting it.
+fn git_records(skills_dir: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let output = git_command()
+        .arg("-C")
+        .arg(skills_dir)
+        .args(args)
+        .output()
+        .context("failed to run git")?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        bail!("git {} failed: {}", args[0], error.trim());
+    }
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| String::from_utf8_lossy(record).into_owned())
+        .collect())
+}
+
+/// `path` as Git writes it, on Windows too.
+fn with_slashes(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
+}
+
+/// `a` and `a/b` for `a/b/c.md`.
+fn parent_folders(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(end, _)| &path[..end])
+}
+
+fn name_paths(paths: &BTreeSet<String>) -> String {
+    let named: Vec<&str> = paths
+        .iter()
+        .take(MAX_NAMED_PATHS)
+        .map(String::as_str)
+        .collect();
+    let named = named.join(", ");
+    match paths.len().saturating_sub(MAX_NAMED_PATHS) {
+        0 => named,
+        rest => format!("{named} and {rest} more"),
+    }
+}

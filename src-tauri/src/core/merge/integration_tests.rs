@@ -19,6 +19,7 @@ use crate::core::sync_metadata::{self, SkillMetaFile, SourceMeta};
 use crate::core::{central_repo, git_backup};
 
 mod commit_step_tests; // sm-m4g
+mod local_only_files_tests; // sm-tw2
 
 struct Device {
     base: PathBuf,
@@ -36,6 +37,8 @@ struct Env {
 impl Drop for Env {
     fn drop(&mut self) {
         central_repo::set_test_base_dir_override(None);
+        central_repo::set_test_home_dir_override(None);
+        central_repo::set_test_config_path_override(None);
     }
 }
 
@@ -58,6 +61,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 fn setup() -> Env {
     let guard = central_repo::test_base_dir_lock();
     let tmp = tempfile::tempdir().unwrap();
+    central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+    central_repo::set_test_config_path_override(Some(tmp.path().join("config/repo.json")));
     let remote = tmp.path().join("remote.git");
     assert!(Command::new("git")
         .args(["init", "--bare", "--initial-branch=main"])

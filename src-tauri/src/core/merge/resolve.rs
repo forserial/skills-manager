@@ -15,7 +15,7 @@ use super::protocol::{self, TRAILER_RESOLVED};
 use super::snapshot;
 use crate::core::skill_store::SkillStore;
 use crate::core::sync_metadata::{self, SkillMetaFile, path_key};
-use crate::core::{backup_commit, git_backup, skill_metadata};
+use crate::core::{backup_commit, git_backup, local_only_files, skill_metadata};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveAction {
@@ -112,6 +112,10 @@ fn apply_use_remote(
 
     let local_meta = read_worktree_meta(skills_dir, skill_id)?;
     let meta_file = worktree_meta_path(skills_dir, skill_id);
+    // Every path below removes the local folder (sm-tw2).
+    if let Some(meta) = &local_meta {
+        local_only_files::ensure_use_remote_loses_nothing(skills_dir, &meta.path)?;
+    }
 
     let Some(theirs_skill) = theirs_snap.skills.get(skill_id) else {
         // The remote side of this conflict was a deletion — adopting it means

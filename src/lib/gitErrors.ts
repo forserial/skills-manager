@@ -9,6 +9,9 @@ export function mapGitErrorMessage(error: unknown, t: TFunction): string {
   const kind = getErrorKind(error);
   const message = getErrorMessage(error, "");
 
+  // Names files that only exist in the library. A path can contain any phrase
+  // checked below, and the generic copy's advice does not apply here.
+  if (message.includes("files that no backup holds")) return message.trim();
   // A clone or re-clone that left the user's files (or old history) beside
   // the library says where; no category message may hide that, network
   // included.

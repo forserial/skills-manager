@@ -8,6 +8,7 @@ use super::backup_commit::{self, CommitOutcome};
 use super::git2_engine;
 use super::git_command::git_command;
 use super::git_credentials;
+use super::local_only_files;
 use super::merge::protocol;
 use super::repo_lock::RepoLock;
 
@@ -895,6 +896,7 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
     // to from the backup history. This is what makes restore always undoable.
     backup_commit::commit_pending_unlocked(skills_dir, "backup before restore")?;
     let safety_tag = create_snapshot_tag_unlocked(skills_dir)?;
+    local_only_files::ensure_restore_loses_nothing(skills_dir, tag)?; // sm-tw2
 
     let restore_result: Result<()> = (|| {
         // Align working tree + index to snapshot tree exactly (including deletions),
@@ -935,7 +937,10 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
             Ok(safety_tag)
         }
         Err(err) => {
-            // Best-effort rollback to the safety point (pre-restore HEAD).
+            // Best-effort rollback to the safety point (pre-restore HEAD). First
+            // forget what `add -A` staged: the snapshot can lack a rule for a
+            // local-only file, and the rollback would delete it (sm-tw2).
+            let _ = run_git_checked(skills_dir, &["read-tree", "--reset", tag]);
             let _ = run_git_checked(skills_dir, &["read-tree", "--reset", "-u", &safety_tag]);
             Err(err)
                 .context("Restore failed after mutating working tree; attempted automatic rollback")
@@ -1760,17 +1765,20 @@ pub(crate) fn ensure_no_interrupted_git_operation(skills_dir: &Path) -> Result<(
 /// missing after a restore and every device would report the skill as modified.
 const PYTHON_ARTIFACT_IGNORES: [&str; 2] = ["__pycache__/", "*.pyc"];
 
+/// The app's own lines in the library's `.gitignore`. `local_only_files` lets a
+/// restore replace what they match, so list only what nobody would miss.
+pub(crate) const STANDARD_IGNORES: [&str; 8] = [
+    ".DS_Store",
+    "Thumbs.db",
+    "*.tmp",
+    ".skills-manager.lock",
+    "/.*.staged-*/", "/.*.backup-*/", // sm-69q.23: an install's or update's hidden copies
+    PYTHON_ARTIFACT_IGNORES[0],
+    PYTHON_ARTIFACT_IGNORES[1],
+];
+
 fn ensure_gitignore(skills_dir: &Path) -> Result<()> {
     let gitignore = skills_dir.join(".gitignore");
-    let required = [
-        ".DS_Store",
-        "Thumbs.db",
-        "*.tmp",
-        ".skills-manager.lock",
-        "/.*.staged-*/", "/.*.backup-*/", // sm-69q.23: an install's or update's hidden copies
-        PYTHON_ARTIFACT_IGNORES[0],
-        PYTHON_ARTIFACT_IGNORES[1],
-    ];
     let mut lines: Vec<String> = if gitignore.exists() {
         std::fs::read_to_string(&gitignore)?
             .lines()
@@ -1781,7 +1789,7 @@ fn ensure_gitignore(skills_dir: &Path) -> Result<()> {
     };
     let existing: std::collections::HashSet<String> =
         lines.iter().map(|line| line.trim().to_string()).collect();
-    for line in required {
+    for line in STANDARD_IGNORES {
         if !existing.contains(line) {
             lines.push(line.to_string());
         }

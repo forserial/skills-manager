@@ -27,6 +27,7 @@ pub mod git_fetcher;
 pub mod github_api;
 pub mod install_cancel;
 pub mod installer;
+pub(crate) mod local_only_files; // sm-tw2
 pub mod log_sanitize;
 pub mod merge;
 pub mod migrations;

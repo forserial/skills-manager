@@ -9,7 +9,7 @@ use crate::core::git_credentials;
 /// Check the tree out again the way Git for Windows would by default, then let
 /// the app write its metadata. What remains differs from the index in line
 /// endings only, and `git status` reports it as changed.
-fn leave_line_ending_only_changes(device: &Device) {
+pub(super) fn leave_line_ending_only_changes(device: &Device) {
     device.activate();
     git(&device.skills, &["config", "core.autocrlf", "true"]);
     git(&device.skills, &["rm", "-r", "-q", "--cached", "."]);
@@ -53,7 +53,7 @@ fn device_with_an_older_snapshot(env: &Env) -> (Device, String) {
     (a, older)
 }
 
-fn commit_of(device: &Device, revision: &str) -> String {
+pub(super) fn commit_of(device: &Device, revision: &str) -> String {
     git(&device.skills, &["rev-parse", &format!("{revision}^{{commit}}")])
 }
 
@@ -126,13 +126,13 @@ fn an_explicit_commit_still_reports_nothing_to_commit() {
 // ── a refused commit ──
 
 /// Refuses every commit and leaves the change staged.
-const REFUSING_HOOK: &str = "#!/bin/sh\necho 'refused by policy' >&2\nexit 1\n";
+pub(super) const REFUSING_HOOK: &str = "#!/bin/sh\necho 'refused by policy' >&2\nexit 1\n";
 /// Refuses every commit and undoes the change, so the tree is clean afterwards.
 /// An operation that looks at the tree to judge the error would miss it.
 const UNDOING_HOOK: &str =
     "#!/bin/sh\ngit reset -q --hard\necho 'refused by policy' >&2\nexit 1\n";
 
-fn install_pre_commit_hook(device: &Device, script: &str) {
+pub(super) fn install_pre_commit_hook(device: &Device, script: &str) {
     let hooks = device.skills.join(".git/hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("pre-commit");
