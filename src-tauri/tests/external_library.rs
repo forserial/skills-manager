@@ -44,7 +44,11 @@ fn cli(home: &Path, cwd: &Path, root: &Path, args: &[&str]) -> Value {
 
 #[test]
 fn relative_external_library_keeps_new_and_legacy_records_in_the_same_library() {
-    for db_only in [false, true] {
+    for (db_only, legacy_path) in [
+        (false, "./my-skills/demo"),
+        (true, "./my-skills/demo"),
+        (true, "./demo"),
+    ] {
         let fixture = tempfile::tempdir().unwrap();
         let canonical = fixture.path().canonicalize().unwrap();
         let cwd = canonical.as_path();
@@ -97,7 +101,11 @@ fn relative_external_library_keeps_new_and_legacy_records_in_the_same_library() 
             root.join("demo")
         );
         let id = installed["skill_id"].as_str().unwrap();
-        let reinstalled = cli(&home, cwd, Path::new("my-skills"), &install);
+        let reinstalled = if legacy_path == "./demo" {
+            cli(&home, &root, Path::new("."), &install)
+        } else {
+            cli(&home, cwd, Path::new("my-skills"), &install)
+        };
         assert_eq!(reinstalled["skill_id"], id);
         let status = cli(
             &home,
@@ -114,8 +122,8 @@ fn relative_external_library_keeps_new_and_legacy_records_in_the_same_library() 
         let conn = Connection::open(db).unwrap();
         assert_eq!(
             conn.execute(
-                "UPDATE skills SET central_path = './my-skills/demo' WHERE id = ?1",
-                [id]
+                "UPDATE skills SET central_path = ?1 WHERE id = ?2",
+                [legacy_path, id]
             )
             .unwrap(),
             1

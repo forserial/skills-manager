@@ -385,6 +385,18 @@ pub(super) fn resolve_external_record(
     requested: &Path,
     root: &Path,
 ) -> Option<PathBuf> {
+    let selected = std::path::absolute(requested).ok()?;
+    // An absolute record may use the explicitly selected library's alias
+    // (for example a junction). Keep it usable when switching the runtime
+    // root to its canonical path, without accepting unrelated aliases.
+    if record.is_absolute() {
+        let suffix = record.strip_prefix(&selected).ok()?;
+        if selected == root || !suffix.components().all(|part| matches!(part, Component::Normal(_))) {
+            return None;
+        }
+        let candidate = root.join(suffix);
+        return is_strictly_inside(&candidate, root).then_some(candidate);
+    }
     if record.has_root() || matches!(record.components().next(), Some(Component::Prefix(_))) {
         return None;
     }
@@ -404,10 +416,13 @@ pub(super) fn resolve_external_record(
             continue;
         }
         let from_cwd = lexically_normalize(&cwd.join(prefix));
-        let matches_root = prefix == requested
+        // "./demo" has only one possible nonempty original root argument.
+        let dot_root_leaf = prefix == Path::new(".") && suffix.components().count() == 1;
+        let matches_root = dot_root_leaf || prefix == requested
             || (same_root_spelling(&from_cwd, root, &physical_root)
                 && dunce::canonicalize(prefix).ok().as_deref() == Some(root))
-            || matches_trailing_root(prefix, root, &physical_root);
+            || matches_trailing_root(prefix, root, &physical_root)
+            || (selected != root && matches_trailing_root(prefix, &selected, &physical_root));
         if matches_root {
             // Two possible root prefixes would name different skill folders.
             if resolved.is_some() {
@@ -1570,6 +1585,7 @@ mod tests {
             Some(root.join("nested/demo"))
         );
         assert_eq!(resolve("./my-skills/demo"), Some(root.join("demo")));
+        assert_eq!(resolve("./demo"), Some(root.join("demo")));
         assert_eq!(resolve("foreign/demo"), None);
         assert_eq!(resolve("my-skills/../other/demo"), None);
         assert_eq!(resolve("my-skills"), None);
@@ -1581,6 +1597,12 @@ mod tests {
             junction::create(outside, root.join("link")).unwrap();
             assert_eq!(resolve("my-skills/link"), None);
             assert_eq!(resolve("my-skills/link/new"), None);
+            let alias = tmp.path().join("alias");
+            junction::create(&root, &alias).unwrap();
+            let recorded = alias.join("demo");
+            assert_eq!(resolve_external_record(&recorded, &alias, &root), Some(root.join("demo")));
+            assert_eq!(resolve_external_record(&recorded, &root, &root), None);
+            assert_eq!(resolve_external_record(Path::new("alias/demo"), &alias, &root), Some(root.join("demo")));
         }
     }
 
