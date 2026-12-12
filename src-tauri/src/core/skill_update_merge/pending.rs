@@ -127,12 +127,34 @@ pub fn dropping_dir_for(skill_id: &str) -> Result<PathBuf> {
 
 /// The skills whose record a drop set aside and left there.
 pub fn dropped_ids() -> Vec<String> {
+    ids_named(DROPPING)
+}
+
+/// Name prefix of the note that keeping a skill as local is under way.
+const KEEPING_LOCAL: &str = ".keeping-local-";
+
+/// The note that keeping `skill_id` as local started (sm-2eo.4): written
+/// before the database saves the skill as local, removed once the synced
+/// metadata says so too. Beside the records because it is as device-local
+/// as they are, and its name is no skill id, so the sweep passes it over.
+pub fn keeping_local_marker_for(skill_id: &str) -> Result<PathBuf> {
+    dir_for(skill_id)?;
+    Ok(root().join(format!("{KEEPING_LOCAL}{skill_id}")))
+}
+
+/// The skills whose keep-local note a hard stop left.
+pub fn keeping_local_ids() -> Vec<String> {
+    ids_named(KEEPING_LOCAL)
+}
+
+/// The skill ids named by entries `<prefix><skill_id>` of the records folder.
+fn ids_named(prefix: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root()) else {
         return Vec::new();
     };
     entries
         .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.strip_prefix(DROPPING).map(str::to_string))
+        .filter_map(|entry| entry.file_name().to_str()?.strip_prefix(prefix).map(str::to_string))
         .filter(|skill_id| dir_for(skill_id).is_ok())
         .collect()
 }

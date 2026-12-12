@@ -122,7 +122,8 @@ pub(crate) fn find_in(store: &SkillStore, root: &Path) -> Vec<Leftover> {
 ///
 /// It also finishes a keep-local or a dropped held merge that a hard stop
 /// interrupted (sm-2eo.4), which has to happen at the same point: before
-/// anything reads a skill's held merge, baseline or pin.
+/// anything reads a skill's held merge, baseline or pin, and before the
+/// reindex reads the synced metadata.
 pub fn recover_at_startup(store: &SkillStore) {
     super::source_state::recover_at_startup(store);
     recover_waiting(store, repo_lock::FOREGROUND_WAIT, SystemTime::now());

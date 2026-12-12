@@ -253,8 +253,9 @@ found by its skills.sh id, a stored subpath that is not a plain relative path,
 or a walk that could not finish all stay an ordinary, retryable `failed`. A
 host's "not found" is `source_unreachable`. An update that started before
 something else took the skill over (`set-source`, `--local`, a newer held
-merge, or a newer update that recorded any answer, even at the same revision)
-records nothing and changes no file (`failed`). A
+merge, or a newer update that recorded any answer, even at the same revision,
+whether the app or the CLI ran it) records nothing and changes no file
+(`failed`). A
 pinned skill whose source is gone reports `outcome: "pinned"` with
 `update_status: "source_gone"`. For a gone skill, `suggested_sources` lists the
 watched upstreams (`skills watch`) it could be pointed at: `skills set-source
@@ -633,10 +634,15 @@ fragment) and `previous_update_status`, so the old source can be restored with
 `skills set-source --git-url` later.
 
 The held merge, baseline and pin are removed only after the skill is saved as
-local. If the change cannot be saved, they were never touched and the skill
-stays the git skill it was; run the command again. If the process is killed
-after the save, the skill already reads as local (unpinned, no held merge),
-and the next start removes the files left behind. Run on a skill an earlier
+local, first in the database and then in the library's synced metadata. If
+the change cannot be saved, they were never touched and the skill stays the
+git skill it was; run the command again. If the process is killed partway,
+the next start of the app or the CLI picks it up. A skill the database
+already saved as local reads as local meanwhile (unpinned, no held merge);
+the start writes its synced record to match, and only then removes the files
+left behind. A skill the database did not save stays the git skill it was. A
+local skill whose synced record still names a source keeps those files,
+because opening the library gives it that source back. Run on a skill an earlier
 `--local` already made local, it finishes any cleanup that run left and
 reports `previous_source_type: "local"`, instead of refusing. A skill kept
 as local has no source folder: `check` and `update` pass it over

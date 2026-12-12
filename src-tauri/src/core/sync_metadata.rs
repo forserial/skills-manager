@@ -346,6 +346,24 @@ pub(crate) fn ensure_skill_metadata_unlocked(store: &SkillStore, skill_id: &str)
     write_skill_file(&skill, &tags)
 }
 
+/// The source type the synced record of `skill_id` declares: what the next
+/// reindex gives the skill. `None` when there is no metadata to reindex, or
+/// no record of the skill in it.
+pub(crate) fn recorded_source_type(skill_id: &str) -> Result<Option<String>> {
+    if !metadata_exists() {
+        return Ok(None);
+    }
+    let path = metadata_dir().join("skills").join(format!("{skill_id}.json"));
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let meta: SkillMetaFile =
+        serde_json::from_slice(&bytes).with_context(|| format!("{} is not a skill record", path.display()))?;
+    Ok(Some(meta.source.source_type))
+}
+
 pub fn cleanup_temporary_files() -> Result<()> {
     let root = metadata_dir();
     if !root.exists() {

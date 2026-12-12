@@ -1748,7 +1748,11 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
         skill_file: skill_file.to_string_lossy().to_string(),
         files: collect_files(&skill_dir)?,
         markdown,
-        baseline: app_lib::core::baseline::summary_for(&skill.id),
+        // As in `skill_status`: a baseline left beside a skill with no git
+        // source is not its own (sm-2eo.4).
+        baseline: matches!(skill.source_type.as_str(), "git" | "skillssh")
+            .then(|| app_lib::core::baseline::summary_for(&skill.id))
+            .flatten(),
     })
 }
 
@@ -5672,6 +5676,84 @@ name: held
         let single = run_update(&store, Some("held"), false).unwrap();
         let message = single[0].error.as_deref().unwrap();
         assert!(message.contains("skills unpin held"), "{message}");
+    }
+
+    const KEPT_LOCAL_PROBE_ENV: &str = "SKILLS_MANAGER_CLI_KEPT_LOCAL_PROBE";
+
+    /// sm-2eo.4: `skills show` and `skills status` report a baseline only for
+    /// a git or skills.sh skill. A keep-local stopped before removing the
+    /// baseline leaves one beside a local skill until the next start. Run in
+    /// a child test process, as above.
+    #[test]
+    fn show_and_status_report_no_baseline_left_beside_a_local_skill() {
+        let root = tempdir().unwrap();
+        let name = concat!(module_path!(), "::kept_local_probe").split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(KEPT_LOCAL_PROBE_ENV, root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by show_and_status_report_no_baseline_left_beside_a_local_skill in a child process"]
+    fn kept_local_probe() {
+        let Some(root) = std::env::var_os(KEPT_LOCAL_PROBE_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let base = root.join("base");
+        let skills = root.join("skills");
+        central_repo::set_runtime_base_dir_override(Some(base.clone()));
+        central_repo::set_runtime_skills_dir_override(Some(skills.clone()));
+        fs::create_dir_all(&base).unwrap();
+        let dir = skills.join("kept");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "---\nname: kept\n---\n").unwrap();
+        let store = SkillStore::new(&base.join("skills.db")).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "kept-id".to_string(),
+                name: "kept".to_string(),
+                description: None,
+                source_type: "git".to_string(),
+                source_ref: Some("https://kept-cli-test.invalid/r.git".to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: Some("1".repeat(40)),
+                remote_revision: Some("1".repeat(40)),
+                central_path: dir.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "up_to_date".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        let origin = app_lib::core::baseline::Origin::Install;
+        app_lib::core::baseline::record("kept-id", &"1".repeat(40), origin, &dir).unwrap();
+        assert!(show_skill(&store, "kept").unwrap().baseline.is_some());
+        assert!(skill_status(&store, "kept").unwrap().baseline.is_some());
+
+        // What a keep-local stopped after its save leaves: a local skill, and
+        // the baseline it no longer has a source for.
+        store
+            .update_skill_after_reinstall(
+                "kept-id", "kept", None, "local", None, None, None, None, None, None, None, "local_only",
+            )
+            .unwrap();
+        assert!(app_lib::core::baseline::load("kept-id").unwrap().is_some());
+        assert!(show_skill(&store, "kept").unwrap().baseline.is_none());
+        assert!(skill_status(&store, "kept").unwrap().baseline.is_none());
     }
 
     // sm-69q.4: the update path itself is tested end to end in

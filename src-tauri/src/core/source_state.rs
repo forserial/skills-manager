@@ -31,7 +31,7 @@ use super::fork_files::{self, ForkConcern};
 use super::repo_lock::RepoLock;
 use super::skill_store::{SkillRecord, SkillStore};
 use super::skill_update_merge::pending;
-use super::{baseline, git_fetcher, watched_upstreams};
+use super::{baseline, git_fetcher, sync_metadata, watched_upstreams};
 
 pub(crate) mod absence;
 pub(crate) mod generation;
@@ -222,14 +222,50 @@ pub(crate) fn forget_source_files_unlocked(skill_id: &str, files: &[PathBuf]) {
     baseline::forget_base_content(skill_id);
 }
 
-/// Finish what a hard stop left of dropping a held merge or of keeping a
-/// skill as local (sm-2eo.4). A merge set aside for dropping goes if the
-/// database recorded the source gone or the skill local, and comes back
-/// otherwise. A skill saved with no source loses the held merge, baseline
-/// and pin it no longer has a source for. Looks first, so a library with
-/// nothing left over is not locked for it.
+/// Note that `skill_id` is being kept as local, before the database saves it
+/// so; see [`recover_at_startup`]. Synced to disk, as the database's save is.
+pub(crate) fn note_keeping_local(skill_id: &str) -> Result<(), AppError> {
+    let marker = pending::keeping_local_marker_for(skill_id).map_err(AppError::io)?;
+    let written = marker
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::File::create(&marker)?.sync_all());
+    written.map_err(|err| AppError::io(format!("could not write {}: {err}", marker.display())))
+}
+
+/// Remove the note [`note_keeping_local`] wrote. Best effort: the next start
+/// removes a note left behind, after finishing the change if it was saved.
+pub(crate) fn clear_keeping_local(skill_id: &str) {
+    let Ok(marker) = pending::keeping_local_marker_for(skill_id) else {
+        return;
+    };
+    match fs::remove_file(&marker) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => log::warn!("could not remove {}: {err}", marker.display()),
+    }
+}
+
+/// Finish what a hard stop left of keeping a skill as local or of dropping
+/// a held merge (sm-2eo.4). It runs before the reindex reads the synced
+/// metadata, which can give a skill its source back.
+///
+/// - A noted keep-local the database saved gets the skill's synced record
+///   written to match, and only then loses its source files. One the
+///   database did not save loses only its note.
+/// - A merge set aside for dropping goes if the skill's source is recorded
+///   gone or the skill has no source left, and comes back otherwise.
+/// - A skill with no source left loses the held merge, baseline and pin it
+///   no longer has a source for.
+///
+/// A local row whose synced record still names a source keeps all of them:
+/// the reindex gives the skill that source back. Looks first, so a library
+/// with nothing left over is not locked for it.
 pub fn recover_at_startup(store: &SkillStore) {
-    if pending::dropped_ids().is_empty() && sourceless_leftovers(store).is_empty() {
+    if pending::keeping_local_ids().is_empty()
+        && pending::dropped_ids().is_empty()
+        && sourceless_leftovers(store).is_empty()
+    {
         return;
     }
     let _lock = match RepoLock::acquire_foreground("finish interrupted source changes") {
@@ -239,11 +275,66 @@ pub fn recover_at_startup(store: &SkillStore) {
             return;
         }
     };
+    for skill_id in pending::keeping_local_ids() {
+        finish_keeping_local_unlocked(store, &skill_id);
+    }
     for skill_id in pending::dropped_ids() {
         recover_dropped_merge_unlocked(store, &skill_id);
     }
     for (skill_id, files) in sourceless_leftovers(store) {
         forget_source_files_unlocked(&skill_id, &files);
+    }
+}
+
+/// Finish keeping `skill_id` as local, noted by [`note_keeping_local`] when
+/// the process stopped. Call with the repo lock held.
+fn finish_keeping_local_unlocked(store: &SkillStore, skill_id: &str) {
+    let skill = match store.get_skill_by_id(skill_id) {
+        Ok(skill) => skill,
+        Err(err) => {
+            log::warn!("startup: left keeping {skill_id} as local for the next start: {err:#}");
+            return;
+        }
+    };
+    if let Some(skill) = skill.filter(has_no_source) {
+        // This skill's record only: before the reindex the database can lag
+        // behind records synced from another device, and a full rewrite
+        // would overwrite them.
+        if synced_record_names_source(skill_id) {
+            if let Err(err) = sync_metadata::ensure_skill_metadata_unlocked(store, skill_id) {
+                log::warn!("startup: left keeping {} as local for the next start: {err:#}", skill.name);
+                return;
+            }
+        }
+        match source_files(skill_id) {
+            Ok(files) => forget_source_files_unlocked(skill_id, &files),
+            Err(err) => {
+                log::warn!("startup: left keeping {} as local for the next start: {err:#}", skill.name);
+                return;
+            }
+        }
+    }
+    clear_keeping_local(skill_id);
+}
+
+/// Whether `skill` has no source in either record: the database, and the
+/// synced metadata the next reindex reads. A local row whose synced record
+/// names a source was made local by a keep-local stopped before writing
+/// that record, or got a source on another device; either way the reindex
+/// gives it that source back.
+fn settled_without_source(skill: &SkillRecord) -> bool {
+    has_no_source(skill) && !synced_record_names_source(&skill.id)
+}
+
+/// Whether the synced record of `skill_id` names a source. One that cannot
+/// be read counts as naming one, so nothing is removed on a guess.
+fn synced_record_names_source(skill_id: &str) -> bool {
+    match sync_metadata::recorded_source_type(skill_id) {
+        Ok(source_type) => source_type.is_some_and(|source_type| !matches!(source_type.as_str(), "local" | "import")),
+        Err(err) => {
+            log::warn!("kept the source files of {skill_id}: {err:#}");
+            true
+        }
     }
 }
 
@@ -263,7 +354,7 @@ fn recover_dropped_merge_unlocked(store: &SkillStore, skill_id: &str) {
     };
     let dropped = skill
         .as_ref()
-        .is_some_and(|skill| skill.update_status == SOURCE_GONE || has_no_source(skill));
+        .is_some_and(|skill| skill.update_status == SOURCE_GONE || settled_without_source(skill));
     let finished = if dropped {
         fs::remove_dir_all(&dropping)
     } else if dir.exists() {
@@ -277,7 +368,8 @@ fn recover_dropped_merge_unlocked(store: &SkillStore, skill_id: &str) {
     }
 }
 
-/// Skills with no source that still have source files, with those files.
+/// Skills with no source left that still have source files, with those
+/// files.
 fn sourceless_leftovers(store: &SkillStore) -> Vec<(String, Vec<PathBuf>)> {
     let Ok(skills) = store.get_all_skills() else {
         return Vec::new();
@@ -287,7 +379,7 @@ fn sourceless_leftovers(store: &SkillStore) -> Vec<(String, Vec<PathBuf>)> {
         .filter(|skill| has_no_source(skill))
         .filter_map(|skill| {
             let files = source_files(&skill.id).ok()?;
-            (!files.is_empty()).then(|| (skill.id.clone(), files))
+            (!files.is_empty() && settled_without_source(skill)).then(|| (skill.id.clone(), files))
         })
         .collect()
 }

@@ -541,12 +541,13 @@ fn source_bound_state(store: &SkillStore, id: &str) -> SourceBoundState {
     )
 }
 
-/// Rounds 2 and 3, A2: the held merge, baseline and pin go only once the
-/// skill is saved as local, and are not touched before. Stopped at the
-/// database write (here the database refuses it, as a hard stop there would
-/// leave it), the git skill keeps all three, and the next start leaves them
-/// alone. A failed metadata write undoes the row, and the skill can be kept
-/// as local afterwards.
+/// Rounds 2 to 4, A2: the held merge, baseline and pin go only once the
+/// skill is saved as local, and are not touched before. A keep-local that
+/// cannot note it is under way saves nothing. Stopped at the database write
+/// (here the database refuses it, as a hard stop there would leave it), the
+/// git skill keeps all three, and the next start leaves them alone. A failed
+/// metadata write undoes the row, and the skill can be kept as local
+/// afterwards. A failure takes its note with it.
 #[test]
 fn keeping_as_local_leaves_everything_in_place_until_it_is_saved() {
     let repo = test_repo();
@@ -562,10 +563,18 @@ fn keeping_as_local_leaves_everything_in_place_until_it_is_saved() {
     // removed and written back.
     let pin_link = repo._tmp.path().join("pin-link.json");
     fs::hard_link(fork_files::path_for(ForkConcern::Pin, "a").unwrap(), &pin_link).unwrap();
+    let marker = pending::keeping_local_marker_for("a").unwrap();
+
+    // A folder where the note goes: it cannot be written.
+    fs::create_dir_all(&marker).unwrap();
+    assert!(cmd::keep_skill_as_local_internal(&repo.store, "a", false).is_err());
+    assert_eq!(source_bound_state(&repo.store, "a"), before, "an unwritable note");
+    fs::remove_dir(&marker).unwrap();
 
     let refusal = refuse_skill_updates("NEW.source_type = 'local'");
     assert!(cmd::keep_skill_as_local_internal(&repo.store, "a", false).is_err());
     refusal.execute_batch("DROP TRIGGER refuse;").unwrap();
+    assert!(!marker.exists(), "a refused database write");
     let reopened = SkillStore::new(&central_repo::base_dir().join("test.db")).unwrap();
     crate::core::swap_leftovers::recover_at_startup(&reopened);
     assert_eq!(source_bound_state(&reopened, "a"), before, "a refused database write");
@@ -583,6 +592,7 @@ fn keeping_as_local_leaves_everything_in_place_until_it_is_saved() {
     fs::write(&blocker, "not a folder").unwrap();
     assert!(cmd::keep_skill_as_local_internal(&repo.store, "a", false).is_err());
     assert_eq!(source_bound_state(&repo.store, "a"), before, "a failed metadata write");
+    assert!(!marker.exists(), "a failed metadata write");
     fs::remove_file(&blocker).unwrap();
 
     cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
@@ -596,10 +606,11 @@ fn keeping_as_local_leaves_everything_in_place_until_it_is_saved() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
-/// Round 3, A2: a keep-local stopped by a hard stop after the skill was saved
-/// as local, before its source files went. The skill already reads as a
-/// local skill: unpinned, with no held merge and nothing to update. The next
-/// start, with the database opened again, removes the files.
+/// Rounds 3 and 4, A2: a keep-local stopped by a hard stop after the skill
+/// was saved as local in the database and the synced metadata, before its
+/// source files went. The skill already reads as a local skill: unpinned,
+/// with no held merge and nothing to update. The next start, with the
+/// database opened again, removes the files and the keep-local's note.
 #[test]
 fn a_keep_local_stopped_after_its_save_reads_as_local_and_the_next_start_finishes_it() {
     let repo = test_repo();
@@ -607,6 +618,7 @@ fn a_keep_local_stopped_after_its_save_reads_as_local_and_the_next_start_finishe
     pinning::pin(&repo.store, "a", Some("reviewed")).unwrap();
     hold_merge("a");
     // What keeping it as local saved before the stop.
+    note_keeping_local("a").unwrap();
     repo.store
         .update_skill_after_reinstall(
             "a", "a", None, "local", None, None, None, None, None, None, None, "local_only",
@@ -627,7 +639,126 @@ fn a_keep_local_stopped_after_its_save_reads_as_local_and_the_next_start_finishe
     let reopened = SkillStore::new(&central_repo::base_dir().join("test.db")).unwrap();
     crate::core::swap_leftovers::recover_at_startup(&reopened);
     assert!(source_files("a").unwrap().is_empty());
+    assert!(!pending::keeping_local_marker_for("a").unwrap().exists());
     assert_eq!(stored(&reopened, "a").update_status, "local_only");
+}
+
+/// A held merge for `id` with one choice made: keep the library's SKILL.md.
+fn hold_merge_with_a_choice(id: &str) {
+    use crate::core::skill_update_merge::{ConflictKind, MergeConflict};
+    hold_merge(id);
+    let path = pending::dir_for(id).unwrap().join("merge.json");
+    let mut record: pending::PendingMerge = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record.conflicts.push(pending::PendingConflict {
+        conflict: MergeConflict {
+            path: "SKILL.md".to_string(),
+            kind: ConflictKind::Text,
+            local_sha256: Some("1".repeat(64)),
+            upstream_sha256: Some("2".repeat(64)),
+        },
+        resolution: Some(pending::Resolution { take: pending::Take::Local, resolved_at: 1 }),
+    });
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+/// What a skill keeps for its source: its baseline, pin and held merge.
+fn kept_for_source(store: &SkillStore, id: &str) -> (Option<baseline::Baseline>, Option<serde_json::Value>, Option<String>) {
+    let (_, baseline, pin, held) = source_bound_state(store, id);
+    (baseline, pin, held)
+}
+
+/// What a keep-local stopped by a hard stop left of a pinned git skill `a`
+/// with a baseline, a held merge with a choice made and its synced record,
+/// in a library at the path a start opens.
+struct StoppedKeepLocal {
+    _repo: TestRepo,
+    url: String,
+    kept: (Option<baseline::Baseline>, Option<serde_json::Value>, Option<String>),
+}
+
+/// The stop came after the keep-local's note, if `noted`, and after the
+/// database saved the skill as local, if `saved`; never after the synced
+/// metadata was written.
+fn keep_local_stopped(noted: bool, saved: bool) -> StoppedKeepLocal {
+    let repo = test_repo();
+    let store = SkillStore::new(&central_repo::db_path()).unwrap();
+    let url = closed_port_url();
+    installed_from(&store, "a", &url);
+    pinning::pin(&store, "a", Some("reviewed")).unwrap();
+    hold_merge_with_a_choice("a");
+    sync_metadata::write_all_from_db(&store).unwrap();
+    let kept = kept_for_source(&store, "a");
+    assert!(kept.0.is_some() && kept.1.is_some() && kept.2.is_some());
+
+    if noted {
+        note_keeping_local("a").unwrap();
+    }
+    if saved {
+        store
+            .update_skill_after_reinstall(
+                "a", "a", None, "local", None, None, None, None, None, None, None, "local_only",
+            )
+            .unwrap();
+    }
+    assert_eq!(sync_metadata::recorded_source_type("a").unwrap().as_deref(), Some("git"));
+    StoppedKeepLocal { _repo: repo, url, kept }
+}
+
+/// Round 4, A2: the stop came between the database and the synced metadata.
+/// A full start finishes the keep-local: the skill's synced record is made
+/// local before its held merge, baseline and pin go, so the reindex that
+/// follows keeps it local.
+#[test]
+fn a_keep_local_stopped_between_its_two_saves_ends_local_in_both_after_a_start() {
+    let _stopped = keep_local_stopped(true, true);
+
+    let started = crate::core::app_state::initialize_cli_store().unwrap();
+
+    let skill = stored(&started, "a");
+    assert_eq!(
+        (skill.source_type.as_str(), skill.source_ref.as_deref(), skill.update_status.as_str()),
+        ("local", None, "local_only")
+    );
+    assert_eq!(sync_metadata::recorded_source_type("a").unwrap().as_deref(), Some("local"));
+    assert!(source_files("a").unwrap().is_empty());
+    assert!(!pending::keeping_local_marker_for("a").unwrap().exists());
+}
+
+/// Round 4, A2: the same stop with no note (left by a build before the note,
+/// or the note lost with the disk cache). The synced record still names the
+/// git source and the start's reindex gives the skill that source back, so
+/// it keeps its pin note, baseline and merge choices.
+#[test]
+fn a_local_row_whose_synced_record_names_git_keeps_its_source_files_through_a_start() {
+    let stopped = keep_local_stopped(false, true);
+
+    let started = crate::core::app_state::initialize_cli_store().unwrap();
+
+    let skill = stored(&started, "a");
+    assert_eq!((skill.source_type.as_str(), skill.source_ref.as_deref()), ("git", Some(stopped.url.as_str())));
+    assert_eq!(kept_for_source(&started, "a"), stopped.kept);
+    let pin = pinning::active_for("a", &skill.source_type).unwrap();
+    assert_eq!(pin.note.as_deref(), Some("reviewed"));
+    let held = pending::load("a").unwrap().unwrap();
+    assert_eq!(held.conflicts[0].resolution.as_ref().map(|choice| choice.take), Some(pending::Take::Local));
+}
+
+/// Round 4, A2: the stop came after the note, before the database saved
+/// anything. A start removes the note and leaves the git skill as it was.
+#[test]
+fn a_keep_local_stopped_before_its_save_leaves_the_git_skill_through_a_start() {
+    let stopped = keep_local_stopped(true, false);
+
+    let started = crate::core::app_state::initialize_cli_store().unwrap();
+
+    let skill = stored(&started, "a");
+    assert_eq!(
+        (skill.source_type.as_str(), skill.source_ref.as_deref(), skill.source_revision.as_deref()),
+        ("git", Some(stopped.url.as_str()), Some(REVISION))
+    );
+    assert_eq!(sync_metadata::recorded_source_type("a").unwrap().as_deref(), Some("git"));
+    assert_eq!(kept_for_source(&started, "a"), stopped.kept);
+    assert!(!pending::keeping_local_marker_for("a").unwrap().exists());
 }
 
 /// Round 3, A2: a gone answer sets the held merge aside under a fixed name
@@ -661,6 +792,20 @@ fn a_held_merge_left_set_aside_by_a_hard_stop_follows_what_was_saved() {
     record_gone().unwrap();
     crate::core::swap_leftovers::recover_at_startup(&repo.store);
     assert!(!dir.exists() && !dropping.exists());
+
+    // Round 4: local in the database while its synced record names git. The
+    // reindex gives the skill its source back, so the merge comes back too.
+    hold_merge("a");
+    sync_metadata::write_all_from_db(&repo.store).unwrap();
+    fs::rename(&dir, &dropping).unwrap();
+    repo.store
+        .update_skill_after_reinstall(
+            "a", "a", None, "local", None, None, None, None, None, None, None, "local_only",
+        )
+        .unwrap();
+    crate::core::swap_leftovers::recover_at_startup(&repo.store);
+    assert_eq!(pending::fingerprint("a").unwrap(), held);
+    assert!(!dropping.exists());
 }
 
 /// Round 2, A2: a keep-local that saved the row and stopped before cleaning
