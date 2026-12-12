@@ -14,11 +14,30 @@ use std::{collections::BTreeMap, path::Path, sync::OnceLock, time::Duration};
 
 const SETTING: &str = "backup_push_health";
 
+/// `text` with every remote URL in it cut down to what may be kept or shown:
+/// no user part (`https://user:token@host/…`, `user@host:path`), query or
+/// fragment, any of which can carry a secret or an account name (sm-2eo.6).
 pub fn sanitize(text: &str) -> String {
     static USERINFO: OnceLock<Regex> = OnceLock::new();
-    USERINFO
+    static QUERY: OnceLock<Regex> = OnceLock::new();
+    static SCP_USER: OnceLock<Regex> = OnceLock::new();
+    let text = USERINFO
         .get_or_init(|| Regex::new(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s?#]*@").unwrap())
-        .replace_all(text, "${1}")
+        .replace_all(text, "${1}");
+    let text = QUERY
+        .get_or_init(|| {
+            Regex::new(r#"([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s?#'"<>]*)[?#][^\s'"<>]*"#).unwrap()
+        })
+        .replace_all(&text, "${1}");
+    // Git's scp-like form, wherever a word starts.
+    SCP_USER
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?m)(^|[\s'"(\[=,])[A-Za-z0-9._~%+\-]+@([A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:)"#,
+            )
+            .unwrap()
+        })
+        .replace_all(&text, "${1}${2}")
         .into_owned()
 }
 
@@ -89,7 +108,9 @@ fn load(raw: Option<&str>, remote: &str, branch: &str) -> Result<Stored> {
     if let Some(raw) = raw {
         let mut stored: Stored =
             serde_json::from_str(raw).context("Invalid backup push history")?;
-        if stored.remote == remote && stored.branch == branch {
+        // Kept before the remote key lost its query or SSH user, it still matches.
+        if sanitize(&stored.remote) == remote && stored.branch == branch {
+            stored.remote = remote.into();
             stored.history.last_push_error =
                 stored.history.last_push_error.as_deref().map(sanitize);
             return Ok(stored);
@@ -553,7 +574,7 @@ fn advertised_backup_refs(
     branch_ref: &str,
 ) -> Result<BTreeMap<String, String>> {
     if super::git2_engine::applies_to(url) {
-        return Ok(super::git2_engine::ls_remote_oids(url)?
+        return Ok(super::git2_engine::ls_remote_oids(None, url)?
             .into_iter()
             .collect());
     }

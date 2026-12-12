@@ -16,10 +16,14 @@ pub(super) const PUBLIC_REPO: &str = "public.git";
 /// No account can see this one, so the host answers 404 to every login, as
 /// GitHub answers an account without access.
 pub(super) const HIDDEN_REPO: &str = "hidden.git";
+/// Answers every signed-in request with a git protocol error that repeats
+/// the password it was sent, as a careless host might.
+pub(super) const ECHO_REPO: &str = "echo.git";
 
 pub(super) struct HttpAuthServer {
     address: SocketAddr,
     logins: Arc<Mutex<Vec<String>>>,
+    refusals: Arc<Mutex<Vec<Refusal>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -31,6 +35,7 @@ impl HttpAuthServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let logins = Arc::new(Mutex::new(Vec::new()));
+        let refusals = Arc::new(Mutex::new(Vec::new()));
         let host = Arc::new(Host {
             root: root.to_path_buf(),
             accounts: accounts
@@ -38,6 +43,7 @@ impl HttpAuthServer {
                 .map(|(login, password)| (login.to_string(), password.to_string()))
                 .collect(),
             logins: logins.clone(),
+            refusals: refusals.clone(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
@@ -56,6 +62,7 @@ impl HttpAuthServer {
         Self {
             address,
             logins,
+            refusals,
             stop,
             thread: Some(thread),
         }
@@ -78,6 +85,22 @@ impl HttpAuthServer {
     pub fn forget_logins(&self) {
         self.logins.lock().unwrap().clear();
     }
+
+    /// From now on answer `login`'s requests for `repo` with `status`, 403 or
+    /// 404, as a host answers an account that may not see the repository.
+    pub fn refuse(&self, login: &str, repo: &str, status: u16) {
+        self.refusals.lock().unwrap().push(Refusal {
+            login: login.to_string(),
+            repo: repo.to_string(),
+            status,
+        });
+    }
+}
+
+struct Refusal {
+    login: String,
+    repo: String,
+    status: u16,
 }
 
 impl Drop for HttpAuthServer {
@@ -95,6 +118,7 @@ struct Host {
     root: PathBuf,
     accounts: Vec<(String, String)>,
     logins: Arc<Mutex<Vec<String>>>,
+    refusals: Arc<Mutex<Vec<Refusal>>>,
 }
 
 struct Request {
@@ -164,21 +188,27 @@ impl Host {
         if let Some((user, _)) = &login {
             self.logins.lock().unwrap().push(user.clone());
         }
-        let Some((user, _)) = login.filter(|login| self.accounts.contains(login)) else {
+        let Some((user, password)) = login.filter(|login| self.accounts.contains(login)) else {
             return Decision::Refuse(plain_response(
                 "401 Unauthorized",
                 "WWW-Authenticate: Basic realm=\"skills-manager-test\"\r\n",
                 "Authentication required\n",
             ));
         };
-        if repo == HIDDEN_REPO {
-            return Decision::Refuse(plain_response(
-                "404 Not Found",
-                "",
-                "Repository not found\n",
-            ));
+        let refused = self
+            .refusals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|refusal| refusal.login == user && refusal.repo == repo)
+            .map(|refusal| refusal.status);
+        match refused {
+            _ if repo == HIDDEN_REPO => Decision::Refuse(not_found()),
+            Some(404) => Decision::Refuse(not_found()),
+            Some(_) => Decision::Refuse(plain_response("403 Forbidden", "", "Forbidden\n")),
+            None if repo == ECHO_REPO => Decision::Refuse(echoed_password(request, &password)),
+            None => Decision::Serve { remote_user: user },
         }
-        Decision::Serve { remote_user: user }
     }
 
     fn backend(&self, request: &Request, body: Vec<u8>, remote_user: &str) -> io::Result<Vec<u8>> {
@@ -281,6 +311,33 @@ fn read_body(reader: &mut impl BufRead, headers: &HashMap<String, String>) -> io
         let mut line_end = [0; 2];
         reader.read_exact(&mut line_end)?;
     }
+}
+
+fn not_found() -> Vec<u8> {
+    plain_response("404 Not Found", "", "Repository not found\n")
+}
+
+/// A ref advertisement that is only a protocol error naming `password`.
+fn echoed_password(request: &Request, password: &str) -> Vec<u8> {
+    let service = request
+        .query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("service="))
+        .unwrap_or("git-upload-pack");
+    let packet = |line: &str| format!("{:04x}{line}", line.len() + 4);
+    let body = format!(
+        "{}0000{}",
+        packet(&format!("# service={service}\n")),
+        packet(&format!("ERR access denied for token {password}\n"))
+    );
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-{service}-advertisement\r\n\
+         Cache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body.as_bytes());
+    response
 }
 
 fn plain_response(status: &str, extra_headers: &str, body: &str) -> Vec<u8> {

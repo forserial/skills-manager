@@ -152,14 +152,16 @@ pub fn delete_credential(host: &str) -> Result<()> {
 /// Each source is offered once. libgit2 re-invokes this callback after every
 /// rejection, so a source that answers unconditionally would spin forever.
 pub fn install_git2_credentials(callbacks: &mut git2::RemoteCallbacks<'_>, url: &str) {
-    install_observed_git2_credentials(callbacks, url);
+    install_observed_git2_credentials(callbacks, url, "check for updates again");
 }
 
 /// [`install_git2_credentials`], with an observer that names the source
 /// offered last once the operation ends, or `none` if the remote never asked.
+/// `retry` ends the message shown when no source has an answer.
 pub fn install_observed_git2_credentials(
     callbacks: &mut git2::RemoteCallbacks<'_>,
     url: &str,
+    retry: &'static str,
 ) -> CredentialObserver {
     // Resolve the host now, but read the keychain only from inside the callback:
     // libgit2 invokes it solely when the remote actually demands credentials, and
@@ -169,23 +171,28 @@ pub fn install_observed_git2_credentials(
     let host = https_host(url);
     let host_label = host.clone().unwrap_or_else(|| "this remote".to_string());
     let mut offers = Git2Offers::default();
+    let mut tried_default = false;
     let observer = CredentialObserver::default();
     let observed = observer.clone();
 
     callbacks.credentials(move |url, username_from_url, allowed| {
         let stored = || {
             let cred = load_credential(host.as_deref()?).ok().flatten()?;
+            observed.offered_secret(&cred.username);
+            observed.offered_secret(&cred.password);
             Some(git2::Cred::userpass_plaintext(&cred.username, &cred.password))
         };
         let helper = || {
-            let config = git2::Config::open_default().ok()?;
+            let config = git2_helper_config()?;
             git2::Cred::credential_helper(&config, url, username_from_url).ok()
         };
         if let Some((source, cred)) = offers.next(allowed, username_from_url, stored, helper) {
             observed.offered(source);
             return cred;
         }
-        if allowed.contains(git2::CredentialType::DEFAULT) {
+        // Offered once, like every other source: libgit2 asks again after a refusal.
+        if allowed.contains(git2::CredentialType::DEFAULT) && !tried_default {
+            tried_default = true;
             // The system's own sign-in (Negotiate/NTLM): outside this app.
             observed.offered(CredentialSource::CredentialHelper);
             return git2::Cred::default();
@@ -194,10 +201,36 @@ pub fn install_observed_git2_credentials(
         Err(git2::Error::from_str(&format!(
             "Authentication failed: no credentials available for {host_label}. \
              Sign in to that host with git (for example `gh auth setup-git` for \
-             GitHub), then check for updates again."
+             GitHub), then {retry}."
         )))
     });
     observer
+}
+
+/// The git configuration libgit2 reads credential helpers from.
+#[cfg(not(test))]
+fn git2_helper_config() -> Option<git2::Config> {
+    git2::Config::open_default().ok()
+}
+
+/// Tests see only a configuration they name, never the developer's helpers.
+#[cfg(test)]
+fn git2_helper_config() -> Option<git2::Config> {
+    let path = TEST_GIT2_HELPER_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    git2::Config::open(&path).ok()
+}
+
+#[cfg(test)]
+static TEST_GIT2_HELPER_CONFIG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_git2_helper_config(path: Option<PathBuf>) {
+    *TEST_GIT2_HELPER_CONFIG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = path;
 }
 
 /// The sources libgit2 is offered, in order: the credential this app stored,
@@ -285,6 +318,8 @@ pub(crate) struct SystemGitAuth {
     pub env: Vec<(String, String)>,
     /// Whether this app's stored credential is offered, through askpass.
     pub offers_stored: bool,
+    /// The values offered, to keep out of anything written or shown.
+    pub secrets: Vec<String>,
 }
 
 /// Environment for one system git command against `url`.
@@ -307,6 +342,7 @@ pub(crate) fn system_git_auth(
         Vec::new()
     };
     let offers_stored = !env.is_empty();
+    let secrets = offered_secrets(&env);
     let mut config = Vec::new();
     if offers_stored {
         config.push(("credential.helper", ""));
@@ -316,26 +352,78 @@ pub(crate) fn system_git_auth(
             .iter()
             .map(|helper| ("credential.helper", *helper)),
     );
-    env.extend(command_scope_config(&config));
-    SystemGitAuth { env, offers_stored }
+    let scoped = command_scope_config(&env, &config);
+    env.extend(scoped);
+    SystemGitAuth {
+        env,
+        offers_stored,
+        secrets,
+    }
+}
+
+/// The credential values an environment built here hands to askpass.
+pub(crate) fn offered_secrets(env: &[(String, String)]) -> Vec<String> {
+    env.iter()
+        .filter(|(key, value)| (key == ENV_USERNAME || key == ENV_PASSWORD) && !value.is_empty())
+        .map(|(_, value)| value.clone())
+        .collect()
+}
+
+/// Shorter values are left alone: they would garble the message and cannot
+/// be told apart from ordinary words in it.
+const MIN_SCRUBBED_LEN: usize = 4;
+
+/// `text` with each of `secrets`, plain or percent-encoded, replaced by `***`.
+pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    let mut secrets: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|secret| secret.chars().count() >= MIN_SCRUBBED_LEN)
+        .collect();
+    // A longer secret first, so one that contains another goes whole.
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut scrubbed = text.to_string();
+    for secret in secrets {
+        scrubbed = scrubbed.replace(secret, "***");
+        let encoded = urlencoding::encode(secret);
+        if encoded != secret {
+            scrubbed = scrubbed.replace(encoded.as_ref(), "***");
+        }
+    }
+    scrubbed
 }
 
 /// `GIT_CONFIG_COUNT` entries for a child git, which reads them after every
-/// config file. They follow any entries this process already passes down.
-fn command_scope_config(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+/// config file. They follow the entries the command already carries: those
+/// in `command_env`, or else those this process passes down. A count git
+/// would refuse (not a number, or naming a key that is missing) is replaced,
+/// since git ignores no part of it and would fail the command.
+fn command_scope_config(
+    command_env: &[(String, String)],
+    entries: &[(&str, &str)],
+) -> Vec<(String, String)> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let inherited = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
+    let lookup = |key: &str| {
+        command_env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(key).ok())
+    };
+    let carried = lookup("GIT_CONFIG_COUNT")
         .and_then(|count| count.trim().parse::<usize>().ok())
+        .filter(|&count| (0..count).all(|i| lookup(&format!("GIT_CONFIG_KEY_{i}")).is_some()))
+        .filter(|count| count.checked_add(entries.len()).is_some())
         .unwrap_or(0);
     let mut env = vec![(
         "GIT_CONFIG_COUNT".to_string(),
-        (inherited + entries.len()).to_string(),
+        (carried + entries.len()).to_string(),
     )];
     for (offset, (key, value)) in entries.iter().enumerate() {
-        let index = inherited + offset;
+        let index = carried + offset;
         env.push((format!("GIT_CONFIG_KEY_{index}"), key.to_string()));
         env.push((format!("GIT_CONFIG_VALUE_{index}"), value.to_string()));
     }
@@ -632,8 +720,11 @@ mod tests {
         let inherited: usize = std::env::var("GIT_CONFIG_COUNT")
             .ok()
             .and_then(|n| n.parse().ok())
+            .filter(|&count| {
+                (0..count).all(|i| std::env::var_os(format!("GIT_CONFIG_KEY_{i}")).is_some())
+            })
             .unwrap_or(0);
-        let env = command_scope_config(&[("a.b", "1"), ("c.d", "")]);
+        let env = command_scope_config(&[], &[("a.b", "1"), ("c.d", "")]);
         assert_eq!(
             env[0],
             ("GIT_CONFIG_COUNT".to_string(), (inherited + 2).to_string())
@@ -646,6 +737,87 @@ mod tests {
             env[4],
             (format!("GIT_CONFIG_VALUE_{}", inherited + 1), String::new())
         );
-        assert!(command_scope_config(&[]).is_empty());
+        assert!(command_scope_config(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn command_scope_config_follows_the_command_own_entries_and_replaces_a_bad_count() {
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let command = [
+            pair("GIT_CONFIG_COUNT", "2"),
+            pair("GIT_CONFIG_KEY_0", "core.fileMode"),
+            pair("GIT_CONFIG_VALUE_0", "false"),
+            pair("GIT_CONFIG_KEY_1", "http.sslVerify"),
+            pair("GIT_CONFIG_VALUE_1", "true"),
+        ];
+        let env = command_scope_config(&command, &[("credential.helper", "")]);
+        assert_eq!(
+            env,
+            vec![
+                pair("GIT_CONFIG_COUNT", "3"),
+                pair("GIT_CONFIG_KEY_2", "credential.helper"),
+                pair("GIT_CONFIG_VALUE_2", ""),
+            ]
+        );
+
+        // Git refuses these counts outright; the command gets a count it accepts.
+        for count in ["two", "", "-1", "3", "18446744073709551615"] {
+            let command = [
+                pair("GIT_CONFIG_COUNT", count),
+                pair("GIT_CONFIG_KEY_0", "core.fileMode"),
+                pair("GIT_CONFIG_VALUE_0", "false"),
+            ];
+            let env = command_scope_config(&command, &[("credential.helper", "")]);
+            assert_eq!(env[0], pair("GIT_CONFIG_COUNT", "1"), "count {count:?}");
+            assert_eq!(env[1], pair("GIT_CONFIG_KEY_0", "credential.helper"));
+        }
+    }
+
+    #[test]
+    fn a_child_git_accepts_the_composed_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let command = vec![
+            pair("GIT_CONFIG_COUNT", "1"),
+            pair("GIT_CONFIG_KEY_0", "sm.first"),
+            pair("GIT_CONFIG_VALUE_0", "one"),
+        ];
+        let mut env = command.clone();
+        env.extend(command_scope_config(&command, &[("sm.second", "two")]));
+        let output = super::super::git_command::git_command()
+            .arg("-C")
+            .arg(dir.path())
+            .args(["config", "--get-regexp", "^sm\\."])
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "sm.first one\nsm.second two\n"
+        );
+    }
+
+    #[test]
+    fn offered_secrets_are_scrubbed_plain_and_encoded() {
+        let secrets = vec![
+            "sm-token-91c2".to_string(),
+            "p@ss/word".to_string(),
+            "abc".to_string(),
+            String::new(),
+        ];
+        let text = "remote: bad token sm-token-91c2 for p%40ss%2Fword (abc) and p@ss/word";
+        assert_eq!(
+            scrub_secrets(text, &secrets),
+            "remote: bad token *** for *** (abc) and ***"
+        );
+        assert_eq!(scrub_secrets("nothing here", &secrets), "nothing here");
+        let env = vec![
+            (ENV_USERNAME.to_string(), "login".to_string()),
+            (ENV_PASSWORD.to_string(), "secret".to_string()),
+            ("GIT_ASKPASS".to_string(), "/x".to_string()),
+        ];
+        assert_eq!(offered_secrets(&env), vec!["login", "secret"]);
     }
 }

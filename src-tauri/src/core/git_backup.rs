@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use super::backup_health::{self, sanitize as redact_urls_in_text, PushHistory};
 use super::backup_identity::{self, RemoteContact};
 use super::git2_engine;
 use super::git_command::git_command;
+use super::git_credentials;
 use super::local_only_files;
 use super::merge::protocol;
 use super::repo_lock::RepoLock;
@@ -436,7 +438,7 @@ pub(crate) fn set_remote_url_only(skills_dir: &Path, url: &str) -> Result<()> {
 /// Cheap network round-trip proving we can authenticate against origin.
 pub(crate) fn verify_remote_auth(skills_dir: &Path) -> Result<()> {
     if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
-        return git2_engine::ls_remote_refs(&url).map(|_| ());
+        return git2_engine::ls_remote_refs_recorded(Some(skills_dir), &url).map(|_| ());
     }
     remote_contact(skills_dir, raw_remote_url(skills_dir).as_deref(), |env| {
         run_git_env(skills_dir, &["ls-remote", "--heads", "origin"], env)
@@ -453,18 +455,12 @@ pub fn remote_has_heads(url: &str) -> Result<bool> {
         return Ok(refs.iter().any(|r| r.starts_with("refs/heads/")));
     }
     let heads = backup_identity::contact(None, url, |env| {
-        let output = git_command()
-            .args(["ls-remote", "--heads"])
-            .arg(url)
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .output()
-            .context("Failed to run git command")?;
+        let args = [OsStr::new("ls-remote"), OsStr::new("--heads"), OsStr::new(url)];
+        let output = network_git_output(None, &args, env, &[], NETWORK_TIMEOUT)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!(
-                "git ls-remote failed: {}",
-                redact_urls_in_text(stderr.trim())
-            );
+            let detail = scrub_network_failure(None, &args, env, stderr.trim());
+            anyhow::bail!("git ls-remote failed: {detail}");
         }
         Ok(output.stdout)
     })?;
@@ -554,45 +550,64 @@ pub(crate) fn stage_and_commit_unlocked(skills_dir: &Path, message: &str) -> Res
 /// anchors) and stay untouched. Returns the number of remote refs removed.
 pub fn prune_hidden_refs_on_remote(skills_dir: &Path) -> Result<usize> {
     ensure_repo(skills_dir)?;
-    const HIDDEN_PREFIX: &str = "refs/skills-manager/";
-
-    if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
-        let refs: Vec<String> = git2_engine::ls_remote_refs(&url)?
-            .into_iter()
-            .filter(|r| r.starts_with(HIDDEN_PREFIX))
-            .collect();
-        if refs.is_empty() {
-            return Ok(0);
-        }
-        let refspecs: Vec<String> = refs.iter().map(|r| format!(":{r}")).collect();
-        git2_engine::push_refs(skills_dir, &refspecs, &url)?;
-        log::info!("git prune hidden refs (git2): removed {} remote ref(s)", refs.len());
-        return Ok(refs.len());
+    let mut removed = 0;
+    for url in origin_push_urls(skills_dir)? {
+        removed += prune_hidden_refs_at(skills_dir, &url)?;
     }
+    Ok(removed)
+}
 
-    let origin_url = raw_remote_url(skills_dir);
-    let listed = remote_contact(skills_dir, origin_url.as_deref(), |env| {
-        run_git_env(
-            skills_dir,
-            &["ls-remote", "origin", &format!("{HIDDEN_PREFIX}*")],
-            env,
-        )
-    })?;
-    let refspecs: Vec<String> = listed
+/// Origin's push destinations, each once, in the order git pushes to them.
+fn origin_push_urls(skills_dir: &Path) -> Result<Vec<String>> {
+    let listed = run_git(skills_dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+    let mut urls: Vec<String> = Vec::new();
+    for url in listed.lines().map(str::trim).filter(|url| !url.is_empty()) {
+        if !urls.iter().any(|known| known == url) {
+            urls.push(url.to_string());
+        }
+    }
+    Ok(urls)
+}
+
+/// List and delete the hidden refs at one push endpoint, contacting only it
+/// and with its own credential: a push URL on another host never gets the
+/// fetch host's token, and each contact is recorded under its endpoint.
+fn prune_hidden_refs_at(skills_dir: &Path, url: &str) -> Result<usize> {
+    const HIDDEN_PREFIX: &str = "refs/skills-manager/";
+    let pattern = format!("{HIDDEN_PREFIX}*");
+    let listed: Vec<String> = if git2_engine::applies_to(url) {
+        git2_engine::ls_remote_refs_recorded(Some(skills_dir), url)?
+    } else {
+        remote_contact(skills_dir, Some(url), |env| {
+            run_git_env(skills_dir, &["ls-remote", "--", url, &pattern], env)
+        })?
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
-        .filter(|r| r.starts_with(HIDDEN_PREFIX))
-        .map(|r| format!(":{r}"))
+        .map(str::to_string)
+        .collect()
+    };
+    let refspecs: Vec<String> = listed
+        .iter()
+        .filter(|name| name.starts_with(HIDDEN_PREFIX))
+        .map(|name| format!(":{name}"))
         .collect();
     if refspecs.is_empty() {
         return Ok(0);
     }
-    let mut args: Vec<&str> = vec!["push", "origin"];
-    args.extend(refspecs.iter().map(String::as_str));
-    remote_contact(skills_dir, origin_url.as_deref(), |env| {
-        run_git_env_checked(skills_dir, &args, env)
-    })?;
-    log::info!("git prune hidden refs: removed {} remote ref(s)", refspecs.len());
+    if git2_engine::applies_to(url) {
+        git2_engine::push_refs(skills_dir, &refspecs, url)?;
+    } else {
+        let mut args: Vec<&str> = vec!["push", "--", url];
+        args.extend(refspecs.iter().map(String::as_str));
+        remote_contact(skills_dir, Some(url), |env| {
+            run_git_env_checked(skills_dir, &args, env)
+        })?;
+    }
+    log::info!(
+        "git prune hidden refs: removed {} ref(s) at {}",
+        refspecs.len(),
+        redact_urls_in_text(url)
+    );
     Ok(refspecs.len())
 }
 
@@ -641,6 +656,8 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
         return push_via_git2(skills_dir, &branch, &push_urls);
     }
 
+    // With several push URLs one git command reaches every host, so none of
+    // them gets the stored token and the contact is attributed to none.
     let origin_push_url = (push_urls.lines().count() == 1).then_some(push_urls.as_str());
     let branch_push_url = origin_push_url.filter(|_| {
         pushes_to_origin || backup_health::default_push_remote_is_origin(skills_dir, &branch)
@@ -1150,31 +1167,24 @@ pub(crate) fn clone_into_unlocked(
         git2_engine::clone(url, skills_dir)
     } else {
         remote_contact(skills_dir, Some(url), |env| {
-            let output = git_command()
-                .args(["-c", "init.defaultRefFormat=files", "clone"])
-                .env_remove("GIT_DEFAULT_REF_FORMAT")
-                .arg(url)
-                .arg(skills_dir)
-                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .output();
-            match output {
-                Ok(o) if o.status.success() => Ok(()),
-                Ok(o) => {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    let detail = stderr.trim();
-                    if detail.is_empty() {
-                        Err(anyhow::anyhow!("git clone failed with exit code {}", o.status))
-                    } else {
-                        Err(anyhow::anyhow!(
-                            "git clone failed: {}",
-                            redact_urls_in_text(detail)
-                        ))
-                    }
-                }
-                Err(e) => Err(anyhow::Error::new(e).context("Failed to spawn git clone")),
+            let args = [
+                OsStr::new("-c"),
+                OsStr::new("init.defaultRefFormat=files"),
+                OsStr::new("clone"),
+                OsStr::new(url),
+                skills_dir.as_os_str(),
+            ];
+            let output =
+                network_git_output(None, &args, env, &["GIT_DEFAULT_REF_FORMAT"], NETWORK_TIMEOUT)?;
+            if output.status.success() {
+                return Ok(());
             }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = scrub_network_failure(None, &args, env, stderr.trim());
+            if detail.is_empty() {
+                anyhow::bail!("git clone failed with exit code {}", output.status)
+            }
+            anyhow::bail!("git clone failed: {detail}")
         })
     };
 
@@ -1937,6 +1947,39 @@ fn run_git_env_killable_with_timeout(
     envs: &[(String, String)],
     timeout: Duration,
 ) -> Result<String> {
+    let os_args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
+    let mut output = network_git_output(Some(dir), &os_args, envs, &[], timeout)?;
+    if output.status.success() {
+        return check_git_output(&output);
+    }
+    // Porcelain moves ref rejection reasons to stdout. Keep them in the same
+    // sanitized error used by CLI and desktop recovery.
+    let push_report = args.first() == Some(&"push") && args.contains(&"--porcelain");
+    if push_report {
+        let report = String::from_utf8_lossy(&output.stdout);
+        for row in report.lines().filter(|row| row.starts_with("!\t")) {
+            output.stderr.push(b'\n');
+            output.stderr.extend_from_slice(row.as_bytes());
+        }
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    output.stderr = scrub_network_failure(Some(dir), &os_args, envs, &stderr).into_bytes();
+    check_git_output(&output)
+}
+
+/// Run one network git command, in `dir` when given, and wait for it no
+/// longer than `timeout`, then kill it and report a timeout.
+///
+/// The child gets piped stdout+stderr, both drained on threads so a chatty
+/// remote never wedges it on a full pipe while the parent waits, no stdin,
+/// and git's English messages: callers and the UI match their text.
+fn network_git_output(
+    dir: Option<&Path>,
+    args: &[&OsStr],
+    envs: &[(String, String)],
+    removed: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output> {
     use std::process::Stdio;
 
     // Never inject SSH configuration (reviewer point 1) and never gate
@@ -1944,19 +1987,22 @@ fn run_git_env_killable_with_timeout(
     // addresses `origin`, so sniffing args for `://` only ever matched the
     // test.
     let mut cmd = git_command();
-    cmd.arg("-C").arg(dir);
-    let push_report = args.first() == Some(&"push") && args.contains(&"--porcelain");
-    if push_report {
-        cmd.env("LC_ALL", "C");
+    if let Some(dir) = dir {
+        cmd.arg("-C").arg(dir);
     }
     for arg in network_runner_global_args() {
         cmd.arg(arg);
+    }
+    for name in removed {
+        cmd.env_remove(name);
     }
     let extra_envs = network_runner_extra_envs();
     let mut child = cmd
         .args(args)
         .envs(envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .envs(extra_envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
         // Never let a remote ask for input: without this a credential or
         // host-key prompt blocks reads on stdin forever, past any timeout.
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1966,7 +2012,6 @@ fn run_git_env_killable_with_timeout(
         .spawn()
         .context("Failed to run git command")?;
 
-    // Drain both pipes on threads so the child never blocks on a full pipe.
     let (_stderr_rx, stderr_thread) =
         super::git_fetcher::spawn_stderr_collector(child.stderr.take(), false);
     let child_stdout = child.stdout.take();
@@ -1978,6 +2023,11 @@ fn run_git_env_killable_with_timeout(
         buf
     });
 
+    let command = args
+        .iter()
+        .map(|arg| arg.to_string_lossy())
+        .find(|arg| is_network_command(&[arg.as_ref()]))
+        .unwrap_or_else(|| "?".into());
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -1987,36 +2037,54 @@ fn run_git_env_killable_with_timeout(
                 anyhow::bail!("Failed to wait for git: {e:#}");
             }
             Ok(Some(status)) => {
-                let mut output = std::process::Output {
+                return Ok(std::process::Output {
                     status,
                     stdout: stdout_thread.join().unwrap_or_default(),
                     stderr: stderr_thread.join().unwrap_or_default().into_bytes(),
-                };
-                // Porcelain moves ref rejection reasons to stdout. Keep them
-                // in the same sanitized error used by CLI and desktop recovery.
-                if push_report && !output.status.success() {
-                    let report = String::from_utf8_lossy(&output.stdout);
-                    for row in report.lines().filter(|row| row.starts_with("!\t")) {
-                        output.stderr.push(b'\n');
-                        output.stderr.extend_from_slice(row.as_bytes());
-                    }
-                }
-                return check_git_output(&output);
+                });
             }
             Ok(None) => {
                 if Instant::now() > deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    anyhow::bail!(
-                        "git {} timed out after {}s",
-                        args.first().unwrap_or(&"?"),
-                        timeout.as_secs()
-                    );
+                    anyhow::bail!("git {command} timed out after {}s", timeout.as_secs());
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
     }
+}
+
+/// A network command's error text without URL user parts or queries, and
+/// without any credential the command was given: through askpass, embedded
+/// in a URL it names, or embedded in origin's URLs, which a remote can echo.
+fn scrub_network_failure(
+    dir: Option<&Path>,
+    args: &[&OsStr],
+    envs: &[(String, String)],
+    text: &str,
+) -> String {
+    let mut secrets = git_credentials::offered_secrets(envs);
+    let mut urls: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if let Some(dir) = dir {
+        for listing in [
+            &["remote", "get-url", "--all", "origin"][..],
+            &["remote", "get-url", "--push", "--all", "origin"][..],
+        ] {
+            if let Ok(listed) = run_git(dir, listing) {
+                urls.extend(listed.lines().map(str::to_string));
+            }
+        }
+    }
+    for url in urls {
+        if let Some((cred, _)) = git_credentials::split_credentials_from_url(&url) {
+            secrets.extend([cred.username, cred.password]);
+        }
+    }
+    redact_urls_in_text(&git_credentials::scrub_secrets(text, &secrets))
 }
 
 fn check_git_output(output: &std::process::Output) -> Result<String> {
@@ -2174,12 +2242,26 @@ mod tests {
         assert_eq!(redact_urls_in_text("just-a-string"), "just-a-string");
     }
 
+    /// The SSH user of git's scp-like form is an account name: it is kept in
+    /// the remote's configuration, never in what is recorded or shown.
     #[test]
-    fn redact_url_ssh_no_scheme_unchanged() {
+    fn redact_url_scp_drops_the_user() {
         assert_eq!(
             redact_urls_in_text("git@github.com:acme/repo.git"),
-            "git@github.com:acme/repo.git"
+            "github.com:acme/repo.git"
         );
+        assert_eq!(
+            redact_urls_in_text("alice@example.com:org/repo.git"),
+            "example.com:org/repo.git"
+        );
+    }
+
+    #[test]
+    fn redact_url_drops_query_and_fragment() {
+        let redacted = redact_urls_in_text(
+            "fatal: unable to access 'https://u:t@h.invalid/r.git?sig=secret#frag_secret': x",
+        );
+        assert_eq!(redacted, "fatal: unable to access 'https://h.invalid/r.git': x");
     }
 
     // ── redact_urls_in_text ──

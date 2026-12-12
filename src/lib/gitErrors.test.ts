@@ -47,4 +47,20 @@ describe("a repository the host says it cannot find", () => {
       expect(mapGitErrorMessage({ kind: "git", message }, t)).toBe(`settings.gitErrorGeneric (${message})`);
     }
   });
+
+  it("keeps the explanation when the message also reads as an auth or network failure", () => {
+    const explanation = `${notFoundHint} Credential used: the token stored in Skills Manager, then the system git credential helper.`;
+    for (const [kind, failure] of [
+      ["git", "git2 fetch failed: Authentication failed: unexpected http status code: 404"],
+      ["git", "fatal: Authentication failed for 'https://h.invalid/r.git/'\nremote: Repository not found."],
+      ["network", "remote: Repository not found.\nfatal: unable to access the remote: Failed to connect"],
+    ]) {
+      const message = `${failure}\n${explanation}`;
+      expect(mapGitErrorMessage({ kind, message }, t)).toBe(`settings.gitErrorGeneric (${message})`);
+    }
+    // Without the explanation the usual labels still apply.
+    expect(
+      mapGitErrorMessage({ kind: "git", message: "fatal: Authentication failed for 'x'" }, t),
+    ).toBe("settings.gitErrorAuth");
+  });
 });
