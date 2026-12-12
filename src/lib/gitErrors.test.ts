@@ -41,7 +41,7 @@ describe("a repository the host says it cannot find", () => {
       "the token stored in Skills Manager",
       "the system git credential helper",
       "an SSH key",
-      "none, the request carried no credential",
+      "none seen answering",
     ]) {
       const message = `fatal: repository 'https://github.com/o/r.git/' not found\n${notFoundHint} Credential used: ${source}.`;
       expect(mapGitErrorMessage({ kind: "git", message }, t)).toBe(`settings.gitErrorGeneric (${message})`);

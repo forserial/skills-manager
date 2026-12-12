@@ -66,15 +66,21 @@ impl Drop for ResetLibrary {
     }
 }
 
-/// A library at `base` with one commit, the current one for every path
-/// lookup until the next. The caller holds the base-dir lock.
-fn library_at(base: &Path) -> PathBuf {
+/// An empty library folder at `base`, not yet a repository, the current one
+/// for every path lookup until the next. The caller holds the base-dir lock.
+fn empty_library_at(base: &Path) -> PathBuf {
     central_repo::set_test_home_dir_override(Some(base.join("home")));
     central_repo::set_test_config_path_override(Some(base.join("config.json")));
     central_repo::set_test_base_dir_override(Some(base.to_path_buf()));
     let dir = central_repo::skills_dir();
     fs::create_dir_all(&dir).unwrap();
     SkillStore::new(&central_repo::db_path()).unwrap();
+    dir
+}
+
+/// [`empty_library_at`] as a repository with one commit.
+fn library_at(base: &Path) -> PathBuf {
+    let dir = empty_library_at(base);
     git(&dir, &["init", "-q", "-b", "main"]);
     git(&dir, &["config", "user.name", "Tester"]);
     git(&dir, &["config", "user.email", "test@example.com"]);
@@ -130,48 +136,96 @@ fn sources_keep_their_names_in_json_and_text() {
     }
 }
 
-/// Lines git's HTTP trace writes for a request sent with credentials, and
-/// for a challenge that may or may not have been answered.
-const SENT: &str =
-    "12:00:00.000000 http.c:756              => Send header: Authorization: Basic <redacted>\n";
-const CHALLENGED: &str =
-    "12:00:00.000000 http.c:756              <= Recv header: HTTP/1.1 401 Unauthorized\n";
-
 #[test]
 fn the_trace_names_only_a_source_seen_answering() {
-    let source = |calls: &str, http: &str, offers_stored: bool| {
-        let mut trace = Trace::parse(calls);
-        trace.authorization_sent = Trace::sent_authorization(http);
-        trace.source(offers_stored)
-    };
-    assert_eq!(source("askpass\nhelper-store\n", SENT, true), Source::StoredToken);
+    let source = |calls: &str, embedded_password: bool| Trace::parse(calls).source(embedded_password);
+    assert_eq!(source("askpass\nhelper-store\n", false), Source::StoredToken);
     // The host answered "not found" to the token: git reports no outcome.
-    assert_eq!(source("askpass\n", SENT, true), Source::StoredToken);
-    // Helpers were cleared and askpass was never asked: nothing was sent.
-    assert_eq!(source("", CHALLENGED, true), Source::None);
-    assert_eq!(source("", "", true), Source::None);
-    // A helper before the trace answered: git reported the outcome, or a
-    // request carried its credential to a host that then refused.
-    assert_eq!(source("helper-store\n", SENT, false), Source::CredentialHelper);
-    assert_eq!(source("helper-erase\n", "", false), Source::CredentialHelper);
-    assert_eq!(source("", SENT, false), Source::CredentialHelper);
+    assert_eq!(source("askpass\n", false), Source::StoredToken);
+    // A helper before the trace answered, and git told it how that went.
+    assert_eq!(source("helper-store\n", false), Source::CredentialHelper);
+    assert_eq!(source("helper-erase\n", false), Source::CredentialHelper);
     // An askpass program set outside the app answered after every helper.
-    assert_eq!(source("helper-get\n", SENT, false), Source::CredentialHelper);
-    // Every helper was asked and none answered.
-    assert_eq!(source("helper-get\n", CHALLENGED, false), Source::None);
-    // Never challenged, or failed before any request: a configured helper
-    // is not evidence that it answered.
-    assert_eq!(source("", "", false), Source::None);
-    assert_eq!(source("", CHALLENGED, false), Source::None);
-    for http in [
-        "=> Send header: Proxy-Authorization: Basic <redacted>\n",
-        "<= Recv header: WWW-Authenticate: Basic realm=\"x\"\n",
-        "== Info: Server auth using Basic with user 'someone'\n",
-        "=> Send header: Authorization\n",
-    ] {
-        assert_eq!(source("", http, false), Source::None, "{http}");
+    assert_eq!(source("helper-get\nhelper-store\n", false), Source::CredentialHelper);
+    // Every helper was asked and none answered; or the remote never asked,
+    // the contact failed first, or a configured header carried the request.
+    assert_eq!(source("helper-get\n", false), Source::None);
+    assert_eq!(source("", false), Source::None);
+    // A password in the URL is sent unasked, and git reports its outcome to
+    // the helpers as if one had answered.
+    assert_eq!(source("helper-store\n", true), Source::None);
+    assert_eq!(source("helper-erase\n", true), Source::None);
+    for noise in ["username=someone\n", "helper-gets\n", "ssh-key-accepted\n"] {
+        assert_eq!(source(noise, false), Source::None, "{noise}");
     }
-    assert_eq!(source("username=someone\n", "", false), Source::None);
+}
+
+/// What `ssh -v` adds to git's stderr around a key the server accepted.
+const SSH_LOG_ACCEPTED: &str = "OpenSSH_9.6p1, OpenSSL 3.0.13 30 Jan 2024\n\
+debug1: Reading configuration data /etc/ssh/ssh_config\n\
+debug1: Offering public key: /home/u/.ssh/id_ed25519 ED25519 SHA256:abc explicit\n\
+debug1: Server accepts key: /home/u/.ssh/id_ed25519 ED25519 SHA256:abc explicit\n\
+Authenticated to ssh.invalid ([192.0.2.1]:22) using \"publickey\".\n\
+debug1: Exit status 0\n\
+Transferred: sent 3216, received 3016 bytes, in 0.4 seconds\n\
+Bytes per second: sent 8040.2, received 7540.1\n";
+
+/// The same log where every key offered was turned down.
+const SSH_LOG_REFUSED: &str = "OpenSSH_9.6p1, OpenSSL 3.0.13 30 Jan 2024\n\
+debug1: Offering public key: /home/u/.ssh/id_ed25519 ED25519 SHA256:abc explicit\n\
+debug1: Authentications that can continue: publickey\n\
+debug1: No more authentication methods to try.\n\
+git@ssh.invalid: Permission denied (publickey).\n";
+
+#[test]
+fn ssh_contacts_name_a_key_only_when_the_server_accepted_one() {
+    let run = |chosen: bool, stderr: &'static str, fails: Option<&'static str>| {
+        let attempt = traced_ssh(chosen, &|env| {
+            let kept = take_ssh_log(env, stderr);
+            match fails {
+                Some(message) => anyhow::bail!("{kept}{message}"),
+                None => Ok((env.to_vec(), kept)),
+            }
+        });
+        (attempt.source, attempt.result)
+    };
+
+    let (source, result) = run(false, SSH_LOG_ACCEPTED, None);
+    let (env, kept) = result.unwrap();
+    assert_eq!(source, Source::SshAgent);
+    assert!(env.contains(&("GIT_SSH_COMMAND".to_string(), SSH_TRACE_COMMAND.to_string())));
+    assert_eq!(kept, "", "the debug log never reaches a message");
+    let succeeded = "debug1: Authentication succeeded (publickey).\nfatal: no such ref\n";
+    let (source, result) = run(false, succeeded, None);
+    assert_eq!((source, result.unwrap().1.as_str()), (Source::SshAgent, "fatal: no such ref\n"));
+    // The server answered after letting the key in.
+    let (source, result) = run(false, SSH_LOG_ACCEPTED, Some("ERROR: Repository not found."));
+    let shown = format!("{:#}", result.unwrap_err());
+    assert_eq!((source, shown.as_str()), (Source::SshAgent, "ERROR: Repository not found."));
+
+    // Turned down, or failed before any key came into it: no key answered.
+    for (stderr, message) in [
+        (SSH_LOG_REFUSED, "fatal: Could not read from remote repository."),
+        ("debug1: Connecting to ssh.invalid port 22.\n", "ssh: Could not resolve hostname ssh.invalid"),
+        ("", "error: unable to read askpass response"),
+        ("", "fatal: The current branch main has no upstream branch."),
+    ] {
+        let (source, result) = run(false, stderr, Some(message));
+        let shown = format!("{:#}", result.unwrap_err());
+        assert_eq!(source, Source::None, "{message}");
+        assert!(!shown.contains("debug1") && !shown.contains("OpenSSH_"), "{shown}");
+        assert!(shown.ends_with(message), "{shown}");
+    }
+    let (_, result) = run(false, SSH_LOG_REFUSED, Some(""));
+    assert!(format!("{:#}", result.unwrap_err()).contains("Permission denied (publickey)."));
+
+    // The user chose the SSH program: its output is theirs and stays whole,
+    // and whatever it says, no key is recorded.
+    let (source, result) = run(true, SSH_LOG_ACCEPTED, None);
+    let (env, kept) = result.unwrap();
+    assert_eq!(source, Source::None);
+    assert!(only_locale(&env), "{env:?}");
+    assert_eq!(kept, SSH_LOG_ACCEPTED);
 }
 
 #[test]
@@ -206,6 +260,7 @@ fn repository_not_found_is_explained_with_the_source_used() {
         "remote: Repository not found.\nfatal: unable to access the remote",
         "remote: The project you were looking for could not be found or you don't have permission to view it.",
         "unexpected http status code: 404",
+        "git2 push failed: request failed with status code: 404",
         "fatal: unable to access 'https://h.invalid/r.git/': The requested URL returned error: 404",
     ] {
         let explained = format!("{:#}", explain_not_found(anyhow::anyhow!(message), Source::StoredToken));
@@ -265,10 +320,11 @@ fn repository_not_found_is_explained_with_the_source_used() {
 #[test]
 fn contacts_are_kept_per_remote_newest_first_and_capped() {
     with_library(|dir| {
-        for n in 0..MAX_REMOTES + 4 {
+        for n in 0..MAX_BACKUP_REMOTES + 4 {
             persist(
                 dir,
                 &format!("https://host.invalid/r{n}.git"),
+                Scope::Backup,
                 Source::CredentialHelper,
                 true,
             )
@@ -277,13 +333,14 @@ fn contacts_are_kept_per_remote_newest_first_and_capped() {
         persist(
             dir,
             "https://sm-login:sm-secret@host.invalid/r5.git",
+            Scope::Backup,
             Source::StoredToken,
             false,
         )
         .unwrap();
 
         let contacts = remote_contacts(dir).unwrap();
-        assert_eq!(contacts.len(), MAX_REMOTES);
+        assert_eq!(contacts.len(), MAX_BACKUP_REMOTES);
         assert_eq!(contacts[0].remote, "https://host.invalid/r5.git");
         assert_eq!(newest(dir), (Source::StoredToken, false));
         assert_eq!(
@@ -295,7 +352,7 @@ fn contacts_are_kept_per_remote_newest_first_and_capped() {
         );
         assert_eq!(
             contacts[1].remote,
-            format!("https://host.invalid/r{}.git", MAX_REMOTES + 3)
+            format!("https://host.invalid/r{}.git", MAX_BACKUP_REMOTES + 3)
         );
         assert!(!contacts.iter().any(|c| c.remote.ends_with("/r0.git")));
         assert!(chrono::DateTime::parse_from_rfc3339(&contacts[0].at).is_ok());
@@ -316,7 +373,7 @@ fn a_damaged_record_is_replaced_without_blocking_status() {
             None
         );
 
-        persist(dir, "../remote.git", Source::None, true).unwrap();
+        persist(dir, "../remote.git", Scope::Backup, Source::None, true).unwrap();
         assert_eq!(remote_contacts(dir).unwrap().len(), 1);
     });
 }
@@ -329,7 +386,7 @@ fn status_shows_the_contact_through_the_fetch_or_a_push_url() {
             None
         );
         git(dir, &["remote", "add", "origin", "../fetch.git"]);
-        persist(dir, "../elsewhere.git", Source::CredentialHelper, true).unwrap();
+        persist(dir, "../elsewhere.git", Scope::Backup, Source::CredentialHelper, true).unwrap();
         assert_eq!(
             git_backup::get_status(dir).unwrap().last_remote_contact,
             None
@@ -342,7 +399,7 @@ fn status_shows_the_contact_through_the_fetch_or_a_push_url() {
             dir,
             &["remote", "set-url", "--push", "origin", "../push.git"],
         );
-        persist(dir, "../push.git", Source::StoredToken, true).unwrap();
+        persist(dir, "../push.git", Scope::Backup, Source::StoredToken, true).unwrap();
         let shown = git_backup::get_status(dir)
             .unwrap()
             .last_remote_contact
@@ -352,7 +409,7 @@ fn status_shows_the_contact_through_the_fetch_or_a_push_url() {
             ("../push.git", Source::StoredToken)
         );
 
-        persist(dir, "../fetch.git", Source::CredentialHelper, false).unwrap();
+        persist(dir, "../fetch.git", Scope::Backup, Source::CredentialHelper, false).unwrap();
         let shown = git_backup::get_status(dir)
             .unwrap()
             .last_remote_contact
@@ -388,38 +445,22 @@ fn only_locale(env: &[(String, String)]) -> bool {
 #[test]
 fn ssh_local_and_embedded_remotes_record_only_what_answered() {
     with_library(|dir| {
-        let env = contact(Some(dir), "git@ssh.invalid:o/r.git", |env| Ok(env.to_vec())).unwrap();
-        assert!(only_locale(&env), "{env:?}");
-        assert_eq!(newest(dir), (Source::SshAgent, true));
-
-        // The server answered at or after authentication.
-        for message in [
-            "ERROR: Repository not found.\nfatal: Could not read from remote repository.",
-            "git@ssh.invalid: Permission denied (publickey).\nfatal: Could not read from remote repository.",
-        ] {
-            let failed = contact(Some(dir), "ssh://git@ssh.invalid/o/r.git", |_| -> Result<()> {
-                anyhow::bail!("{message}")
-            });
-            let shown = format!("{:#}", failed.unwrap_err());
-            assert!(
-                !shown.contains(NOT_FOUND_HINT) || shown.ends_with("Credential used: an SSH key."),
-                "{shown}"
-            );
-            assert_eq!(newest(dir), (Source::SshAgent, false), "{message}");
-        }
-
-        // It failed before any key was offered, or never left this machine.
-        for message in [
-            "ssh: Could not resolve hostname ssh.invalid: Name or service not known\nfatal: Could not read from remote repository.",
-            "ssh: connect to host ssh.invalid port 22: Connection refused\nfatal: Could not read from remote repository.",
-            "Host key verification failed.\nfatal: Could not read from remote repository.",
-            "fatal: The current branch main has no upstream branch.",
-        ] {
-            contact(Some(dir), "git@ssh.invalid:o/r.git", |_| -> Result<()> {
-                anyhow::bail!("{message}")
+        // A library whose git runs an SSH program of the user's choosing.
+        git(dir, &["config", "core.sshCommand", "ssh"]);
+        assert!(ssh_program_chosen(Some(dir)));
+        for url in ["git@ssh.invalid:o/r.git", "ssh://git@ssh.invalid/o/r.git"] {
+            let kept = contact(Some(dir), url, |env| {
+                assert!(only_locale(env), "{env:?}");
+                Ok(take_ssh_log(env, SSH_LOG_ACCEPTED))
+            })
+            .unwrap();
+            assert_eq!(kept, SSH_LOG_ACCEPTED);
+            assert_eq!(newest(dir), (Source::None, true), "{url}");
+            contact(Some(dir), url, |_| -> Result<()> {
+                anyhow::bail!("git@ssh.invalid: Permission denied (publickey).")
             })
             .unwrap_err();
-            assert_eq!(newest(dir), (Source::None, false), "{message}");
+            assert_eq!(newest(dir), (Source::None, false), "{url}");
         }
 
         contact(Some(dir), "../remote.git", |env| {
@@ -429,30 +470,28 @@ fn ssh_local_and_embedded_remotes_record_only_what_answered() {
         .unwrap();
         assert_eq!(newest(dir), (Source::None, true));
 
-        // Git sends a URL's own credential when asked: nothing is added for
-        // it, and it counts only once a request carried it.
+        // Git sends a URL's own password unasked and reports its outcome to
+        // the helpers as for any credential: none of the sources answered.
         let embedded = "https://sm-login:sm-secret@embedded.invalid/r.git";
         contact(Some(dir), embedded, |env| {
             assert!(!offers_askpass(env));
-            note_http(env, SENT);
+            note(env, "helper-store\n");
             Ok(())
         })
         .unwrap();
         let contacts = remote_contacts(dir).unwrap();
         assert_eq!(contacts[0].remote, "https://embedded.invalid/r.git");
-        assert_eq!(newest(dir), (Source::StoredToken, true));
-        contact(Some(dir), embedded, |_| Ok(())).unwrap();
         assert_eq!(newest(dir), (Source::None, true));
 
         // A host that repeats the URL's secret back does not get it shown.
         let error = contact(Some(dir), embedded, |env| -> Result<()> {
-            note_http(env, SENT);
+            note(env, "helper-erase\n");
             anyhow::bail!("fatal: remote error: bad token sm-secret for sm-login")
         })
         .unwrap_err();
         let shown = format!("{error:#}");
         assert!(!shown.contains("sm-secret") && !shown.contains("sm-login"), "{shown}");
-        assert_eq!(newest(dir), (Source::StoredToken, false));
+        assert_eq!(newest(dir), (Source::None, false));
 
         // Without a library the failure is still explained, and nothing is kept.
         let before = remote_contacts(dir).unwrap();
@@ -495,12 +534,6 @@ fn note(env: &[(String, String)], calls: &str) {
     append(trace_path(env), calls);
 }
 
-/// Stand in for git's HTTP trace.
-fn note_http(env: &[(String, String)], lines: &str) {
-    assert!(env.contains(&("GIT_TRACE_REDACT".to_string(), "1".to_string())));
-    append(env_path(env, "GIT_TRACE_CURL"), lines);
-}
-
 fn offers_askpass(env: &[(String, String)]) -> bool {
     env.iter().any(|(key, _)| key == "GIT_ASKPASS")
 }
@@ -518,7 +551,6 @@ fn https_contacts_take_their_source_from_what_git_asked_for() {
             assert!(env.contains(&("LC_ALL".to_string(), "C".to_string())));
             trace.replace(trace_path(env));
             note(env, "helper-store\n");
-            note_http(env, SENT);
             Ok(())
         })
         .unwrap();
@@ -533,7 +565,6 @@ fn https_contacts_take_their_source_from_what_git_asked_for() {
 
         contact(Some(dir), url, |env| -> Result<()> {
             note(env, "helper-get\n");
-            note_http(env, CHALLENGED);
             anyhow::bail!("fatal: could not read Username for '{url}': terminal prompts disabled")
         })
         .unwrap_err();
@@ -579,7 +610,6 @@ fn https_contacts_take_their_source_from_what_git_asked_for() {
                 return Err(refused());
             }
             note(env, "helper-store\n");
-            note_http(env, SENT);
             Ok(())
         })
         .unwrap();
@@ -611,11 +641,11 @@ fn https_contacts_take_their_source_from_what_git_asked_for() {
             let runs = Cell::new(0);
             contact(Some(dir), url, |env| {
                 runs.set(runs.get() + 1);
-                note_http(env, SENT);
                 if offers_askpass(env) {
                     note(env, "askpass\n");
                     anyhow::bail!("{refusal}");
                 }
+                note(env, "helper-store\n");
                 Ok(())
             })
             .unwrap();
@@ -627,10 +657,7 @@ fn https_contacts_take_their_source_from_what_git_asked_for() {
         // explanation names both.
         let not_found = format!("fatal: repository '{url}/' not found");
         let error = contact(Some(dir), url, |env| -> Result<()> {
-            note_http(env, SENT);
-            if offers_askpass(env) {
-                note(env, "askpass\n");
-            }
+            note(env, if offers_askpass(env) { "askpass\n" } else { "helper-erase\n" });
             anyhow::bail!("{not_found}")
         })
         .unwrap_err();
@@ -655,7 +682,6 @@ fn https_contacts_take_their_source_from_what_git_asked_for() {
                 runs.set(runs.get() + 1);
                 if offers_askpass(env) {
                     note(env, "askpass\n");
-                    note_http(env, SENT);
                     anyhow::bail!("{not_found}");
                 }
                 note(env, "helper-get\n");
@@ -707,6 +733,360 @@ fn https_contacts_take_their_source_from_what_git_asked_for() {
 }
 
 #[test]
+fn a_push_is_sent_once_by_the_source_its_dry_run_saw_get_in() {
+    with_library(|dir| {
+        let host = "pushed.invalid";
+        let url = "https://pushed.invalid/o/r.git";
+        let refused =
+            || anyhow::anyhow!("fatal: unable to access '{url}/': The requested URL returned error: 403");
+        let (checks, pushes) = (Cell::new(0), Cell::new(0));
+        let counted = |checks_seen: i32, pushes_seen: i32| {
+            let seen = (checks.replace(0), pushes.replace(0));
+            assert_eq!(seen, (checks_seen, pushes_seen));
+        };
+        let bump = |cell: &Cell<i32>| cell.set(cell.get() + 1);
+
+        // No stored token: no dry run, one push with the user's own sources.
+        contact_push(
+            Some(dir),
+            url,
+            |_| {
+                bump(&checks);
+                Ok(())
+            },
+            |env| {
+                bump(&pushes);
+                note(env, "helper-store\n");
+                Ok(())
+            },
+        )
+        .unwrap();
+        counted(0, 1);
+        assert_eq!(newest(dir), (Source::CredentialHelper, true));
+
+        git_credentials::set_test_credential(
+            host,
+            Some(RemoteCredential {
+                username: "sm-login".into(),
+                password: "sm-secret".into(),
+            }),
+        );
+        // The token gets in on the dry run: the push follows with it.
+        contact_push(
+            Some(dir),
+            url,
+            |env| {
+                bump(&checks);
+                assert!(offers_askpass(env));
+                note(env, "askpass\n");
+                Ok(())
+            },
+            |env| {
+                bump(&pushes);
+                assert!(offers_askpass(env));
+                note(env, "askpass\nhelper-store\n");
+                Ok(())
+            },
+        )
+        .unwrap();
+        counted(1, 1);
+        assert_eq!(newest(dir), (Source::StoredToken, true));
+
+        // Refused on the dry run, the token gives way to a helper that gets
+        // in, and the push goes once, with the helper's account.
+        contact_push(
+            Some(dir),
+            url,
+            |env| {
+                bump(&checks);
+                if offers_askpass(env) {
+                    note(env, "askpass\n");
+                    return Err(refused());
+                }
+                note(env, "helper-store\n");
+                Ok(())
+            },
+            |env| {
+                bump(&pushes);
+                assert!(!offers_askpass(env));
+                note(env, "helper-store\n");
+                Ok(())
+            },
+        )
+        .unwrap();
+        counted(2, 1);
+        assert_eq!(newest(dir), (Source::CredentialHelper, true));
+
+        // Nobody gets in: nothing is sent.
+        let error = contact_push(
+            Some(dir),
+            url,
+            |env| -> Result<()> {
+                bump(&checks);
+                note(env, if offers_askpass(env) { "askpass\n" } else { "helper-erase\n" });
+                Err(refused())
+            },
+            |_| -> Result<()> {
+                bump(&pushes);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        counted(2, 0);
+        assert!(format!("{error:#}").contains("error: 403"), "{error:#}");
+        assert_eq!(newest(dir), (Source::CredentialHelper, false));
+
+        // A push that fails once sent, refused or not, is never sent again.
+        for failure in [
+            refused().to_string(),
+            "error: RPC failed; HTTP 500 curl 22 The requested URL returned error: 500".to_string(),
+            format!("To {url}\n ! [remote rejected] main -> main (pre-receive hook declined)"),
+        ] {
+            contact_push(
+                Some(dir),
+                url,
+                |env| {
+                    bump(&checks);
+                    note(env, "askpass\n");
+                    Ok(())
+                },
+                |env| -> Result<()> {
+                    bump(&pushes);
+                    note(env, "askpass\n");
+                    anyhow::bail!("{failure}")
+                },
+            )
+            .unwrap_err();
+            counted(1, 1);
+            assert_eq!(newest(dir), (Source::StoredToken, false), "{failure}");
+        }
+        git_credentials::set_test_credential(host, None);
+    });
+}
+
+#[test]
+fn endpoints_that_look_alike_when_shown_keep_records_apart() {
+    with_library(|dir| {
+        let routes = ["https://gw.invalid/git?repo=a", "https://gw.invalid/git?repo=b"];
+        let users = ["alice@ssh.invalid:o/r.git", "bob@ssh.invalid:o/r.git"];
+        for (url, source) in [
+            (routes[0], Source::StoredToken),
+            (routes[1], Source::CredentialHelper),
+            (users[0], Source::SshAgent),
+            (users[1], Source::None),
+        ] {
+            persist(dir, url, Scope::Backup, source, true).unwrap();
+        }
+        let contacts = remote_contacts(dir).unwrap();
+        assert_eq!(contacts.len(), 4, "{contacts:?}");
+        for shown in ["https://gw.invalid/git", "ssh.invalid:o/r.git"] {
+            assert_eq!(contacts.iter().filter(|c| c.remote == shown).count(), 2, "{shown}");
+        }
+
+        // Status shows origin's own record, not its look-alike's newer one.
+        let shown_source = || {
+            git_backup::get_status(dir)
+                .unwrap()
+                .last_remote_contact
+                .map(|contact| contact.credential_source)
+        };
+        git(dir, &["remote", "add", "origin", routes[0]]);
+        assert_eq!(shown_source(), Some(Source::StoredToken));
+        git(dir, &["remote", "set-url", "origin", users[0]]);
+        assert_eq!(shown_source(), Some(Source::SshAgent));
+
+        // So does the push history.
+        let failures = || {
+            git_backup::get_status(dir)
+                .unwrap()
+                .push_history
+                .consecutive_push_failures
+        };
+        backup_health::record_push(dir, Err(anyhow::anyhow!("push failed"))).unwrap_err();
+        assert_eq!(failures(), 1);
+        git(dir, &["remote", "set-url", "origin", users[1]]);
+        assert_eq!(failures(), 0);
+        git(dir, &["remote", "set-url", "origin", users[0]]);
+        assert_eq!(failures(), 1);
+
+        let kept = settings_text(dir);
+        for secret in ["alice", "bob", "repo=a", "repo=b"] {
+            assert!(!kept.contains(secret), "{secret} in {kept}");
+        }
+    });
+}
+
+#[test]
+fn records_kept_by_an_older_version_never_show_or_keep_a_secret() {
+    with_library(|dir| {
+        git(dir, &["remote", "add", "origin", "https://host.invalid/r.git"]);
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        store
+            .set_setting(
+                SETTING,
+                r#"[{"remote":"https://sm-login:sm-secret@host.invalid/r.git?X-Amz-Signature=sm-sig","credential_source":"stored_token","at":"2026-12-01T00:00:00+00:00","succeeded":true},
+                    {"remote":"https://sm-other:sm-pass@host.invalid/r.git#sm-frag","credential_source":"credential_helper","at":"2026-11-30T00:00:00+00:00","succeeded":false}]"#,
+            )
+            .unwrap();
+        let secrets = ["sm-login", "sm-secret", "sm-sig", "X-Amz", "sm-other", "sm-pass", "sm-frag"];
+
+        // The first read already shows none of it.
+        let shown = format!(
+            "{}\n{}\n{:?}",
+            backup_status::render(dir, false).unwrap(),
+            backup_status::render(dir, true).unwrap(),
+            remote_contacts(dir).unwrap()
+        );
+        for secret in secrets {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+        let contact = git_backup::get_status(dir).unwrap().last_remote_contact.unwrap();
+        assert_eq!(
+            (contact.remote.as_str(), contact.credential_source),
+            ("https://host.invalid/r.git", Source::StoredToken)
+        );
+
+        // A write about another remote keeps them clean, as one record.
+        persist(dir, "https://unrelated.invalid/r.git", Scope::Backup, Source::None, true).unwrap();
+        let kept = settings_text(dir);
+        for secret in secrets {
+            assert!(!kept.contains(secret), "{secret} in {kept}");
+        }
+        let contacts = remote_contacts(dir).unwrap();
+        assert_eq!(contacts.len(), 2, "{contacts:?}");
+        assert_eq!(
+            (contacts[1].remote.as_str(), contacts[1].credential_source),
+            ("https://host.invalid/r.git", Source::StoredToken)
+        );
+    });
+}
+
+#[test]
+fn skill_source_contacts_are_kept_apart_from_the_backup() {
+    with_library(|dir| {
+        let backup = "https://host.invalid/backup.git";
+        git(dir, &["remote", "add", "origin", backup]);
+        persist(dir, backup, Scope::Backup, Source::StoredToken, true).unwrap();
+        let observer = CredentialObserver::default();
+        observer.offered(Source::CredentialHelper);
+        // A skill source at the backup's own URL is not the backup's contact.
+        note_source_contact(backup, &observer, false);
+        let shown = git_backup::get_status(dir).unwrap().last_remote_contact.unwrap();
+        assert_eq!((shown.credential_source, shown.succeeded), (Source::StoredToken, true));
+
+        // Sources never push the backup's record out.
+        for n in 0..MAX_SOURCE_REMOTES + 5 {
+            note_source_contact(&format!("https://src.invalid/s{n}.git"), &observer, true);
+        }
+        let contacts = remote_contacts(dir).unwrap();
+        assert_eq!(contacts.len(), MAX_SOURCE_REMOTES + 1);
+        assert!(contacts
+            .iter()
+            .any(|c| c.remote == backup && c.credential_source == Source::StoredToken));
+        assert_eq!(contacts[0].remote, format!("https://src.invalid/s{}.git", MAX_SOURCE_REMOTES + 4));
+        assert_eq!(contacts[0].credential_source, Source::CredentialHelper);
+    });
+}
+
+/// A `file://` URL for `path` on every platform.
+fn file_url(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
+#[test]
+fn url_rewrites_never_send_a_backup_past_the_endpoint_it_was_bound_to() {
+    with_library(|dir| {
+        let base = dir.parent().unwrap();
+        for repo in ["real.git", "decoy.git", "second.git"] {
+            git(base, &["init", "-q", "--bare", "-b", "main", repo]);
+        }
+        let url = |repo: &str| file_url(&base.join(repo));
+        let refs = |repo: &str| git(&base.join(repo), &["for-each-ref", "--format=%(refname)"]);
+        const HIDDEN: &str = "refs/skills-manager/pins/old";
+        const TAG: &str = "sm-v-20261201-000000-abc";
+
+        // Origin names an alias the user's config resolves to the real host;
+        // another rule would send a bare push to that resolved URL to a decoy.
+        git(dir, &["config", &format!("url.{}.insteadOf", url("real.git")), &url("alias.git")]);
+        git(dir, &["config", &format!("url.{}.pushInsteadOf", url("decoy.git")), &url("real.git")]);
+        git(dir, &["remote", "add", "origin", &url("alias.git")]);
+        git(dir, &["push", "-q", &url("decoy.git"), &format!("main:{HIDDEN}")]);
+        let decoy = refs("decoy.git");
+        git(dir, &["tag", "-a", "-m", "snapshot", TAG]);
+
+        git_backup::push(dir).unwrap();
+        let real = refs("real.git");
+        assert!(real.contains("refs/heads/main") && real.contains(TAG), "{real}");
+        git(&base.join("real.git"), &["update-ref", HIDDEN, "refs/heads/main"]);
+        assert_eq!(git_backup::prune_hidden_refs_on_remote(dir).unwrap(), 1);
+        assert!(!refs("real.git").contains(HIDDEN));
+        assert_eq!(refs("decoy.git"), decoy, "the decoy was reached");
+        assert_eq!(
+            git(dir, &["rev-parse", "--abbrev-ref", "main@{upstream}"]),
+            "origin/main"
+        );
+
+        // A rule that rewrites the resolved URL again would take a second
+        // hop: refused before anything is listed, sent or deleted.
+        git(dir, &["remote", "set-url", "--push", "origin", &url("second-alias.git")]);
+        git(dir, &["config", &format!("url.{}.insteadOf", url("second.git")), &url("second-alias.git")]);
+        git(dir, &["config", &format!("url.{}.insteadOf", url("decoy.git")), &url("second.git")]);
+        let error = format!("{:#}", git_backup::push(dir).unwrap_err());
+        assert!(error.contains("insteadOf"), "{error}");
+        git_backup::prune_hidden_refs_on_remote(dir).unwrap_err();
+        assert_eq!(refs("decoy.git"), decoy, "the decoy was reached");
+        assert_eq!(refs("second.git"), "");
+    });
+}
+
+#[test]
+fn a_remote_url_given_on_the_command_line_never_reaches_git_config() {
+    with_library(|dir| {
+        // A port nothing listens on: the first fetch fails at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let config = || fs::read_to_string(dir.join(".git/config")).unwrap();
+
+        // The credential goes to the keychain; git keeps the URL without it.
+        git_backup::set_remote(dir, &format!("http://sm-login:sm-tok-1@127.0.0.1:{port}/r.git"))
+            .unwrap();
+        assert!(config().contains(&format!("url = http://127.0.0.1:{port}/r.git\n")), "{}", config());
+
+        // Refused, with nothing written, when only a secret could be kept.
+        let before = config();
+        for refused in [
+            format!("http://127.0.0.1:{port}/r.git?access_token=sm-tok-2"),
+            format!("http://127.0.0.1:{port}/r.git#sm-tok-3"),
+            "ssh://git:sm-tok-4@ssh.invalid/r.git".to_string(),
+        ] {
+            let error = format!("{:#}", git_backup::set_remote(dir, &refused).unwrap_err());
+            assert!(!error.contains("sm-tok"), "{error}");
+        }
+        assert_eq!(config(), before);
+        for secret in ["sm-login", "sm-tok"] {
+            assert!(!config().contains(secret), "{secret} in {}", config());
+        }
+
+        // The CLI's clone comes in the same way.
+        let target = dir.parent().unwrap().join("cloned");
+        let error = git_backup::clone_into_unlocked(
+            &target,
+            &format!("http://127.0.0.1:{port}/r.git?private_token=sm-tok-5"),
+            &[],
+        )
+        .unwrap_err();
+        assert!(!format!("{error:#}").contains("sm-tok"), "{error:#}");
+        assert!(!target.join(".git").exists());
+    });
+}
+
+#[test]
 fn remote_urls_lose_user_query_and_fragment_wherever_kept_or_shown() {
     for (raw, kept) in [
         (
@@ -722,6 +1102,15 @@ fn remote_urls_lose_user_query_and_fragment_wherever_kept_or_shown() {
         assert_eq!(backup_health::sanitize(raw), kept, "{raw}");
         assert_eq!(backup_health::sanitize(kept), kept, "{kept} is stable");
     }
+    for (raw, kept) in [
+        ("Authorization: Bearer sm-hdr-1", "Authorization: ***"),
+        ("proxy-authorization: Basic c206c2VjcmV0", "proxy-authorization: ***"),
+        ("retrying with Bearer sm-hdr-2 failed", "retrying with Bearer *** failed"),
+        ("Basic dXNlcjpzbS1oZHItMw== was refused", "Basic *** was refused"),
+        ("Basic authentication is not allowed", "Basic authentication is not allowed"),
+    ] {
+        assert_eq!(backup_health::sanitize(raw), kept, "{raw}");
+    }
     let message = "fatal: unable to access 'https://host.invalid/r.git/?sig=secret': failed\n\
                    alice@example.com: Permission denied (publickey).";
     assert_eq!(
@@ -736,7 +1125,10 @@ fn remote_urls_lose_user_query_and_fragment_wherever_kept_or_shown() {
         let port = closed.local_addr().unwrap().port();
         drop(closed);
         let raw = format!("http://alice:sm-tok-9@127.0.0.1:{port}/r.git?sig=secret#frag_secret");
-        git_backup::set_remote(dir, &raw).unwrap();
+        let refused = format!("{:#}", git_backup::set_remote(dir, &raw).unwrap_err());
+        // A library that kept such a URL from before still shows none of it.
+        git(dir, &["remote", "add", "origin", &raw]);
+        git_backup::fetch_branch(dir, "main").unwrap_err();
         let status = git_backup::get_status(dir).unwrap();
         let clean = format!("http://127.0.0.1:{port}/r.git");
         assert_eq!(status.remote_url.as_deref(), Some(clean.as_str()));
@@ -746,7 +1138,7 @@ fn remote_urls_lose_user_query_and_fragment_wherever_kept_or_shown() {
             (clean.as_str(), Source::None, false)
         );
         let shown = format!(
-            "{}\n{}\n{}",
+            "{refused}\n{}\n{}\n{}",
             backup_status::render(dir, false).unwrap(),
             backup_status::render(dir, true).unwrap(),
             settings_text(dir)
@@ -778,7 +1170,7 @@ fn remote_urls_lose_user_query_and_fragment_wherever_kept_or_shown() {
             Some(Source::SshAgent)
         );
         assert_eq!(status.push_history.consecutive_push_failures, 2);
-        persist(dir, "alice@example.com:org/repo.git", Source::SshAgent, false).unwrap();
+        persist(dir, "alice@example.com:org/repo.git", Scope::Backup, Source::SshAgent, false).unwrap();
         // The new record replaces the old one for the same remote.
         let contacts = remote_contacts(dir).unwrap();
         assert_eq!(contacts.len(), 1, "{contacts:?}");
@@ -970,19 +1362,20 @@ impl log::Log for CapturedLogs {
 
 static LOGS: CapturedLogs = CapturedLogs(std::sync::Mutex::new(String::new()));
 
-/// Helpers in the user's place: one for every URL and one for this host's,
-/// each noting its calls and answering with the helper account unless
-/// `FAKE_HELPER_SILENT` is set.
+/// A helper in the user's place, noting each call as `<tag>-<operation>`
+/// and answering with the helper account unless `FAKE_HELPER_SILENT` is set.
+fn helper_script(tag: &str) -> String {
+    format!(
+        "!f() {{ while read -r line; do :; done; echo {tag}-$1 >> \"$FAKE_HELPER_LOG\"; \
+         if [ \"$1\" = get ] && [ -z \"$FAKE_HELPER_SILENT\" ]; then \
+         echo \"username=$FAKE_HELPER_LOGIN\"; \
+         echo \"password=$FAKE_HELPER_PASSWORD\"; fi; }}; f"
+    )
+}
+
+/// The user's helpers: one for every URL and one for this host's.
 fn fake_helpers(server: &HttpAuthServer) -> String {
-    let helper = |tag: &str| {
-        let script = format!(
-            "!f() {{ while read -r line; do :; done; echo {tag}-$1 >> \"$FAKE_HELPER_LOG\"; \
-             if [ \"$1\" = get ] && [ -z \"$FAKE_HELPER_SILENT\" ]; then \
-             echo \"username=$FAKE_HELPER_LOGIN\"; \
-             echo \"password=$FAKE_HELPER_PASSWORD\"; fi; }}; f"
-        );
-        format!("\"{}\"", script.replace('"', "\\\""))
-    };
+    let helper = |tag: &str| format!("\"{}\"", helper_script(tag).replace('"', "\\\""));
     format!(
         "[credential]\n\thelper = {}\n[credential \"http://{}\"]\n\thelper = {}\n",
         helper("plain"),
@@ -1066,6 +1459,9 @@ fn http_probe() {
         ECHO_REPO,
         "libgit2-helper.git",
         "rejecting.git",
+        "libgit2-local.git",
+        "libgit2-denied.git",
+        "libgit2-forbidden.git",
     ] {
         git(&served, &["init", "-q", "--bare", "-b", "main", repo]);
     }
@@ -1197,18 +1593,16 @@ fn http_probe() {
         .contains("\nLast contact credential: stored_token (failed, "));
     backups.push(hidden);
 
-    // With a helper's account, the hint names the helper.
+    // A helper's account answered "not found" leaves git no outcome to
+    // report to the helpers, so no source is named rather than a guess.
     git_credentials::set_test_credential(&host, None);
     let hidden = Backup::to(&root, "hidden-helper", &server.url(HIDDEN_REPO));
     let error = format!("{:#}", hidden.pushed.as_ref().unwrap_err());
-    assert!(
-        error.ends_with("Credential used: the system git credential helper."),
-        "{error}"
-    );
+    assert!(error.ends_with("Credential used: none seen answering."), "{error}");
     let contact = hidden.contact();
     assert_eq!(
         (contact.credential_source, contact.succeeded),
-        (Source::CredentialHelper, false)
+        (Source::None, false)
     );
     backups.push(hidden);
 
@@ -1327,23 +1721,27 @@ fn http_probe() {
         backups.push(backup);
     }
 
-    // Both accounts are refused: the record names the helper, used last,
-    // and the explanation both.
+    // Both accounts answered "not found": the helper's leaves no outcome to
+    // see, so the token's refusal, which askpass saw, is what is reported.
     server.refuse(APP_LOGIN, "closed.git", 404);
     server.refuse(HELPER_LOGIN, "closed.git", 404);
+    server.forget_logins();
     let closed = Backup::to(&root, "closed", &server.url("closed.git"));
     let error = format!("{:#}", closed.pushed.as_ref().unwrap_err());
     assert!(error.contains(NOT_FOUND_HINT), "{error}");
     assert!(
-        error.ends_with(
-            "Credential used: the token stored in Skills Manager, then the system git credential helper."
-        ),
+        error.ends_with("Credential used: the token stored in Skills Manager."),
         "{error}"
     );
     let contact = closed.contact();
     assert_eq!(
         (contact.credential_source, contact.succeeded),
-        (Source::CredentialHelper, false)
+        (Source::StoredToken, false)
+    );
+    let logins = server.logins();
+    assert!(
+        logins.contains(&APP_LOGIN.to_string()) && logins.contains(&HELPER_LOGIN.to_string()),
+        "{logins:?}"
     );
     backups.push(closed);
 
@@ -1376,13 +1774,16 @@ fn http_probe() {
     assert_eq!(leaks(&error), Vec::<usize>::new(), "{error}");
     backups.push(echo);
     git_credentials::set_test_credential(&host, None);
+    // Kept in the library's config by an older version, as nothing here
+    // writes such a URL there any more.
     let dir = library_at(&root.join("echo-embedded"));
-    git_backup::set_remote(&dir, &format!("http://{APP_LOGIN}:{APP_TOKEN}@{host}/{ECHO_REPO}"))
-        .unwrap();
+    let embedded = format!("http://{APP_LOGIN}:{APP_TOKEN}@{host}/{ECHO_REPO}");
+    git(&dir, &["remote", "add", "origin", &embedded]);
     let error = format!("{:#}", git_backup::push(&dir).unwrap_err());
     assert!(error.contains("access denied for token ***"), "{error}");
     assert_eq!(leaks(&error), Vec::<usize>::new(), "{error}");
-    assert_eq!(newest(&dir), (Source::StoredToken, false));
+    // Sent unasked, a URL's own password is none of the sources.
+    assert_eq!(newest(&dir), (Source::None, false));
     // The library's own config holds that URL until it is migrated.
     git(&dir, &["remote", "set-url", "origin", &server.url(ECHO_REPO)]);
     backups.push(Backup { dir, pushed: Ok(()) });
@@ -1411,6 +1812,63 @@ fn http_probe() {
     git_backup::verify_remote_auth(&dir).unwrap();
     git2_engine::set_preference(false, None);
     assert_eq!(newest(&dir), (Source::CredentialHelper, true));
+    backups.push(Backup { dir, pushed: Ok(()) });
+
+    // A token the host answers "not found" or "forbidden" gives way under
+    // libgit2 too, for reading and for the push, which is sent once.
+    git_credentials::set_test_credential(&host, Some(app_token.clone()));
+    for (name, status) in [("libgit2-denied", 404), ("libgit2-forbidden", 403)] {
+        let repo = format!("{name}.git");
+        server.refuse(APP_LOGIN, &repo, status);
+        server.forget_logins();
+        git2_engine::set_preference(true, None);
+        let backup = Backup::to(&root, name, &server.url(&repo));
+        git2_engine::set_preference(false, None);
+        backup.pushed.as_ref().unwrap();
+        let contact = backup.contact();
+        assert_eq!(
+            (contact.credential_source, contact.succeeded),
+            (Source::CredentialHelper, true),
+            "{name}"
+        );
+        let logins = server.logins();
+        assert!(
+            logins.contains(&APP_LOGIN.to_string()) && logins.contains(&HELPER_LOGIN.to_string()),
+            "{name}: {logins:?}"
+        );
+        assert!(git(&served.join(&repo), &["for-each-ref"]).contains("refs/heads/main"));
+        backups.push(backup);
+    }
+    git_credentials::set_test_credential(&host, None);
+
+    // libgit2 asks a helper the library's own config names, as git would.
+    git_credentials::set_test_git2_helper_config(None);
+    let dir = library_at(&root.join("libgit2-local"));
+    git(&dir, &["config", "credential.helper", &helper_script("local")]);
+    server.forget_logins();
+    git2_engine::set_preference(true, None);
+    git_backup::set_remote(&dir, &server.url("libgit2-local.git")).unwrap();
+    let pushed = git_backup::push(&dir);
+    git2_engine::set_preference(false, None);
+    pushed.unwrap();
+    assert_eq!(newest(&dir), (Source::CredentialHelper, true));
+    assert!(read(&helper_log).contains("local-get"), "{}", read(&helper_log));
+    let logins = server.logins();
+    assert!(!logins.is_empty() && logins.iter().all(|l| l == HELPER_LOGIN), "{logins:?}");
+    backups.push(Backup { dir, pushed: Ok(()) });
+    git_credentials::set_test_git2_helper_config(Some(gitconfig.clone()));
+
+    // The CLI's clone keeps a URL's credential out of the library's config.
+    let dir = empty_library_at(&root.join("clone-embedded"));
+    git_backup::clone_into_unlocked(
+        &dir,
+        &format!("http://{APP_LOGIN}:{APP_TOKEN}@{host}/stored.git"),
+        &[],
+    )
+    .unwrap();
+    let config = read(&dir.join(".git/config"));
+    assert!(config.contains(&server.url("stored.git")), "{config}");
+    assert_eq!(leaks(&config), Vec::<usize>::new(), "{config}");
     backups.push(Backup { dir, pushed: Ok(()) });
 
     // A ref the host rejects under libgit2 is a failed contact and push.

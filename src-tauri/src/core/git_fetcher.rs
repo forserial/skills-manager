@@ -1,3 +1,4 @@
+use super::backup_identity;
 use super::git_command::git_command;
 use crate::core::central_repo;
 use crate::core::git_credentials;
@@ -477,7 +478,7 @@ fn try_update_cached_repo(
 }
 
 /// Filter out SSH informational warnings from stderr lines.
-fn is_ssh_warning(line: &str) -> bool {
+pub(crate) fn is_ssh_warning(line: &str) -> bool {
     let trimmed = line.trim().trim_start_matches("** ");
     trimmed.starts_with("WARNING:")
         || trimmed.starts_with("This session may")
@@ -1078,7 +1079,7 @@ fn clone_repo_full(
         true
     });
 
-    git_credentials::install_git2_credentials(&mut callbacks, url);
+    let observer = git_credentials::install_git2_credentials(&mut callbacks);
     let mut fetch_opts = git2::FetchOptions::new();
     fetch_opts.remote_callbacks(callbacks);
     fetch_opts.depth(1);
@@ -1089,7 +1090,9 @@ fn clone_repo_full(
     }
     builder.fetch_options(fetch_opts);
 
-    match builder.clone(url, &cached_dir) {
+    let cloned = builder.clone(url, &cached_dir);
+    backup_identity::note_source_contact(url, &observer, cloned.is_ok());
+    match cloned {
         Ok(_) => materialize_cached_repo(&cached_dir, cancel),
         Err(git2_err) => {
             // The pinned ref may be a tag, which the clone above cannot check
@@ -1141,7 +1144,7 @@ fn clone_tag_with_git2(
             }
             Instant::now() <= deadline
         });
-        git_credentials::install_git2_credentials(&mut callbacks, url);
+        let observer = git_credentials::install_git2_credentials(&mut callbacks);
         let mut opts = git2::FetchOptions::new();
         opts.remote_callbacks(callbacks);
         opts.depth(1);
@@ -1150,7 +1153,7 @@ fn clone_tag_with_git2(
             proxy_opts.url(proxy);
             opts.proxy_options(proxy_opts);
         }
-        opts
+        (opts, observer)
     };
 
     let repo = git2::Repository::init(cached_dir)?;
@@ -1159,7 +1162,10 @@ fn clone_tag_with_git2(
         // a cached repo by `git remote get-url origin`.
         let mut remote = repo.remote("origin", url)?;
         let refspec = format!("+refs/tags/{tag}:refs/tags/{tag}");
-        remote.fetch(&[refspec.as_str()], Some(&mut fetch_opts()), None)?;
+        let (mut opts, observer) = fetch_opts();
+        let fetched = remote.fetch(&[refspec.as_str()], Some(&mut opts), None);
+        backup_identity::note_source_contact(url, &observer, fetched.is_ok());
+        fetched?;
     }
     let commit = repo.revparse_single(&format!("refs/tags/{tag}^{{commit}}"))?;
     repo.set_head_detached(commit.id())?;
@@ -1203,13 +1209,23 @@ pub fn resolve_remote_revision(
         proxy_opts.url(proxy);
     }
     let mut callbacks = git2::RemoteCallbacks::new();
-    git_credentials::install_git2_credentials(&mut callbacks, url);
-    remote.connect_auth(Direction::Fetch, Some(callbacks), Some(proxy_opts))?;
-    let refs = remote.list()?;
+    let observer = git_credentials::install_git2_credentials(&mut callbacks);
+    let refs = remote
+        .connect_auth(Direction::Fetch, Some(callbacks), Some(proxy_opts))
+        .map(drop)
+        .and_then(|()| {
+            let heads = remote.list()?;
+            Ok(heads
+                .iter()
+                .map(|head| (head.name().to_string(), head.oid()))
+                .collect::<Vec<_>>())
+        });
+    backup_identity::note_source_contact(url, &observer, refs.is_ok());
+    let refs = refs?;
 
     for wanted in candidate_ref_names(branch) {
-        if let Some(head) = refs.iter().find(|head| head.name() == wanted) {
-            return Ok(head.oid().to_string());
+        if let Some((_, oid)) = refs.iter().find(|(name, _)| *name == wanted) {
+            return Ok(oid.to_string());
         }
     }
 

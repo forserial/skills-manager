@@ -125,56 +125,10 @@ pub async fn git_backup_init(store: State<'_, Arc<SkillStore>>) -> Result<(), Ap
 }
 
 /// Move credentials embedded in `url` into the OS keychain and return the
-/// URL to save, use and show, which carries none.
-///
-/// A URL whose secret cannot be taken out is refused instead of being saved
-/// as it is (sm-2eo.6): a query or fragment, a password in a URL other than
-/// http(s), or an http(s) credential the keychain cannot take (e.g. Linux
-/// without a secret service). An SSH user name stays: SSH signs in with it.
+/// URL to save, use and show, which carries none. The CLI's setup paths use
+/// the same guard (see [`git_credentials::move_url_credentials_to_keychain`]).
 fn sanitize_url_to_keychain(url: &str) -> anyhow::Result<String> {
-    sanitize_url_with(url, git_credentials::store_credential)
-}
-
-fn sanitize_url_with(
-    url: &str,
-    store: impl FnOnce(&str, &git_credentials::RemoteCredential) -> anyhow::Result<()>,
-) -> anyhow::Result<String> {
-    let lower = url.to_ascii_lowercase();
-    if lower.contains("://") && !lower.starts_with("file://") {
-        if url.contains(['?', '#']) {
-            anyhow::bail!(
-                "Remote URLs with a query (?...) or fragment (#...) are not supported: either \
-                 can carry a secret that would be saved in plain text. Remove that part and \
-                 sign in with a token or a git credential helper instead."
-            );
-        }
-        let authority = url
-            .split_once("://")
-            .map_or("", |(_, rest)| rest.split('/').next().unwrap_or_default());
-        let embeds_password = authority
-            .rsplit_once('@')
-            .is_some_and(|(userinfo, _)| userinfo.contains(':'));
-        if embeds_password && !lower.starts_with("https://") && !lower.starts_with("http://") {
-            anyhow::bail!(
-                "This remote URL carries a password, which Skills Manager can keep only for \
-                 https:// remotes. Remove it and sign in with an SSH key instead."
-            );
-        }
-    }
-    let Some((cred, sanitized)) = git_credentials::split_credentials_from_url(url) else {
-        return Ok(url.to_string());
-    };
-    let Some(host) = git_credentials::https_host(&sanitized) else {
-        anyhow::bail!("This remote URL carries a credential but names no host.");
-    };
-    store(&host, &cred).map_err(|e| {
-        anyhow::anyhow!(
-            "Could not keep the credential from this remote URL in the system keychain \
-             ({e:#}). Make a keychain available, or remove the credential from the URL and \
-             sign in with a git credential helper."
-        )
-    })?;
-    Ok(sanitized)
+    git_credentials::move_url_credentials_to_keychain(url)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -873,53 +827,6 @@ fn migrate_embedded_credentials_unlocked(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_remote_url_is_saved_without_any_secret_or_refused() {
-        let kept = std::cell::RefCell::new(Vec::new());
-        let keep = |host: &str, cred: &git_credentials::RemoteCredential| {
-            kept.borrow_mut().push((host.to_string(), cred.password.clone()));
-            Ok(())
-        };
-        assert_eq!(
-            sanitize_url_with("https://alice:sm-tok-1@host.invalid/o/r.git", keep).unwrap(),
-            "https://host.invalid/o/r.git"
-        );
-        assert_eq!(
-            kept.borrow().as_slice(),
-            [("host.invalid".to_string(), "sm-tok-1".to_string())]
-        );
-        for kept_as_is in [
-            "https://host.invalid/o/r.git",
-            "alice@example.com:org/repo.git",
-            "ssh://git@host.invalid/o/r.git",
-            "/srv/backups/c#/r.git",
-        ] {
-            assert_eq!(sanitize_url_with(kept_as_is, keep).unwrap(), kept_as_is);
-        }
-
-        for refused in [
-            "https://host.invalid/o/r.git?sig=sm-sig-1",
-            "https://host.invalid/o/r.git#sm-frag-1",
-            "https://alice:sm-tok-2@host.invalid/o/r.git?sig=sm-sig-2",
-            "ssh://git:sm-tok-3@host.invalid/o/r.git",
-        ] {
-            let message = format!("{:#}", sanitize_url_with(refused, keep).unwrap_err());
-            for secret in ["sm-sig", "sm-frag", "sm-tok", "alice"] {
-                assert!(!message.contains(secret), "{secret} in {message}");
-            }
-        }
-
-        // Without a keychain the URL is refused, never handed back with its token.
-        let error = sanitize_url_with("https://alice:sm-tok-4@host.invalid/o/r.git", |_, _| {
-            anyhow::bail!("no secret service")
-        })
-        .unwrap_err();
-        let message = format!("{error:#}");
-        assert!(message.contains("no secret service"), "{message}");
-        assert!(!message.contains("sm-tok-4") && !message.contains("alice"), "{message}");
-        assert_eq!(kept.borrow().len(), 1);
-    }
 
     struct TestEnv {
         _lock: std::sync::MutexGuard<'static, ()>,

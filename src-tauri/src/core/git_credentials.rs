@@ -95,6 +95,98 @@ pub fn https_host(url: &str) -> Option<String> {
     Some(host.to_ascii_lowercase())
 }
 
+/// Move credentials embedded in a remote `url` into the OS keychain and
+/// return the URL to save, use and show, which carries none.
+///
+/// Every way a remote URL is set up (the desktop app, the CLI's `git
+/// set-remote` and `git clone`) passes through here, so no `.git/config`
+/// receives a secret (sm-2eo.6). A URL whose secret cannot be taken out is
+/// refused instead of being saved as it is: a fragment, a query parameter
+/// that names a credential, a password in a URL other than http(s), or an
+/// http(s) credential the keychain cannot take (e.g. Linux without a secret
+/// service). An SSH user name and a query that only routes the request stay:
+/// the transport needs them, and they are left out wherever the URL is shown.
+pub fn move_url_credentials_to_keychain(url: &str) -> Result<String> {
+    move_url_credentials_with(url, store_credential)
+}
+
+pub(crate) fn move_url_credentials_with(
+    url: &str,
+    store: impl FnOnce(&str, &RemoteCredential) -> Result<()>,
+) -> Result<String> {
+    let url = url.trim();
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("://") && !lower.starts_with("file://") {
+        if url.contains('#') {
+            anyhow::bail!(
+                "Remote URLs with a fragment (#...) are not supported: it can carry a secret \
+                 that would be saved in plain text. Remove that part."
+            );
+        }
+        if let Some((_, query)) = url.split_once('?') {
+            if query.split('&').any(query_part_carries_secret) {
+                anyhow::bail!(
+                    "This remote URL's query carries what looks like a credential, which \
+                     would be saved in plain text. Remove it and sign in with a token or a \
+                     git credential helper instead."
+                );
+            }
+        }
+        let authority = url
+            .split_once("://")
+            .map_or("", |(_, rest)| rest.split(['/', '?']).next().unwrap_or_default());
+        let embeds_password = authority
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| userinfo.contains(':'));
+        if embeds_password && !lower.starts_with("https://") && !lower.starts_with("http://") {
+            anyhow::bail!(
+                "This remote URL carries a password, which Skills Manager can keep only for \
+                 https:// remotes. Remove it and sign in with an SSH key instead."
+            );
+        }
+    }
+    let Some((cred, sanitized)) = split_credentials_from_url(url) else {
+        return Ok(url.to_string());
+    };
+    let Some(host) = https_host(&sanitized) else {
+        anyhow::bail!("This remote URL carries a credential but names no host.");
+    };
+    store(&host, &cred).map_err(|e| {
+        anyhow::anyhow!(
+            "Could not keep the credential from this remote URL in the system keychain \
+             ({e:#}). Make a keychain available, or remove the credential from the URL and \
+             sign in with a git credential helper."
+        )
+    })?;
+    Ok(sanitized)
+}
+
+/// Whether one `name=value` part of a URL query looks like it carries a
+/// credential rather than routing the request (`?repo=skills` does not).
+/// A part without a name is refused too: it can only be a bare token.
+fn query_part_carries_secret(part: &str) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    let Some((name, _)) = part.split_once('=') else {
+        return true;
+    };
+    let name = urlencoding::decode(name)
+        .map(|name| name.into_owned())
+        .unwrap_or_else(|_| name.to_string())
+        .to_ascii_lowercase();
+    const NAMES: [&str; 6] = ["key", "sig", "pass", "pwd", "code", "jwt"];
+    const PARTS: [&str; 11] = [
+        "token", "secret", "passw", "signature", "auth", "credential", "apikey", "api_key",
+        "api-key", "access_key", "session",
+    ];
+    const PREFIXES: [&str; 3] = ["x-amz-", "x-goog-", "x-ms-"];
+    name.is_empty()
+        || NAMES.contains(&name.as_str())
+        || PARTS.iter().any(|part| name.contains(part))
+        || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
 fn keyring_entry(host: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(KEYRING_SERVICE, host).context("Failed to open keychain entry")
 }
@@ -151,40 +243,76 @@ pub fn delete_credential(host: &str) -> Result<()> {
 ///
 /// Each source is offered once. libgit2 re-invokes this callback after every
 /// rejection, so a source that answers unconditionally would spin forever.
-pub fn install_git2_credentials(callbacks: &mut git2::RemoteCallbacks<'_>, url: &str) {
-    install_observed_git2_credentials(callbacks, url, "check for updates again");
+/// The observer names the source offered last once the operation ends.
+pub fn install_git2_credentials(callbacks: &mut git2::RemoteCallbacks<'_>) -> CredentialObserver {
+    install_observed_git2_credentials(callbacks, Git2Auth::new("check for updates again"))
 }
 
-/// [`install_git2_credentials`], with an observer that names the source
-/// offered last once the operation ends, or `none` if the remote never asked.
-/// `retry` ends the message shown when no source has an answer.
+/// What a libgit2 credentials callback may offer, and how it talks to the user.
+pub struct Git2Auth {
+    /// The repository whose own config may name a credential helper, as
+    /// system git would read it there.
+    pub repo_dir: Option<PathBuf>,
+    /// Offer this app's stored token first. Off for the one retry made after
+    /// the host refused it, so only the user's own sources answer.
+    pub offer_stored: bool,
+    /// Ends the message shown when no source has an answer.
+    pub retry: &'static str,
+}
+
+impl Git2Auth {
+    pub fn new(retry: &'static str) -> Self {
+        Self {
+            repo_dir: None,
+            offer_stored: true,
+            retry,
+        }
+    }
+}
+
+/// [`install_git2_credentials`] with `auth`. The observer reports `none` if
+/// the remote never asked.
 pub fn install_observed_git2_credentials(
     callbacks: &mut git2::RemoteCallbacks<'_>,
-    url: &str,
-    retry: &'static str,
+    auth: Git2Auth,
 ) -> CredentialObserver {
-    // Resolve the host now, but read the keychain only from inside the callback:
-    // libgit2 invokes it solely when the remote actually demands credentials, and
-    // almost every skill source is a public repository that never will. Reading
-    // eagerly would touch the keychain on every update check for nothing — and on
-    // macOS each unsigned build that does so raises an authorization prompt.
-    let host = https_host(url);
-    let host_label = host.clone().unwrap_or_else(|| "this remote".to_string());
-    let mut offers = Git2Offers::default();
+    let Git2Auth {
+        repo_dir,
+        offer_stored,
+        retry,
+    } = auth;
+    let mut offers = Git2Offers {
+        tried_stored: !offer_stored,
+        ..Git2Offers::default()
+    };
     let mut tried_default = false;
     let observer = CredentialObserver::default();
     let observed = observer.clone();
 
     callbacks.credentials(move |url, username_from_url, allowed| {
+        // The keychain is read only here, for the URL libgit2 is talking to:
+        // libgit2 asks solely when the remote demands credentials, and almost
+        // every skill source is a public repository that never will. Reading
+        // eagerly would touch the keychain on every update check for nothing,
+        // and on macOS each unsigned build that does so raises a prompt.
+        let host = https_host(url);
         let stored = || {
             let cred = load_credential(host.as_deref()?).ok().flatten()?;
-            observed.offered_secret(&cred.username);
-            observed.offered_secret(&cred.password);
+            for secret in credential_secrets(&cred.username, &cred.password) {
+                observed.offered_secret(&secret);
+            }
             Some(git2::Cred::userpass_plaintext(&cred.username, &cred.password))
         };
         let helper = || {
-            let config = git2_helper_config()?;
-            git2::Cred::credential_helper(&config, url, username_from_url).ok()
+            let config = git2_helper_config(repo_dir.as_deref())?;
+            let (username, password) = git2::CredentialHelper::new(url)
+                .config(&config)
+                .username(username_from_url)
+                .execute()?;
+            for secret in credential_secrets(&username, &password) {
+                observed.offered_secret(&secret);
+            }
+            git2::Cred::userpass_plaintext(&username, &password).ok()
         };
         if let Some((source, cred)) = offers.next(allowed, username_from_url, stored, helper) {
             observed.offered(source);
@@ -197,6 +325,7 @@ pub fn install_observed_git2_credentials(
             observed.offered(CredentialSource::CredentialHelper);
             return git2::Cred::default();
         }
+        let host_label = host.unwrap_or_else(|| "this remote".to_string());
         // Phrased for the user, not for libgit2: this string reaches the UI.
         Err(git2::Error::from_str(&format!(
             "Authentication failed: no credentials available for {host_label}. \
@@ -207,20 +336,40 @@ pub fn install_observed_git2_credentials(
     observer
 }
 
-/// The git configuration libgit2 reads credential helpers from.
+/// The git configuration libgit2 reads credential helpers from: the
+/// repository's, which includes the user's and the system's, as system git
+/// reads it there.
 #[cfg(not(test))]
-fn git2_helper_config() -> Option<git2::Config> {
-    git2::Config::open_default().ok()
+fn git2_helper_config(repo_dir: Option<&std::path::Path>) -> Option<git2::Config> {
+    repo_dir
+        .and_then(|dir| git2::Repository::open(dir).ok())
+        .and_then(|repo| repo.config().ok())
+        .or_else(|| git2::Config::open_default().ok())
 }
 
-/// Tests see only a configuration they name, never the developer's helpers.
+/// Tests see only a configuration they name and the repository's own file,
+/// never the developer's helpers.
 #[cfg(test)]
-fn git2_helper_config() -> Option<git2::Config> {
-    let path = TEST_GIT2_HELPER_CONFIG
+fn git2_helper_config(repo_dir: Option<&std::path::Path>) -> Option<git2::Config> {
+    let named = TEST_GIT2_HELPER_CONFIG
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()?;
-    git2::Config::open(&path).ok()
+        .clone();
+    let local = repo_dir
+        .and_then(|dir| git2::Repository::open(dir).ok())
+        .map(|repo| repo.path().join("config"))
+        .filter(|path| path.exists());
+    if named.is_none() && local.is_none() {
+        return None;
+    }
+    let mut config = git2::Config::new().ok()?;
+    if let Some(path) = named {
+        config.add_file(&path, git2::ConfigLevel::Global, false).ok()?;
+    }
+    if let Some(path) = local {
+        config.add_file(&path, git2::ConfigLevel::Local, false).ok()?;
+    }
+    Some(config)
 }
 
 #[cfg(test)]
@@ -316,8 +465,6 @@ fn ensure_askpass_script() -> Result<PathBuf> {
 /// What one system git command against a remote is given to authenticate.
 pub(crate) struct SystemGitAuth {
     pub env: Vec<(String, String)>,
-    /// Whether this app's stored credential is offered, through askpass.
-    pub offers_stored: bool,
     /// The values offered, to keep out of anything written or shown.
     pub secrets: Vec<String>,
 }
@@ -354,31 +501,45 @@ pub(crate) fn system_git_auth(
     );
     let scoped = command_scope_config(&env, &config);
     env.extend(scoped);
-    SystemGitAuth {
-        env,
-        offers_stored,
-        secrets,
-    }
+    SystemGitAuth { env, secrets }
 }
 
 /// The credential values an environment built here hands to askpass.
 pub(crate) fn offered_secrets(env: &[(String, String)]) -> Vec<String> {
-    env.iter()
-        .filter(|(key, value)| (key == ENV_USERNAME || key == ENV_PASSWORD) && !value.is_empty())
-        .map(|(_, value)| value.clone())
-        .collect()
+    let value = |name: &str| {
+        env.iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map_or("", |(_, value)| value.as_str())
+    };
+    credential_secrets(value(ENV_USERNAME), value(ENV_PASSWORD))
 }
 
-/// Shorter values are left alone: they would garble the message and cannot
-/// be told apart from ordinary words in it.
-const MIN_SCRUBBED_LEN: usize = 4;
+/// A login shorter than this stays in messages: it is not a secret, and it
+/// cannot be told apart from the words around it.
+const MIN_SCRUBBED_LOGIN_LEN: usize = 4;
+
+/// The values of a credential to keep out of anything written or shown: the
+/// password whatever its length, and the username when it is the token
+/// itself (no password) or long enough to tell apart from ordinary words.
+pub(crate) fn credential_secrets(username: &str, password: &str) -> Vec<String> {
+    let mut secrets = Vec::new();
+    if !password.is_empty() {
+        secrets.push(password.to_string());
+    }
+    if password.is_empty() || username.chars().count() >= MIN_SCRUBBED_LOGIN_LEN {
+        secrets.push(username.to_string());
+    }
+    secrets.retain(|secret| !secret.is_empty());
+    secrets
+}
 
 /// `text` with each of `secrets`, plain or percent-encoded, replaced by `***`.
 pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
     let mut secrets: Vec<&str> = secrets
         .iter()
         .map(String::as_str)
-        .filter(|secret| secret.chars().count() >= MIN_SCRUBBED_LEN)
+        .filter(|secret| !secret.is_empty())
         .collect();
     // A longer secret first, so one that contains another goes whole.
     secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
@@ -396,9 +557,9 @@ pub(crate) fn scrub_secrets(text: &str, secrets: &[String]) -> String {
 /// `GIT_CONFIG_COUNT` entries for a child git, which reads them after every
 /// config file. They follow the entries the command already carries: those
 /// in `command_env`, or else those this process passes down. A count git
-/// would refuse (not a number, or naming a key that is missing) is replaced,
-/// since git ignores no part of it and would fail the command.
-fn command_scope_config(
+/// would refuse (not a number, or naming a key or value that is missing) is
+/// replaced, since git ignores no part of it and would fail the command.
+pub(crate) fn command_scope_config(
     command_env: &[(String, String)],
     entries: &[(&str, &str)],
 ) -> Vec<(String, String)> {
@@ -415,7 +576,12 @@ fn command_scope_config(
     };
     let carried = lookup("GIT_CONFIG_COUNT")
         .and_then(|count| count.trim().parse::<usize>().ok())
-        .filter(|&count| (0..count).all(|i| lookup(&format!("GIT_CONFIG_KEY_{i}")).is_some()))
+        .filter(|&count| {
+            (0..count).all(|i| {
+                lookup(&format!("GIT_CONFIG_KEY_{i}")).is_some()
+                    && lookup(&format!("GIT_CONFIG_VALUE_{i}")).is_some()
+            })
+        })
         .filter(|count| count.checked_add(entries.len()).is_some())
         .unwrap_or(0);
     let mut env = vec![(
@@ -428,6 +594,15 @@ fn command_scope_config(
         env.push((format!("GIT_CONFIG_VALUE_{index}"), value.to_string()));
     }
     env
+}
+
+/// Whether this app holds a credential for `url`'s host. A URL that embeds
+/// its own is sent with that one, so the stored token is not offered.
+pub(crate) fn has_stored_credential(url: &str) -> bool {
+    if split_credentials_from_url(url).is_some() {
+        return false;
+    }
+    https_host(url).is_some_and(|host| matches!(load_credential(&host), Ok(Some(_))))
 }
 
 /// The askpass environment carrying the stored credential for `url`'s host.
@@ -515,7 +690,7 @@ mod tests {
         let url = "https://gitlab.com/skills-manager-no-such-owner/nope.git";
         let mut remote = repo.remote_anonymous(url).unwrap();
         let mut callbacks = git2::RemoteCallbacks::new();
-        install_git2_credentials(&mut callbacks, url);
+        install_git2_credentials(&mut callbacks);
 
         // RemoteConnection is not Debug, so unwrap the error by hand.
         let msg = match remote.connect_auth(git2::Direction::Fetch, Some(callbacks), None) {
@@ -637,7 +812,6 @@ mod tests {
         let url = format!("https://{host}/owner/repo.git");
 
         let auth = system_git_auth(&url, true, &["!trace"]);
-        assert!(auth.offers_stored);
         assert_eq!(
             config_entries(&auth.env),
             vec![
@@ -654,7 +828,6 @@ mod tests {
 
         // Without the offer, the user's helpers stay in charge.
         let helpers_only = system_git_auth(&url, false, &["!trace"]);
-        assert!(!helpers_only.offers_stored);
         assert_eq!(
             config_entries(&helpers_only.env),
             vec![("credential.helper".to_string(), "!trace".to_string())]
@@ -721,7 +894,10 @@ mod tests {
             .ok()
             .and_then(|n| n.parse().ok())
             .filter(|&count| {
-                (0..count).all(|i| std::env::var_os(format!("GIT_CONFIG_KEY_{i}")).is_some())
+                (0..count).all(|i| {
+                    std::env::var_os(format!("GIT_CONFIG_KEY_{i}")).is_some()
+                        && std::env::var_os(format!("GIT_CONFIG_VALUE_{i}")).is_some()
+                })
             })
             .unwrap_or(0);
         let env = command_scope_config(&[], &[("a.b", "1"), ("c.d", "")]);
@@ -800,24 +976,105 @@ mod tests {
     }
 
     #[test]
-    fn offered_secrets_are_scrubbed_plain_and_encoded() {
+    fn offered_secrets_are_scrubbed_plain_and_encoded_whatever_their_length() {
         let secrets = vec![
             "sm-token-91c2".to_string(),
             "p@ss/word".to_string(),
-            "abc".to_string(),
+            "q7".to_string(),
             String::new(),
         ];
-        let text = "remote: bad token sm-token-91c2 for p%40ss%2Fword (abc) and p@ss/word";
+        let text = "remote: bad token sm-token-91c2 for p%40ss%2Fword (q7) and p@ss/word";
         assert_eq!(
             scrub_secrets(text, &secrets),
-            "remote: bad token *** for *** (abc) and ***"
+            "remote: bad token *** for *** (***) and ***"
         );
         assert_eq!(scrub_secrets("nothing here", &secrets), "nothing here");
         let env = vec![
             (ENV_USERNAME.to_string(), "login".to_string()),
-            (ENV_PASSWORD.to_string(), "secret".to_string()),
+            (ENV_PASSWORD.to_string(), "s3".to_string()),
             ("GIT_ASKPASS".to_string(), "/x".to_string()),
         ];
-        assert_eq!(offered_secrets(&env), vec!["login", "secret"]);
+        assert_eq!(offered_secrets(&env), vec!["s3", "login"]);
+        // A short login is not a secret; a token offered as the user name is.
+        assert_eq!(credential_secrets("al", "tok"), vec!["tok"]);
+        assert_eq!(credential_secrets("t9", ""), vec!["t9"]);
+        assert!(credential_secrets("", "").is_empty());
+    }
+
+    #[test]
+    fn an_inherited_count_without_its_value_is_replaced() {
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let command = [
+            pair("GIT_CONFIG_COUNT", "1"),
+            pair("GIT_CONFIG_KEY_0", "core.fileMode"),
+        ];
+        let env = command_scope_config(&command, &[("credential.helper", "")]);
+        assert_eq!(env[0], pair("GIT_CONFIG_COUNT", "1"));
+        assert_eq!(env[1], pair("GIT_CONFIG_KEY_0", "credential.helper"));
+    }
+
+    #[test]
+    fn a_remote_url_is_saved_without_any_secret_or_refused() {
+        let kept = std::cell::RefCell::new(Vec::new());
+        let keep = |host: &str, cred: &RemoteCredential| {
+            kept.borrow_mut().push((host.to_string(), cred.password.clone()));
+            Ok(())
+        };
+        assert_eq!(
+            move_url_credentials_with("https://alice:sm-tok-1@host.invalid/o/r.git", keep)
+                .unwrap(),
+            "https://host.invalid/o/r.git"
+        );
+        assert_eq!(
+            kept.borrow().as_slice(),
+            [("host.invalid".to_string(), "sm-tok-1".to_string())]
+        );
+        // A gateway that routes by query keeps its route, and its credential
+        // still goes to the keychain.
+        assert_eq!(
+            move_url_credentials_with("https://alice:sm-tok-5@gw.invalid/git?repo=a", keep)
+                .unwrap(),
+            "https://gw.invalid/git?repo=a"
+        );
+        for kept_as_is in [
+            "https://host.invalid/o/r.git",
+            "https://gw.invalid/git?repo=a",
+            "https://gw.invalid/git?repo=b&branch=main",
+            "alice@example.com:org/repo.git",
+            "ssh://git@host.invalid/o/r.git",
+            "ssh://alice@host.invalid/repo.git",
+            "/srv/backups/c#/r.git",
+        ] {
+            assert_eq!(move_url_credentials_with(kept_as_is, keep).unwrap(), kept_as_is);
+        }
+
+        for refused in [
+            "https://host.invalid/o/r.git?sig=sm-sig-1",
+            "https://host.invalid/o/r.git#sm-frag-1",
+            "https://alice:sm-tok-2@host.invalid/o/r.git?sig=sm-sig-2",
+            "ssh://git:sm-tok-3@host.invalid/o/r.git",
+            "https://gw.invalid/git?repo=a&access_token=sm-tok-6",
+            "https://gw.invalid/git?private_token=sm-tok-7",
+            "https://gw.invalid/git?X-Amz-Signature=sm-sig-3",
+            "https://gw.invalid/git?api_key=sm-tok-8",
+            "https://gw.invalid/git?sm-tok-9",
+        ] {
+            let message =
+                format!("{:#}", move_url_credentials_with(refused, keep).unwrap_err());
+            for secret in ["sm-sig", "sm-frag", "sm-tok", "alice"] {
+                assert!(!message.contains(secret), "{secret} in {message}");
+            }
+        }
+
+        // Without a keychain the URL is refused, never handed back with its token.
+        let error = move_url_credentials_with(
+            "https://alice:sm-tok-4@host.invalid/o/r.git",
+            |_, _| anyhow::bail!("no secret service"),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("no secret service"), "{message}");
+        assert!(!message.contains("sm-tok-4") && !message.contains("alice"), "{message}");
+        assert_eq!(kept.borrow().len(), 2);
     }
 }
