@@ -209,8 +209,8 @@ named skill. Read each row's `outcome` before deciding what to do.
 | `held_removals` | Updating would delete listed paths. Review or rescue them before approving removals in the app. |
 | `held_overwrites` | Updating would replace local edits or files whose baseline is uncertain. Review the paths and `held_back_reason` below. |
 | `held_merge_conflict` | A named update left conflicts for the owner. Use `skills merge status`, then `resolve` and `apply` after reviewing the choices. |
-| `source_gone` | The repository was fetched and no longer has the skill at its path. The library copy, its local edits, its baseline and its source binding are kept. Point the skill at a replacement with `skills set-source` (see `suggested_sources`), or retry `skills update <skill>` once upstream restores it. |
-| `source_unreachable` | The repository did not answer: a network failure, a refused credential, or a host's "not found" (which a private or renamed repository also gives). Its `error` holds the answer. Check the URL, credentials and connection, then retry `skills update <skill>` or use `skills set-source`. |
+| `source_gone` | The repository was fetched and no longer has the skill at its path. The library copy, its local edits, its baseline and its source binding are kept. Point the skill at a replacement with `skills set-source` (see `suggested_sources`), keep the copy as a local skill with `skills set-source <skill> --local`, or retry `skills update <skill>` once upstream restores it. |
+| `source_unreachable` | The repository did not answer: a network failure, a refused credential, a host's "not found" (which a private or renamed repository also gives), or a network clone that timed out. Its `error` holds the answer. Check the URL, credentials and connection, then retry `skills update <skill>`, use `skills set-source`, or keep the copy with `skills set-source <skill> --local`. |
 | `failed` | This skill could not be refreshed. Read its `error` and correct the cause. Naming a website snapshot explicitly produces this outcome. |
 
 The exit code describes the whole invocation.
@@ -235,14 +235,25 @@ overwrite files. Review both path lists before approving.
 once the attempt is over; read it rather than inferring "up to date" from
 `refreshed: false`. `source_gone` and `source_unreachable` stay until the owner
 acts: a named `skills update <skill>` (it runs the full lookup again and ends the
-state when it succeeds) or `skills set-source`. `skills check`, `--force` included, automatic updates and `update --all`
-leave them alone and report `skipped: true`. Only a fetched tree that lacks the
-skill proves `source_gone`; a symlinked or unsafe path, or a walk that could
-not finish, stays an ordinary `failed`, and a host's "not found" is
-`source_unreachable`. A pinned skill whose source is gone reports
-`outcome: "pinned"` with `update_status: "source_gone"`. For a gone skill,
-`suggested_sources` lists the watched upstreams (`skills watch`) it could be
-pointed at: `skills set-source <skill> --git-url <git_url> --subpath <subpath>`.
+state when it succeeds), `skills set-source`, or `skills set-source --local`. A
+named update that fails for another reason (`failed`) keeps the state; only a
+new answer about the source replaces it. `skills check`, `--force` included,
+automatic updates and `update --all` leave them alone and report
+`skipped: true`; a `skills check` that cannot reach the repository reports
+`update_status: "source_unreachable"`. Only a complete inspection of the fetched
+Git tree proves `source_gone`. A skill moved anywhere in it (at any depth), a
+`SKILL.md` that cannot be read or is a symlink, any symlink when the skill is
+found by its skills.sh id, a stored subpath that is not a plain relative path,
+or a walk that could not finish all stay an ordinary, retryable `failed`. A
+host's "not found" is `source_unreachable`. An update that started before a
+`set-source` or `--local` re-bound the skill records nothing (`failed`). A
+pinned skill whose source is gone reports `outcome: "pinned"` with
+`update_status: "source_gone"`. For a gone skill, `suggested_sources` lists the
+watched upstreams (`skills watch`) it could be pointed at: `skills set-source
+<skill> --git-url <git_url> --subpath <subpath>` (add `--branch <branch>` when
+it has one). The gone location itself, however its URL or path is spelled, and
+watches `set-source` would refuse (a local path or `file://` URL) are left out;
+the same location on another branch is a suggestion.
 
 The following row excerpts show how the existing fields identify affected
 paths and reasons.
@@ -592,6 +603,25 @@ merges: edited files are replaced too, nothing is withheld, and nothing asks. `-
 differs. Never pass `--force` on the user's behalf — report `content_changed:
 true`, say that proceeding overwrites the library copy wholesale, and let them
 decide.
+
+### Keep the library copy as a local skill
+
+```bash
+"$SM" --json skills set-source <skill> --local --dry-run   # report only
+"$SM" --json skills set-source <skill> --local
+```
+
+This is the way out of `source_gone` or `source_unreachable` when no other
+source will do; the app's "Keep as local skill" button does the same. It works
+on any git or skills.sh skill, in place: the id, name, library folder and its
+files, deployments, presets, tags, notes and watched upstreams stay. What only
+meant something against the old source goes: the source URL, branch, subpath
+and revisions, the update status (now `local_only`), a held merge, the
+baseline, and a pin (a pin holds a revision of that source). Nothing is fetched
+and no file in the library copy changes. `--local` cannot be combined with
+`--git-url`, `--subpath`, `--branch` or `--force`. The report carries
+`previous_source_type`, `previous_source_ref` and `previous_update_status`, so
+the old source can be restored with `skills set-source --git-url` later.
 
 ## Unmanaged folders in the library
 

@@ -1033,6 +1033,7 @@ pub fn run() {
             commands::skills::reimport_local_skill,
             commands::skills::relink_local_skill_source,
             commands::skills::detach_local_skill_source,
+            commands::skills::keep_skill_as_local,
             // Watched upstreams and fork (fork, sm-69q.7)
             commands::watched_upstreams::get_watched_upstreams,
             commands::watched_upstreams::check_watched_upstreams,

@@ -24,6 +24,7 @@ mod backup_status;
 mod orphans_cli;
 use orphans_cli::{run_orphans, OrphansArgs};
 use app_lib::core::pinning;
+use app_lib::core::source_state; // sm-2eo.4
 use app_lib::core::update_outcome::UpdateOutcome;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
@@ -235,13 +236,14 @@ enum SkillsCommand {
         new_name: String,
     },
     /// Re-point an installed skill at a git source in place, keeping its id,
-    /// tags, preset membership and deployments.
+    /// tags, preset membership and deployments. With --local, keep its library
+    /// copy as a local skill instead.
     SetSource {
         /// Skill ref (id / name / dir basename / central path)
         reference: String,
         /// Git URL or owner/repo, optionally a GitHub tree URL encoding branch and subpath
-        #[arg(long = "git-url")]
-        git_url: String,
+        #[arg(long = "git-url", required_unless_present = "local")]
+        git_url: Option<String>,
         /// Subpath inside the repo. Pass "" if the skill is at the repo root.
         /// Overrides a subpath encoded in the URL.
         #[arg(long)]
@@ -253,6 +255,11 @@ enum SkillsCommand {
         /// Without this, a content difference is refused.
         #[arg(long)]
         force: bool,
+        /// Keep the library copy as a local skill: forget the git source, its
+        /// revisions, baseline, pin and any held merge. Files, deployments,
+        /// presets, tags, notes and watched upstreams stay.
+        #[arg(long, conflicts_with_all = ["git_url", "subpath", "branch", "force"])]
+        local: bool,
         /// Resolve and compare without writing anything.
         #[arg(long)]
         dry_run: bool,
@@ -1425,9 +1432,19 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             subpath,
             branch,
             force,
+            local,
             dry_run,
         } => {
             let skill = resolve_skill(store, &reference)?;
+            if local {
+                let report = cmd::keep_skill_as_local_internal(store, &skill.id, dry_run)
+                    .map_err(map_app_err)?;
+                print_json(&report, json);
+                return Ok(());
+            }
+            let Some(git_url) = git_url else {
+                bail!("pass --git-url, or --local to keep the skill as a local skill");
+            };
             let report = cmd::set_git_source_internal(
                 store,
                 &skill.id,
@@ -2969,11 +2986,13 @@ fn run_check(
 
     for skill in targets {
         // Local and import skills are compared with their source folder, as the
-        // app does (#590). Website snapshots have nothing to compare against.
-        if !matches!(
+        // app does (#590). Website snapshots have nothing to compare against,
+        // and checks leave a source state alone (sm-2eo.4).
+        let checkable = matches!(
             skill.source_type.as_str(),
             "git" | "skillssh" | "local" | "import"
-        ) {
+        );
+        if !checkable || source_state::is_source_state(&skill.update_status) {
             reports.push(CheckReport {
                 skill_id: skill.id.clone(),
                 name: skill.name.clone(),
@@ -3005,7 +3024,7 @@ fn run_check(
                     skill_id: skill.id.clone(),
                     name: skill.name.clone(),
                     source_type: skill.source_type.clone(),
-                    update_status: "error".to_string(),
+                    update_status: failed_check_status(store, &skill.id),
                     last_check_error: Some(e.message.clone()),
                     skipped: false,
                     pinned: false,
@@ -3022,6 +3041,18 @@ fn run_check(
     }
 
     Ok(reports)
+}
+
+/// The status a failed check leaves: `source_unreachable` when it could not
+/// reach the repository and recorded that, otherwise `error`.
+fn failed_check_status(store: &SkillStore, skill_id: &str) -> String {
+    store
+        .get_skill_by_id(skill_id)
+        .ok()
+        .flatten()
+        .map(|skill| skill.update_status)
+        .filter(|status| source_state::is_source_state(status))
+        .unwrap_or_else(|| "error".to_string())
 }
 
 fn select_skill_ids(

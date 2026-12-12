@@ -406,7 +406,10 @@
     "sourceState": {
       "goneHint": "This skill is no longer at its path in its source repository. Your copy, its local edits and its source binding are kept, and automatic updates skip it. Update it by hand to look again, or point it at another source.",
       "unreachableHint": "The source repository did not answer: the network, a credential, or a repository that is private, renamed or deleted. Automatic updates skip this skill until you update it by hand or change its source.",
-      "switchSuggestion": "A watched upstream still has it. To switch this skill's source to it, run:"
+      "switchSuggestion": "A watched upstream still has it. To switch this skill's source to it, run:",
+      "keepLocal": "Keep as local skill",
+      "keepLocalHint": "Stops tracking the source. Your files, deployments, presets, tags, notes and watched upstreams stay.",
+      "keptLocal": "{{name}} is now a local skill"
     },
     "updateActions": {
       "check": "Check",

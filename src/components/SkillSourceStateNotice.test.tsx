@@ -3,12 +3,18 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ManagedSkill } from "../lib/tauri";
-import { getWatchedUpstreams, type WatchedUpstream } from "../lib/watchedUpstreamsApi";
+import { keepSkillAsLocal, type ManagedSkill } from "../lib/tauri";
 import { SkillSourceStateNotice } from "./SkillSourceStateNotice";
 
+const { toast, refreshManagedSkills } = vi.hoisted(() => ({
+  toast: { success: vi.fn(), error: vi.fn() },
+  refreshManagedSkills: vi.fn(async () => {}),
+}));
+
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("../lib/watchedUpstreamsApi", () => ({ getWatchedUpstreams: vi.fn(async () => []) }));
+vi.mock("sonner", () => ({ toast }));
+vi.mock("../context/AppContext", () => ({ useApp: () => ({ refreshManagedSkills }) }));
+vi.mock("../lib/tauri", () => ({ keepSkillAsLocal: vi.fn(async () => ({})) }));
 
 const gitSkill: ManagedSkill = {
   id: "gone-id", name: "gone", description: null, source_type: "git",
@@ -19,12 +25,7 @@ const gitSkill: ManagedSkill = {
   targets: [], preset_ids: [], tags: [],
 };
 
-function watch(git_url: string, subpath: string | null, branch: string | null = null): WatchedUpstream {
-  return {
-    id: `${git_url}#${subpath}`, git_url, subpath, branch, last_seen_revision: null, note: null,
-    added_at: 0, remote_revision: null, moved: false, checked_at: null, check_error: null,
-  };
-}
+const fork = { git_url: "https://example.test/fork.git", subpath: "skills/gone", branch: "main" };
 
 let container: HTMLDivElement;
 let root: Root;
@@ -45,6 +46,16 @@ async function render(skill: ManagedSkill) {
   await act(async () => root.render(<SkillSourceStateNotice skill={skill} />));
 }
 
+function commands() {
+  return [...container.querySelectorAll("li")].map((item) => item.textContent);
+}
+
+function keepLocalButton() {
+  return [...container.querySelectorAll("button")].find(
+    (button) => button.textContent === "mySkills.sourceState.keepLocal"
+  );
+}
+
 it("labels an upstream removal without offering it as an update", async () => {
   await render(gitSkill);
   expect(container.textContent).toContain("mySkills.updateStatus.sourceGone");
@@ -54,9 +65,8 @@ it("labels an upstream removal without offering it as an update", async () => {
 });
 
 it("says nothing for a skill in neither state", async () => {
-  await render({ ...gitSkill, update_status: "error", last_check_error: "boom" });
+  await render({ ...gitSkill, update_status: "error", last_check_error: "boom", suggested_sources: [fork] });
   expect(container.textContent).toBe("");
-  expect(getWatchedUpstreams).not.toHaveBeenCalled();
 });
 
 it("shows what an unreachable repository answered", async () => {
@@ -64,7 +74,6 @@ it("shows what an unreachable repository answered", async () => {
   expect(container.textContent).toContain("mySkills.updateStatus.sourceUnreachable");
   expect(container.textContent).toContain("mySkills.sourceState.unreachableHint");
   expect(container.textContent).toContain("status code: 404");
-  expect(getWatchedUpstreams).not.toHaveBeenCalled();
 });
 
 // Owner's decision, detail 2.
@@ -74,23 +83,56 @@ it("shows a pin beside the source state", async () => {
   expect(container.textContent).toContain("mySkills.updateStatus.pinned");
 });
 
-// Owner's decision, detail 4.
-it("suggests switching to a watched upstream, but not to the location that is gone", async () => {
-  vi.mocked(getWatchedUpstreams).mockResolvedValue([
-    watch("https://example.test/skills.git", "skills/gone"),
-    watch("https://example.test/fork.git", "skills/gone", "main"),
-  ]);
-  await render(gitSkill);
-  expect(getWatchedUpstreams).toHaveBeenCalledWith("gone-id");
+// Owner's decision, detail 4. Which watches qualify is the backend's call
+// (`source_state::switch_suggestions`); the notice shows what it was given.
+it("suggests switching to the watched upstreams the backend offers", async () => {
+  await render({ ...gitSkill, suggested_sources: [fork] });
   expect(container.textContent).toContain("mySkills.sourceState.switchSuggestion");
-  const commands = [...container.querySelectorAll("li")].map((item) => item.textContent);
-  expect(commands).toEqual([
+  expect(commands()).toEqual([
     "skills-manager-cli skills set-source gone --git-url https://example.test/fork.git --subpath skills/gone --branch main",
   ]);
 });
 
-it("offers no suggestion when the only watch is the location that is gone", async () => {
-  vi.mocked(getWatchedUpstreams).mockResolvedValue([watch("https://example.test/skills.git", "skills/gone")]);
-  await render(gitSkill);
+it("quotes every argument a shell would split or expand", async () => {
+  await render({
+    ...gitSkill,
+    name: "my skill",
+    suggested_sources: [{ git_url: "https://example.test/fork.git", subpath: "skills/it's $HOME", branch: null }],
+  });
+  expect(commands()).toEqual([
+    "skills-manager-cli skills set-source 'my skill' --git-url https://example.test/fork.git --subpath 'skills/it'\\''s $HOME'",
+  ]);
+});
+
+it("offers no suggestion without one, and none left from the previous skill", async () => {
+  await render({ ...gitSkill, suggested_sources: [fork] });
+  expect(commands()).toHaveLength(1);
+  await render({ ...gitSkill, id: "other-id", name: "other" });
   expect(container.textContent).not.toContain("mySkills.sourceState.switchSuggestion");
+  expect(commands()).toEqual([]);
+});
+
+it("offers no suggestion for an unreachable skill", async () => {
+  await render({ ...gitSkill, update_status: "source_unreachable", suggested_sources: [fork] });
+  expect(commands()).toEqual([]);
+});
+
+it.each(["source_gone", "source_unreachable"])("keeps a %s skill as a local skill", async (state) => {
+  await render({ ...gitSkill, update_status: state });
+  await act(async () => keepLocalButton()!.click());
+  expect(keepSkillAsLocal).toHaveBeenCalledWith("gone-id");
+  expect(toast.success).toHaveBeenCalledWith("mySkills.sourceState.keptLocal");
+  expect(refreshManagedSkills).toHaveBeenCalled();
+});
+
+it("reports a skill that could not be kept as local", async () => {
+  vi.mocked(keepSkillAsLocal).mockRejectedValueOnce({
+    kind: "not_found",
+    message: "The library copy of gone is missing",
+  });
+  await render(gitSkill);
+  await act(async () => keepLocalButton()!.click());
+  expect(toast.error).toHaveBeenCalledWith("The library copy of gone is missing");
+  expect(refreshManagedSkills).not.toHaveBeenCalled();
+  expect(keepLocalButton()!.disabled).toBe(false);
 });

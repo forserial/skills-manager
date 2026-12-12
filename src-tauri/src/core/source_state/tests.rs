@@ -12,7 +12,11 @@ use super::*;
 use crate::commands::skills as cmd;
 use crate::core::repo_lock::RepoLock;
 use crate::core::skill_update_merge::{pending, MergeMode};
-use crate::core::{baseline, central_repo, git_fetcher, installer, pinning, skill_auto_updater};
+use crate::core::fork_files::{self, ForkConcern};
+use crate::core::skill_store::{ScenarioRecord, SkillTargetRecord};
+use crate::core::{
+    baseline, central_repo, git_fetcher, installer, pinning, skill_auto_updater, sync_metadata,
+};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -173,6 +177,8 @@ fn contact_failures_are_unreachable_and_other_failures_are_errors() {
         "failed to resolve address for github.com: No such host is known. ; class=Net (12)",
         "failed to connect to 127.0.0.1: No connection could be made because the target machine actively refused it. ; class=Os (2)",
         "failed to send request: The operation timed out ; class=Os (2)",
+        // `git_fetcher`'s limit on a network clone.
+        "Git clone timed out after 120s — check your network connection",
         // Credentials.
         "remote: Invalid username or password.\nfatal: Authentication failed for 'https://github.com/o/r.git/'",
         "remote authentication required but no callback set; class=Http (34)",
@@ -195,6 +201,8 @@ fn contact_failures_are_unreachable_and_other_failures_are_errors() {
         "failed to create directory '/cache/x': Permission denied (os error 13)",
         "Path 'skills/a' does not exist in the repository",
         "unsupported URL protocol; class=Net (12)",
+        // Copying `git_fetcher`'s local cache is a disk matter.
+        "Local clone from cache timed out after 120s",
     ] {
         assert!(!is_unreachable(message), "{message}");
         assert_eq!(status_for_contact_failure(message), "error");
@@ -293,23 +301,27 @@ fn a_pinned_skill_whose_source_is_gone_shows_both_states() {
     assert_eq!(stored(&repo.store, "held").update_status, SOURCE_GONE);
 }
 
+fn watch(git_url: &str, subpath: Option<&str>, branch: Option<&str>) -> watched_upstreams::NewWatch {
+    watched_upstreams::NewWatch {
+        git_url: git_url.to_string(),
+        subpath: subpath.map(str::to_string),
+        branch: branch.map(str::to_string),
+        revision: Some(REVISION.to_string()),
+        ..Default::default()
+    }
+}
+
 /// Owner's decision, detail 4.
 #[test]
 fn a_gone_skill_suggests_its_watched_upstreams_but_not_the_location_that_is_gone() {
     let repo = test_repo();
     let url = closed_port_url();
     installed_from(&repo.store, "a", &url);
-    let watch = |git_url: &str, subpath: Option<&str>| watched_upstreams::NewWatch {
-        git_url: git_url.to_string(),
-        subpath: subpath.map(str::to_string),
-        revision: Some(REVISION.to_string()),
-        ..Default::default()
-    };
-    watched_upstreams::add(&repo.store, "a", watch(&url, Some("skills/a")), None).unwrap();
+    watched_upstreams::add(&repo.store, "a", watch(&url, Some("skills/a"), None), None).unwrap();
     let fork = watched_upstreams::add(
         &repo.store,
         "a",
-        watch("https://example.test/fork.git", Some("skills/a")),
+        watch("https://example.test/fork.git", Some("skills/a"), None),
         None,
     )
     .unwrap();
@@ -327,6 +339,168 @@ fn a_gone_skill_suggests_its_watched_upstreams_but_not_the_location_that_is_gone
             branch: None,
         }]
     );
+}
+
+/// Review #5: the gone location is recognised however its URL and path are
+/// spelled, another branch of it is a real alternative, and a watch that
+/// `set-source` would refuse is never offered.
+#[test]
+fn suggestions_compare_locations_as_set_source_would_use_them() {
+    let repo = test_repo();
+    let url = closed_port_url();
+    let local_fork = repo._tmp.path().join("fork");
+    fs::create_dir_all(&local_fork).unwrap();
+    let bare_url = format!("{}/", url.trim_end_matches(".git"));
+    let cases: [(&str, watched_upstreams::NewWatch, bool); 5] = [
+        ("spelled", watch(&bare_url, Some("/skills/a/"), None), false),
+        ("windows", watch(&url, Some("skills/a"), None), false),
+        ("branch", watch(&url, Some("skills/a"), Some("dev")), true),
+        ("file-url", watch(&file_url(&local_fork), Some("skills/a"), None), false),
+        ("local-path", watch(local_fork.to_str().unwrap(), Some("skills/a"), None), false),
+    ];
+    for (id, watch, offered) in cases {
+        installed_from(&repo.store, id, &url);
+        if id == "windows" {
+            repo.store
+                .update_skill_source_metadata(id, Some(&url), Some("skills\\a"), None, Some(REVISION))
+                .unwrap();
+        }
+        watched_upstreams::add(&repo.store, id, watch, None).unwrap();
+        repo.store
+            .update_skill_check_state(id, Some(REVISION), SOURCE_GONE, None)
+            .unwrap();
+
+        let suggestions = switch_suggestions(&stored(&repo.store, id));
+
+        assert_eq!(suggestions.len(), usize::from(offered), "{id}: {suggestions:?}");
+    }
+    let branch = switch_suggestions(&stored(&repo.store, "branch"));
+    assert_eq!(branch[0].branch.as_deref(), Some("dev"));
+}
+
+// ── keeping the copy as a local skill ──
+
+/// Review #6: the owner's way out keeps the skill where it is, with its id,
+/// files, deployments, presets, tags, notes and watches, and forgets what
+/// belonged to the source: its binding, revisions, status, held merge,
+/// baseline and pin.
+#[test]
+fn keeping_a_gone_skill_as_local_keeps_it_in_place_and_forgets_its_source() {
+    let repo = test_repo();
+    installed_from(&repo.store, "a", &closed_port_url());
+    repo.store
+        .update_skill_check_state("a", Some(REVISION), SOURCE_GONE, None)
+        .unwrap();
+    pinning::pin(&repo.store, "a", Some("reviewed")).unwrap();
+    watched_upstreams::add(&repo.store, "a", watch("https://example.test/fork.git", None, None), None)
+        .unwrap();
+    repo.store.set_tags_for_skill("a", &["mine".to_string()]).unwrap();
+    fork_files::write(ForkConcern::Notes, "a", &serde_json::json!({ "text": "why I keep it" })).unwrap();
+    let central = PathBuf::from(stored(&repo.store, "a").central_path);
+    repo.store
+        .insert_target(&SkillTargetRecord {
+            id: "t1".to_string(),
+            skill_id: "a".to_string(),
+            tool: "claude_code".to_string(),
+            target_path: repo._tmp.path().join("agent/a").display().to_string(),
+            mode: "symlink".to_string(),
+            status: "ok".to_string(),
+            synced_at: Some(1),
+            last_error: None,
+            source_hash: None,
+        })
+        .unwrap();
+    repo.store
+        .insert_scenario(&ScenarioRecord {
+            id: "s1".to_string(),
+            name: "Daily".to_string(),
+            description: None,
+            icon: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+    repo.store.add_skill_to_scenario("s1", "a").unwrap();
+    let held = pending::dir_for("a").unwrap();
+    fs::create_dir_all(&held).unwrap();
+    fs::write(
+        held.join("merge.json"),
+        serde_json::to_vec(&pending::PendingMerge {
+            skill_id: "a".to_string(),
+            skill_name: "a".to_string(),
+            target_revision: "2".repeat(40),
+            baseline_revision: REVISION.to_string(),
+            created_at: 1,
+            updated_at: 1,
+            merged: Vec::new(),
+            conflicts: Vec::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let files = files_of(&central);
+
+    let report = cmd::keep_skill_as_local_internal(&repo.store, "a", true).unwrap();
+    assert!(report.dry_run);
+    assert_eq!(report.previous_update_status, SOURCE_GONE);
+    assert_eq!(stored(&repo.store, "a").source_type, "git");
+    assert!(held.exists() && pinning::holds("a"));
+
+    let report = cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
+
+    assert_eq!(report.previous_source_type, "git");
+    let skill = stored(&repo.store, "a");
+    assert_eq!(skill.source_type, "local");
+    assert_eq!(
+        [
+            skill.source_ref.clone(),
+            skill.source_ref_resolved.clone(),
+            skill.source_subpath.clone(),
+            skill.source_branch.clone(),
+            skill.source_revision.clone(),
+            skill.remote_revision.clone(),
+        ],
+        [None, None, None, None, None, None]
+    );
+    assert_eq!(skill.update_status, "local_only");
+    assert!(skill.last_check_error.is_none());
+    assert_eq!(PathBuf::from(&skill.central_path), central);
+    assert_eq!(files_of(&central), files);
+    assert!(baseline::load("a").unwrap().is_none());
+    assert!(!pinning::holds("a"));
+    assert!(!held.exists());
+    assert_eq!(watched_upstreams::list("a").unwrap().len(), 1);
+    assert!(fork_files::read::<serde_json::Value>(ForkConcern::Notes, "a").unwrap().is_some());
+    assert_eq!(repo.store.get_tags_map().unwrap()["a"], vec!["mine".to_string()]);
+    assert_eq!(repo.store.get_targets_for_skill("a").unwrap().len(), 1);
+    assert_eq!(repo.store.get_scenarios_for_skill("a").unwrap(), vec!["s1".to_string()]);
+    let audit = repo.store.list_audit(Some(5)).unwrap();
+    assert!(audit.iter().any(|entry| entry.action == "keep_local" && entry.skill_id.as_deref() == Some("a")));
+
+    // The synced metadata says so too, so a reindex keeps it local.
+    sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+    assert_eq!(stored(&repo.store, "a").source_type, "local");
+
+    let err = cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap_err();
+    assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput);
+}
+
+// ── automatic rounds ──
+
+/// Review #8: a round that finds a source unreachable counts it as such,
+/// not as an update or a failure. (A source found gone mid-round needs a
+/// real upstream: see `source_gone_probe`.)
+#[test]
+fn a_round_counts_a_source_it_finds_unreachable() {
+    let repo = test_repo();
+    installed_from(&repo.store, "offline", &closed_port_url());
+    repo.store.set_setting("auto_update_apply", "on").unwrap();
+
+    let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
+
+    assert_eq!(stored(&repo.store, "offline").update_status, SOURCE_UNREACHABLE);
+    assert_eq!((round.source_unreachable, round.source_gone, round.updated), (1, 0, 0));
 }
 
 // ── source_gone, end to end ──
@@ -431,6 +605,7 @@ fn source_gone_probe() {
     let up = root.join("up");
     write(&up, "skills/a/SKILL.md", "---\nname: a\n---\nv1\n");
     write(&up, "skills/b/SKILL.md", "---\nname: b\n---\nv1\n");
+    write(&up, "skills/c/SKILL.md", "---\nname: c\n---\nv1\n");
     write(&up, ".gitattributes", "* -text\n");
     git_in(&up, &["init", "-q", "-b", "main"]);
     git_in(&up, &["config", "uploadpack.allowFilter", "true"]);
@@ -438,6 +613,7 @@ fn source_gone_probe() {
     let url = format!("{FAKE_HOST}up");
     let a = install(&repo.store, &url, "skills/a", &first);
     let b = install(&repo.store, &url, "skills/b", &first);
+    let c = install(&repo.store, &url, "skills/c", &first);
     let library = PathBuf::from(stored(&repo.store, &a).central_path);
 
     // A held merge: the owner and upstream changed the same line.
@@ -448,9 +624,9 @@ fn source_gone_probe() {
     assert!(held.merge.as_ref().is_some_and(|m| m.is_held()), "{held:?}");
     assert!(pending::load(&a).unwrap().is_some());
 
-    // Upstream removes the skill.
-    git_in(&up, &["rm", "-rq", "skills/a"]);
-    let removed = commit(&up, "retire a");
+    // Upstream removes the skill, and `c` with it.
+    git_in(&up, &["rm", "-rq", "skills/a", "skills/c"]);
+    let removed = commit(&up, "retire a and c");
     let before = Kept::of(&repo.store, &a);
     let gone = manual_update(&repo.store, &a);
 
@@ -466,10 +642,13 @@ fn source_gone_probe() {
     assert!(pending::load(&a).unwrap().is_none());
     assert!(!pending::dir_for(&a).unwrap().exists());
 
-    // Automatic rounds and checks leave it alone.
+    // Automatic rounds and checks leave it alone. The round finds `c` gone
+    // and counts it so (review #8).
     let checked_at = stored(&repo.store, &a).last_checked_at;
     repo.store.set_setting("auto_update_apply", "on").unwrap();
-    skill_auto_updater::run_round_blocking(&repo.store).unwrap();
+    let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
+    assert_eq!(stored(&repo.store, &c).update_status, SOURCE_GONE);
+    assert_eq!((round.source_gone, round.source_unreachable, round.updated), (1, 0, 0));
     cmd::check_skill_update_internal(&repo.store, &a, true, None).unwrap();
     let skill = stored(&repo.store, &a);
     assert_eq!(skill.update_status, SOURCE_GONE);

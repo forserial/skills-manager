@@ -6,6 +6,8 @@ use app_lib::core::skill_store::SkillRecord;
 use serde_json::json;
 
 const CASE_ENV: &str = "SKILLS_MANAGER_CLI_OUTCOME_CASE";
+/// The `skills` subcommand and its arguments, one per line.
+const ARGS_ENV: &str = "SKILLS_MANAGER_CLI_OUTCOME_ARGS";
 const OUTPUT_START: &str = "BEGIN CLI OUTPUT\n";
 
 thread_local! {
@@ -23,6 +25,11 @@ pub(crate) fn pin_after_precheck(store: &SkillStore, skill_id: &str) {
 }
 
 fn invoke(case: &str, target: &str, expected_status: i32) -> (String, String) {
+    invoke_skills(case, &["update", target], expected_status)
+}
+
+/// Run `skills-manager-cli --json skills <args>` against the seeded `case`.
+fn invoke_skills(case: &str, args: &[&str], expected_status: i32) -> (String, String) {
     let temp = tempdir().unwrap();
     let probe = format!(
         "{}::update_probe",
@@ -38,7 +45,7 @@ fn invoke(case: &str, target: &str, expected_status: i32) -> (String, String) {
         ])
         .env(PROBE_ENV, temp.path())
         .env(CASE_ENV, case)
-        .env("SKILLS_MANAGER_CLI_OUTCOME_TARGET", target)
+        .env(ARGS_ENV, args.join("\n"))
         .env("GIT_CONFIG_COUNT", "1")
         .env(
             "GIT_CONFIG_KEY_0",
@@ -272,6 +279,67 @@ fn update_all_passes_over_source_states_and_shows_a_pin_beside_a_gone_source() {
     assert_eq!(pinned["update_status"], "source_gone");
 }
 
+/// sm-2eo.4: `set-source --local` keeps a gone skill's copy as a local
+/// skill, in place; the library-level effects are covered in `core`.
+#[test]
+fn set_source_local_keeps_a_gone_skill_as_a_local_skill() {
+    let (stdout, _) = invoke_skills("keep-local", &["set-source", "gone", "--local", "--dry-run"], 0);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["skill_id"], "gone");
+    assert_eq!(report["previous_source_type"], "git");
+    assert_eq!(report["previous_update_status"], "source_gone");
+    assert_eq!(report["dry_run"], true);
+
+    let (stdout, _) = invoke_skills("keep-local", &["set-source", "gone", "--local"], 0);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["previous_source_ref"], "https://example.test/gone.git");
+    assert_eq!(report["dry_run"], false);
+}
+
+#[test]
+fn set_source_local_refuses_git_options_and_a_local_skill() {
+    for conflicting in [
+        &["--git-url", "https://example.test/x.git"][..],
+        &["--subpath", "skills/x"],
+        &["--branch", "main"],
+        &["--force"],
+    ] {
+        let mut args = vec!["set-source", "gone", "--local"];
+        args.extend_from_slice(conflicting);
+        let (stdout, stderr) = invoke_skills("keep-local", &args, 2);
+        assert!(stdout.is_empty(), "{conflicting:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stderr).unwrap()["code"],
+            "INVALID_ARGUMENT",
+            "{conflicting:?}"
+        );
+    }
+    let (_, stderr) = invoke_skills("keep-local", &["set-source", "gone"], 2);
+    assert!(stderr.contains("--git-url"), "{stderr}");
+    let (_, stderr) = invoke_skills("keep-local", &["set-source", "mine", "--local"], 1);
+    assert!(stderr.contains("only those can be kept as local skills"), "{stderr}");
+}
+
+/// sm-2eo.4: `skills check --json` passes over skills already in a source
+/// state, and reports the state a check records.
+#[test]
+fn check_reports_source_states_as_recorded() {
+    let (stdout, _) = invoke_skills("check-states", &["check", "--all", "--force"], 0);
+    let rows: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    let row = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap().clone();
+    let gone = row("gone");
+    assert_eq!(gone["skipped"], true);
+    assert_eq!(gone["update_status"], "source_gone");
+    let offline = row("offline");
+    assert_eq!(offline["skipped"], true);
+    assert_eq!(offline["update_status"], "source_unreachable");
+    assert_eq!(offline["last_check_error"], UNREACHABLE_ERROR);
+    let unanswered = row("unanswered");
+    assert_eq!(unanswered["skipped"], false);
+    assert_eq!(unanswered["update_status"], "source_unreachable");
+    assert!(unanswered["last_check_error"].as_str().is_some_and(|error| !error.is_empty()));
+}
+
 #[test]
 fn unknown_skill_and_bad_argument_keep_their_exit_codes() {
     let (stdout, stderr) = invoke("empty", "absent", 1);
@@ -473,6 +541,34 @@ fn seed(store: &SkillStore, root: &Path, case: &str) {
             watch_fork(store, "gone");
             pinning::pin(store, "pinned-gone", None).unwrap();
         }
+        "keep-local" => {
+            let revision = "1111111111111111111111111111111111111111";
+            insert_git_record(store, "gone", "https://example.test/gone.git", "skills/gone", revision);
+            store
+                .update_skill_check_state("gone", Some(revision), "source_gone", None)
+                .unwrap();
+            pinning::pin(store, "gone", None).unwrap();
+            insert_record(store, "mine", "local");
+            fs::create_dir_all(central_repo::skills_dir().join("mine")).unwrap();
+        }
+        "check-states" => {
+            let url = closed_port_url();
+            let revision = "1111111111111111111111111111111111111111";
+            for name in ["gone", "offline", "unanswered"] {
+                insert_git_record(store, name, &url, &format!("skills/{name}"), revision);
+            }
+            store
+                .update_skill_check_state("gone", Some(revision), "source_gone", None)
+                .unwrap();
+            store
+                .update_skill_check_state(
+                    "offline",
+                    Some(revision),
+                    "source_unreachable",
+                    Some(UNREACHABLE_ERROR),
+                )
+                .unwrap();
+        }
         "website" | "pinned" | "empty" => {}
         _ => panic!("unknown case {case}"),
     }
@@ -488,16 +584,18 @@ fn update_probe() {
     fs::create_dir_all(&skills).unwrap();
     let store = SkillStore::new(&root.join("fixture.db")).unwrap();
     seed(&store, &root, &std::env::var(CASE_ENV).unwrap());
-    let target = std::env::var("SKILLS_MANAGER_CLI_OUTCOME_TARGET").unwrap();
-    let parsed = Cli::try_parse_from([
-        "skills-manager-cli",
-        "--skills-root",
-        skills.to_str().unwrap(),
-        "--json",
-        "skills",
-        "update",
-        &target,
-    ]);
+    let args = std::env::var(ARGS_ENV).unwrap();
+    let parsed = Cli::try_parse_from(
+        [
+            "skills-manager-cli",
+            "--skills-root",
+            skills.to_str().unwrap(),
+            "--json",
+            "skills",
+        ]
+        .into_iter()
+        .chain(args.split('\n')),
+    );
     print!("{OUTPUT_START}");
     finish_cli(parsed, true, |cli| {
         assert_eq!(cli.skills_root.as_ref(), Some(&skills));
