@@ -4,6 +4,7 @@ pub mod audit_log;
 pub mod auto_backup;
 pub(crate) mod backup_commit; // sm-m4g
 pub mod backup_health;
+pub mod backup_identity; // sm-2eo.6
 pub mod baseline;
 pub mod central_repo;
 pub mod change_notes;

@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
+use super::backup_identity::{CredentialObserver, CredentialSource};
 use super::central_repo;
 
 const KEYRING_SERVICE: &str = "skills-manager-git-backup";
@@ -16,6 +17,9 @@ const KEYRING_SERVICE: &str = "skills-manager-git-backup";
 /// itself contains no secrets — it just echoes these back to git.
 const ENV_USERNAME: &str = "SKILLS_MANAGER_ASKPASS_USERNAME";
 const ENV_PASSWORD: &str = "SKILLS_MANAGER_ASKPASS_PASSWORD";
+/// File the askpass script and the trace helper note their calls in, when set
+/// (see `backup_identity`). Only the word for each call is written.
+pub(crate) const ENV_CREDENTIAL_TRACE: &str = "SKILLS_MANAGER_CREDENTIAL_TRACE";
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteCredential {
@@ -105,6 +109,10 @@ pub fn store_credential(host: &str, cred: &RemoteCredential) -> Result<()> {
 }
 
 pub fn load_credential(host: &str) -> Result<Option<RemoteCredential>> {
+    #[cfg(test)]
+    if let Some(cred) = test_credential(host) {
+        return Ok(Some(cred));
+    }
     match keyring_entry(host)?.get_password() {
         Ok(payload) => Ok(Some(serde_json::from_str(&payload).with_context(|| {
             format!("Corrupted keychain entry for {host}")
@@ -144,6 +152,15 @@ pub fn delete_credential(host: &str) -> Result<()> {
 /// Each source is offered once. libgit2 re-invokes this callback after every
 /// rejection, so a source that answers unconditionally would spin forever.
 pub fn install_git2_credentials(callbacks: &mut git2::RemoteCallbacks<'_>, url: &str) {
+    install_observed_git2_credentials(callbacks, url);
+}
+
+/// [`install_git2_credentials`], with an observer that names the source
+/// offered last once the operation ends, or `none` if the remote never asked.
+pub fn install_observed_git2_credentials(
+    callbacks: &mut git2::RemoteCallbacks<'_>,
+    url: &str,
+) -> CredentialObserver {
     // Resolve the host now, but read the keychain only from inside the callback:
     // libgit2 invokes it solely when the remote actually demands credentials, and
     // almost every skill source is a public repository that never will. Reading
@@ -151,39 +168,26 @@ pub fn install_git2_credentials(callbacks: &mut git2::RemoteCallbacks<'_>, url: 
     // macOS each unsigned build that does so raises an authorization prompt.
     let host = https_host(url);
     let host_label = host.clone().unwrap_or_else(|| "this remote".to_string());
-    let mut tried_stored = false;
-    let mut tried_helper = false;
-    let mut tried_agent = false;
+    let mut offers = Git2Offers::default();
+    let observer = CredentialObserver::default();
+    let observed = observer.clone();
 
     callbacks.credentials(move |url, username_from_url, allowed| {
-        if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
-            if !tried_stored {
-                tried_stored = true;
-                if let Some(cred) = host
-                    .as_deref()
-                    .and_then(|h| load_credential(h).ok().flatten())
-                {
-                    return git2::Cred::userpass_plaintext(&cred.username, &cred.password);
-                }
-            }
-            if !tried_helper {
-                tried_helper = true;
-                if let Ok(config) = git2::Config::open_default() {
-                    if let Ok(cred) =
-                        git2::Cred::credential_helper(&config, url, username_from_url)
-                    {
-                        return Ok(cred);
-                    }
-                }
-            }
-        }
-        if allowed.contains(git2::CredentialType::SSH_KEY) && !tried_agent {
-            tried_agent = true;
-            if let Some(user) = username_from_url {
-                return git2::Cred::ssh_key_from_agent(user);
-            }
+        let stored = || {
+            let cred = load_credential(host.as_deref()?).ok().flatten()?;
+            Some(git2::Cred::userpass_plaintext(&cred.username, &cred.password))
+        };
+        let helper = || {
+            let config = git2::Config::open_default().ok()?;
+            git2::Cred::credential_helper(&config, url, username_from_url).ok()
+        };
+        if let Some((source, cred)) = offers.next(allowed, username_from_url, stored, helper) {
+            observed.offered(source);
+            return cred;
         }
         if allowed.contains(git2::CredentialType::DEFAULT) {
+            // The system's own sign-in (Negotiate/NTLM): outside this app.
+            observed.offered(CredentialSource::CredentialHelper);
             return git2::Cred::default();
         }
         // Phrased for the user, not for libgit2: this string reaches the UI.
@@ -193,14 +197,61 @@ pub fn install_git2_credentials(callbacks: &mut git2::RemoteCallbacks<'_>, url: 
              GitHub), then check for updates again."
         )))
     });
+    observer
+}
+
+/// The sources libgit2 is offered, in order: the credential this app stored,
+/// the git credential helper, then an SSH agent key. Each is offered once.
+#[derive(Default)]
+struct Git2Offers {
+    tried_stored: bool,
+    tried_helper: bool,
+    tried_agent: bool,
+}
+
+impl Git2Offers {
+    /// The next untried source that has an answer, or `None` when none is left.
+    fn next(
+        &mut self,
+        allowed: git2::CredentialType,
+        username_from_url: Option<&str>,
+        stored: impl FnOnce() -> Option<Result<git2::Cred, git2::Error>>,
+        helper: impl FnOnce() -> Option<git2::Cred>,
+    ) -> Option<(CredentialSource, Result<git2::Cred, git2::Error>)> {
+        if allowed.contains(git2::CredentialType::USER_PASS_PLAINTEXT) {
+            if !self.tried_stored {
+                self.tried_stored = true;
+                if let Some(cred) = stored() {
+                    return Some((CredentialSource::StoredToken, cred));
+                }
+            }
+            if !self.tried_helper {
+                self.tried_helper = true;
+                if let Some(cred) = helper() {
+                    return Some((CredentialSource::CredentialHelper, Ok(cred)));
+                }
+            }
+        }
+        if allowed.contains(git2::CredentialType::SSH_KEY) && !self.tried_agent {
+            self.tried_agent = true;
+            if let Some(user) = username_from_url {
+                return Some((
+                    CredentialSource::SshAgent,
+                    git2::Cred::ssh_key_from_agent(user),
+                ));
+            }
+        }
+        None
+    }
 }
 
 /// The askpass script git invokes for username/password prompts. Static
 /// content, no secrets — safe on disk. Git for Windows executes shebang
 /// scripts through its bundled sh, so a single POSIX script covers all
-/// platforms.
+/// platforms. The trace line notes only that it was asked, never the answer.
 const ASKPASS_SCRIPT: &str = "#!/bin/sh\n\
 # Managed by Skills Manager. Supplies git credentials from the environment.\n\
+[ -z \"${SKILLS_MANAGER_CREDENTIAL_TRACE}\" ] || printf 'askpass\\n' >> \"${SKILLS_MANAGER_CREDENTIAL_TRACE}\" 2>/dev/null\n\
 case \"$1\" in\n\
   *[Uu]sername*) printf '%s\\n' \"${SKILLS_MANAGER_ASKPASS_USERNAME}\" ;;\n\
   *) printf '%s\\n' \"${SKILLS_MANAGER_ASKPASS_PASSWORD}\" ;;\n\
@@ -229,11 +280,70 @@ fn ensure_askpass_script() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Environment to inject into a git subprocess so it can authenticate against
-/// `url` without credentials on disk. Empty when not applicable: non-http(s)
-/// URL, URL still carrying embedded userinfo (git uses it directly), or no
-/// stored credential for the host.
-pub fn credential_env_for_url(url: &str) -> Vec<(String, String)> {
+/// What one system git command against a remote is given to authenticate.
+pub(crate) struct SystemGitAuth {
+    pub env: Vec<(String, String)>,
+    /// Whether this app's stored credential is offered, through askpass.
+    pub offers_stored: bool,
+}
+
+/// Environment for one system git command against `url`.
+///
+/// When `offer_stored` and the host has a stored credential, git gets it
+/// through askpass and every configured credential helper is cleared for this
+/// command only, so the stored token outranks them as it does in libgit2
+/// (owner decision, 2026-12-09). An empty `credential.helper` clears the list
+/// built so far, and git reads command-scope config after every file, so
+/// helpers set for a URL are cleared too. No git config file is written.
+/// `extra_helpers` go after the clearing, so they are asked last.
+pub(crate) fn system_git_auth(
+    url: &str,
+    offer_stored: bool,
+    extra_helpers: &[&str],
+) -> SystemGitAuth {
+    let mut env = if offer_stored {
+        stored_credential_env(url)
+    } else {
+        Vec::new()
+    };
+    let offers_stored = !env.is_empty();
+    let mut config = Vec::new();
+    if offers_stored {
+        config.push(("credential.helper", ""));
+    }
+    config.extend(
+        extra_helpers
+            .iter()
+            .map(|helper| ("credential.helper", *helper)),
+    );
+    env.extend(command_scope_config(&config));
+    SystemGitAuth { env, offers_stored }
+}
+
+/// `GIT_CONFIG_COUNT` entries for a child git, which reads them after every
+/// config file. They follow any entries this process already passes down.
+fn command_scope_config(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let inherited = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|count| count.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut env = vec![(
+        "GIT_CONFIG_COUNT".to_string(),
+        (inherited + entries.len()).to_string(),
+    )];
+    for (offset, (key, value)) in entries.iter().enumerate() {
+        let index = inherited + offset;
+        env.push((format!("GIT_CONFIG_KEY_{index}"), key.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{index}"), value.to_string()));
+    }
+    env
+}
+
+/// The askpass environment carrying the stored credential for `url`'s host.
+fn stored_credential_env(url: &str) -> Vec<(String, String)> {
     let Some(host) = https_host(url) else {
         return Vec::new();
     };
@@ -274,6 +384,30 @@ pub(crate) fn use_mock_keyring() {
     INIT.call_once(|| {
         keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
     });
+}
+
+/// Stored credentials for tests, keyed by host. The keyring mock keeps nothing
+/// between entries, so a test that needs a stored credential sets one here.
+#[cfg(test)]
+static TEST_CREDENTIALS: std::sync::Mutex<std::collections::BTreeMap<String, RemoteCredential>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+pub(crate) fn set_test_credential(host: &str, cred: Option<RemoteCredential>) {
+    let mut credentials = TEST_CREDENTIALS.lock().unwrap_or_else(|e| e.into_inner());
+    match cred {
+        Some(cred) => credentials.insert(host.to_string(), cred),
+        None => credentials.remove(host),
+    };
+}
+
+#[cfg(test)]
+fn test_credential(host: &str) -> Option<RemoteCredential> {
+    TEST_CREDENTIALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(host)
+        .cloned()
 }
 
 #[cfg(test)]
@@ -374,5 +508,144 @@ mod tests {
         assert!(ASKPASS_SCRIPT.contains(ENV_PASSWORD));
         // No secrets baked into the script itself.
         assert!(!ASKPASS_SCRIPT.contains("token"));
+        // It notes its calls where backup_identity reads them, and only the word.
+        assert!(ASKPASS_SCRIPT.contains(&format!("\"${{{ENV_CREDENTIAL_TRACE}}}\"")));
+        assert!(ASKPASS_SCRIPT.contains("printf 'askpass\\n' >>"));
+    }
+
+    fn config_entries(env: &[(String, String)]) -> Vec<(String, String)> {
+        let value = |key: &str| {
+            env.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let count: usize = value("GIT_CONFIG_COUNT").parse().unwrap_or(0);
+        (0..count)
+            .filter(|i| env.iter().any(|(k, _)| *k == format!("GIT_CONFIG_KEY_{i}")))
+            .map(|i| {
+                (
+                    value(&format!("GIT_CONFIG_KEY_{i}")),
+                    value(&format!("GIT_CONFIG_VALUE_{i}")),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stored_credential_clears_every_helper_for_that_command_only() {
+        use_mock_keyring();
+        let _lock = central_repo::test_base_dir_lock();
+        let base = tempfile::tempdir().unwrap();
+        central_repo::set_test_base_dir_override(Some(base.path().to_path_buf()));
+        let host = "stored-precedence.invalid";
+        set_test_credential(
+            host,
+            Some(RemoteCredential {
+                username: "app-user".into(),
+                password: "app-pass".into(),
+            }),
+        );
+        let url = format!("https://{host}/owner/repo.git");
+
+        let auth = system_git_auth(&url, true, &["!trace"]);
+        assert!(auth.offers_stored);
+        assert_eq!(
+            config_entries(&auth.env),
+            vec![
+                ("credential.helper".to_string(), String::new()),
+                ("credential.helper".to_string(), "!trace".to_string()),
+            ],
+            "the reset must come before the appended helper"
+        );
+        assert!(auth.env.iter().any(|(k, _)| k == "GIT_ASKPASS"));
+        assert_eq!(
+            config_entries(&system_git_auth(&url, true, &[]).env).len(),
+            1
+        );
+
+        // Without the offer, the user's helpers stay in charge.
+        let helpers_only = system_git_auth(&url, false, &["!trace"]);
+        assert!(!helpers_only.offers_stored);
+        assert_eq!(
+            config_entries(&helpers_only.env),
+            vec![("credential.helper".to_string(), "!trace".to_string())]
+        );
+        assert!(!helpers_only.env.iter().any(|(k, _)| k == "GIT_ASKPASS"));
+
+        // No stored credential: nothing changes for git.
+        assert!(
+            system_git_auth("https://no-stored.invalid/r.git", true, &[])
+                .env
+                .is_empty()
+        );
+        set_test_credential(host, None);
+        central_repo::set_test_base_dir_override(None);
+    }
+
+    #[test]
+    fn libgit2_is_offered_the_stored_token_then_the_helper_then_the_agent() {
+        use git2::CredentialType as Allowed;
+        let userpass = || Some(git2::Cred::userpass_plaintext("u", "p"));
+        let mut offers = Git2Offers::default();
+
+        let first = offers.next(Allowed::USER_PASS_PLAINTEXT, None, userpass, || None);
+        assert_eq!(first.map(|(s, _)| s), Some(CredentialSource::StoredToken));
+        // libgit2 asks again after a rejection: the helper is next.
+        let second = offers.next(Allowed::USER_PASS_PLAINTEXT, None, userpass, || {
+            git2::Cred::userpass_plaintext("h", "p").ok()
+        });
+        assert_eq!(
+            second.map(|(s, _)| s),
+            Some(CredentialSource::CredentialHelper)
+        );
+        let third = offers.next(
+            Allowed::USER_PASS_PLAINTEXT | Allowed::SSH_KEY,
+            Some("git"),
+            userpass,
+            || None,
+        );
+        let (source, cred) = third.expect("the agent key is offered last");
+        assert_eq!(source, CredentialSource::SshAgent);
+        assert!(
+            cred.is_ok(),
+            "an agent credential is built without contacting the agent"
+        );
+        assert!(offers
+            .next(Allowed::all(), Some("git"), userpass, || None)
+            .is_none());
+
+        // Sources with no answer are skipped, and an SSH-only remote goes to the agent.
+        let mut ssh = Git2Offers::default();
+        let offered = ssh.next(Allowed::SSH_KEY, Some("git"), userpass, || None);
+        assert_eq!(offered.map(|(s, _)| s), Some(CredentialSource::SshAgent));
+        let mut nothing = Git2Offers::default();
+        assert!(nothing
+            .next(Allowed::USER_PASS_PLAINTEXT, None, || None, || None)
+            .is_none());
+    }
+
+    #[test]
+    fn command_scope_config_follows_entries_the_parent_already_passes() {
+        // The probe child processes run with this variable set by their parent;
+        // this test only reads the current value.
+        let inherited: usize = std::env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        let env = command_scope_config(&[("a.b", "1"), ("c.d", "")]);
+        assert_eq!(
+            env[0],
+            ("GIT_CONFIG_COUNT".to_string(), (inherited + 2).to_string())
+        );
+        assert_eq!(
+            env[1],
+            (format!("GIT_CONFIG_KEY_{inherited}"), "a.b".to_string())
+        );
+        assert_eq!(
+            env[4],
+            (format!("GIT_CONFIG_VALUE_{}", inherited + 1), String::new())
+        );
+        assert!(command_scope_config(&[]).is_empty());
     }
 }

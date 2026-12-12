@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use super::backup_commit::{self, CommitOutcome};
 use super::backup_health::{self, sanitize as redact_urls_in_text, PushHistory};
+use super::backup_identity::{self, RemoteContact};
 use super::git2_engine;
 use super::git_command::git_command;
-use super::git_credentials;
 use super::local_only_files;
 use super::merge::protocol;
 use super::repo_lock::RepoLock;
@@ -68,6 +68,8 @@ pub struct GitBackupStatus {
     #[serde(flatten)]
     pub push_history: PushHistory,
     pub last_auto_error: Option<String>,
+    /// Which credential source answered the last contact with the backup remote.
+    pub last_remote_contact: Option<RemoteContact>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -175,8 +177,10 @@ pub fn fetch_remote(skills_dir: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    let env = remote_credential_env(skills_dir);
-    if run_git_env(skills_dir, &["fetch", "--quiet", "origin", &branch], &env).is_ok() {
+    let fetched = remote_contact(skills_dir, raw_remote_url(skills_dir).as_deref(), |env| {
+        run_git_env(skills_dir, &["fetch", "--quiet", "origin", &branch], env)
+    });
+    if fetched.is_ok() {
         backup_health::after_fetch(skills_dir, &branch)?;
     }
     Ok(())
@@ -189,11 +193,18 @@ pub(crate) fn raw_remote_url(skills_dir: &Path) -> Option<String> {
     run_git(skills_dir, &["remote", "get-url", "origin"]).ok()
 }
 
-/// Credential-injection environment for git subprocesses talking to origin.
-fn remote_credential_env(skills_dir: &Path) -> Vec<(String, String)> {
-    raw_remote_url(skills_dir)
-        .map(|url| git_credentials::credential_env_for_url(&url))
-        .unwrap_or_default()
+/// Run one network command against `url`, recording which credential source
+/// answered (see [`backup_identity::contact`]). Without a single URL to
+/// attribute the contact to, it runs as before, unrecorded.
+fn remote_contact<T>(
+    skills_dir: &Path,
+    url: Option<&str>,
+    run: impl Fn(&[(String, String)]) -> Result<T>,
+) -> Result<T> {
+    match url {
+        Some(url) => backup_identity::contact(Some(skills_dir), url, run),
+        None => run(&[]),
+    }
 }
 
 /// Get the current git status of the skills directory.
@@ -215,6 +226,7 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
             commits_waiting: None,
             push_history: PushHistory::default(),
             last_auto_error: None,
+            last_remote_contact: None,
         });
     }
 
@@ -279,8 +291,10 @@ pub fn get_status(skills_dir: &Path) -> Result<GitBackupStatus> {
         commits_waiting,
         push_history: PushHistory::default(),
         last_auto_error: None,
+        last_remote_contact: None,
     };
     backup_health::apply(skills_dir, &mut status)?;
+    backup_identity::apply(skills_dir, &mut status)?;
     Ok(status)
 }
 
@@ -371,8 +385,9 @@ pub(crate) fn set_remote_unlocked(skills_dir: &Path, url: &str) -> Result<()> {
     let fetch = if git2_engine::applies_to(url) {
         git2_engine::fetch(skills_dir, None, url)
     } else {
-        let env = remote_credential_env(skills_dir);
-        run_git_env_checked(skills_dir, &["fetch", "origin"], &env)
+        remote_contact(skills_dir, Some(url), |env| {
+            run_git_env_checked(skills_dir, &["fetch", "origin"], env)
+        })
     };
     if let Err(e) = fetch {
         log::warn!("git set_remote: initial fetch failed (continuing): {e:#}");
@@ -423,8 +438,10 @@ pub(crate) fn verify_remote_auth(skills_dir: &Path) -> Result<()> {
     if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
         return git2_engine::ls_remote_refs(&url).map(|_| ());
     }
-    let env = remote_credential_env(skills_dir);
-    run_git_env(skills_dir, &["ls-remote", "--heads", "origin"], &env).map(|_| ())
+    remote_contact(skills_dir, raw_remote_url(skills_dir).as_deref(), |env| {
+        run_git_env(skills_dir, &["ls-remote", "--heads", "origin"], env)
+    })
+    .map(|_| ())
 }
 
 /// Whether a remote (addressed by URL, no local repo needed) has any branch.
@@ -435,21 +452,23 @@ pub fn remote_has_heads(url: &str) -> Result<bool> {
         let refs = git2_engine::ls_remote_refs(url)?;
         return Ok(refs.iter().any(|r| r.starts_with("refs/heads/")));
     }
-    let env = git_credentials::credential_env_for_url(url);
-    let output = git_command()
-        .args(["ls-remote", "--heads"])
-        .arg(url)
-        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .output()
-        .context("Failed to run git command")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!(
-            "git ls-remote failed: {}",
-            redact_urls_in_text(stderr.trim())
-        );
-    }
-    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+    let heads = backup_identity::contact(None, url, |env| {
+        let output = git_command()
+            .args(["ls-remote", "--heads"])
+            .arg(url)
+            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .output()
+            .context("Failed to run git command")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!(
+                "git ls-remote failed: {}",
+                redact_urls_in_text(stderr.trim())
+            );
+        }
+        Ok(output.stdout)
+    })?;
+    Ok(!String::from_utf8_lossy(&heads).trim().is_empty())
 }
 
 /// Remove the remote origin. Idempotent: succeeds when the repo or the
@@ -551,12 +570,14 @@ pub fn prune_hidden_refs_on_remote(skills_dir: &Path) -> Result<usize> {
         return Ok(refs.len());
     }
 
-    let env = remote_credential_env(skills_dir);
-    let listed = run_git_env(
-        skills_dir,
-        &["ls-remote", "origin", &format!("{HIDDEN_PREFIX}*")],
-        &env,
-    )?;
+    let origin_url = raw_remote_url(skills_dir);
+    let listed = remote_contact(skills_dir, origin_url.as_deref(), |env| {
+        run_git_env(
+            skills_dir,
+            &["ls-remote", "origin", &format!("{HIDDEN_PREFIX}*")],
+            env,
+        )
+    })?;
     let refspecs: Vec<String> = listed
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
@@ -568,7 +589,9 @@ pub fn prune_hidden_refs_on_remote(skills_dir: &Path) -> Result<usize> {
     }
     let mut args: Vec<&str> = vec!["push", "origin"];
     args.extend(refspecs.iter().map(String::as_str));
-    run_git_env_checked(skills_dir, &args, &env)?;
+    remote_contact(skills_dir, origin_url.as_deref(), |env| {
+        run_git_env_checked(skills_dir, &args, env)
+    })?;
     log::info!("git prune hidden refs: removed {} remote ref(s)", refspecs.len());
     Ok(refspecs.len())
 }
@@ -618,34 +641,30 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
         return push_via_git2(skills_dir, &branch, &push_urls);
     }
 
-    let origin_env = if push_urls.lines().count() == 1 {
-        git_credentials::credential_env_for_url(&push_urls)
-    } else {
-        Vec::new()
-    };
-    let branch_env = if origin_env.is_empty() || pushes_to_origin
-        || backup_health::default_push_remote_is_origin(skills_dir, &branch)
-    {
-        origin_env.as_slice()
-    } else {
-        &[]
-    };
+    let origin_push_url = (push_urls.lines().count() == 1).then_some(push_urls.as_str());
+    let branch_push_url = origin_push_url.filter(|_| {
+        pushes_to_origin || backup_health::default_push_remote_is_origin(skills_dir, &branch)
+    });
 
     // Push branch first; if no upstream, set it. (reviewer point 3: only
     // retry with `-u` when no upstream is configured — an auth/network
     // failure with an existing upstream must surface, not re-push.)
-    let result = run_git_env(skills_dir, &["push", "--porcelain"], branch_env);
+    let result = remote_contact(skills_dir, branch_push_url, |env| {
+        run_git_env(skills_dir, &["push", "--porcelain"], env)
+    });
     let receipt = match result {
         Ok(receipt) => receipt,
         Err(original)
             if run_git(skills_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() =>
         {
             log::info!("git push: no upstream tracking, retrying with -u origin {branch}");
-            let first_push = run_git_env(
-                skills_dir,
-                &["push", "--porcelain", "-u", "origin", &branch],
-                &origin_env,
-            )?;
+            let first_push = remote_contact(skills_dir, origin_push_url, |env| {
+                run_git_env(
+                    skills_dir,
+                    &["push", "--porcelain", "-u", "origin", &branch],
+                    env,
+                )
+            })?;
             // Establishing tracking sends just this branch. Any additional
             // configured mappings from the original push still need proof.
             if !pushes_to_origin
@@ -667,11 +686,13 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
     // An identical tag is a no-op. A different object under the same name
     // must be reported as a rejection. Git applies this to every push URL.
     if !run_git(skills_dir, &["tag", "--list", "sm-v-*"])?.is_empty() {
-        run_git_env_checked(
-            skills_dir,
-            &["push", "origin", "refs/tags/sm-v-*:refs/tags/sm-v-*"],
-            &origin_env,
-        )?;
+        remote_contact(skills_dir, origin_push_url, |env| {
+            run_git_env_checked(
+                skills_dir,
+                &["push", "origin", "refs/tags/sm-v-*:refs/tags/sm-v-*"],
+                env,
+            )
+        })?;
     }
 
     log::info!("git push: done");
@@ -738,8 +759,9 @@ pub(crate) fn fetch_branch(skills_dir: &Path, branch: &str) -> Result<()> {
     if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
         git2_engine::fetch(skills_dir, Some(branch), &url)
     } else {
-        let env = remote_credential_env(skills_dir);
-        run_git_env_checked(skills_dir, &["fetch", "origin", branch], &env)
+        remote_contact(skills_dir, raw_remote_url(skills_dir).as_deref(), |env| {
+            run_git_env_checked(skills_dir, &["fetch", "origin", branch], env)
+        })
     }?;
     backup_health::after_fetch(skills_dir, branch)
 }
@@ -1127,32 +1149,33 @@ pub(crate) fn clone_into_unlocked(
     let clone_result: Result<()> = if git2_engine::applies_to(url) {
         git2_engine::clone(url, skills_dir)
     } else {
-        let env = git_credentials::credential_env_for_url(url);
-        let output = git_command()
-            .args(["-c", "init.defaultRefFormat=files", "clone"])
-            .env_remove("GIT_DEFAULT_REF_FORMAT")
-            .arg(url)
-            .arg(skills_dir)
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output();
-        match output {
-            Ok(o) if o.status.success() => Ok(()),
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                let detail = stderr.trim();
-                if detail.is_empty() {
-                    Err(anyhow::anyhow!("git clone failed with exit code {}", o.status))
-                } else {
-                    Err(anyhow::anyhow!(
-                        "git clone failed: {}",
-                        redact_urls_in_text(detail)
-                    ))
+        remote_contact(skills_dir, Some(url), |env| {
+            let output = git_command()
+                .args(["-c", "init.defaultRefFormat=files", "clone"])
+                .env_remove("GIT_DEFAULT_REF_FORMAT")
+                .arg(url)
+                .arg(skills_dir)
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output();
+            match output {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    let detail = stderr.trim();
+                    if detail.is_empty() {
+                        Err(anyhow::anyhow!("git clone failed with exit code {}", o.status))
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "git clone failed: {}",
+                            redact_urls_in_text(detail)
+                        ))
+                    }
                 }
+                Err(e) => Err(anyhow::Error::new(e).context("Failed to spawn git clone")),
             }
-            Err(e) => Err(anyhow::Error::new(e).context("Failed to spawn git clone")),
-        }
+        })
     };
 
     if let Err(e) = clone_result {

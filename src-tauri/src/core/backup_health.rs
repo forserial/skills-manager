@@ -42,7 +42,7 @@ struct Stored {
 
 // Standalone repositories do not have manager settings. Never create a
 // database as a side effect of asking Git for status.
-fn connection(dir: &Path, flags: OpenFlags) -> Result<Option<Connection>> {
+pub(super) fn connection(dir: &Path, flags: OpenFlags) -> Result<Option<Connection>> {
     let Some(path) = central_repo::backup_settings_path(dir) else {
         return Ok(None);
     };
@@ -54,7 +54,7 @@ fn connection(dir: &Path, flags: OpenFlags) -> Result<Option<Connection>> {
     Ok(Some(conn))
 }
 
-fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(super) fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
             r.get(0)
@@ -62,7 +62,7 @@ fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-fn save(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(super) fn save(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
         params![key, value],
@@ -492,16 +492,19 @@ pub(super) fn default_push_remote_is_origin(dir: &Path, branch: &str) -> bool {
 }
 
 pub(super) fn default_push_is_current(dir: &Path, branch: &str, urls: &str) -> Result<bool> {
-    let env = if urls.lines().count() == 1 && default_push_remote_is_origin(dir, branch) {
-        super::git_credentials::credential_env_for_url(urls)
-    } else {
-        Vec::new()
+    let dry_run = |env: &[(String, String)]| {
+        git_backup::run_git_env(
+            dir,
+            &["push", "--dry-run", "--porcelain", "--no-verify"],
+            env,
+        )
     };
-    let output = git_backup::run_git_env(
-        dir,
-        &["push", "--dry-run", "--porcelain", "--no-verify"],
-        &env,
-    )?;
+    // A verification probe: the same credentials as a push, left unrecorded.
+    let output = if urls.lines().count() == 1 && default_push_remote_is_origin(dir, branch) {
+        super::backup_identity::contact(None, urls, dry_run)?
+    } else {
+        dry_run(&[])?
+    };
     // A dry run can exit successfully while reporting refs it would update.
     Ok(push_included_branch(&output, branch)
         && output
@@ -554,19 +557,20 @@ fn advertised_backup_refs(
             .into_iter()
             .collect());
     }
-    let env = super::git_credentials::credential_env_for_url(url);
-    let refs = git_backup::run_git_env(
-        dir,
-        &[
-            "ls-remote",
-            "--refs",
-            "--",
-            url,
-            branch_ref,
-            "refs/tags/sm-v-*",
-        ],
-        &env,
-    )?;
+    let refs = super::backup_identity::contact(None, url, |env| {
+        git_backup::run_git_env(
+            dir,
+            &[
+                "ls-remote",
+                "--refs",
+                "--",
+                url,
+                branch_ref,
+                "refs/tags/sm-v-*",
+            ],
+            env,
+        )
+    })?;
     Ok(parse_refs(&refs))
 }
 

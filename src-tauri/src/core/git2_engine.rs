@@ -19,6 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use super::backup_identity::{self, CredentialObserver, CredentialSource};
 use super::git_credentials;
 
 static PILOT_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -49,9 +50,11 @@ pub fn applies_to(url: &str) -> bool {
         && (lower.starts_with("https://") || lower.starts_with("http://"))
 }
 
-fn callbacks_for(url: &str) -> git2::RemoteCallbacks<'static> {
+fn callbacks_for(url: &str) -> (git2::RemoteCallbacks<'static>, CredentialObserver) {
     let cred = git_credentials::https_host(url)
         .and_then(|host| git_credentials::load_credential(&host).ok().flatten());
+    let observer = CredentialObserver::default();
+    let observed = observer.clone();
     let mut callbacks = git2::RemoteCallbacks::new();
     // libgit2 re-invokes the credentials callback after a rejection; without
     // a cap that loops forever on a bad token.
@@ -62,13 +65,16 @@ fn callbacks_for(url: &str) -> git2::RemoteCallbacks<'static> {
             return Err(git2::Error::from_str("authentication attempts exhausted"));
         }
         match &cred {
-            Some(c) => git2::Cred::userpass_plaintext(&c.username, &c.password),
+            Some(c) => {
+                observed.offered(CredentialSource::StoredToken);
+                git2::Cred::userpass_plaintext(&c.username, &c.password)
+            }
             // No stored credential: try the URL's own username (if any) with
             // an empty password rather than hanging on a prompt.
             None => git2::Cred::userpass_plaintext(username_from_url.unwrap_or_default(), ""),
         }
     });
-    callbacks
+    (callbacks, observer)
 }
 
 fn proxy_options() -> git2::ProxyOptions<'static> {
@@ -84,11 +90,12 @@ fn proxy_options() -> git2::ProxyOptions<'static> {
     opts
 }
 
-fn fetch_options(url: &str) -> git2::FetchOptions<'static> {
+fn fetch_options(url: &str) -> (git2::FetchOptions<'static>, CredentialObserver) {
+    let (callbacks, observer) = callbacks_for(url);
     let mut opts = git2::FetchOptions::new();
-    opts.remote_callbacks(callbacks_for(url));
+    opts.remote_callbacks(callbacks);
     opts.proxy_options(proxy_options());
-    opts
+    (opts, observer)
 }
 
 /// Translate a libgit2 error into the marker vocabulary the frontend's git
@@ -132,9 +139,11 @@ pub fn fetch(repo_dir: &Path, branch: Option<&str>, url: &str) -> Result<()> {
         None => Vec::new(),
     };
     let refs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
-    remote
-        .fetch(&refs, Some(&mut fetch_options(url)), None)
-        .map_err(|e| normalize_err(e, "fetch"))?;
+    let (mut opts, observer) = fetch_options(url);
+    let fetched = remote
+        .fetch(&refs, Some(&mut opts), None)
+        .map_err(|e| normalize_err(e, "fetch"));
+    backup_identity::finish(Some(repo_dir), url, observer.source(), fetched)?;
     log::info!("git2 fetch: done ({})", branch.unwrap_or("configured refspecs"));
     Ok(())
 }
@@ -148,7 +157,7 @@ pub fn push_refs(repo_dir: &Path, refspecs: &[String], url: &str) -> Result<()> 
 
     let rejected: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
     let rejected_in_cb = rejected.clone();
-    let mut callbacks = callbacks_for(url);
+    let (mut callbacks, observer) = callbacks_for(url);
     callbacks.push_update_reference(move |refname, status| {
         if let Some(reason) = status {
             rejected_in_cb
@@ -163,9 +172,10 @@ pub fn push_refs(repo_dir: &Path, refspecs: &[String], url: &str) -> Result<()> 
     opts.remote_callbacks(callbacks);
     opts.proxy_options(proxy_options());
 
-    remote
+    let pushed = remote
         .push(refspecs, Some(&mut opts))
-        .map_err(|e| normalize_err(e, "push"))?;
+        .map_err(|e| normalize_err(e, "push"));
+    backup_identity::finish(Some(repo_dir), url, observer.source(), pushed)?;
 
     let rejected = rejected.lock().unwrap_or_else(|e| e.into_inner());
     if !rejected.is_empty() {
@@ -187,13 +197,16 @@ pub fn ls_remote_refs(url: &str) -> Result<Vec<String>> {
 pub(super) fn ls_remote_oids(url: &str) -> Result<Vec<(String, String)>> {
     let mut remote =
         git2::Remote::create_detached(url).context("Failed to create detached remote")?;
-    let connection = remote
+    let (callbacks, observer) = callbacks_for(url);
+    let connected = remote
         .connect_auth(
             git2::Direction::Fetch,
-            Some(callbacks_for(url)),
+            Some(callbacks),
             Some(proxy_options()),
         )
-        .map_err(|e| normalize_err(e, "ls-remote"))?;
+        .map_err(|e| normalize_err(e, "ls-remote"));
+    // No library directory here, so this probe is explained but not recorded.
+    let connection = backup_identity::finish(None, url, observer.source(), connected)?;
     let names = connection
         .list()
         .map_err(|e| normalize_err(e, "ls-remote"))?
@@ -206,10 +219,12 @@ pub(super) fn ls_remote_oids(url: &str) -> Result<Vec<(String, String)>> {
 /// Full clone (backup needs complete history — no shallow).
 pub fn clone(url: &str, dest: &Path) -> Result<()> {
     let mut builder = git2::build::RepoBuilder::new();
-    builder.fetch_options(fetch_options(url));
-    builder
+    let (opts, observer) = fetch_options(url);
+    builder.fetch_options(opts);
+    let cloned = builder
         .clone(url, dest)
-        .map_err(|e| normalize_err(e, "clone"))?;
+        .map_err(|e| normalize_err(e, "clone"));
+    backup_identity::finish(Some(dest), url, observer.source(), cloned)?;
     log::info!("git2 clone: done");
     Ok(())
 }

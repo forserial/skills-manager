@@ -30,3 +30,21 @@ describe("an operation that stopped for local-only files", () => {
     );
   });
 });
+
+// The backend's own words: src-tauri/src/core/backup_identity.rs.
+const notFoundHint =
+  'Hosts also answer "repository not found" when the account that signed in has no access to the repository.';
+
+describe("a repository the host says it cannot find", () => {
+  it("shows the explanation and the credential used, whichever source it names", () => {
+    for (const source of [
+      "the token stored in Skills Manager",
+      "the system git credential helper",
+      "an SSH key",
+      "none, the request carried no credential",
+    ]) {
+      const message = `fatal: repository 'https://github.com/o/r.git/' not found\n${notFoundHint} Credential used: ${source}.`;
+      expect(mapGitErrorMessage({ kind: "git", message }, t)).toBe(`settings.gitErrorGeneric (${message})`);
+    }
+  });
+});
