@@ -19,16 +19,22 @@
 //! (`skills set-source --local`). Until then the local copy, its source
 //! binding and its baseline are kept.
 
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
 use serde::Serialize;
 
 use super::audit_log::AuditDraft;
 use super::error::AppError;
+use super::fork_files::{self, ForkConcern};
+use super::repo_lock::RepoLock;
 use super::skill_store::{SkillRecord, SkillStore};
 use super::skill_update_merge::pending;
-use super::{git_fetcher, watched_upstreams};
+use super::{baseline, git_fetcher, watched_upstreams};
 
 pub(crate) mod absence;
-pub(crate) mod set_aside;
+pub(crate) mod generation;
 
 pub const SOURCE_GONE: &str = "source_gone";
 pub const SOURCE_UNREACHABLE: &str = "source_unreachable";
@@ -125,24 +131,49 @@ pub fn is_unreachable(message: &str) -> bool {
 /// Drop the held merge of a skill whose source is gone as part of `record`,
 /// the write that records it: the merge can never finish against that source
 /// (owner's decision, detail 3). The library copy, local edits included, and
-/// the baseline stay. The merge is set aside first and put back if `record`
-/// fails, so the update stays retryable with the person's choices intact.
-/// Call with the repo lock held. A record that names another skill, or cannot
-/// be read, is refused and kept.
+/// the baseline stay. Call with the repo lock held. A record that names
+/// another skill, or cannot be read, is refused and kept.
+///
+/// The merge moves to a fixed name beside it first, so nothing takes it for
+/// held while `record` runs, and is deleted once `record` is saved. A failed
+/// `record` puts it back, so the update stays retryable with the person's
+/// choices intact. After a hard stop in between, the next start finishes or
+/// undoes the drop by what the database says; see [`recover_at_startup`].
 pub(crate) fn drop_held_merge_unlocked(
     store: &SkillStore,
     skill: &SkillRecord,
     record: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     let held = pending::load(&skill.id).map_err(AppError::io)?.is_some();
-    let mut aside = set_aside::SetAside::default();
-    aside
-        .directory(&pending::dir_for(&skill.id).map_err(AppError::io)?)
-        .map_err(AppError::io)?;
-    record()?;
-    let dropped = held && !aside.is_empty();
-    aside.discard();
-    if dropped {
+    let dir = pending::dir_for(&skill.id).map_err(AppError::io)?;
+    let dropping = pending::dropping_dir_for(&skill.id).map_err(AppError::io)?;
+    if dropping.exists() {
+        return Err(AppError::io(format!(
+            "{} is left from a drop that did not finish; the next start finishes it",
+            dropping.display()
+        )));
+    }
+    let moved = match fs::rename(&dir, &dropping) {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(AppError::io(format!("could not set aside {}: {err}", dir.display()))),
+    };
+
+    if let Err(err) = record() {
+        if moved {
+            if let Err(undo_err) = fs::rename(&dropping, &dir) {
+                log::error!("could not put back {} (it is kept at {}): {undo_err}", dir.display(), dropping.display());
+            }
+        }
+        return Err(err);
+    }
+    if !moved {
+        return Ok(());
+    }
+    if let Err(err) = fs::remove_dir_all(&dropping) {
+        log::warn!("could not remove {}: {err}", dropping.display());
+    }
+    if held {
         store.log_audit(
             AuditDraft::new("merge")
                 .skill(skill.id.clone(), skill.name.clone())
@@ -151,6 +182,114 @@ pub(crate) fn drop_held_merge_unlocked(
         );
     }
     Ok(())
+}
+
+/// What only means something against a skill's source, as kept on disk:
+/// its held merge (also one set aside for dropping), baseline and pin. The
+/// ones present for `skill_id`. One that cannot be looked at is an error, so
+/// a change can stop before it saves anything.
+pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
+    let paths = [
+        pending::dir_for(skill_id),
+        pending::dropping_dir_for(skill_id),
+        fork_files::path_for(ForkConcern::Baseline, skill_id),
+        fork_files::path_for(ForkConcern::Pin, skill_id),
+    ];
+    let mut present = Vec::new();
+    for path in paths {
+        let path = path.map_err(AppError::io)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => present.push(path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(AppError::io(format!("cannot read {}: {err}", path.display()))),
+        }
+    }
+    Ok(present)
+}
+
+/// Remove `files`, as [`source_files`] found them, and the baseline's cached
+/// content, once the skill is saved with no source. Best effort: a skill
+/// with no source ignores what is left, and the next start removes it.
+pub(crate) fn forget_source_files_unlocked(skill_id: &str, files: &[PathBuf]) {
+    for path in files {
+        let removed = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+        match removed {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => log::warn!("could not remove {}: {err}", path.display()),
+        }
+    }
+    baseline::forget_base_content(skill_id);
+}
+
+/// Finish what a hard stop left of dropping a held merge or of keeping a
+/// skill as local (sm-2eo.4). A merge set aside for dropping goes if the
+/// database recorded the source gone or the skill local, and comes back
+/// otherwise. A skill saved with no source loses the held merge, baseline
+/// and pin it no longer has a source for. Looks first, so a library with
+/// nothing left over is not locked for it.
+pub fn recover_at_startup(store: &SkillStore) {
+    if pending::dropped_ids().is_empty() && sourceless_leftovers(store).is_empty() {
+        return;
+    }
+    let _lock = match RepoLock::acquire_foreground("finish interrupted source changes") {
+        Ok(lock) => lock,
+        Err(err) => {
+            log::warn!("startup: left interrupted source changes for the next start: {err:#}");
+            return;
+        }
+    };
+    for skill_id in pending::dropped_ids() {
+        recover_dropped_merge_unlocked(store, &skill_id);
+    }
+    for (skill_id, files) in sourceless_leftovers(store) {
+        forget_source_files_unlocked(&skill_id, &files);
+    }
+}
+
+/// Finish or undo the drop of `skill_id`'s held merge, set aside by
+/// [`drop_held_merge_unlocked`] when the process stopped. A newer merge held
+/// since is kept, and the set-aside one with it. Call with the repo lock held.
+fn recover_dropped_merge_unlocked(store: &SkillStore, skill_id: &str) {
+    let (Ok(dir), Ok(dropping)) = (pending::dir_for(skill_id), pending::dropping_dir_for(skill_id)) else {
+        return;
+    };
+    let skill = match store.get_skill_by_id(skill_id) {
+        Ok(skill) => skill,
+        Err(err) => {
+            log::warn!("kept {}: the skill could not be read: {err:#}", dropping.display());
+            return;
+        }
+    };
+    let dropped = skill
+        .as_ref()
+        .is_some_and(|skill| skill.update_status == SOURCE_GONE || has_no_source(skill));
+    let finished = if dropped {
+        fs::remove_dir_all(&dropping)
+    } else if dir.exists() {
+        log::warn!("kept {}: a newer merge is held at {}", dropping.display(), dir.display());
+        return;
+    } else {
+        fs::rename(&dropping, &dir)
+    };
+    if let Err(err) = finished {
+        log::warn!("could not finish the interrupted drop at {}: {err}", dropping.display());
+    }
+}
+
+/// Skills with no source that still have source files, with those files.
+fn sourceless_leftovers(store: &SkillStore) -> Vec<(String, Vec<PathBuf>)> {
+    let Ok(skills) = store.get_all_skills() else {
+        return Vec::new();
+    };
+    skills
+        .iter()
+        .filter(|skill| has_no_source(skill))
+        .filter_map(|skill| {
+            let files = source_files(&skill.id).ok()?;
+            (!files.is_empty()).then(|| (skill.id.clone(), files))
+        })
+        .collect()
 }
 
 /// `source`, a Git URL or source reference, as safe to show and to log: no

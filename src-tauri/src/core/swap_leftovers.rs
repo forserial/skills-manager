@@ -119,7 +119,12 @@ pub(crate) fn find_in(store: &SkillStore, root: &Path) -> Vec<Leftover> {
 
 /// Startup step, before the reindex (see the module docs). Never fails the
 /// start: what it cannot do is logged and left for `skills orphans`.
+///
+/// It also finishes a keep-local or a dropped held merge that a hard stop
+/// interrupted (sm-2eo.4), which has to happen at the same point: before
+/// anything reads a skill's held merge, baseline or pin.
 pub fn recover_at_startup(store: &SkillStore) {
+    super::source_state::recover_at_startup(store);
     recover_waiting(store, repo_lock::FOREGROUND_WAIT, SystemTime::now());
 }
 

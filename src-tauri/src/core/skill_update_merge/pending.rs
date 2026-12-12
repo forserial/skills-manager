@@ -114,6 +114,29 @@ pub fn dir_for(skill_id: &str) -> Result<PathBuf> {
     Ok(root().join(skill_id))
 }
 
+/// Name prefix of a record set aside for dropping.
+const DROPPING: &str = ".dropping-";
+
+/// Where dropping the record of `skill_id` sets it aside until the state
+/// that drops it is saved (sm-2eo.4). The name is fixed, so a start after a
+/// hard stop can find it; see `source_state::recover_at_startup`.
+pub fn dropping_dir_for(skill_id: &str) -> Result<PathBuf> {
+    dir_for(skill_id)?;
+    Ok(root().join(format!("{DROPPING}{skill_id}")))
+}
+
+/// The skills whose record a drop set aside and left there.
+pub fn dropped_ids() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root()) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.strip_prefix(DROPPING).map(str::to_string))
+        .filter(|skill_id| dir_for(skill_id).is_ok())
+        .collect()
+}
+
 fn key_for(path: &str) -> String {
     hex::encode(&Sha256::digest(path.as_bytes())[..8])
 }

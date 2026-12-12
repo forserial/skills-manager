@@ -1296,7 +1296,7 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
                 source.as_deref(),
             )?
             .into_iter()
-            .filter(|skill| !pinned || pinning::holds(&skill.id))
+            .filter(|skill| !pinned || pinning::holds_for(&skill.id, &skill.source_type))
             .collect();
             print_json(&list_with_local_changes(store, summaries, modified)?, json)
         }
@@ -1791,9 +1791,13 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
     Ok(SkillStatusReport {
         skill: summary,
         agents,
-        baseline: app_lib::core::baseline::summary_for(&skill.id),
+        // Only a git or skills.sh skill has a baseline or a pin; a file left
+        // beside any other skill is not its own (sm-2eo.4).
+        baseline: matches!(skill.source_type.as_str(), "git" | "skillssh")
+            .then(|| app_lib::core::baseline::summary_for(&skill.id))
+            .flatten(),
         local_changes: local_changes_report(store, &skill),
-        pin: pinning::active(&skill.id),
+        pin: pinning::active_for(&skill.id, &skill.source_type),
     })
 }
 
@@ -3048,7 +3052,7 @@ fn run_check(
     // Watched upstreams are checked for every skill, whatever its source type.
     for report in &mut reports {
         report.watched = watched_check(&report.skill_id, proxy_url.as_deref());
-        report.pinned = pinning::holds(&report.skill_id); // sm-69q.5
+        report.pinned = pinning::holds_for(&report.skill_id, &report.source_type); // sm-69q.5
     }
 
     Ok(reports)

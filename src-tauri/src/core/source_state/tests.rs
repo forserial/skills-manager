@@ -517,7 +517,7 @@ fn refuse_skill_updates(condition: &str) -> rusqlite::Connection {
     db
 }
 
-/// Everything keeping a skill as local changes, to see it was all put back:
+/// Everything keeping a skill as local changes, to see none of it changed:
 /// the row's source fields and status, the baseline, the pin and the merge.
 type SourceBoundState = (Vec<Option<String>>, Option<baseline::Baseline>, Option<serde_json::Value>, Option<String>);
 
@@ -541,11 +541,14 @@ fn source_bound_state(store: &SkillStore, id: &str) -> SourceBoundState {
     )
 }
 
-/// Round 2, A2: the held merge, baseline and pin go only once the change is
-/// saved. A database or metadata write that fails puts every one of them
-/// back, the row included, and the skill can be kept as local afterwards.
+/// Rounds 2 and 3, A2: the held merge, baseline and pin go only once the
+/// skill is saved as local, and are not touched before. Stopped at the
+/// database write (here the database refuses it, as a hard stop there would
+/// leave it), the git skill keeps all three, and the next start leaves them
+/// alone. A failed metadata write undoes the row, and the skill can be kept
+/// as local afterwards.
 #[test]
-fn keeping_as_local_puts_everything_back_when_it_cannot_be_saved() {
+fn keeping_as_local_leaves_everything_in_place_until_it_is_saved() {
     let repo = test_repo();
     installed_from(&repo.store, "a", &closed_port_url());
     repo.store
@@ -555,12 +558,23 @@ fn keeping_as_local_puts_everything_back_when_it_cannot_be_saved() {
     hold_merge("a");
     let before = source_bound_state(&repo.store, "a");
     assert!(before.1.is_some() && before.2.is_some() && before.3.is_some());
+    // A second link to the pin file reaches it only while the file was never
+    // removed and written back.
+    let pin_link = repo._tmp.path().join("pin-link.json");
+    fs::hard_link(fork_files::path_for(ForkConcern::Pin, "a").unwrap(), &pin_link).unwrap();
 
     let refusal = refuse_skill_updates("NEW.source_type = 'local'");
     assert!(cmd::keep_skill_as_local_internal(&repo.store, "a", false).is_err());
     refusal.execute_batch("DROP TRIGGER refuse;").unwrap();
-    assert_eq!(source_bound_state(&repo.store, "a"), before, "a refused database write");
+    let reopened = SkillStore::new(&central_repo::base_dir().join("test.db")).unwrap();
+    crate::core::swap_leftovers::recover_at_startup(&reopened);
+    assert_eq!(source_bound_state(&reopened, "a"), before, "a refused database write");
     assert!(pending::dir_for("a").unwrap().join("versions").is_dir());
+    let mut through_link = pinning::load("a").unwrap().unwrap();
+    through_link.note = Some("written through the link".to_string());
+    fs::write(&pin_link, serde_json::to_vec(&through_link).unwrap()).unwrap();
+    assert_eq!(pinning::load("a").unwrap(), Some(through_link));
+    let before = source_bound_state(&repo.store, "a");
 
     // The metadata write comes after the database took the change.
     let blocker = sync_metadata::metadata_dir().join("scenarios");
@@ -580,6 +594,73 @@ fn keeping_as_local_puts_everything_back_when_it_cannot_be_saved() {
         .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
         .unwrap_or_default();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// Round 3, A2: a keep-local stopped by a hard stop after the skill was saved
+/// as local, before its source files went. The skill already reads as a
+/// local skill: unpinned, with no held merge and nothing to update. The next
+/// start, with the database opened again, removes the files.
+#[test]
+fn a_keep_local_stopped_after_its_save_reads_as_local_and_the_next_start_finishes_it() {
+    let repo = test_repo();
+    installed_from(&repo.store, "a", &closed_port_url());
+    pinning::pin(&repo.store, "a", Some("reviewed")).unwrap();
+    hold_merge("a");
+    // What keeping it as local saved before the stop.
+    repo.store
+        .update_skill_after_reinstall(
+            "a", "a", None, "local", None, None, None, None, None, None, None, "local_only",
+        )
+        .unwrap();
+    sync_metadata::write_all_from_db(&repo.store).unwrap();
+    assert_eq!(source_files("a").unwrap().len(), 3, "the held merge, baseline and pin are left");
+
+    let skill = stored(&repo.store, "a");
+    assert!(cmd::managed_skill_by_id(&repo.store, "a").unwrap().pin.is_none());
+    assert!(!pinning::holds_for("a", &skill.source_type));
+    assert!(!crate::core::skill_update_merge::status(&skill).unwrap().pending);
+    assert!(crate::core::skill_update_merge::require_pending(&skill).is_err());
+    let batch = cmd::batch_update_skills_internal(&repo.store, vec!["a".to_string()]).unwrap();
+    assert!(batch.pinned.is_empty() && batch.failed.is_empty(), "{batch:?}");
+    assert_eq!(batch.unchanged, 1);
+
+    let reopened = SkillStore::new(&central_repo::base_dir().join("test.db")).unwrap();
+    crate::core::swap_leftovers::recover_at_startup(&reopened);
+    assert!(source_files("a").unwrap().is_empty());
+    assert_eq!(stored(&reopened, "a").update_status, "local_only");
+}
+
+/// Round 3, A2: a gone answer sets the held merge aside under a fixed name
+/// until `source_gone` is saved. After a hard stop, the next start puts it
+/// back if the database never recorded the source gone, and finishes the
+/// drop if it did. A merge still set aside stops a new drop meanwhile.
+#[test]
+fn a_held_merge_left_set_aside_by_a_hard_stop_follows_what_was_saved() {
+    let repo = test_repo();
+    installed_from(&repo.store, "a", &closed_port_url());
+    hold_merge("a");
+    let held = pending::fingerprint("a").unwrap();
+    let dir = pending::dir_for("a").unwrap();
+    let dropping = pending::dropping_dir_for("a").unwrap();
+    let record_gone = || {
+        repo.store
+            .update_skill_check_state("a", Some(REVISION), SOURCE_GONE, None)
+            .map_err(AppError::db)
+    };
+
+    // Stopped before `source_gone` was saved.
+    fs::rename(&dir, &dropping).unwrap();
+    assert!(drop_held_merge_unlocked(&repo.store, &stored(&repo.store, "a"), record_gone).is_err());
+    assert_eq!(stored(&repo.store, "a").update_status, "up_to_date");
+    crate::core::swap_leftovers::recover_at_startup(&repo.store);
+    assert_eq!(pending::fingerprint("a").unwrap(), held);
+    assert!(!dropping.exists());
+
+    // Stopped after it was saved.
+    fs::rename(&dir, &dropping).unwrap();
+    record_gone().unwrap();
+    crate::core::swap_leftovers::recover_at_startup(&repo.store);
+    assert!(!dir.exists() && !dropping.exists());
 }
 
 /// Round 2, A2: a keep-local that saved the row and stopped before cleaning

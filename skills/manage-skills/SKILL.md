@@ -252,9 +252,9 @@ Git tree proves `source_gone`. A skill moved anywhere in it (at any depth), a
 found by its skills.sh id, a stored subpath that is not a plain relative path,
 or a walk that could not finish all stay an ordinary, retryable `failed`. A
 host's "not found" is `source_unreachable`. An update that started before
-something else took the skill over (`set-source`, `--local`, a newer update
-that installed another revision, or a newer held merge) records nothing and
-changes no file (`failed`). A
+something else took the skill over (`set-source`, `--local`, a newer held
+merge, or a newer update that recorded any answer, even at the same revision)
+records nothing and changes no file (`failed`). A
 pinned skill whose source is gone reports `outcome: "pinned"` with
 `update_status: "source_gone"`. For a gone skill, `suggested_sources` lists the
 watched upstreams (`skills watch`) it could be pointed at: `skills set-source
@@ -632,10 +632,13 @@ and no file in the library copy changes. `--local` cannot be combined with
 fragment) and `previous_update_status`, so the old source can be restored with
 `skills set-source --git-url` later.
 
-If the change cannot be saved, the held merge, baseline and pin are put back
-and the skill stays the git skill it was; run the command again. Run on a skill
-an earlier `--local` already made local, it finishes any cleanup that run left
-and reports `previous_source_type: "local"`, instead of refusing. A skill kept
+The held merge, baseline and pin are removed only after the skill is saved as
+local. If the change cannot be saved, they were never touched and the skill
+stays the git skill it was; run the command again. If the process is killed
+after the save, the skill already reads as local (unpinned, no held merge),
+and the next start removes the files left behind. Run on a skill an earlier
+`--local` already made local, it finishes any cleanup that run left and
+reports `previous_source_type: "local"`, instead of refusing. A skill kept
 as local has no source folder: `check` and `update` pass it over
 (`skipped: true`, `update_status: "local_only"`), and a device that syncs the
 library takes it as local too, without the old URL.

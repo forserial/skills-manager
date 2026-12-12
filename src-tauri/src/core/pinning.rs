@@ -73,6 +73,21 @@ pub fn holds(skill_id: &str) -> bool {
     active(skill_id).is_some()
 }
 
+/// [`active`] for a skill of `source_type`. Only a git or skills.sh skill
+/// can be pinned, so a pin file beside any other skill holds nothing: one a
+/// keep-local stopped by a hard stop left behind, say (sm-2eo.4).
+pub fn active_for(skill_id: &str, source_type: &str) -> Option<PinState> {
+    if !matches!(source_type, "git" | "skillssh") {
+        return None;
+    }
+    active(skill_id)
+}
+
+/// [`holds`] for a skill of `source_type`; see [`active_for`].
+pub fn holds_for(skill_id: &str, source_type: &str) -> bool {
+    active_for(skill_id, source_type).is_some()
+}
+
 /// Called first thing by `update_git_skill_internal`: a pinned skill is never
 /// updated, whoever asks.
 pub fn refuse_update_if_pinned(skill: &SkillRecord) -> Result<(), AppError> {
