@@ -1390,6 +1390,221 @@ fn a_first_push_tracks_the_branch_its_mapping_published() {
     }
 }
 
+/// Whether `key` is set in `dir`'s git config.
+fn config_set(dir: &Path, key: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["config", "--get", key])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[test]
+fn a_branch_tracking_two_branches_is_refused_unsent_as_git_refuses_it() {
+    with_library(|dir| {
+        let log = watched_origin(dir, "shared.git");
+        let remote = dir.parent().unwrap().join("shared.git");
+        let main = git(&remote, &["rev-parse", "refs/heads/main"]);
+        feature_tracking_main(dir);
+        // The second is the branch's own name, which alone would be pushed.
+        git(
+            dir,
+            &[
+                "config",
+                "--add",
+                "branch.feature.merge",
+                "refs/heads/feature",
+            ],
+        );
+
+        for mode in ["upstream", "simple"] {
+            git(dir, &["config", "push.default", mode]);
+            let error = format!("{:#}", git_backup::push(dir).unwrap_err());
+            assert!(error.contains("tracks 2 branches"), "{mode}: {error}");
+            let plain = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["push", "--dry-run", "--no-verify"])
+                .output()
+                .unwrap();
+            let refusal = String::from_utf8_lossy(&plain.stderr);
+            assert!(
+                refusal.contains("multiple upstream branches"),
+                "{mode}: {refusal}"
+            );
+            assert!(!backup_health::default_push_is_current(dir, "feature").unwrap());
+        }
+        assert_eq!(read(&log), "", "the remote was reached");
+        assert!(remote_contacts(dir).unwrap().is_empty());
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), main);
+        assert_eq!(
+            git(&remote, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main"
+        );
+    });
+}
+
+#[test]
+fn a_failed_push_never_tracks_through_a_tracking_ref_already_at_head() {
+    for failure in ["refused", "unreachable"] {
+        with_library(|dir| {
+            let base = dir.parent().unwrap();
+            git(base, &["init", "-q", "--bare", "-b", "main", "seen.git"]);
+            let remote = base.join("seen.git");
+            git(dir, &["remote", "add", "origin", &file_url(&remote)]);
+            git(
+                dir,
+                &[
+                    "-c",
+                    "push.autoSetupRemote=false",
+                    "push",
+                    "-q",
+                    "origin",
+                    "main",
+                ],
+            );
+            git(dir, &["fetch", "-q", "origin"]);
+            git(dir, &["config", "push.default", "simple"]);
+            // The fetched copy of main is still at HEAD; the remote's is gone.
+            git(&remote, &["update-ref", "-d", "refs/heads/main"]);
+            assert_eq!(
+                git(dir, &["rev-parse", "refs/remotes/origin/main"]),
+                git(dir, &["rev-parse", "HEAD"])
+            );
+            assert!(!config_set(dir, "branch.main.merge"));
+            if failure == "refused" {
+                let hook = remote.join("hooks/pre-receive");
+                fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            } else {
+                git(
+                    dir,
+                    &[
+                        "remote",
+                        "set-url",
+                        "origin",
+                        &file_url(&base.join("gone.git")),
+                    ],
+                );
+            }
+
+            git_backup::push(dir).unwrap_err();
+            for key in ["branch.main.remote", "branch.main.merge"] {
+                assert!(!config_set(dir, key), "{failure}: {key} was set");
+            }
+        });
+    }
+}
+
+/// An `http.<url>.*` setting applies to every spelling of a URL git counts
+/// as the same: escapes of letters, digits and `-._~` read as the
+/// characters, other escapes in either case, a space as `%20`, dot segments
+/// resolved and leading zeros of a port dropped. An escaped `/` is no
+/// segment boundary and an escaped delimiter is not the delimiter.
+#[test]
+fn a_header_scoped_to_another_spelling_of_the_url_counts_as_git_counts_it() {
+    let cases = [
+        (
+            "https://h.example/team/My Project",
+            "https://h.example/team/My%20Project/_git/r",
+            true,
+        ),
+        (
+            "https://h.example/team/My%20Project",
+            "https://h.example/team/My Project/_git/r",
+            true,
+        ),
+        (
+            "https://h.example/~owner/",
+            "https://h.example/%7Eowner/r.git",
+            true,
+        ),
+        (
+            "https://h.example/%7eowner",
+            "https://h.example/~owner/r.git",
+            true,
+        ),
+        (
+            "https://h.example/team%2fsub",
+            "https://h.example/team%2Fsub/r.git",
+            true,
+        ),
+        (
+            "https://h.example/team%2Fsub",
+            "https://h.example/team/sub/r.git",
+            false,
+        ),
+        (
+            "https://h.example/team/sub",
+            "https://h.example/team%2Fsub/r.git",
+            false,
+        ),
+        (
+            "https://h.example/T%65am",
+            "https://h.example/Team/r.git",
+            true,
+        ),
+        (
+            "https://h.example/team/./r.git",
+            "https://h.example/team/r.git",
+            true,
+        ),
+        (
+            "https://h.example/x/../team",
+            "https://h.example/team/r.git",
+            true,
+        ),
+        (
+            "https://al%69ce@h.example/",
+            "https://alice@h.example/r.git",
+            true,
+        ),
+        (
+            "https://h.example:0443/team",
+            "https://h.example/team/r.git",
+            true,
+        ),
+        (
+            "https://h.example/a%21b",
+            "https://h.example/a!b/r.git",
+            false,
+        ),
+        (
+            "https://h.example/te%zz",
+            "https://h.example/team/r.git",
+            false,
+        ),
+    ];
+    for (scope, target, sent) in cases {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        let setting = format!("http.{scope}.extraHeader");
+        git(
+            repo.path(),
+            &["config", "--add", &setting, "Authorization: Bearer x"],
+        );
+        assert_eq!(
+            authorization_header_configured(Some(repo.path()), target),
+            sent,
+            "{scope} for {target}"
+        );
+        let by_git = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["config", "--get-urlmatch", "http.extraheader", target])
+            .output()
+            .unwrap();
+        assert_eq!(by_git.status.success(), sent, "git: {scope} for {target}");
+    }
+}
+
 /// The `Authorization` header git sends to a URL is the one its own
 /// `http.<url>.*` matching picks: other hosts', paths' and schemes' headers
 /// are not sent, and an empty value clears those gathered before it.
@@ -1676,7 +1891,14 @@ const HELPER_PASSWORD: &str = "sm-helper-pass-91c2";
 /// The account on a second host that only receives pushes.
 const PUSH_LOGIN: &str = "sm-push-login";
 const PUSH_TOKEN: &str = "sm-push-token-5b81";
-const CREDENTIALS: [&str; 7] = [
+/// The account the user's own `http.<url>.extraHeader` signs in as.
+const HEADER_LOGIN: &str = "sm-header-login";
+const HEADER_TOKEN: &str = "sm-header-token-3e6d";
+/// Repositories whose URLs git sends with escapes, `%20` and `%7E`, that the
+/// user's header settings spell as a space and a `~`.
+const SPACED_REPO: &str = "My%20Project.git";
+const TILDE_REPO: &str = "%7Eowner.git";
+const CREDENTIALS: [&str; 9] = [
     APP_LOGIN,
     APP_TOKEN,
     STALE_TOKEN,
@@ -1684,7 +1906,28 @@ const CREDENTIALS: [&str; 7] = [
     HELPER_PASSWORD,
     PUSH_LOGIN,
     PUSH_TOKEN,
+    HEADER_LOGIN,
+    HEADER_TOKEN,
 ];
+
+/// `text` in standard base64, as a Basic `Authorization` header carries it.
+fn base64(text: &str) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::new();
+    for chunk in text.as_bytes().chunks(3) {
+        let bits = chunk.iter().enumerate().fold(0u32, |bits, (at, byte)| {
+            bits | u32::from(*byte) << (16 - 8 * at)
+        });
+        for at in 0..4 {
+            encoded.push(if at <= chunk.len() {
+                char::from(ALPHABET[(bits >> (18 - 6 * at)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    encoded
+}
 
 /// A path a git-run shell script can write to on every platform.
 fn shell_path(path: &Path) -> String {
@@ -1921,6 +2164,8 @@ fn http_probe() {
         "mapped-origin.git",
         "mapped-a.git",
         "mapped-b.git",
+        SPACED_REPO,
+        TILDE_REPO,
     ] {
         git(&served, &["init", "-q", "--bare", "-b", "main", repo]);
     }
@@ -1937,7 +2182,11 @@ fn http_probe() {
     git(&served_b, &["init", "-q", "--bare", "-b", "main", "pushed.git"]);
     let server = HttpAuthServer::start(
         &served,
-        &[(APP_LOGIN, APP_TOKEN), (HELPER_LOGIN, HELPER_PASSWORD)],
+        &[
+            (APP_LOGIN, APP_TOKEN),
+            (HELPER_LOGIN, HELPER_PASSWORD),
+            (HEADER_LOGIN, HEADER_TOKEN),
+        ],
     );
     let host = server.host();
     let gitconfig = root.join("gitconfig");
@@ -2079,6 +2328,47 @@ fn http_probe() {
         .plain()
         .contains("\nLast contact credential: credential_helper (failed, "));
     backups.push(hidden);
+
+    // The user's own Authorization header, scoped to the repository with a
+    // space or a "~" where git sends "%20" or "%7E", is still the one git
+    // sends: an accepted push and a 404 both name no helper, and none ran.
+    git_credentials::set_test_credential(&host, None);
+    server.refuse(HEADER_LOGIN, TILDE_REPO, 404);
+    let header = base64(&format!("{HEADER_LOGIN}:{HEADER_TOKEN}"));
+    let mut scoped = gitconfig_before.clone();
+    for spelled in ["My Project.git", "~owner.git"] {
+        scoped.extend_from_slice(
+            format!(
+                "[http \"http://{host}/{spelled}\"]\n\textraHeader = Authorization: Basic {header}\n"
+            )
+            .as_bytes(),
+        );
+    }
+    fs::write(&gitconfig, scoped).unwrap();
+    let helper_calls = read(&helper_log);
+    let spaced = Backup::to(&root, "header-spaced", &server.url(SPACED_REPO));
+    let tilde = Backup::to(&root, "header-tilde", &server.url(TILDE_REPO));
+    fs::write(&gitconfig, &gitconfig_before).unwrap();
+    assert_eq!(read(&helper_log), helper_calls, "a helper was asked");
+    spaced.pushed.as_ref().unwrap();
+    let contact = spaced.contact();
+    assert_eq!(
+        (contact.credential_source, contact.succeeded),
+        (Source::None, true)
+    );
+    let error = format!("{:#}", tilde.pushed.as_ref().unwrap_err());
+    assert!(error.contains(NOT_FOUND_HINT), "{error}");
+    assert!(
+        error.ends_with("Credential used: none seen answering."),
+        "{error}"
+    );
+    let contact = tilde.contact();
+    assert_eq!(
+        (contact.credential_source, contact.succeeded),
+        (Source::None, false)
+    );
+    backups.push(spaced);
+    backups.push(tilde);
 
     // A stored token the host refuses gives way to the helpers, as in libgit2.
     server.forget_logins();

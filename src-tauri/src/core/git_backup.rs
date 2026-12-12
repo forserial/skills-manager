@@ -956,14 +956,37 @@ impl BranchTarget {
             });
         }
 
-        // The branch it tracks counts only at the remote it tracks it on.
-        let upstream = get(&format!("branch.{branch}.merge"))
-            .filter(|_| tracked_remote.as_deref() == Some(remote.as_str()));
+        // The branches it tracks count only at the remote it tracks them on,
+        // and git pushes to one only when it is the only one.
+        let upstream = || -> Result<Option<String>> {
+            if tracked_remote.as_deref() != Some(remote.as_str()) {
+                return Ok(None);
+            }
+            let merges = run_git(
+                dir,
+                &["config", "--get-all", &format!("branch.{branch}.merge")],
+            )
+            .unwrap_or_default();
+            match merges
+                .lines()
+                .filter(|merge| !merge.is_empty())
+                .collect::<Vec<_>>()[..]
+            {
+                [] => Ok(None),
+                [merge] => Ok(Some(merge.to_string())),
+                ref merges => Err(refused(format!(
+                    "branch {branch} tracks {} branches at {remote}, and git pushes a branch \
+                     that tracks more than one only where remote.{remote}.push maps it. Keep \
+                     one branch.{branch}.merge, or map the branch.",
+                    merges.len()
+                ))),
+            }
+        };
         // Git reads these values case-sensitively and stops at any other.
         let push_default = get("push.default").unwrap_or_else(|| "simple".to_string());
         let destination = match push_default.as_str() {
             "current" => branch_ref.clone(),
-            "simple" => match upstream {
+            "simple" => match upstream()? {
                 // Git's safety rule: a branch tracked under another name is
                 // not updated by a plain push.
                 Some(merge) if merge != branch_ref => {
@@ -977,7 +1000,7 @@ impl BranchTarget {
                 // Untracked yet, or pushed elsewhere than it is fetched from.
                 _ => branch_ref.clone(),
             },
-            "upstream" | "tracking" => match upstream {
+            "upstream" | "tracking" => match upstream()? {
                 Some(merge) => merge,
                 // Git's own first push under push.autoSetupRemote, which it
                 // allows only to the remote a branch would track: origin.
@@ -1118,6 +1141,9 @@ fn push_branch_to_endpoints(
         );
     }
     let pushed = run_git(skills_dir, &["rev-parse", "HEAD"]).ok();
+    // A push that fails part way shows what it delivered only by moving the
+    // remote's tracking ref, so where that stood before is noted first.
+    let tracked_before = tracking_tip(skills_dir, target);
     let (options, refspecs) = target.push_args();
     let options: Vec<&str> = options.iter().map(String::as_str).collect();
     let refspecs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
@@ -1134,22 +1160,32 @@ fn push_branch_to_endpoints(
         backup_health::after_branch_push(skills_dir, url, branch);
         Ok(())
     });
-    let confirmed = sent
-        .is_ok()
-        .then(|| confirmed_destination(target, &receipts))
-        .flatten();
-    track_pushed_branch(
-        skills_dir,
-        branch,
-        target,
-        pushed.as_deref(),
-        confirmed.as_deref(),
-    );
+    // Only what this push delivered counts: the branch the endpoints that
+    // took it confirmed, else the one whose tracking ref it moved to the
+    // pushed commit. A tracking ref already there proves nothing.
+    let delivered = confirmed_destination(target, &receipts).or_else(|| {
+        let moved = pushed.is_some()
+            && tracked_before != pushed
+            && tracking_tip(skills_dir, target) == pushed;
+        moved.then(|| target.destination.clone()).flatten()
+    });
+    track_pushed_branch(skills_dir, branch, &target.remote, delivered.as_deref());
     sent
 }
 
-/// The one branch every endpoint's receipt shows the current branch
-/// reaching, the expected one first when there are several.
+/// The commit at `target`'s remote-tracking ref of the branch the current
+/// one is expected to update, if there is one.
+fn tracking_tip(dir: &Path, target: &BranchTarget) -> Option<String> {
+    let destination = target.destination.as_deref()?;
+    let name = destination
+        .strip_prefix("refs/heads/")
+        .unwrap_or(destination);
+    let tracking = format!("refs/remotes/{}/{name}", target.remote);
+    run_git(dir, &["rev-parse", "--verify", "--quiet", &tracking]).ok()
+}
+
+/// The one branch every receipt shows the current branch reaching, the
+/// expected one first when there are several. `None` without a receipt.
 fn confirmed_destination(target: &BranchTarget, receipts: &[Vec<String>]) -> Option<String> {
     let (first, others) = receipts.split_first()?;
     let everywhere: Vec<&String> = first
@@ -1163,42 +1199,17 @@ fn confirmed_destination(target: &BranchTarget, receipts: &[Vec<String>]) -> Opt
     }
 }
 
-/// Have `branch` track where it was just pushed when it tracks nothing yet:
-/// the branch every endpoint's receipt confirmed, or, when one refused,
-/// where the mapping sends it once the push moved the remote's tracking ref
-/// there to the pushed commit. Never through the endpoint's remote, which is
-/// not kept.
-fn track_pushed_branch(
-    dir: &Path,
-    branch: &str,
-    target: &BranchTarget,
-    pushed: Option<&str>,
-    confirmed: Option<&str>,
-) {
+/// Have `branch` track `destination` at `remote` when it tracks nothing
+/// yet, as `git push -u` would. Never through the endpoint's remote, which
+/// is not kept.
+fn track_pushed_branch(dir: &Path, branch: &str, remote: &str, destination: Option<&str>) {
+    let Some(destination) = destination else {
+        return;
+    };
     if run_git(dir, &["config", "--get", &format!("branch.{branch}.merge")]).is_ok() {
         return;
     }
-    let destination = match confirmed {
-        Some(destination) => destination,
-        None => {
-            let Some(destination) = target.destination.as_deref() else {
-                return;
-            };
-            let name = destination
-                .strip_prefix("refs/heads/")
-                .unwrap_or(destination);
-            let tracking = format!("refs/remotes/{}/{name}", target.remote);
-            let tracked = run_git(dir, &["rev-parse", "--verify", "--quiet", &tracking]).ok();
-            if tracked.is_none() || tracked.as_deref() != pushed {
-                return;
-            }
-            destination
-        }
-    };
-    let _ = run_git(
-        dir,
-        &["config", &format!("branch.{branch}.remote"), &target.remote],
-    );
+    let _ = run_git(dir, &["config", &format!("branch.{branch}.remote"), remote]);
     let _ = run_git(
         dir,
         &["config", &format!("branch.{branch}.merge"), destination],
@@ -3653,19 +3664,35 @@ mod tests {
                 .ok()
                 .map(|target| target.destination.into_iter().collect::<Vec<_>>())
         };
-        for push_remote in [None, Some("mirror")] {
-            if let Some(remote) = push_remote {
-                git_ok(&work, &["config", "branch.feature.pushRemote", remote]);
-            }
-            for mode in [
-                "simple", "current", "upstream", "tracking", "nothing", "Current",
-            ] {
-                git_ok(&work, &["config", "push.default", mode]);
-                assert_eq!(
-                    ours("feature"),
-                    by_git("feature"),
-                    "{mode} to {push_remote:?}"
+        // Tracking one branch, then two: git pushes to an upstream only when
+        // it is the only one, even when the second is the branch's namesake.
+        for merges in [1, 2] {
+            if merges == 2 {
+                git_ok(&work, &["config", "--unset", "branch.feature.pushRemote"]);
+                git_ok(
+                    &work,
+                    &[
+                        "config",
+                        "--add",
+                        "branch.feature.merge",
+                        "refs/heads/feature",
+                    ],
                 );
+            }
+            for push_remote in [None, Some("mirror")] {
+                if let Some(remote) = push_remote {
+                    git_ok(&work, &["config", "branch.feature.pushRemote", remote]);
+                }
+                for mode in [
+                    "simple", "current", "upstream", "tracking", "nothing", "Current",
+                ] {
+                    git_ok(&work, &["config", "push.default", mode]);
+                    assert_eq!(
+                        ours("feature"),
+                        by_git("feature"),
+                        "{mode} to {push_remote:?}, tracking {merges}"
+                    );
+                }
             }
         }
         git_ok(&work, &["config", "push.default", "matching"]);

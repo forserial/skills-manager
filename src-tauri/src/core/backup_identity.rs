@@ -772,8 +772,10 @@ fn extra_headers_for(target: &UrlParts, settings: &[(String, String)]) -> Vec<St
 }
 
 /// An HTTP URL as git compares it with the URL of an `http.<url>.*`
-/// setting: scheme and host in lower case, a default port dropped and an
-/// empty path read as `/`.
+/// setting, spelled as git's `url_normalize` spells it: scheme and host in
+/// lower case, a default port and leading zeros dropped, escapes in the user
+/// name and path normalized, dot segments resolved and an empty path read
+/// as `/`.
 struct UrlParts {
     scheme: String,
     user: Option<String>,
@@ -792,15 +794,17 @@ struct UrlMatch {
 }
 
 impl UrlParts {
+    /// `None` where git finds the URL invalid, so that no setting scoped by
+    /// URL can match it.
     fn of(url: &str) -> Option<Self> {
         let (scheme, rest) = url.trim().split_once("://")?;
         let scheme = scheme.to_ascii_lowercase();
         let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
         let path = path.split(['?', '#']).next().unwrap_or_default();
-        let (user, host_port) = match authority.rsplit_once('@') {
+        let (user, host_port) = match authority.split_once('@') {
             Some((user, host_port)) => {
                 let name = user.split_once(':').map_or(user, |(name, _)| name);
-                (Some(name.to_string()), host_port)
+                (Some(normalized_escapes(name)?), host_port)
             }
             None => (None, authority),
         };
@@ -808,17 +812,25 @@ impl UrlParts {
             Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => (host, port),
             _ => (host_port, ""),
         };
-        let default_port = match scheme.as_str() {
-            "http" => "80",
-            "https" => "443",
-            _ => "",
+        // Git allows no escapes in a host name; `*` is a setting's wildcard.
+        let host_byte = |byte: u8| byte.is_ascii_alphanumeric() || b".-_[:]*".contains(&byte);
+        if !host.bytes().all(host_byte) {
+            return None;
+        }
+        let port = match (scheme.as_str(), port.trim_start_matches('0')) {
+            _ if port.is_empty() => None,
+            ("http", "80") | ("https", "443") => None,
+            (_, digits) if digits.parse::<u16>().is_ok_and(|number| number > 0) => {
+                Some(digits.to_string())
+            }
+            _ => return None,
         };
         Some(Self {
             scheme,
             user,
             host: host.to_ascii_lowercase(),
-            port: (!port.is_empty() && port != default_port).then(|| port.to_string()),
-            path: if path.is_empty() { "/" } else { path }.to_string(),
+            port,
+            path: normalized_path(path)?,
         })
     }
 
@@ -861,6 +873,59 @@ impl UrlParts {
             user_matched,
         })
     }
+}
+
+/// A URL path as git's `url_normalize` spells it: each segment's escapes
+/// normalized, `.` segments dropped and each `..` taking the segment before
+/// it. `None` for a `..` with nothing before it or a malformed escape.
+fn normalized_path(path: &str) -> Option<String> {
+    let mut segments = Vec::new();
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        match normalized_escapes(segment)?.as_str() {
+            "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            segment => segments.push(segment.to_string()),
+        }
+    }
+    Some(format!("/{}", segments.join("/")))
+}
+
+/// Part of a URL as git's `url_normalize` spells it. Each `%XX` is read as
+/// its byte. Letters, digits, `-._~` and delimiters that came unescaped are
+/// then written as they are. Everything else, including spaces, other
+/// non-ASCII bytes and delimiters that came escaped, is written as `%XX` in
+/// upper case. `None` for a `%` without two hex digits after it.
+fn normalized_escapes(part: &str) -> Option<String> {
+    const UNSAFE: &[u8] = b" <>\"%{}|\\^`";
+    const DELIMITERS: &[u8] = b":/?#[]@!$&'()*+,;=";
+    let bytes = part.as_bytes();
+    let mut normalized = String::with_capacity(part.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = bytes[at] == b'%';
+        let byte = if escaped {
+            let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+            if !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+                return None;
+            }
+            at += 3;
+            u8::from_str_radix(hex, 16).ok()?
+        } else {
+            at += 1;
+            bytes[at - 1]
+        };
+        let literal = (0x20..0x7F).contains(&byte)
+            && !UNSAFE.contains(&byte)
+            && !(escaped && DELIMITERS.contains(&byte));
+        if literal {
+            normalized.push(char::from(byte));
+        } else {
+            normalized.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    Some(normalized)
 }
 
 /// The git settings whose names match `pattern`, as a network command in
