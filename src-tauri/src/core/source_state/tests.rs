@@ -482,8 +482,253 @@ fn keeping_a_gone_skill_as_local_keeps_it_in_place_and_forgets_its_source() {
     sync_metadata::reindex_from_metadata(&repo.store).unwrap();
     assert_eq!(stored(&repo.store, "a").source_type, "local");
 
-    let err = cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap_err();
+    // Asked again, it has nothing left to do and says so (round 2, A2).
+    let again = cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
+    assert_eq!(again.previous_source_type, "local");
+    assert_eq!(stored(&repo.store, "a").update_status, "local_only");
+}
+
+/// A held merge for `id`, as an update held over conflicts leaves it.
+fn hold_merge(id: &str) {
+    let held = pending::dir_for(id).unwrap();
+    fs::create_dir_all(held.join("versions")).unwrap();
+    let record = pending::PendingMerge {
+        skill_id: id.to_string(),
+        skill_name: id.to_string(),
+        target_revision: "2".repeat(40),
+        baseline_revision: REVISION.to_string(),
+        created_at: 1,
+        updated_at: 1,
+        merged: Vec::new(),
+        conflicts: Vec::new(),
+    };
+    fs::write(held.join("merge.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+}
+
+/// Make the database refuse to update any skill row `condition` (SQL over
+/// `NEW`) matches, until the returned connection drops the trigger.
+fn refuse_skill_updates(condition: &str) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(central_repo::base_dir().join("test.db")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER refuse BEFORE UPDATE ON skills WHEN {condition} \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;"
+    ))
+    .unwrap();
+    db
+}
+
+/// Everything keeping a skill as local changes, to see it was all put back:
+/// the row's source fields and status, the baseline, the pin and the merge.
+type SourceBoundState = (Vec<Option<String>>, Option<baseline::Baseline>, Option<serde_json::Value>, Option<String>);
+
+fn source_bound_state(store: &SkillStore, id: &str) -> SourceBoundState {
+    let skill = stored(store, id);
+    (
+        vec![
+            Some(skill.source_type),
+            skill.source_ref,
+            skill.source_ref_resolved,
+            skill.source_subpath,
+            skill.source_branch,
+            skill.source_revision,
+            skill.remote_revision,
+            Some(skill.update_status),
+            skill.last_check_error,
+        ],
+        baseline::load(id).unwrap(),
+        fork_files::read(ForkConcern::Pin, id).unwrap(),
+        pending::fingerprint(id).unwrap(),
+    )
+}
+
+/// Round 2, A2: the held merge, baseline and pin go only once the change is
+/// saved. A database or metadata write that fails puts every one of them
+/// back, the row included, and the skill can be kept as local afterwards.
+#[test]
+fn keeping_as_local_puts_everything_back_when_it_cannot_be_saved() {
+    let repo = test_repo();
+    installed_from(&repo.store, "a", &closed_port_url());
+    repo.store
+        .update_skill_check_state("a", Some(REVISION), SOURCE_GONE, Some("gone"))
+        .unwrap();
+    pinning::pin(&repo.store, "a", Some("reviewed")).unwrap();
+    hold_merge("a");
+    let before = source_bound_state(&repo.store, "a");
+    assert!(before.1.is_some() && before.2.is_some() && before.3.is_some());
+
+    let refusal = refuse_skill_updates("NEW.source_type = 'local'");
+    assert!(cmd::keep_skill_as_local_internal(&repo.store, "a", false).is_err());
+    refusal.execute_batch("DROP TRIGGER refuse;").unwrap();
+    assert_eq!(source_bound_state(&repo.store, "a"), before, "a refused database write");
+    assert!(pending::dir_for("a").unwrap().join("versions").is_dir());
+
+    // The metadata write comes after the database took the change.
+    let blocker = sync_metadata::metadata_dir().join("scenarios");
+    let _ = fs::remove_dir_all(&blocker);
+    fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    fs::write(&blocker, "not a folder").unwrap();
+    assert!(cmd::keep_skill_as_local_internal(&repo.store, "a", false).is_err());
+    assert_eq!(source_bound_state(&repo.store, "a"), before, "a failed metadata write");
+    fs::remove_file(&blocker).unwrap();
+
+    cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
+    let (_, baseline, pin, held) = source_bound_state(&repo.store, "a");
+    let skill = stored(&repo.store, "a");
+    assert_eq!((skill.source_type.as_str(), skill.update_status.as_str()), ("local", "local_only"));
+    assert_eq!((baseline, pin, held), (None, None, None));
+    let leftovers: Vec<_> = fs::read_dir(pending::dir_for("a").unwrap().parent().unwrap())
+        .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// Round 2, A2: a keep-local that saved the row and stopped before cleaning
+/// up is finished by the next one, not refused. A local skill that still has
+/// a source folder is not one to keep.
+#[test]
+fn keeping_as_local_finishes_what_an_interrupted_one_left() {
+    let repo = test_repo();
+    installed_from(&repo.store, "a", &closed_port_url());
+    pinning::pin(&repo.store, "a", Some("reviewed")).unwrap();
+    hold_merge("a");
+    repo.store
+        .update_skill_after_reinstall(
+            "a", "a", None, "local", None, None, None, None, None, None, None, "local_only",
+        )
+        .unwrap();
+
+    let report = cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
+
+    assert_eq!(report.previous_source_type, "local");
+    assert_eq!(source_bound_state(&repo.store, "a").1, None);
+    assert!(!pinning::holds("a"));
+    assert!(!pending::dir_for("a").unwrap().exists());
+    let audit = repo.store.list_audit(Some(5)).unwrap();
+    assert!(audit
+        .iter()
+        .any(|entry| entry.action == "keep_local" && entry.detail.as_deref().is_some_and(|d| d.starts_with("finished"))));
+    sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+    assert_eq!(stored(&repo.store, "a").source_type, "local");
+
+    let folder = repo._tmp.path().join("my-skill");
+    write(&folder, "SKILL.md", "---\nname: b\n---\n");
+    installed_from(&repo.store, "b", &closed_port_url());
+    repo.store
+        .update_skill_after_reinstall(
+            "b", "b", None, "local", Some(folder.to_str().unwrap()), None, None, None, None, None, None,
+            "up_to_date",
+        )
+        .unwrap();
+    let err = cmd::keep_skill_as_local_internal(&repo.store, "b", false).unwrap_err();
     assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput);
+}
+
+/// Round 2, A5: the former source is shown and logged without the
+/// credentials, query or fragment a legacy URL carried.
+#[test]
+fn keeping_as_local_reports_its_former_source_without_credentials() {
+    let repo = test_repo();
+    installed_from(&repo.store, "a", "https://user:secret@example.com/org/repo.git?token=xyz#readme");
+
+    let dry_run = cmd::keep_skill_as_local_internal(&repo.store, "a", true).unwrap();
+    let report = cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
+
+    for report in [dry_run, report] {
+        assert_eq!(report.previous_source_ref.as_deref(), Some("https://example.com/org/repo.git"));
+    }
+    let audit = repo.store.list_audit(Some(5)).unwrap();
+    let detail = audit
+        .iter()
+        .find(|entry| entry.action == "keep_local")
+        .and_then(|entry| entry.detail.clone())
+        .unwrap();
+    assert!(detail.contains("https://example.com/org/repo.git"), "{detail}");
+    assert!(!detail.contains("secret") && !detail.contains("token") && !detail.contains("readme"), "{detail}");
+}
+
+#[test]
+fn a_redacted_source_keeps_only_the_location() {
+    for (source, shown) in [
+        ("https://user:secret@example.com/org/repo.git?token=xyz", "https://example.com/org/repo.git"),
+        ("https://token@example.com", "https://example.com"),
+        ("ssh://git@example.com:22/org/repo.git", "ssh://example.com:22/org/repo.git"),
+        ("https://example.com/org/a@b/repo#readme", "https://example.com/org/a@b/repo"),
+        ("git@github.com:org/repo.git", "git@github.com:org/repo.git"),
+        ("org/repo", "org/repo"),
+    ] {
+        assert_eq!(redacted_source(source), shown, "{source}");
+    }
+}
+
+/// Round 2, A3: a device whose database still has the skill's git row takes
+/// it as local from the synced metadata, without the URL it left, and a check
+/// there does not mistake that URL for a missing folder.
+#[test]
+fn another_device_takes_a_kept_local_skill_as_local() {
+    let repo = test_repo();
+    installed_from(&repo.store, "a", "https://example.test/skills.git");
+    repo.store
+        .update_skill_check_state("a", Some(REVISION), SOURCE_GONE, Some("gone"))
+        .unwrap();
+    let other = SkillStore::new(&repo._tmp.path().join("other.db")).unwrap();
+    let before = stored(&repo.store, "a");
+    other.insert_skill(&before).unwrap();
+
+    cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
+    sync_metadata::reindex_from_metadata(&other).unwrap();
+
+    let skill = stored(&other, "a");
+    assert_eq!(skill.source_type, "local");
+    assert_eq!(
+        [
+            skill.source_ref,
+            skill.source_ref_resolved,
+            skill.source_subpath,
+            skill.source_branch,
+            skill.source_revision,
+            skill.remote_revision,
+            skill.last_check_error,
+        ],
+        [None, None, None, None, None, None, None]
+    );
+    assert_eq!(skill.update_status, "local_only");
+    assert_eq!(cmd::check_skill_update_internal(&other, "a", true, None).unwrap().update_status, "local_only");
+
+    // A skill whose folder is a dangling link there is read the same way.
+    let meta = sync_metadata::SkillMetaFile {
+        schema_version: 1,
+        skill_id: "a".to_string(),
+        path: "a".to_string(),
+        path_key: "a".to_string(),
+        enabled: true,
+        tags: Vec::new(),
+        source: sync_metadata::SourceMeta {
+            source_type: "local".to_string(),
+            ref_: None,
+            subpath: None,
+            branch: None,
+        },
+    };
+    let unreachable = crate::core::reindex_guard::unreachable_record(&meta, Path::new("a"), Some(&before), 2);
+    assert_eq!((unreachable.source_ref, unreachable.source_revision), (None, None));
+    assert_eq!(unreachable.update_status, "local_only");
+}
+
+/// Round 2, A4: a skill kept as local has nothing to refresh, so a batch
+/// update passes it over rather than failing it.
+#[test]
+fn a_batch_update_passes_over_a_skill_kept_as_local() {
+    let repo = test_repo();
+    installed_from(&repo.store, "a", &closed_port_url());
+    cmd::keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
+
+    let result = cmd::batch_update_skills_internal(&repo.store, vec!["a".to_string()]).unwrap();
+
+    assert!(result.failed.is_empty(), "{:?}", result.failed);
+    assert_eq!((result.refreshed, result.unchanged), (0, 1));
+    let err = cmd::reimport_local_skill_internal(&repo.store, "a", None).unwrap_err();
+    assert!(err.message.contains("no source folder"), "{}", err.message);
+    assert_eq!(stored(&repo.store, "a").update_status, "local_only");
 }
 
 // ── automatic rounds ──

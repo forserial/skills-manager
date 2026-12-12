@@ -393,20 +393,6 @@ fn base_content(
     }
 }
 
-/// After an update that merged: one audit entry, and a pending merge that
-/// was applied is done with.
-pub fn after_update(store: &SkillStore, skill: &SkillRecord, report: &MergeReport, applied: bool) {
-    if applied {
-        if let Err(err) = pending::remove(&skill.id) {
-            log::warn!(
-                "could not remove the applied pending merge of {}: {err:#}",
-                skill.id
-            );
-        }
-    }
-    log_merge(store, skill, report, applied);
-}
-
 /// One audit entry per merge, applied or held.
 pub fn log_merge(store: &SkillStore, skill: &SkillRecord, report: &MergeReport, applied: bool) {
     let short = &report.target_revision[..report.target_revision.len().min(12)];

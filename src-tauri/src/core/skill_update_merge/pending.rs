@@ -155,6 +155,18 @@ pub fn load(skill_id: &str) -> Result<Option<PendingMerge>> {
     Ok(Some(record))
 }
 
+/// The record exactly as it is on disk, as a digest, or `None` when there is
+/// none. Whatever writes the record changes it: another attempt holding a
+/// newer merge, or a choice made meanwhile.
+pub fn fingerprint(skill_id: &str) -> Result<Option<String>> {
+    let path = dir_for(skill_id)?.join("merge.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(hex::encode(Sha256::digest(&bytes)))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
 /// Remove the record and everything it holds. `true` when there was one.
 pub fn remove(skill_id: &str) -> Result<bool> {
     let dir = dir_for(skill_id)?;

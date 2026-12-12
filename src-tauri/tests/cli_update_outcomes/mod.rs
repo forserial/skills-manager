@@ -320,6 +320,29 @@ fn set_source_local_refuses_git_options_and_a_local_skill() {
     assert!(stderr.contains("only those can be kept as local skills"), "{stderr}");
 }
 
+/// sm-2eo.4, round 2 A4: a skill kept as local has no source folder to read
+/// again. `update --all`, a named update and `check` pass it over instead of
+/// failing it, so a library holding one still exits 0.
+#[test]
+fn a_skill_kept_as_local_is_passed_over_not_failed() {
+    let rows = reports("kept-local", "--all", 0);
+    assert_eq!(rows["kept"]["outcome"], "skipped");
+    assert_eq!(rows["kept"]["skipped"], true);
+    assert!(rows["kept"]["error"].is_null());
+    assert_eq!(rows["kept"]["update_status"], "local_only");
+    assert_eq!(rows["clean"]["outcome"], "unchanged");
+
+    let named = reports("kept-local", "kept", 0);
+    assert_eq!(named["kept"]["outcome"], "skipped");
+    assert!(named["kept"]["error"].as_str().unwrap().contains("no source folder"));
+
+    let (stdout, _) = invoke_skills("kept-local", &["check", "--all", "--force"], 0);
+    let rows: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    let kept = rows.iter().find(|row| row["name"] == "kept").unwrap();
+    assert_eq!(kept["skipped"], true);
+    assert_eq!(kept["update_status"], "local_only");
+}
+
 /// sm-2eo.4: `skills check --json` passes over skills already in a source
 /// state, and reports the state a check records.
 #[test]
@@ -379,6 +402,17 @@ fn insert_record(store: &SkillStore, name: &str, source_type: &str) {
             last_checked_at: None,
             last_check_error: None,
         })
+        .unwrap();
+}
+
+/// A local skill installed from `source`, or kept as local with no source.
+fn insert_local_record(store: &SkillStore, name: &str, source: Option<&Path>) {
+    insert_record(store, name, "local");
+    let source = source.map(|path| path.to_string_lossy().into_owned());
+    store
+        .update_skill_after_reinstall(
+            name, name, None, "local", source.as_deref(), None, None, None, None, None, None, "unknown",
+        )
         .unwrap();
 }
 
@@ -457,7 +491,8 @@ fn seed(store: &SkillStore, root: &Path, case: &str) {
             changed.commit(&[("notes.md", "new upstream\n")]);
         }
         "mixed" => {
-            insert_record(store, "missing", "local");
+            // A local skill whose source folder has since disappeared.
+            insert_local_record(store, "missing", Some(&root.join("vanished")));
             for name in ["overwrite", "both"] {
                 let up = Upstream::new(root, name);
                 let library = install(store, &up, name);
@@ -548,8 +583,20 @@ fn seed(store: &SkillStore, root: &Path, case: &str) {
                 .update_skill_check_state("gone", Some(revision), "source_gone", None)
                 .unwrap();
             pinning::pin(store, "gone", None).unwrap();
-            insert_record(store, "mine", "local");
+            let folder = root.join("mine-source");
+            fs::create_dir_all(&folder).unwrap();
+            insert_local_record(store, "mine", Some(&folder));
             fs::create_dir_all(central_repo::skills_dir().join("mine")).unwrap();
+        }
+        "kept-local" => {
+            install(store, &Upstream::new(root, "clean"), "clean");
+            let revision = "1111111111111111111111111111111111111111";
+            insert_git_record(store, "kept", "https://example.test/kept.git", "skills/kept", revision);
+            store
+                .update_skill_check_state("kept", Some(revision), "source_gone", None)
+                .unwrap();
+            // What `skills set-source kept --local` does.
+            cmd::keep_skill_as_local_internal(store, "kept", false).unwrap();
         }
         "check-states" => {
             let url = closed_port_url();

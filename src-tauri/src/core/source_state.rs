@@ -28,6 +28,7 @@ use super::skill_update_merge::pending;
 use super::{git_fetcher, watched_upstreams};
 
 pub(crate) mod absence;
+pub(crate) mod set_aside;
 
 pub const SOURCE_GONE: &str = "source_gone";
 pub const SOURCE_UNREACHABLE: &str = "source_unreachable";
@@ -42,6 +43,13 @@ pub fn is_source_state(update_status: &str) -> bool {
 /// meant to be decided here as well.
 pub fn skipped_by_rounds(skill: &SkillRecord) -> bool {
     is_source_state(&skill.update_status)
+}
+
+/// Whether `skill` is a local skill with no source folder to read again, as
+/// keeping a skill as local leaves it: there is nothing to check or refresh,
+/// so checks and updates pass it over rather than fail it.
+pub fn has_no_source(skill: &SkillRecord) -> bool {
+    skill.source_type == "local" && skill.source_ref.as_deref().map(str::trim).unwrap_or("").is_empty()
 }
 
 /// The status to record when an `ls-remote` or a clone failed with `message`.
@@ -114,13 +122,27 @@ pub fn is_unreachable(message: &str) -> bool {
         || (lower.contains("repository") && lower.contains("not found"))
 }
 
-/// Remove the held merge of a skill whose source is gone: it can never finish
-/// against that source (owner's decision, detail 3). The library copy, local
-/// edits included, and the baseline stay. Call with the repo lock held. A
-/// record that names another skill, or cannot be read, is refused and kept.
-pub(crate) fn drop_held_merge_unlocked(store: &SkillStore, skill: &SkillRecord) -> Result<(), AppError> {
+/// Drop the held merge of a skill whose source is gone as part of `record`,
+/// the write that records it: the merge can never finish against that source
+/// (owner's decision, detail 3). The library copy, local edits included, and
+/// the baseline stay. The merge is set aside first and put back if `record`
+/// fails, so the update stays retryable with the person's choices intact.
+/// Call with the repo lock held. A record that names another skill, or cannot
+/// be read, is refused and kept.
+pub(crate) fn drop_held_merge_unlocked(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    record: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(), AppError> {
     let held = pending::load(&skill.id).map_err(AppError::io)?.is_some();
-    if pending::remove(&skill.id).map_err(AppError::io)? && held {
+    let mut aside = set_aside::SetAside::default();
+    aside
+        .directory(&pending::dir_for(&skill.id).map_err(AppError::io)?)
+        .map_err(AppError::io)?;
+    record()?;
+    let dropped = held && !aside.is_empty();
+    aside.discard();
+    if dropped {
         store.log_audit(
             AuditDraft::new("merge")
                 .skill(skill.id.clone(), skill.name.clone())
@@ -129,6 +151,19 @@ pub(crate) fn drop_held_merge_unlocked(store: &SkillStore, skill: &SkillRecord) 
         );
     }
     Ok(())
+}
+
+/// `source`, a Git URL or source reference, as safe to show and to log: no
+/// credentials before the host, no query and no fragment.
+pub fn redacted_source(source: &str) -> String {
+    let source = source.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = source.split_once("://") else {
+        return source.to_string();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{path}")
 }
 
 /// A watched upstream that a skill whose source is gone could switch to

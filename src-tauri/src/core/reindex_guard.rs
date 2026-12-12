@@ -269,19 +269,16 @@ pub(crate) fn unreachable_record(
     previous: Option<&SkillRecord>,
     now: i64,
 ) -> SkillRecord {
-    let source_ref = if matches!(meta.source.source_type.as_str(), "import" | "local") {
-        previous.and_then(|s| s.source_ref.clone())
-    } else {
-        meta.source.ref_.clone()
-    };
-    let from_meta = |base: SkillRecord| SkillRecord {
-        source_type: meta.source.source_type.clone(),
-        source_ref: source_ref.clone(),
-        source_subpath: meta.source.subpath.clone(),
-        source_branch: meta.source.branch.clone(),
-        central_path: link.to_string_lossy().to_string(),
-        enabled: meta.enabled,
-        ..base
+    let from_meta = |base: SkillRecord| {
+        let record = SkillRecord {
+            source_type: meta.source.source_type.clone(),
+            source_subpath: meta.source.subpath.clone(),
+            source_branch: meta.source.branch.clone(),
+            central_path: link.to_string_lossy().to_string(),
+            enabled: meta.enabled,
+            ..base
+        };
+        sync_metadata::with_device_source(record, meta, previous)
     };
     match previous {
         Some(prev) => from_meta(prev.clone()),

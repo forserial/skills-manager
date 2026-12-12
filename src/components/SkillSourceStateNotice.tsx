@@ -7,19 +7,32 @@ import { keepSkillAsLocal, type ManagedSkill, type SourceSuggestion } from "../l
 
 const badgeClass = "inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[11px] font-medium";
 
-/** `value` as one shell word: quoted unless it holds only characters no shell
- *  treats specially. */
-function shellQuote(value: string) {
-  if (/^[\w@%+=:,./-]+$/.test(value)) return value;
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+/** `value` as one word in both PowerShell and POSIX shells, or null when no
+ *  quoting reads the same in both. Bare when it holds only characters neither
+ *  treats specially; else double-quoted, which both read literally without
+ *  " $ ` \ or a typographic double quote; else single-quoted, which both
+ *  read literally without a straight or typographic single quote. */
+function shellWord(value: string): string | null {
+  if (/^[\w./][\w./:@-]*$/.test(value)) return value;
+  if (!/["$`\\\u201c\u201d\u201e]/.test(value)) return `"${value}"`;
+  if (!/['\u2018\u2019\u201a\u201b]/.test(value)) return `'${value}'`;
+  return null;
 }
 
-/** The CLI command that points `skill` at `suggestion`. */
+/** The CLI command that points `skill` at `suggestion`, naming the skill by
+ *  id since names can repeat, or null when a value cannot be written in both
+ *  shells. */
 function setSourceCommand(skill: ManagedSkill, suggestion: SourceSuggestion) {
-  const args = [skill.name, "--git-url", suggestion.git_url];
-  if (suggestion.subpath) args.push("--subpath", suggestion.subpath);
-  if (suggestion.branch) args.push("--branch", suggestion.branch);
-  return ["skills-manager-cli skills set-source", ...args.map(shellQuote)].join(" ");
+  const words = [shellWord(skill.id), "--git-url", shellWord(suggestion.git_url)];
+  if (suggestion.subpath) words.push("--subpath", shellWord(suggestion.subpath));
+  if (suggestion.branch) words.push("--branch", shellWord(suggestion.branch));
+  if (words.includes(null)) return null;
+  return ["skills-manager-cli skills set-source", ...words].join(" ");
+}
+
+/** A suggestion as plain values, where no command can be written for it. */
+function suggestionValues(suggestion: SourceSuggestion) {
+  return [suggestion.git_url, suggestion.subpath, suggestion.branch].filter(Boolean).join(" ");
 }
 
 /** A skill whose copy is gone from its source repository, or whose repository
@@ -86,7 +99,7 @@ export function SkillSourceStateNotice({ skill }: { skill: ManagedSkill }) {
                   key={`${suggestion.git_url}#${suggestion.subpath ?? ""}#${suggestion.branch ?? ""}`}
                   className="break-all font-mono text-[11px]"
                 >
-                  {setSourceCommand(skill, suggestion)}
+                  {setSourceCommand(skill, suggestion) ?? suggestionValues(suggestion)}
                 </li>
               ))}
             </ul>

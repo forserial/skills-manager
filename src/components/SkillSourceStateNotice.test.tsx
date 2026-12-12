@@ -89,19 +89,31 @@ it("suggests switching to the watched upstreams the backend offers", async () =>
   await render({ ...gitSkill, suggested_sources: [fork] });
   expect(container.textContent).toContain("mySkills.sourceState.switchSuggestion");
   expect(commands()).toEqual([
-    "skills-manager-cli skills set-source gone --git-url https://example.test/fork.git --subpath skills/gone --branch main",
+    "skills-manager-cli skills set-source gone-id --git-url https://example.test/fork.git --subpath skills/gone --branch main",
   ]);
 });
 
-it("quotes every argument a shell would split or expand", async () => {
+// Round 2, A6: two skills can share a name, so the command names the id, and
+// a command copied into PowerShell or a POSIX shell must read the same in both.
+it("quotes every argument the same way for PowerShell and POSIX shells", async () => {
+  const url = "https://example.test/fork.git";
   await render({
     ...gitSkill,
-    name: "my skill",
-    suggested_sources: [{ git_url: "https://example.test/fork.git", subpath: "skills/it's $HOME", branch: null }],
+    name: "shared name",
+    suggested_sources: [
+      { git_url: url, subpath: "skills/my skill", branch: "it's" },
+      { git_url: url, subpath: "skills/$HOME", branch: null },
+      { git_url: url, subpath: "it's $HOME", branch: null },
+    ],
   });
   expect(commands()).toEqual([
-    "skills-manager-cli skills set-source 'my skill' --git-url https://example.test/fork.git --subpath 'skills/it'\\''s $HOME'",
+    `skills-manager-cli skills set-source gone-id --git-url ${url} --subpath "skills/my skill" --branch "it's"`,
+    `skills-manager-cli skills set-source gone-id --git-url ${url} --subpath 'skills/$HOME'`,
+    // No quoting reads the same in both shells: the values, not a command.
+    `${url} it's $HOME`,
   ]);
+  expect(container.textContent).not.toContain("shared name");
+  expect(container.textContent).not.toContain("'\\''");
 });
 
 it("offers no suggestion without one, and none left from the previous skill", async () => {

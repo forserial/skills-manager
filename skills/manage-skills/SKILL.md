@@ -147,7 +147,7 @@ Each result has `install_ref` (paste straight into `skills install`), `installs`
 "$SM" skills check --all
 ```
 
-`check` is the dry-run partner of `update`. A skill installed from a local folder is compared with that folder, not with any Git remote: `update_available` means the folder changed since it was imported, and `source_missing` means the folder is gone. This check always runs; the cache that spares Git remotes a round-trip within an hour (bypass it with `--force`) does not apply to it. Website skills have nothing to compare against and come back `skipped: true`.
+`check` is the dry-run partner of `update`. A skill installed from a local folder is compared with that folder, not with any Git remote: `update_available` means the folder changed since it was imported, and `source_missing` means the folder is gone. This check always runs; the cache that spares Git remotes a round-trip within an hour (bypass it with `--force`) does not apply to it. Website skills, and local skills with no source folder (kept as local, see below), have nothing to compare against and come back `skipped: true`.
 
 `skills update` never replaces a file the user changed without asking, and never
 silently deletes a file the new version no longer ships. When it would, it
@@ -204,7 +204,7 @@ named skill. Read each row's `outcome` before deciding what to do.
 | `applied` | The Git update installed new content, or the local source was reimported. No action is needed. |
 | `merged` | A named update combined upstream with local work. Review the result if desired. |
 | `unchanged` | The update had no new skill content to apply. No action is needed. |
-| `skipped` | `--all` passed over a source it cannot refresh, such as a website snapshot. Leave it as recorded or choose a refreshable source. |
+| `skipped` | `--all` passed over a source it cannot refresh, such as a website snapshot, or the update met a local skill with no source folder (kept as local); a named update of one says so in `error`. Leave it as recorded or choose a refreshable source. |
 | `pinned` | The owner chose to keep this revision. Leave the pin in place unless the owner asks to unpin and update. A named request retains its explanatory `error` message. |
 | `held_removals` | Updating would delete listed paths. Review or rescue them before approving removals in the app. |
 | `held_overwrites` | Updating would replace local edits or files whose baseline is uncertain. Review the paths and `held_back_reason` below. |
@@ -228,8 +228,9 @@ failures and holds, and keeps `1` for command-level errors.
 `held_removals` takes precedence when an update would both remove and
 overwrite files. Review both path lists before approving.
 
-`skipped` is always present and is true only for a skill passed over by
-`--all`: an unrefreshable source, or a skill already in a source state.
+`skipped` is always present and is true only for a skill passed over: by
+`--all`, an unrefreshable source or a skill already in a source state; named or
+not, a local skill with no source folder.
 
 **Source states persist.** Every row carries `update_status`, the skill's state
 once the attempt is over; read it rather than inferring "up to date" from
@@ -237,16 +238,23 @@ once the attempt is over; read it rather than inferring "up to date" from
 acts: a named `skills update <skill>` (it runs the full lookup again and ends the
 state when it succeeds), `skills set-source`, or `skills set-source --local`. A
 named update that fails for another reason (`failed`) keeps the state; only a
-new answer about the source replaces it. `skills check`, `--force` included,
-automatic updates and `update --all` leave them alone and report
-`skipped: true`; a `skills check` that cannot reach the repository reports
-`update_status: "source_unreachable"`. Only a complete inspection of the fetched
+new answer about the source replaces it. Automatic update rounds skip a skill
+already in a source state before contacting anything, and their log line counts
+only the states the round itself finds (`source_gone=`, `source_unreachable=`).
+`skills check` (`--force` included) and `update --all` print a row for every
+skill: a pinned skill's row reports the pin (`outcome: "pinned"` from
+`update --all`, `pinned: true` from `check`), and an unpinned skill already in a
+source state is passed over with `skipped: true` (in `update --all` its
+`outcome` names the state, so the run still exits `3`). A `skills check` that
+cannot reach the repository reports `update_status: "source_unreachable"`. Only a complete inspection of the fetched
 Git tree proves `source_gone`. A skill moved anywhere in it (at any depth), a
 `SKILL.md` that cannot be read or is a symlink, any symlink when the skill is
 found by its skills.sh id, a stored subpath that is not a plain relative path,
 or a walk that could not finish all stay an ordinary, retryable `failed`. A
-host's "not found" is `source_unreachable`. An update that started before a
-`set-source` or `--local` re-bound the skill records nothing (`failed`). A
+host's "not found" is `source_unreachable`. An update that started before
+something else took the skill over (`set-source`, `--local`, a newer update
+that installed another revision, or a newer held merge) records nothing and
+changes no file (`failed`). A
 pinned skill whose source is gone reports `outcome: "pinned"` with
 `update_status: "source_gone"`. For a gone skill, `suggested_sources` lists the
 watched upstreams (`skills watch`) it could be pointed at: `skills set-source
@@ -620,8 +628,17 @@ and revisions, the update status (now `local_only`), a held merge, the
 baseline, and a pin (a pin holds a revision of that source). Nothing is fetched
 and no file in the library copy changes. `--local` cannot be combined with
 `--git-url`, `--subpath`, `--branch` or `--force`. The report carries
-`previous_source_type`, `previous_source_ref` and `previous_update_status`, so
-the old source can be restored with `skills set-source --git-url` later.
+`previous_source_type`, `previous_source_ref` (without credentials, query or
+fragment) and `previous_update_status`, so the old source can be restored with
+`skills set-source --git-url` later.
+
+If the change cannot be saved, the held merge, baseline and pin are put back
+and the skill stays the git skill it was; run the command again. Run on a skill
+an earlier `--local` already made local, it finishes any cleanup that run left
+and reports `previous_source_type: "local"`, instead of refusing. A skill kept
+as local has no source folder: `check` and `update` pass it over
+(`skipped: true`, `update_status: "local_only"`), and a device that syncs the
+library takes it as local too, without the old URL.
 
 ## Unmanaged folders in the library
 

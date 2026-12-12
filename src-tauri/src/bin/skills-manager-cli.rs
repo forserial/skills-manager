@@ -2927,6 +2927,16 @@ fn run_update(
             reports.push(UpdateReport::passed_over(&skill, state).with_source_state(store));
             continue;
         }
+        // A local skill with no source folder (kept as local, sm-2eo.4) has
+        // nothing to refresh it from: skipped, not failed.
+        if source_state::has_no_source(&skill) {
+            let reason = format!("{} is a local skill with no source folder; there is nothing to update it from", skill.name);
+            reports.push(UpdateReport {
+                error: (!all).then_some(reason),
+                ..UpdateReport::new(&skill, UpdateOutcome::Skipped)
+            });
+            continue;
+        }
 
         let result = match skill.source_type.as_str() {
             "git" | "skillssh" => {
@@ -2986,12 +2996,13 @@ fn run_check(
 
     for skill in targets {
         // Local and import skills are compared with their source folder, as the
-        // app does (#590). Website snapshots have nothing to compare against,
-        // and checks leave a source state alone (sm-2eo.4).
+        // app does (#590). Website snapshots and local skills with no source
+        // folder have nothing to compare against, and checks leave a source
+        // state alone (sm-2eo.4).
         let checkable = matches!(
             skill.source_type.as_str(),
             "git" | "skillssh" | "local" | "import"
-        );
+        ) && !source_state::has_no_source(&skill);
         if !checkable || source_state::is_source_state(&skill.update_status) {
             reports.push(CheckReport {
                 skill_id: skill.id.clone(),
