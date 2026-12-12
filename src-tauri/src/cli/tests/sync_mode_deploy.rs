@@ -28,6 +28,28 @@ fn is_link(path: &Path) -> bool {
     fs::symlink_metadata(path).unwrap().file_type().is_symlink()
 }
 
+#[cfg(windows)]
+fn is_junction(path: &Path) -> bool {
+    sync_engine::entry_kind(path).unwrap() == sync_engine::EntryKind::Junction
+}
+
+#[cfg(windows)]
+fn record_link(store: &SkillStore, skill_id: &str, agent: &str, target: &Path) {
+    store
+        .insert_target(&app_lib::core::skill_store::SkillTargetRecord {
+            id: format!("{skill_id}-{agent}"),
+            skill_id: skill_id.to_string(),
+            tool: agent.to_string(),
+            target_path: target.to_string_lossy().to_string(),
+            mode: "symlink".to_string(),
+            status: "ok".to_string(),
+            synced_at: Some(1),
+            last_error: None,
+            source_hash: None,
+        })
+        .unwrap();
+}
+
 #[test]
 fn a_dry_run_lists_the_links_a_switch_to_copy_converts() {
     let tmp = tempdir().unwrap();
@@ -70,8 +92,6 @@ fn a_dry_run_lists_the_links_a_switch_to_copy_converts() {
 #[cfg(windows)]
 #[test]
 fn a_dry_run_lists_an_antigravity_junction_and_not_another_agents() {
-    use app_lib::core::skill_store::SkillTargetRecord;
-
     let tmp = tempdir().unwrap();
     let (store, target_root) = sync_mode_fixture(tmp.path(), "symlink");
     let antigravity_root = tmp.path().join("antigravity-skills");
@@ -87,19 +107,7 @@ fn a_dry_run_lists_an_antigravity_junction_and_not_another_agents() {
     for (agent, target) in [("antigravity", &antigravity), ("test_agent", &other)] {
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         junction::create(&source, target).unwrap();
-        store
-            .insert_target(&SkillTargetRecord {
-                id: format!("demo-{agent}"),
-                skill_id: "skill-demo".to_string(),
-                tool: agent.to_string(),
-                target_path: target.to_string_lossy().to_string(),
-                mode: "symlink".to_string(),
-                status: "ok".to_string(),
-                synced_at: Some(1),
-                last_error: None,
-                source_hash: None,
-            })
-            .unwrap();
+        record_link(&store, "skill-demo", agent, target);
     }
     let recorded = |agent: &str| {
         store
@@ -116,17 +124,103 @@ fn a_dry_run_lists_an_antigravity_junction_and_not_another_agents() {
     let report = deploy_demo(&store, &agents, true);
     assert_eq!(report.changed_pairs, 1);
     assert_eq!(listed(&report), [("antigravity", "symlink", OffModeReason::Junction)]);
-    assert!(sync_engine::is_directory_junction(&antigravity), "a dry run changes nothing");
+    assert!(is_junction(&antigravity), "a dry run changes nothing");
     assert_eq!(recorded("antigravity"), "symlink");
     assert_eq!(store.list_audit(None).unwrap().len(), audit_before);
 
     let report = deploy_demo(&store, &agents, false);
     assert_eq!(report.changed_pairs, 1);
-    assert!(!sync_engine::is_directory_junction(&antigravity));
+    assert!(!is_junction(&antigravity));
     let on_disk = if is_link(&antigravity) { "symlink" } else { "copy" };
     assert_eq!(recorded("antigravity"), on_disk);
     assert!(antigravity.join("SKILL.md").is_file());
-    assert!(sync_engine::is_directory_junction(&other), "Test Agent reads junctions: kept");
+    assert!(is_junction(&other), "Test Agent reads junctions: kept");
     assert_eq!(store.list_audit(None).unwrap().len(), audit_before + 1);
     assert!(deploy_demo(&store, &agents, true).conversions.is_empty());
+}
+
+/// Review finding 1: an Antigravity junction whose target is gone is still
+/// listed (`junction::exists` followed it, found nothing, and called it no
+/// junction), and a true symbolic link beside it is not.
+#[cfg(windows)]
+#[test]
+fn a_dry_run_lists_a_dangling_antigravity_junction_and_not_a_true_symlink() {
+    use app_lib::core::skill_store::SkillRecord;
+
+    let tmp = tempdir().unwrap();
+    let (store, _) = sync_mode_fixture(tmp.path(), "symlink");
+    let antigravity_root = tmp.path().join("antigravity-skills");
+    fs::create_dir_all(&antigravity_root).unwrap();
+    store
+        .set_setting(
+            "custom_tool_paths",
+            &serde_json::json!({ "antigravity": antigravity_root }).to_string(),
+        )
+        .unwrap();
+
+    let gone = tmp.path().join("old-library/demo");
+    fs::create_dir_all(&gone).unwrap();
+    let dangling = antigravity_root.join("demo");
+    junction::create(&gone, &dangling).unwrap();
+    fs::remove_dir(&gone).unwrap();
+    assert!(!dangling.exists(), "the junction resolves to nothing");
+    record_link(&store, "skill-demo", "antigravity", &dangling);
+
+    let kept_source = tmp.path().join("central/kept");
+    fs::create_dir_all(&kept_source).unwrap();
+    fs::write(kept_source.join("SKILL.md"), "---\nname: kept\n---\n").unwrap();
+    let kept = antigravity_root.join("kept");
+    let has_symlink = std::os::windows::fs::symlink_dir(&kept_source, &kept).is_ok();
+    let mut references = vec!["demo".to_string()];
+    if has_symlink {
+        store
+            .insert_skill(&SkillRecord {
+                id: "skill-kept".to_string(),
+                name: "kept".to_string(),
+                description: None,
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: kept_source.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        record_link(&store, "skill-kept", "antigravity", &kept);
+        references.push("kept".to_string());
+    } else {
+        eprintln!("skipped the true-symlink half: this machine cannot create one");
+    }
+
+    let report = run_skill_deployment(
+        &store,
+        &references,
+        &["antigravity".to_string()],
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        listed(&report),
+        [("antigravity", "symlink", OffModeReason::Junction)]
+    );
+    assert_eq!(report.conversions[0].skill, "demo");
+    assert_eq!(report.changed_pairs, 1);
+    assert!(is_junction(&dangling), "a dry run changes nothing");
+    if has_symlink {
+        assert_eq!(
+            sync_engine::entry_kind(&kept).unwrap(),
+            sync_engine::EntryKind::Symlink
+        );
+    }
 }

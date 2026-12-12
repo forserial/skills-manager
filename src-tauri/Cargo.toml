@@ -60,3 +60,6 @@ clap = { version = "4.5", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 junction = "2"
+# The reparse tag of a deployment, read without following it: std reports a
+# junction and a true symbolic link alike (sm-1pg.2). Already built for junction.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }

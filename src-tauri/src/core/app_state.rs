@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -5,8 +6,9 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use super::{
-    central_repo, scenario_service, skill_metadata, skill_store::SkillStore, sync_engine,
-    sync_metadata, tool_adapters, tool_service,
+    central_repo, scenario_service, skill_metadata,
+    skill_store::{SkillStore, SkillTargetRecord},
+    sync_engine, sync_metadata, tool_adapters, tool_service,
 };
 
 /// Per-stage timings collected during `initialize_store`. The struct is
@@ -321,7 +323,10 @@ impl StartupTimings {
 /// directories. Project deployments have no target records and startup sync
 /// only covers the active preset, so neither heals on its own. Only links that
 /// resolve into the old library are touched — never anything else in there.
-/// Returns how many links could not be inspected or repointed.
+/// A link in an agent's global skills directory is remade the way a deployment
+/// to that agent is: where only a junction could be made and an agent reading
+/// it skips junctions, it becomes a copy, and its rows say so. Returns how
+/// many links could not be inspected or repointed.
 fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usize> {
     let rebase = |path: &str| -> Option<String> {
         let rel = Path::new(path).strip_prefix(from).ok()?;
@@ -346,33 +351,52 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
 
     // Recorded deployments by exact path (nested ones included), then every
     // entry of the agent and project skills roots, which also covers project
-    // deployments — those have no records.
-    let mut links: Vec<PathBuf> = store
-        .get_all_targets()?
-        .into_iter()
+    // deployments — those have no records. Each link keeps the agents that
+    // read it: those of its rows, and those whose global skills directory
+    // holds it. A project link has none, and keeps the junction fallback.
+    let targets = store.get_all_targets()?;
+    let mut links: Vec<PathBuf> = targets
+        .iter()
         .filter(|target| target.mode == "symlink")
-        .map(|target| PathBuf::from(target.target_path))
+        .map(|target| PathBuf::from(&target.target_path))
         .collect();
+    let mut readers: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
+    for target in &targets {
+        readers
+            .entry(PathBuf::from(&target.target_path))
+            .or_default()
+            .insert(target.tool.clone());
+    }
     let adapters = tool_adapters::all_tool_adapters(store);
-    let mut roots: Vec<PathBuf> = adapters.iter().map(|a| a.skills_dir()).collect();
+    let mut roots: Vec<(PathBuf, Option<&str>)> = adapters
+        .iter()
+        .map(|adapter| (adapter.skills_dir(), Some(adapter.key.as_str())))
+        .collect();
     for project in store.get_all_projects()? {
         if project.workspace_type == "linked" {
-            roots.push(PathBuf::from(&project.path));
-            roots.extend(project.disabled_path.map(PathBuf::from));
+            roots.push((PathBuf::from(&project.path), None));
+            roots.extend(
+                project
+                    .disabled_path
+                    .map(|path| (PathBuf::from(path), None)),
+            );
             continue;
         }
         for adapter in &adapters {
             let dir = adapter.project_relative_skills_dir();
             if !dir.is_empty() {
-                roots.push(Path::new(&project.path).join(dir));
-                roots.push(Path::new(&project.path).join(format!("{dir}-disabled")));
+                roots.push((Path::new(&project.path).join(dir), None));
+                roots.push((
+                    Path::new(&project.path).join(format!("{dir}-disabled")),
+                    None,
+                ));
             }
         }
     }
     // Skills can sit in category subdirectories (Hermes, and the project
     // scanner recurses too), so walk a few levels without following links.
     let mut failures = 0;
-    for root in roots {
+    for (root, reader) in roots {
         match root.try_exists() {
             Ok(true) => {}
             Ok(false) => continue,
@@ -387,7 +411,16 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
         }
         for entry in walkdir::WalkDir::new(&root).min_depth(1).max_depth(4) {
             match entry {
-                Ok(entry) if entry.path_is_symlink() => links.push(entry.into_path()),
+                Ok(entry) if entry.path_is_symlink() => {
+                    let link = entry.into_path();
+                    if let Some(reader) = reader {
+                        readers
+                            .entry(link.clone())
+                            .or_default()
+                            .insert(reader.to_string());
+                    }
+                    links.push(link);
+                }
                 Ok(_) => {}
                 Err(err) => {
                     failures += 1;
@@ -428,21 +461,60 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
                 continue;
             }
         };
-        if let Err(err) = sync_engine::sync_skill(
+        let link_readers = readers.get(&link).into_iter().flatten().map(String::as_str);
+        match sync_engine::sync_skill_with_fallback(
             &moved,
             &link,
             sync_engine::SyncMode::Symlink,
             sync_engine::ReplacePolicy::Recorded { mode: "symlink" },
+            sync_engine::link_fallback_for_tools(link_readers),
         ) {
-            failures += 1;
-            central_repo::record_startup_error(format!(
-                "central repo: cannot repoint {} to {} ({err:#})",
-                link.display(),
-                moved.display()
-            ));
+            Ok(sync_engine::SyncMode::Symlink) => {}
+            Ok(sync_engine::SyncMode::Copy) => {
+                failures += record_repointed_copy(store, &targets, &link);
+            }
+            Err(err) => {
+                failures += 1;
+                central_repo::record_startup_error(format!(
+                    "central repo: cannot repoint {} to {} ({err:#})",
+                    link.display(),
+                    moved.display()
+                ));
+            }
         }
     }
     Ok(failures)
+}
+
+/// A repointed link that became a copy: its rows say `copy` from now on, with
+/// the content hash it was copied at, or the next sync would take the copy for
+/// someone else's directory. Returns how many rows could not be updated.
+fn record_repointed_copy(store: &SkillStore, targets: &[SkillTargetRecord], link: &Path) -> usize {
+    let mut failures = 0;
+    for target in targets
+        .iter()
+        .filter(|target| Path::new(&target.target_path) == link)
+    {
+        let content_hash = store
+            .get_skill_by_id(&target.skill_id)
+            .ok()
+            .flatten()
+            .and_then(|skill| skill.content_hash);
+        let row = SkillTargetRecord {
+            mode: sync_engine::SyncMode::Copy.as_str().to_string(),
+            source_hash: content_hash,
+            synced_at: Some(chrono::Utc::now().timestamp_millis()),
+            ..target.clone()
+        };
+        if let Err(err) = store.insert_target(&row) {
+            failures += 1;
+            central_repo::record_startup_error(format!(
+                "central repo: {} is now a copy, but its record could not be updated ({err})",
+                link.display()
+            ));
+        }
+    }
+    failures
 }
 
 #[cfg(test)]
@@ -705,6 +777,15 @@ mod tests {
 
         /// `agents` count as installed, each deploying to `<tmp>/agents/<key>`.
         fn library(agents: &[&str]) -> Library {
+            library_with_dirs(agents, |agent| agent.to_string())
+        }
+
+        /// `agents` count as installed, all deploying to `<tmp>/agents/shared`.
+        fn library_sharing_one_dir(agents: &[&str]) -> Library {
+            library_with_dirs(agents, |_| "shared".to_string())
+        }
+
+        fn library_with_dirs(agents: &[&str], dir_name: impl Fn(&str) -> String) -> Library {
             let lock = central_repo::test_base_dir_lock();
             let tmp = tempfile::tempdir().unwrap();
             central_repo::set_test_base_dir_override(Some(tmp.path().join("base")));
@@ -713,7 +794,7 @@ mod tests {
             let paths: serde_json::Map<String, serde_json::Value> = agents
                 .iter()
                 .map(|agent| {
-                    let dir = tmp.path().join("agents").join(agent);
+                    let dir = tmp.path().join("agents").join(dir_name(agent));
                     (agent.to_string(), dir.to_string_lossy().into())
                 })
                 .collect();
@@ -752,26 +833,71 @@ mod tests {
                 let source = self.add_skill(name);
                 for agent in agents {
                     let target = self.target(name, agent);
-                    fs::create_dir_all(target.parent().unwrap()).unwrap();
-                    junction::create(&source, &target).unwrap();
-                    self.store
-                        .insert_target(&SkillTargetRecord {
-                            id: format!("{name}-{agent}"),
-                            skill_id: name.to_string(),
-                            tool: agent.to_string(),
-                            target_path: target.to_string_lossy().to_string(),
-                            mode: "symlink".to_string(),
-                            status: "ok".to_string(),
-                            synced_at: Some(1),
-                            last_error: None,
-                            source_hash: None,
-                        })
-                        .unwrap();
+                    if fs::symlink_metadata(&target).is_err() {
+                        fs::create_dir_all(target.parent().unwrap()).unwrap();
+                        junction::create(&source, &target).unwrap();
+                    }
+                    self.record_link(name, agent);
                 }
             }
 
+            /// A junction into a library location that is gone, recorded as a
+            /// symlink: what a moved library leaves before its links are fixed.
+            #[cfg(windows)]
+            fn deploy_as_dangling_junction(&self, name: &str, agent: &str) {
+                self.add_skill(name);
+                let gone = self.tmp.path().join("old-library").join(name);
+                fs::create_dir_all(&gone).unwrap();
+                let target = self.target(name, agent);
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                junction::create(&gone, &target).unwrap();
+                fs::remove_dir(&gone).unwrap();
+                assert!(!target.exists(), "the junction resolves to nothing");
+                self.record_link(name, agent);
+            }
+
+            fn record_link(&self, name: &str, agent: &str) {
+                self.store
+                    .insert_target(&SkillTargetRecord {
+                        id: format!("{name}-{agent}"),
+                        skill_id: name.to_string(),
+                        tool: agent.to_string(),
+                        target_path: self.target(name, agent).to_string_lossy().to_string(),
+                        mode: "symlink".to_string(),
+                        status: "ok".to_string(),
+                        synced_at: Some(1),
+                        last_error: None,
+                        source_hash: None,
+                    })
+                    .unwrap();
+            }
+
+            /// Deploy skills already in the library again, the way the app does.
+            fn redeploy(&self, name: &str, agents: &[&str]) {
+                let agents: Vec<String> = agents.iter().map(|agent| agent.to_string()).collect();
+                scenario_service::apply_skills_to_tools(
+                    &self.store,
+                    &[name.to_string()],
+                    &agents,
+                    scenario_service::BatchApplyMode::Add,
+                )
+                .unwrap();
+            }
+
             fn target(&self, name: &str, agent: &str) -> PathBuf {
-                self.tmp.path().join("agents").join(agent).join(name)
+                self.agent_dir(agent).join(name)
+            }
+
+            fn agent_dir(&self, agent: &str) -> PathBuf {
+                let paths: serde_json::Value = serde_json::from_str(
+                    &self
+                        .store
+                        .get_setting("custom_tool_paths")
+                        .unwrap()
+                        .unwrap(),
+                )
+                .unwrap();
+                PathBuf::from(paths[agent].as_str().unwrap())
             }
 
             fn recorded_mode(&self, name: &str, agent: &str) -> String {
@@ -799,6 +925,11 @@ mod tests {
                     .filter(|entry| entry.action == "convert_sync_mode")
                     .collect()
             }
+        }
+
+        #[cfg(windows)]
+        fn is_junction(path: &Path) -> bool {
+            sync_engine::entry_kind(path).unwrap() == sync_engine::EntryKind::Junction
         }
 
         fn per_agent(conversion: &scenario_service::StartupConversion) -> Vec<(&str, &str, usize)> {
@@ -860,14 +991,14 @@ mod tests {
             lib.deploy("demo", &["antigravity"]);
             let target = lib.target("demo", "antigravity");
             assert!(lib.is_link("demo", "antigravity"));
-            assert!(!sync_engine::is_directory_junction(&target));
+            assert!(!is_junction(&target));
             assert_eq!(lib.recorded_mode("demo", "antigravity"), "symlink");
 
             assert_eq!(convert_deployments_at_startup(&lib.store), None);
             let _withheld = sync_engine::withhold_symlink_privilege();
             assert_eq!(convert_deployments_at_startup(&lib.store), None);
             assert!(lib.is_link("demo", "antigravity"));
-            assert!(!sync_engine::is_directory_junction(&target));
+            assert!(!is_junction(&target));
             assert!(lib.conversion_audits().is_empty());
         }
 
@@ -884,7 +1015,7 @@ mod tests {
             assert!(!lib.is_link("demo", "antigravity"));
             assert!(lib.target("demo", "antigravity").join("SKILL.md").is_file());
             assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
-            assert!(sync_engine::is_directory_junction(&lib.target("demo", "claude_code")));
+            assert!(is_junction(&lib.target("demo", "claude_code")));
             assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
 
             assert_eq!(convert_deployments_at_startup(&lib.store), None);
@@ -912,10 +1043,10 @@ mod tests {
 
             let target = lib.target("demo", "antigravity");
             assert!(lib.is_link("demo", "antigravity"));
-            assert!(!sync_engine::is_directory_junction(&target));
+            assert!(!is_junction(&target));
             assert_eq!(lib.recorded_mode("demo", "antigravity"), "symlink");
             assert!(
-                sync_engine::is_directory_junction(&lib.target("demo", "claude_code")),
+                is_junction(&lib.target("demo", "claude_code")),
                 "Claude Code reads junctions: kept"
             );
             assert_eq!(convert_deployments_at_startup(&lib.store), None);
@@ -936,8 +1067,330 @@ mod tests {
             assert!(!lib.is_link("demo", "antigravity"));
             assert!(lib.target("demo", "antigravity").join("SKILL.md").is_file());
             assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
-            assert!(sync_engine::is_directory_junction(&lib.target("demo", "claude_code")));
+            assert!(is_junction(&lib.target("demo", "claude_code")));
             assert_eq!(convert_deployments_at_startup(&lib.store), None);
         }
+
+        /// Review finding 1: a junction whose target is gone is still a junction
+        /// Antigravity skips, so startup converts it; a true symbolic link
+        /// beside it is left alone.
+        #[cfg(windows)]
+        #[test]
+        fn a_dangling_antigravity_junction_is_converted_at_startup() {
+            let lib = library(&["antigravity"]);
+            let has_symlink = sync_engine::true_dir_symlinks_available(lib.tmp.path());
+            if has_symlink {
+                lib.deploy("kept", &["antigravity"]);
+                assert_eq!(
+                    sync_engine::entry_kind(&lib.target("kept", "antigravity")).unwrap(),
+                    sync_engine::EntryKind::Symlink
+                );
+            } else {
+                eprintln!("skipped the true-symlink half: this machine cannot make one");
+            }
+            lib.deploy_as_dangling_junction("demo", "antigravity");
+            let _withheld = sync_engine::withhold_symlink_privilege();
+
+            let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
+            assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 1)]);
+            assert_eq!(lib.conversion_audits().len(), 1);
+            assert!(!lib.is_link("demo", "antigravity"));
+            assert!(lib.target("demo", "antigravity").join("SKILL.md").is_file());
+            assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
+            if has_symlink {
+                assert_eq!(
+                    sync_engine::entry_kind(&lib.target("kept", "antigravity")).unwrap(),
+                    sync_engine::EntryKind::Symlink,
+                    "a true symbolic link is never converted"
+                );
+                assert_eq!(lib.recorded_mode("kept", "antigravity"), "symlink");
+            }
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+        }
+
+        /// Review finding 2: a conversion that fails is neither counted, audited
+        /// nor announced, and the junction it meant to replace stays.
+        #[cfg(windows)]
+        #[test]
+        fn a_failed_conversion_is_not_announced_and_keeps_the_junction() {
+            let lib = library(&["antigravity"]);
+            let _withheld = sync_engine::withhold_symlink_privilege();
+            lib.deploy_as_junctions("demo", &["antigravity"]);
+            let target = lib.target("demo", "antigravity");
+            central_repo::take_startup_errors();
+
+            let failing = sync_engine::fail_copies_after(0);
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+            drop(failing);
+
+            assert!(lib.conversion_audits().is_empty());
+            assert!(is_junction(&target), "the junction is still there");
+            assert!(target.join("SKILL.md").is_file(), "and still resolves");
+            assert_eq!(lib.recorded_mode("demo", "antigravity"), "symlink");
+            let errors = central_repo::take_startup_errors();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("demo@antigravity")),
+                "the failure is reported: {errors:?}"
+            );
+
+            let conversion = convert_deployments_at_startup(&lib.store).expect("retried");
+            assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 1)]);
+            assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
+        }
+
+        /// Review finding 4: one directory read by Antigravity and another
+        /// agent gets one deployment that serves both, recorded the same way on
+        /// both rows, whichever agent comes first.
+        #[cfg(windows)]
+        #[test]
+        fn a_directory_shared_with_antigravity_is_one_copy_in_either_order() {
+            for agents in [
+                ["antigravity", "claude_code"],
+                ["claude_code", "antigravity"],
+            ] {
+                let lib = library_sharing_one_dir(&agents);
+                let _withheld = sync_engine::withhold_symlink_privilege();
+                lib.deploy("demo", &agents);
+                let shared = lib.target("demo", "antigravity");
+                assert_eq!(shared, lib.target("demo", "claude_code"));
+                assert!(!lib.is_link("demo", "antigravity"), "{agents:?}: a copy");
+                assert!(shared.join("SKILL.md").is_file());
+                for agent in agents {
+                    assert_eq!(
+                        lib.recorded_mode("demo", agent),
+                        "copy",
+                        "{agents:?}: {agent}"
+                    );
+                }
+
+                // Each agent alone, in turn: neither brings the junction back.
+                for agent in agents {
+                    lib.redeploy("demo", &[agent]);
+                    assert!(
+                        !lib.is_link("demo", agent),
+                        "{agents:?}: still a copy after {agent}"
+                    );
+                }
+                for agent in agents {
+                    assert_eq!(lib.recorded_mode("demo", agent), "copy");
+                }
+                assert_eq!(convert_deployments_at_startup(&lib.store), None);
+            }
+        }
+
+        /// Review finding 4, through the startup sync and preset apply path:
+        /// desired targets in either order write the shared directory once.
+        #[cfg(windows)]
+        #[test]
+        fn desired_targets_sharing_a_directory_with_antigravity_write_one_copy() {
+            for agents in [
+                ["antigravity", "claude_code"],
+                ["claude_code", "antigravity"],
+            ] {
+                let lib = library_sharing_one_dir(&agents);
+                let source = lib.add_skill("demo");
+                let _withheld = sync_engine::withhold_symlink_privilege();
+                let desired: Vec<scenario_service::ScenarioSyncTarget> = agents
+                    .iter()
+                    .map(|agent| scenario_service::ScenarioSyncTarget {
+                        skill_id: "demo".to_string(),
+                        skill_name: "demo".to_string(),
+                        tool: agent.to_string(),
+                        source: source.clone(),
+                        target: lib.target("demo", agent),
+                        mode: sync_engine::SyncMode::Symlink,
+                        source_hash: None,
+                    })
+                    .collect();
+
+                let refusals =
+                    scenario_service::sync_desired_targets(&lib.store, &desired).unwrap();
+                assert!(refusals.is_empty(), "{agents:?}: {refusals:?}");
+                assert!(!lib.is_link("demo", "antigravity"), "{agents:?}: a copy");
+                for agent in agents {
+                    assert_eq!(
+                        lib.recorded_mode("demo", agent),
+                        "copy",
+                        "{agents:?}: {agent}"
+                    );
+                }
+                let refusals =
+                    scenario_service::sync_desired_targets(&lib.store, &desired).unwrap();
+                assert!(
+                    refusals.is_empty(),
+                    "{agents:?}: a second sync: {refusals:?}"
+                );
+                assert!(
+                    !lib.is_link("demo", "antigravity"),
+                    "{agents:?}: still a copy"
+                );
+            }
+        }
+
+        /// Review finding 4, from an earlier version's shared junction: the
+        /// startup conversion replaces it for Antigravity, and the other
+        /// agent's row follows what is now on disk, so its next deploy keeps
+        /// the copy.
+        #[cfg(windows)]
+        #[test]
+        fn a_shared_junction_converted_for_antigravity_stays_a_copy_for_both() {
+            let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
+            let _withheld = sync_engine::withhold_symlink_privilege();
+            lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
+            assert!(is_junction(&lib.target("demo", "claude_code")));
+
+            let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
+            assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 1)]);
+            assert!(!lib.is_link("demo", "antigravity"));
+            assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
+            assert_eq!(
+                lib.recorded_mode("demo", "claude_code"),
+                "copy",
+                "one directory, one record"
+            );
+
+            lib.redeploy("demo", &["claude_code"]);
+            assert!(
+                !lib.is_link("demo", "claude_code"),
+                "no junction in Antigravity's directory"
+            );
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+        }
+    }
+
+    /// Review finding 3: `repo set-path` from the CLI moves the library and
+    /// repoints the links it left; where only a junction can be made, the
+    /// Antigravity link becomes a copy recorded as one, and another agent's a
+    /// junction to the new location. Everything lives under a temporary home
+    /// and config, never the machine's.
+    #[cfg(windows)]
+    #[test]
+    fn a_cli_repo_move_repoints_antigravity_through_its_fallback() {
+        use std::fs;
+
+        struct Isolated {
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for Isolated {
+            fn drop(&mut self) {
+                central_repo::set_test_home_dir_override(None);
+                central_repo::set_test_config_path_override(None);
+                central_repo::set_test_base_dir_override(None);
+            }
+        }
+
+        let isolated = Isolated {
+            _lock: central_repo::test_base_dir_lock(),
+        };
+        central_repo::set_test_base_dir_override(None);
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("library");
+        let old_library = tmp.path().join("old-library");
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        let config = tmp.path().join("config").join("repo.json");
+        central_repo::set_test_config_path_override(Some(config.clone()));
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            serde_json::json!({ "repo_path": library, "repoint_from": old_library }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            dunce::simplified(&central_repo::base_dir()),
+            library.as_path()
+        );
+
+        // The library as the move left it: skills at the new location, the
+        // database still naming the old one.
+        let moved = library.join("skills").join("demo");
+        fs::create_dir_all(&moved).unwrap();
+        fs::write(moved.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let old_source = old_library.join("skills").join("demo");
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        store.insert_skill(&skill_at("demo", &old_source)).unwrap();
+
+        // Every agent deploys under the scratch directory, so the walk of the
+        // agents' skills directories never reaches the machine's own.
+        let agents_root = tmp.path().join("agents");
+        let paths: serde_json::Map<String, serde_json::Value> =
+            tool_adapters::default_tool_adapters()
+                .iter()
+                .map(|adapter| {
+                    let dir = agents_root.join(&adapter.key);
+                    (adapter.key.clone(), dir.to_string_lossy().into())
+                })
+                .collect();
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::Value::Object(paths).to_string(),
+            )
+            .unwrap();
+        fs::create_dir_all(&old_source).unwrap();
+        for agent in ["antigravity", "claude_code"] {
+            let link = agents_root.join(agent).join("demo");
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            junction::create(&old_source, &link).unwrap();
+            store
+                .insert_target(&SkillTargetRecord {
+                    id: format!("demo-{agent}"),
+                    skill_id: "demo".to_string(),
+                    tool: agent.to_string(),
+                    target_path: link.to_string_lossy().to_string(),
+                    mode: "symlink".to_string(),
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                })
+                .unwrap();
+        }
+        fs::remove_dir_all(&old_library).unwrap();
+        drop(store);
+
+        let _withheld = sync_engine::withhold_symlink_privilege();
+        let store = initialize_cli_store_moving_repo().unwrap();
+
+        let recorded = |agent: &str| {
+            store
+                .get_targets_for_skill("demo")
+                .unwrap()
+                .into_iter()
+                .find(|target| target.tool == agent)
+                .unwrap()
+                .mode
+        };
+        let antigravity = agents_root.join("antigravity").join("demo");
+        assert_eq!(
+            sync_engine::entry_kind(&antigravity).unwrap(),
+            sync_engine::EntryKind::Other
+        );
+        assert!(
+            antigravity.join("SKILL.md").is_file(),
+            "a copy of the moved skill"
+        );
+        assert_eq!(recorded("antigravity"), "copy");
+        let claude_code = agents_root.join("claude_code").join("demo");
+        assert_eq!(
+            sync_engine::entry_kind(&claude_code).unwrap(),
+            sync_engine::EntryKind::Junction
+        );
+        assert_eq!(
+            fs::read_link(&claude_code).unwrap(),
+            moved,
+            "pointed at the new location"
+        );
+        assert_eq!(recorded("claude_code"), "symlink");
+        assert_eq!(
+            store.get_skill_by_id("demo").unwrap().unwrap().central_path,
+            moved.to_string_lossy()
+        );
+        assert!(
+            central_repo::take_repoint_from().is_none(),
+            "every link repointed: the marker is cleared"
+        );
+        drop(isolated);
     }
 }

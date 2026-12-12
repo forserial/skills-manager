@@ -315,25 +315,114 @@ pub fn link_fallback_for_tool(tool_key: &str) -> LinkFallback {
     }
 }
 
-/// Whether `path` is a directory junction rather than a true symbolic link.
-/// std reports both as `is_symlink()`; only the reparse tag tells them apart.
-/// `false` off Windows, and for a junction whose pointee is gone.
-pub fn is_directory_junction(path: &Path) -> bool {
-    #[cfg(windows)]
+/// The fallback for one physical deployment that several agents read, such
+/// as a skills directory two adapters share: a copy as soon as one of them
+/// skips junctions, since a junction there would deploy nothing to it.
+pub fn link_fallback_for_tools<'a>(tools: impl IntoIterator<Item = &'a str>) -> LinkFallback {
+    if tools
+        .into_iter()
+        .any(|tool| link_fallback_for_tool(tool) == LinkFallback::Copy)
     {
-        junction::exists(path).unwrap_or(false)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        false
+        LinkFallback::Copy
+    } else {
+        LinkFallback::JunctionThenCopy
     }
 }
 
+/// What is at a path, read without following a link. On Windows std reports a
+/// junction and a true symbolic link alike (`is_symlink()`), so the reparse
+/// tag decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Absent,
+    /// A true symbolic link: on Windows, an `IO_REPARSE_TAG_SYMLINK` reparse point.
+    Symlink,
+    /// A directory junction (`IO_REPARSE_TAG_MOUNT_POINT`), dangling or not.
+    /// Never seen off Windows.
+    Junction,
+    /// A directory, a file, or a reparse point of another kind.
+    Other,
+}
+
+/// Read what is at `path` without following it. An error means the entry
+/// could not be inspected, and is never reported as one kind or another.
+pub fn entry_kind(path: &Path) -> std::io::Result<EntryKind> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(EntryKind::Absent),
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    {
+        reparse_entry_kind(path, &metadata)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(if metadata.file_type().is_symlink() {
+            EntryKind::Symlink
+        } else {
+            EntryKind::Other
+        })
+    }
+}
+
+/// The reparse tag of `path`, read from the reparse point itself. A junction
+/// whose target is gone is still a junction, and the attributes-only handle,
+/// sharing everything, cannot be refused by another program's open handle.
+/// (`junction::exists` follows the link first and opens with no sharing.)
+#[cfg(windows)]
+fn reparse_entry_kind(path: &Path, metadata: &std::fs::Metadata) -> std::io::Result<EntryKind> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    };
+
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(EntryKind::Other);
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    // SAFETY: the handle stays open for the call, and `info` is a
+    // FILE_ATTRIBUTE_TAG_INFO of exactly the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            std::ptr::addr_of_mut!(info).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if read == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(match info.ReparseTag {
+        IO_REPARSE_TAG_SYMLINK => EntryKind::Symlink,
+        IO_REPARSE_TAG_MOUNT_POINT => EntryKind::Junction,
+        _ => EntryKind::Other,
+    })
+}
+
 /// Whether `target` is a junction that `tool_key`'s agent would not read: a
-/// deployment that deploys nothing, whatever its record says.
-pub fn tool_skips_junction_at(tool_key: &str, target: &Path) -> bool {
-    link_fallback_for_tool(tool_key) == LinkFallback::Copy && is_directory_junction(target)
+/// deployment that deploys nothing, whatever its record says. Only the path
+/// of an agent that skips junctions is inspected.
+pub fn tool_skips_junction_at(tool_key: &str, target: &Path) -> std::io::Result<bool> {
+    if link_fallback_for_tool(tool_key) != LinkFallback::Copy {
+        return Ok(false);
+    }
+    Ok(entry_kind(target)? == EntryKind::Junction)
 }
 
 #[cfg(all(windows, test))]
@@ -415,7 +504,14 @@ pub fn sync_skill_for_tool(
     sync_skill_with_fallback(source, target, mode, policy, link_fallback_for_tool(tool_key))
 }
 
-fn sync_skill_with_fallback(
+/// [`sync_skill`] with the link fallback chosen by the caller, for a target
+/// several agents share (see [`link_fallback_for_tools`]).
+///
+/// The new deployment is made beside the target first (`.X.staged-<uuid>`, as
+/// installs name theirs) and swapped in only once it is complete: a copy that
+/// fails partway, or a link that cannot be made, leaves whatever was at the
+/// target as it was.
+pub fn sync_skill_with_fallback(
     source: &Path,
     target: &Path,
     mode: SyncMode,
@@ -427,8 +523,11 @@ fn sync_skill_with_fallback(
     // that knows about freshness and can short-circuit. A junction resolves
     // to the source like a link, but an agent that skips junctions reads
     // nothing there, so for it the junction is replaced.
-    let skipped_junction = fallback == LinkFallback::Copy && is_directory_junction(target);
-    if is_target_current(source, target, mode, None, None) && !skipped_junction {
+    let skipped_junction = fallback == LinkFallback::Copy
+        && entry_kind(target)
+            .with_context(|| format!("Cannot inspect existing target {:?}", target))?
+            == EntryKind::Junction;
+    if !skipped_junction && is_target_current(source, target, mode, None, None) {
         return Ok(mode);
     }
 
@@ -448,33 +547,54 @@ fn sync_skill_with_fallback(
 
     ensure_dst_not_inside_src(source, target)?;
 
-    // Remove exactly what we classified. Passing `state` keeps a directory
-    // that appeared since the check from being swallowed by `remove_dir_all`:
-    // the removal is type-specific, so it fails instead. Errors propagate —
-    // the old `.ok()` could leave the target in place and then create over it.
-    remove_classified_target(target, state)
-        .with_context(|| format!("Failed to remove existing target {:?}", target))?;
+    let staged = sibling_path(target, "staged")?;
+    crate::core::file_watcher::mute_self_writes(&staged);
+    let written = match write_deployment(source, &staged, mode, fallback) {
+        Ok(written) => written,
+        Err(err) => {
+            discard_staged(&staged);
+            return Err(err.context(format!(
+                "Failed to deploy {:?}; the existing target was left as it was",
+                target
+            )));
+        }
+    };
+    if let Err(err) = swap_into_place(target, state, &staged) {
+        discard_staged(&staged);
+        return Err(err);
+    }
+    Ok(written)
+}
 
+/// Make a deployment of `source` at `at`, where nothing is. Returns the mode
+/// actually made, which a link fallback can turn into `Copy`.
+fn write_deployment(
+    source: &Path,
+    at: &Path,
+    mode: SyncMode,
+    fallback: LinkFallback,
+) -> Result<SyncMode> {
     match mode {
         SyncMode::Symlink => {
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(source, target).with_context(|| {
-                    format!("Failed to create symlink {:?} -> {:?}", target, source)
+                let _ = fallback;
+                std::os::unix::fs::symlink(source, at).with_context(|| {
+                    format!("Failed to create symlink {:?} -> {:?}", at, source)
                 })?;
                 Ok(SyncMode::Symlink)
             }
             #[cfg(windows)]
             {
-                match create_dir_symlink(source, target) {
+                match create_dir_symlink(source, at) {
                     Ok(()) => Ok(SyncMode::Symlink),
                     Err(err) if fallback == LinkFallback::Copy => {
                         log::info!(
                             "symlink_dir {:?} -> {:?} failed ({err}); copying instead of a junction the agent would skip",
-                            target,
+                            at,
                             source
                         );
-                        copy_dir_recursive(source, target)?;
+                        copy_dir_recursive(source, at)?;
                         Ok(SyncMode::Copy)
                     }
                     Err(err) => {
@@ -490,11 +610,11 @@ fn sync_skill_with_fallback(
                         // std treats mount points as symlinks (`is_symlink()`,
                         // `read_link`), so freshness checks and removal handle
                         // it exactly like a real directory symlink.
-                        match junction::create(source, target) {
+                        match junction::create(source, at) {
                             Ok(()) => {
                                 log::info!(
                                     "symlink_dir {:?} -> {:?} failed ({err}); created directory junction instead",
-                                    target,
+                                    at,
                                     source
                                 );
                                 Ok(SyncMode::Symlink)
@@ -502,10 +622,10 @@ fn sync_skill_with_fallback(
                             Err(junction_err) => {
                                 log::warn!(
                                     "symlink_dir ({err}) and junction ({junction_err}) both failed for {:?} -> {:?}, falling back to copy",
-                                    target,
+                                    at,
                                     source
                                 );
-                                copy_dir_recursive(source, target)?;
+                                copy_dir_recursive(source, at)?;
                                 Ok(SyncMode::Copy)
                             }
                         }
@@ -514,14 +634,101 @@ fn sync_skill_with_fallback(
             }
             #[cfg(all(not(unix), not(windows)))]
             {
-                copy_dir_recursive(source, target)?;
+                let _ = fallback;
+                copy_dir_recursive(source, at)?;
                 Ok(SyncMode::Copy)
             }
         }
         SyncMode::Copy => {
-            copy_dir_recursive(source, target)?;
+            copy_dir_recursive(source, at)?;
             Ok(SyncMode::Copy)
         }
+    }
+}
+
+/// A hidden name beside `target`: `.X.staged-<uuid>` for a deployment being
+/// made, `.X.backup-<uuid>` for the one it replaces, as installs and updates
+/// name theirs in the library (sm-69q.20).
+fn sibling_path(target: &Path, kind: &str) -> Result<PathBuf> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("Deployment target {:?} has no name", target))?;
+    Ok(target.with_file_name(format!(
+        ".{}.{kind}-{}",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    )))
+}
+
+/// Put the deployment made at `staged` in place of what was classified at
+/// `target` as `state`. The old entry is moved aside, and removed only once
+/// the new one is in place; when a step fails before that, it is put back, so
+/// a failed replacement never loses the deployment that was there.
+fn swap_into_place(target: &Path, state: TargetState, staged: &Path) -> Result<()> {
+    if state == TargetState::Absent {
+        return std::fs::rename(staged, target)
+            .with_context(|| format!("Failed to move the new deployment into {:?}", target));
+    }
+    let backup = sibling_path(target, "backup")?;
+    crate::core::file_watcher::mute_self_writes(&backup);
+    // A rename moves a link itself, never what it points to.
+    std::fs::rename(target, &backup)
+        .with_context(|| format!("Failed to set aside existing target {:?}", target))?;
+
+    // Removal is by type only (#363): an entry that changed since it was
+    // classified is not the one authorized, so it goes back untouched.
+    let moved = classify_target(&backup, None);
+    if !matches!(&moved, Ok(moved) if same_kind(*moved, state)) {
+        put_back(&backup, target)?;
+        anyhow::bail!(
+            "Refusing to replace {:?}: it changed while it was being replaced, and was left as it was",
+            target
+        );
+    }
+    if let Err(err) = std::fs::rename(staged, target) {
+        put_back(&backup, target)?;
+        return Err(anyhow::Error::from(err).context(format!(
+            "Failed to move the new deployment into {:?}; the existing target was put back",
+            target
+        )));
+    }
+    if let Err(err) = remove_classified_target(&backup, state) {
+        log::warn!(
+            "Replaced {:?}, but the previous deployment set aside at {:?} could not be removed: {err}",
+            target,
+            backup
+        );
+    }
+    Ok(())
+}
+
+fn put_back(backup: &Path, target: &Path) -> Result<()> {
+    std::fs::rename(backup, target).with_context(|| {
+        format!(
+            "Failed to put the previous deployment back at {:?}; it is at {:?}",
+            target, backup
+        )
+    })
+}
+
+/// Link, directory or file, whatever a link points to.
+fn same_kind(a: TargetState, b: TargetState) -> bool {
+    use TargetState::*;
+    matches!(
+        (a, b),
+        (LinkToSource | ForeignLink, LinkToSource | ForeignLink)
+            | (RealDir, RealDir)
+            | (RealFile, RealFile)
+    )
+}
+
+/// Remove a deployment that was never swapped in. It is ours by construction.
+fn discard_staged(staged: &Path) {
+    if let Err(err) = remove_target(staged) {
+        log::warn!(
+            "Could not remove the unfinished deployment {:?}: {err}",
+            staged
+        );
     }
 }
 
@@ -765,10 +972,47 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
             }
             copy_dir_recursive(&entry.path(), &dest_path)?;
         } else {
+            #[cfg(test)]
+            simulated_copy_failure()?;
             std::fs::copy(entry.path(), &dest_path)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPIES_BEFORE_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, this thread's deployment copies fail after `copies` files, the
+/// way a full disk or a locked file fails one partway.
+#[cfg(test)]
+pub(crate) struct FailingCopies(());
+
+#[cfg(test)]
+pub(crate) fn fail_copies_after(copies: usize) -> FailingCopies {
+    COPIES_BEFORE_FAILURE.with(|left| left.set(Some(copies)));
+    FailingCopies(())
+}
+
+#[cfg(test)]
+impl Drop for FailingCopies {
+    fn drop(&mut self) {
+        COPIES_BEFORE_FAILURE.with(|left| left.set(None));
+    }
+}
+
+#[cfg(test)]
+fn simulated_copy_failure() -> std::io::Result<()> {
+    COPIES_BEFORE_FAILURE.with(|left| match left.get() {
+        Some(0) => Err(std::io::Error::other("simulated copy failure")),
+        Some(copies) => {
+            left.set(Some(copies - 1));
+            Ok(())
+        }
+        None => Ok(()),
+    })
 }
 
 #[cfg(test)]
@@ -866,7 +1110,7 @@ mod tests {
             sync_skill_for_tool("cursor", &src, &cursor, SyncMode::Symlink, ReplacePolicy::NoClobber)
                 .unwrap();
         assert_eq!(mode, SyncMode::Symlink);
-        assert!(is_directory_junction(&cursor));
+        assert_eq!(entry_kind(&cursor).unwrap(), EntryKind::Junction);
     }
 
     /// A junction from an earlier deployment deploys nothing to Antigravity,
@@ -883,20 +1127,27 @@ mod tests {
         let recorded_link = ReplacePolicy::Recorded { mode: "symlink" };
 
         junction::create(&src, &tgt).unwrap();
-        assert!(is_directory_junction(&tgt));
-        assert!(tool_skips_junction_at(ANTIGRAVITY, &tgt));
-        assert!(!tool_skips_junction_at("cursor", &tgt));
+        assert_eq!(entry_kind(&tgt).unwrap(), EntryKind::Junction);
+        assert!(tool_skips_junction_at(ANTIGRAVITY, &tgt).unwrap());
+        assert!(!tool_skips_junction_at("cursor", &tgt).unwrap());
         let mode = sync_skill_for_tool("cursor", &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
         assert_eq!(mode, SyncMode::Symlink);
-        assert!(is_directory_junction(&tgt), "another agent's junction is current");
+        assert_eq!(
+            entry_kind(&tgt).unwrap(),
+            EntryKind::Junction,
+            "another agent's junction is current"
+        );
 
         if true_dir_symlinks_available(tmp.path()) {
             let mode =
                 sync_skill_for_tool(ANTIGRAVITY, &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
             assert_eq!(mode, SyncMode::Symlink);
-            assert!(fs::symlink_metadata(&tgt).unwrap().file_type().is_symlink());
-            assert!(!is_directory_junction(&tgt), "a true symbolic link now");
-            assert!(!tool_skips_junction_at(ANTIGRAVITY, &tgt));
+            assert_eq!(
+                entry_kind(&tgt).unwrap(),
+                EntryKind::Symlink,
+                "a true symbolic link now"
+            );
+            assert!(!tool_skips_junction_at(ANTIGRAVITY, &tgt).unwrap());
             let mode =
                 sync_skill_for_tool(ANTIGRAVITY, &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
             assert_eq!(mode, SyncMode::Symlink, "a true symbolic link is current");
@@ -911,6 +1162,171 @@ mod tests {
         assert_eq!(mode, SyncMode::Copy);
         assert_eq!(classify_target(&tgt, Some(&src)).unwrap(), TargetState::RealDir);
         assert!(src.join("SKILL.md").is_file(), "replacing the junction left the source alone");
+    }
+
+    /// Finding 1: the reparse tag is read from the entry itself, so a junction
+    /// whose target is gone is still a junction, and a true symbolic link is
+    /// never one.
+    #[cfg(windows)]
+    #[test]
+    fn entry_kind_tells_a_dangling_junction_from_a_true_symlink() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        let dir = tmp.path().join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        let file = tmp.path().join("file");
+        fs::write(&file, "x").unwrap();
+
+        let dangling = tmp.path().join("dangling");
+        junction::create(&src, &dangling).unwrap();
+        let symlink = tmp.path().join("symlink");
+        let has_symlink = true_dir_symlinks_available(tmp.path())
+            && std::os::windows::fs::symlink_dir(&src, &symlink).is_ok();
+        fs::remove_dir(&src).unwrap();
+
+        assert!(!dangling.exists(), "the junction resolves to nothing");
+        assert_eq!(entry_kind(&dangling).unwrap(), EntryKind::Junction);
+        assert!(tool_skips_junction_at(ANTIGRAVITY, &dangling).unwrap());
+        assert!(!tool_skips_junction_at("cursor", &dangling).unwrap());
+        assert_eq!(entry_kind(&dir).unwrap(), EntryKind::Other);
+        assert_eq!(entry_kind(&file).unwrap(), EntryKind::Other);
+        assert_eq!(
+            entry_kind(&tmp.path().join("absent")).unwrap(),
+            EntryKind::Absent
+        );
+        if has_symlink {
+            assert_eq!(entry_kind(&symlink).unwrap(), EntryKind::Symlink);
+            assert!(!tool_skips_junction_at(ANTIGRAVITY, &symlink).unwrap());
+        } else {
+            eprintln!("skipped the true-symlink case: this machine cannot create one");
+        }
+    }
+
+    /// Finding 1: an entry that cannot be inspected is an error, never a
+    /// verdict that it is fine.
+    #[test]
+    fn entry_kind_reports_an_uninspectable_path_as_an_error() {
+        let tmp = tempdir().unwrap();
+        assert_eq!(
+            entry_kind(&tmp.path().join("absent")).unwrap(),
+            EntryKind::Absent
+        );
+        let unreadable = tmp.path().join("bad\0name");
+        assert!(entry_kind(&unreadable).is_err());
+        assert!(tool_skips_junction_at(ANTIGRAVITY, &unreadable).is_err());
+    }
+
+    /// Finding 2: a replacement that fails partway leaves the deployment that
+    /// was there, and nothing half-made beside it.
+    #[test]
+    fn a_failed_replacement_keeps_the_existing_deployment() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# new").unwrap();
+        fs::write(src.join("notes.md"), "new notes").unwrap();
+        let agents = tmp.path().join("agents");
+        let tgt = agents.join("demo");
+        fs::create_dir_all(&tgt).unwrap();
+        fs::write(tgt.join("SKILL.md"), "# old").unwrap();
+
+        let failing = fail_copies_after(1);
+        let err = sync_skill(
+            &src,
+            &tgt,
+            SyncMode::Copy,
+            ReplacePolicy::Recorded { mode: "copy" },
+        )
+        .unwrap_err();
+        drop(failing);
+
+        assert!(
+            format!("{err:#}").contains("simulated copy failure"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read_to_string(tgt.join("SKILL.md")).unwrap(), "# old");
+        assert!(!tgt.join("notes.md").exists());
+        let names: Vec<_> = fs::read_dir(&agents)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("demo")],
+            "no leftovers beside it"
+        );
+
+        let mode = sync_skill(
+            &src,
+            &tgt,
+            SyncMode::Copy,
+            ReplacePolicy::Recorded { mode: "copy" },
+        )
+        .unwrap();
+        assert_eq!(mode, SyncMode::Copy);
+        assert_eq!(fs::read_to_string(tgt.join("SKILL.md")).unwrap(), "# new");
+        assert_eq!(
+            fs::read_dir(&agents).unwrap().count(),
+            1,
+            "the old copy was removed"
+        );
+    }
+
+    /// Finding 2: an Antigravity junction whose replacement copy fails stays
+    /// in place: a failed conversion never removes the deployment it meant to
+    /// replace.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_junction_conversion_keeps_the_junction() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# hello").unwrap();
+        let agents = tmp.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        let tgt = agents.join("demo");
+        junction::create(&src, &tgt).unwrap();
+        let _no_symlinks = withhold_symlink_privilege();
+
+        let failing = fail_copies_after(0);
+        let result = sync_skill_for_tool(
+            ANTIGRAVITY,
+            &src,
+            &tgt,
+            SyncMode::Symlink,
+            ReplacePolicy::Recorded { mode: "symlink" },
+        );
+        drop(failing);
+
+        assert!(result.is_err());
+        assert_eq!(entry_kind(&tgt).unwrap(), EntryKind::Junction);
+        assert!(
+            tgt.join("SKILL.md").is_file(),
+            "the junction still resolves"
+        );
+        assert_eq!(
+            fs::read_dir(&agents).unwrap().count(),
+            1,
+            "no leftovers beside it"
+        );
+    }
+
+    #[test]
+    fn link_fallback_for_tools_copies_when_any_participant_skips_junctions() {
+        assert_eq!(link_fallback_for_tools([]), LinkFallback::JunctionThenCopy);
+        assert_eq!(
+            link_fallback_for_tools(["cursor", "claude_code"]),
+            LinkFallback::JunctionThenCopy
+        );
+        assert_eq!(
+            link_fallback_for_tools(["cursor", ANTIGRAVITY]),
+            LinkFallback::Copy
+        );
+        assert_eq!(
+            link_fallback_for_tools([ANTIGRAVITY, "cursor"]),
+            LinkFallback::Copy
+        );
     }
 
     #[test]

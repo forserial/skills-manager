@@ -2211,6 +2211,8 @@ fn run_skill_deployment(
     // (#654, #653).
     let configured_mode = store.get_setting("sync_mode")?;
     let mut conversions: Vec<DeploymentConversion> = Vec::new();
+    let mut off_mode_pairs: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     if deploy {
         for target in existing_targets.iter().filter(|target| target.status == "ok") {
             let Some(skill) = skills.iter().find(|skill| skill.id == target.skill_id) else {
@@ -2219,26 +2221,29 @@ fn run_skill_deployment(
             if !agent_keys.contains(&target.tool) {
                 continue;
             }
-            if let Some(reason) = scenario_service::off_mode_reason(target, configured_mode.as_deref()) {
-                conversions.push(DeploymentConversion {
-                    skill: skill.name.clone(),
-                    agent: target.tool.clone(),
-                    target_path: target.target_path.clone(),
-                    recorded_mode: target.mode.clone(),
-                    reason,
-                });
-            }
+            // A requested deployment that cannot be inspected stops the
+            // command: it is neither counted as deployed nor rewritten blind.
+            let Some(reason) =
+                scenario_service::off_mode_reason(target, configured_mode.as_deref())
+                    .map_err(map_app_err)?
+            else {
+                continue;
+            };
+            off_mode_pairs.insert((target.skill_id.clone(), target.tool.clone()));
+            conversions.push(DeploymentConversion {
+                skill: skill.name.clone(),
+                agent: target.tool.clone(),
+                target_path: target.target_path.clone(),
+                recorded_mode: target.mode.clone(),
+                reason,
+            });
         }
     }
     let existing: std::collections::HashSet<(String, String)> = existing_targets
         .iter()
-        .filter(|target| {
-            !deploy
-                || (target.status == "ok"
-                    && scenario_service::off_mode_reason(target, configured_mode.as_deref())
-                        .is_none())
-        })
+        .filter(|target| !deploy || target.status == "ok")
         .map(|target| (target.skill_id.clone(), target.tool.clone()))
+        .filter(|pair| !off_mode_pairs.contains(pair))
         .collect();
     let changed: std::collections::HashSet<(String, String)> = skills
         .iter()
