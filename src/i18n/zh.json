@@ -398,7 +398,15 @@
       "available": "可更新",
       "error": "检查失败",
       "localOnly": "本地来源",
-      "sourceMissing": "原路径丢失"
+      "sourceMissing": "原路径丢失",
+      "sourceGone": "上游已删除",
+      "sourceUnreachable": "无法访问来源",
+      "pinned": "已固定"
+    },
+    "sourceState": {
+      "goneHint": "这个 Skill 已不在来源仓库的原路径中。本地副本、本地修改和来源绑定都会保留，自动更新会跳过它。可以手动更新再查找一次，或把它指向其他来源。",
+      "unreachableHint": "来源仓库没有响应：可能是网络、凭据问题，或仓库已设为私有、改名或删除。在你手动更新或更换来源之前，自动更新会跳过这个 Skill。",
+      "switchSuggestion": "一个关注的上游中仍有它。要把这个 Skill 的来源切换过去，请运行："
     },
     "updateActions": {
       "check": "检查",
@@ -467,6 +475,8 @@
     "batchUpdate": "更新 {{count}} 个",
     "batchUpdated": "已批量更新 {{count}} 个 Skill",
     "batchAlreadyUpToDate": "{{count}} 个 Skill 已是最新",
+    "batchSourceGone": "{{count}} 个 Skill 上游已删除，已保留本地副本",
+    "batchSourceUnreachable": "{{count}} 个 Skill 无法访问来源仓库",
     "batchUpdateFailed": "{{count}} 个 Skill 更新失败",
     "deleteSelected": "删除 {{count}} 个",
     "batchDeleteConfirm": "确定彻底删除选中的 {{count}} 个 Skill 吗？中央仓库文件、Preset 关联和已同步到各 Agent 的目标都会被移除。",

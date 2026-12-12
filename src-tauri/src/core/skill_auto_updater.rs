@@ -150,6 +150,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
         .get_all_skills()
         .map_err(|err| format!("get_all_skills failed: {err}"))?
         .into_iter()
+        .filter(|skill| !crate::core::source_state::skipped_by_rounds(skill)) // sm-2eo.4
         .map(|s| s.id)
         .collect();
 
@@ -244,6 +245,53 @@ pub(crate) struct RoundCounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From upstream 2962ed0. A round reads pins, fork files and the repo lock
+    /// under the base folder, so this fork's version runs in a temporary one.
+    #[test]
+    fn background_round_leaves_terminal_sources_untouched() {
+        use crate::core::central_repo;
+        use crate::core::skill_store::SkillRecord;
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(tmp.path().join("config.json")));
+        central_repo::set_test_base_dir_override(Some(tmp.path().join("base")));
+        let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "gone".into(),
+                name: "gone".into(),
+                description: None,
+                source_type: "git".into(),
+                source_ref: Some("file:///missing".into()),
+                source_ref_resolved: None,
+                source_subpath: Some("skills/gone".into()),
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: tmp.path().join("gone").display().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".into(),
+                update_status: "source_gone".into(),
+                last_checked_at: Some(1),
+                last_check_error: None,
+            })
+            .unwrap();
+        store.set_setting(SETTING_APPLY, "on").unwrap();
+        let rounds = (run_round_blocking(&store), run_round_blocking(&store));
+        let stored = store.get_skill_by_id("gone").unwrap().unwrap();
+        central_repo::set_test_base_dir_override(None);
+        central_repo::set_test_config_path_override(None);
+        central_repo::set_test_home_dir_override(None);
+        rounds.0.unwrap();
+        rounds.1.unwrap();
+        assert_eq!(stored.update_status, "source_gone");
+        assert_eq!(stored.last_checked_at, Some(1));
+    }
 
     #[test]
     fn parse_interval_known_values() {

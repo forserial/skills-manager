@@ -209,8 +209,8 @@ named skill. Read each row's `outcome` before deciding what to do.
 | `held_removals` | Updating would delete listed paths. Review or rescue them before approving removals in the app. |
 | `held_overwrites` | Updating would replace local edits or files whose baseline is uncertain. Review the paths and `held_back_reason` below. |
 | `held_merge_conflict` | A named update left conflicts for the owner. Use `skills merge status`, then `resolve` and `apply` after reviewing the choices. |
-| `source_gone` | Reserved for a source confirmed gone. Keep the library copy or point the skill at a replacement source. |
-| `source_unreachable` | Reserved for a source that could not be reached. Check the URL, credentials and connection, then retry manually. |
+| `source_gone` | The repository was fetched and no longer has the skill at its path. The library copy, its local edits, its baseline and its source binding are kept. Point the skill at a replacement with `skills set-source` (see `suggested_sources`), or retry `skills update <skill>` once upstream restores it. |
+| `source_unreachable` | The repository did not answer: a network failure, a refused credential, or a host's "not found" (which a private or renamed repository also gives). Its `error` holds the answer. Check the URL, credentials and connection, then retry `skills update <skill>` or use `skills set-source`. |
 | `failed` | This skill could not be refreshed. Read its `error` and correct the cause. Naming a website snapshot explicitly produces this outcome. |
 
 The exit code describes the whole invocation.
@@ -228,9 +228,24 @@ failures and holds, and keeps `1` for command-level errors.
 `held_removals` takes precedence when an update would both remove and
 overwrite files. Review both path lists before approving.
 
-`skipped` is always present and is true only for an unrefreshable source
-passed over by `--all`. The following row excerpts show how the existing
-fields identify affected paths and reasons.
+`skipped` is always present and is true only for a skill passed over by
+`--all`: an unrefreshable source, or a skill already in a source state.
+
+**Source states persist.** Every row carries `update_status`, the skill's state
+once the attempt is over; read it rather than inferring "up to date" from
+`refreshed: false`. `source_gone` and `source_unreachable` stay until the owner
+acts: a named `skills update <skill>` (it runs the full lookup again and ends the
+state when it succeeds) or `skills set-source`. `skills check`, `--force` included, automatic updates and `update --all`
+leave them alone and report `skipped: true`. Only a fetched tree that lacks the
+skill proves `source_gone`; a symlinked or unsafe path, or a walk that could
+not finish, stays an ordinary `failed`, and a host's "not found" is
+`source_unreachable`. A pinned skill whose source is gone reports
+`outcome: "pinned"` with `update_status: "source_gone"`. For a gone skill,
+`suggested_sources` lists the watched upstreams (`skills watch`) it could be
+pointed at: `skills set-source <skill> --git-url <git_url> --subpath <subpath>`.
+
+The following row excerpts show how the existing fields identify affected
+paths and reasons.
 
 ```jsonc
 { "name": "a", "outcome": "merged", "refreshed": true, "merged": ["SKILL.md"] }
@@ -239,6 +254,10 @@ fields identify affected paths and reasons.
 { "name": "d", "outcome": "held_overwrites", "refreshed": false, "held_back_overwrites": ["library: SKILL.md"],
   "held_back_reason": "local_changes" }
 { "name": "e", "outcome": "held_merge_conflict", "refreshed": false, "merge_conflicts": [{ "path": "SKILL.md", "kind": "text" }] }
+{ "name": "f", "outcome": "source_gone", "update_status": "source_gone", "refreshed": false, "error": null,
+  "suggested_sources": [{ "git_url": "https://github.com/you/fork.git", "subpath": "skills/f", "branch": null }] }
+{ "name": "g", "outcome": "source_unreachable", "update_status": "source_unreachable", "refreshed": false,
+  "error": "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403" }
 ```
 
 - A held row (`held_back_removals`, `held_back_overwrites`, `merge_conflicts`)

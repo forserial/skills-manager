@@ -811,6 +811,18 @@ export function MySkills() {
     await Promise.all([refreshManagedSkills(), refreshTools()]);
   };
 
+  /** Skills a batch update found gone from, or unable to reach, their source (sm-2eo.4). */
+  const toastSourceStates = (result: api.BatchUpdateSkillsResult) => {
+    const gone = result.source_gone ?? [];
+    if (gone.length > 0) {
+      toast.info(t("mySkills.batchSourceGone", { count: gone.length }));
+    }
+    const unreachable = result.source_unreachable ?? [];
+    if (unreachable.length > 0) {
+      toast.warning(t("mySkills.batchSourceUnreachable", { count: unreachable.length }));
+    }
+  };
+
   const handleBatchRefresh = async () => {
     const refreshableSkills = skills.filter((skill) => selectedIds.has(skill.id) && canRefresh(skill));
     if (refreshableSkills.length === 0) return;
@@ -821,6 +833,7 @@ export function MySkills() {
       if (result.refreshed > 0) {
         toast.success(t("mySkills.batchUpdated", { count: result.refreshed }));
       }
+      toastSourceStates(result);
       if (result.unchanged > 0) {
         toast.info(t("mySkills.batchAlreadyUpToDate", { count: result.unchanged }));
       }
@@ -874,6 +887,7 @@ export function MySkills() {
       if (result.refreshed > 0) {
         toast.success(t("mySkills.batchUpdated", { count: result.refreshed }));
       }
+      toastSourceStates(result);
       if (result.unchanged > 0) {
         toast.info(t("mySkills.batchAlreadyUpToDate", { count: result.unchanged }));
       }
@@ -971,7 +985,11 @@ export function MySkills() {
           return;
         }
         const mergedCount = (result.merge?.merged.length ?? 0) + (result.merge?.resolved.length ?? 0);
-        if (result.content_changed && mergedCount > 0) {
+        if (result.skill.update_status === "source_gone") {
+          toast.info(t("mySkills.updateStatus.sourceGone"));
+        } else if (result.skill.update_status === "source_unreachable") {
+          toast.warning(t("mySkills.updateStatus.sourceUnreachable"));
+        } else if (result.content_changed && mergedCount > 0) {
           toast.success(t("mergeUpdate.applied", { count: mergedCount }));
         } else if (result.content_changed) {
           toast.success(t("mySkills.updateActions.updated"));
@@ -1271,6 +1289,25 @@ export function MySkills() {
       };
     }
     return null;
+  };
+
+  /** A source state (sm-2eo.4), with the pin beside it when there is one:
+   *  neither may hide the other (owner's decision, detail 2). */
+  const statusBadges = (skill: ManagedSkill) => {
+    const sourceState =
+      skill.update_status === "source_gone"
+        ? { label: t("mySkills.updateStatus.sourceGone"), className: "bg-surface-active text-muted" }
+        : skill.update_status === "source_unreachable"
+          ? {
+              label: t("mySkills.updateStatus.sourceUnreachable"),
+              className: "bg-amber-500/12 text-amber-600 dark:text-amber-400",
+            }
+          : null;
+    if (sourceState && skill.pin?.pinned) {
+      return [sourceState, { label: t("mySkills.updateStatus.pinned"), className: "bg-surface-hover text-muted" }];
+    }
+    const badge = sourceState ?? statusBadge(skill);
+    return badge ? [badge] : [];
   };
 
   return (
@@ -1584,7 +1621,7 @@ export function MySkills() {
             const enabledInPreset = viewedPreset
               ? skill.preset_ids.includes(viewedPreset.id)
               : false;
-            const badge = statusBadge(skill);
+            const badges = statusBadges(skill);
             const hasUpdate =
               skill.update_status === "update_available" && canRefresh(skill);
             // The header pill is hidden in multi-select, so the body badge has to
@@ -1718,7 +1755,7 @@ export function MySkills() {
                     <p className="text-[13px] leading-[18px] text-muted truncate">
                       {skill.description || "—"}
                     </p>
-                    {((badge && !showUpdatePill) || conflictIds.has(skill.id) || evaluationSummaries[skill.id] || localMarkers[skill.id] || !!watchedMarkers[skill.id]?.moved_count) && (
+                    {((badges.length > 0 && !showUpdatePill) || conflictIds.has(skill.id) || evaluationSummaries[skill.id] || localMarkers[skill.id] || !!watchedMarkers[skill.id]?.moved_count) && (
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
                         <EvaluationGradeBadge summary={evaluationSummaries[skill.id]} />
                         <LocalChangeMarker marker={localMarkers[skill.id]} />
@@ -1732,8 +1769,9 @@ export function MySkills() {
                             {t("mySkills.needsAttention")}
                           </button>
                         )}
-                        {badge && !showUpdatePill && (
+                        {!showUpdatePill && badges.map((badge) => (
                           <span
+                            key={badge.label}
                             className={cn(
                               "rounded-full px-2 py-0.5 text-[13px] font-medium",
                               badge.className
@@ -1741,7 +1779,7 @@ export function MySkills() {
                           >
                             {badge.label}
                           </span>
-                        )}
+                        ))}
                         {isMissingLocalSource && (
                           <>
                             <button
@@ -1958,8 +1996,9 @@ export function MySkills() {
                       <RotateCcw className={cn("h-2.5 w-2.5", updatingSkillId === skill.id && "animate-spin")} />
                       {t("mySkills.updateActions.update")}
                     </button>
-                  ) : badge && (
+                  ) : badges.map((badge) => (
                     <span
+                      key={badge.label}
                       className={cn(
                         "rounded-full px-2 py-0.5 text-[12px] font-medium",
                         badge.className
@@ -1967,7 +2006,7 @@ export function MySkills() {
                     >
                       {badge.label}
                     </span>
-                  )}
+                  ))}
                   <EvaluationGradeBadge summary={evaluationSummaries[skill.id]} />
                   <LocalChangeMarker marker={localMarkers[skill.id]} />
                   <WatchedUpstreamMarker marker={watchedMarkers[skill.id]} />

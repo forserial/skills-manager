@@ -32,6 +32,9 @@ vi.mock("./SkillBorrowedFromSection", () => ({
 vi.mock("./SkillPinSection", () => ({
   SkillPinSection: () => <div data-testid="pin-section" />,
 }));
+vi.mock("./SkillSourceStateNotice", () => ({
+  SkillSourceStateNotice: () => <div data-testid="source-state-section" />,
+}));
 
 const skill: ManagedSkill = {
   id: "demo", name: "demo", description: null, source_type: "local", source_ref: null,
@@ -103,7 +106,7 @@ describe("SkillDetailPanel agent toggles (#384)", () => {
     // from intent would read 3 (three agents are enabled), and a count from
     // deployment alone would read 2 (gemini_cli has files but is turned off).
     expect(document.body.textContent).toContain('mySkills.syncSummary{"synced":1,"total":4}');
-    for (const section of ["evaluation", "local-changes", "borrowed-from", "pin"]) {
+    for (const section of ["source-state", "evaluation", "local-changes", "borrowed-from", "pin"]) {
       expect(document.body.querySelector('[data-testid="' + section + '-section"]')).not.toBeNull();
     }
   });

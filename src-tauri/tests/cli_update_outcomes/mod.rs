@@ -74,6 +74,7 @@ fn reports(case: &str, target: &str, expected_status: i32) -> BTreeMap<String, V
             "error",
             "outcome",
             "skipped",
+            "update_status",
         ] {
             assert!(row.get(key).is_some(), "missing {key}: {row}");
         }
@@ -90,7 +91,8 @@ fn clean_batch_reports_each_skill_and_preserves_legacy_fields() {
         rows["website"],
         json!({
             "skill_id": "website", "name": "website", "source_type": "well-known",
-            "refreshed": false, "error": null, "outcome": "skipped", "skipped": true
+            "refreshed": false, "error": null, "outcome": "skipped", "skipped": true,
+            "update_status": "unknown"
         })
     );
     assert_eq!(rows["pinned"]["outcome"], "pinned");
@@ -179,7 +181,8 @@ fn batch_update_reports_a_pin_created_after_precheck_and_all_other_rows() {
             rows["late"],
             json!({
                 "name": "late", "skill_id": "late", "source_type": "git", "outcome": "pinned",
-                "pinned": true, "refreshed": false, "skipped": false, "error": null
+                "pinned": true, "refreshed": false, "skipped": false, "error": null,
+                "update_status": "unknown"
             })
         );
         assert_eq!(rows["website"]["outcome"], "skipped");
@@ -216,6 +219,57 @@ fn a_local_edit_is_merged_only_when_there_is_an_update() {
     let unchanged = reports("only-local", "edited", 0);
     assert_eq!(unchanged["edited"]["outcome"], "unchanged");
     assert_eq!(unchanged["edited"]["refreshed"], false);
+}
+
+/// sm-2eo.4: a named update finds the skill gone from its fetched source.
+#[test]
+fn a_named_update_reports_a_gone_source_with_a_suggestion_before_exit_three() {
+    let rows = reports("gone", "gone", 3);
+    let row = &rows["gone"];
+    assert_eq!(row["outcome"], "source_gone");
+    assert_eq!(row["update_status"], "source_gone");
+    assert_eq!(row["refreshed"], false);
+    assert_eq!(row["skipped"], false);
+    assert!(row["error"].is_null());
+    assert_eq!(
+        row["suggested_sources"],
+        json!([{"git_url": "https://example.test/fork.git", "subpath": "skills/gone", "branch": null}])
+    );
+}
+
+#[test]
+fn a_named_update_reports_an_unreachable_repository_with_its_error_before_exit_three() {
+    let rows = reports("unreachable", "offline", 3);
+    let row = &rows["offline"];
+    assert_eq!(row["outcome"], "source_unreachable");
+    assert_eq!(row["update_status"], "source_unreachable");
+    assert_eq!(row["refreshed"], false);
+    assert_eq!(row["skipped"], false);
+    assert!(row["error"].as_str().is_some_and(|error| !error.is_empty()));
+    assert!(row.get("suggested_sources").is_none());
+}
+
+/// `--all` is unattended, so it passes over both source states; a pin on a
+/// gone skill keeps both states visible (owner's decision, detail 2).
+#[test]
+fn update_all_passes_over_source_states_and_shows_a_pin_beside_a_gone_source() {
+    let rows = reports("states", "--all", 3);
+    assert_eq!(rows.len(), 3);
+    let gone = &rows["gone"];
+    assert_eq!(gone["outcome"], "source_gone");
+    assert_eq!(gone["update_status"], "source_gone");
+    assert_eq!(gone["skipped"], true);
+    assert!(gone["error"].is_null());
+    assert_eq!(gone["suggested_sources"][0]["git_url"], "https://example.test/fork.git");
+    let offline = &rows["offline"];
+    assert_eq!(offline["outcome"], "source_unreachable");
+    assert_eq!(offline["update_status"], "source_unreachable");
+    assert_eq!(offline["skipped"], true);
+    assert_eq!(offline["error"], UNREACHABLE_ERROR);
+    let pinned = &rows["pinned-gone"];
+    assert_eq!(pinned["outcome"], "pinned");
+    assert_eq!(pinned["pinned"], true);
+    assert_eq!(pinned["update_status"], "source_gone");
 }
 
 #[test]
@@ -258,6 +312,44 @@ fn insert_record(store: &SkillStore, name: &str, source_type: &str) {
             last_check_error: None,
         })
         .unwrap();
+}
+
+const UNREACHABLE_ERROR: &str =
+    "fatal: unable to access 'https://example.test/private.git/': The requested URL returned error: 403";
+
+/// A git skill installed from `subpath` of `url` at `revision`.
+fn insert_git_record(store: &SkillStore, name: &str, url: &str, subpath: &str, revision: &str) {
+    insert_record(store, name, "git");
+    fs::create_dir_all(central_repo::skills_dir().join(name)).unwrap();
+    fs::write(
+        central_repo::skills_dir().join(name).join("SKILL.md"),
+        SKILL_MD.replace("NAME", name),
+    )
+    .unwrap();
+    store
+        .update_skill_source_metadata(name, Some(url), Some(subpath), None, Some(revision))
+        .unwrap();
+    store
+        .update_skill_check_state(name, Some(revision), "up_to_date", None)
+        .unwrap();
+}
+
+fn watch_fork(store: &SkillStore, name: &str) {
+    let watch = watched_upstreams::NewWatch {
+        git_url: "https://example.test/fork.git".into(),
+        subpath: Some(format!("skills/{name}")),
+        revision: Some("1111111111111111111111111111111111111111".into()),
+        ..Default::default()
+    };
+    watched_upstreams::add(store, name, watch, None).unwrap();
+}
+
+/// A local port nothing listens on.
+fn closed_port_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}/owner/skills.git")
 }
 
 fn seed(store: &SkillStore, root: &Path, case: &str) {
@@ -339,6 +431,47 @@ fn seed(store: &SkillStore, root: &Path, case: &str) {
                 insert_record(store, "broken", "git");
             }
             LATE_PIN.set(Some("late"));
+        }
+        "gone" => {
+            let dir = root.join("up").join("monorepo");
+            fs::create_dir_all(dir.join("skills/gone")).unwrap();
+            fs::write(dir.join("skills/gone/SKILL.md"), SKILL_MD.replace("NAME", "gone")).unwrap();
+            fs::write(dir.join("README.md"), "kept\n").unwrap();
+            git_in(&dir, &["init", "-q", "-b", "main"]);
+            git_in(&dir, &["add", "-A"]);
+            git_in(&dir, &["commit", "-qm", "init"]);
+            let first = git_in(&dir, &["rev-parse", "HEAD"]);
+            let url = format!("{FAKE_HOST}monorepo");
+            insert_git_record(store, "gone", &url, "skills/gone", &first);
+            watch_fork(store, "gone");
+            git_in(&dir, &["rm", "-rq", "skills/gone"]);
+            git_in(&dir, &["commit", "-qm", "retire gone"]);
+        }
+        "unreachable" => {
+            let url = closed_port_url();
+            insert_git_record(store, "offline", &url, "skills/offline", "1111111111111111111111111111111111111111");
+        }
+        "states" => {
+            let url = closed_port_url();
+            let revision = "1111111111111111111111111111111111111111";
+            for name in ["gone", "offline", "pinned-gone"] {
+                insert_git_record(store, name, &url, &format!("skills/{name}"), revision);
+            }
+            for name in ["gone", "pinned-gone"] {
+                store
+                    .update_skill_check_state(name, Some(revision), "source_gone", None)
+                    .unwrap();
+            }
+            store
+                .update_skill_check_state(
+                    "offline",
+                    Some(revision),
+                    "source_unreachable",
+                    Some(UNREACHABLE_ERROR),
+                )
+                .unwrap();
+            watch_fork(store, "gone");
+            pinning::pin(store, "pinned-gone", None).unwrap();
         }
         "website" | "pinned" | "empty" => {}
         _ => panic!("unknown case {case}"),

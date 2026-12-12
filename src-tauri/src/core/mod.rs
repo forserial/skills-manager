@@ -49,6 +49,7 @@ pub(crate) mod skill_placement; // sm-69q.19 / sm-69q.20
 pub mod skill_store;
 pub mod skill_update_merge;
 pub mod skillssh_api;
+pub mod source_state; // sm-2eo.4
 pub mod sync_engine;
 pub(crate) mod startup_preset; // sm-m4g
 pub mod swap_leftovers; // sm-69q.23

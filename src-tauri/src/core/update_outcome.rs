@@ -20,6 +20,9 @@ pub enum UpdateOutcome {
 
 impl UpdateOutcome {
     pub fn from_git_update(result: &UpdateSkillResult) -> Self {
+        if let Some(state) = Self::from_source_state(&result.skill.update_status) {
+            return state;
+        }
         if result.merge.as_ref().is_some_and(|merge| merge.is_held()) {
             return Self::HeldMergeConflict;
         }
@@ -42,6 +45,15 @@ impl UpdateOutcome {
             Self::Applied
         } else {
             Self::Unchanged
+        }
+    }
+
+    /// The outcome for a skill left in a source state (sm-2eo.4), if it is in one.
+    pub fn from_source_state(update_status: &str) -> Option<Self> {
+        match update_status {
+            crate::core::source_state::SOURCE_GONE => Some(Self::SourceGone),
+            crate::core::source_state::SOURCE_UNREACHABLE => Some(Self::SourceUnreachable),
+            _ => None,
         }
     }
 

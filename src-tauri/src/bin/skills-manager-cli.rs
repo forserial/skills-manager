@@ -887,9 +887,18 @@ struct UpdateReport {
     source_type: String,
     outcome: UpdateOutcome,
     refreshed: bool,
+    /// For `source_unreachable`, what the repository answered (sm-2eo.4).
     error: Option<String>,
-    /// `--all` passes over an unrefreshable source such as a website snapshot.
+    /// `--all` passes over an unrefreshable source such as a website snapshot,
+    /// and over a skill in a source state (sm-2eo.4).
     skipped: bool,
+    /// The skill's `update_status` once the attempt is over, so a pinned
+    /// skill whose source is gone shows both (sm-2eo.4).
+    update_status: String,
+    /// For a skill whose source is gone, the watched upstreams it could be
+    /// pointed at with `skills set-source` (sm-2eo.4).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    suggested_sources: Vec<app_lib::core::source_state::SourceSuggestion>,
     /// Present when the update was held back because it would have removed
     /// these paths (#256). Nothing changed, and the CLI offers no way to
     /// accept: approving means seeing the list, which needs a person, so it
@@ -2488,10 +2497,35 @@ impl UpdateReport {
             refreshed: false,
             error: None,
             skipped: outcome == UpdateOutcome::Skipped,
+            update_status: skill.update_status.clone(),
+            suggested_sources: Vec::new(),
             held_back_removals: Vec::new(),
             pinned: false,
             overwrites: HeldOverwrites::default(),
         }
+    }
+
+    /// `--all` passes over a skill in a source state: only the owner's own
+    /// act ends one (sm-2eo.4).
+    fn passed_over(skill: &app_lib::core::skill_store::SkillRecord, state: UpdateOutcome) -> Self {
+        Self {
+            skipped: true,
+            error: skill.last_check_error.clone(),
+            ..Self::new(skill, state)
+        }
+    }
+
+    /// Completes the report from the skill as the attempt left it.
+    fn with_source_state(mut self, store: &SkillStore) -> Self {
+        let Ok(Some(skill)) = store.get_skill_by_id(&self.skill_id) else {
+            return self;
+        };
+        if self.outcome == UpdateOutcome::SourceUnreachable && self.error.is_none() {
+            self.error = skill.last_check_error.clone();
+        }
+        self.suggested_sources = app_lib::core::source_state::switch_suggestions(&skill);
+        self.update_status = skill.update_status;
+        self
     }
 }
 
@@ -2867,9 +2901,14 @@ fn run_update(
     for skill in targets {
         if all || matches!(skill.source_type.as_str(), "git" | "skillssh") {
             if let Err(refusal) = pinning::refuse_update_if_pinned(&skill) {
-                reports.push(UpdateReport::pinned(&skill, (!all).then_some(refusal.message)));
+                let report = UpdateReport::pinned(&skill, (!all).then_some(refusal.message));
+                reports.push(report.with_source_state(store));
                 continue;
             }
+        }
+        if let Some(state) = UpdateOutcome::from_source_state(&skill.update_status).filter(|_| all) {
+            reports.push(UpdateReport::passed_over(&skill, state).with_source_state(store));
+            continue;
         }
 
         let result = match skill.source_type.as_str() {
@@ -2896,7 +2935,7 @@ fn run_update(
                 "source type '{other}' cannot be refreshed"
             ))),
         };
-        reports.push(match result {
+        let report = match result {
             Ok(report) => report,
             Err(err) if err.kind == app_lib::core::error::ErrorKind::SkillPinned => {
                 UpdateReport::pinned(&skill, (!all).then_some(err.message))
@@ -2905,7 +2944,8 @@ fn run_update(
                 error: Some(err.message),
                 ..UpdateReport::new(&skill, UpdateOutcome::Failed)
             },
-        });
+        };
+        reports.push(report.with_source_state(store));
     }
     Ok(reports)
 }
@@ -5600,6 +5640,8 @@ name: held
             skipped: false,
             refreshed: false,
             error: None,
+            update_status: "up_to_date".to_string(),
+            suggested_sources: Vec::new(),
             held_back_removals: Vec::new(),
             pinned: false,
             overwrites,
@@ -5634,6 +5676,8 @@ name: held
             skipped: false,
             refreshed: outcome == UpdateOutcome::Merged,
             error: None,
+            update_status: "up_to_date".to_string(),
+            suggested_sources: Vec::new(),
             held_back_removals: Vec::new(),
             pinned: false,
             overwrites,

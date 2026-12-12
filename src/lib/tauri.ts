@@ -392,6 +392,11 @@ export interface BatchUpdateSkillsResult {
   failed: string[];
   /** Pinned skills, skipped without trying (sm-69q.5). */
   pinned?: string[];
+  /** Skills whose copy is gone from their source repository; the local
+   *  copies are kept (sm-2eo.4). */
+  source_gone?: string[];
+  /** Skills whose repository could not be contacted (sm-2eo.4). */
+  source_unreachable?: string[];
 }
 
 export const batchUpdateSkills = (skillIds: string[]) =>
