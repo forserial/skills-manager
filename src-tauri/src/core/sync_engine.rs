@@ -257,7 +257,7 @@ pub fn classify_target(target: &Path, source: Option<&Path>) -> Result<TargetSta
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
     Symlink,
     Copy,
@@ -272,12 +272,117 @@ impl SyncMode {
     }
 }
 
-pub fn sync_mode_for_tool(_tool_key: &str, configured_mode: Option<&str>) -> SyncMode {
+/// The mode the `sync_mode` setting asks for, before any agent's exception.
+pub fn configured_sync_mode(configured_mode: Option<&str>) -> SyncMode {
     match configured_mode {
         Some("copy") => SyncMode::Copy,
         Some("symlink") => SyncMode::Symlink,
         _ => SyncMode::Symlink,
     }
+}
+
+/// The mode for an agent's global skills directory: the setting's, for every
+/// agent. Antigravity's Windows exception is in how a link is made
+/// ([`link_fallback_for_tool`]), not in the mode: upstream gives it copies on
+/// Windows whatever the setting (#653), but a true directory symbolic link
+/// does load in Antigravity, so this fork copies only where one cannot be made.
+pub fn sync_mode_for_tool(_tool_key: &str, configured_mode: Option<&str>) -> SyncMode {
+    configured_sync_mode(configured_mode)
+}
+
+/// Antigravity's agent key. It skips directory junctions, so a link to it must
+/// be a true symbolic link (see [`link_fallback_for_tool`]), and it does not
+/// load a project skill that links outside the workspace (#653), which the
+/// project deployment code accounts for.
+pub const ANTIGRAVITY: &str = "antigravity";
+
+/// What a link deployment becomes where Windows cannot make a true directory
+/// symbolic link (no Developer Mode, no SeCreateSymbolicLinkPrivilege).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkFallback {
+    /// A directory junction, then a copy. A junction serves most agents
+    /// exactly as a symbolic link does (#126).
+    JunctionThenCopy,
+    /// A copy: the agent skips junctions, so one would deploy nothing.
+    Copy,
+}
+
+pub fn link_fallback_for_tool(tool_key: &str) -> LinkFallback {
+    if tool_key == ANTIGRAVITY {
+        LinkFallback::Copy
+    } else {
+        LinkFallback::JunctionThenCopy
+    }
+}
+
+/// Whether `path` is a directory junction rather than a true symbolic link.
+/// std reports both as `is_symlink()`; only the reparse tag tells them apart.
+/// `false` off Windows, and for a junction whose pointee is gone.
+pub fn is_directory_junction(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        junction::exists(path).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Whether `target` is a junction that `tool_key`'s agent would not read: a
+/// deployment that deploys nothing, whatever its record says.
+pub fn tool_skips_junction_at(tool_key: &str, target: &Path) -> bool {
+    link_fallback_for_tool(tool_key) == LinkFallback::Copy && is_directory_junction(target)
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static SYMLINK_PRIVILEGE_WITHHELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, this thread's directory symbolic links fail the way they do on
+/// Windows without Developer Mode, so a test sees the junction-only fallback on
+/// any machine.
+#[cfg(all(windows, test))]
+pub(crate) struct WithheldSymlinkPrivilege(());
+
+#[cfg(all(windows, test))]
+pub(crate) fn withhold_symlink_privilege() -> WithheldSymlinkPrivilege {
+    SYMLINK_PRIVILEGE_WITHHELD.with(|withheld| withheld.set(true));
+    WithheldSymlinkPrivilege(())
+}
+
+#[cfg(all(windows, test))]
+impl Drop for WithheldSymlinkPrivilege {
+    fn drop(&mut self) {
+        SYMLINK_PRIVILEGE_WITHHELD.with(|withheld| withheld.set(false));
+    }
+}
+
+/// Whether this machine lets a test make a true directory symbolic link
+/// (Developer Mode or the privilege), probed inside `dir`. Tests that need one
+/// skip without it.
+#[cfg(all(windows, test))]
+pub(crate) fn true_dir_symlinks_available(dir: &Path) -> bool {
+    let probe_source = dir.join("probe-source");
+    let probe_link = dir.join("probe-link");
+    std::fs::create_dir_all(&probe_source).unwrap();
+    let available = std::os::windows::fs::symlink_dir(&probe_source, &probe_link).is_ok();
+    if available {
+        std::fs::remove_dir(&probe_link).unwrap();
+    }
+    available
+}
+
+#[cfg(windows)]
+fn create_dir_symlink(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if SYMLINK_PRIVILEGE_WITHHELD.with(|withheld| withheld.get()) {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        return Err(std::io::Error::from_raw_os_error(ERROR_PRIVILEGE_NOT_HELD));
+    }
+    std::os::windows::fs::symlink_dir(source, target)
 }
 
 pub fn target_dir_name(central_path: &Path, skill_name: &str) -> String {
@@ -295,10 +400,35 @@ pub fn sync_skill(
     mode: SyncMode,
     policy: ReplacePolicy<'_>,
 ) -> Result<SyncMode> {
+    sync_skill_with_fallback(source, target, mode, policy, LinkFallback::JunctionThenCopy)
+}
+
+/// [`sync_skill`] into `tool_key`'s skills directory: a link it would skip is
+/// neither made nor kept (see [`link_fallback_for_tool`]).
+pub fn sync_skill_for_tool(
+    tool_key: &str,
+    source: &Path,
+    target: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+) -> Result<SyncMode> {
+    sync_skill_with_fallback(source, target, mode, policy, link_fallback_for_tool(tool_key))
+}
+
+fn sync_skill_with_fallback(
+    source: &Path,
+    target: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+    fallback: LinkFallback,
+) -> Result<SyncMode> {
     // Internal self-check uses no hash context, so Copy mode always
     // proceeds — the caller (e.g. `sync_desired_targets`) is the place
-    // that knows about freshness and can short-circuit.
-    if is_target_current(source, target, mode, None, None) {
+    // that knows about freshness and can short-circuit. A junction resolves
+    // to the source like a link, but an agent that skips junctions reads
+    // nothing there, so for it the junction is replaced.
+    let skipped_junction = fallback == LinkFallback::Copy && is_directory_junction(target);
+    if is_target_current(source, target, mode, None, None) && !skipped_junction {
         return Ok(mode);
     }
 
@@ -336,8 +466,17 @@ pub fn sync_skill(
             }
             #[cfg(windows)]
             {
-                match std::os::windows::fs::symlink_dir(source, target) {
+                match create_dir_symlink(source, target) {
                     Ok(()) => Ok(SyncMode::Symlink),
+                    Err(err) if fallback == LinkFallback::Copy => {
+                        log::info!(
+                            "symlink_dir {:?} -> {:?} failed ({err}); copying instead of a junction the agent would skip",
+                            target,
+                            source
+                        );
+                        copy_dir_recursive(source, target)?;
+                        Ok(SyncMode::Copy)
+                    }
                     Err(err) => {
                         // Typical causes: missing SeCreateSymbolicLinkPrivilege,
                         // Developer Mode disabled, or non-NTFS target volume.
@@ -682,6 +821,96 @@ mod tests {
             sync_mode_for_tool("claude-code", Some("invalid")),
             SyncMode::Symlink
         ));
+    }
+
+    /// #653, adapted: Antigravity follows the setting like every agent, on
+    /// every platform; what it never gets is a junction in place of a link.
+    #[test]
+    fn antigravity_follows_the_setting_but_never_falls_back_to_a_junction() {
+        for configured in [None, Some("symlink"), Some("copy")] {
+            assert_eq!(
+                sync_mode_for_tool("antigravity", configured),
+                configured_sync_mode(configured)
+            );
+        }
+        assert_eq!(link_fallback_for_tool("antigravity"), LinkFallback::Copy);
+        assert_eq!(link_fallback_for_tool("cursor"), LinkFallback::JunctionThenCopy);
+    }
+
+    /// #653, adapted: where only a junction could be made, Antigravity gets a
+    /// copy, and every other agent still gets the junction (#126).
+    #[cfg(windows)]
+    #[test]
+    fn without_symlink_privilege_antigravity_gets_a_copy_and_others_a_junction() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# hello").unwrap();
+        let _no_symlinks = withhold_symlink_privilege();
+
+        let antigravity = tmp.path().join("antigravity");
+        let mode = sync_skill_for_tool(
+            ANTIGRAVITY,
+            &src,
+            &antigravity,
+            SyncMode::Symlink,
+            ReplacePolicy::NoClobber,
+        )
+        .unwrap();
+        assert_eq!(mode, SyncMode::Copy);
+        assert_eq!(classify_target(&antigravity, Some(&src)).unwrap(), TargetState::RealDir);
+        assert!(antigravity.join("SKILL.md").is_file());
+
+        let cursor = tmp.path().join("cursor");
+        let mode =
+            sync_skill_for_tool("cursor", &src, &cursor, SyncMode::Symlink, ReplacePolicy::NoClobber)
+                .unwrap();
+        assert_eq!(mode, SyncMode::Symlink);
+        assert!(is_directory_junction(&cursor));
+    }
+
+    /// A junction from an earlier deployment deploys nothing to Antigravity,
+    /// so it is replaced: by a true symbolic link where one can be made, by a
+    /// copy where it cannot. Another agent keeps its junction as current.
+    #[cfg(windows)]
+    #[test]
+    fn an_antigravity_junction_is_replaced_and_another_agents_kept() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let tgt = tmp.path().join("target");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# hello").unwrap();
+        let recorded_link = ReplacePolicy::Recorded { mode: "symlink" };
+
+        junction::create(&src, &tgt).unwrap();
+        assert!(is_directory_junction(&tgt));
+        assert!(tool_skips_junction_at(ANTIGRAVITY, &tgt));
+        assert!(!tool_skips_junction_at("cursor", &tgt));
+        let mode = sync_skill_for_tool("cursor", &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
+        assert_eq!(mode, SyncMode::Symlink);
+        assert!(is_directory_junction(&tgt), "another agent's junction is current");
+
+        if true_dir_symlinks_available(tmp.path()) {
+            let mode =
+                sync_skill_for_tool(ANTIGRAVITY, &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
+            assert_eq!(mode, SyncMode::Symlink);
+            assert!(fs::symlink_metadata(&tgt).unwrap().file_type().is_symlink());
+            assert!(!is_directory_junction(&tgt), "a true symbolic link now");
+            assert!(!tool_skips_junction_at(ANTIGRAVITY, &tgt));
+            let mode =
+                sync_skill_for_tool(ANTIGRAVITY, &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
+            assert_eq!(mode, SyncMode::Symlink, "a true symbolic link is current");
+            remove_target(&tgt).unwrap();
+            junction::create(&src, &tgt).unwrap();
+        } else {
+            eprintln!("skipped the true-symlink half: this machine cannot create one");
+        }
+
+        let _no_symlinks = withhold_symlink_privilege();
+        let mode = sync_skill_for_tool(ANTIGRAVITY, &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
+        assert_eq!(mode, SyncMode::Copy);
+        assert_eq!(classify_target(&tgt, Some(&src)).unwrap(), TargetState::RealDir);
+        assert!(src.join("SKILL.md").is_file(), "replacing the junction left the source alone");
     }
 
     #[test]

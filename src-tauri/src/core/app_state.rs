@@ -216,6 +216,10 @@ fn initialize_store_inner(
 
     let step = Instant::now();
     if apply_startup_default {
+        // Before the startup sync, which would rewrite the active preset's
+        // off-mode deployments too, but without counting them for the notice.
+        let conversion = convert_deployments_at_startup(&store);
+        *STARTUP_CONVERSION.lock().unwrap_or_else(|e| e.into_inner()) = conversion;
         scenario_service::ensure_default_startup_scenario(&store)
             .map_err(|e| anyhow::anyhow!(e.to_string()))
             .context("Failed to initialize startup scenario")?;
@@ -230,6 +234,41 @@ fn initialize_store_inner(
 
     timings.total_ms = total_start.elapsed().as_millis();
     Ok((store, timings))
+}
+
+/// The notice of this launch's conversion, kept until the app's window asks.
+static STARTUP_CONVERSION: std::sync::Mutex<Option<scenario_service::StartupConversion>> =
+    std::sync::Mutex::new(None);
+
+/// What the conversion at this launch changed, once: a reload of the window
+/// does not announce it again.
+pub fn take_startup_conversion() -> Option<scenario_service::StartupConversion> {
+    STARTUP_CONVERSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Convert the deployments recorded in a mode their agent no longer gets: a
+/// link after the setting changed to Copy (#654), or an Antigravity junction
+/// (#653). A no-op when every record matches. Never fatal, and whatever failed
+/// is still off its mode at the next launch, so it is retried.
+fn convert_deployments_at_startup(store: &SkillStore) -> Option<scenario_service::StartupConversion> {
+    let conversion = match scenario_service::convert_targets_to_sync_mode(store) {
+        Ok(conversion) => conversion,
+        Err(err) => {
+            central_repo::record_startup_error(format!(
+                "sync mode: cannot look for deployments to convert ({err})"
+            ));
+            return None;
+        }
+    };
+    if let Some(err) = &conversion.error {
+        central_repo::record_startup_error(format!(
+            "sync mode: some deployments could not be converted ({err})"
+        ));
+    }
+    scenario_service::record_startup_conversion(store, &conversion.converted)
 }
 
 impl StartupTimings {
@@ -643,5 +682,262 @@ mod tests {
             skill.source_ref.as_deref(),
             Some(to.join("skills/s").to_string_lossy().as_ref())
         );
+    }
+
+    /// sm-1pg.2: the conversion at app start, on a scratch library whose agents
+    /// deploy under its own temporary directory, never the machine's.
+    mod startup_conversion {
+        use super::*;
+        use crate::core::audit_log::AuditEntry;
+        use std::fs;
+
+        struct Library {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            tmp: tempfile::TempDir,
+            store: SkillStore,
+        }
+
+        impl Drop for Library {
+            fn drop(&mut self) {
+                central_repo::set_test_base_dir_override(None);
+            }
+        }
+
+        /// `agents` count as installed, each deploying to `<tmp>/agents/<key>`.
+        fn library(agents: &[&str]) -> Library {
+            let lock = central_repo::test_base_dir_lock();
+            let tmp = tempfile::tempdir().unwrap();
+            central_repo::set_test_base_dir_override(Some(tmp.path().join("base")));
+            fs::create_dir_all(central_repo::skills_dir()).unwrap();
+            let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+            let paths: serde_json::Map<String, serde_json::Value> = agents
+                .iter()
+                .map(|agent| {
+                    let dir = tmp.path().join("agents").join(agent);
+                    (agent.to_string(), dir.to_string_lossy().into())
+                })
+                .collect();
+            store
+                .set_setting("custom_tool_paths", &serde_json::Value::Object(paths).to_string())
+                .unwrap();
+            Library { _lock: lock, tmp, store }
+        }
+
+        impl Library {
+            fn add_skill(&self, name: &str) -> PathBuf {
+                let dir = central_repo::skills_dir().join(name);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
+                self.store.insert_skill(&skill_at(name, &dir)).unwrap();
+                dir
+            }
+
+            /// Deploy a new skill `name` to `agents` the way the app does.
+            fn deploy(&self, name: &str, agents: &[&str]) {
+                self.add_skill(name);
+                let agents: Vec<String> = agents.iter().map(|agent| agent.to_string()).collect();
+                scenario_service::apply_skills_to_tools(
+                    &self.store,
+                    &[name.to_string()],
+                    &agents,
+                    scenario_service::BatchApplyMode::Add,
+                )
+                .unwrap();
+            }
+
+            /// What an earlier version left on Windows without Developer Mode:
+            /// a junction for each agent, recorded as a symlink.
+            #[cfg(windows)]
+            fn deploy_as_junctions(&self, name: &str, agents: &[&str]) {
+                let source = self.add_skill(name);
+                for agent in agents {
+                    let target = self.target(name, agent);
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    junction::create(&source, &target).unwrap();
+                    self.store
+                        .insert_target(&SkillTargetRecord {
+                            id: format!("{name}-{agent}"),
+                            skill_id: name.to_string(),
+                            tool: agent.to_string(),
+                            target_path: target.to_string_lossy().to_string(),
+                            mode: "symlink".to_string(),
+                            status: "ok".to_string(),
+                            synced_at: Some(1),
+                            last_error: None,
+                            source_hash: None,
+                        })
+                        .unwrap();
+                }
+            }
+
+            fn target(&self, name: &str, agent: &str) -> PathBuf {
+                self.tmp.path().join("agents").join(agent).join(name)
+            }
+
+            fn recorded_mode(&self, name: &str, agent: &str) -> String {
+                self.store
+                    .get_all_targets()
+                    .unwrap()
+                    .into_iter()
+                    .find(|target| target.skill_id == name && target.tool == agent)
+                    .map(|target| target.mode)
+                    .unwrap_or_else(|| panic!("{name} is not deployed to {agent}"))
+            }
+
+            fn is_link(&self, name: &str, agent: &str) -> bool {
+                fs::symlink_metadata(self.target(name, agent))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            }
+
+            fn conversion_audits(&self) -> Vec<AuditEntry> {
+                self.store
+                    .list_audit(None)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|entry| entry.action == "convert_sync_mode")
+                    .collect()
+            }
+        }
+
+        fn per_agent(conversion: &scenario_service::StartupConversion) -> Vec<(&str, &str, usize)> {
+            conversion
+                .agents
+                .iter()
+                .map(|agent| (agent.agent.as_str(), agent.display_name.as_str(), agent.count))
+                .collect()
+        }
+
+        #[test]
+        fn a_startup_conversion_is_announced_and_audited_once() {
+            let lib = library(&["claude_code", "cursor"]);
+            lib.deploy("alpha", &["claude_code", "cursor"]);
+            lib.deploy("beta", &["claude_code"]);
+            assert_eq!(lib.recorded_mode("alpha", "cursor"), "symlink");
+            assert_eq!(
+                convert_deployments_at_startup(&lib.store),
+                None,
+                "every deployment matches its mode"
+            );
+            assert!(lib.conversion_audits().is_empty());
+
+            lib.store.set_setting("sync_mode", "copy").unwrap();
+            let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
+            assert_eq!(conversion.converted, 3);
+            assert_eq!(
+                per_agent(&conversion),
+                [("claude_code", "Claude Code", 2), ("cursor", "Cursor", 1)]
+            );
+            let audits = lib.conversion_audits();
+            assert_eq!(audits.len(), 1);
+            assert!(audits[0].success);
+            assert_eq!(audits[0].tool, None, "more than one agent");
+            assert_eq!(
+                audits[0].detail.as_deref(),
+                Some("startup: converted 3 deployment(s) to their sync mode: claude_code (2), cursor (1)")
+            );
+            for (name, agent) in [("alpha", "claude_code"), ("alpha", "cursor"), ("beta", "claude_code")] {
+                assert!(!lib.is_link(name, agent), "{name}@{agent} is still a link");
+                assert_eq!(lib.recorded_mode(name, agent), "copy");
+            }
+
+            assert_eq!(convert_deployments_at_startup(&lib.store), None, "converted once");
+            assert_eq!(lib.conversion_audits().len(), 1);
+        }
+
+        /// Where a true symlink can be made, Antigravity follows the Sync Mode
+        /// setting, and its symlink is never converted at startup, not even
+        /// once symlinks can no longer be made.
+        #[cfg(windows)]
+        #[test]
+        fn an_antigravity_true_symlink_follows_the_setting_and_stays() {
+            let lib = library(&["antigravity"]);
+            if !sync_engine::true_dir_symlinks_available(lib.tmp.path()) {
+                eprintln!("skipped: this machine cannot make a true directory symlink");
+                return;
+            }
+            lib.deploy("demo", &["antigravity"]);
+            let target = lib.target("demo", "antigravity");
+            assert!(lib.is_link("demo", "antigravity"));
+            assert!(!sync_engine::is_directory_junction(&target));
+            assert_eq!(lib.recorded_mode("demo", "antigravity"), "symlink");
+
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+            let _withheld = sync_engine::withhold_symlink_privilege();
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+            assert!(lib.is_link("demo", "antigravity"));
+            assert!(!sync_engine::is_directory_junction(&target));
+            assert!(lib.conversion_audits().is_empty());
+        }
+
+        /// Where only a junction can be made, Antigravity gets a copy recorded
+        /// as one, another agent keeps its junction, and startup converts
+        /// neither.
+        #[cfg(windows)]
+        #[test]
+        fn without_symlinks_antigravity_is_deployed_as_a_copy() {
+            let lib = library(&["antigravity", "claude_code"]);
+            let _withheld = sync_engine::withhold_symlink_privilege();
+            lib.deploy("demo", &["antigravity", "claude_code"]);
+
+            assert!(!lib.is_link("demo", "antigravity"));
+            assert!(lib.target("demo", "antigravity").join("SKILL.md").is_file());
+            assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
+            assert!(sync_engine::is_directory_junction(&lib.target("demo", "claude_code")));
+            assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
+
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+            assert!(lib.conversion_audits().is_empty());
+        }
+
+        /// An Antigravity junction an earlier version left becomes a true
+        /// symlink at startup and is announced for Antigravity alone.
+        #[cfg(windows)]
+        #[test]
+        fn an_antigravity_junction_becomes_a_true_symlink_at_startup() {
+            let lib = library(&["antigravity", "claude_code"]);
+            if !sync_engine::true_dir_symlinks_available(lib.tmp.path()) {
+                eprintln!("skipped: this machine cannot make a true directory symlink");
+                return;
+            }
+            lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
+
+            let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
+            assert_eq!(conversion.converted, 1);
+            assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 1)]);
+            let audits = lib.conversion_audits();
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0].tool.as_deref(), Some("antigravity"));
+
+            let target = lib.target("demo", "antigravity");
+            assert!(lib.is_link("demo", "antigravity"));
+            assert!(!sync_engine::is_directory_junction(&target));
+            assert_eq!(lib.recorded_mode("demo", "antigravity"), "symlink");
+            assert!(
+                sync_engine::is_directory_junction(&lib.target("demo", "claude_code")),
+                "Claude Code reads junctions: kept"
+            );
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+        }
+
+        /// Without symlinks, the same junction becomes a copy recorded as one.
+        #[cfg(windows)]
+        #[test]
+        fn an_antigravity_junction_becomes_a_copy_at_startup_without_symlinks() {
+            let lib = library(&["antigravity", "claude_code"]);
+            let _withheld = sync_engine::withhold_symlink_privilege();
+            lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
+
+            let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
+            assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 1)]);
+            assert_eq!(lib.conversion_audits().len(), 1);
+
+            assert!(!lib.is_link("demo", "antigravity"));
+            assert!(lib.target("demo", "antigravity").join("SKILL.md").is_file());
+            assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
+            assert!(sync_engine::is_directory_junction(&lib.target("demo", "claude_code")));
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+        }
     }
 }

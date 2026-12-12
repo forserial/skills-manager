@@ -6,6 +6,7 @@ import { HelpDialog } from "./components/HelpDialog";
 import { CloseActionGuard } from "./components/CloseActionGuard";
 import { FirstRunRestoreDialog } from "./components/FirstRunRestoreDialog";
 import { WhatsNewOnUpdate } from "./components/WhatsNewDialog";
+import { StartupSyncConversionNotice } from "./components/StartupSyncConversionNotice";
 import { Layout } from "./components/Layout";
 import { Dashboard } from "./views/Dashboard";
 import { MySkills } from "./views/MySkills";
@@ -56,6 +57,7 @@ function App() {
           <CloseActionGuard />
           <FirstRunRestoreDialog />
           <WhatsNewOnUpdate />
+          <StartupSyncConversionNotice />
         </BrowserRouter>
         <ThemedToaster />
       </AppProvider>

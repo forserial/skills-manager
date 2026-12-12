@@ -141,6 +141,13 @@ pub fn get_central_repo_warnings() -> Vec<String> {
     central_repo::startup_warnings()
 }
 
+/// What this launch converted to its sync mode (#653, #654), for a one-time
+/// notice; `None` when nothing was converted or it was already announced.
+#[tauri::command]
+pub fn take_startup_sync_conversion() -> Option<scenario_service::StartupConversion> {
+    crate::core::app_state::take_startup_conversion()
+}
+
 #[tauri::command]
 pub async fn set_central_repo_path(path: Option<String>) -> Result<String, AppError> {
     tauri::async_runtime::spawn_blocking(move || {

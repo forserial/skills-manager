@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::{
+    audit_log::AuditDraft,
     central_repo, content_hash,
     error::{AppError, TargetConflictDetail},
     skill_store::{ScenarioRecord, SkillStore, SkillTargetRecord},
@@ -179,9 +180,35 @@ pub fn recorded_mode_satisfies(recorded_mode: &str, desired: sync_engine::SyncMo
     skip_check_mode(recorded_mode, desired).is_some()
 }
 
+/// Why a recorded deployment is not what a deployment made now would leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffModeReason {
+    /// Its recorded mode no longer satisfies the `sync_mode` setting (#654).
+    SyncMode,
+    /// It is a directory junction its agent skips (#653), recorded as a
+    /// symlink because std cannot tell the two apart.
+    Junction,
+}
+
+/// Whether the deployment `target` records has to be rewritten for its mode
+/// alone, and why. The one rule for the conversion and for `skills deploy`,
+/// so a dry run counts exactly what the conversion would change.
+pub fn off_mode_reason(
+    target: &SkillTargetRecord,
+    configured_mode: Option<&str>,
+) -> Option<OffModeReason> {
+    let desired = sync_engine::sync_mode_for_tool(&target.tool, configured_mode);
+    if !recorded_mode_satisfies(&target.mode, desired) {
+        return Some(OffModeReason::SyncMode);
+    }
+    sync_engine::tool_skips_junction_at(&target.tool, Path::new(&target.target_path))
+        .then_some(OffModeReason::Junction)
+}
+
 /// The `(skill_id, tool)` pairs whose recorded target the `sync_mode` setting
-/// no longer allows (#654), limited to tools a batch deployment would write
-/// to: enabled, known and installed.
+/// no longer allows (#654) or whose agent skips it (#653), limited to tools a
+/// batch deployment would write to: enabled, known and installed.
 fn targets_off_sync_mode(store: &SkillStore) -> Result<Vec<(String, String)>, AppError> {
     let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
     let disabled = tool_service::get_disabled_tools(store);
@@ -190,12 +217,7 @@ fn targets_off_sync_mode(store: &SkillStore) -> Result<Vec<(String, String)>, Ap
         .map_err(AppError::db)?
         .into_iter()
         .filter(|target| target.status == "ok")
-        .filter(|target| {
-            !recorded_mode_satisfies(
-                &target.mode,
-                sync_engine::sync_mode_for_tool(&target.tool, configured_mode.as_deref()),
-            )
-        })
+        .filter(|target| off_mode_reason(target, configured_mode.as_deref()).is_some())
         .filter(|target| !disabled.contains(&target.tool))
         .filter(|target| {
             tool_adapters::find_adapter_with_store(store, &target.tool)
@@ -219,9 +241,29 @@ fn targets_off_sync_mode(store: &SkillStore) -> Result<Vec<(String, String)>, Ap
 /// were converted; any pair still on the old mode afterwards is an error, not
 /// a silent success.
 pub fn resync_targets_to_sync_mode(store: &SkillStore) -> Result<usize, AppError> {
+    let conversion = convert_targets_to_sync_mode(store)?;
+    match conversion.error {
+        Some(e) => Err(e),
+        None => Ok(conversion.converted.len()),
+    }
+}
+
+/// What [`convert_targets_to_sync_mode`] changed, pair by pair.
+#[derive(Debug, Default)]
+pub struct SyncModeConversion {
+    /// `(skill_id, tool)` pairs that were off their mode and no longer are.
+    pub converted: Vec<(String, String)>,
+    /// Why the rest were not converted; they stay off their mode, so the
+    /// next conversion retries them.
+    pub error: Option<AppError>,
+}
+
+/// [`resync_targets_to_sync_mode`], keeping what was converted when some pairs
+/// fail, for a caller that reports both.
+pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConversion, AppError> {
     let stale = targets_off_sync_mode(store)?;
     if stale.is_empty() {
-        return Ok(0);
+        return Ok(SyncModeConversion::default());
     }
     let mut tools_by_skill: Vec<(String, Vec<String>)> = Vec::new();
     for (skill_id, tool) in &stale {
@@ -237,12 +279,10 @@ pub fn resync_targets_to_sync_mode(store: &SkillStore) -> Result<usize, AppError
             first_error.get_or_insert(e);
         }
     }
-    if let Some(e) = first_error {
-        return Err(e);
-    }
+
     let remaining = targets_off_sync_mode(store)?;
-    if !remaining.is_empty() {
-        return Err(AppError::io(format!(
+    let still_off_mode = || {
+        AppError::io(format!(
             "Converted {} of {} deployment(s) to the new sync mode; still on the old mode: {}",
             stale.len().saturating_sub(remaining.len()),
             stale.len(),
@@ -251,9 +291,76 @@ pub fn resync_targets_to_sync_mode(store: &SkillStore) -> Result<usize, AppError
                 .map(|(skill_id, tool)| format!("{skill_id}@{tool}"))
                 .collect::<Vec<_>>()
                 .join(", ")
-        )));
+        ))
+    };
+    let error = first_error.or_else(|| (!remaining.is_empty()).then(still_off_mode));
+    let converted = stale
+        .iter()
+        .filter(|pair| !remaining.contains(pair))
+        .cloned()
+        .collect();
+    Ok(SyncModeConversion { converted, error })
+}
+
+/// How many deployments of one agent a conversion changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentConversionCount {
+    pub agent: String,
+    pub display_name: String,
+    pub count: usize,
+}
+
+/// What the conversion at app start changed: the notice the app shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StartupConversion {
+    pub converted: usize,
+    /// Sorted by agent key.
+    pub agents: Vec<AgentConversionCount>,
+}
+
+/// Write the audit row for a conversion at app start and build its notice.
+/// Upstream converts silently; a deployment that changes from a link to a copy
+/// stops following library edits, so the owner is told how many changed and
+/// for which agent. Nothing converted: no row and no notice.
+pub fn record_startup_conversion(
+    store: &SkillStore,
+    converted: &[(String, String)],
+) -> Option<StartupConversion> {
+    if converted.is_empty() {
+        return None;
     }
-    Ok(stale.len())
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (_, tool) in converted {
+        *counts.entry(tool.as_str()).or_default() += 1;
+    }
+    let agents: Vec<AgentConversionCount> = counts
+        .into_iter()
+        .map(|(agent, count)| AgentConversionCount {
+            agent: agent.to_string(),
+            display_name: tool_adapters::find_adapter_with_store(store, agent)
+                .map_or_else(|| agent.to_string(), |adapter| adapter.display_name),
+            count,
+        })
+        .collect();
+
+    let per_agent = agents
+        .iter()
+        .map(|agent| format!("{} ({})", agent.agent, agent.count))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut draft = AuditDraft::new("convert_sync_mode").detail(format!(
+        "startup: converted {} deployment(s) to their sync mode: {per_agent}",
+        converted.len()
+    ));
+    if let [only] = agents.as_slice() {
+        draft = draft.tool(only.agent.clone());
+    }
+    store.log_audit(draft.ok());
+
+    Some(StartupConversion {
+        converted: converted.len(),
+        agents,
+    })
 }
 
 /// Remove a recorded deployment, keeping (and reporting) anything that no
@@ -384,6 +491,10 @@ pub(crate) fn recorded_target_is_current(
     let Some(record) = record.filter(|record| record.status == "ok") else {
         return false;
     };
+    // Resolves to the source like a link, but deploys nothing to its agent.
+    if sync_engine::tool_skips_junction_at(&record.tool, target) {
+        return false;
+    }
     let Some(check_mode) = skip_check_mode(&record.mode, desired) else {
         return false;
     };
@@ -774,7 +885,8 @@ pub fn sync_desired_targets(
                 continue;
             }
         };
-        match sync_engine::sync_skill(
+        match sync_engine::sync_skill_for_tool(
+            &desired.tool,
             &desired.source,
             &desired.target,
             desired.mode,
@@ -1100,7 +1212,8 @@ pub fn sync_skill_to_active_scenario(
                         continue;
                     }
                 };
-                match sync_engine::sync_skill(
+                match sync_engine::sync_skill_for_tool(
+                    &adapter.key,
                     &source,
                     &target,
                     mode,
@@ -1417,7 +1530,8 @@ pub fn sync_single_skill_to_tool(
             return Ok(());
         }
     }
-    let actual_mode = sync_engine::sync_skill(&source, &target, mode, policy).map_err(AppError::io)?;
+    let actual_mode =
+        sync_engine::sync_skill_for_tool(tool, &source, &target, mode, policy).map_err(AppError::io)?;
 
     let now = chrono::Utc::now().timestamp_millis();
     let target_record = SkillTargetRecord {
@@ -1716,7 +1830,8 @@ fn apply_add(
             }
         }
         let recorded = evidence.judge(skill_id, tool_key, target);
-        match sync_engine::sync_skill(source, target, *mode, replace_policy(recorded.any_mode())) {
+        let policy = replace_policy(recorded.any_mode());
+        match sync_engine::sync_skill_for_tool(tool_key, source, target, *mode, policy) {
             Ok(actual_mode) => {
                 evidence.wrote(skill_id, target, actual_mode);
                 let now = chrono::Utc::now().timestamp_millis();

@@ -647,7 +647,8 @@ fn update_agent_local_skill_from_center(
     // UserConfirmed: an explicit "update this agent copy from center" on a
     // skill the user picked, already guarded by the project_newer check above.
     // The target is a discovered agent skill dir, which carries no target row.
-    sync_engine::sync_skill(
+    sync_engine::sync_skill_for_tool(
+        agent,
         &source,
         &target_path,
         mode,

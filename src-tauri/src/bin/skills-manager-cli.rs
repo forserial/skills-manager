@@ -800,6 +800,20 @@ struct SkillDeploymentReport {
     /// recorded — someone else's content now lives there (#363).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     preserved: Vec<String>,
+    /// Deployed pairs this deploy rewrites for their mode alone, the same rule
+    /// the conversion at app start applies (#653, #654). Counted in
+    /// `changed_pairs`; listed so a dry run names them before anything changes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conversions: Vec<DeploymentConversion>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeploymentConversion {
+    skill: String,
+    agent: String,
+    target_path: String,
+    recorded_mode: String,
+    reason: scenario_service::OffModeReason,
 }
 
 struct DeploymentVerification {
@@ -2192,18 +2206,37 @@ fn run_skill_deployment(
     };
     let pair_count = skills.len() * agent_keys.len();
     // A deployed pair still changes when its recorded mode is not what the
-    // `sync_mode` setting asks for now: the deployment rewrites it (a link
-    // becomes a copy), so it has to be counted and audited (#654).
+    // `sync_mode` setting asks for now, or when it is a junction its agent
+    // skips: the deployment rewrites it, so it has to be counted and audited
+    // (#654, #653).
     let configured_mode = store.get_setting("sync_mode")?;
+    let mut conversions: Vec<DeploymentConversion> = Vec::new();
+    if deploy {
+        for target in existing_targets.iter().filter(|target| target.status == "ok") {
+            let Some(skill) = skills.iter().find(|skill| skill.id == target.skill_id) else {
+                continue;
+            };
+            if !agent_keys.contains(&target.tool) {
+                continue;
+            }
+            if let Some(reason) = scenario_service::off_mode_reason(target, configured_mode.as_deref()) {
+                conversions.push(DeploymentConversion {
+                    skill: skill.name.clone(),
+                    agent: target.tool.clone(),
+                    target_path: target.target_path.clone(),
+                    recorded_mode: target.mode.clone(),
+                    reason,
+                });
+            }
+        }
+    }
     let existing: std::collections::HashSet<(String, String)> = existing_targets
         .iter()
         .filter(|target| {
             !deploy
                 || (target.status == "ok"
-                    && scenario_service::recorded_mode_satisfies(
-                        &target.mode,
-                        sync_engine::sync_mode_for_tool(&target.tool, configured_mode.as_deref()),
-                    ))
+                    && scenario_service::off_mode_reason(target, configured_mode.as_deref())
+                        .is_none())
         })
         .map(|target| (target.skill_id.clone(), target.tool.clone()))
         .collect();
@@ -2280,6 +2313,7 @@ fn run_skill_deployment(
         changed_pairs,
         skills: skills.into_iter().map(|skill| skill.name).collect(),
         preserved,
+        conversions,
     })
 }
 
@@ -5052,7 +5086,7 @@ mod tests {
 
     /// One library skill `demo` and one custom agent `test_agent` deploying to
     /// `<tmp>/agent-skills`, with `sync_mode` set to `mode`.
-    fn sync_mode_fixture(tmp: &Path, mode: &str) -> (SkillStore, PathBuf) {
+    pub(super) fn sync_mode_fixture(tmp: &Path, mode: &str) -> (SkillStore, PathBuf) {
         let store = SkillStore::new(&tmp.join("skills.db")).unwrap();
         let source = tmp.join("central/demo");
         let target_root = tmp.join("agent-skills");
@@ -5101,7 +5135,7 @@ mod tests {
         (store, target_root)
     }
 
-    fn recorded_mode(store: &SkillStore) -> String {
+    pub(super) fn recorded_mode(store: &SkillStore) -> String {
         let targets = store.get_all_targets().unwrap();
         assert_eq!(targets.len(), 1);
         targets[0].mode.clone()
@@ -5815,6 +5849,11 @@ mod stale_db_tests;
 #[cfg(test)]
 #[path = "../cli/tests/no_active_preset.rs"]
 mod no_active_preset_tests;
+
+// sm-1pg.2: `skills deploy --dry-run` lists what a mode conversion rewrites.
+#[cfg(test)]
+#[path = "../cli/tests/sync_mode_deploy.rs"]
+mod sync_mode_deploy_tests;
 
 #[cfg(test)]
 mod project_tests {
