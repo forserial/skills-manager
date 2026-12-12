@@ -1883,6 +1883,66 @@ mod tests {
             assert!(!lib.journal_file().exists(), "nothing left owed");
         }
 
+        /// Round 7: startup replaces an Antigravity junction with a true
+        /// symlink, and the database refuses its row once. The row it had
+        /// already says `symlink` and the link is right, so the conversion is
+        /// counted, announced and audited by this start, once, and the next
+        /// start is quiet.
+        #[cfg(windows)]
+        #[test]
+        fn a_true_symlink_whose_row_was_refused_is_counted_once() {
+            let lib = library(&["antigravity"]);
+            if !sync_engine::true_dir_symlinks_available(lib.tmp.path()) {
+                eprintln!("skipped: this machine cannot make a true directory symlink");
+                return;
+            }
+            lib.deploy_as_junctions("demo", &["antigravity"]);
+            central_repo::take_startup_errors();
+
+            let refused = lib.refuse_first_row_write("demo", "antigravity");
+            let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
+            let refusals: i64 = refused
+                .0
+                .query_row("SELECT COUNT(*) FROM refused_row_write", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            drop(refused);
+            assert_eq!(refusals, 1, "the row write was refused");
+            assert_eq!(conversion.converted, 1);
+            assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 1)]);
+
+            let target = lib.target("demo", "antigravity");
+            assert!(lib.is_link("demo", "antigravity"));
+            assert!(!is_junction(&target), "a true symlink");
+            let row = lib
+                .store
+                .get_all_targets()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.skill_id == "demo" && row.tool == "antigravity")
+                .unwrap();
+            assert_eq!(
+                (row.mode.as_str(), row.status.as_str(), row.synced_at),
+                ("symlink", "ok", Some(1)),
+                "the row it had, valid for the link"
+            );
+            let audits = lib.conversion_audits();
+            assert_eq!(audits.len(), 1);
+            assert_eq!(
+                audits[0].detail.as_deref(),
+                Some("startup: converted 1 deployment(s) to their sync mode: antigravity (1)")
+            );
+            assert_eq!(audits[0].tool.as_deref(), Some("antigravity"));
+            let errors = central_repo::take_startup_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+
+            assert_eq!(convert_deployments_at_startup(&lib.store), None, "once");
+            assert_eq!(lib.conversion_audits().len(), 1);
+            assert!(central_repo::take_startup_errors().is_empty());
+            assert!(!lib.journal_file().exists(), "nothing left owed");
+        }
+
         /// Round 6 B6b: a fresh conversion is recorded, and the audit row of
         /// the start that announces it cannot be written. The conversion stays
         /// owed, and the next start announces it again and writes the row:

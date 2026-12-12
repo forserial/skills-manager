@@ -18,11 +18,11 @@
 //! neither it nor the library stays the user's.
 //!
 //! The journal also keeps what a conversion pass at app start owes its notice
-//! and audit. A copy that pass writes is owed with its journal entry, before
-//! any row, so neither a row that fails nor another pass that heals it can lose
-//! the conversion. Every conversion a start announces stays owed until its
-//! audit row is written, and only then is it taken out, so each is audited
-//! once.
+//! and audit. A copy that pass writes is owed with its journal entry, and a
+//! link it publishes on its own, before any row, so neither a row that fails
+//! nor another pass that heals it can lose the conversion. Every conversion a
+//! start announces stays owed until its audit row is written, and only then
+//! is it taken out, so each is audited once.
 //!
 //! It is one small JSON file beside the database, in the library's base
 //! directory and never in a skills or agent directory, and it needs no

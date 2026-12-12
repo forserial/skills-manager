@@ -433,12 +433,15 @@ fn owed_reports(store: &SkillStore) -> Vec<(String, String)> {
 /// The conversions `announced` at app start stay owed until their audit row
 /// is written ([`acknowledge_reports`]).
 fn owe_reports(store: &SkillStore, announced: &[(String, String)]) {
+    if announced.is_empty() {
+        return;
+    }
     let mut journal = copy_journal::Journal::load(store);
     journal.owe_reports(announced);
     if let Err(err) = journal.save(store) {
         log::warn!(
             "Cannot update the journal of unrecorded copies: {err:#}; \
-             if their audit row cannot be written either, no start announces them again"
+             these conversions are not announced again if this start cannot count or audit them"
         );
     }
 }
@@ -564,11 +567,13 @@ pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConver
 /// notice and audit row tell the owner what changed
 /// ([`record_startup_conversion`]).
 ///
-/// Each copy it writes owes that report from the moment it is journaled,
-/// before any row is written ([`copy_journal`]). A pair whose row failed
-/// still counts as converted once another skill's deployment in this pass
-/// records it, and one left unrecorded is reported by a later start, once
-/// its row is: neither is lost nor taken for still on the old mode.
+/// Each deployment it writes owes that report before any row is written: a
+/// copy with its journal entry ([`copy_journal`]), a link on its own
+/// ([`owe_unjournaled_conversions`]). A pair whose row failed still counts as
+/// converted once its deployment is verified by the end of the pass: a copy
+/// whose row another skill's deployment records, or a link that the row it
+/// had already describes. One left unrecorded is reported by a later start,
+/// once its row is: neither is lost nor taken for still on the old mode.
 pub fn convert_targets_at_startup(store: &SkillStore) -> Result<SyncModeConversion, AppError> {
     convert_off_mode_targets(store, AddPurpose::ConvertAtStartup)
 }
@@ -1214,7 +1219,8 @@ fn adopted_target_record(
 /// link, when nothing was written, or when every row already says `copy`.
 ///
 /// The conversions of those rows' agents among `owed_at_startup` are owed to
-/// the notice at app start in the same write.
+/// the notice at app start in the same write, and without a copy to journal
+/// they are owed on their own ([`owe_unjournaled_conversions`]).
 fn journal_written_copy(
     store: &SkillStore,
     evidence: &mut PathEvidence,
@@ -1225,6 +1231,7 @@ fn journal_written_copy(
     owed_at_startup: &[String],
 ) {
     let Some(written_digest) = deployed.written_digest.as_deref() else {
+        owe_unjournaled_conversions(store, evidence, skill_id, target, owed_at_startup);
         return;
     };
     let key = evidence.key(target);
@@ -1253,6 +1260,35 @@ fn journal_written_copy(
             owed_reports,
         },
     );
+}
+
+/// Owe the notice at app start the conversions a deployment with no copy to
+/// journal made at `target`: a link, or a copy whose digest could not be
+/// taken. Its rows may already say what is on disk, as a junction's `symlink`
+/// row does for the true symlink replacing it, so a row write that fails
+/// would leave the conversion neither counted nor owed. Owed are those of the
+/// agents among `owed_at_startup` whose rows of `skill_id` name the directory
+/// entry, before any of those rows is written.
+fn owe_unjournaled_conversions(
+    store: &SkillStore,
+    evidence: &mut PathEvidence,
+    skill_id: &str,
+    target: &Path,
+    owed_at_startup: &[String],
+) {
+    if owed_at_startup.is_empty() {
+        return;
+    }
+    let key = evidence.key(target);
+    let owed: Vec<(String, String)> = evidence
+        .rows
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .filter(|(owner, tool, _)| owner == skill_id && owed_at_startup.contains(tool))
+        .map(|(_, tool, _)| (skill_id.to_string(), tool.clone()))
+        .collect();
+    owe_reports(store, &owed);
 }
 
 /// After `skill_id` was written for `tool` at `target` as `actual`, bring the
@@ -2399,8 +2435,8 @@ enum AddPurpose {
     /// Check every pair as a deployment would, writing nothing.
     Preflight,
     Deploy,
-    /// Convert the pairs off their mode at app start: each copy written for
-    /// one of them owes the start's notice and audit ([`copy_journal`]).
+    /// Convert the pairs off their mode at app start: each deployment written
+    /// for one of them owes the start's notice and audit ([`copy_journal`]).
     ConvertAtStartup,
 }
 
