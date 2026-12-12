@@ -522,6 +522,10 @@ pub(super) fn uses_git2_for_push(dir: &Path, urls: &str) -> bool {
 }
 
 pub(super) fn pushes_current_branch_to_origin(dir: &Path, branch: &str) -> bool {
+    // A plain push git would refuse goes nowhere, origin included.
+    if git_backup::BranchTarget::resolve(dir, branch).is_err() {
+        return false;
+    }
     // Ask the git executable that performs the push, including its conditional
     // includes and environment config. A custom or ambiguous mapping needs a
     // push report. The usual clone's fetch setting is present even before the
@@ -554,10 +558,13 @@ pub(super) fn pushes_current_branch_to_origin(dir: &Path, branch: &str) -> bool 
 /// Whether every push URL of the branch's push remote already holds what a
 /// backup push would send there. Each is asked on its own, through an
 /// endpoint bound to it, with a dry run that only reads its refs: the same
-/// credentials as a push, recorded as a contact with that endpoint.
+/// credentials as a push, recorded as a contact with that endpoint. Never
+/// when a plain push would be refused: nothing is asked then.
 pub(super) fn default_push_is_current(dir: &Path, branch: &str) -> Result<bool> {
-    let target = git_backup::BranchTarget::resolve(dir, branch);
-    let (options, refspecs) = target.push_args(branch);
+    let Ok(target) = git_backup::BranchTarget::resolve(dir, branch) else {
+        return Ok(false);
+    };
+    let (options, refspecs) = target.push_args();
     let urls = git_backup::push_urls(dir, &target.remote)?;
     let endpoints = urls
         .iter()
@@ -616,6 +623,22 @@ pub(super) fn push_included_branch(output: &str, branch: &str) -> bool {
         }
     }
     destinations > 0 && branch_seen.is_none()
+}
+
+/// The branches a push receipt shows `branch` reaching, accepted or already
+/// there.
+pub(super) fn branch_destinations(output: &str, branch: &str) -> Vec<String> {
+    let branch_ref = format!("refs/heads/{branch}");
+    output
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(flag, _)| matches!(*flag, "=" | " " | "*" | "+"))
+        .filter_map(|(_, row)| row.split_once('\t')?.0.split_once(':'))
+        .filter(|(src, dst)| {
+            (*src == branch_ref || *src == "HEAD") && dst.starts_with("refs/heads/")
+        })
+        .map(|(_, dst)| dst.to_string())
+        .collect()
 }
 
 fn advertised_backup_refs(

@@ -1268,6 +1268,238 @@ fn a_first_push_the_host_refuses_after_receiving_it_is_sent_once() {
     });
 }
 
+/// A bare `name` beside the library holding its `main`, added as origin
+/// and fetched. Its git programs note each run in the returned file, so a
+/// test sees whether the remote was reached at all.
+fn watched_origin(dir: &Path, name: &str) -> PathBuf {
+    let base = dir.parent().unwrap();
+    git(base, &["init", "-q", "--bare", "-b", "main", name]);
+    git(
+        dir,
+        &["remote", "add", "origin", &file_url(&base.join(name))],
+    );
+    git(dir, &["push", "-q", "origin", "main"]);
+    git(dir, &["fetch", "-q", "origin"]);
+    let log = base.join(format!("{name}.log"));
+    let script = base.join(format!("{name}.sh"));
+    fs::write(
+        &script,
+        format!("echo \"$1\" >> '{}'\nexec git \"$@\"\n", shell_path(&log)),
+    )
+    .unwrap();
+    for program in ["receive-pack", "upload-pack"] {
+        let setting = format!("remote.origin.{}", program.replace('-', ""));
+        git(
+            dir,
+            &[
+                "config",
+                &setting,
+                &format!("sh '{}' {program}", shell_path(&script)),
+            ],
+        );
+    }
+    log
+}
+
+/// `feature`, tracking origin's `main`, one commit ahead of it.
+fn feature_tracking_main(dir: &Path) {
+    git(
+        dir,
+        &["checkout", "-q", "-b", "feature", "--track", "origin/main"],
+    );
+    git(
+        dir,
+        &["commit", "-q", "--allow-empty", "-m", "feature work"],
+    );
+}
+
+#[test]
+fn a_branch_tracking_another_name_is_refused_unsent_under_simple() {
+    with_library(|dir| {
+        let log = watched_origin(dir, "shared.git");
+        let remote = dir.parent().unwrap().join("shared.git");
+        let main = git(&remote, &["rev-parse", "refs/heads/main"]);
+        feature_tracking_main(dir);
+        git(dir, &["config", "push.default", "simple"]);
+
+        let error = format!("{:#}", git_backup::push(dir).unwrap_err());
+        assert!(
+            error.contains("push.default") && error.contains("refs/heads/main"),
+            "{error}"
+        );
+        assert_eq!(read(&log), "", "the remote was reached");
+        assert!(remote_contacts(dir).unwrap().is_empty());
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), main);
+        assert_eq!(
+            git(&remote, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main"
+        );
+        assert!(!backup_health::default_push_is_current(dir, "feature").unwrap());
+        assert_eq!(read(&log), "", "the health check reached the remote");
+    });
+}
+
+#[test]
+fn a_branch_tracking_another_name_goes_to_its_namesake_under_current() {
+    with_library(|dir| {
+        let log = watched_origin(dir, "shared.git");
+        let remote = dir.parent().unwrap().join("shared.git");
+        let main = git(&remote, &["rev-parse", "refs/heads/main"]);
+        feature_tracking_main(dir);
+        git(dir, &["config", "push.default", "current"]);
+
+        git_backup::push(dir).unwrap();
+        assert!(read(&log).contains("receive-pack"), "{}", read(&log));
+        let feature = git(dir, &["rev-parse", "HEAD"]);
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/feature"]), feature);
+        assert_eq!(git(&remote, &["rev-parse", "refs/heads/main"]), main);
+        assert_eq!(
+            git(dir, &["config", "branch.feature.merge"]),
+            "refs/heads/main"
+        );
+        assert!(backup_health::default_push_is_current(dir, "feature").unwrap());
+    });
+}
+
+#[test]
+fn a_first_push_tracks_the_branch_its_mapping_published() {
+    for (mapping, published) in [
+        ("main:refs/heads/archive", "refs/heads/archive"),
+        ("refs/heads/*:refs/heads/prefix/*", "refs/heads/prefix/main"),
+    ] {
+        with_library(|dir| {
+            let base = dir.parent().unwrap();
+            git(base, &["init", "-q", "--bare", "-b", "main", "mapped.git"]);
+            let remote = base.join("mapped.git");
+            git(dir, &["remote", "add", "origin", &file_url(&remote)]);
+            git(dir, &["config", "remote.origin.push", mapping]);
+
+            git_backup::push(dir).unwrap();
+            let head = git(dir, &["rev-parse", "HEAD"]);
+            assert_eq!(
+                git(
+                    &remote,
+                    &["for-each-ref", "--format=%(refname) %(objectname)"]
+                ),
+                format!("{published} {head}")
+            );
+            assert_eq!(git(dir, &["config", "branch.main.remote"]), "origin");
+            assert_eq!(git(dir, &["config", "branch.main.merge"]), published);
+            assert!(backup_health::default_push_is_current(dir, "main").unwrap());
+        });
+    }
+}
+
+/// The `Authorization` header git sends to a URL is the one its own
+/// `http.<url>.*` matching picks: other hosts', paths' and schemes' headers
+/// are not sent, and an empty value clears those gathered before it.
+#[test]
+fn only_an_authorization_header_git_sends_to_the_url_counts() {
+    const TARGET: &str = "https://host.example:8443/team/repo.git";
+    const AUTH: &str = "Authorization: Bearer user-set";
+    let cases: [(&[(&str, &str)], bool); 13] = [
+        (
+            &[("http.https://host.example:8443/team.extraHeader", AUTH)],
+            true,
+        ),
+        (&[("http.https://*.example:8443/.extraHeader", AUTH)], true),
+        (&[("http.extraHeader", AUTH)], true),
+        (
+            &[(
+                "http.https://other.example:8443/team/repo.git.extraHeader",
+                AUTH,
+            )],
+            false,
+        ),
+        (
+            &[("http.https://host.example:8443/tea.extraHeader", AUTH)],
+            false,
+        ),
+        (
+            &[(
+                "http.https://host.example:8443/team/other.git.extraHeader",
+                AUTH,
+            )],
+            false,
+        ),
+        (
+            &[(
+                "http.http://host.example:8443/team/repo.git.extraHeader",
+                AUTH,
+            )],
+            false,
+        ),
+        (
+            &[("http.https://host.example/team/repo.git.extraHeader", AUTH)],
+            false,
+        ),
+        (
+            &[("http.https://alice@host.example:8443/.extraHeader", AUTH)],
+            false,
+        ),
+        (&[("http.extraHeader", "X-Trace: 1")], false),
+        (
+            &[
+                (
+                    "http.https://host.example:8443/team/repo.git.extraHeader",
+                    AUTH,
+                ),
+                (
+                    "http.https://host.example:8443/team/repo.git.extraHeader",
+                    "",
+                ),
+            ],
+            false,
+        ),
+        (
+            &[
+                (
+                    "http.https://host.example:8443/team/repo.git.extraHeader",
+                    "",
+                ),
+                ("http.extraHeader", AUTH),
+            ],
+            false,
+        ),
+        (
+            &[
+                ("http.https://host.example:8443/team.extraHeader", AUTH),
+                ("http.extraHeader", ""),
+            ],
+            true,
+        ),
+    ];
+    let target = UrlParts::of(TARGET).unwrap();
+    for (settings, sent) in cases {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        for (name, value) in settings {
+            git(repo.path(), &["config", "--add", name, value]);
+        }
+        assert_eq!(
+            authorization_header_configured(Some(repo.path()), TARGET),
+            sent,
+            "{settings:?}"
+        );
+        // Git's own pick: the last value it applies, empty once cleared.
+        let by_git = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["config", "--get-urlmatch", "http.extraheader", TARGET])
+            .output()
+            .unwrap();
+        let listed = configured(Some(repo.path()), r"^http\..*extraheader$").unwrap();
+        assert_eq!(
+            extra_headers_for(&target, &listed)
+                .last()
+                .cloned()
+                .unwrap_or_default(),
+            String::from_utf8_lossy(&by_git.stdout).trim_end(),
+            "{settings:?}"
+        );
+    }
+}
+
 #[test]
 fn a_remote_url_given_on_the_command_line_never_reaches_git_config() {
     with_library(|dir| {
@@ -1821,9 +2053,16 @@ fn http_probe() {
     backups.push(hidden);
 
     // A helper's account answered "not found": git reports no outcome to the
-    // helpers, but the curl trace shows the credential a helper gave it.
+    // helpers, but the curl trace shows the credential a helper gave it. An
+    // Authorization header the user set for another URL is not sent here.
     git_credentials::set_test_credential(&host, None);
+    let mut unrelated = gitconfig_before.clone();
+    unrelated.extend_from_slice(
+        b"[http \"https://unrelated.example/repo.git\"]\n\textraHeader = Authorization: Bearer unrelated\n",
+    );
+    fs::write(&gitconfig, unrelated).unwrap();
     let hidden = Backup::to(&root, "hidden-helper", &server.url(HIDDEN_REPO));
+    fs::write(&gitconfig, &gitconfig_before).unwrap();
     let error = format!("{:#}", hidden.pushed.as_ref().unwrap_err());
     assert!(error.contains(NOT_FOUND_HINT), "{error}");
     assert!(

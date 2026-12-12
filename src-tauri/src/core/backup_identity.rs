@@ -717,17 +717,21 @@ fn ssh_program_chosen(settings: Option<&Path>) -> bool {
     {
         return true;
     }
-    configured_values(settings, r"^(core\.sshcommand|ssh\.variant)$")
-        .is_none_or(|values| !values.is_empty())
+    configured(settings, r"^(core\.sshcommand|ssh\.variant)$")
+        .is_none_or(|settings| !settings.is_empty())
 }
 
 /// Whether the user set git up to send an `Authorization` header of their
-/// own (`http.extraHeader`). A curl trace cannot tell it from a helper's
-/// credential, so the contact then records `none`.
-fn authorization_header_configured(settings: Option<&Path>) -> bool {
-    configured_values(settings, r"^http\..*extraheader$").is_none_or(|values| {
-        values.iter().any(|value| {
-            value
+/// own (`http.extraHeader`) to `url`. A curl trace cannot tell it from a
+/// helper's credential, so the contact then records `none`. A header set
+/// for another URL is not sent there and counts for nothing.
+fn authorization_header_configured(settings: Option<&Path>, url: &str) -> bool {
+    let Some(target) = UrlParts::of(url) else {
+        return true;
+    };
+    configured(settings, r"^http\..*extraheader$").is_none_or(|settings| {
+        extra_headers_for(&target, &settings).iter().any(|header| {
+            header
                 .trim_start()
                 .to_ascii_lowercase()
                 .starts_with("authorization:")
@@ -735,9 +739,134 @@ fn authorization_header_configured(settings: Option<&Path>) -> bool {
     })
 }
 
-/// The values of the git settings whose names match `pattern`, as a network
-/// command in `settings` would see them; `None` when git could not be run.
-fn configured_values(settings: Option<&Path>, pattern: &str) -> Option<Vec<String>> {
+/// The `http.extraHeader` values git sends to `target`, from `settings` in
+/// the order git reads them. As in git's `http.<url>.*` matching, a setting
+/// applies when its URL matches, unless one that matched more closely came
+/// before it, and an empty value clears the headers gathered so far.
+fn extra_headers_for(target: &UrlParts, settings: &[(String, String)]) -> Vec<String> {
+    let mut closest = None;
+    let mut headers = Vec::new();
+    for (name, value) in settings {
+        let Some(rest) = name.strip_prefix("http.") else {
+            continue;
+        };
+        let rank = match rest.strip_suffix(".extraheader") {
+            None if rest == "extraheader" => UrlMatch::default(),
+            None => continue,
+            Some(prefix) => match UrlParts::of(prefix).and_then(|prefix| prefix.matches(target)) {
+                Some(rank) => rank,
+                None => continue,
+            },
+        };
+        if closest.is_some_and(|closest| rank < closest) {
+            continue;
+        }
+        closest = Some(rank);
+        if value.is_empty() {
+            headers.clear();
+        } else {
+            headers.push(value.clone());
+        }
+    }
+    headers
+}
+
+/// An HTTP URL as git compares it with the URL of an `http.<url>.*`
+/// setting: scheme and host in lower case, a default port dropped and an
+/// empty path read as `/`.
+struct UrlParts {
+    scheme: String,
+    user: Option<String>,
+    host: String,
+    port: Option<String>,
+    path: String,
+}
+
+/// How closely a setting's URL matched, in git's order: the longer host,
+/// then the longer path, then a user name that matched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct UrlMatch {
+    host_len: usize,
+    path_len: usize,
+    user_matched: bool,
+}
+
+impl UrlParts {
+    fn of(url: &str) -> Option<Self> {
+        let (scheme, rest) = url.trim().split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let (user, host_port) = match authority.rsplit_once('@') {
+            Some((user, host_port)) => {
+                let name = user.split_once(':').map_or(user, |(name, _)| name);
+                (Some(name.to_string()), host_port)
+            }
+            None => (None, authority),
+        };
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => (host, port),
+            _ => (host_port, ""),
+        };
+        let default_port = match scheme.as_str() {
+            "http" => "80",
+            "https" => "443",
+            _ => "",
+        };
+        Some(Self {
+            scheme,
+            user,
+            host: host.to_ascii_lowercase(),
+            port: (!port.is_empty() && port != default_port).then(|| port.to_string()),
+            path: if path.is_empty() { "/" } else { path }.to_string(),
+        })
+    }
+
+    /// How closely this setting's URL matches `target`, `None` when it does
+    /// not: the same scheme, host (a `*` label matches any one label), port
+    /// and user if it names one, and a path that `target`'s starts with,
+    /// ending where a path segment ends.
+    fn matches(&self, target: &Self) -> Option<UrlMatch> {
+        if self.scheme != target.scheme || self.port != target.port {
+            return None;
+        }
+        let user_matched = match &self.user {
+            Some(user) if target.user.as_ref() != Some(user) => return None,
+            Some(_) => true,
+            None => false,
+        };
+        let labels: Vec<&str> = self.host.split('.').collect();
+        let target_labels: Vec<&str> = target.host.split('.').collect();
+        if labels.len() != target_labels.len()
+            || labels
+                .iter()
+                .zip(&target_labels)
+                .any(|(label, target)| *label != "*" && label != target)
+        {
+            return None;
+        }
+        let path_len = if self.path == "/" {
+            1
+        } else {
+            let prefix = self.path.strip_suffix('/').unwrap_or(&self.path);
+            let rest = target.path.strip_prefix(prefix)?;
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
+            prefix.len() + 1
+        };
+        Some(UrlMatch {
+            host_len: self.host.len(),
+            path_len,
+            user_matched,
+        })
+    }
+}
+
+/// The git settings whose names match `pattern`, as a network command in
+/// `settings` would see them, each name with its value, in the order git
+/// reads them; `None` when git could not be run.
+fn configured(settings: Option<&Path>, pattern: &str) -> Option<Vec<(String, String)>> {
     let mut command = git_command();
     if let Some(dir) = settings.filter(|dir| dir.join(".git").exists()) {
         command.arg("-C").arg(dir);
@@ -751,14 +880,14 @@ fn configured_values(settings: Option<&Path>, pattern: &str) -> Option<Vec<Strin
         return Some(Vec::new());
     }
     let listed = String::from_utf8_lossy(&output.stdout);
-    let values = listed
+    let settings = listed
         .split('\0')
         .filter(|entry| !entry.is_empty())
         // A name without a value, a boolean true, has no line break.
-        .map(|entry| entry.split_once('\n').map_or("true", |(_, value)| value))
-        .map(str::to_string)
+        .map(|entry| entry.split_once('\n').unwrap_or((entry, "true")))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
-    Some(values)
+    Some(settings)
 }
 
 /// `stderr` of a git network command without the logs this module asked
@@ -883,7 +1012,7 @@ fn traced<T>(
     let other_credential = || {
         let embedded_password = git_credentials::split_credentials_from_url(url)
             .is_some_and(|(cred, _)| !cred.password.is_empty());
-        embedded_password || authorization_header_configured(settings)
+        embedded_password || authorization_header_configured(settings, url)
     };
     let source = trace.map_or(CredentialSource::None, |trace| {
         trace.read().source(other_credential)
