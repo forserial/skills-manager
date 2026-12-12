@@ -551,39 +551,36 @@ pub(super) fn pushes_current_branch_to_origin(dir: &Path, branch: &str) -> bool 
     })
 }
 
-/// The URL the branch's default push goes to, when its push remote is set
-/// and has a single push URL. Otherwise one command may reach several hosts.
-pub(super) fn default_push_url(dir: &Path, branch: &str) -> Option<String> {
-    let branch_ref = format!("refs/heads/{branch}");
-    let remote = git_backup::run_git(
-        dir,
-        &["for-each-ref", "--format=%(push:remotename)", &branch_ref],
-    )
-    .ok()
-    .filter(|remote| !remote.is_empty())?;
-    let urls = git_backup::run_git(dir, &["remote", "get-url", "--push", "--all", &remote]).ok()?;
-    (urls.lines().count() == 1).then_some(urls)
-}
-
+/// Whether every push URL of the branch's push remote already holds what a
+/// backup push would send there. Each is asked on its own, through an
+/// endpoint bound to it, with a dry run that only reads its refs: the same
+/// credentials as a push, recorded as a contact with that endpoint.
 pub(super) fn default_push_is_current(dir: &Path, branch: &str) -> Result<bool> {
-    let dry_run = |env: &[(String, String)]| {
-        git_backup::run_git_env(
-            dir,
-            &["push", "--dry-run", "--porcelain", "--no-verify"],
-            env,
-        )
-    };
-    // A dry run only reads the destination's refs: the same credentials as
-    // a push, recorded as a contact with that destination.
-    let output = match default_push_url(dir, branch) {
-        Some(url) => super::backup_identity::contact(Some(dir), &url, dry_run)?,
-        None => dry_run(&[])?,
-    };
-    // A dry run can exit successfully while reporting refs it would update.
-    Ok(push_included_branch(&output, branch)
-        && output
-            .lines()
-            .all(|line| !line.contains('\t') || line.starts_with("=\t")))
+    let target = git_backup::BranchTarget::resolve(dir, branch);
+    let (options, refspecs) = target.push_args(branch);
+    let urls = git_backup::push_urls(dir, &target.remote)?;
+    let endpoints = urls
+        .iter()
+        .map(|url| git_backup::Endpoint::bind(dir, &target.remote, url))
+        .collect::<Result<Vec<_>>>()?;
+    for (url, endpoint) in urls.iter().zip(&endpoints) {
+        let mut args = vec!["push", "--dry-run", "--porcelain", "--no-verify"];
+        args.extend(options.iter().map(String::as_str));
+        args.push(endpoint.name());
+        args.extend(refspecs.iter().map(String::as_str));
+        let output = super::backup_identity::contact(Some(dir), url, |env| {
+            git_backup::run_git_env(dir, &args, &endpoint.env(env))
+        })?;
+        // A dry run can exit successfully while reporting refs it would update.
+        let current = push_included_branch(&output, branch)
+            && output
+                .lines()
+                .all(|line| !line.contains('\t') || line.starts_with("=\t"));
+        if !current {
+            return Ok(false);
+        }
+    }
+    Ok(!urls.is_empty())
 }
 
 pub(super) fn push_included_branch(output: &str, branch: &str) -> bool {
@@ -633,14 +630,14 @@ fn advertised_backup_refs(
     }
     // Addressed through a remote bound to `url`, so git asks exactly the
     // endpoint the record and the credential are for.
-    let endpoint = git_backup::Endpoint::bind(dir, url)?;
+    let endpoint = git_backup::Endpoint::bind(dir, "origin", url)?;
     let refs = super::backup_identity::contact(Some(dir), url, |env| {
         git_backup::run_git_env(
             dir,
             &[
                 "ls-remote",
                 "--refs",
-                git_backup::ENDPOINT_REMOTE,
+                endpoint.name(),
                 branch_ref,
                 "refs/tags/sm-v-*",
             ],

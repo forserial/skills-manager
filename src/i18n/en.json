@@ -166,7 +166,7 @@
       "stored_token": "Token stored in Skills Manager",
       "credential_helper": "System git credential helper",
       "ssh_agent": "SSH key",
-      "none": "None sent",
+      "none": "None seen answering",
       "unknown": "Not contacted yet",
       "failed": "failed",
       "at": "Last contact: {{time}}"

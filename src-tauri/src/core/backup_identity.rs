@@ -9,13 +9,17 @@
 //! outcome, the URL as it may be shown and a hash that tells endpoints apart
 //! are kept, never a secret, a username or a URL's user part.
 //!
-//! A source is recorded only when it was seen answering, through git's own
-//! credential protocol: the app's askpass script was asked for the stored
-//! token, or git reported a credential's outcome to the helpers after one of
-//! them (or an askpass program set up for git) answered. For SSH, OpenSSH's
-//! debug log, read in memory, must show a key accepted. Anything else, from a
-//! name lookup that failed to a header the user configured, records `none`.
-//! Nothing a request carries is written to disk to find this out.
+//! A source is recorded only when it was seen answering. Over HTTP that is
+//! git's own credential protocol: the app's askpass script was asked for the
+//! stored token, or git reported a credential's outcome to the helpers after
+//! one of them (or an askpass program set up for git) answered, or git sent
+//! an `Authorization` header after a helper before the trace answered, which
+//! is how a host that answers "not found" to an account is seen. Git's curl
+//! trace, which shows that header, goes to git's stderr and is read and
+//! removed in memory. For SSH, OpenSSH's debug log, read the same way, must
+//! show a key accepted. Anything else, from a name lookup that failed to a
+//! header the user configured, records `none`. Nothing a request carries is
+//! written to disk to find this out.
 
 use super::{
     backup_health, central_repo,
@@ -58,6 +62,18 @@ const LOCALE: [(&str, &str); 2] = [("LC_ALL", "C"), ("LANGUAGE", "C")];
 pub(crate) const SSH_TRACE_COMMAND: &str = "ssh -v";
 /// The word the git runner notes when OpenSSH accepted a key.
 const SSH_KEY_ACCEPTED: &str = "ssh-key-accepted";
+
+/// Where an HTTP command's curl trace goes: git's stderr (file descriptor
+/// 2), which the git runner reads in memory, never a file. Headers only,
+/// their credentials redacted, the trace prefix kept so each line is known.
+const CURL_TRACE: [(&str, &str); 4] = [
+    ("GIT_TRACE_CURL", "2"),
+    ("GIT_TRACE_CURL_NO_DATA", "1"),
+    ("GIT_TRACE_REDACT", "1"),
+    ("GIT_TRACE_BARE", "0"),
+];
+/// The word the git runner notes when git sent an `Authorization` header.
+const AUTHORIZATION_SENT: &str = "authorization-sent";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,7 +208,7 @@ pub(crate) fn contact<T>(
     run: impl Fn(&[(String, String)]) -> Result<T>,
 ) -> Result<T> {
     let attempt = match Transport::of(url) {
-        Transport::Http => with_helper_fallback(|offer| traced(url, offer, &run)),
+        Transport::Http => with_helper_fallback(|offer| traced(settings, url, offer, &run)),
         Transport::Ssh => ssh_contact(settings, &run),
         Transport::Local => Attempt::new(CredentialSource::None, run(&locale_env())),
     };
@@ -213,8 +229,8 @@ pub(crate) fn contact_push<T>(
     let attempt = match Transport::of(url) {
         Transport::Http => checked_push(
             git_credentials::has_stored_credential(url),
-            |offer| traced(url, offer, &check),
-            |offer| traced(url, offer, &run),
+            |offer| traced(settings, url, offer, &check),
+            |offer| traced(settings, url, offer, &run),
         ),
         Transport::Ssh => ssh_contact(settings, &run),
         Transport::Local => Attempt::new(CredentialSource::None, run(&locale_env())),
@@ -325,13 +341,15 @@ pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
 
 #[cfg(test)]
 fn explain_not_found(error: anyhow::Error, source: CredentialSource) -> anyhow::Error {
-    explain(error, &[source])
+    let not_found = is_repository_not_found(&format!("{error:#}"));
+    explain(error, &[source], not_found)
 }
 
-/// `error` with the "repository not found" hint, naming each source used.
-fn explain(error: anyhow::Error, used: &[CredentialSource]) -> anyhow::Error {
+/// `error`, a "repository not found" when `not_found`, with the hint about
+/// access, naming each source used.
+fn explain(error: anyhow::Error, used: &[CredentialSource], not_found: bool) -> anyhow::Error {
     let message = format!("{error:#}");
-    if !is_repository_not_found(&message) || message.contains(NOT_FOUND_HINT) {
+    if !not_found || message.contains(NOT_FOUND_HINT) {
         return error;
     }
     let used = used
@@ -531,7 +549,12 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
     if let Some((cred, _)) = git_credentials::split_credentials_from_url(url) {
         secrets.extend(git_credentials::credential_secrets(&cred.username, &cred.password));
     }
-    let result = result.map_err(|error| explain(scrub(error, &secrets), &used));
+    let from_http = matches!(Transport::of(url), Transport::Http);
+    let result = result.map_err(|error| {
+        // Read before the host's own words go, which may be what says so.
+        let not_found = is_repository_not_found(&format!("{error:#}"));
+        explain(scrub(error, &secrets, from_http), &used, not_found)
+    });
     if let Some(dir) = settings {
         if let Err(error) = persist(dir, url, scope, source, result.is_ok()) {
             log::warn!(
@@ -543,15 +566,109 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
     result
 }
 
-/// `error` without any offered secret, URL user part, query or header value.
-fn scrub(error: anyhow::Error, secrets: &[String]) -> anyhow::Error {
+/// `error` without any offered secret, URL user part, query or header value,
+/// and, from an HTTP host, without the host's own words.
+fn scrub(error: anyhow::Error, secrets: &[String], from_http: bool) -> anyhow::Error {
     let message = format!("{error:#}");
-    let scrubbed = backup_health::sanitize(&git_credentials::scrub_secrets(&message, secrets));
+    let mut scrubbed = git_credentials::scrub_secrets(&message, secrets);
+    if from_http {
+        scrubbed = without_host_text(&scrubbed);
+    }
+    let scrubbed = backup_health::sanitize(&scrubbed);
     if scrubbed == message {
         error
     } else {
         anyhow::anyhow!(scrubbed)
     }
+}
+
+/// Shown where an HTTP host's own words were.
+const HOST_TEXT_WITHHELD: &str = "[message from the host withheld]";
+
+/// Why git's receive-pack, or a host's hook, refuses a ref. Any other reason
+/// is the host's own words.
+const KNOWN_REFUSALS: [&str; 22] = [
+    "pre-receive hook declined",
+    "hook declined",
+    "protected branch hook declined",
+    "deny updating a hidden ref",
+    "shallow update not allowed",
+    "deletion prohibited",
+    "deletion of the current branch prohibited",
+    "branch is currently checked out",
+    "failed to update ref",
+    "failed to delete",
+    "failed to lock",
+    "cannot lock ref",
+    "missing necessary objects",
+    "unpacker error",
+    "n/a (unpacker error)",
+    "non-fast-forward",
+    "denying non-fast-forward",
+    "bad ref",
+    "funny refname",
+    "invalid new value provided",
+    "atomic push failure",
+    "atomic transaction failed",
+];
+
+/// Why a host's unpacking failed, in git's own words.
+const KNOWN_UNPACK_FAILURES: [&str; 2] =
+    ["unpack-objects abnormal exit", "index-pack abnormal exit"];
+
+/// `message` without what an HTTP host wrote into it: the lines git starts
+/// with `remote:` (an error page's text, and what the host says during a
+/// push), a protocol error's text, a refused ref's or unpacking's reason
+/// unless git's own, and a reply git could not read. A credential a helper
+/// gave git is never known to the app, so a host that repeats it there could
+/// not be scrubbed otherwise. A "repository not found" stays, in git's words:
+/// it explains the failure. Git's own lines (`fatal:`, the HTTP status, the
+/// refs a push reached) are kept whole.
+fn without_host_text(message: &str) -> String {
+    let summary = |text: &str| {
+        if is_repository_not_found(text) {
+            "Repository not found."
+        } else {
+            HOST_TEXT_WITHHELD
+        }
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for line in message.lines() {
+        let text = line.trim_start();
+        let withheld = if text.starts_with("remote:") {
+            Some(format!("remote: {}", summary(text)))
+        } else if let Some(at) = line.find("remote error:") {
+            let end = at + "remote error:".len();
+            Some(format!("{} {}", &line[..end], summary(&line[end..])))
+        } else if let Some(at) = line.find("[remote rejected]") {
+            // Refnames hold no spaces: the reason starts at the first " (".
+            line[at..]
+                .find(" (")
+                .map(|open| at + open)
+                .and_then(|open| {
+                    let reason = line[open + 2..]
+                        .strip_suffix(')')
+                        .unwrap_or(&line[open + 2..]);
+                    (!KNOWN_REFUSALS.contains(&reason))
+                        .then(|| format!("{} (reason withheld)", &line[..open]))
+                })
+        } else if let Some(reason) = text.strip_prefix("error: remote unpack failed:") {
+            (!KNOWN_UNPACK_FAILURES.contains(&reason.trim()))
+                .then(|| format!("error: remote unpack failed: {HOST_TEXT_WITHHELD}"))
+        } else if let Some(at) = line.find("invalid server response; got") {
+            let end = at + "invalid server response; got".len();
+            Some(format!("{} {HOST_TEXT_WITHHELD}", &line[..end]))
+        } else {
+            None
+        };
+        match withheld {
+            // One note stands for a run of the host's lines.
+            Some(note) if kept.last() == Some(&note) => {}
+            Some(note) => kept.push(note),
+            None => kept.push(line.to_string()),
+        }
+    }
+    kept.join("\n")
 }
 
 fn locale_env() -> Vec<(String, String)> {
@@ -600,66 +717,90 @@ fn ssh_program_chosen(settings: Option<&Path>) -> bool {
     {
         return true;
     }
+    configured_values(settings, r"^(core\.sshcommand|ssh\.variant)$")
+        .is_none_or(|values| !values.is_empty())
+}
+
+/// Whether the user set git up to send an `Authorization` header of their
+/// own (`http.extraHeader`). A curl trace cannot tell it from a helper's
+/// credential, so the contact then records `none`.
+fn authorization_header_configured(settings: Option<&Path>) -> bool {
+    configured_values(settings, r"^http\..*extraheader$").is_none_or(|values| {
+        values.iter().any(|value| {
+            value
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("authorization:")
+        })
+    })
+}
+
+/// The values of the git settings whose names match `pattern`, as a network
+/// command in `settings` would see them; `None` when git could not be run.
+fn configured_values(settings: Option<&Path>, pattern: &str) -> Option<Vec<String>> {
     let mut command = git_command();
     if let Some(dir) = settings.filter(|dir| dir.join(".git").exists()) {
         command.arg("-C").arg(dir);
     }
-    let configured = command
-        .args(["config", "--get-regexp", r"^(core\.sshcommand|ssh\.variant)$"])
-        .output();
-    match configured {
-        // `--get-regexp` exits 1 when nothing matches.
-        Ok(output) => {
-            output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
-        }
-        Err(_) => true,
+    let output = command
+        .args(["config", "--null", "--get-regexp", pattern])
+        .output()
+        .ok()?;
+    // `--get-regexp` exits 1 when nothing matches.
+    if !output.status.success() {
+        return Some(Vec::new());
     }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let values = listed
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        // A name without a value, a boolean true, has no line break.
+        .map(|entry| entry.split_once('\n').map_or("true", |(_, value)| value))
+        .map(str::to_string)
+        .collect();
+    Some(values)
 }
 
-/// `stderr` of a git command run with [`SSH_TRACE_COMMAND`], without
-/// OpenSSH's debug log. Whether the log shows a key accepted is noted for
-/// [`ssh_contact`] in the trace file `env` names. Other commands' stderr is
+/// `stderr` of a git network command without the logs this module asked
+/// for: OpenSSH's debug log under [`SSH_TRACE_COMMAND`] and git's curl trace
+/// under [`CURL_TRACE`]. What they show, a key accepted or an
+/// `Authorization` header sent, is noted for [`traced_ssh`] and [`traced`]
+/// in the trace file `env` names. Nothing else reads them: they are gone
+/// before any message is formed or logged. Other commands' stderr is
 /// returned as it is.
-pub(crate) fn take_ssh_log(env: &[(String, String)], stderr: &str) -> String {
-    let traced = env
-        .iter()
-        .any(|(key, value)| key == "GIT_SSH_COMMAND" && value == SSH_TRACE_COMMAND);
-    if !traced {
+pub(crate) fn take_transport_log(env: &[(String, String)], stderr: &str) -> String {
+    let asked = |name: &str, wanted: &str| {
+        env.iter()
+            .any(|(key, value)| key == name && value == wanted)
+    };
+    let ssh_log = asked("GIT_SSH_COMMAND", SSH_TRACE_COMMAND);
+    let (curl_name, curl_target) = CURL_TRACE[0];
+    let curl_trace = asked(curl_name, curl_target);
+    if !ssh_log && !curl_trace {
         return stderr.to_string();
     }
-    let mut accepted = false;
+    let mut seen = Vec::new();
     let mut kept = Vec::new();
     for line in stderr.lines() {
         let text = line.trim_start();
-        accepted |= text.starts_with("debug1: Authentication succeeded (publickey)")
-            || (text.starts_with("Authenticated to ") && text.contains("using \"publickey\""));
-        let is_log = text.starts_with("debug1: ")
-            || text.starts_with("debug2: ")
-            || text.starts_with("debug3: ")
-            || text.starts_with("OpenSSH_")
-            || text.starts_with("Authenticated to ")
-            || text.starts_with("Transferred: ")
-            || text.starts_with("Bytes per second");
-        if !is_log {
+        if ssh_log && is_ssh_log(text) {
+            if ssh_key_accepted(text) {
+                seen.push(SSH_KEY_ACCEPTED);
+            }
+        } else if let Some(entry) = curl_trace.then(|| git_trace_entry(line)).flatten() {
+            if entry
+                .to_ascii_lowercase()
+                .starts_with("=> send header: authorization:")
+            {
+                seen.push(AUTHORIZATION_SENT);
+            }
+        } else {
             kept.push(line);
         }
     }
-    if accepted {
-        let trace = env
-            .iter()
-            .rev()
-            .find(|(key, _)| key == git_credentials::ENV_CREDENTIAL_TRACE);
-        if let Some((_, path)) = trace {
-            use std::io::Write as _;
-            let noted = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut file| writeln!(file, "{SSH_KEY_ACCEPTED}"));
-            if let Err(error) = noted {
-                log::warn!("Cannot note which credential answered this git command: {error}");
-            }
-        }
+    seen.dedup();
+    for word in seen {
+        note(env, word);
     }
     let mut kept = kept.join("\n");
     if stderr.ends_with('\n') && !kept.is_empty() {
@@ -668,8 +809,60 @@ pub(crate) fn take_ssh_log(env: &[(String, String)], stderr: &str) -> String {
     kept
 }
 
-/// One run with the askpass script and [`TRACE_HELPER`] noting their calls.
+/// A line of OpenSSH's debug log or of its closing summary.
+fn is_ssh_log(text: &str) -> bool {
+    [
+        "debug1: ",
+        "debug2: ",
+        "debug3: ",
+        "OpenSSH_",
+        "Authenticated to ",
+        "Transferred: ",
+        "Bytes per second",
+    ]
+    .iter()
+    .any(|start| text.starts_with(start))
+}
+
+fn ssh_key_accepted(text: &str) -> bool {
+    text.starts_with("debug1: Authentication succeeded (publickey)")
+        || (text.starts_with("Authenticated to ") && text.contains("using \"publickey\""))
+}
+
+/// What a line of git's trace says, without its time and source prefix;
+/// `None` for any other line. Git's own messages never start with a time.
+fn git_trace_entry(line: &str) -> Option<&str> {
+    static PREFIX: OnceLock<Regex> = OnceLock::new();
+    PREFIX
+        .get_or_init(|| Regex::new(r"^\d{2}:\d{2}:\d{2}\.\d{6} \S+?:\d+ *").unwrap())
+        .find(line)
+        .map(|prefix| &line[prefix.end()..])
+}
+
+/// Append `word` to the trace file `env` names.
+fn note(env: &[(String, String)], word: &str) {
+    let trace = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == git_credentials::ENV_CREDENTIAL_TRACE);
+    let Some((_, path)) = trace else {
+        return;
+    };
+    use std::io::Write as _;
+    let noted = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{word}"));
+    if let Err(error) = noted {
+        log::warn!("Cannot note which credential answered this git command: {error}");
+    }
+}
+
+/// One run with the askpass script and [`TRACE_HELPER`] noting their calls,
+/// and git's curl trace showing whether a credential was sent.
 fn traced<T>(
+    settings: Option<&Path>,
     url: &str,
     offer_stored: bool,
     run: &impl Fn(&[(String, String)]) -> Result<T>,
@@ -680,12 +873,20 @@ fn traced<T>(
     let trace = TraceFile::create();
     if let Some(trace) = &trace {
         env.extend(trace.env());
+        env.extend(
+            CURL_TRACE
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
     }
     let result = run(&env);
-    let embedded_password = git_credentials::split_credentials_from_url(url)
-        .is_some_and(|(cred, _)| !cred.password.is_empty());
+    let other_credential = || {
+        let embedded_password = git_credentials::split_credentials_from_url(url)
+            .is_some_and(|(cred, _)| !cred.password.is_empty());
+        embedded_password || authorization_header_configured(settings)
+    };
     let source = trace.map_or(CredentialSource::None, |trace| {
-        trace.read().source(embedded_password)
+        trace.read().source(other_credential)
     });
     let mut attempt = Attempt::new(source, result);
     attempt.secrets = auth.secrets;
@@ -731,8 +932,12 @@ impl TraceFile {
 struct Trace {
     /// This app's askpass script was asked, so the stored token was sent.
     askpass: bool,
+    /// [`TRACE_HELPER`] was asked, so no helper before it answered.
+    helper_asked: bool,
     /// Git told the helpers a credential worked or was refused.
     outcome_reported: bool,
+    /// Git sent an `Authorization` header.
+    authorization_sent: bool,
     /// OpenSSH accepted a key.
     ssh_key_accepted: bool,
 }
@@ -744,7 +949,9 @@ impl Trace {
         for line in text.lines() {
             match line.trim() {
                 "askpass" => trace.askpass = true,
+                "helper-get" => trace.helper_asked = true,
                 "helper-store" | "helper-erase" => trace.outcome_reported = true,
+                AUTHORIZATION_SENT => trace.authorization_sent = true,
                 SSH_KEY_ACCEPTED => trace.ssh_key_accepted = true,
                 _ => {}
             }
@@ -752,14 +959,21 @@ impl Trace {
         trace
     }
 
-    /// The HTTP source seen answering, `None` when none was. A password in
-    /// the URL is sent before anyone is asked, and git then reports its
-    /// outcome to the helpers as if one had answered: it counts as none.
-    fn source(&self, embedded_password: bool) -> CredentialSource {
+    /// The HTTP source seen answering, `None` when none was.
+    ///
+    /// Git reports a credential's outcome to the helpers only on success or
+    /// refusal, so a host that answers "not found" or "forbidden" to an
+    /// account is seen by the header git sent while no helper before the
+    /// trace was left to ask. `other_credential` says whether something else
+    /// can send one first, a password in the URL or a header the user set up,
+    /// which then counts as none.
+    fn source(&self, other_credential: impl FnOnce() -> bool) -> CredentialSource {
         if self.askpass {
             return CredentialSource::StoredToken;
         }
-        if self.outcome_reported && !embedded_password {
+        let helper_answered =
+            self.outcome_reported || (self.authorization_sent && !self.helper_asked);
+        if helper_answered && !other_credential() {
             // A helper before the trace answered, or after every helper an
             // askpass program set up for git: both outside this app.
             return CredentialSource::CredentialHelper;

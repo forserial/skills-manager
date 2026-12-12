@@ -392,8 +392,10 @@ pub(crate) fn set_remote_unlocked(skills_dir: &Path, url: &str) -> Result<()> {
     let fetch = if git2_engine::applies_to(url) {
         git2_engine::fetch(skills_dir, None, url)
     } else {
+        // Not through the logging chokepoint: the contact's record first takes
+        // the host's words and any offered secret out of the message.
         remote_contact(skills_dir, Some(url), |env| {
-            run_git_env_checked(skills_dir, &["fetch", "origin"], env)
+            run_git_env(skills_dir, &["fetch", "origin"], env).map(drop)
         })
     };
     if let Err(e) = fetch {
@@ -556,15 +558,15 @@ pub(crate) fn stage_and_commit_unlocked(skills_dir: &Path, message: &str) -> Res
 pub fn prune_hidden_refs_on_remote(skills_dir: &Path) -> Result<usize> {
     ensure_repo(skills_dir)?;
     let mut removed = 0;
-    for url in origin_push_urls(skills_dir)? {
+    for url in push_urls(skills_dir, "origin")? {
         removed += prune_hidden_refs_at(skills_dir, &url)?;
     }
     Ok(removed)
 }
 
-/// Origin's push destinations, each once, in the order git pushes to them.
-fn origin_push_urls(skills_dir: &Path) -> Result<Vec<String>> {
-    let listed = run_git(skills_dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+/// `remote`'s push destinations, each once, in the order git pushes to them.
+pub(crate) fn push_urls(skills_dir: &Path, remote: &str) -> Result<Vec<String>> {
+    let listed = run_git(skills_dir, &["remote", "get-url", "--push", "--all", remote])?;
     let mut urls: Vec<String> = Vec::new();
     for url in listed.lines().map(str::trim).filter(|url| !url.is_empty()) {
         if !urls.iter().any(|known| known == url) {
@@ -574,49 +576,83 @@ fn origin_push_urls(skills_dir: &Path) -> Result<Vec<String>> {
     Ok(urls)
 }
 
-/// The name of the remote an [`Endpoint`] defines for one command.
-pub(crate) const ENDPOINT_REMOTE: &str = "skills-manager-endpoint";
+/// How the remote an [`Endpoint`] defines for one command is named: the
+/// prefix of a name made new for each endpoint.
+const ENDPOINT_REMOTE_PREFIX: &str = "skills-manager-ep-";
 
-/// One resolved endpoint of origin, addressed through a remote that exists
-/// only in the command's own config, with that URL as its fetch and push URL.
+/// A remote's settings that an endpoint sets itself, so it never takes them
+/// from the remote it stands in for: where it points and what it maps.
+const ENDPOINT_OWN_SETTINGS: [&str; 7] =
+    ["url", "pushurl", "push", "mirror", "tagopt", "skipfetchall", "vcs"];
+
+/// One resolved URL of a remote, addressed through a remote that exists only
+/// in the command's own config, with that URL as its fetch and push URL.
 ///
 /// Given a resolved URL as a bare argument, git rewrites it again, and
 /// differently for a push (`pushInsteadOf`) than for a read (`insteadOf`), so
 /// a listing, a push and the credential chosen for them could reach three
-/// hosts. A named remote with its own push URL never gets `pushInsteadOf`,
-/// and [`Endpoint::bind`] refuses the endpoint if a rewrite still changes it,
-/// before any credential is offered or ref deleted.
+/// hosts. A named remote with its own push URL never gets `pushInsteadOf`.
+/// Its name is new for each endpoint, so no setting in any config file can
+/// add a destination to it, and it carries every other setting of the remote
+/// it stands in for (proxy, TLS, receive-pack program, fetch mapping), so the
+/// command behaves as one addressed to that remote. [`Endpoint::bind`]
+/// refuses the endpoint if git would still send anything elsewhere, before
+/// any credential is offered or ref deleted.
 pub(crate) struct Endpoint {
+    name: String,
     config: Vec<(String, String)>,
 }
 
 impl Endpoint {
-    pub(crate) fn bind(dir: &Path, url: &str) -> Result<Self> {
+    /// Bind `url`, one of `remote`'s URLs.
+    pub(crate) fn bind(dir: &Path, remote: &str, url: &str) -> Result<Self> {
         let url = url.trim();
-        let key = |name: &str| format!("remote.{ENDPOINT_REMOTE}.{name}");
+        let name = format!("{ENDPOINT_REMOTE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let key = |setting: &str| format!("remote.{name}.{setting}");
         let mut config = vec![(key("url"), url.to_string()), (key("pushurl"), url.to_string())];
-        // A push through it moves origin's tracking refs, as a push to origin would.
-        if let Ok(specs) = run_git(dir, &["config", "--get-all", "remote.origin.fetch"]) {
-            config.extend(specs.lines().map(|spec| (key("fetch"), spec.to_string())));
-        }
-        let endpoint = Self { config };
-        // Git gives a remote's push URL the same rewrite as its URL, so one
-        // answer covers both. `ls-remote --get-url` contacts nobody and,
-        // unlike `remote get-url`, sees a remote defined for one command.
-        let resolved = run_git_env(
-            dir,
-            &["ls-remote", "--get-url", ENDPOINT_REMOTE],
-            &endpoint.env(&[]),
-        )?;
-        if resolved != url {
-            anyhow::bail!(
-                "A URL rewrite in the git configuration (url.<base>.insteadOf) sends the \
-                 backup destination {} somewhere else, so it was not contacted. Remove or \
-                 narrow that rewrite.",
-                redact_urls_in_text(url)
-            );
-        }
+        // The fetch mapping comes along too: a push through the endpoint
+        // moves the remote's tracking refs, as a push to the remote would.
+        config.extend(
+            remote_settings(dir, remote)
+                .into_iter()
+                .map(|(setting, value)| (key(&setting), value)),
+        );
+        let endpoint = Self { name, config };
+        endpoint.check_destination(dir, url)?;
         Ok(endpoint)
+    }
+
+    /// The name to give git for this endpoint's remote.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Fail unless reading and pushing through the endpoint both reach
+    /// exactly `url`. Neither command contacts anyone. `remote get-url`
+    /// refuses a remote defined for one command, but `remote -v` lists its
+    /// URLs as git will use them, rewrites applied.
+    fn check_destination(&self, dir: &Path, url: &str) -> Result<()> {
+        let env = self.env(&[]);
+        let read = run_git_env(dir, &["ls-remote", "--get-url", &self.name], &env)?;
+        let listed = run_git_env(dir, &["remote", "-v"], &env)?;
+        let (mut fetch, mut push) = (Vec::new(), Vec::new());
+        for line in listed.lines() {
+            let Some((name, rest)) = line.split_once('\t') else {
+                continue;
+            };
+            if name != self.name {
+                continue;
+            }
+            if let Some(listed) = rest.strip_suffix(" (fetch)") {
+                fetch.push(listed);
+            } else if let Some(listed) = rest.strip_suffix(" (push)") {
+                push.push(listed);
+            }
+        }
+        if read != url || fetch != [url] || push != [url] {
+            return Err(sent_elsewhere(url));
+        }
+        Ok(())
     }
 
     /// `command_env` plus the config defining the endpoint's remote.
@@ -632,13 +668,54 @@ impl Endpoint {
     }
 }
 
-/// Push `refspecs` to one endpoint of origin and return git's porcelain
-/// report. Sent once, after a dry run decides the credential (see
-/// [`backup_identity::contact_push`]).
+fn sent_elsewhere(url: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "The git configuration sends the backup destination {} somewhere else, with a URL \
+         rewrite (url.<base>.insteadOf) or another push URL, so it was not contacted. Remove \
+         or narrow that setting.",
+        redact_urls_in_text(url)
+    )
+}
+
+/// Fail if the user's git configuration rewrites `url` for a clone, which
+/// would take the credential chosen for `url` to another host. Asked outside
+/// any repository, as a clone reads no repository's configuration.
+fn refuse_rewritten_clone_url(url: &str) -> Result<()> {
+    let outside = tempfile::tempdir().context("Failed to create a temporary directory")?;
+    if run_git(outside.path(), &["ls-remote", "--get-url", url])? != url {
+        return Err(sent_elsewhere(url));
+    }
+    Ok(())
+}
+
+/// `remote`'s settings for an [`Endpoint`] to carry, each value in the order
+/// git reads it, with its name in lower case as git lists it. A setting given
+/// without a value, which git reads as true, is carried as `true`.
+fn remote_settings(dir: &Path, remote: &str) -> Vec<(String, String)> {
+    let prefix = format!("remote.{remote}.");
+    let Ok(listed) = run_git(dir, &["config", "--null", "--list"]) else {
+        return Vec::new();
+    };
+    listed
+        .split('\0')
+        .filter_map(|entry| {
+            let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+            // The remote's own name may hold dots; the setting's never does.
+            let setting = key.strip_prefix(&prefix)?;
+            (!setting.contains('.') && !ENDPOINT_OWN_SETTINGS.contains(&setting))
+                .then(|| (setting.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Push to one endpoint and return git's porcelain report. `options` go
+/// before the endpoint, `refspecs` after it. Sent once, after a dry run
+/// decides the credential (see [`backup_identity::contact_push`]).
 fn push_to_endpoint(
     skills_dir: &Path,
     url: &str,
     endpoint: &Endpoint,
+    options: &[&str],
     refspecs: &[&str],
 ) -> Result<String> {
     let push = |dry_run: bool| {
@@ -647,7 +724,8 @@ fn push_to_endpoint(
             // The user's pre-push hook sees the push once, when it is sent.
             args.extend(["--dry-run", "--no-verify"]);
         }
-        args.push(ENDPOINT_REMOTE);
+        args.extend_from_slice(options);
+        args.push(endpoint.name());
         args.extend_from_slice(refspecs);
         args
     };
@@ -668,14 +746,14 @@ fn prune_hidden_refs_at(skills_dir: &Path, url: &str) -> Result<usize> {
     let endpoint = if git2_engine::applies_to(url) {
         None
     } else {
-        Some(Endpoint::bind(skills_dir, url)?)
+        Some(Endpoint::bind(skills_dir, "origin", url)?)
     };
     let listed: Vec<String> = match &endpoint {
         None => git2_engine::ls_remote_refs_recorded(Some(skills_dir), url)?,
         Some(endpoint) => remote_contact(skills_dir, Some(url), |env| {
             run_git_env(
                 skills_dir,
-                &["ls-remote", ENDPOINT_REMOTE, &pattern],
+                &["ls-remote", endpoint.name(), &pattern],
                 &endpoint.env(env),
             )
         })?
@@ -696,7 +774,7 @@ fn prune_hidden_refs_at(skills_dir: &Path, url: &str) -> Result<usize> {
         None => git2_engine::push_refs(skills_dir, &refspecs, url)?,
         Some(endpoint) => {
             let refspecs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
-            push_to_endpoint(skills_dir, url, endpoint, &refspecs)?;
+            push_to_endpoint(skills_dir, url, endpoint, &[], &refspecs)?;
         }
     }
     log::info!(
@@ -746,31 +824,40 @@ fn push_branch_and_tags(skills_dir: &Path) -> Result<()> {
         .unwrap_or_else(|_| "main".to_string());
     log::info!("git push: starting on branch {branch}");
 
-    let push_urls = run_git(skills_dir, &["remote", "get-url", "--push", "--all", "origin"])?;
+    let origin_push_urls =
+        run_git(skills_dir, &["remote", "get-url", "--push", "--all", "origin"])?;
     let pushes_to_origin = backup_health::pushes_current_branch_to_origin(skills_dir, &branch);
-    if pushes_to_origin && backup_health::uses_git2_for_push(skills_dir, &push_urls) {
-        return push_via_git2(skills_dir, &branch, &push_urls);
+    if pushes_to_origin && backup_health::uses_git2_for_push(skills_dir, &origin_push_urls) {
+        return push_via_git2(skills_dir, &branch, &origin_push_urls);
     }
 
-    // Each of origin's push URLs is sent to on its own, with its own
-    // credential and record. All are bound before any is contacted.
-    let endpoints = origin_push_urls(skills_dir)?
-        .into_iter()
-        .map(|url| Endpoint::bind(skills_dir, &url).map(|endpoint| (url, endpoint)))
-        .collect::<Result<Vec<_>>>()?;
-
-    if pushes_to_origin {
-        push_branch_to_endpoints(skills_dir, &branch, &endpoints)?;
+    // Where git would send the branch is worked out before anything is
+    // sent. Each push URL of that remote, and of origin for the snapshot
+    // tags, gets its push once, with its own credential and record. All are
+    // bound before any is contacted.
+    let target = BranchTarget::resolve(skills_dir, &branch);
+    let bind = |remote: &str| -> Result<Vec<(String, Endpoint)>> {
+        push_urls(skills_dir, remote)?
+            .into_iter()
+            .map(|url| Endpoint::bind(skills_dir, remote, &url).map(|endpoint| (url, endpoint)))
+            .collect()
+    };
+    let branch_endpoints = bind(&target.remote)?;
+    let origin_endpoints = if target.remote == "origin" {
+        None
     } else {
-        push_by_push_settings(skills_dir, &branch, &endpoints)?;
-    }
+        Some(bind("origin")?)
+    };
+
+    push_branch_to_endpoints(skills_dir, &branch, &target, &branch_endpoints)?;
 
     // An identical tag is a no-op. A different object under the same name
     // must be reported as a rejection, at every push URL.
     if !run_git(skills_dir, &["tag", "--list", "sm-v-*"])?.is_empty() {
-        push_to_each(&endpoints, |url, endpoint| {
-            push_to_endpoint(skills_dir, url, endpoint, &["refs/tags/sm-v-*:refs/tags/sm-v-*"])
-                .map(drop)
+        let endpoints = origin_endpoints.as_deref().unwrap_or(&branch_endpoints);
+        push_to_each(endpoints, |url, endpoint| {
+            let tags = ["refs/tags/sm-v-*:refs/tags/sm-v-*"];
+            push_to_endpoint(skills_dir, url, endpoint, &[], &tags).map(drop)
         })?;
     }
 
@@ -794,16 +881,82 @@ fn push_to_each(
     first_failure.map_or(Ok(()), Err)
 }
 
-/// Send `branch` to the same-named branch at each endpoint and track it, as
-/// `git push -u origin <branch>` would.
+/// Where a backup push sends the current branch, worked out as `git push`
+/// would before anything is sent: the branch's push remote
+/// (`branch.<b>.pushRemote`, then `remote.pushDefault`, then the remote it
+/// tracks, then origin) and what goes there.
+pub(crate) struct BranchTarget {
+    pub(crate) remote: String,
+    /// The ref the branch updates there: the one it tracks when pushed to
+    /// the remote it tracks, else its namesake.
+    merge: String,
+    /// `remote.<remote>.push`, which sends these instead of the branch.
+    mapped: Vec<String>,
+    /// `remote.<remote>.mirror`: every ref goes, as it is here.
+    mirror: bool,
+}
+
+impl BranchTarget {
+    pub(crate) fn resolve(dir: &Path, branch: &str) -> Self {
+        let get = |key: &str| {
+            run_git(dir, &["config", "--get", key])
+                .ok()
+                .filter(|value| !value.is_empty())
+        };
+        let upstream = get(&format!("branch.{branch}.remote"));
+        let remote = get(&format!("branch.{branch}.pushRemote"))
+            .or_else(|| get("remote.pushDefault"))
+            .or_else(|| upstream.clone())
+            .unwrap_or_else(|| "origin".to_string());
+        let merge = get(&format!("branch.{branch}.merge"))
+            .filter(|_| upstream.as_deref() == Some(remote.as_str()))
+            .unwrap_or_else(|| format!("refs/heads/{branch}"));
+        let mapped = run_git(dir, &["config", "--get-all", &format!("remote.{remote}.push")])
+            .map(|specs| specs.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+        let mirror = run_git(
+            dir,
+            &["config", "--bool", "--get", &format!("remote.{remote}.mirror")],
+        )
+        .is_ok_and(|value| value == "true");
+        Self {
+            remote,
+            merge,
+            mapped,
+            mirror,
+        }
+    }
+
+    /// The options that go before the endpoint and the refspecs after it.
+    pub(crate) fn push_args(&self, branch: &str) -> (Vec<String>, Vec<String>) {
+        if self.mirror {
+            (vec!["--mirror".to_string()], Vec::new())
+        } else if !self.mapped.is_empty() {
+            (Vec::new(), self.mapped.clone())
+        } else {
+            (Vec::new(), vec![format!("refs/heads/{branch}:{}", self.merge)])
+        }
+    }
+}
+
+/// Send the branch to each of `target`'s endpoints, once each, and have it
+/// track what it was pushed to if it tracks nothing yet, as `git push -u`
+/// would. Nothing is sent a second time, whatever the reply.
 fn push_branch_to_endpoints(
     skills_dir: &Path,
     branch: &str,
+    target: &BranchTarget,
     endpoints: &[(String, Endpoint)],
 ) -> Result<()> {
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    push_to_each(endpoints, |url, endpoint| {
-        let receipt = push_to_endpoint(skills_dir, url, endpoint, &[refspec.as_str()])?;
+    if endpoints.is_empty() {
+        anyhow::bail!("The remote {} has no URL to push the backup to", target.remote);
+    }
+    let pushed = run_git(skills_dir, &["rev-parse", "HEAD"]).ok();
+    let (options, refspecs) = target.push_args(branch);
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let refspecs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
+    let sent = push_to_each(endpoints, |url, endpoint| {
+        let receipt = push_to_endpoint(skills_dir, url, endpoint, &options, &refspecs)?;
         if !backup_health::push_included_branch(&receipt, branch) {
             anyhow::bail!(
                 "Backup push did not confirm branch {branch} at {}",
@@ -812,69 +965,39 @@ fn push_branch_to_endpoints(
         }
         backup_health::after_branch_push(skills_dir, url, branch);
         Ok(())
-    })?;
-    // Idempotent; makes ahead/behind and upstream health work after the
-    // first push. Never through the endpoint's remote, which is not kept.
-    let _ = run_git(
-        skills_dir,
-        &[
-            "branch",
-            "--set-upstream-to",
-            &format!("origin/{branch}"),
-            branch,
-        ],
-    );
-    Ok(())
+    });
+    track_pushed_branch(skills_dir, branch, target, pushed.as_deref(), sent.is_ok());
+    sent
 }
 
-/// A push that follows the user's push settings, which send the branch
-/// somewhere other than its namesake at origin. Recorded when the push goes
-/// to one URL; a command reaching several hosts is sent unrecorded, without
-/// the stored token.
-fn push_by_push_settings(
-    skills_dir: &Path,
+/// Have `branch` track where it was just pushed when it tracks nothing yet:
+/// once the push moved the remote's tracking ref to the pushed commit, even
+/// if another ref sent with it was refused, or once every endpoint confirmed
+/// it at a remote without tracking refs. Never through the endpoint's remote,
+/// which is not kept.
+fn track_pushed_branch(
+    dir: &Path,
     branch: &str,
-    endpoints: &[(String, Endpoint)],
-) -> Result<()> {
-    let destination = backup_health::default_push_url(skills_dir, branch);
-    let push = |dry_run: bool, env: &[(String, String)]| {
-        let mut args = vec!["push", "--porcelain"];
-        if dry_run {
-            args.extend(["--dry-run", "--no-verify"]);
-        }
-        run_git_env(skills_dir, &args, env)
-    };
-    let result = match destination.as_deref() {
-        Some(url) => backup_identity::contact_push(
-            Some(skills_dir),
-            url,
-            |env| push(true, env).map(drop),
-            |env| push(false, env),
-        ),
-        None => push(false, &[]),
-    };
-    // reviewer point 3: send the branch to origin only when no upstream is
-    // configured. An auth or network failure with one must surface.
-    let receipt = match result {
-        Ok(receipt) => receipt,
-        Err(original)
-            if run_git(skills_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() =>
-        {
-            log::info!("git push: no upstream tracking, sending {branch} to origin");
-            push_branch_to_endpoints(skills_dir, branch, endpoints)?;
-            // Establishing tracking sends just this branch. Any additional
-            // configured mappings from the original push still need proof.
-            if !backup_health::default_push_is_current(skills_dir, branch).unwrap_or(false) {
-                return Err(original);
-            }
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-    if !backup_health::push_included_branch(&receipt, branch) {
-        anyhow::bail!("Backup push did not confirm branch {branch} at every push destination");
+    target: &BranchTarget,
+    pushed: Option<&str>,
+    confirmed: bool,
+) {
+    if run_git(dir, &["config", "--get", &format!("branch.{branch}.merge")]).is_ok() {
+        return;
     }
-    Ok(())
+    let name = target.merge.strip_prefix("refs/heads/").unwrap_or(&target.merge);
+    let tracking = format!("{}/{name}", target.remote);
+    let tracked = run_git(
+        dir,
+        &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{tracking}")],
+    )
+    .ok();
+    if tracked.is_some() && tracked.as_deref() == pushed {
+        let _ = run_git(dir, &["branch", "--set-upstream-to", &tracking, branch]);
+    } else if confirmed {
+        let _ = run_git(dir, &["config", &format!("branch.{branch}.remote"), &target.remote]);
+        let _ = run_git(dir, &["config", &format!("branch.{branch}.merge"), &target.merge]);
+    }
 }
 
 /// git2-engine variant of `push_unlocked`: branch first, then snapshot tags.
@@ -937,9 +1060,12 @@ pub(crate) fn fetch_branch(skills_dir: &Path, branch: &str) -> Result<()> {
     if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
         git2_engine::fetch(skills_dir, Some(branch), &url)
     } else {
+        // Logged once the contact's record has taken the host's words and
+        // any offered secret out of the message.
         remote_contact(skills_dir, raw_remote_url(skills_dir).as_deref(), |env| {
-            run_git_env_checked(skills_dir, &["fetch", "origin", branch], env)
+            run_git_env(skills_dir, &["fetch", "origin", branch], env).map(drop)
         })
+        .inspect_err(|e| log::warn!("git failed [fetch origin {branch}]: {e:#}"))
     }?;
     backup_health::after_fetch(skills_dir, branch)
 }
@@ -1306,6 +1432,7 @@ pub(crate) fn clone_into_unlocked(
     if skills_dir.join(".git").exists() {
         anyhow::bail!("Skills directory is already a git repository");
     }
+    refuse_rewritten_clone_url(url)?;
 
     // If skills dir has content, move it aside temporarily
     let has_existing = skills_dir.exists()
@@ -2209,7 +2336,7 @@ fn network_git_output(
     // so their reading ends when they close or the grace runs out.
     let drained_by = Instant::now() + super::process::DRAIN_GRACE;
     let stderr = String::from_utf8_lossy(&stderr.take(drained_by)).into_owned();
-    let stderr = backup_identity::take_ssh_log(envs, &stderr);
+    let stderr = backup_identity::take_transport_log(envs, &stderr);
     let stderr: String = stderr
         .split(['\n', '\r'])
         .filter(|line| !line.is_empty() && !super::git_fetcher::is_ssh_warning(line))

@@ -166,7 +166,7 @@
       "stored_token": "Skills Manager 保存的令牌",
       "credential_helper": "系统 Git 凭据助手",
       "ssh_agent": "SSH 密钥",
-      "none": "未发送凭据",
+      "none": "未检测到应答的凭据",
       "unknown": "尚未连接",
       "failed": "失败",
       "at": "最近一次连接：{{time}}"
