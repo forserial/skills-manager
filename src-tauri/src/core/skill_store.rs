@@ -15,6 +15,9 @@ pub struct SkillStore {
     /// store methods in their own file.
     pub(super) conn: Mutex<Connection>,
     secret_key: [u8; 32],
+    /// The directory holding the database, where the library keeps its other
+    /// state files.
+    state_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,7 +137,14 @@ impl SkillStore {
         Ok(Self {
             conn: Mutex::new(conn),
             secret_key,
+            state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
         })
+    }
+
+    /// The directory holding the database: the library's base directory, or a
+    /// test's own temporary one.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     // ── Skills CRUD ──
@@ -1405,16 +1415,22 @@ impl SkillStore {
     /// never have to wrap or propagate them. Auto-prunes when the table
     /// grows beyond AUDIT_MAX_ENTRIES.
     pub fn log_audit(&self, draft: AuditDraft) {
+        let _ = self.try_log_audit(draft);
+    }
+
+    /// [`Self::log_audit`] for a caller that acts only once the entry is
+    /// written. Pruning stays best effort.
+    pub fn try_log_audit(&self, draft: AuditDraft) -> Result<()> {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        let conn = match self.conn.lock() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let insert = conn.execute(
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+        conn.execute(
             "INSERT INTO audit_log (ts, action, skill_id, skill_name, tool, success, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -1426,10 +1442,7 @@ impl SkillStore {
                 draft.success as i32,
                 draft.detail,
             ],
-        );
-        if insert.is_err() {
-            return;
-        }
+        )?;
         // Prune to MAX_ENTRIES newest. Cheap when under the cap (DELETE matches 0 rows).
         let _ = conn.execute(
             "DELETE FROM audit_log WHERE id IN (
@@ -1437,6 +1450,7 @@ impl SkillStore {
              )",
             params![AUDIT_MAX_ENTRIES],
         );
+        Ok(())
     }
 
     /// Read the most recent audit entries (newest first). When `limit` is

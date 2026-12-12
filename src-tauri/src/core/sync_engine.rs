@@ -257,7 +257,7 @@ pub fn classify_target(target: &Path, source: Option<&Path>) -> Result<TargetSta
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
     Symlink,
     Copy,
@@ -272,12 +272,206 @@ impl SyncMode {
     }
 }
 
-pub fn sync_mode_for_tool(_tool_key: &str, configured_mode: Option<&str>) -> SyncMode {
+/// The mode the `sync_mode` setting asks for, before any agent's exception.
+pub fn configured_sync_mode(configured_mode: Option<&str>) -> SyncMode {
     match configured_mode {
         Some("copy") => SyncMode::Copy,
         Some("symlink") => SyncMode::Symlink,
         _ => SyncMode::Symlink,
     }
+}
+
+/// The mode for an agent's global skills directory: the setting's, for every
+/// agent. Antigravity's Windows exception is in how a link is made
+/// ([`link_fallback_for_tool`]), not in the mode: upstream gives it copies on
+/// Windows whatever the setting (#653), but a true directory symbolic link
+/// does load in Antigravity, so this fork copies only where one cannot be made.
+pub fn sync_mode_for_tool(_tool_key: &str, configured_mode: Option<&str>) -> SyncMode {
+    configured_sync_mode(configured_mode)
+}
+
+/// Antigravity's agent key. It skips directory junctions, so a link to it must
+/// be a true symbolic link (see [`link_fallback_for_tool`]), and it does not
+/// load a project skill that links outside the workspace (#653), which the
+/// project deployment code accounts for.
+pub const ANTIGRAVITY: &str = "antigravity";
+
+/// What a link deployment becomes where Windows cannot make a true directory
+/// symbolic link (no Developer Mode, no SeCreateSymbolicLinkPrivilege).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkFallback {
+    /// A directory junction, then a copy. A junction serves most agents
+    /// exactly as a symbolic link does (#126).
+    JunctionThenCopy,
+    /// A copy: the agent skips junctions, so one would deploy nothing.
+    Copy,
+}
+
+pub fn link_fallback_for_tool(tool_key: &str) -> LinkFallback {
+    if tool_key == ANTIGRAVITY {
+        LinkFallback::Copy
+    } else {
+        LinkFallback::JunctionThenCopy
+    }
+}
+
+/// The fallback for one physical deployment that several agents read, such
+/// as a skills directory two adapters share: a copy as soon as one of them
+/// skips junctions, since a junction there would deploy nothing to it.
+pub fn link_fallback_for_tools<'a>(tools: impl IntoIterator<Item = &'a str>) -> LinkFallback {
+    if tools
+        .into_iter()
+        .any(|tool| link_fallback_for_tool(tool) == LinkFallback::Copy)
+    {
+        LinkFallback::Copy
+    } else {
+        LinkFallback::JunctionThenCopy
+    }
+}
+
+/// What is at a path, read without following a link. On Windows std reports a
+/// junction and a true symbolic link alike (`is_symlink()`), so the reparse
+/// tag decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Absent,
+    /// A true symbolic link: on Windows, an `IO_REPARSE_TAG_SYMLINK` reparse point.
+    Symlink,
+    /// A directory junction (`IO_REPARSE_TAG_MOUNT_POINT`), dangling or not.
+    /// Never seen off Windows.
+    Junction,
+    /// A directory, a file, or a reparse point of another kind.
+    Other,
+}
+
+/// Read what is at `path` without following it. An error means the entry
+/// could not be inspected, and is never reported as one kind or another.
+pub fn entry_kind(path: &Path) -> std::io::Result<EntryKind> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(EntryKind::Absent),
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    {
+        reparse_entry_kind(path, &metadata)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(if metadata.file_type().is_symlink() {
+            EntryKind::Symlink
+        } else {
+            EntryKind::Other
+        })
+    }
+}
+
+/// The reparse tag of `path`, read from the reparse point itself. A junction
+/// whose target is gone is still a junction, and the attributes-only handle,
+/// sharing everything, cannot be refused by another program's open handle.
+/// (`junction::exists` follows the link first and opens with no sharing.)
+#[cfg(windows)]
+fn reparse_entry_kind(path: &Path, metadata: &std::fs::Metadata) -> std::io::Result<EntryKind> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
+    };
+
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(EntryKind::Other);
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    // SAFETY: the handle stays open for the call, and `info` is a
+    // FILE_ATTRIBUTE_TAG_INFO of exactly the size passed.
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            std::ptr::addr_of_mut!(info).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if read == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(match info.ReparseTag {
+        IO_REPARSE_TAG_SYMLINK => EntryKind::Symlink,
+        IO_REPARSE_TAG_MOUNT_POINT => EntryKind::Junction,
+        _ => EntryKind::Other,
+    })
+}
+
+/// Whether `target` is a junction that `tool_key`'s agent would not read: a
+/// deployment that deploys nothing, whatever its record says. Only the path
+/// of an agent that skips junctions is inspected.
+pub fn tool_skips_junction_at(tool_key: &str, target: &Path) -> std::io::Result<bool> {
+    if link_fallback_for_tool(tool_key) != LinkFallback::Copy {
+        return Ok(false);
+    }
+    Ok(entry_kind(target)? == EntryKind::Junction)
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static SYMLINK_PRIVILEGE_WITHHELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, this thread's directory symbolic links fail the way they do on
+/// Windows without Developer Mode, so a test sees the junction-only fallback on
+/// any machine.
+#[cfg(all(windows, test))]
+pub(crate) struct WithheldSymlinkPrivilege(());
+
+#[cfg(all(windows, test))]
+pub(crate) fn withhold_symlink_privilege() -> WithheldSymlinkPrivilege {
+    SYMLINK_PRIVILEGE_WITHHELD.with(|withheld| withheld.set(true));
+    WithheldSymlinkPrivilege(())
+}
+
+#[cfg(all(windows, test))]
+impl Drop for WithheldSymlinkPrivilege {
+    fn drop(&mut self) {
+        SYMLINK_PRIVILEGE_WITHHELD.with(|withheld| withheld.set(false));
+    }
+}
+
+/// Whether this machine lets a test make a true directory symbolic link
+/// (Developer Mode or the privilege), probed inside `dir`. Tests that need one
+/// skip without it.
+#[cfg(all(windows, test))]
+pub(crate) fn true_dir_symlinks_available(dir: &Path) -> bool {
+    let probe_source = dir.join("probe-source");
+    let probe_link = dir.join("probe-link");
+    std::fs::create_dir_all(&probe_source).unwrap();
+    let available = std::os::windows::fs::symlink_dir(&probe_source, &probe_link).is_ok();
+    if available {
+        std::fs::remove_dir(&probe_link).unwrap();
+    }
+    available
+}
+
+#[cfg(windows)]
+fn create_dir_symlink(source: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if SYMLINK_PRIVILEGE_WITHHELD.with(|withheld| withheld.get()) {
+        const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+        return Err(std::io::Error::from_raw_os_error(ERROR_PRIVILEGE_NOT_HELD));
+    }
+    std::os::windows::fs::symlink_dir(source, target)
 }
 
 pub fn target_dir_name(central_path: &Path, skill_name: &str) -> String {
@@ -295,11 +489,85 @@ pub fn sync_skill(
     mode: SyncMode,
     policy: ReplacePolicy<'_>,
 ) -> Result<SyncMode> {
+    sync_skill_with_fallback(source, target, mode, policy, LinkFallback::JunctionThenCopy)
+}
+
+/// [`sync_skill`] into `tool_key`'s skills directory: a link it would skip is
+/// neither made nor kept (see [`link_fallback_for_tool`]).
+pub fn sync_skill_for_tool(
+    tool_key: &str,
+    source: &Path,
+    target: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+) -> Result<SyncMode> {
+    sync_skill_with_fallback(source, target, mode, policy, link_fallback_for_tool(tool_key))
+}
+
+/// [`sync_skill`] with the link fallback chosen by the caller, for a target
+/// several agents share (see [`link_fallback_for_tools`]).
+///
+/// The new deployment is made beside the target first (`.X.staged-<uuid>`, as
+/// installs name theirs) and swapped in only once it is complete: a copy that
+/// fails partway, or a link that cannot be made, leaves whatever was at the
+/// target as it was.
+pub fn sync_skill_with_fallback(
+    source: &Path,
+    target: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+    fallback: LinkFallback,
+) -> Result<SyncMode> {
+    deploy(source, target, mode, policy, fallback, false).map(|deployed| deployed.mode)
+}
+
+/// What [`deploy_skill_with_fallback`] made at the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deployment {
+    /// The mode actually made, which a link fallback can turn into `Copy`.
+    pub mode: SyncMode,
+    /// For a copy written by this call, the [`tree_digest`] of the staged copy
+    /// taken before it was published at the target: exactly the bytes this
+    /// call wrote, whatever another program does at the target afterwards.
+    /// `None` after a link, when the target was already current, or when the
+    /// digest could not be taken.
+    pub written_digest: Option<String>,
+}
+
+/// [`sync_skill_with_fallback`] for a caller that journals the copy it writes
+/// (`copy_journal`) and so needs to know exactly what it wrote.
+pub fn deploy_skill_with_fallback(
+    source: &Path,
+    target: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+    fallback: LinkFallback,
+) -> Result<Deployment> {
+    deploy(source, target, mode, policy, fallback, true)
+}
+
+fn deploy(
+    source: &Path,
+    target: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+    fallback: LinkFallback,
+    digest_copy: bool,
+) -> Result<Deployment> {
     // Internal self-check uses no hash context, so Copy mode always
     // proceeds — the caller (e.g. `sync_desired_targets`) is the place
-    // that knows about freshness and can short-circuit.
-    if is_target_current(source, target, mode, None, None) {
-        return Ok(mode);
+    // that knows about freshness and can short-circuit. A junction resolves
+    // to the source like a link, but an agent that skips junctions reads
+    // nothing there, so for it the junction is replaced.
+    let skipped_junction = fallback == LinkFallback::Copy
+        && entry_kind(target)
+            .with_context(|| format!("Cannot inspect existing target {:?}", target))?
+            == EntryKind::Junction;
+    if !skipped_junction && is_target_current(source, target, mode, None, None) {
+        return Ok(Deployment {
+            mode,
+            written_digest: None,
+        });
     }
 
     // Decide what we are allowed to destroy before touching anything. This
@@ -318,26 +586,81 @@ pub fn sync_skill(
 
     ensure_dst_not_inside_src(source, target)?;
 
-    // Remove exactly what we classified. Passing `state` keeps a directory
-    // that appeared since the check from being swallowed by `remove_dir_all`:
-    // the removal is type-specific, so it fails instead. Errors propagate —
-    // the old `.ok()` could leave the target in place and then create over it.
-    remove_classified_target(target, state)
-        .with_context(|| format!("Failed to remove existing target {:?}", target))?;
+    let staged = sibling_path(target, "staged")?;
+    crate::core::file_watcher::mute_self_writes(&staged);
+    let written = match write_deployment(source, &staged, mode, fallback) {
+        Ok(written) => written,
+        Err(err) => {
+            discard_staged(&staged);
+            return Err(err.context(format!(
+                "Failed to deploy {:?}; the existing target was left as it was",
+                target
+            )));
+        }
+    };
+    #[cfg(test)]
+    swap_step(SwapStep::Staged, target);
+    // Taken while the copy is still private: once it is at the target, any
+    // program can change it before the caller looks.
+    let written_digest = (digest_copy && written == SyncMode::Copy)
+        .then(|| staged_digest(&staged, target))
+        .flatten();
+    if let Err(err) = swap_into_place(source, target, state, policy, &staged) {
+        discard_staged(&staged);
+        return Err(err);
+    }
+    #[cfg(test)]
+    swap_step(SwapStep::Published, target);
+    Ok(Deployment {
+        mode: written,
+        written_digest,
+    })
+}
 
+fn staged_digest(staged: &Path, target: &Path) -> Option<String> {
+    match tree_digest(staged) {
+        Ok(digest) => Some(digest),
+        Err(err) => {
+            log::warn!(
+                "Cannot take the digest of the copy staged for {}: {err:#}",
+                target.display()
+            );
+            None
+        }
+    }
+}
+
+/// Make a deployment of `source` at `at`, where nothing is. Returns the mode
+/// actually made, which a link fallback can turn into `Copy`.
+fn write_deployment(
+    source: &Path,
+    at: &Path,
+    mode: SyncMode,
+    fallback: LinkFallback,
+) -> Result<SyncMode> {
     match mode {
         SyncMode::Symlink => {
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(source, target).with_context(|| {
-                    format!("Failed to create symlink {:?} -> {:?}", target, source)
+                let _ = fallback;
+                std::os::unix::fs::symlink(source, at).with_context(|| {
+                    format!("Failed to create symlink {:?} -> {:?}", at, source)
                 })?;
                 Ok(SyncMode::Symlink)
             }
             #[cfg(windows)]
             {
-                match std::os::windows::fs::symlink_dir(source, target) {
+                match create_dir_symlink(source, at) {
                     Ok(()) => Ok(SyncMode::Symlink),
+                    Err(err) if fallback == LinkFallback::Copy => {
+                        log::info!(
+                            "symlink_dir {:?} -> {:?} failed ({err}); copying instead of a junction the agent would skip",
+                            at,
+                            source
+                        );
+                        copy_dir_recursive(source, at)?;
+                        Ok(SyncMode::Copy)
+                    }
                     Err(err) => {
                         // Typical causes: missing SeCreateSymbolicLinkPrivilege,
                         // Developer Mode disabled, or non-NTFS target volume.
@@ -351,11 +674,11 @@ pub fn sync_skill(
                         // std treats mount points as symlinks (`is_symlink()`,
                         // `read_link`), so freshness checks and removal handle
                         // it exactly like a real directory symlink.
-                        match junction::create(source, target) {
+                        match junction::create(source, at) {
                             Ok(()) => {
                                 log::info!(
                                     "symlink_dir {:?} -> {:?} failed ({err}); created directory junction instead",
-                                    target,
+                                    at,
                                     source
                                 );
                                 Ok(SyncMode::Symlink)
@@ -363,10 +686,10 @@ pub fn sync_skill(
                             Err(junction_err) => {
                                 log::warn!(
                                     "symlink_dir ({err}) and junction ({junction_err}) both failed for {:?} -> {:?}, falling back to copy",
-                                    target,
+                                    at,
                                     source
                                 );
-                                copy_dir_recursive(source, target)?;
+                                copy_dir_recursive(source, at)?;
                                 Ok(SyncMode::Copy)
                             }
                         }
@@ -375,14 +698,205 @@ pub fn sync_skill(
             }
             #[cfg(all(not(unix), not(windows)))]
             {
-                copy_dir_recursive(source, target)?;
+                let _ = fallback;
+                copy_dir_recursive(source, at)?;
                 Ok(SyncMode::Copy)
             }
         }
         SyncMode::Copy => {
-            copy_dir_recursive(source, target)?;
+            copy_dir_recursive(source, at)?;
             Ok(SyncMode::Copy)
         }
+    }
+}
+
+/// A hidden name beside `target`: `.X.staged-<uuid>` for a deployment being
+/// made, `.X.backup-<uuid>` for the one it replaces, as installs and updates
+/// name theirs in the library (sm-69q.20).
+fn sibling_path(target: &Path, kind: &str) -> Result<PathBuf> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("Deployment target {:?} has no name", target))?;
+    Ok(target.with_file_name(format!(
+        ".{}.{kind}-{}",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    )))
+}
+
+/// Put the deployment made at `staged` in place of what was authorized at
+/// `target` as `state`. The old entry is moved aside, and removed only once
+/// the new one is in place; when a step fails before that, it is put back, so
+/// a failed replacement never loses the deployment that was there.
+///
+/// Every move into `target` refuses to replace what it finds there
+/// ([`rename_noreplace`]): an entry another program made at the path in the
+/// meantime is the user's, whatever was authorized before it appeared.
+fn swap_into_place(
+    source: &Path,
+    target: &Path,
+    state: TargetState,
+    policy: ReplacePolicy<'_>,
+    staged: &Path,
+) -> Result<()> {
+    if state == TargetState::Absent {
+        return rename_noreplace(staged, target).map_err(|err| move_in_error(err, target));
+    }
+    let backup = sibling_path(target, "backup")?;
+    crate::core::file_watcher::mute_self_writes(&backup);
+    // A rename moves a link itself, never what it points to.
+    std::fs::rename(target, &backup)
+        .with_context(|| format!("Failed to set aside existing target {:?}", target))?;
+    #[cfg(test)]
+    swap_step(SwapStep::SetAside, target);
+
+    // What was set aside is authorized again, against the source: the entry
+    // may have changed since it was classified, and a link to the source that
+    // became a link elsewhere is no longer ours to remove (#363).
+    let moved = match classify_target(&backup, Some(source)) {
+        Ok(moved) if policy.permits(moved) => moved,
+        Ok(_) => {
+            put_back(&backup, target)?;
+            return Err(ReplaceRefused {
+                target: target.to_path_buf(),
+                reason: policy.describe(),
+            }
+            .into());
+        }
+        Err(err) => {
+            put_back(&backup, target)?;
+            return Err(err.context(format!("{:?} was put back as it was", target)));
+        }
+    };
+    if let Err(err) = rename_noreplace(staged, target) {
+        put_back(&backup, target)?;
+        return Err(move_in_error(err, target).context("the existing target was put back"));
+    }
+    if let Err(err) = remove_classified_target(&backup, moved) {
+        log::warn!(
+            "Replaced {:?}, but the previous deployment set aside at {:?} could not be removed: {err}",
+            target,
+            backup
+        );
+    }
+    Ok(())
+}
+
+/// A move into `target` that found it taken is an ownership refusal, like one
+/// found before the write began.
+fn move_in_error(err: std::io::Error, target: &Path) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        return ReplaceRefused {
+            target: target.to_path_buf(),
+            reason: "appeared while the deployment was being made",
+        }
+        .into();
+    }
+    anyhow::Error::from(err).context(format!(
+        "Failed to move the new deployment into {:?}",
+        target
+    ))
+}
+
+/// Move the set-aside deployment back. If something took `target` meanwhile,
+/// both are kept: the newcomer at `target`, the previous deployment where it
+/// was set aside.
+fn put_back(backup: &Path, target: &Path) -> Result<()> {
+    rename_noreplace(backup, target).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!(
+                "{:?} was taken by another program while it was being replaced; it was left \
+                 as it is, and the previous deployment is kept at {:?}",
+                target,
+                backup
+            )
+        } else {
+            anyhow::Error::from(err).context(format!(
+                "Failed to put the previous deployment back at {:?}; it is at {:?}",
+                target, backup
+            ))
+        }
+    })
+}
+
+/// Move `from` to `to` only while nothing is at `to`: an entry that appeared
+/// there is never replaced, and the move fails with `AlreadyExists`.
+/// `std::fs::rename` replaces a file or a link at the destination (on Unix,
+/// an empty directory too), which would let a deployment overwrite whatever
+/// another program put at the path while it was being made.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let (from_wide, to_wide) = (wide_path(from)?, wide_path(to)?);
+        // SAFETY: both are NUL-terminated UTF-16 paths that outlive the call.
+        // No MOVEFILE_REPLACE_EXISTING: an occupied destination fails the move,
+        // and a reparse point is moved itself, never what it points to.
+        if unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::ErrorKind;
+        // A link made again with the same pointee, or a file hard-linked, takes
+        // the new name atomically or fails with EEXIST; only then is the old
+        // name dropped.
+        let file_type = std::fs::symlink_metadata(from)?.file_type();
+        #[cfg(unix)]
+        {
+            if file_type.is_symlink() {
+                std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+                return std::fs::remove_file(from);
+            }
+        }
+        if file_type.is_file() {
+            match std::fs::hard_link(from, to) {
+                Ok(()) => return std::fs::remove_file(from),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => return Err(err),
+                // A volume without hard links: look, then rename, as below.
+                Err(_) => {}
+            }
+        }
+        // rename(2) never puts a directory over a file, a link or a non-empty
+        // directory, but it does replace an empty one: look first. Only an
+        // empty directory made in the instant between could still go, and it
+        // holds nothing to lose.
+        match std::fs::symlink_metadata(to) {
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::rename(from, to)
+    }
+}
+
+/// `path` as a NUL-terminated wide string for a Win32 call, made absolute and
+/// given the `\\?\` prefix when long, as std does for its own file calls.
+#[cfg(windows)]
+fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path)?;
+    let text = absolute.as_os_str();
+    let is_short = text.len() < 248;
+    let verbatim: std::ffi::OsString = if is_short || text.to_string_lossy().starts_with(r"\\") {
+        text.to_os_string()
+    } else {
+        let mut prefixed = std::ffi::OsString::from(r"\\?\");
+        prefixed.push(text);
+        prefixed
+    };
+    Ok(verbatim.encode_wide().chain(std::iter::once(0)).collect())
+}
+
+/// Remove a deployment that was never swapped in. It is ours by construction.
+fn discard_staged(staged: &Path) {
+    if let Err(err) = remove_target(staged) {
+        log::warn!(
+            "Could not remove the unfinished deployment {:?}: {err}",
+            staged
+        );
     }
 }
 
@@ -626,10 +1140,175 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
             }
             copy_dir_recursive(&entry.path(), &dest_path)?;
         } else {
+            #[cfg(test)]
+            simulated_copy_failure()?;
             std::fs::copy(entry.path(), &dest_path)?;
         }
     }
     Ok(())
+}
+
+/// Whether `target` is a real directory holding exactly what
+/// [`copy_dir_recursive`] writes from `source`: the same names, no links, no
+/// `.git` directory, and every file byte for byte. Unlike the content hash,
+/// it skips nothing the copy keeps (`.gitignore`, `.DS_Store`, caches), so
+/// `true` means a new copy over `target` loses nothing.
+pub fn is_exact_copy(source: &Path, target: &Path) -> Result<bool> {
+    // A link or a file is no copy; `symlink_metadata` does not follow links.
+    if !std::fs::symlink_metadata(target)?.file_type().is_dir() {
+        return Ok(false);
+    }
+    let mut expected = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let is_dir = entry.file_type()?.is_dir();
+        if is_dir && entry.file_name() == ".git" {
+            continue;
+        }
+        expected.insert(entry.file_name(), (entry.path(), is_dir));
+    }
+
+    let mut found = 0;
+    for entry in std::fs::read_dir(target)? {
+        let entry = entry?;
+        let Some((source_path, is_dir)) = expected.get(&entry.file_name()) else {
+            return Ok(false);
+        };
+        let file_type = entry.file_type()?;
+        let same = if *is_dir {
+            file_type.is_dir() && is_exact_copy(source_path, &entry.path())?
+        } else {
+            file_type.is_file() && std::fs::read(source_path)? == std::fs::read(entry.path())?
+        };
+        if !same {
+            return Ok(false);
+        }
+        found += 1;
+    }
+    Ok(found == expected.len())
+}
+
+/// A digest of exactly what the directory `dir` holds: every name, whether it
+/// is a directory or a file, and every file's bytes, skipping nothing. Two
+/// trees have the same digest only if each is an exact copy of the other. A
+/// link anywhere in it is an error, like anything that cannot be read: a copy
+/// writes real entries only.
+pub fn tree_digest(dir: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    // Every name and file is length-prefixed and every directory carries its
+    // entry count, so no two different trees feed the same bytes.
+    fn add_dir(dir: &Path, hasher: &mut Sha256) -> Result<()> {
+        let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        hasher.update((entries.len() as u64).to_le_bytes());
+        for entry in entries {
+            let name = entry.file_name();
+            hasher.update((name.as_encoded_bytes().len() as u64).to_le_bytes());
+            hasher.update(name.as_encoded_bytes());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                hasher.update(b"d");
+                add_dir(&entry.path(), hasher)?;
+            } else if file_type.is_file() {
+                let bytes = std::fs::read(entry.path())?;
+                hasher.update(b"f");
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            } else {
+                anyhow::bail!("{:?} is a link, which no copy writes", entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+        anyhow::bail!("{dir:?} is not a directory");
+    }
+    let mut hasher = Sha256::new();
+    add_dir(dir, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static COPIES_BEFORE_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// While alive, this thread's deployment copies fail after `copies` files, the
+/// way a full disk or a locked file fails one partway.
+#[cfg(test)]
+pub(crate) struct FailingCopies(());
+
+#[cfg(test)]
+pub(crate) fn fail_copies_after(copies: usize) -> FailingCopies {
+    COPIES_BEFORE_FAILURE.with(|left| left.set(Some(copies)));
+    FailingCopies(())
+}
+
+#[cfg(test)]
+impl Drop for FailingCopies {
+    fn drop(&mut self) {
+        COPIES_BEFORE_FAILURE.with(|left| left.set(None));
+    }
+}
+
+/// The points of a replacement a test can act at, as another program would.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwapStep {
+    /// The new deployment is complete beside the target; nothing moved yet.
+    Staged,
+    /// The previous deployment was moved aside; the target path is empty.
+    SetAside,
+    /// The new deployment is at the target; its caller has not seen it yet.
+    Published,
+}
+
+#[cfg(test)]
+type SwapHookFn = Box<dyn FnMut(SwapStep, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static SWAP_HOOK: std::cell::RefCell<Option<SwapHookFn>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, `hook` runs at each [`SwapStep`] of this thread's replacements.
+#[cfg(test)]
+pub(crate) struct SwapHook(());
+
+#[cfg(test)]
+pub(crate) fn on_swap_step(hook: impl FnMut(SwapStep, &Path) + 'static) -> SwapHook {
+    SWAP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    SwapHook(())
+}
+
+#[cfg(test)]
+impl Drop for SwapHook {
+    fn drop(&mut self) {
+        SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn swap_step(step: SwapStep, target: &Path) {
+    SWAP_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(step, target);
+        }
+    });
+}
+
+#[cfg(test)]
+fn simulated_copy_failure() -> std::io::Result<()> {
+    COPIES_BEFORE_FAILURE.with(|left| match left.get() {
+        Some(0) => Err(std::io::Error::other("simulated copy failure")),
+        Some(copies) => {
+            left.set(Some(copies - 1));
+            Ok(())
+        }
+        None => Ok(()),
+    })
 }
 
 #[cfg(test)]
@@ -682,6 +1361,422 @@ mod tests {
             sync_mode_for_tool("claude-code", Some("invalid")),
             SyncMode::Symlink
         ));
+    }
+
+    /// #653, adapted: Antigravity follows the setting like every agent, on
+    /// every platform; what it never gets is a junction in place of a link.
+    #[test]
+    fn antigravity_follows_the_setting_but_never_falls_back_to_a_junction() {
+        for configured in [None, Some("symlink"), Some("copy")] {
+            assert_eq!(
+                sync_mode_for_tool("antigravity", configured),
+                configured_sync_mode(configured)
+            );
+        }
+        assert_eq!(link_fallback_for_tool("antigravity"), LinkFallback::Copy);
+        assert_eq!(link_fallback_for_tool("cursor"), LinkFallback::JunctionThenCopy);
+    }
+
+    /// #653, adapted: where only a junction could be made, Antigravity gets a
+    /// copy, and every other agent still gets the junction (#126).
+    #[cfg(windows)]
+    #[test]
+    fn without_symlink_privilege_antigravity_gets_a_copy_and_others_a_junction() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# hello").unwrap();
+        let _no_symlinks = withhold_symlink_privilege();
+
+        let antigravity = tmp.path().join("antigravity");
+        let mode = sync_skill_for_tool(
+            ANTIGRAVITY,
+            &src,
+            &antigravity,
+            SyncMode::Symlink,
+            ReplacePolicy::NoClobber,
+        )
+        .unwrap();
+        assert_eq!(mode, SyncMode::Copy);
+        assert_eq!(classify_target(&antigravity, Some(&src)).unwrap(), TargetState::RealDir);
+        assert!(antigravity.join("SKILL.md").is_file());
+
+        let cursor = tmp.path().join("cursor");
+        let mode =
+            sync_skill_for_tool("cursor", &src, &cursor, SyncMode::Symlink, ReplacePolicy::NoClobber)
+                .unwrap();
+        assert_eq!(mode, SyncMode::Symlink);
+        assert_eq!(entry_kind(&cursor).unwrap(), EntryKind::Junction);
+    }
+
+    /// A junction from an earlier deployment deploys nothing to Antigravity,
+    /// so it is replaced: by a true symbolic link where one can be made, by a
+    /// copy where it cannot. Another agent keeps its junction as current.
+    #[cfg(windows)]
+    #[test]
+    fn an_antigravity_junction_is_replaced_and_another_agents_kept() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        let tgt = tmp.path().join("target");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# hello").unwrap();
+        let recorded_link = ReplacePolicy::Recorded { mode: "symlink" };
+
+        junction::create(&src, &tgt).unwrap();
+        assert_eq!(entry_kind(&tgt).unwrap(), EntryKind::Junction);
+        assert!(tool_skips_junction_at(ANTIGRAVITY, &tgt).unwrap());
+        assert!(!tool_skips_junction_at("cursor", &tgt).unwrap());
+        let mode = sync_skill_for_tool("cursor", &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
+        assert_eq!(mode, SyncMode::Symlink);
+        assert_eq!(
+            entry_kind(&tgt).unwrap(),
+            EntryKind::Junction,
+            "another agent's junction is current"
+        );
+
+        if true_dir_symlinks_available(tmp.path()) {
+            let mode =
+                sync_skill_for_tool(ANTIGRAVITY, &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
+            assert_eq!(mode, SyncMode::Symlink);
+            assert_eq!(
+                entry_kind(&tgt).unwrap(),
+                EntryKind::Symlink,
+                "a true symbolic link now"
+            );
+            assert!(!tool_skips_junction_at(ANTIGRAVITY, &tgt).unwrap());
+            let mode =
+                sync_skill_for_tool(ANTIGRAVITY, &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
+            assert_eq!(mode, SyncMode::Symlink, "a true symbolic link is current");
+            remove_target(&tgt).unwrap();
+            junction::create(&src, &tgt).unwrap();
+        } else {
+            eprintln!("skipped the true-symlink half: this machine cannot create one");
+        }
+
+        let _no_symlinks = withhold_symlink_privilege();
+        let mode = sync_skill_for_tool(ANTIGRAVITY, &src, &tgt, SyncMode::Symlink, recorded_link).unwrap();
+        assert_eq!(mode, SyncMode::Copy);
+        assert_eq!(classify_target(&tgt, Some(&src)).unwrap(), TargetState::RealDir);
+        assert!(src.join("SKILL.md").is_file(), "replacing the junction left the source alone");
+    }
+
+    /// Finding 1: the reparse tag is read from the entry itself, so a junction
+    /// whose target is gone is still a junction, and a true symbolic link is
+    /// never one.
+    #[cfg(windows)]
+    #[test]
+    fn entry_kind_tells_a_dangling_junction_from_a_true_symlink() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        let dir = tmp.path().join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        let file = tmp.path().join("file");
+        fs::write(&file, "x").unwrap();
+
+        let dangling = tmp.path().join("dangling");
+        junction::create(&src, &dangling).unwrap();
+        let symlink = tmp.path().join("symlink");
+        let has_symlink = true_dir_symlinks_available(tmp.path())
+            && std::os::windows::fs::symlink_dir(&src, &symlink).is_ok();
+        fs::remove_dir(&src).unwrap();
+
+        assert!(!dangling.exists(), "the junction resolves to nothing");
+        assert_eq!(entry_kind(&dangling).unwrap(), EntryKind::Junction);
+        assert!(tool_skips_junction_at(ANTIGRAVITY, &dangling).unwrap());
+        assert!(!tool_skips_junction_at("cursor", &dangling).unwrap());
+        assert_eq!(entry_kind(&dir).unwrap(), EntryKind::Other);
+        assert_eq!(entry_kind(&file).unwrap(), EntryKind::Other);
+        assert_eq!(
+            entry_kind(&tmp.path().join("absent")).unwrap(),
+            EntryKind::Absent
+        );
+        if has_symlink {
+            assert_eq!(entry_kind(&symlink).unwrap(), EntryKind::Symlink);
+            assert!(!tool_skips_junction_at(ANTIGRAVITY, &symlink).unwrap());
+        } else {
+            eprintln!("skipped the true-symlink case: this machine cannot create one");
+        }
+    }
+
+    /// Finding 1: an entry that cannot be inspected is an error, never a
+    /// verdict that it is fine.
+    #[test]
+    fn entry_kind_reports_an_uninspectable_path_as_an_error() {
+        let tmp = tempdir().unwrap();
+        assert_eq!(
+            entry_kind(&tmp.path().join("absent")).unwrap(),
+            EntryKind::Absent
+        );
+        let unreadable = tmp.path().join("bad\0name");
+        assert!(entry_kind(&unreadable).is_err());
+        assert!(tool_skips_junction_at(ANTIGRAVITY, &unreadable).is_err());
+    }
+
+    /// Finding 2: a replacement that fails partway leaves the deployment that
+    /// was there, and nothing half-made beside it.
+    #[test]
+    fn a_failed_replacement_keeps_the_existing_deployment() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# new").unwrap();
+        fs::write(src.join("notes.md"), "new notes").unwrap();
+        let agents = tmp.path().join("agents");
+        let tgt = agents.join("demo");
+        fs::create_dir_all(&tgt).unwrap();
+        fs::write(tgt.join("SKILL.md"), "# old").unwrap();
+
+        let failing = fail_copies_after(1);
+        let err = sync_skill(
+            &src,
+            &tgt,
+            SyncMode::Copy,
+            ReplacePolicy::Recorded { mode: "copy" },
+        )
+        .unwrap_err();
+        drop(failing);
+
+        assert!(
+            format!("{err:#}").contains("simulated copy failure"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read_to_string(tgt.join("SKILL.md")).unwrap(), "# old");
+        assert!(!tgt.join("notes.md").exists());
+        let names: Vec<_> = fs::read_dir(&agents)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("demo")],
+            "no leftovers beside it"
+        );
+
+        let mode = sync_skill(
+            &src,
+            &tgt,
+            SyncMode::Copy,
+            ReplacePolicy::Recorded { mode: "copy" },
+        )
+        .unwrap();
+        assert_eq!(mode, SyncMode::Copy);
+        assert_eq!(fs::read_to_string(tgt.join("SKILL.md")).unwrap(), "# new");
+        assert_eq!(
+            fs::read_dir(&agents).unwrap().count(),
+            1,
+            "the old copy was removed"
+        );
+    }
+
+    /// Finding 2: an Antigravity junction whose replacement copy fails stays
+    /// in place: a failed conversion never removes the deployment it meant to
+    /// replace.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_junction_conversion_keeps_the_junction() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# hello").unwrap();
+        let agents = tmp.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        let tgt = agents.join("demo");
+        junction::create(&src, &tgt).unwrap();
+        let _no_symlinks = withhold_symlink_privilege();
+
+        let failing = fail_copies_after(0);
+        let result = sync_skill_for_tool(
+            ANTIGRAVITY,
+            &src,
+            &tgt,
+            SyncMode::Symlink,
+            ReplacePolicy::Recorded { mode: "symlink" },
+        );
+        drop(failing);
+
+        assert!(result.is_err());
+        assert_eq!(entry_kind(&tgt).unwrap(), EntryKind::Junction);
+        assert!(
+            tgt.join("SKILL.md").is_file(),
+            "the junction still resolves"
+        );
+        assert_eq!(
+            fs::read_dir(&agents).unwrap().count(),
+            1,
+            "no leftovers beside it"
+        );
+    }
+
+    /// A directory link to `to` at `at`; on Windows a junction, which needs no
+    /// privilege.
+    fn dir_link(to: &Path, at: &Path) {
+        #[cfg(windows)]
+        junction::create(to, at).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+    }
+
+    fn sorted_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn source_with_skill(root: &Path) -> PathBuf {
+        let src = root.join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# new").unwrap();
+        src
+    }
+
+    /// Round 2 B1: what another program makes at an empty target while the
+    /// deployment is being staged is the user's, and the deployment never
+    /// moves over it.
+    #[test]
+    fn an_entry_made_at_an_empty_target_during_staging_is_never_replaced() {
+        let tmp = tempdir().unwrap();
+        let src = source_with_skill(tmp.path());
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let agents = tmp.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+
+        let filed = agents.join("filed");
+        let hook = on_swap_step(|step, target| {
+            if step == SwapStep::Staged {
+                fs::write(target, "mine").unwrap();
+            }
+        });
+        let err = sync_skill(&src, &filed, SyncMode::Copy, ReplacePolicy::NoClobber).unwrap_err();
+        drop(hook);
+        assert!(err.downcast_ref::<ReplaceRefused>().is_some(), "{err:#}");
+        assert_eq!(fs::read_to_string(&filed).unwrap(), "mine");
+
+        let linked = agents.join("linked");
+        let their_dir = elsewhere.clone();
+        let hook = on_swap_step(move |step, target| {
+            if step == SwapStep::Staged {
+                dir_link(&their_dir, target);
+            }
+        });
+        let err =
+            sync_skill(&src, &linked, SyncMode::Symlink, ReplacePolicy::NoClobber).unwrap_err();
+        drop(hook);
+        assert!(err.downcast_ref::<ReplaceRefused>().is_some(), "{err:#}");
+        assert_eq!(
+            classify_target(&linked, Some(&elsewhere)).unwrap(),
+            TargetState::LinkToSource,
+            "their link still points where they made it point"
+        );
+
+        assert_eq!(
+            sorted_names(&agents),
+            ["filed", "linked"],
+            "no leftovers beside them"
+        );
+    }
+
+    /// Round 2 B1: our link to the source, swapped for a link elsewhere while
+    /// the copy replacing it was staged, is no longer ours to remove under
+    /// NoClobber; it is put back and the write refused.
+    #[test]
+    fn a_link_to_the_source_turned_foreign_before_the_swap_is_kept() {
+        let tmp = tempdir().unwrap();
+        let src = source_with_skill(tmp.path());
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("SKILL.md"), "# theirs").unwrap();
+        let agents = tmp.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        let tgt = agents.join("demo");
+        dir_link(&src, &tgt);
+        assert_eq!(
+            classify_target(&tgt, Some(&src)).unwrap(),
+            TargetState::LinkToSource
+        );
+
+        let their_dir = elsewhere.clone();
+        let hook = on_swap_step(move |step, target| {
+            if step == SwapStep::Staged {
+                remove_target(target).unwrap();
+                dir_link(&their_dir, target);
+            }
+        });
+        let err = sync_skill(&src, &tgt, SyncMode::Copy, ReplacePolicy::NoClobber).unwrap_err();
+        drop(hook);
+
+        assert!(err.downcast_ref::<ReplaceRefused>().is_some(), "{err:#}");
+        assert_eq!(
+            classify_target(&tgt, Some(&src)).unwrap(),
+            TargetState::ForeignLink
+        );
+        assert_eq!(
+            fs::read_to_string(tgt.join("SKILL.md")).unwrap(),
+            "# theirs"
+        );
+        assert_eq!(
+            sorted_names(&agents),
+            ["demo"],
+            "put back, nothing left beside it"
+        );
+    }
+
+    /// Round 2 B1: when the target is taken while the previous deployment is
+    /// set aside, putting it back never replaces the newcomer: both are kept,
+    /// and the error says where.
+    #[test]
+    fn a_target_taken_while_set_aside_keeps_both_entries() {
+        let tmp = tempdir().unwrap();
+        let src = source_with_skill(tmp.path());
+        let agents = tmp.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        let tgt = agents.join("demo");
+        fs::write(&tgt, "the file the user agreed to replace").unwrap();
+
+        let hook = on_swap_step(|step, target| {
+            if step == SwapStep::SetAside {
+                fs::write(target, "made meanwhile").unwrap();
+            }
+        });
+        let err = sync_skill(&src, &tgt, SyncMode::Copy, ReplacePolicy::UserConfirmed).unwrap_err();
+        drop(hook);
+
+        assert!(
+            format!("{err:#}").contains("previous deployment is kept at"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read_to_string(&tgt).unwrap(), "made meanwhile");
+        let names = sorted_names(&agents);
+        assert_eq!(names.len(), 2, "{names:?}");
+        let backup = names
+            .iter()
+            .find(|name| name.starts_with(".demo.backup-"))
+            .unwrap_or_else(|| panic!("the previous deployment is kept: {names:?}"));
+        assert_eq!(
+            fs::read_to_string(agents.join(backup)).unwrap(),
+            "the file the user agreed to replace"
+        );
+    }
+
+    #[test]
+    fn link_fallback_for_tools_copies_when_any_participant_skips_junctions() {
+        assert_eq!(link_fallback_for_tools([]), LinkFallback::JunctionThenCopy);
+        assert_eq!(
+            link_fallback_for_tools(["cursor", "claude_code"]),
+            LinkFallback::JunctionThenCopy
+        );
+        assert_eq!(
+            link_fallback_for_tools(["cursor", ANTIGRAVITY]),
+            LinkFallback::Copy
+        );
+        assert_eq!(
+            link_fallback_for_tools([ANTIGRAVITY, "cursor"]),
+            LinkFallback::Copy
+        );
     }
 
     #[test]
@@ -1122,6 +2217,100 @@ mod tests {
         assert!(!dst.join(".git").exists());
         assert!(dst.join("subdir/file.md").exists());
         assert!(dst.join("root.md").exists());
+    }
+
+    /// Round 2 B3: only what a copy writes is an exact copy. A file the
+    /// content hash skips (`.DS_Store`, `.gitignore`) is still the user's, so
+    /// the hash agreeing is not enough to replace the directory.
+    #[test]
+    fn is_exact_copy_counts_every_file_the_hash_skips() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::write(src.join(".git/config"), "git config").unwrap();
+        fs::create_dir_all(src.join("subdir")).unwrap();
+        fs::write(src.join("subdir/file.md"), "content").unwrap();
+        fs::write(src.join("SKILL.md"), "# skill").unwrap();
+        let copy = |name: &str| {
+            let dst = tmp.path().join(name);
+            copy_dir_recursive(&src, &dst).unwrap();
+            dst
+        };
+
+        let exact = copy("exact");
+        assert!(is_exact_copy(&src, &exact).unwrap());
+
+        for extra in [".DS_Store", ".gitignore", "subdir/.DS_Store"] {
+            let dst = copy(&format!("extra-{}", extra.replace('/', "-")));
+            fs::write(dst.join(extra), "the user's").unwrap();
+            assert_eq!(
+                crate::core::content_hash::hash_directory(&dst).unwrap(),
+                crate::core::content_hash::hash_directory(&src).unwrap(),
+                "{extra}: the hash skips it"
+            );
+            assert!(!is_exact_copy(&src, &dst).unwrap(), "{extra}");
+        }
+
+        let edited = copy("edited");
+        fs::write(edited.join("subdir/file.md"), "contenT").unwrap();
+        assert!(!is_exact_copy(&src, &edited).unwrap());
+
+        let missing = copy("missing");
+        fs::remove_file(missing.join("SKILL.md")).unwrap();
+        assert!(!is_exact_copy(&src, &missing).unwrap());
+
+        let with_git = copy("with-git");
+        fs::create_dir_all(with_git.join(".git")).unwrap();
+        assert!(!is_exact_copy(&src, &with_git).unwrap());
+
+        let link = tmp.path().join("link");
+        dir_link(&exact, &link);
+        assert!(!is_exact_copy(&src, &link).unwrap(), "a link is not a copy");
+    }
+
+    /// Round 3 B3: the digest a deployment journals of what it wrote matches
+    /// that tree alone, every file the hash skips included.
+    #[test]
+    fn tree_digest_changes_with_every_name_and_byte() {
+        let tmp = tempdir().unwrap();
+        let tree = |name: &str| {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(dir.join("sub")).unwrap();
+            fs::write(dir.join("SKILL.md"), "# skill").unwrap();
+            fs::write(dir.join("sub/notes.md"), "notes").unwrap();
+            dir
+        };
+        let written = tree("written");
+        let digest = tree_digest(&written).unwrap();
+        assert_eq!(tree_digest(&tree("same")).unwrap(), digest);
+        assert_eq!(tree_digest(&written).unwrap(), digest, "stable");
+
+        let edited = tree("edited");
+        fs::write(edited.join("sub/notes.md"), "noteS").unwrap();
+        assert_ne!(tree_digest(&edited).unwrap(), digest);
+
+        let extra = tree("extra");
+        fs::write(extra.join(".DS_Store"), "theirs").unwrap();
+        assert_ne!(
+            tree_digest(&extra).unwrap(),
+            digest,
+            "a file the hash skips"
+        );
+
+        let moved = tree("moved");
+        fs::rename(moved.join("sub/notes.md"), moved.join("notes.md")).unwrap();
+        assert_ne!(tree_digest(&moved).unwrap(), digest, "same bytes elsewhere");
+
+        let empty_dir = tree("empty-dir");
+        fs::create_dir(empty_dir.join("empty")).unwrap();
+        assert_ne!(tree_digest(&empty_dir).unwrap(), digest);
+
+        let linked = tmp.path().join("linked");
+        dir_link(&written, &linked);
+        assert!(tree_digest(&linked).is_err(), "a link is no copy");
+        let inner_link = tree("inner-link");
+        dir_link(&written, &inner_link.join("link"));
+        assert!(tree_digest(&inner_link).is_err());
     }
 
     // ── ensure_dst_not_inside_src ──

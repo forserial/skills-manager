@@ -483,6 +483,16 @@ export const setSkillToolToggle = (
 ) =>
   invoke<void>("set_skill_tool_toggle", { skillId, presetId, tool, enabled });
 
+/** Deployments the app converted to their sync mode as it started (#653, #654). */
+export interface StartupSyncConversion {
+  converted: number;
+  agents: { agent: string; display_name: string; count: number }[];
+}
+
+/** This launch's conversion, once; null when nothing changed or it was already taken. */
+export const takeStartupSyncConversion = () =>
+  invoke<StartupSyncConversion | null>("take_startup_sync_conversion");
+
 // ── Scan ──
 
 export const scanLocalSkills = () => invoke<ScanResult>("scan_local_skills");

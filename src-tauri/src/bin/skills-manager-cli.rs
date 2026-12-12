@@ -807,6 +807,20 @@ struct SkillDeploymentReport {
     /// recorded — someone else's content now lives there (#363).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     preserved: Vec<String>,
+    /// Deployed pairs this deploy rewrites for their mode alone, the same rule
+    /// the conversion at app start applies (#653, #654). Counted in
+    /// `changed_pairs`; listed so a dry run names them before anything changes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conversions: Vec<DeploymentConversion>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeploymentConversion {
+    skill: String,
+    agent: String,
+    target_path: String,
+    recorded_mode: String,
+    reason: scenario_service::OffModeReason,
 }
 
 struct DeploymentVerification {
@@ -2225,10 +2239,42 @@ fn run_skill_deployment(
         select_agent_keys_for_removal(store, requested_agents, &skill_ids, &existing_targets)?
     };
     let pair_count = skills.len() * agent_keys.len();
+    // A deployed pair still changes when its recorded mode is not what the
+    // `sync_mode` setting asks for now, or when it is a junction an agent
+    // reading it skips: the deployment rewrites it, so it has to be counted
+    // and audited (#654, #653). So does another agent's pair on a directory it
+    // rewrites. A requested deployment that cannot be inspected stops the
+    // command: it is neither counted as deployed nor rewritten blind.
+    let mode_conversions = if deploy {
+        scenario_service::mode_conversions(store, &skill_ids, &agent_keys, !dry_run)
+            .map_err(map_app_err)?
+    } else {
+        Vec::new()
+    };
+    let off_mode_pairs: std::collections::HashSet<(String, String)> = mode_conversions
+        .iter()
+        .map(|conversion| (conversion.skill_id.clone(), conversion.tool.clone()))
+        .collect();
+    let conversions: Vec<DeploymentConversion> = mode_conversions
+        .into_iter()
+        .filter_map(|conversion| {
+            let skill = skills
+                .iter()
+                .find(|skill| skill.id == conversion.skill_id)?;
+            Some(DeploymentConversion {
+                skill: skill.name.clone(),
+                agent: conversion.tool,
+                target_path: conversion.target_path,
+                recorded_mode: conversion.recorded_mode,
+                reason: conversion.reason,
+            })
+        })
+        .collect();
     let existing: std::collections::HashSet<(String, String)> = existing_targets
         .iter()
         .filter(|target| !deploy || target.status == "ok")
         .map(|target| (target.skill_id.clone(), target.tool.clone()))
+        .filter(|pair| !off_mode_pairs.contains(pair))
         .collect();
     let changed: std::collections::HashSet<(String, String)> = skills
         .iter()
@@ -2245,6 +2291,7 @@ fn run_skill_deployment(
                 present
             }
         })
+        .chain(off_mode_pairs.iter().cloned())
         .collect();
     let changed_pairs = changed.len();
 
@@ -2253,34 +2300,37 @@ fn run_skill_deployment(
         scenario_service::preflight_add_skills_to_tools(store, &skill_ids, &agent_keys)
             .map_err(map_app_err)?;
     } else if !dry_run {
-        scenario_service::apply_skills_to_tools(
-            store,
-            &skill_ids,
-            &agent_keys,
-            if deploy {
-                scenario_service::BatchApplyMode::Add
-            } else {
-                scenario_service::BatchApplyMode::Remove
-            },
-        )
-        .map_err(map_app_err)?;
-        let verification =
+        let written = if deploy {
+            scenario_service::add_skills_to_tools(store, &skill_ids, &agent_keys)
+                .map_err(map_app_err)?
+        } else {
+            scenario_service::apply_skills_to_tools(
+                store,
+                &skill_ids,
+                &agent_keys,
+                scenario_service::BatchApplyMode::Remove,
+            )
+            .map_err(map_app_err)?;
+            std::collections::HashSet::new()
+        };
+        let mut verification =
             verify_deployment_state(store, &skill_ids, &agent_keys, deploy, &existing_targets)?;
-        for skill in &skills {
-            for agent in &agent_keys {
-                if verification
-                    .succeeded
-                    .contains(&(skill.id.clone(), agent.clone()))
-                    && changed.contains(&(skill.id.clone(), agent.clone()))
-                {
-                    store.log_audit(
-                        AuditDraft::new(if deploy { "deploy" } else { "undeploy" })
-                            .skill(skill.id.clone(), skill.name.clone())
-                            .tool(agent.clone())
-                            .ok(),
-                    );
-                }
-            }
+        verify_mode_conversions(store, &off_mode_pairs, &written, &mut verification)?;
+        let mut audited: Vec<&(String, String)> = changed
+            .iter()
+            .filter(|pair| verification.succeeded.contains(*pair))
+            .collect();
+        audited.sort();
+        for (skill_id, agent) in audited {
+            let Some(skill) = skills.iter().find(|skill| skill.id == *skill_id) else {
+                continue;
+            };
+            store.log_audit(
+                AuditDraft::new(if deploy { "deploy" } else { "undeploy" })
+                    .skill(skill.id.clone(), skill.name.clone())
+                    .tool(agent.clone())
+                    .ok(),
+            );
         }
         preserved = verification.preserved.clone();
         if !verification.failures.is_empty() {
@@ -2303,7 +2353,40 @@ fn run_skill_deployment(
         changed_pairs,
         skills: skills.into_iter().map(|skill| skill.name).collect(),
         preserved,
+        conversions,
     })
+}
+
+/// A pair rewritten for its mode alone succeeded only if its write returned
+/// and its row and the disk now show the new mode: an `ok` row over the link
+/// it had before proves nothing (#654). The rest stay on the old mode and are
+/// reported, never counted or audited.
+fn verify_mode_conversions(
+    store: &SkillStore,
+    off_mode_pairs: &std::collections::HashSet<(String, String)>,
+    written: &std::collections::HashSet<(String, String)>,
+    verification: &mut DeploymentVerification,
+) -> anyhow::Result<()> {
+    if off_mode_pairs.is_empty() {
+        return Ok(());
+    }
+    let mut judge = scenario_service::OffModeJudge::new(store).map_err(map_app_err)?;
+    let mut pairs: Vec<&(String, String)> = off_mode_pairs.iter().collect();
+    pairs.sort();
+    for pair in pairs {
+        let (skill_id, agent) = pair;
+        if written.contains(pair)
+            && scenario_service::deployment_verified(store, &mut judge, skill_id, agent)
+        {
+            verification.succeeded.insert(pair.clone());
+        } else {
+            verification.succeeded.remove(pair);
+            verification
+                .failures
+                .push(format!("{skill_id}@{agent}: still on the old mode"));
+        }
+    }
+    Ok(())
 }
 
 fn verify_deployment_state(
@@ -5129,6 +5212,136 @@ mod tests {
         ));
     }
 
+    /// One library skill `demo` and one custom agent `test_agent` deploying to
+    /// `<tmp>/agent-skills`, with `sync_mode` set to `mode`.
+    pub(super) fn sync_mode_fixture(tmp: &Path, mode: &str) -> (SkillStore, PathBuf) {
+        let store = SkillStore::new(&tmp.join("skills.db")).unwrap();
+        let source = tmp.join("central/demo");
+        let target_root = tmp.join("agent-skills");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&target_root).unwrap();
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: demo\ndescription: test skill\n---\n",
+        )
+        .unwrap();
+        tool_service::set_custom_tools(
+            &store,
+            &[CustomToolDef {
+                key: "test_agent".to_string(),
+                display_name: "Test Agent".to_string(),
+                skills_dir: target_root.to_string_lossy().to_string(),
+                project_relative_skills_dir: None,
+                category: ToolCategory::Coding,
+            }],
+        )
+        .unwrap();
+        store.set_setting("sync_mode", mode).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "skill-demo".to_string(),
+                name: "demo".to_string(),
+                description: Some("test skill".to_string()),
+                source_type: "local".to_string(),
+                source_ref: Some(source.to_string_lossy().to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: source.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        (store, target_root)
+    }
+
+    pub(super) fn recorded_mode(store: &SkillStore) -> String {
+        let targets = store.get_all_targets().unwrap();
+        assert_eq!(targets.len(), 1);
+        targets[0].mode.clone()
+    }
+
+    /// #654: a link deployed in Symlink mode is rewritten as a copy by the next
+    /// deploy after the setting changed to Copy, so the report counts it and
+    /// the audit log records it, dry run included.
+    #[cfg(unix)]
+    #[test]
+    fn deploy_counts_a_link_it_converts_after_switching_to_copy() {
+        let tmp = tempdir().unwrap();
+        let (store, target_root) = sync_mode_fixture(tmp.path(), "symlink");
+        let deploy = |dry_run: bool| {
+            run_skill_deployment(
+                &store,
+                &["demo".to_string()],
+                &["test_agent".to_string()],
+                true,
+                dry_run,
+            )
+            .unwrap()
+        };
+        let target = target_root.join("demo");
+
+        assert_eq!(deploy(false).changed_pairs, 1);
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(recorded_mode(&store), "symlink");
+        assert_eq!(deploy(false).changed_pairs, 0, "same mode: nothing to do");
+
+        store.set_setting("sync_mode", "copy").unwrap();
+        assert_eq!(deploy(true).changed_pairs, 1, "dry run sees the conversion");
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+
+        let audit_before = store.list_audit(None).unwrap().len();
+        assert_eq!(deploy(false).changed_pairs, 1);
+        assert!(fs::symlink_metadata(&target).unwrap().is_dir());
+        assert_eq!(recorded_mode(&store), "copy");
+        assert_eq!(store.list_audit(None).unwrap().len(), audit_before + 1);
+
+        assert_eq!(deploy(false).changed_pairs, 0, "converted: nothing left to do");
+    }
+
+    /// #654: changing the setting converts the links deployed in the old mode
+    /// without another deploy, and leaves a recorded copy alone when switching
+    /// back to Symlink (a copy still serves Symlink mode, #153).
+    #[cfg(unix)]
+    #[test]
+    fn switching_sync_mode_converts_existing_links() {
+        let tmp = tempdir().unwrap();
+        let (store, target_root) = sync_mode_fixture(tmp.path(), "symlink");
+        run_skill_deployment(
+            &store,
+            &["demo".to_string()],
+            &["test_agent".to_string()],
+            true,
+            false,
+        )
+        .unwrap();
+        let target = target_root.join("demo");
+        assert_eq!(
+            scenario_service::resync_targets_to_sync_mode(&store).unwrap(),
+            0,
+            "nothing is off the current mode"
+        );
+        assert!(fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+
+        store.set_setting("sync_mode", "copy").unwrap();
+        assert_eq!(scenario_service::resync_targets_to_sync_mode(&store).unwrap(), 1);
+        assert!(fs::symlink_metadata(&target).unwrap().is_dir());
+        assert!(target.join("SKILL.md").is_file());
+        assert_eq!(recorded_mode(&store), "copy");
+
+        store.set_setting("sync_mode", "symlink").unwrap();
+        assert_eq!(scenario_service::resync_targets_to_sync_mode(&store).unwrap(), 0);
+        assert!(fs::symlink_metadata(&target).unwrap().is_dir());
+    }
+
     #[test]
     fn parses_the_evaluation_commands() {
         let cli = Cli::try_parse_from([
@@ -5846,6 +6059,11 @@ mod stale_db_tests;
 #[cfg(test)]
 #[path = "../cli/tests/no_active_preset.rs"]
 mod no_active_preset_tests;
+
+// sm-1pg.2: `skills deploy --dry-run` lists what a mode conversion rewrites.
+#[cfg(test)]
+#[path = "../cli/tests/sync_mode_deploy.rs"]
+mod sync_mode_deploy_tests;
 
 #[cfg(test)]
 mod project_tests {
