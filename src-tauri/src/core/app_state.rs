@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -6,7 +6,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use super::{
-    central_repo, scenario_service, skill_metadata,
+    central_repo, copy_journal, scenario_service, skill_metadata,
     skill_store::{SkillStore, SkillTargetRecord},
     sync_engine, sync_metadata, tool_adapters, tool_service,
 };
@@ -491,6 +491,7 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
         ) {
             Ok(sync_engine::SyncMode::Symlink) => {}
             Ok(sync_engine::SyncMode::Copy) => {
+                journal_repointed_copy(store, &targets, &key, &link, &mut memo);
                 failures += record_repointed_copy(store, &targets, &key, &mut memo);
             }
             Err(err) => {
@@ -504,6 +505,45 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
         }
     }
     Ok(failures)
+}
+
+/// Journal a repointed link that became a copy at `link`, for the rows naming
+/// its directory entry `key` that do not say `copy` yet, before
+/// [`record_repointed_copy`] brings them to it ([`copy_journal`]): a row it
+/// cannot update is recognized by the next pass from what was written there,
+/// even once the library has changed.
+fn journal_repointed_copy(
+    store: &SkillStore,
+    targets: &[SkillTargetRecord],
+    key: &Path,
+    link: &Path,
+    memo: &mut HashMap<PathBuf, PathBuf>,
+) {
+    let mut pending: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for target in targets.iter().filter(|target| {
+        target.mode != sync_engine::SyncMode::Copy.as_str()
+            && scenario_service::ownership_key(Path::new(&target.target_path), memo) == key
+    }) {
+        pending
+            .entry(target.skill_id.as_str())
+            .or_default()
+            .push(target.tool.clone());
+    }
+    for (skill_id, tools) in pending {
+        let content_hash = store
+            .get_skill_by_id(skill_id)
+            .ok()
+            .flatten()
+            .and_then(|skill| skill.content_hash);
+        copy_journal::record_written_copy(
+            store,
+            skill_id,
+            key.to_path_buf(),
+            link,
+            tools,
+            content_hash.as_deref(),
+        );
+    }
 }
 
 /// A repointed link that became a copy: the rows naming its directory entry,
@@ -893,6 +933,35 @@ mod tests {
                 ))
                 .unwrap();
                 RefusedRowWrites(conn)
+            }
+
+            fn set_content_hash(&self, name: &str, hash: &str) {
+                let mut skill = self.store.get_skill_by_id(name).unwrap().unwrap();
+                skill.content_hash = Some(hash.to_string());
+                self.store.upsert_skill(&skill).unwrap();
+            }
+
+            /// The owner edits `name` in the library: new content, new hash.
+            fn edit_skill(&self, name: &str, hash: &str) {
+                let dir = central_repo::skills_dir().join(name);
+                fs::write(
+                    dir.join("SKILL.md"),
+                    format!("---\nname: {name}\n---\n{hash}\n"),
+                )
+                .unwrap();
+                self.set_content_hash(name, hash);
+            }
+
+            fn library_skill_md(&self, name: &str) -> String {
+                fs::read_to_string(central_repo::skills_dir().join(name).join("SKILL.md")).unwrap()
+            }
+
+            fn deployed_skill_md(&self, name: &str, agent: &str) -> String {
+                fs::read_to_string(self.target(name, agent).join("SKILL.md")).unwrap()
+            }
+
+            fn journal_file(&self) -> PathBuf {
+                self.tmp.path().join(copy_journal::FILE_NAME)
             }
 
             fn record_link(&self, name: &str, agent: &str) {
@@ -1342,124 +1411,243 @@ mod tests {
         /// shared junction became a copy. That pair is reported, not counted,
         /// and its row still says `symlink` over the copy; the next startup,
         /// or the next deploy, records the copy it is instead of refusing it.
+        ///
+        /// Round 3: also when the owner edited the skill in between, since the
+        /// copy is recognized by what was written there, and the next deploy
+        /// brings it up to the library. The conversion the failed startup
+        /// could not count is announced and audited by the next one, once.
         #[cfg(windows)]
         #[test]
         fn a_row_refused_after_the_swap_is_recorded_on_the_next_pass() {
             for next_pass in ["startup", "deploy"] {
-                let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
-                let _withheld = sync_engine::withhold_symlink_privilege();
-                lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
-                central_repo::take_startup_errors();
+                for edited in [false, true] {
+                    let case = format!("{next_pass}, edited: {edited}");
+                    let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
+                    let _withheld = sync_engine::withhold_symlink_privilege();
+                    lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
+                    lib.set_content_hash("demo", "h1");
+                    central_repo::take_startup_errors();
 
-                let refused = lib.refuse_row_writes("claude_code");
-                let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
-                drop(refused);
-                assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 1)]);
-                let errors = central_repo::take_startup_errors();
-                assert!(
-                    errors
-                        .iter()
-                        .any(|error| error.contains("demo@claude_code")),
-                    "{next_pass}: {errors:?}"
-                );
-                assert!(!lib.is_link("demo", "claude_code"), "the copy is on disk");
-                assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
+                    let refused = lib.refuse_row_writes("claude_code");
+                    let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
+                    drop(refused);
+                    assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 1)]);
+                    let errors = central_repo::take_startup_errors();
+                    assert!(
+                        errors
+                            .iter()
+                            .any(|error| error.contains("demo@claude_code")),
+                        "{case}: {errors:?}"
+                    );
+                    assert!(!lib.is_link("demo", "claude_code"), "the copy is on disk");
+                    assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
 
-                match next_pass {
-                    "startup" => assert_eq!(convert_deployments_at_startup(&lib.store), None),
-                    _ => lib.redeploy("demo", &["claude_code"]),
+                    if edited {
+                        lib.edit_skill("demo", "h2");
+                    }
+                    if next_pass == "deploy" {
+                        lib.redeploy("demo", &["claude_code"]);
+                        assert_eq!(lib.recorded_mode("demo", "claude_code"), "copy", "{case}");
+                    }
+                    let recovered = convert_deployments_at_startup(&lib.store)
+                        .unwrap_or_else(|| panic!("{case}: Claude Code's conversion is announced"));
+                    assert_eq!(
+                        per_agent(&recovered),
+                        [("claude_code", "Claude Code", 1)],
+                        "{case}"
+                    );
+                    assert_eq!(lib.recorded_mode("demo", "claude_code"), "copy", "{case}");
+                    assert_eq!(
+                        convert_deployments_at_startup(&lib.store),
+                        None,
+                        "{case}: once"
+                    );
+
+                    lib.redeploy("demo", &["claude_code"]);
+                    assert!(!lib.is_link("demo", "claude_code"), "{case}");
+                    assert_eq!(
+                        lib.deployed_skill_md("demo", "claude_code"),
+                        lib.library_skill_md("demo"),
+                        "{case}: the copy follows the library"
+                    );
+                    let mut audited: Vec<Option<String>> = lib
+                        .conversion_audits()
+                        .into_iter()
+                        .map(|audit| audit.tool)
+                        .collect();
+                    audited.sort();
+                    assert_eq!(
+                        audited,
+                        [
+                            Some("antigravity".to_string()),
+                            Some("claude_code".to_string())
+                        ],
+                        "{case}: each agent's conversion audited once"
+                    );
+                    assert!(central_repo::take_startup_errors().is_empty(), "{case}");
+                    assert!(!lib.journal_file().exists(), "{case}: nothing left pending");
                 }
-                assert_eq!(
-                    lib.recorded_mode("demo", "claude_code"),
-                    "copy",
-                    "{next_pass}"
-                );
-                assert!(!lib.is_link("demo", "claude_code"), "{next_pass}");
-                assert!(lib.target("demo", "claude_code").join("SKILL.md").is_file());
-                assert_eq!(
-                    convert_deployments_at_startup(&lib.store),
-                    None,
-                    "{next_pass}"
-                );
-                assert!(
-                    central_repo::take_startup_errors().is_empty(),
-                    "{next_pass}"
-                );
             }
         }
 
         /// Round 2 B3: deploying one pair writes the copy, and the database
         /// refuses the row of the other agent sharing it. That is an error to
         /// the caller, not a warning in the log, and the next startup records
-        /// the copy for both.
+        /// the copy for both. Round 3: also when the owner edited the skill in
+        /// between; the next deploy brings the copy up to the library. The
+        /// deploy reported its failure, so no conversion is announced.
         #[cfg(windows)]
         #[test]
         fn a_refused_shared_row_fails_a_single_deploy_and_heals_at_startup() {
-            let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
-            let _withheld = sync_engine::withhold_symlink_privilege();
-            lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
+            for edited in [false, true] {
+                let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
+                let _withheld = sync_engine::withhold_symlink_privilege();
+                lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
+                lib.set_content_hash("demo", "h1");
 
-            let refused = lib.refuse_row_writes("antigravity");
-            let result = scenario_service::sync_single_skill_to_tool(
-                &lib.store,
-                "demo",
-                "claude_code",
-                scenario_service::DeployIntent::Managed,
-            );
-            drop(refused);
-            let error = result.expect_err("the refused row is reported");
-            assert!(
-                error.message.contains("demo / antigravity"),
-                "{}",
-                error.message
-            );
-            assert!(!lib.is_link("demo", "antigravity"), "the copy is on disk");
-            assert_eq!(lib.recorded_mode("demo", "claude_code"), "copy");
-            assert_eq!(lib.recorded_mode("demo", "antigravity"), "symlink");
+                let refused = lib.refuse_row_writes("antigravity");
+                let result = scenario_service::sync_single_skill_to_tool(
+                    &lib.store,
+                    "demo",
+                    "claude_code",
+                    scenario_service::DeployIntent::Managed,
+                );
+                drop(refused);
+                let error = result.expect_err("the refused row is reported");
+                assert!(
+                    error.message.contains("demo / antigravity"),
+                    "{}",
+                    error.message
+                );
+                assert!(!lib.is_link("demo", "antigravity"), "the copy is on disk");
+                assert_eq!(lib.recorded_mode("demo", "claude_code"), "copy");
+                assert_eq!(lib.recorded_mode("demo", "antigravity"), "symlink");
 
-            assert_eq!(convert_deployments_at_startup(&lib.store), None);
-            assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
+                if edited {
+                    lib.edit_skill("demo", "h2");
+                }
+                assert_eq!(
+                    convert_deployments_at_startup(&lib.store),
+                    None,
+                    "edited: {edited}"
+                );
+                assert_eq!(
+                    lib.recorded_mode("demo", "antigravity"),
+                    "copy",
+                    "edited: {edited}"
+                );
+                lib.redeploy("demo", &["antigravity"]);
+                assert_eq!(
+                    lib.deployed_skill_md("demo", "antigravity"),
+                    lib.library_skill_md("demo"),
+                    "edited: {edited}"
+                );
+                assert!(lib.conversion_audits().is_empty(), "edited: {edited}");
+            }
         }
 
         /// Round 2 B3: a library move turns the shared link into a copy, and
         /// the database refuses Claude Code's row. The pass reports it, so the
         /// marker stays; the next pass finds a copy, not a link, and records
-        /// it as one instead of clearing the marker over a wrong row.
+        /// it as one instead of clearing the marker over a wrong row. Round 3:
+        /// also when the owner edited the skill in between; the next deploy
+        /// brings the copy up to the library.
         #[cfg(windows)]
         #[test]
         fn a_row_refused_during_a_repoint_is_recorded_on_the_next_pass() {
-            let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
-            let _home = ScratchHome::under(&lib);
-            let source = lib.add_skill("demo");
-            let old_base = lib.tmp.path().join("old-base");
-            let new_base = source.parent().unwrap().parent().unwrap().to_path_buf();
-            let old_source = old_base.join("skills").join("demo");
-            fs::create_dir_all(&old_source).unwrap();
-            let shared = lib.target("demo", "claude_code");
-            fs::create_dir_all(shared.parent().unwrap()).unwrap();
-            junction::create(&old_source, &shared).unwrap();
-            fs::remove_dir_all(&old_base).unwrap();
-            for agent in ["antigravity", "claude_code"] {
-                lib.record_link("demo", agent);
+            for edited in [false, true] {
+                let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
+                let _home = ScratchHome::under(&lib);
+                let source = lib.add_skill("demo");
+                lib.set_content_hash("demo", "h1");
+                let old_base = lib.tmp.path().join("old-base");
+                let new_base = source.parent().unwrap().parent().unwrap().to_path_buf();
+                let old_source = old_base.join("skills").join("demo");
+                fs::create_dir_all(&old_source).unwrap();
+                let shared = lib.target("demo", "claude_code");
+                fs::create_dir_all(shared.parent().unwrap()).unwrap();
+                junction::create(&old_source, &shared).unwrap();
+                fs::remove_dir_all(&old_base).unwrap();
+                for agent in ["antigravity", "claude_code"] {
+                    lib.record_link("demo", agent);
+                }
+                let _withheld = sync_engine::withhold_symlink_privilege();
+                central_repo::take_startup_errors();
+
+                let refused = lib.refuse_row_writes("claude_code");
+                assert_eq!(
+                    repoint_after_move(&lib.store, &old_base, &new_base).unwrap(),
+                    1
+                );
+                drop(refused);
+                assert!(!lib.is_link("demo", "claude_code"), "a copy now");
+                assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
+                assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
+
+                if edited {
+                    lib.edit_skill("demo", "h2");
+                }
+                assert_eq!(
+                    repoint_after_move(&lib.store, &old_base, &new_base).unwrap(),
+                    0,
+                    "edited: {edited}"
+                );
+                assert_eq!(
+                    lib.recorded_mode("demo", "claude_code"),
+                    "copy",
+                    "edited: {edited}"
+                );
+                lib.redeploy("demo", &["claude_code"]);
+                assert_eq!(
+                    lib.deployed_skill_md("demo", "claude_code"),
+                    lib.library_skill_md("demo"),
+                    "edited: {edited}"
+                );
+                assert_eq!(
+                    convert_deployments_at_startup(&lib.store),
+                    None,
+                    "edited: {edited}"
+                );
+                assert!(!lib.journal_file().exists(), "edited: {edited}");
             }
+        }
+
+        /// Round 3 B3: after the database refused Claude Code's row, someone
+        /// replaces a file in the shared copy. It is neither what was written
+        /// there nor a copy of the library, so it stays theirs: its row is not
+        /// recorded as a copy, nothing is announced, and a deploy refuses to
+        /// replace it.
+        #[cfg(windows)]
+        #[test]
+        fn a_copy_changed_by_someone_else_is_not_taken_for_ours() {
+            let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
             let _withheld = sync_engine::withhold_symlink_privilege();
-            central_repo::take_startup_errors();
-
+            lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
             let refused = lib.refuse_row_writes("claude_code");
-            assert_eq!(
-                repoint_after_move(&lib.store, &old_base, &new_base).unwrap(),
-                1
-            );
+            convert_deployments_at_startup(&lib.store).expect("a notice");
             drop(refused);
-            assert!(!lib.is_link("demo", "claude_code"), "a copy now");
-            assert_eq!(lib.recorded_mode("demo", "antigravity"), "copy");
-            assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
+            central_repo::take_startup_errors();
+            let shared = lib.target("demo", "claude_code");
+            fs::write(shared.join("SKILL.md"), "their own bytes").unwrap();
 
-            assert_eq!(
-                repoint_after_move(&lib.store, &old_base, &new_base).unwrap(),
-                0
+            assert_eq!(convert_deployments_at_startup(&lib.store), None);
+            assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
+            let result = scenario_service::apply_skills_to_tools(
+                &lib.store,
+                &["demo".to_string()],
+                &["claude_code".to_string()],
+                scenario_service::BatchApplyMode::Add,
             );
-            assert_eq!(lib.recorded_mode("demo", "claude_code"), "copy");
+            let error = result.expect_err("refused");
+            assert!(
+                matches!(error.kind, crate::core::error::ErrorKind::TargetConflict),
+                "{error:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(shared.join("SKILL.md")).unwrap(),
+                "their own bytes"
+            );
+            assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
             assert_eq!(convert_deployments_at_startup(&lib.store), None);
         }
 

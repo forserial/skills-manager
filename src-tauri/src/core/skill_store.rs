@@ -15,6 +15,9 @@ pub struct SkillStore {
     /// store methods in their own file.
     pub(super) conn: Mutex<Connection>,
     secret_key: [u8; 32],
+    /// The directory holding the database, where the library keeps its other
+    /// state files.
+    state_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,7 +137,14 @@ impl SkillStore {
         Ok(Self {
             conn: Mutex::new(conn),
             secret_key,
+            state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
         })
+    }
+
+    /// The directory holding the database: the library's base directory, or a
+    /// test's own temporary one.
+    pub(crate) fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     // ── Skills CRUD ──

@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use super::{
     audit_log::AuditDraft,
-    central_repo, content_hash,
+    central_repo, content_hash, copy_journal,
     error::{AppError, TargetConflictDetail},
     skill_store::{ScenarioRecord, SkillStore, SkillTargetRecord},
     sync_engine, sync_metadata, tool_adapters,
@@ -333,26 +333,35 @@ fn mode_conversion(row: &SkillTargetRecord, reason: OffModeReason) -> ModeConver
     }
 }
 
-/// Bring each row that says `symlink` over an exact copy of the library to
-/// `copy`, in `rows` and, with `persist`, in the store. Returns how many rows
-/// changed.
+/// Bring each row that says `symlink` over a copy we wrote to `copy`, in
+/// `rows` and, with `persist`, in the store. Returns how many rows changed.
 ///
 /// That is what a write leaves when the database update after it fails or the
 /// app stops in between: the swap is on disk before the row is. Left as it is,
 /// the row authorizes replacing a link only, so every later deployment refuses
 /// the copy it made itself and the conversion retries it forever.
 ///
-/// Only a directory that is byte for byte what a copy of the library writes
-/// counts ([`sync_engine::is_exact_copy`], failing closed). The content hash
-/// is not enough here: it skips files such as `.gitignore` that a user may
-/// keep in the directory, and the row this writes authorizes replacing it
-/// (#593). A directory the user put there as an exact copy becomes ours to
-/// replace; replacing it writes the same content back.
+/// A copy we wrote is one of two things, both checked byte for byte and
+/// failing closed:
+/// - exactly what the write journaled it wrote there ([`copy_journal`]), even
+///   if the library was edited since: the row then records the hash it was
+///   written from, so the next deployment brings it up to date;
+/// - exactly what a copy of the library writes now
+///   ([`sync_engine::is_exact_copy`]), for a write that stopped before its
+///   journal entry. A directory the user put there as such a copy becomes ours
+///   to replace; replacing it writes the same content back.
+///
+/// The content hash is not enough for either: it skips files such as
+/// `.gitignore` that a user may keep in the directory, and the row this writes
+/// authorizes replacing it (#593). With `persist`, the journal forgets what
+/// the rows now record.
 fn reconcile_unrecorded_copies(
     store: &SkillStore,
     rows: &mut [SkillTargetRecord],
     persist: bool,
 ) -> Result<usize, AppError> {
+    let mut journal = copy_journal::Journal::load(store);
+    let mut memo = HashMap::new();
     let mut skills: HashMap<String, Option<crate::core::skill_store::SkillRecord>> = HashMap::new();
     let mut reconciled = 0;
     for row in rows
@@ -366,12 +375,29 @@ fn reconcile_unrecorded_copies(
             continue;
         };
         let target = Path::new(&row.target_path);
-        let source = Path::new(&skill.central_path);
-        if !matches!(sync_engine::is_exact_copy(source, target), Ok(true)) {
+        let key = ownership_key(target, &mut memo);
+        let journaled = journal.pending_write(&row.skill_id, &key, &row.tool);
+        let source_hash = if journaled.is_some_and(|written| {
+            matches!(sync_engine::tree_digest(target), Ok(digest) if digest == written.written_tree_digest)
+        }) {
+            journaled.and_then(|written| written.source_hash.clone())
+        } else if matches!(
+            sync_engine::is_exact_copy(Path::new(&skill.central_path), target),
+            Ok(true)
+        ) {
+            skill.content_hash.clone()
+        } else {
+            if journaled.is_some() {
+                log::warn!(
+                    "{} is no longer the copy written there for {}: its record stays as it is",
+                    target.display(),
+                    row.tool
+                );
+            }
             continue;
-        }
+        };
         row.mode = sync_engine::SyncMode::Copy.as_str().to_string();
-        row.source_hash = skill.content_hash.clone();
+        row.source_hash = source_hash;
         row.synced_at = Some(chrono::Utc::now().timestamp_millis());
         if persist {
             store.insert_target(row).map_err(|e| {
@@ -388,7 +414,52 @@ fn reconcile_unrecorded_copies(
         );
         reconciled += 1;
     }
+    if persist {
+        journal.prune(rows);
+        if let Err(err) = journal.save(store) {
+            log::warn!("Cannot update the journal of unrecorded copies: {err:#}");
+        }
+    }
     Ok(reconciled)
+}
+
+/// The conversions an earlier pass made but could not count, whose rows now
+/// say `copy` (by `rows`), taken out of the journal so they are announced and
+/// audited once.
+fn take_deferred_reports(store: &SkillStore, rows: &[SkillTargetRecord]) -> Vec<(String, String)> {
+    let mut journal = copy_journal::Journal::load(store);
+    let recovered = journal.take_reports(rows);
+    if let Err(err) = journal.save(store) {
+        log::warn!("Cannot update the journal of unrecorded copies: {err:#}");
+    }
+    recovered
+}
+
+/// The pairs a conversion pass wrote but could not count because a row did
+/// not follow: the pass after the row is recorded announces them.
+fn defer_reports(store: &SkillStore, failed: &[(String, String)]) {
+    let rows = match store.get_all_targets() {
+        Ok(rows) => rows,
+        Err(err) => {
+            log::warn!("Cannot read the deployments to journal their conversions: {err}");
+            return;
+        }
+    };
+    let mut journal = copy_journal::Journal::load(store);
+    let mut memo = HashMap::new();
+    for (skill_id, tool) in failed {
+        let row = rows
+            .iter()
+            .find(|row| row.skill_id == *skill_id && row.tool == *tool);
+        if let Some(row) = row {
+            let key = ownership_key(Path::new(&row.target_path), &mut memo);
+            journal.defer_report(skill_id, &key, tool);
+        }
+    }
+    journal.prune(&rows);
+    if let Err(err) = journal.save(store) {
+        log::warn!("Cannot update the journal of unrecorded copies: {err:#}");
+    }
 }
 
 /// The recorded deployments a conversion has to rewrite, limited to tools a
@@ -472,17 +543,24 @@ pub struct SyncModeConversion {
 /// [`resync_targets_to_sync_mode`], keeping what was converted when some pairs
 /// fail, for a caller that reports both. A pair counts as converted only once
 /// its write returned and its row and the disk both show the new mode; a
-/// pair that could not be inspected is reported, never counted. Rows that an
-/// earlier write left unrecorded are first brought to what is on disk.
+/// pair that could not be inspected is reported, never counted.
+///
+/// Rows that an earlier write left unrecorded are first brought to what is on
+/// disk. A pair an earlier pass converted but could not count for that reason
+/// is counted by the first pass after its row is recorded, once.
 pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConversion, AppError> {
     let mut rows = store.get_all_targets().map_err(AppError::db)?;
     reconcile_unrecorded_copies(store, &mut rows, true)?;
+    let recovered = take_deferred_reports(store, &rows);
     let OffModeTargets {
         stale,
         uninspectable,
     } = targets_off_sync_mode(store)?;
     if stale.is_empty() && uninspectable.is_empty() {
-        return Ok(SyncModeConversion::default());
+        return Ok(SyncModeConversion {
+            converted: recovered,
+            error: None,
+        });
     }
     let mut tools_by_skill: Vec<(String, Vec<String>)> = Vec::new();
     for (skill_id, tool) in &stale {
@@ -505,9 +583,10 @@ pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConver
 
     let mut judge = OffModeJudge::new(store)?;
     let total = stale.len() + uninspectable.len();
-    let (converted, failed): (Vec<_>, Vec<_>) = stale.into_iter().partition(|pair| {
+    let (mut converted, failed): (Vec<_>, Vec<_>) = stale.into_iter().partition(|pair| {
         written.contains(pair) && deployment_verified(store, &mut judge, &pair.0, &pair.1)
     });
+    defer_reports(store, &failed);
     let mut still_off_mode: Vec<String> = failed
         .iter()
         .map(|(skill_id, tool)| format!("{skill_id}@{tool}"))
@@ -520,6 +599,12 @@ pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConver
             still_off_mode.join(", ")
         )
     });
+    for pair in recovered {
+        if !converted.contains(&pair) {
+            converted.push(pair);
+        }
+    }
+    converted.sort();
     // A failed write and the pairs still off their mode are one report:
     // neither hides the other, and the error keeps its kind.
     let error = match (first_error, summary) {
@@ -1073,6 +1158,34 @@ fn adopted_target_record(
     }
 }
 
+/// Journal the copy of `skill_id` just written at `target` ([`copy_journal`])
+/// for the rows naming it that do not say `copy` yet, before they are brought
+/// to it: a row whose update fails is then recognized later by what was
+/// written, not by what the library holds by then. Nothing to journal after a
+/// link, or when every row already says `copy`.
+fn journal_written_copy(
+    store: &SkillStore,
+    evidence: &mut PathEvidence,
+    skill_id: &str,
+    target: &Path,
+    actual: sync_engine::SyncMode,
+    source_hash: Option<&str>,
+) {
+    if !matches!(actual, sync_engine::SyncMode::Copy) {
+        return;
+    }
+    let key = evidence.key(target);
+    let pending_rows = evidence
+        .rows
+        .get(&key)
+        .into_iter()
+        .flatten()
+        .filter(|(owner, _, mode)| owner == skill_id && mode != actual.as_str())
+        .map(|(_, tool, _)| tool.clone())
+        .collect();
+    copy_journal::record_written_copy(store, skill_id, key, target, pending_rows, source_hash);
+}
+
 /// After `skill_id` was written for `tool` at `target` as `actual`, bring the
 /// rows of the other agents sharing that directory entry to what is now on
 /// disk. They read one deployment: a `symlink` row over a copy would make the
@@ -1155,6 +1268,14 @@ pub(crate) fn refresh_from_library(
         fallback,
     )
     .map_err(AppError::io)?;
+    journal_written_copy(
+        store,
+        &mut evidence,
+        &skill.id,
+        target,
+        actual,
+        skill.content_hash.as_deref(),
+    );
     for mut row in rows.into_iter().filter(|row| row.skill_id == skill.id) {
         if evidence.key(Path::new(&row.target_path)) != key {
             continue;
@@ -1342,6 +1463,14 @@ pub fn sync_desired_targets(
         ) {
             Ok(actual_mode) => {
                 evidence.wrote(&desired.skill_id, &desired.target, actual_mode);
+                journal_written_copy(
+                    store,
+                    &mut evidence,
+                    &desired.skill_id,
+                    &desired.target,
+                    actual_mode,
+                    desired.source_hash.as_deref(),
+                );
                 if let Err(e) = record_shared_mode(
                     store,
                     &mut evidence,
@@ -1708,6 +1837,14 @@ pub fn sync_skill_to_active_scenario(
                 ) {
                     Ok(actual_mode) => {
                         evidence.wrote(skill_id, &target, actual_mode);
+                        journal_written_copy(
+                            store,
+                            &mut evidence,
+                            skill_id,
+                            &target,
+                            actual_mode,
+                            skill.content_hash.as_deref(),
+                        );
                         if let Err(e) = record_shared_mode(
                             store,
                             &mut evidence,
@@ -2035,6 +2172,14 @@ pub fn sync_single_skill_to_tool(
     let actual_mode =
         sync_engine::sync_skill_with_fallback(&source, &target, mode, policy, fallback)
             .map_err(AppError::io)?;
+    journal_written_copy(
+        store,
+        &mut evidence,
+        skill_id,
+        &target,
+        actual_mode,
+        skill.content_hash.as_deref(),
+    );
 
     let now = chrono::Utc::now().timestamp_millis();
     let target_record = SkillTargetRecord {
@@ -2404,6 +2549,14 @@ fn apply_add(
         match sync_engine::sync_skill_with_fallback(source, target, *mode, policy, fallback) {
             Ok(actual_mode) => {
                 evidence.wrote(skill_id, target, actual_mode);
+                journal_written_copy(
+                    store,
+                    &mut evidence,
+                    skill_id,
+                    target,
+                    actual_mode,
+                    skill.content_hash.as_deref(),
+                );
                 match record_shared_mode(
                     store,
                     &mut evidence,

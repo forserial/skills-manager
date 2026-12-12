@@ -1126,6 +1126,48 @@ pub fn is_exact_copy(source: &Path, target: &Path) -> Result<bool> {
     Ok(found == expected.len())
 }
 
+/// A digest of exactly what the directory `dir` holds: every name, whether it
+/// is a directory or a file, and every file's bytes, skipping nothing. Two
+/// trees have the same digest only if each is an exact copy of the other. A
+/// link anywhere in it is an error, like anything that cannot be read: a copy
+/// writes real entries only.
+pub fn tree_digest(dir: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    // Every name and file is length-prefixed and every directory carries its
+    // entry count, so no two different trees feed the same bytes.
+    fn add_dir(dir: &Path, hasher: &mut Sha256) -> Result<()> {
+        let mut entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        hasher.update((entries.len() as u64).to_le_bytes());
+        for entry in entries {
+            let name = entry.file_name();
+            hasher.update((name.as_encoded_bytes().len() as u64).to_le_bytes());
+            hasher.update(name.as_encoded_bytes());
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                hasher.update(b"d");
+                add_dir(&entry.path(), hasher)?;
+            } else if file_type.is_file() {
+                let bytes = std::fs::read(entry.path())?;
+                hasher.update(b"f");
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            } else {
+                anyhow::bail!("{:?} is a link, which no copy writes", entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+        anyhow::bail!("{dir:?} is not a directory");
+    }
+    let mut hasher = Sha256::new();
+    add_dir(dir, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[cfg(test)]
 thread_local! {
     static COPIES_BEFORE_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -2160,6 +2202,51 @@ mod tests {
         let link = tmp.path().join("link");
         dir_link(&exact, &link);
         assert!(!is_exact_copy(&src, &link).unwrap(), "a link is not a copy");
+    }
+
+    /// Round 3 B3: the digest a deployment journals of what it wrote matches
+    /// that tree alone, every file the hash skips included.
+    #[test]
+    fn tree_digest_changes_with_every_name_and_byte() {
+        let tmp = tempdir().unwrap();
+        let tree = |name: &str| {
+            let dir = tmp.path().join(name);
+            fs::create_dir_all(dir.join("sub")).unwrap();
+            fs::write(dir.join("SKILL.md"), "# skill").unwrap();
+            fs::write(dir.join("sub/notes.md"), "notes").unwrap();
+            dir
+        };
+        let written = tree("written");
+        let digest = tree_digest(&written).unwrap();
+        assert_eq!(tree_digest(&tree("same")).unwrap(), digest);
+        assert_eq!(tree_digest(&written).unwrap(), digest, "stable");
+
+        let edited = tree("edited");
+        fs::write(edited.join("sub/notes.md"), "noteS").unwrap();
+        assert_ne!(tree_digest(&edited).unwrap(), digest);
+
+        let extra = tree("extra");
+        fs::write(extra.join(".DS_Store"), "theirs").unwrap();
+        assert_ne!(
+            tree_digest(&extra).unwrap(),
+            digest,
+            "a file the hash skips"
+        );
+
+        let moved = tree("moved");
+        fs::rename(moved.join("sub/notes.md"), moved.join("notes.md")).unwrap();
+        assert_ne!(tree_digest(&moved).unwrap(), digest, "same bytes elsewhere");
+
+        let empty_dir = tree("empty-dir");
+        fs::create_dir(empty_dir.join("empty")).unwrap();
+        assert_ne!(tree_digest(&empty_dir).unwrap(), digest);
+
+        let linked = tmp.path().join("linked");
+        dir_link(&written, &linked);
+        assert!(tree_digest(&linked).is_err(), "a link is no copy");
+        let inner_link = tree("inner-link");
+        dir_link(&written, &inner_link.join("link"));
+        assert!(tree_digest(&inner_link).is_err());
     }
 
     // ── ensure_dst_not_inside_src ──
