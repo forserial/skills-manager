@@ -2206,39 +2206,36 @@ fn run_skill_deployment(
     };
     let pair_count = skills.len() * agent_keys.len();
     // A deployed pair still changes when its recorded mode is not what the
-    // `sync_mode` setting asks for now, or when it is a junction its agent
-    // skips: the deployment rewrites it, so it has to be counted and audited
-    // (#654, #653).
-    let configured_mode = store.get_setting("sync_mode")?;
-    let mut conversions: Vec<DeploymentConversion> = Vec::new();
-    let mut off_mode_pairs: std::collections::HashSet<(String, String)> =
-        std::collections::HashSet::new();
-    if deploy {
-        for target in existing_targets.iter().filter(|target| target.status == "ok") {
-            let Some(skill) = skills.iter().find(|skill| skill.id == target.skill_id) else {
-                continue;
-            };
-            if !agent_keys.contains(&target.tool) {
-                continue;
-            }
-            // A requested deployment that cannot be inspected stops the
-            // command: it is neither counted as deployed nor rewritten blind.
-            let Some(reason) =
-                scenario_service::off_mode_reason(target, configured_mode.as_deref())
-                    .map_err(map_app_err)?
-            else {
-                continue;
-            };
-            off_mode_pairs.insert((target.skill_id.clone(), target.tool.clone()));
-            conversions.push(DeploymentConversion {
+    // `sync_mode` setting asks for now, or when it is a junction an agent
+    // reading it skips: the deployment rewrites it, so it has to be counted
+    // and audited (#654, #653). So does another agent's pair on a directory it
+    // rewrites. A requested deployment that cannot be inspected stops the
+    // command: it is neither counted as deployed nor rewritten blind.
+    let mode_conversions = if deploy {
+        scenario_service::mode_conversions(store, &skill_ids, &agent_keys, !dry_run)
+            .map_err(map_app_err)?
+    } else {
+        Vec::new()
+    };
+    let off_mode_pairs: std::collections::HashSet<(String, String)> = mode_conversions
+        .iter()
+        .map(|conversion| (conversion.skill_id.clone(), conversion.tool.clone()))
+        .collect();
+    let conversions: Vec<DeploymentConversion> = mode_conversions
+        .into_iter()
+        .filter_map(|conversion| {
+            let skill = skills
+                .iter()
+                .find(|skill| skill.id == conversion.skill_id)?;
+            Some(DeploymentConversion {
                 skill: skill.name.clone(),
-                agent: target.tool.clone(),
-                target_path: target.target_path.clone(),
-                recorded_mode: target.mode.clone(),
-                reason,
-            });
-        }
-    }
+                agent: conversion.tool,
+                target_path: conversion.target_path,
+                recorded_mode: conversion.recorded_mode,
+                reason: conversion.reason,
+            })
+        })
+        .collect();
     let existing: std::collections::HashSet<(String, String)> = existing_targets
         .iter()
         .filter(|target| !deploy || target.status == "ok")
@@ -2260,6 +2257,7 @@ fn run_skill_deployment(
                 present
             }
         })
+        .chain(off_mode_pairs.iter().cloned())
         .collect();
     let changed_pairs = changed.len();
 
@@ -2268,34 +2266,37 @@ fn run_skill_deployment(
         scenario_service::preflight_add_skills_to_tools(store, &skill_ids, &agent_keys)
             .map_err(map_app_err)?;
     } else if !dry_run {
-        scenario_service::apply_skills_to_tools(
-            store,
-            &skill_ids,
-            &agent_keys,
-            if deploy {
-                scenario_service::BatchApplyMode::Add
-            } else {
-                scenario_service::BatchApplyMode::Remove
-            },
-        )
-        .map_err(map_app_err)?;
-        let verification =
+        let written = if deploy {
+            scenario_service::add_skills_to_tools(store, &skill_ids, &agent_keys)
+                .map_err(map_app_err)?
+        } else {
+            scenario_service::apply_skills_to_tools(
+                store,
+                &skill_ids,
+                &agent_keys,
+                scenario_service::BatchApplyMode::Remove,
+            )
+            .map_err(map_app_err)?;
+            std::collections::HashSet::new()
+        };
+        let mut verification =
             verify_deployment_state(store, &skill_ids, &agent_keys, deploy, &existing_targets)?;
-        for skill in &skills {
-            for agent in &agent_keys {
-                if verification
-                    .succeeded
-                    .contains(&(skill.id.clone(), agent.clone()))
-                    && changed.contains(&(skill.id.clone(), agent.clone()))
-                {
-                    store.log_audit(
-                        AuditDraft::new(if deploy { "deploy" } else { "undeploy" })
-                            .skill(skill.id.clone(), skill.name.clone())
-                            .tool(agent.clone())
-                            .ok(),
-                    );
-                }
-            }
+        verify_mode_conversions(store, &off_mode_pairs, &written, &mut verification)?;
+        let mut audited: Vec<&(String, String)> = changed
+            .iter()
+            .filter(|pair| verification.succeeded.contains(*pair))
+            .collect();
+        audited.sort();
+        for (skill_id, agent) in audited {
+            let Some(skill) = skills.iter().find(|skill| skill.id == *skill_id) else {
+                continue;
+            };
+            store.log_audit(
+                AuditDraft::new(if deploy { "deploy" } else { "undeploy" })
+                    .skill(skill.id.clone(), skill.name.clone())
+                    .tool(agent.clone())
+                    .ok(),
+            );
         }
         preserved = verification.preserved.clone();
         if !verification.failures.is_empty() {
@@ -2320,6 +2321,38 @@ fn run_skill_deployment(
         preserved,
         conversions,
     })
+}
+
+/// A pair rewritten for its mode alone succeeded only if its write returned
+/// and its row and the disk now show the new mode: an `ok` row over the link
+/// it had before proves nothing (#654). The rest stay on the old mode and are
+/// reported, never counted or audited.
+fn verify_mode_conversions(
+    store: &SkillStore,
+    off_mode_pairs: &std::collections::HashSet<(String, String)>,
+    written: &std::collections::HashSet<(String, String)>,
+    verification: &mut DeploymentVerification,
+) -> anyhow::Result<()> {
+    if off_mode_pairs.is_empty() {
+        return Ok(());
+    }
+    let mut judge = scenario_service::OffModeJudge::new(store).map_err(map_app_err)?;
+    let mut pairs: Vec<&(String, String)> = off_mode_pairs.iter().collect();
+    pairs.sort();
+    for pair in pairs {
+        let (skill_id, agent) = pair;
+        if written.contains(pair)
+            && scenario_service::deployment_verified(store, &mut judge, skill_id, agent)
+        {
+            verification.succeeded.insert(pair.clone());
+        } else {
+            verification.succeeded.remove(pair);
+            verification
+                .failures
+                .push(format!("{skill_id}@{agent}: still on the old mode"));
+        }
+    }
+    Ok(())
 }
 
 fn verify_deployment_state(

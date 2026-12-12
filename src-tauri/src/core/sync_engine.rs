@@ -559,7 +559,9 @@ pub fn sync_skill_with_fallback(
             )));
         }
     };
-    if let Err(err) = swap_into_place(target, state, &staged) {
+    #[cfg(test)]
+    swap_step(SwapStep::Staged, target);
+    if let Err(err) = swap_into_place(source, target, state, policy, &staged) {
         discard_staged(&staged);
         return Err(err);
     }
@@ -660,39 +662,55 @@ fn sibling_path(target: &Path, kind: &str) -> Result<PathBuf> {
     )))
 }
 
-/// Put the deployment made at `staged` in place of what was classified at
+/// Put the deployment made at `staged` in place of what was authorized at
 /// `target` as `state`. The old entry is moved aside, and removed only once
 /// the new one is in place; when a step fails before that, it is put back, so
 /// a failed replacement never loses the deployment that was there.
-fn swap_into_place(target: &Path, state: TargetState, staged: &Path) -> Result<()> {
+///
+/// Every move into `target` refuses to replace what it finds there
+/// ([`rename_noreplace`]): an entry another program made at the path in the
+/// meantime is the user's, whatever was authorized before it appeared.
+fn swap_into_place(
+    source: &Path,
+    target: &Path,
+    state: TargetState,
+    policy: ReplacePolicy<'_>,
+    staged: &Path,
+) -> Result<()> {
     if state == TargetState::Absent {
-        return std::fs::rename(staged, target)
-            .with_context(|| format!("Failed to move the new deployment into {:?}", target));
+        return rename_noreplace(staged, target).map_err(|err| move_in_error(err, target));
     }
     let backup = sibling_path(target, "backup")?;
     crate::core::file_watcher::mute_self_writes(&backup);
     // A rename moves a link itself, never what it points to.
     std::fs::rename(target, &backup)
         .with_context(|| format!("Failed to set aside existing target {:?}", target))?;
+    #[cfg(test)]
+    swap_step(SwapStep::SetAside, target);
 
-    // Removal is by type only (#363): an entry that changed since it was
-    // classified is not the one authorized, so it goes back untouched.
-    let moved = classify_target(&backup, None);
-    if !matches!(&moved, Ok(moved) if same_kind(*moved, state)) {
+    // What was set aside is authorized again, against the source: the entry
+    // may have changed since it was classified, and a link to the source that
+    // became a link elsewhere is no longer ours to remove (#363).
+    let moved = match classify_target(&backup, Some(source)) {
+        Ok(moved) if policy.permits(moved) => moved,
+        Ok(_) => {
+            put_back(&backup, target)?;
+            return Err(ReplaceRefused {
+                target: target.to_path_buf(),
+                reason: policy.describe(),
+            }
+            .into());
+        }
+        Err(err) => {
+            put_back(&backup, target)?;
+            return Err(err.context(format!("{:?} was put back as it was", target)));
+        }
+    };
+    if let Err(err) = rename_noreplace(staged, target) {
         put_back(&backup, target)?;
-        anyhow::bail!(
-            "Refusing to replace {:?}: it changed while it was being replaced, and was left as it was",
-            target
-        );
+        return Err(move_in_error(err, target).context("the existing target was put back"));
     }
-    if let Err(err) = std::fs::rename(staged, target) {
-        put_back(&backup, target)?;
-        return Err(anyhow::Error::from(err).context(format!(
-            "Failed to move the new deployment into {:?}; the existing target was put back",
-            target
-        )));
-    }
-    if let Err(err) = remove_classified_target(&backup, state) {
+    if let Err(err) = remove_classified_target(&backup, moved) {
         log::warn!(
             "Replaced {:?}, but the previous deployment set aside at {:?} could not be removed: {err}",
             target,
@@ -702,24 +720,112 @@ fn swap_into_place(target: &Path, state: TargetState, staged: &Path) -> Result<(
     Ok(())
 }
 
+/// A move into `target` that found it taken is an ownership refusal, like one
+/// found before the write began.
+fn move_in_error(err: std::io::Error, target: &Path) -> anyhow::Error {
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        return ReplaceRefused {
+            target: target.to_path_buf(),
+            reason: "appeared while the deployment was being made",
+        }
+        .into();
+    }
+    anyhow::Error::from(err).context(format!(
+        "Failed to move the new deployment into {:?}",
+        target
+    ))
+}
+
+/// Move the set-aside deployment back. If something took `target` meanwhile,
+/// both are kept: the newcomer at `target`, the previous deployment where it
+/// was set aside.
 fn put_back(backup: &Path, target: &Path) -> Result<()> {
-    std::fs::rename(backup, target).with_context(|| {
-        format!(
-            "Failed to put the previous deployment back at {:?}; it is at {:?}",
-            target, backup
-        )
+    rename_noreplace(backup, target).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!(
+                "{:?} was taken by another program while it was being replaced; it was left \
+                 as it is, and the previous deployment is kept at {:?}",
+                target,
+                backup
+            )
+        } else {
+            anyhow::Error::from(err).context(format!(
+                "Failed to put the previous deployment back at {:?}; it is at {:?}",
+                target, backup
+            ))
+        }
     })
 }
 
-/// Link, directory or file, whatever a link points to.
-fn same_kind(a: TargetState, b: TargetState) -> bool {
-    use TargetState::*;
-    matches!(
-        (a, b),
-        (LinkToSource | ForeignLink, LinkToSource | ForeignLink)
-            | (RealDir, RealDir)
-            | (RealFile, RealFile)
-    )
+/// Move `from` to `to` only while nothing is at `to`: an entry that appeared
+/// there is never replaced, and the move fails with `AlreadyExists`.
+/// `std::fs::rename` replaces a file or a link at the destination (on Unix,
+/// an empty directory too), which would let a deployment overwrite whatever
+/// another program put at the path while it was being made.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let (from_wide, to_wide) = (wide_path(from)?, wide_path(to)?);
+        // SAFETY: both are NUL-terminated UTF-16 paths that outlive the call.
+        // No MOVEFILE_REPLACE_EXISTING: an occupied destination fails the move,
+        // and a reparse point is moved itself, never what it points to.
+        if unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::ErrorKind;
+        // A link made again with the same pointee, or a file hard-linked, takes
+        // the new name atomically or fails with EEXIST; only then is the old
+        // name dropped.
+        let file_type = std::fs::symlink_metadata(from)?.file_type();
+        #[cfg(unix)]
+        {
+            if file_type.is_symlink() {
+                std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+                return std::fs::remove_file(from);
+            }
+        }
+        if file_type.is_file() {
+            match std::fs::hard_link(from, to) {
+                Ok(()) => return std::fs::remove_file(from),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => return Err(err),
+                // A volume without hard links: look, then rename, as below.
+                Err(_) => {}
+            }
+        }
+        // rename(2) never puts a directory over a file, a link or a non-empty
+        // directory, but it does replace an empty one: look first. Only an
+        // empty directory made in the instant between could still go, and it
+        // holds nothing to lose.
+        match std::fs::symlink_metadata(to) {
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::rename(from, to)
+    }
+}
+
+/// `path` as a NUL-terminated wide string for a Win32 call, made absolute and
+/// given the `\\?\` prefix when long, as std does for its own file calls.
+#[cfg(windows)]
+fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let absolute = std::path::absolute(path)?;
+    let text = absolute.as_os_str();
+    let is_short = text.len() < 248;
+    let verbatim: std::ffi::OsString = if is_short || text.to_string_lossy().starts_with(r"\\") {
+        text.to_os_string()
+    } else {
+        let mut prefixed = std::ffi::OsString::from(r"\\?\");
+        prefixed.push(text);
+        prefixed
+    };
+    Ok(verbatim.encode_wide().chain(std::iter::once(0)).collect())
 }
 
 /// Remove a deployment that was never swapped in. It is ours by construction.
@@ -980,6 +1086,46 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `target` is a real directory holding exactly what
+/// [`copy_dir_recursive`] writes from `source`: the same names, no links, no
+/// `.git` directory, and every file byte for byte. Unlike the content hash,
+/// it skips nothing the copy keeps (`.gitignore`, `.DS_Store`, caches), so
+/// `true` means a new copy over `target` loses nothing.
+pub fn is_exact_copy(source: &Path, target: &Path) -> Result<bool> {
+    // A link or a file is no copy; `symlink_metadata` does not follow links.
+    if !std::fs::symlink_metadata(target)?.file_type().is_dir() {
+        return Ok(false);
+    }
+    let mut expected = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let is_dir = entry.file_type()?.is_dir();
+        if is_dir && entry.file_name() == ".git" {
+            continue;
+        }
+        expected.insert(entry.file_name(), (entry.path(), is_dir));
+    }
+
+    let mut found = 0;
+    for entry in std::fs::read_dir(target)? {
+        let entry = entry?;
+        let Some((source_path, is_dir)) = expected.get(&entry.file_name()) else {
+            return Ok(false);
+        };
+        let file_type = entry.file_type()?;
+        let same = if *is_dir {
+            file_type.is_dir() && is_exact_copy(source_path, &entry.path())?
+        } else {
+            file_type.is_file() && std::fs::read(source_path)? == std::fs::read(entry.path())?
+        };
+        if !same {
+            return Ok(false);
+        }
+        found += 1;
+    }
+    Ok(found == expected.len())
+}
+
 #[cfg(test)]
 thread_local! {
     static COPIES_BEFORE_FAILURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -1001,6 +1147,50 @@ impl Drop for FailingCopies {
     fn drop(&mut self) {
         COPIES_BEFORE_FAILURE.with(|left| left.set(None));
     }
+}
+
+/// The points of a replacement a test can act at, as another program would.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwapStep {
+    /// The new deployment is complete beside the target; nothing moved yet.
+    Staged,
+    /// The previous deployment was moved aside; the target path is empty.
+    SetAside,
+}
+
+#[cfg(test)]
+type SwapHookFn = Box<dyn FnMut(SwapStep, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static SWAP_HOOK: std::cell::RefCell<Option<SwapHookFn>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, `hook` runs at each [`SwapStep`] of this thread's replacements.
+#[cfg(test)]
+pub(crate) struct SwapHook(());
+
+#[cfg(test)]
+pub(crate) fn on_swap_step(hook: impl FnMut(SwapStep, &Path) + 'static) -> SwapHook {
+    SWAP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    SwapHook(())
+}
+
+#[cfg(test)]
+impl Drop for SwapHook {
+    fn drop(&mut self) {
+        SWAP_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn swap_step(step: SwapStep, target: &Path) {
+    SWAP_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(step, target);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1309,6 +1499,160 @@ mod tests {
             fs::read_dir(&agents).unwrap().count(),
             1,
             "no leftovers beside it"
+        );
+    }
+
+    /// A directory link to `to` at `at`; on Windows a junction, which needs no
+    /// privilege.
+    fn dir_link(to: &Path, at: &Path) {
+        #[cfg(windows)]
+        junction::create(to, at).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, at).unwrap();
+    }
+
+    fn sorted_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn source_with_skill(root: &Path) -> PathBuf {
+        let src = root.join("source");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("SKILL.md"), "# new").unwrap();
+        src
+    }
+
+    /// Round 2 B1: what another program makes at an empty target while the
+    /// deployment is being staged is the user's, and the deployment never
+    /// moves over it.
+    #[test]
+    fn an_entry_made_at_an_empty_target_during_staging_is_never_replaced() {
+        let tmp = tempdir().unwrap();
+        let src = source_with_skill(tmp.path());
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let agents = tmp.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+
+        let filed = agents.join("filed");
+        let hook = on_swap_step(|step, target| {
+            if step == SwapStep::Staged {
+                fs::write(target, "mine").unwrap();
+            }
+        });
+        let err = sync_skill(&src, &filed, SyncMode::Copy, ReplacePolicy::NoClobber).unwrap_err();
+        drop(hook);
+        assert!(err.downcast_ref::<ReplaceRefused>().is_some(), "{err:#}");
+        assert_eq!(fs::read_to_string(&filed).unwrap(), "mine");
+
+        let linked = agents.join("linked");
+        let their_dir = elsewhere.clone();
+        let hook = on_swap_step(move |step, target| {
+            if step == SwapStep::Staged {
+                dir_link(&their_dir, target);
+            }
+        });
+        let err =
+            sync_skill(&src, &linked, SyncMode::Symlink, ReplacePolicy::NoClobber).unwrap_err();
+        drop(hook);
+        assert!(err.downcast_ref::<ReplaceRefused>().is_some(), "{err:#}");
+        assert_eq!(
+            classify_target(&linked, Some(&elsewhere)).unwrap(),
+            TargetState::LinkToSource,
+            "their link still points where they made it point"
+        );
+
+        assert_eq!(
+            sorted_names(&agents),
+            ["filed", "linked"],
+            "no leftovers beside them"
+        );
+    }
+
+    /// Round 2 B1: our link to the source, swapped for a link elsewhere while
+    /// the copy replacing it was staged, is no longer ours to remove under
+    /// NoClobber; it is put back and the write refused.
+    #[test]
+    fn a_link_to_the_source_turned_foreign_before_the_swap_is_kept() {
+        let tmp = tempdir().unwrap();
+        let src = source_with_skill(tmp.path());
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("SKILL.md"), "# theirs").unwrap();
+        let agents = tmp.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        let tgt = agents.join("demo");
+        dir_link(&src, &tgt);
+        assert_eq!(
+            classify_target(&tgt, Some(&src)).unwrap(),
+            TargetState::LinkToSource
+        );
+
+        let their_dir = elsewhere.clone();
+        let hook = on_swap_step(move |step, target| {
+            if step == SwapStep::Staged {
+                remove_target(target).unwrap();
+                dir_link(&their_dir, target);
+            }
+        });
+        let err = sync_skill(&src, &tgt, SyncMode::Copy, ReplacePolicy::NoClobber).unwrap_err();
+        drop(hook);
+
+        assert!(err.downcast_ref::<ReplaceRefused>().is_some(), "{err:#}");
+        assert_eq!(
+            classify_target(&tgt, Some(&src)).unwrap(),
+            TargetState::ForeignLink
+        );
+        assert_eq!(
+            fs::read_to_string(tgt.join("SKILL.md")).unwrap(),
+            "# theirs"
+        );
+        assert_eq!(
+            sorted_names(&agents),
+            ["demo"],
+            "put back, nothing left beside it"
+        );
+    }
+
+    /// Round 2 B1: when the target is taken while the previous deployment is
+    /// set aside, putting it back never replaces the newcomer: both are kept,
+    /// and the error says where.
+    #[test]
+    fn a_target_taken_while_set_aside_keeps_both_entries() {
+        let tmp = tempdir().unwrap();
+        let src = source_with_skill(tmp.path());
+        let agents = tmp.path().join("agents");
+        fs::create_dir_all(&agents).unwrap();
+        let tgt = agents.join("demo");
+        fs::write(&tgt, "the file the user agreed to replace").unwrap();
+
+        let hook = on_swap_step(|step, target| {
+            if step == SwapStep::SetAside {
+                fs::write(target, "made meanwhile").unwrap();
+            }
+        });
+        let err = sync_skill(&src, &tgt, SyncMode::Copy, ReplacePolicy::UserConfirmed).unwrap_err();
+        drop(hook);
+
+        assert!(
+            format!("{err:#}").contains("previous deployment is kept at"),
+            "{err:#}"
+        );
+        assert_eq!(fs::read_to_string(&tgt).unwrap(), "made meanwhile");
+        let names = sorted_names(&agents);
+        assert_eq!(names.len(), 2, "{names:?}");
+        let backup = names
+            .iter()
+            .find(|name| name.starts_with(".demo.backup-"))
+            .unwrap_or_else(|| panic!("the previous deployment is kept: {names:?}"));
+        assert_eq!(
+            fs::read_to_string(agents.join(backup)).unwrap(),
+            "the file the user agreed to replace"
         );
     }
 
@@ -1767,6 +2111,55 @@ mod tests {
         assert!(!dst.join(".git").exists());
         assert!(dst.join("subdir/file.md").exists());
         assert!(dst.join("root.md").exists());
+    }
+
+    /// Round 2 B3: only what a copy writes is an exact copy. A file the
+    /// content hash skips (`.DS_Store`, `.gitignore`) is still the user's, so
+    /// the hash agreeing is not enough to replace the directory.
+    #[test]
+    fn is_exact_copy_counts_every_file_the_hash_skips() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join(".git")).unwrap();
+        fs::write(src.join(".git/config"), "git config").unwrap();
+        fs::create_dir_all(src.join("subdir")).unwrap();
+        fs::write(src.join("subdir/file.md"), "content").unwrap();
+        fs::write(src.join("SKILL.md"), "# skill").unwrap();
+        let copy = |name: &str| {
+            let dst = tmp.path().join(name);
+            copy_dir_recursive(&src, &dst).unwrap();
+            dst
+        };
+
+        let exact = copy("exact");
+        assert!(is_exact_copy(&src, &exact).unwrap());
+
+        for extra in [".DS_Store", ".gitignore", "subdir/.DS_Store"] {
+            let dst = copy(&format!("extra-{}", extra.replace('/', "-")));
+            fs::write(dst.join(extra), "the user's").unwrap();
+            assert_eq!(
+                crate::core::content_hash::hash_directory(&dst).unwrap(),
+                crate::core::content_hash::hash_directory(&src).unwrap(),
+                "{extra}: the hash skips it"
+            );
+            assert!(!is_exact_copy(&src, &dst).unwrap(), "{extra}");
+        }
+
+        let edited = copy("edited");
+        fs::write(edited.join("subdir/file.md"), "contenT").unwrap();
+        assert!(!is_exact_copy(&src, &edited).unwrap());
+
+        let missing = copy("missing");
+        fs::remove_file(missing.join("SKILL.md")).unwrap();
+        assert!(!is_exact_copy(&src, &missing).unwrap());
+
+        let with_git = copy("with-git");
+        fs::create_dir_all(with_git.join(".git")).unwrap();
+        assert!(!is_exact_copy(&src, &with_git).unwrap());
+
+        let link = tmp.path().join("link");
+        dir_link(&exact, &link);
+        assert!(!is_exact_copy(&src, &link).unwrap(), "a link is not a copy");
     }
 
     // ── ensure_dst_not_inside_src ──

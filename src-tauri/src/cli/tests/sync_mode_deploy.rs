@@ -224,3 +224,132 @@ fn a_dry_run_lists_a_dangling_antigravity_junction_and_not_a_true_symlink() {
         );
     }
 }
+
+/// Round 2 B6: two agents read one directory. Deploying to Antigravity alone
+/// rewrites the junction both of them read, so the dry run lists both pairs
+/// and the deploy audits both.
+#[cfg(windows)]
+#[test]
+fn a_dry_run_lists_every_agent_reading_a_junction_it_rewrites() {
+    let tmp = tempdir().unwrap();
+    let (store, target_root) = sync_mode_fixture(tmp.path(), "symlink");
+    store
+        .set_setting(
+            "custom_tool_paths",
+            &serde_json::json!({ "antigravity": target_root }).to_string(),
+        )
+        .unwrap();
+    let shared = target_root.join("demo");
+    junction::create(tmp.path().join("central/demo"), &shared).unwrap();
+    for agent in ["antigravity", "test_agent"] {
+        record_link(&store, "skill-demo", agent, &shared);
+    }
+    let audit_before = store.list_audit(None).unwrap().len();
+
+    let report = deploy_demo(&store, &["antigravity"], true);
+    assert_eq!(
+        listed(&report),
+        [
+            ("antigravity", "symlink", OffModeReason::Junction),
+            ("test_agent", "symlink", OffModeReason::Junction)
+        ]
+    );
+    assert_eq!(report.changed_pairs, 2);
+    assert!(is_junction(&shared), "a dry run changes nothing");
+
+    let report = deploy_demo(&store, &["antigravity"], false);
+    assert_eq!(report.changed_pairs, 2);
+    assert!(!is_junction(&shared));
+    assert!(shared.join("SKILL.md").is_file());
+    let audits = store.list_audit(None).unwrap();
+    assert_eq!(audits.len(), audit_before + 2, "both pairs audited");
+    assert!(deploy_demo(&store, &["antigravity"], true)
+        .conversions
+        .is_empty());
+}
+
+/// Round 2 B2: a deploy whose conversion fails is neither counted as done nor
+/// audited: the command fails naming the pair, and the link and its record
+/// stay. Once the failure is gone, the same deploy converts it.
+#[test]
+fn a_deploy_whose_conversion_fails_reports_it_and_audits_nothing() {
+    let tmp = tempdir().unwrap();
+    let (store, target_root) = sync_mode_fixture(tmp.path(), "symlink");
+    let target = target_root.join("demo");
+    deploy_demo(&store, &["test_agent"], false);
+    assert!(is_link(&target));
+    store.set_setting("sync_mode", "copy").unwrap();
+    let audit_before = store.list_audit(None).unwrap().len();
+
+    let Some(unreadable) = Unreadable::hold(&tmp.path().join("central/demo/SKILL.md")) else {
+        eprintln!("skipped: this user can read a file it made unreadable");
+        return;
+    };
+    let err = run_skill_deployment(
+        &store,
+        &["demo".to_string()],
+        &["test_agent".to_string()],
+        true,
+        false,
+    )
+    .unwrap_err();
+    drop(unreadable);
+
+    assert!(
+        format!("{err:#}").contains("skill-demo@test_agent: still on the old mode"),
+        "{err:#}"
+    );
+    assert!(is_link(&target), "the link stays");
+    assert_eq!(recorded_mode(&store), "symlink");
+    assert_eq!(
+        store.list_audit(None).unwrap().len(),
+        audit_before,
+        "nothing audited"
+    );
+
+    let report = deploy_demo(&store, &["test_agent"], false);
+    assert_eq!(report.changed_pairs, 1);
+    assert!(!is_link(&target));
+    assert_eq!(recorded_mode(&store), "copy");
+    assert_eq!(store.list_audit(None).unwrap().len(), audit_before + 1);
+}
+
+/// A file no copy can read while this lives: held open without sharing on
+/// Windows, mode 000 on Unix (`None` where the user still reads it, as root).
+struct Unreadable {
+    #[cfg(windows)]
+    _held: fs::File,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+impl Unreadable {
+    #[cfg(windows)]
+    fn hold(file: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(file)
+            .unwrap();
+        Some(Self { _held: held })
+    }
+
+    #[cfg(unix)]
+    fn hold(file: &Path) -> Option<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
+        let guard = Self {
+            path: file.to_path_buf(),
+        };
+        fs::read(file).is_err().then_some(guard)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o644));
+    }
+}

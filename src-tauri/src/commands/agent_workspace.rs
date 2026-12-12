@@ -637,24 +637,16 @@ fn update_agent_local_skill_from_center(
     let target_path = PathBuf::from(&skill.path);
     ensure_agent_skill_path(&target_path, &skills_root)?;
 
-    let source = PathBuf::from(&managed.central_path);
     let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
     let mode = sync_engine::sync_mode_for_tool(agent, configured_mode.as_deref());
     // The replacement below turns the agent's real directory into a deployment
     // of central; any source_ref naming it must be re-pointed first, exactly
     // like an adoption (#425).
     scenario_service::detach_source_refs_from_adoption_target(store, Path::new(&target_path))?;
-    // UserConfirmed: an explicit "update this agent copy from center" on a
-    // skill the user picked, already guarded by the project_newer check above.
-    // The target is a discovered agent skill dir, which carries no target row.
-    sync_engine::sync_skill_for_tool(
-        agent,
-        &source,
-        &target_path,
-        mode,
-        sync_engine::ReplacePolicy::UserConfirmed,
-    )
-    .map_err(AppError::io)?;
+    // An explicit "update this agent copy from center" on a skill the user
+    // picked, already guarded by the project_newer check above. Every agent
+    // reading the directory gets the deployment, and their rows say what it is.
+    scenario_service::refresh_from_library(store, managed, agent, &target_path, mode)?;
     Ok(())
 }
 
@@ -1767,5 +1759,121 @@ mod tests {
         assert!(local_content.contains("agent newer"));
 
         central_repo::set_test_base_dir_override(None);
+    }
+
+    /// Round 2 B5: Claude Code and Antigravity read one skills directory.
+    /// Pulling the skill from center for Claude Code, where no true link can
+    /// be made, writes a copy rather than a junction Antigravity skips, and
+    /// both agents' rows record the copy and the hash it was written at.
+    #[cfg(windows)]
+    #[test]
+    fn pulling_from_center_into_a_shared_directory_serves_every_agent_reading_it() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                central_repo::set_test_base_dir_override(None);
+                central_repo::set_test_home_dir_override(None);
+            }
+        }
+
+        let _guard = central_repo::test_base_dir_lock();
+        let temp = tempfile::tempdir().unwrap();
+        central_repo::set_test_base_dir_override(Some(temp.path().join("center")));
+        central_repo::set_test_home_dir_override(Some(temp.path().join("home")));
+        let _restore = Restore;
+        let store = SkillStore::new(&temp.path().join("store.db")).unwrap();
+
+        let shared = temp.path().join("shared-skills");
+        let skill_dir = shared.join("local-tool");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: local-tool\ndescription: Old copy\n---\nold\n",
+        )
+        .unwrap();
+        let older = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(skill_dir.join("SKILL.md"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(older))
+            .unwrap();
+
+        let center_source = temp.path().join("center-source");
+        std::fs::create_dir_all(&center_source).unwrap();
+        std::fs::write(
+            center_source.join("SKILL.md"),
+            "---\nname: local-tool\ndescription: Center copy\n---\ncenter\n",
+        )
+        .unwrap();
+        let installed = installer::install_from_local(&center_source, Some("local-tool")).unwrap();
+        let center_hash = content_hash::hash_directory(&installed.central_path).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "center-skill".to_string(),
+                name: "local-tool".to_string(),
+                description: installed.description.clone(),
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: installed.central_path.to_string_lossy().to_string(),
+                content_hash: Some(center_hash.clone()),
+                enabled: true,
+                created_at: 0,
+                updated_at: 0,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: Some(0),
+                last_check_error: None,
+            })
+            .unwrap();
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({ "claude_code": shared, "antigravity": shared }).to_string(),
+            )
+            .unwrap();
+        for agent in ["claude_code", "antigravity"] {
+            store
+                .insert_target(&crate::core::skill_store::SkillTargetRecord {
+                    id: format!("center-skill-{agent}"),
+                    skill_id: "center-skill".to_string(),
+                    tool: agent.to_string(),
+                    target_path: skill_dir.to_string_lossy().to_string(),
+                    mode: "copy".to_string(),
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: Some("old".to_string()),
+                })
+                .unwrap();
+        }
+        let _withheld = sync_engine::withhold_symlink_privilege();
+
+        update_agent_local_skill_from_center(&store, "claude_code", "local-tool").unwrap();
+
+        assert_eq!(
+            sync_engine::entry_kind(&skill_dir).unwrap(),
+            sync_engine::EntryKind::Other,
+            "a copy, not a junction Antigravity skips"
+        );
+        assert!(std::fs::read_to_string(skill_dir.join("SKILL.md"))
+            .unwrap()
+            .contains("center"));
+        let rows = store.get_targets_for_skill("center-skill").unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.mode, "copy", "{}", row.tool);
+            assert_eq!(
+                row.source_hash.as_deref(),
+                Some(center_hash.as_str()),
+                "{}",
+                row.tool
+            );
+        }
     }
 }

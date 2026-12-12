@@ -186,33 +186,209 @@ pub fn recorded_mode_satisfies(recorded_mode: &str, desired: sync_engine::SyncMo
 pub enum OffModeReason {
     /// Its recorded mode no longer satisfies the `sync_mode` setting (#654).
     SyncMode,
-    /// It is a directory junction its agent skips (#653), recorded as a
-    /// symlink because std cannot tell the two apart.
+    /// It is a directory junction that an agent reading it skips (#653),
+    /// recorded as a symlink because std cannot tell the two apart.
     Junction,
 }
 
-/// Whether the deployment `target` records has to be rewritten for its mode
-/// alone, and why. The one rule for the conversion and for `skills deploy`,
-/// so a dry run counts exactly what the conversion would change. A path that
-/// cannot be inspected is an error: it is neither converted nor taken as fine.
-pub fn off_mode_reason(
-    target: &SkillTargetRecord,
-    configured_mode: Option<&str>,
-) -> Result<Option<OffModeReason>, AppError> {
-    let desired = sync_engine::sync_mode_for_tool(&target.tool, configured_mode);
-    if !recorded_mode_satisfies(&target.mode, desired) {
-        return Ok(Some(OffModeReason::SyncMode));
+/// Whether recorded deployments have to be rewritten for their mode alone, and
+/// why: the one rule for the conversion, its verification and `skills deploy`,
+/// so a dry run counts exactly what the conversion changes.
+///
+/// Agents sharing a directory read one deployment. A junction there is off its
+/// mode for every row naming it once any agent with a row there skips
+/// junctions, not only for that agent's own row: rewriting it changes what all
+/// of them read, so all of them are counted.
+pub struct OffModeJudge {
+    configured_mode: Option<String>,
+    memo: HashMap<PathBuf, PathBuf>,
+    /// The tools with a row naming each directory entry.
+    readers: HashMap<PathBuf, Vec<String>>,
+}
+
+impl OffModeJudge {
+    /// Judges against the stored setting and rows. Build it after any write
+    /// whose result it is to check.
+    pub fn new(store: &SkillStore) -> Result<Self, AppError> {
+        let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+        let rows = store.get_all_targets().map_err(AppError::db)?;
+        Ok(Self::from_rows(configured_mode, &rows))
     }
-    let path = Path::new(&target.target_path);
-    let skipped = sync_engine::tool_skips_junction_at(&target.tool, path).map_err(|err| {
-        AppError::io(format!(
-            "Cannot inspect the deployment of {} for {} at {}: {err}",
-            target.skill_id,
-            target.tool,
-            path.display()
-        ))
-    })?;
-    Ok(skipped.then_some(OffModeReason::Junction))
+
+    fn from_rows(configured_mode: Option<String>, rows: &[SkillTargetRecord]) -> Self {
+        let mut memo = HashMap::new();
+        let mut readers: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for row in rows {
+            let key = ownership_key(Path::new(&row.target_path), &mut memo);
+            readers.entry(key).or_default().push(row.tool.clone());
+        }
+        Self {
+            configured_mode,
+            memo,
+            readers,
+        }
+    }
+
+    fn key(&mut self, target: &SkillTargetRecord) -> PathBuf {
+        ownership_key(Path::new(&target.target_path), &mut self.memo)
+    }
+
+    /// Why the deployment `target` records has to be rewritten, if it does. A
+    /// path that cannot be inspected is an error: it is neither converted nor
+    /// taken as fine.
+    pub fn reason(
+        &mut self,
+        target: &SkillTargetRecord,
+    ) -> Result<Option<OffModeReason>, AppError> {
+        let desired =
+            sync_engine::sync_mode_for_tool(&target.tool, self.configured_mode.as_deref());
+        if !recorded_mode_satisfies(&target.mode, desired) {
+            return Ok(Some(OffModeReason::SyncMode));
+        }
+        let key = self.key(target);
+        let readers = self
+            .readers
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(String::as_str);
+        let fallback = sync_engine::link_fallback_for_tools(
+            std::iter::once(target.tool.as_str()).chain(readers),
+        );
+        if fallback != sync_engine::LinkFallback::Copy {
+            return Ok(None);
+        }
+        let path = Path::new(&target.target_path);
+        let kind = sync_engine::entry_kind(path).map_err(|err| {
+            AppError::io(format!(
+                "Cannot inspect the deployment of {} for {} at {}: {err}",
+                target.skill_id,
+                target.tool,
+                path.display()
+            ))
+        })?;
+        Ok((kind == sync_engine::EntryKind::Junction).then_some(OffModeReason::Junction))
+    }
+}
+
+/// A recorded deployment that a batch deployment rewrites for its mode alone.
+#[derive(Debug, Clone)]
+pub struct ModeConversion {
+    pub skill_id: String,
+    pub tool: String,
+    pub target_path: String,
+    pub recorded_mode: String,
+    pub reason: OffModeReason,
+}
+
+/// The recorded deployments that deploying `skill_ids` to `tool_keys` rewrites
+/// for their mode alone, by the conversion's rule ([`OffModeJudge`]): those of
+/// the requested agents, and those of any other agent reading one of their
+/// directories, which the rewrite changes too.
+///
+/// Rows that a write left unrecorded are judged as what is on disk
+/// ([`reconcile_unrecorded_copies`]); with `persist` they are stored so, as
+/// the deployment itself does, and without it a dry run changes nothing.
+pub fn mode_conversions(
+    store: &SkillStore,
+    skill_ids: &[String],
+    tool_keys: &[String],
+    persist: bool,
+) -> Result<Vec<ModeConversion>, AppError> {
+    let mut rows = store.get_all_targets().map_err(AppError::db)?;
+    reconcile_unrecorded_copies(store, &mut rows, persist)?;
+    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+    let mut judge = OffModeJudge::from_rows(configured_mode, &rows);
+    let (requested, others): (Vec<_>, Vec<_>) = rows
+        .iter()
+        .filter(|row| row.status == "ok" && skill_ids.contains(&row.skill_id))
+        .partition(|row| tool_keys.contains(&row.tool));
+
+    let mut conversions = Vec::new();
+    let mut rewritten: HashSet<PathBuf> = HashSet::new();
+    for row in requested {
+        if let Some(reason) = judge.reason(row)? {
+            rewritten.insert(judge.key(row));
+            conversions.push(mode_conversion(row, reason));
+        }
+    }
+    for row in others {
+        if !rewritten.contains(&judge.key(row)) {
+            continue;
+        }
+        if let Some(reason) = judge.reason(row)? {
+            conversions.push(mode_conversion(row, reason));
+        }
+    }
+    Ok(conversions)
+}
+
+fn mode_conversion(row: &SkillTargetRecord, reason: OffModeReason) -> ModeConversion {
+    ModeConversion {
+        skill_id: row.skill_id.clone(),
+        tool: row.tool.clone(),
+        target_path: row.target_path.clone(),
+        recorded_mode: row.mode.clone(),
+        reason,
+    }
+}
+
+/// Bring each row that says `symlink` over an exact copy of the library to
+/// `copy`, in `rows` and, with `persist`, in the store. Returns how many rows
+/// changed.
+///
+/// That is what a write leaves when the database update after it fails or the
+/// app stops in between: the swap is on disk before the row is. Left as it is,
+/// the row authorizes replacing a link only, so every later deployment refuses
+/// the copy it made itself and the conversion retries it forever.
+///
+/// Only a directory that is byte for byte what a copy of the library writes
+/// counts ([`sync_engine::is_exact_copy`], failing closed). The content hash
+/// is not enough here: it skips files such as `.gitignore` that a user may
+/// keep in the directory, and the row this writes authorizes replacing it
+/// (#593). A directory the user put there as an exact copy becomes ours to
+/// replace; replacing it writes the same content back.
+fn reconcile_unrecorded_copies(
+    store: &SkillStore,
+    rows: &mut [SkillTargetRecord],
+    persist: bool,
+) -> Result<usize, AppError> {
+    let mut skills: HashMap<String, Option<crate::core::skill_store::SkillRecord>> = HashMap::new();
+    let mut reconciled = 0;
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.status == "ok" && row.mode == sync_engine::SyncMode::Symlink.as_str())
+    {
+        let skill = skills
+            .entry(row.skill_id.clone())
+            .or_insert_with(|| store.get_skill_by_id(&row.skill_id).ok().flatten());
+        let Some(skill) = skill else {
+            continue;
+        };
+        let target = Path::new(&row.target_path);
+        let source = Path::new(&skill.central_path);
+        if !matches!(sync_engine::is_exact_copy(source, target), Ok(true)) {
+            continue;
+        }
+        row.mode = sync_engine::SyncMode::Copy.as_str().to_string();
+        row.source_hash = skill.content_hash.clone();
+        row.synced_at = Some(chrono::Utc::now().timestamp_millis());
+        if persist {
+            store.insert_target(row).map_err(|e| {
+                AppError::db(format!(
+                    "{} is a copy of the library, but its record could not be updated: {e}",
+                    target.display()
+                ))
+            })?;
+        }
+        log::info!(
+            "Recorded {} for {} as the copy it is: its last write was not recorded",
+            target.display(),
+            row.tool
+        );
+        reconciled += 1;
+    }
+    Ok(reconciled)
 }
 
 /// The recorded deployments a conversion has to rewrite, limited to tools a
@@ -225,8 +401,16 @@ struct OffModeTargets {
     uninspectable: Vec<String>,
 }
 
+/// [`reconcile_unrecorded_copies`] over every stored row, for a pass that
+/// relies on rows saying what is on disk, like the repoint after a library
+/// move.
+pub(crate) fn reconcile_stored_copies(store: &SkillStore) -> Result<usize, AppError> {
+    let mut rows = store.get_all_targets().map_err(AppError::db)?;
+    reconcile_unrecorded_copies(store, &mut rows, true)
+}
+
 fn targets_off_sync_mode(store: &SkillStore) -> Result<OffModeTargets, AppError> {
-    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+    let mut judge = OffModeJudge::new(store)?;
     let disabled = tool_service::get_disabled_tools(store);
     let mut installed: HashMap<String, bool> = HashMap::new();
     let mut stale = Vec::new();
@@ -242,7 +426,7 @@ fn targets_off_sync_mode(store: &SkillStore) -> Result<OffModeTargets, AppError>
         if !is_installed {
             continue;
         }
-        match off_mode_reason(&target, configured_mode.as_deref()) {
+        match judge.reason(&target) {
             Ok(Some(_)) => stale.push((target.skill_id, target.tool)),
             Ok(None) => {}
             Err(err) => uninspectable.push(format!("{}@{}: {err}", target.skill_id, target.tool)),
@@ -288,8 +472,11 @@ pub struct SyncModeConversion {
 /// [`resync_targets_to_sync_mode`], keeping what was converted when some pairs
 /// fail, for a caller that reports both. A pair counts as converted only once
 /// its write returned and its row and the disk both show the new mode; a
-/// pair that could not be inspected is reported, never counted.
+/// pair that could not be inspected is reported, never counted. Rows that an
+/// earlier write left unrecorded are first brought to what is on disk.
 pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConversion, AppError> {
+    let mut rows = store.get_all_targets().map_err(AppError::db)?;
+    reconcile_unrecorded_copies(store, &mut rows, true)?;
     let OffModeTargets {
         stale,
         uninspectable,
@@ -316,37 +503,44 @@ pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConver
         }
     }
 
-    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+    let mut judge = OffModeJudge::new(store)?;
     let total = stale.len() + uninspectable.len();
     let (converted, failed): (Vec<_>, Vec<_>) = stale.into_iter().partition(|pair| {
-        written.contains(pair)
-            && conversion_verified(store, &pair.0, &pair.1, configured_mode.as_deref())
+        written.contains(pair) && deployment_verified(store, &mut judge, &pair.0, &pair.1)
     });
     let mut still_off_mode: Vec<String> = failed
         .iter()
         .map(|(skill_id, tool)| format!("{skill_id}@{tool}"))
         .collect();
     still_off_mode.extend(uninspectable);
-    let error = first_error.or_else(|| {
-        (!still_off_mode.is_empty()).then(|| {
-            AppError::io(format!(
-                "Converted {} of {total} deployment(s) to the new sync mode; still on the old mode: {}",
-                converted.len(),
-                still_off_mode.join(", ")
-            ))
-        })
+    let summary = (!still_off_mode.is_empty()).then(|| {
+        format!(
+            "Converted {} of {total} deployment(s) to the new sync mode; still on the old mode: {}",
+            converted.len(),
+            still_off_mode.join(", ")
+        )
     });
+    // A failed write and the pairs still off their mode are one report:
+    // neither hides the other, and the error keeps its kind.
+    let error = match (first_error, summary) {
+        (Some(mut error), Some(summary)) => {
+            error.message = format!("{}; {summary}", error.message);
+            Some(error)
+        }
+        (error, summary) => error.or_else(|| summary.map(AppError::io)),
+    };
     Ok(SyncModeConversion { converted, error })
 }
 
-/// Whether the conversion left `(skill_id, tool)` as its row now says and as
-/// the setting wants: a link that resolves to the library (and that its agent
-/// reads), or a real directory for a copy.
-fn conversion_verified(
+/// Whether `(skill_id, tool)` is now deployed as its row says and as the
+/// setting wants: a link that resolves to the library and that every agent
+/// reading it reads, or a real directory for a copy. `judge` is to be built
+/// after the writes it checks.
+pub fn deployment_verified(
     store: &SkillStore,
+    judge: &mut OffModeJudge,
     skill_id: &str,
     tool: &str,
-    configured_mode: Option<&str>,
 ) -> bool {
     let Ok(Some(skill)) = store.get_skill_by_id(skill_id) else {
         return false;
@@ -359,7 +553,7 @@ fn conversion_verified(
     else {
         return false;
     };
-    if row.status != "ok" || !matches!(off_mode_reason(&row, configured_mode), Ok(None)) {
+    if row.status != "ok" || !matches!(judge.reason(&row), Ok(None)) {
         return false;
     }
     let target = Path::new(&row.target_path);
@@ -785,6 +979,18 @@ impl PathEvidence {
         sync_engine::link_fallback_for_tools(std::iter::once(tool).chain(row_tools).chain(planned))
     }
 
+    /// The entry at `target` is a junction that an agent reading it skips. It
+    /// deploys nothing to that agent, so it is current for none of them: the
+    /// rows sharing it are rewritten with it, the way [`OffModeJudge`] counts
+    /// them. A path that cannot be inspected is not current either.
+    fn junction_skipped(&mut self, tool: &str, target: &Path) -> bool {
+        self.link_fallback(tool, target) == sync_engine::LinkFallback::Copy
+            && !matches!(
+                sync_engine::entry_kind(target),
+                Ok(kind) if kind != sync_engine::EntryKind::Junction
+            )
+    }
+
     fn has_written(&mut self, target: &Path) -> bool {
         let key = ownership_key(target, &mut self.memo);
         self.written.contains_key(&key)
@@ -872,6 +1078,11 @@ fn adopted_target_record(
 /// disk. They read one deployment: a `symlink` row over a copy would make the
 /// rows disagree, and rows that disagree vouch for nothing (`PathEvidence`),
 /// so the next deploy to that agent would refuse its own directory.
+///
+/// Returns the tools whose rows now describe the write, for a caller that
+/// counts what it wrote. A row that cannot be read or stored is an error, not
+/// a warning: the write is on disk already, and the row stays wrong until
+/// [`reconcile_unrecorded_copies`] brings it to what is there.
 fn record_shared_mode(
     store: &SkillStore,
     evidence: &mut PathEvidence,
@@ -880,36 +1091,80 @@ fn record_shared_mode(
     target: &Path,
     actual: sync_engine::SyncMode,
     source_hash: Option<&str>,
-) {
+) -> Result<Vec<String>, AppError> {
     let key = evidence.key(target);
-    let rows = match store.get_targets_for_skill(skill_id) {
-        Ok(rows) => rows,
-        Err(e) => {
-            log::warn!(
-                "Failed to read the targets sharing {}: {e}",
-                target.display()
-            );
-            return;
-        }
-    };
+    let rows = store.get_targets_for_skill(skill_id).map_err(|e| {
+        AppError::db(format!(
+            "Failed to read the targets sharing {}: {e}",
+            target.display()
+        ))
+    })?;
+    let mut sharing = Vec::new();
     for mut row in rows {
-        if row.tool == tool
-            || row.mode == actual.as_str()
-            || evidence.key(Path::new(&row.target_path)) != key
-        {
+        if row.tool == tool || evidence.key(Path::new(&row.target_path)) != key {
+            continue;
+        }
+        if row.mode != actual.as_str() {
+            row.mode = actual.as_str().to_string();
+            row.source_hash = source_hash.map(str::to_string);
+            row.synced_at = Some(chrono::Utc::now().timestamp_millis());
+            store.insert_target(&row).map_err(|e| {
+                AppError::db(format!(
+                    "Failed to record the {} deployment shared by skill {skill_id} / {}: {e}",
+                    actual.as_str(),
+                    row.tool
+                ))
+            })?;
+        }
+        sharing.push(row.tool);
+    }
+    Ok(sharing)
+}
+
+/// Write the library's `skill` over `target` at the user's request ("update
+/// this agent copy from center") for `agent`, as one deployment for every
+/// agent reading that directory entry: those with a row naming it and those
+/// whose skills directory holds it. A link falls back to a copy if any of them
+/// skips junctions, and every row of the skill naming the entry is brought to
+/// what was written. Returns the mode written.
+pub(crate) fn refresh_from_library(
+    store: &SkillStore,
+    skill: &crate::core::skill_store::SkillRecord,
+    agent: &str,
+    target: &Path,
+    mode: sync_engine::SyncMode,
+) -> Result<sync_engine::SyncMode, AppError> {
+    let rows = store.get_all_targets().map_err(AppError::db)?;
+    let mut evidence = PathEvidence::new(&rows);
+    let key = evidence.key(target);
+    if let Some(name) = target.file_name() {
+        for adapter in tool_adapters::all_tool_adapters(store) {
+            if evidence.key(&adapter.skills_dir().join(name)) == key {
+                evidence.plan(&adapter.key, target);
+            }
+        }
+    }
+    let fallback = evidence.link_fallback(agent, target);
+    // UserConfirmed: the caller checked that the user picked this skill and
+    // that its local copy is not newer than the library's.
+    let actual = sync_engine::sync_skill_with_fallback(
+        Path::new(&skill.central_path),
+        target,
+        mode,
+        sync_engine::ReplacePolicy::UserConfirmed,
+        fallback,
+    )
+    .map_err(AppError::io)?;
+    for mut row in rows.into_iter().filter(|row| row.skill_id == skill.id) {
+        if evidence.key(Path::new(&row.target_path)) != key {
             continue;
         }
         row.mode = actual.as_str().to_string();
-        row.source_hash = source_hash.map(str::to_string);
+        row.source_hash = skill.content_hash.clone();
         row.synced_at = Some(chrono::Utc::now().timestamp_millis());
-        if let Err(e) = store.insert_target(&row) {
-            log::warn!(
-                "Failed to record the {} deployment shared by skill {skill_id} / {}: {e}",
-                actual.as_str(),
-                row.tool
-            );
-        }
+        store.insert_target(&row).map_err(AppError::db)?;
     }
+    Ok(actual)
 }
 
 /// Authorization for a deployment write: a `skill_targets` row claiming this
@@ -1003,6 +1258,7 @@ pub fn sync_desired_targets(
                     );
                 }
             } else if shared_write.is_none()
+                && !evidence.junction_skipped(&desired.tool, &desired.target)
                 && recorded_target_is_current(
                     Some(existing),
                     &desired.source,
@@ -1086,7 +1342,7 @@ pub fn sync_desired_targets(
         ) {
             Ok(actual_mode) => {
                 evidence.wrote(&desired.skill_id, &desired.target, actual_mode);
-                record_shared_mode(
+                if let Err(e) = record_shared_mode(
                     store,
                     &mut evidence,
                     &desired.skill_id,
@@ -1094,7 +1350,9 @@ pub fn sync_desired_targets(
                     &desired.target,
                     actual_mode,
                     desired.source_hash.as_deref(),
-                );
+                ) {
+                    log::warn!("sync_desired_targets: {e}");
+                }
                 let now = chrono::Utc::now().timestamp_millis();
                 let target_record = SkillTargetRecord {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -1407,13 +1665,15 @@ pub fn sync_skill_to_active_scenario(
                 let same_path_record = old_targets.iter().find(|old| {
                     old.tool == adapter.key && PathBuf::from(&old.target_path) == target
                 });
-                if recorded_target_is_current(
-                    same_path_record,
-                    &source,
-                    &target,
-                    mode,
-                    skill.content_hash.as_deref(),
-                ) {
+                if !evidence.junction_skipped(&adapter.key, &target)
+                    && recorded_target_is_current(
+                        same_path_record,
+                        &source,
+                        &target,
+                        mode,
+                        skill.content_hash.as_deref(),
+                    )
+                {
                     continue;
                 }
                 // As in `sync_desired_targets`: another agent sharing this
@@ -1448,7 +1708,7 @@ pub fn sync_skill_to_active_scenario(
                 ) {
                     Ok(actual_mode) => {
                         evidence.wrote(skill_id, &target, actual_mode);
-                        record_shared_mode(
+                        if let Err(e) = record_shared_mode(
                             store,
                             &mut evidence,
                             skill_id,
@@ -1456,7 +1716,9 @@ pub fn sync_skill_to_active_scenario(
                             &target,
                             actual_mode,
                             skill.content_hash.as_deref(),
-                        );
+                        ) {
+                            log::warn!("sync_skill_to_active_scenario: {e}");
+                        }
                         let now = chrono::Utc::now().timestamp_millis();
                         let target_record = super::skill_store::SkillTargetRecord {
                             id: uuid::Uuid::new_v4().to_string(),
@@ -1755,13 +2017,15 @@ pub fn sync_single_skill_to_tool(
         let same_path_record = existing_targets.iter().find(|existing| {
             existing.tool == tool && PathBuf::from(&existing.target_path) == target
         });
-        if recorded_target_is_current(
-            same_path_record,
-            &source,
-            &target,
-            mode,
-            skill.content_hash.as_deref(),
-        ) {
+        if !evidence.junction_skipped(tool, &target)
+            && recorded_target_is_current(
+                same_path_record,
+                &source,
+                &target,
+                mode,
+                skill.content_hash.as_deref(),
+            )
+        {
             return Ok(());
         }
     }
@@ -1771,15 +2035,6 @@ pub fn sync_single_skill_to_tool(
     let actual_mode =
         sync_engine::sync_skill_with_fallback(&source, &target, mode, policy, fallback)
             .map_err(AppError::io)?;
-    record_shared_mode(
-        store,
-        &mut evidence,
-        skill_id,
-        tool,
-        &target,
-        actual_mode,
-        skill.content_hash.as_deref(),
-    );
 
     let now = chrono::Utc::now().timestamp_millis();
     let target_record = SkillTargetRecord {
@@ -1795,6 +2050,15 @@ pub fn sync_single_skill_to_tool(
     };
 
     store.insert_target(&target_record).map_err(AppError::db)?;
+    record_shared_mode(
+        store,
+        &mut evidence,
+        skill_id,
+        tool,
+        &target,
+        actual_mode,
+        skill.content_hash.as_deref(),
+    )?;
     Ok(())
 }
 
@@ -1870,12 +2134,29 @@ pub fn apply_skills_to_tools(
         return Ok(());
     }
 
-    let add = matches!(mode, BatchApplyMode::Add);
-    set_active_preset_tool_toggles(store, skill_ids, tool_keys, add)?;
     match mode {
-        BatchApplyMode::Add => apply_add(store, skill_ids, tool_keys, false).map(|_| ()),
-        BatchApplyMode::Remove => apply_remove(store, skill_ids, tool_keys),
+        BatchApplyMode::Add => add_skills_to_tools(store, skill_ids, tool_keys).map(|_| ()),
+        BatchApplyMode::Remove => {
+            set_active_preset_tool_toggles(store, skill_ids, tool_keys, false)?;
+            apply_remove(store, skill_ids, tool_keys)
+        }
     }
+}
+
+/// [`apply_skills_to_tools`] in Add mode, returning the `(skill_id, tool)`
+/// pairs whose deployment it wrote and recorded: written for the pair, or for
+/// another agent reading the same directory. A pair left as it was, refused or
+/// failed is not among them, so a caller reporting a rewrite checks it here.
+pub fn add_skills_to_tools(
+    store: &SkillStore,
+    skill_ids: &[String],
+    tool_keys: &[String],
+) -> Result<HashSet<(String, String)>, AppError> {
+    if skill_ids.is_empty() || tool_keys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    set_active_preset_tool_toggles(store, skill_ids, tool_keys, true)?;
+    apply_add(store, skill_ids, tool_keys, false).map(|outcome| outcome.written)
 }
 
 /// Check the same targets and ownership rules as batch deployment without writing.
@@ -1940,7 +2221,10 @@ fn apply_add(
         mode: sync_engine::SyncMode,
     }
 
-    let existing_targets = store.get_all_targets().map_err(AppError::db)?;
+    // Rows that an earlier write left unrecorded are judged as what is on
+    // disk; a dry run only reads them so.
+    let mut existing_targets = store.get_all_targets().map_err(AppError::db)?;
+    reconcile_unrecorded_copies(store, &mut existing_targets, !preflight_only)?;
     let mut plan: Vec<PlannedPair> = Vec::new();
     for skill_id in skill_ids {
         let Ok(Some(skill)) = store.get_skill_by_id(skill_id) else {
@@ -2097,7 +2381,7 @@ fn apply_add(
         }
         // What another skill wrote there in this batch is not this pair's
         // record, so it must not be skipped as current.
-        if !evidence.has_written(target) {
+        if !evidence.has_written(target) && !evidence.junction_skipped(tool_key, target) {
             let own_record = existing_targets.iter().find(|row| {
                 row.skill_id == *skill_id
                     && row.tool == *tool_key
@@ -2120,7 +2404,7 @@ fn apply_add(
         match sync_engine::sync_skill_with_fallback(source, target, *mode, policy, fallback) {
             Ok(actual_mode) => {
                 evidence.wrote(skill_id, target, actual_mode);
-                record_shared_mode(
+                match record_shared_mode(
                     store,
                     &mut evidence,
                     skill_id,
@@ -2128,7 +2412,15 @@ fn apply_add(
                     target,
                     actual_mode,
                     skill.content_hash.as_deref(),
-                );
+                ) {
+                    Ok(sharing) => outcome
+                        .written
+                        .extend(sharing.into_iter().map(|tool| (skill_id.clone(), tool))),
+                    Err(e) => {
+                        failed += 1;
+                        log::warn!("apply_skills_to_tools: {e}");
+                    }
+                }
                 let now = chrono::Utc::now().timestamp_millis();
                 let target_record = SkillTargetRecord {
                     id: uuid::Uuid::new_v4().to_string(),
