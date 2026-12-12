@@ -44,6 +44,16 @@ export interface ManagedSkill {
   tags: string[];
   /** Set while the skill is pinned (sm-69q.5). */
   pin?: PinState | null;
+  /** Watched upstreams a skill whose source is gone could switch to
+   *  (sm-2eo.4). Absent when there are none. */
+  suggested_sources?: SourceSuggestion[];
+}
+
+/** A location `skills set-source` accepts, from a watched upstream. */
+export interface SourceSuggestion {
+  git_url: string;
+  subpath: string | null;
+  branch: string | null;
 }
 
 export interface SkillTarget {
@@ -392,6 +402,11 @@ export interface BatchUpdateSkillsResult {
   failed: string[];
   /** Pinned skills, skipped without trying (sm-69q.5). */
   pinned?: string[];
+  /** Skills whose copy is gone from their source repository; the local
+   *  copies are kept (sm-2eo.4). */
+  source_gone?: string[];
+  /** Skills whose repository could not be contacted (sm-2eo.4). */
+  source_unreachable?: string[];
 }
 
 export const batchUpdateSkills = (skillIds: string[]) =>
@@ -424,6 +439,10 @@ export const relinkLocalSkillSource = (
 
 export const detachLocalSkillSource = (skillId: string) =>
   invoke<ManagedSkill>("detach_local_skill_source", { skillId });
+
+/** Keep a git skill's library copy as a local skill, in place (sm-2eo.4). */
+export const keepSkillAsLocal = (skillId: string) =>
+  invoke<ManagedSkill>("keep_skill_as_local", { skillId });
 
 export interface BatchImportResult {
   imported: number;

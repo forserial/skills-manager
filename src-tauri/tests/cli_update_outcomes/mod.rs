@@ -6,6 +6,8 @@ use app_lib::core::skill_store::SkillRecord;
 use serde_json::json;
 
 const CASE_ENV: &str = "SKILLS_MANAGER_CLI_OUTCOME_CASE";
+/// The `skills` subcommand and its arguments, one per line.
+const ARGS_ENV: &str = "SKILLS_MANAGER_CLI_OUTCOME_ARGS";
 const OUTPUT_START: &str = "BEGIN CLI OUTPUT\n";
 
 thread_local! {
@@ -23,6 +25,11 @@ pub(crate) fn pin_after_precheck(store: &SkillStore, skill_id: &str) {
 }
 
 fn invoke(case: &str, target: &str, expected_status: i32) -> (String, String) {
+    invoke_skills(case, &["update", target], expected_status)
+}
+
+/// Run `skills-manager-cli --json skills <args>` against the seeded `case`.
+fn invoke_skills(case: &str, args: &[&str], expected_status: i32) -> (String, String) {
     let temp = tempdir().unwrap();
     let probe = format!(
         "{}::update_probe",
@@ -38,7 +45,7 @@ fn invoke(case: &str, target: &str, expected_status: i32) -> (String, String) {
         ])
         .env(PROBE_ENV, temp.path())
         .env(CASE_ENV, case)
-        .env("SKILLS_MANAGER_CLI_OUTCOME_TARGET", target)
+        .env(ARGS_ENV, args.join("\n"))
         .env("GIT_CONFIG_COUNT", "1")
         .env(
             "GIT_CONFIG_KEY_0",
@@ -74,6 +81,7 @@ fn reports(case: &str, target: &str, expected_status: i32) -> BTreeMap<String, V
             "error",
             "outcome",
             "skipped",
+            "update_status",
         ] {
             assert!(row.get(key).is_some(), "missing {key}: {row}");
         }
@@ -90,7 +98,8 @@ fn clean_batch_reports_each_skill_and_preserves_legacy_fields() {
         rows["website"],
         json!({
             "skill_id": "website", "name": "website", "source_type": "well-known",
-            "refreshed": false, "error": null, "outcome": "skipped", "skipped": true
+            "refreshed": false, "error": null, "outcome": "skipped", "skipped": true,
+            "update_status": "unknown"
         })
     );
     assert_eq!(rows["pinned"]["outcome"], "pinned");
@@ -179,7 +188,8 @@ fn batch_update_reports_a_pin_created_after_precheck_and_all_other_rows() {
             rows["late"],
             json!({
                 "name": "late", "skill_id": "late", "source_type": "git", "outcome": "pinned",
-                "pinned": true, "refreshed": false, "skipped": false, "error": null
+                "pinned": true, "refreshed": false, "skipped": false, "error": null,
+                "update_status": "unknown"
             })
         );
         assert_eq!(rows["website"]["outcome"], "skipped");
@@ -216,6 +226,141 @@ fn a_local_edit_is_merged_only_when_there_is_an_update() {
     let unchanged = reports("only-local", "edited", 0);
     assert_eq!(unchanged["edited"]["outcome"], "unchanged");
     assert_eq!(unchanged["edited"]["refreshed"], false);
+}
+
+/// sm-2eo.4: a named update finds the skill gone from its fetched source.
+#[test]
+fn a_named_update_reports_a_gone_source_with_a_suggestion_before_exit_three() {
+    let rows = reports("gone", "gone", 3);
+    let row = &rows["gone"];
+    assert_eq!(row["outcome"], "source_gone");
+    assert_eq!(row["update_status"], "source_gone");
+    assert_eq!(row["refreshed"], false);
+    assert_eq!(row["skipped"], false);
+    assert!(row["error"].is_null());
+    assert_eq!(
+        row["suggested_sources"],
+        json!([{"git_url": "https://example.test/fork.git", "subpath": "skills/gone", "branch": null}])
+    );
+}
+
+#[test]
+fn a_named_update_reports_an_unreachable_repository_with_its_error_before_exit_three() {
+    let rows = reports("unreachable", "offline", 3);
+    let row = &rows["offline"];
+    assert_eq!(row["outcome"], "source_unreachable");
+    assert_eq!(row["update_status"], "source_unreachable");
+    assert_eq!(row["refreshed"], false);
+    assert_eq!(row["skipped"], false);
+    assert!(row["error"].as_str().is_some_and(|error| !error.is_empty()));
+    assert!(row.get("suggested_sources").is_none());
+}
+
+/// `--all` is unattended, so it passes over both source states; a pin on a
+/// gone skill keeps both states visible (owner's decision, detail 2).
+#[test]
+fn update_all_passes_over_source_states_and_shows_a_pin_beside_a_gone_source() {
+    let rows = reports("states", "--all", 3);
+    assert_eq!(rows.len(), 3);
+    let gone = &rows["gone"];
+    assert_eq!(gone["outcome"], "source_gone");
+    assert_eq!(gone["update_status"], "source_gone");
+    assert_eq!(gone["skipped"], true);
+    assert!(gone["error"].is_null());
+    assert_eq!(gone["suggested_sources"][0]["git_url"], "https://example.test/fork.git");
+    let offline = &rows["offline"];
+    assert_eq!(offline["outcome"], "source_unreachable");
+    assert_eq!(offline["update_status"], "source_unreachable");
+    assert_eq!(offline["skipped"], true);
+    assert_eq!(offline["error"], UNREACHABLE_ERROR);
+    let pinned = &rows["pinned-gone"];
+    assert_eq!(pinned["outcome"], "pinned");
+    assert_eq!(pinned["pinned"], true);
+    assert_eq!(pinned["update_status"], "source_gone");
+}
+
+/// sm-2eo.4: `set-source --local` keeps a gone skill's copy as a local
+/// skill, in place; the library-level effects are covered in `core`.
+#[test]
+fn set_source_local_keeps_a_gone_skill_as_a_local_skill() {
+    let (stdout, _) = invoke_skills("keep-local", &["set-source", "gone", "--local", "--dry-run"], 0);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["skill_id"], "gone");
+    assert_eq!(report["previous_source_type"], "git");
+    assert_eq!(report["previous_update_status"], "source_gone");
+    assert_eq!(report["dry_run"], true);
+
+    let (stdout, _) = invoke_skills("keep-local", &["set-source", "gone", "--local"], 0);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["previous_source_ref"], "https://example.test/gone.git");
+    assert_eq!(report["dry_run"], false);
+}
+
+#[test]
+fn set_source_local_refuses_git_options_and_a_local_skill() {
+    for conflicting in [
+        &["--git-url", "https://example.test/x.git"][..],
+        &["--subpath", "skills/x"],
+        &["--branch", "main"],
+        &["--force"],
+    ] {
+        let mut args = vec!["set-source", "gone", "--local"];
+        args.extend_from_slice(conflicting);
+        let (stdout, stderr) = invoke_skills("keep-local", &args, 2);
+        assert!(stdout.is_empty(), "{conflicting:?}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stderr).unwrap()["code"],
+            "INVALID_ARGUMENT",
+            "{conflicting:?}"
+        );
+    }
+    let (_, stderr) = invoke_skills("keep-local", &["set-source", "gone"], 2);
+    assert!(stderr.contains("--git-url"), "{stderr}");
+    let (_, stderr) = invoke_skills("keep-local", &["set-source", "mine", "--local"], 1);
+    assert!(stderr.contains("only those can be kept as local skills"), "{stderr}");
+}
+
+/// sm-2eo.4, round 2 A4: a skill kept as local has no source folder to read
+/// again. `update --all`, a named update and `check` pass it over instead of
+/// failing it, so a library holding one still exits 0.
+#[test]
+fn a_skill_kept_as_local_is_passed_over_not_failed() {
+    let rows = reports("kept-local", "--all", 0);
+    assert_eq!(rows["kept"]["outcome"], "skipped");
+    assert_eq!(rows["kept"]["skipped"], true);
+    assert!(rows["kept"]["error"].is_null());
+    assert_eq!(rows["kept"]["update_status"], "local_only");
+    assert_eq!(rows["clean"]["outcome"], "unchanged");
+
+    let named = reports("kept-local", "kept", 0);
+    assert_eq!(named["kept"]["outcome"], "skipped");
+    assert!(named["kept"]["error"].as_str().unwrap().contains("no source folder"));
+
+    let (stdout, _) = invoke_skills("kept-local", &["check", "--all", "--force"], 0);
+    let rows: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    let kept = rows.iter().find(|row| row["name"] == "kept").unwrap();
+    assert_eq!(kept["skipped"], true);
+    assert_eq!(kept["update_status"], "local_only");
+}
+
+/// sm-2eo.4: `skills check --json` passes over skills already in a source
+/// state, and reports the state a check records.
+#[test]
+fn check_reports_source_states_as_recorded() {
+    let (stdout, _) = invoke_skills("check-states", &["check", "--all", "--force"], 0);
+    let rows: Vec<Value> = serde_json::from_str(&stdout).unwrap();
+    let row = |name: &str| rows.iter().find(|row| row["name"] == name).unwrap().clone();
+    let gone = row("gone");
+    assert_eq!(gone["skipped"], true);
+    assert_eq!(gone["update_status"], "source_gone");
+    let offline = row("offline");
+    assert_eq!(offline["skipped"], true);
+    assert_eq!(offline["update_status"], "source_unreachable");
+    assert_eq!(offline["last_check_error"], UNREACHABLE_ERROR);
+    let unanswered = row("unanswered");
+    assert_eq!(unanswered["skipped"], false);
+    assert_eq!(unanswered["update_status"], "source_unreachable");
+    assert!(unanswered["last_check_error"].as_str().is_some_and(|error| !error.is_empty()));
 }
 
 #[test]
@@ -260,6 +405,55 @@ fn insert_record(store: &SkillStore, name: &str, source_type: &str) {
         .unwrap();
 }
 
+/// A local skill installed from `source`, or kept as local with no source.
+fn insert_local_record(store: &SkillStore, name: &str, source: Option<&Path>) {
+    insert_record(store, name, "local");
+    let source = source.map(|path| path.to_string_lossy().into_owned());
+    store
+        .update_skill_after_reinstall(
+            name, name, None, "local", source.as_deref(), None, None, None, None, None, None, "unknown",
+        )
+        .unwrap();
+}
+
+const UNREACHABLE_ERROR: &str =
+    "fatal: unable to access 'https://example.test/private.git/': The requested URL returned error: 403";
+
+/// A git skill installed from `subpath` of `url` at `revision`.
+fn insert_git_record(store: &SkillStore, name: &str, url: &str, subpath: &str, revision: &str) {
+    insert_record(store, name, "git");
+    fs::create_dir_all(central_repo::skills_dir().join(name)).unwrap();
+    fs::write(
+        central_repo::skills_dir().join(name).join("SKILL.md"),
+        SKILL_MD.replace("NAME", name),
+    )
+    .unwrap();
+    store
+        .update_skill_source_metadata(name, Some(url), Some(subpath), None, Some(revision))
+        .unwrap();
+    store
+        .update_skill_check_state(name, Some(revision), "up_to_date", None)
+        .unwrap();
+}
+
+fn watch_fork(store: &SkillStore, name: &str) {
+    let watch = watched_upstreams::NewWatch {
+        git_url: "https://example.test/fork.git".into(),
+        subpath: Some(format!("skills/{name}")),
+        revision: Some("1111111111111111111111111111111111111111".into()),
+        ..Default::default()
+    };
+    watched_upstreams::add(store, name, watch, None).unwrap();
+}
+
+/// A local port nothing listens on.
+fn closed_port_url() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}/owner/skills.git")
+}
+
 fn seed(store: &SkillStore, root: &Path, case: &str) {
     if matches!(case, "clean" | "mixed" | "website") {
         insert_record(store, "website", "well-known");
@@ -297,7 +491,8 @@ fn seed(store: &SkillStore, root: &Path, case: &str) {
             changed.commit(&[("notes.md", "new upstream\n")]);
         }
         "mixed" => {
-            insert_record(store, "missing", "local");
+            // A local skill whose source folder has since disappeared.
+            insert_local_record(store, "missing", Some(&root.join("vanished")));
             for name in ["overwrite", "both"] {
                 let up = Upstream::new(root, name);
                 let library = install(store, &up, name);
@@ -340,6 +535,87 @@ fn seed(store: &SkillStore, root: &Path, case: &str) {
             }
             LATE_PIN.set(Some("late"));
         }
+        "gone" => {
+            let dir = root.join("up").join("monorepo");
+            fs::create_dir_all(dir.join("skills/gone")).unwrap();
+            fs::write(dir.join("skills/gone/SKILL.md"), SKILL_MD.replace("NAME", "gone")).unwrap();
+            fs::write(dir.join("README.md"), "kept\n").unwrap();
+            git_in(&dir, &["init", "-q", "-b", "main"]);
+            git_in(&dir, &["add", "-A"]);
+            git_in(&dir, &["commit", "-qm", "init"]);
+            let first = git_in(&dir, &["rev-parse", "HEAD"]);
+            let url = format!("{FAKE_HOST}monorepo");
+            insert_git_record(store, "gone", &url, "skills/gone", &first);
+            watch_fork(store, "gone");
+            git_in(&dir, &["rm", "-rq", "skills/gone"]);
+            git_in(&dir, &["commit", "-qm", "retire gone"]);
+        }
+        "unreachable" => {
+            let url = closed_port_url();
+            insert_git_record(store, "offline", &url, "skills/offline", "1111111111111111111111111111111111111111");
+        }
+        "states" => {
+            let url = closed_port_url();
+            let revision = "1111111111111111111111111111111111111111";
+            for name in ["gone", "offline", "pinned-gone"] {
+                insert_git_record(store, name, &url, &format!("skills/{name}"), revision);
+            }
+            for name in ["gone", "pinned-gone"] {
+                store
+                    .update_skill_check_state(name, Some(revision), "source_gone", None)
+                    .unwrap();
+            }
+            store
+                .update_skill_check_state(
+                    "offline",
+                    Some(revision),
+                    "source_unreachable",
+                    Some(UNREACHABLE_ERROR),
+                )
+                .unwrap();
+            watch_fork(store, "gone");
+            pinning::pin(store, "pinned-gone", None).unwrap();
+        }
+        "keep-local" => {
+            let revision = "1111111111111111111111111111111111111111";
+            insert_git_record(store, "gone", "https://example.test/gone.git", "skills/gone", revision);
+            store
+                .update_skill_check_state("gone", Some(revision), "source_gone", None)
+                .unwrap();
+            pinning::pin(store, "gone", None).unwrap();
+            let folder = root.join("mine-source");
+            fs::create_dir_all(&folder).unwrap();
+            insert_local_record(store, "mine", Some(&folder));
+            fs::create_dir_all(central_repo::skills_dir().join("mine")).unwrap();
+        }
+        "kept-local" => {
+            install(store, &Upstream::new(root, "clean"), "clean");
+            let revision = "1111111111111111111111111111111111111111";
+            insert_git_record(store, "kept", "https://example.test/kept.git", "skills/kept", revision);
+            store
+                .update_skill_check_state("kept", Some(revision), "source_gone", None)
+                .unwrap();
+            // What `skills set-source kept --local` does.
+            cmd::keep_skill_as_local_internal(store, "kept", false).unwrap();
+        }
+        "check-states" => {
+            let url = closed_port_url();
+            let revision = "1111111111111111111111111111111111111111";
+            for name in ["gone", "offline", "unanswered"] {
+                insert_git_record(store, name, &url, &format!("skills/{name}"), revision);
+            }
+            store
+                .update_skill_check_state("gone", Some(revision), "source_gone", None)
+                .unwrap();
+            store
+                .update_skill_check_state(
+                    "offline",
+                    Some(revision),
+                    "source_unreachable",
+                    Some(UNREACHABLE_ERROR),
+                )
+                .unwrap();
+        }
         "website" | "pinned" | "empty" => {}
         _ => panic!("unknown case {case}"),
     }
@@ -355,16 +631,18 @@ fn update_probe() {
     fs::create_dir_all(&skills).unwrap();
     let store = SkillStore::new(&root.join("fixture.db")).unwrap();
     seed(&store, &root, &std::env::var(CASE_ENV).unwrap());
-    let target = std::env::var("SKILLS_MANAGER_CLI_OUTCOME_TARGET").unwrap();
-    let parsed = Cli::try_parse_from([
-        "skills-manager-cli",
-        "--skills-root",
-        skills.to_str().unwrap(),
-        "--json",
-        "skills",
-        "update",
-        &target,
-    ]);
+    let args = std::env::var(ARGS_ENV).unwrap();
+    let parsed = Cli::try_parse_from(
+        [
+            "skills-manager-cli",
+            "--skills-root",
+            skills.to_str().unwrap(),
+            "--json",
+            "skills",
+        ]
+        .into_iter()
+        .chain(args.split('\n')),
+    );
     print!("{OUTPUT_START}");
     finish_cli(parsed, true, |cli| {
         assert_eq!(cli.skills_root.as_ref(), Some(&skills));

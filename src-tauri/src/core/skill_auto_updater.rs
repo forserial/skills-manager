@@ -150,6 +150,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
         .get_all_skills()
         .map_err(|err| format!("get_all_skills failed: {err}"))?
         .into_iter()
+        .filter(|skill| !crate::core::source_state::skipped_by_rounds(skill)) // sm-2eo.4
         .map(|s| s.id)
         .collect();
 
@@ -161,6 +162,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
     let (mut checked, mut available, mut updated, mut held_back, mut failed) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut pinned = 0usize; // sm-69q.5
+    let mut source_states = SourceStateCounts::default(); // sm-2eo.4
     for skill_id in ids {
         // Yield the lock to any waiting user-initiated operation before taking
         // it again for the next skill (see FOREGROUND_YIELD).
@@ -186,13 +188,22 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
             match check_skill_update_internal_with_remote(store, &skill_id, true, prefetched) {
                 Ok(dto) => dto.update_status,
                 Err(err) => {
-                    failed += 1;
-                    log::warn!("skill auto-updater: check failed for {skill_id}: {err}");
-                    continue;
+                    // A check that could not reach the repository has an
+                    // answer: it recorded the state.
+                    let status = stored_status(store, &skill_id);
+                    if !crate::core::source_state::is_source_state(&status) {
+                        failed += 1;
+                        log::warn!("skill auto-updater: check failed for {skill_id}: {err}");
+                        continue;
+                    }
+                    status
                 }
             }
         };
 
+        if source_states.count(&status) {
+            continue;
+        }
         if status != "update_available" {
             continue;
         }
@@ -213,7 +224,12 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
                     );
                     crate::core::baseline::log_held_overwrites(&skill_id, &result); // sm-69q.4
                 }
-                Ok(_) => updated += 1,
+                Ok(result) => {
+                    // Finding the source gone or unreachable updates nothing.
+                    if !source_states.count(&result.skill.update_status) {
+                        updated += 1;
+                    }
+                }
                 Err(err) => {
                     failed += 1;
                     log::warn!(
@@ -226,10 +242,40 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
     }
     // sm-69q.13: watched upstreams too, within the TTL; logs its own summary.
     crate::core::watched_upstreams::batch::check_library(store, false, proxy.as_deref());
+    let SourceStateCounts { source_gone, source_unreachable } = source_states;
     log::info!(
-        "skill auto-updater: round done — checked={checked} available={available} updated={updated} held_back={held_back} pinned={pinned} failed={failed}"
+        "skill auto-updater: round done — checked={checked} available={available} updated={updated} held_back={held_back} pinned={pinned} source_gone={source_gone} source_unreachable={source_unreachable} failed={failed}"
     );
-    Ok(RoundCounts { updated, pinned, held_back })
+    Ok(RoundCounts { updated, pinned, held_back, source_gone, source_unreachable })
+}
+
+fn stored_status(store: &SkillStore, skill_id: &str) -> String {
+    store
+        .get_skill_by_id(skill_id)
+        .ok()
+        .flatten()
+        .map(|skill| skill.update_status)
+        .unwrap_or_default()
+}
+
+/// Skills a round found in a source state (sm-2eo.4). Rounds pass over
+/// skills already in one, so each counts a skill that entered it this round.
+#[derive(Debug, Default, Clone, Copy)]
+struct SourceStateCounts {
+    source_gone: usize,
+    source_unreachable: usize,
+}
+
+impl SourceStateCounts {
+    /// Count `update_status` if it is a source state; `true` when it was.
+    fn count(&mut self, update_status: &str) -> bool {
+        match update_status {
+            crate::core::source_state::SOURCE_GONE => self.source_gone += 1,
+            crate::core::source_state::SOURCE_UNREACHABLE => self.source_unreachable += 1,
+            _ => return false,
+        }
+        true
+    }
 }
 
 /// What a round did, for tests (sm-69q.5). The log line has the rest.
@@ -239,11 +285,61 @@ pub(crate) struct RoundCounts {
     pub pinned: usize,
     /// Held for approval: removals or overwrites (sm-69q.4).
     pub held_back: usize,
+    /// Found this round with their source gone or unreachable (sm-2eo.4).
+    pub source_gone: usize,
+    pub source_unreachable: usize,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From upstream 2962ed0. A round reads pins, fork files and the repo lock
+    /// under the base folder, so this fork's version runs in a temporary one.
+    #[test]
+    fn background_round_leaves_terminal_sources_untouched() {
+        use crate::core::central_repo;
+        use crate::core::skill_store::SkillRecord;
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(tmp.path().join("config.json")));
+        central_repo::set_test_base_dir_override(Some(tmp.path().join("base")));
+        let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "gone".into(),
+                name: "gone".into(),
+                description: None,
+                source_type: "git".into(),
+                source_ref: Some("file:///missing".into()),
+                source_ref_resolved: None,
+                source_subpath: Some("skills/gone".into()),
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: tmp.path().join("gone").display().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".into(),
+                update_status: "source_gone".into(),
+                last_checked_at: Some(1),
+                last_check_error: None,
+            })
+            .unwrap();
+        store.set_setting(SETTING_APPLY, "on").unwrap();
+        let rounds = (run_round_blocking(&store), run_round_blocking(&store));
+        let stored = store.get_skill_by_id("gone").unwrap().unwrap();
+        central_repo::set_test_base_dir_override(None);
+        central_repo::set_test_config_path_override(None);
+        central_repo::set_test_home_dir_override(None);
+        rounds.0.unwrap();
+        rounds.1.unwrap();
+        assert_eq!(stored.update_status, "source_gone");
+        assert_eq!(stored.last_checked_at, Some(1));
+    }
 
     #[test]
     fn parse_interval_known_values() {

@@ -248,11 +248,6 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(inferred_name);
         let previous = existing_by_id.get(&meta.skill_id);
-        let source_ref = if matches!(meta.source.source_type.as_str(), "import" | "local") {
-            previous.and_then(|s| s.source_ref.clone())
-        } else {
-            meta.source.ref_.clone()
-        };
         let central_path = skill_dir.to_string_lossy().to_string();
 
         let cached = previous
@@ -270,29 +265,31 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
             _ => now,
         };
 
-        let record = SkillRecord {
-            id: meta.skill_id.clone(),
-            name,
-            description: parsed.description,
-            source_type: meta.source.source_type.clone(),
-            source_ref,
-            source_ref_resolved: previous.and_then(|s| s.source_ref_resolved.clone()),
-            source_subpath: meta.source.subpath.clone(),
-            source_branch: meta.source.branch.clone(),
-            source_revision: previous.and_then(|s| s.source_revision.clone()),
-            remote_revision: previous.and_then(|s| s.remote_revision.clone()),
-            central_path,
-            content_hash: new_hash,
-            enabled: meta.enabled,
-            created_at: previous.map(|s| s.created_at).unwrap_or(now),
-            updated_at,
-            status: "ok".to_string(),
-            update_status: previous
-                .map(|s| s.update_status.clone())
-                .unwrap_or_else(|| "unknown".to_string()),
-            last_checked_at: previous.and_then(|s| s.last_checked_at),
-            last_check_error: previous.and_then(|s| s.last_check_error.clone()),
-        };
+        let record = with_device_source(
+            SkillRecord {
+                id: meta.skill_id.clone(),
+                name,
+                description: parsed.description,
+                source_type: meta.source.source_type.clone(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: meta.source.subpath.clone(),
+                source_branch: meta.source.branch.clone(),
+                source_revision: None,
+                remote_revision: None,
+                central_path,
+                content_hash: new_hash,
+                enabled: meta.enabled,
+                created_at: previous.map(|s| s.created_at).unwrap_or(now),
+                updated_at,
+                status: "ok".to_string(),
+                update_status: "unknown".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            },
+            &meta,
+            previous,
+        );
         let stamp = hashed.stamp.map(|stamp| (stamp, hashed.hash));
         rows.push((meta.skill_id, Some((record, meta.tags, stamp))));
     }
@@ -347,6 +344,24 @@ pub(crate) fn ensure_skill_metadata_unlocked(store: &SkillStore, skill_id: &str)
         .ok_or_else(|| anyhow!("skill not found: {skill_id}"))?;
     let tags = store.get_tags_map()?.remove(skill_id).unwrap_or_default();
     write_skill_file(&skill, &tags)
+}
+
+/// The source type the synced record of `skill_id` declares: what the next
+/// reindex gives the skill. `None` when there is no metadata to reindex, or
+/// no record of the skill in it.
+pub(crate) fn recorded_source_type(skill_id: &str) -> Result<Option<String>> {
+    if !metadata_exists() {
+        return Ok(None);
+    }
+    let path = metadata_dir().join("skills").join(format!("{skill_id}.json"));
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let meta: SkillMetaFile =
+        serde_json::from_slice(&bytes).with_context(|| format!("{} is not a skill record", path.display()))?;
+    Ok(Some(meta.source.source_type))
 }
 
 pub fn cleanup_temporary_files() -> Result<()> {
@@ -504,6 +519,41 @@ fn remove_stale_json_files(dir: &Path, expected_stems: &HashSet<String>) -> Resu
         }
     }
     Ok(())
+}
+
+/// `record`, as `meta` describes it, with the source facts only this device
+/// knows: a local skill's source folder, the resolved URL, the revisions, the
+/// update status and the last check. They carry over from `previous`, this
+/// device's row before the reindex, only while the skill keeps its source
+/// type. A skill made local on another device (sm-2eo.4) must not take back
+/// the URL it left; it is `local_only`, as keeping a skill as local leaves it.
+pub(crate) fn with_device_source(
+    record: SkillRecord,
+    meta: &SkillMetaFile,
+    previous: Option<&SkillRecord>,
+) -> SkillRecord {
+    let kept = previous.filter(|previous| previous.source_type == meta.source.source_type);
+    let is_local = matches!(meta.source.source_type.as_str(), "import" | "local");
+    let update_status = match (kept, previous) {
+        (Some(kept), _) => kept.update_status.clone(),
+        (None, Some(_)) if is_local => "local_only".to_string(),
+        (None, Some(_)) => "unknown".to_string(),
+        (None, None) => record.update_status.clone(),
+    };
+    SkillRecord {
+        source_ref: if is_local {
+            kept.and_then(|s| s.source_ref.clone())
+        } else {
+            meta.source.ref_.clone()
+        },
+        source_ref_resolved: kept.and_then(|s| s.source_ref_resolved.clone()),
+        source_revision: kept.and_then(|s| s.source_revision.clone()),
+        remote_revision: kept.and_then(|s| s.remote_revision.clone()),
+        update_status,
+        last_checked_at: kept.and_then(|s| s.last_checked_at),
+        last_check_error: kept.and_then(|s| s.last_check_error.clone()),
+        ..record
+    }
 }
 
 fn write_skill_file(skill: &SkillRecord, tags: &[String]) -> Result<()> {

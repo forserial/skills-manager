@@ -114,6 +114,51 @@ pub fn dir_for(skill_id: &str) -> Result<PathBuf> {
     Ok(root().join(skill_id))
 }
 
+/// Name prefix of a record set aside for dropping.
+const DROPPING: &str = ".dropping-";
+
+/// Where dropping the record of `skill_id` sets it aside until the state
+/// that drops it is saved (sm-2eo.4). The name is fixed, so a start after a
+/// hard stop can find it; see `source_state::recover_at_startup`.
+pub fn dropping_dir_for(skill_id: &str) -> Result<PathBuf> {
+    dir_for(skill_id)?;
+    Ok(root().join(format!("{DROPPING}{skill_id}")))
+}
+
+/// The skills whose record a drop set aside and left there.
+pub fn dropped_ids() -> Vec<String> {
+    ids_named(DROPPING)
+}
+
+/// Name prefix of the note that keeping a skill as local is under way.
+const KEEPING_LOCAL: &str = ".keeping-local-";
+
+/// The note that keeping `skill_id` as local started (sm-2eo.4): written
+/// before the database saves the skill as local, removed once the synced
+/// metadata says so too. Beside the records because it is as device-local
+/// as they are, and its name is no skill id, so the sweep passes it over.
+pub fn keeping_local_marker_for(skill_id: &str) -> Result<PathBuf> {
+    dir_for(skill_id)?;
+    Ok(root().join(format!("{KEEPING_LOCAL}{skill_id}")))
+}
+
+/// The skills whose keep-local note a hard stop left.
+pub fn keeping_local_ids() -> Vec<String> {
+    ids_named(KEEPING_LOCAL)
+}
+
+/// The skill ids named by entries `<prefix><skill_id>` of the records folder.
+fn ids_named(prefix: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root()) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.strip_prefix(prefix).map(str::to_string))
+        .filter(|skill_id| dir_for(skill_id).is_ok())
+        .collect()
+}
+
 fn key_for(path: &str) -> String {
     hex::encode(&Sha256::digest(path.as_bytes())[..8])
 }
@@ -153,6 +198,18 @@ pub fn load(skill_id: &str) -> Result<Option<PendingMerge>> {
         );
     }
     Ok(Some(record))
+}
+
+/// The record exactly as it is on disk, as a digest, or `None` when there is
+/// none. Whatever writes the record changes it: another attempt holding a
+/// newer merge, or a choice made meanwhile.
+pub fn fingerprint(skill_id: &str) -> Result<Option<String>> {
+    let path = dir_for(skill_id)?.join("merge.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(hex::encode(Sha256::digest(&bytes)))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
 }
 
 /// Remove the record and everything it holds. `true` when there was one.

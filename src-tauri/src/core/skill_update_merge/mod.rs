@@ -393,20 +393,6 @@ fn base_content(
     }
 }
 
-/// After an update that merged: one audit entry, and a pending merge that
-/// was applied is done with.
-pub fn after_update(store: &SkillStore, skill: &SkillRecord, report: &MergeReport, applied: bool) {
-    if applied {
-        if let Err(err) = pending::remove(&skill.id) {
-            log::warn!(
-                "could not remove the applied pending merge of {}: {err:#}",
-                skill.id
-            );
-        }
-    }
-    log_merge(store, skill, report, applied);
-}
-
 /// One audit entry per merge, applied or held.
 pub fn log_merge(store: &SkillStore, skill: &SkillRecord, report: &MergeReport, applied: bool) {
     let short = &report.target_revision[..report.target_revision.len().min(12)];
@@ -456,8 +442,18 @@ pub struct MergeStatus {
     pub unresolved: Vec<String>,
 }
 
+/// The held merge of `skill`. Only an update of a git or skills.sh skill
+/// holds one, so a record beside any other skill is not its merge: one a
+/// keep-local stopped by a hard stop left behind, say (sm-2eo.4).
+fn held_record(skill: &SkillRecord) -> Result<Option<PendingMerge>> {
+    if !matches!(skill.source_type.as_str(), "git" | "skillssh") {
+        return Ok(None);
+    }
+    pending::load(&skill.id)
+}
+
 pub fn status(skill: &SkillRecord) -> Result<MergeStatus> {
-    let record = pending::load(&skill.id)?;
+    let record = held_record(skill)?;
     let current = baseline::load(&skill.id).ok().flatten().map(|b| b.revision);
     let mut status = MergeStatus {
         skill_id: skill.id.clone(),
@@ -532,7 +528,7 @@ pub fn abort(skill: &SkillRecord) -> Result<AbortReport> {
 /// `skills merge apply` refuses without a pending merge: there is nothing
 /// to apply, and a plain update is `skills update`.
 pub fn require_pending(skill: &SkillRecord) -> Result<PendingMerge> {
-    pending::load(&skill.id)?.with_context(|| {
+    held_record(skill)?.with_context(|| {
         format!(
             "no pending merge for {}: `skills update {}` merges and reports conflicts",
             skill.name, skill.name

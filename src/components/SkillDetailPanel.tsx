@@ -30,6 +30,7 @@ import { SkillEvaluationSection } from "./SkillEvaluationSection";
 import { SkillBorrowedFromSection } from "./SkillBorrowedFromSection";
 import { SkillLocalChangesSection } from "./SkillLocalChangesSection";
 import { SkillPinSection } from "./SkillPinSection";
+import { SkillSourceStateNotice } from "./SkillSourceStateNotice";
 import { SkillUpstreamCommits } from "./SkillUpstreamCommits";
 import { SyncDots } from "./SyncDots";
 
@@ -341,6 +342,8 @@ function SkillDetailPanelContent({
           onChanged={onProjectsChanged}
         />
       )}
+
+      <SkillSourceStateNotice skill={skill} />
 
       <SkillEvaluationSection skill={skill} />
 

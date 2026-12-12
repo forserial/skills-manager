@@ -24,6 +24,7 @@ mod backup_status;
 mod orphans_cli;
 use orphans_cli::{run_orphans, OrphansArgs};
 use app_lib::core::pinning;
+use app_lib::core::source_state; // sm-2eo.4
 use app_lib::core::update_outcome::UpdateOutcome;
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
@@ -235,13 +236,14 @@ enum SkillsCommand {
         new_name: String,
     },
     /// Re-point an installed skill at a git source in place, keeping its id,
-    /// tags, preset membership and deployments.
+    /// tags, preset membership and deployments. With --local, keep its library
+    /// copy as a local skill instead.
     SetSource {
         /// Skill ref (id / name / dir basename / central path)
         reference: String,
         /// Git URL or owner/repo, optionally a GitHub tree URL encoding branch and subpath
-        #[arg(long = "git-url")]
-        git_url: String,
+        #[arg(long = "git-url", required_unless_present = "local")]
+        git_url: Option<String>,
         /// Subpath inside the repo. Pass "" if the skill is at the repo root.
         /// Overrides a subpath encoded in the URL.
         #[arg(long)]
@@ -253,6 +255,11 @@ enum SkillsCommand {
         /// Without this, a content difference is refused.
         #[arg(long)]
         force: bool,
+        /// Keep the library copy as a local skill: forget the git source, its
+        /// revisions, baseline, pin and any held merge. Files, deployments,
+        /// presets, tags, notes and watched upstreams stay.
+        #[arg(long, conflicts_with_all = ["git_url", "subpath", "branch", "force"])]
+        local: bool,
         /// Resolve and compare without writing anything.
         #[arg(long)]
         dry_run: bool,
@@ -887,9 +894,18 @@ struct UpdateReport {
     source_type: String,
     outcome: UpdateOutcome,
     refreshed: bool,
+    /// For `source_unreachable`, what the repository answered (sm-2eo.4).
     error: Option<String>,
-    /// `--all` passes over an unrefreshable source such as a website snapshot.
+    /// `--all` passes over an unrefreshable source such as a website snapshot,
+    /// and over a skill in a source state (sm-2eo.4).
     skipped: bool,
+    /// The skill's `update_status` once the attempt is over, so a pinned
+    /// skill whose source is gone shows both (sm-2eo.4).
+    update_status: String,
+    /// For a skill whose source is gone, the watched upstreams it could be
+    /// pointed at with `skills set-source` (sm-2eo.4).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    suggested_sources: Vec<app_lib::core::source_state::SourceSuggestion>,
     /// Present when the update was held back because it would have removed
     /// these paths (#256). Nothing changed, and the CLI offers no way to
     /// accept: approving means seeing the list, which needs a person, so it
@@ -1280,7 +1296,7 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
                 source.as_deref(),
             )?
             .into_iter()
-            .filter(|skill| !pinned || pinning::holds(&skill.id))
+            .filter(|skill| !pinned || pinning::holds_for(&skill.id, &skill.source_type))
             .collect();
             print_json(&list_with_local_changes(store, summaries, modified)?, json)
         }
@@ -1416,9 +1432,19 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             subpath,
             branch,
             force,
+            local,
             dry_run,
         } => {
             let skill = resolve_skill(store, &reference)?;
+            if local {
+                let report = cmd::keep_skill_as_local_internal(store, &skill.id, dry_run)
+                    .map_err(map_app_err)?;
+                print_json(&report, json);
+                return Ok(());
+            }
+            let Some(git_url) = git_url else {
+                bail!("pass --git-url, or --local to keep the skill as a local skill");
+            };
             let report = cmd::set_git_source_internal(
                 store,
                 &skill.id,
@@ -1722,7 +1748,11 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
         skill_file: skill_file.to_string_lossy().to_string(),
         files: collect_files(&skill_dir)?,
         markdown,
-        baseline: app_lib::core::baseline::summary_for(&skill.id),
+        // As in `skill_status`: a baseline left beside a skill with no git
+        // source is not its own (sm-2eo.4).
+        baseline: matches!(skill.source_type.as_str(), "git" | "skillssh")
+            .then(|| app_lib::core::baseline::summary_for(&skill.id))
+            .flatten(),
     })
 }
 
@@ -1765,9 +1795,13 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
     Ok(SkillStatusReport {
         skill: summary,
         agents,
-        baseline: app_lib::core::baseline::summary_for(&skill.id),
+        // Only a git or skills.sh skill has a baseline or a pin; a file left
+        // beside any other skill is not its own (sm-2eo.4).
+        baseline: matches!(skill.source_type.as_str(), "git" | "skillssh")
+            .then(|| app_lib::core::baseline::summary_for(&skill.id))
+            .flatten(),
         local_changes: local_changes_report(store, &skill),
-        pin: pinning::active(&skill.id),
+        pin: pinning::active_for(&skill.id, &skill.source_type),
     })
 }
 
@@ -2488,10 +2522,35 @@ impl UpdateReport {
             refreshed: false,
             error: None,
             skipped: outcome == UpdateOutcome::Skipped,
+            update_status: skill.update_status.clone(),
+            suggested_sources: Vec::new(),
             held_back_removals: Vec::new(),
             pinned: false,
             overwrites: HeldOverwrites::default(),
         }
+    }
+
+    /// `--all` passes over a skill in a source state: only the owner's own
+    /// act ends one (sm-2eo.4).
+    fn passed_over(skill: &app_lib::core::skill_store::SkillRecord, state: UpdateOutcome) -> Self {
+        Self {
+            skipped: true,
+            error: skill.last_check_error.clone(),
+            ..Self::new(skill, state)
+        }
+    }
+
+    /// Completes the report from the skill as the attempt left it.
+    fn with_source_state(mut self, store: &SkillStore) -> Self {
+        let Ok(Some(skill)) = store.get_skill_by_id(&self.skill_id) else {
+            return self;
+        };
+        if self.outcome == UpdateOutcome::SourceUnreachable && self.error.is_none() {
+            self.error = skill.last_check_error.clone();
+        }
+        self.suggested_sources = app_lib::core::source_state::switch_suggestions(&skill);
+        self.update_status = skill.update_status;
+        self
     }
 }
 
@@ -2867,9 +2926,24 @@ fn run_update(
     for skill in targets {
         if all || matches!(skill.source_type.as_str(), "git" | "skillssh") {
             if let Err(refusal) = pinning::refuse_update_if_pinned(&skill) {
-                reports.push(UpdateReport::pinned(&skill, (!all).then_some(refusal.message)));
+                let report = UpdateReport::pinned(&skill, (!all).then_some(refusal.message));
+                reports.push(report.with_source_state(store));
                 continue;
             }
+        }
+        if let Some(state) = UpdateOutcome::from_source_state(&skill.update_status).filter(|_| all) {
+            reports.push(UpdateReport::passed_over(&skill, state).with_source_state(store));
+            continue;
+        }
+        // A local skill with no source folder (kept as local, sm-2eo.4) has
+        // nothing to refresh it from: skipped, not failed.
+        if source_state::has_no_source(&skill) {
+            let reason = format!("{} is a local skill with no source folder; there is nothing to update it from", skill.name);
+            reports.push(UpdateReport {
+                error: (!all).then_some(reason),
+                ..UpdateReport::new(&skill, UpdateOutcome::Skipped)
+            });
+            continue;
         }
 
         let result = match skill.source_type.as_str() {
@@ -2896,7 +2970,7 @@ fn run_update(
                 "source type '{other}' cannot be refreshed"
             ))),
         };
-        reports.push(match result {
+        let report = match result {
             Ok(report) => report,
             Err(err) if err.kind == app_lib::core::error::ErrorKind::SkillPinned => {
                 UpdateReport::pinned(&skill, (!all).then_some(err.message))
@@ -2905,7 +2979,8 @@ fn run_update(
                 error: Some(err.message),
                 ..UpdateReport::new(&skill, UpdateOutcome::Failed)
             },
-        });
+        };
+        reports.push(report.with_source_state(store));
     }
     Ok(reports)
 }
@@ -2929,11 +3004,14 @@ fn run_check(
 
     for skill in targets {
         // Local and import skills are compared with their source folder, as the
-        // app does (#590). Website snapshots have nothing to compare against.
-        if !matches!(
+        // app does (#590). Website snapshots and local skills with no source
+        // folder have nothing to compare against, and checks leave a source
+        // state alone (sm-2eo.4).
+        let checkable = matches!(
             skill.source_type.as_str(),
             "git" | "skillssh" | "local" | "import"
-        ) {
+        ) && !source_state::has_no_source(&skill);
+        if !checkable || source_state::is_source_state(&skill.update_status) {
             reports.push(CheckReport {
                 skill_id: skill.id.clone(),
                 name: skill.name.clone(),
@@ -2965,7 +3043,7 @@ fn run_check(
                     skill_id: skill.id.clone(),
                     name: skill.name.clone(),
                     source_type: skill.source_type.clone(),
-                    update_status: "error".to_string(),
+                    update_status: failed_check_status(store, &skill.id),
                     last_check_error: Some(e.message.clone()),
                     skipped: false,
                     pinned: false,
@@ -2978,10 +3056,22 @@ fn run_check(
     // Watched upstreams are checked for every skill, whatever its source type.
     for report in &mut reports {
         report.watched = watched_check(&report.skill_id, proxy_url.as_deref());
-        report.pinned = pinning::holds(&report.skill_id); // sm-69q.5
+        report.pinned = pinning::holds_for(&report.skill_id, &report.source_type); // sm-69q.5
     }
 
     Ok(reports)
+}
+
+/// The status a failed check leaves: `source_unreachable` when it could not
+/// reach the repository and recorded that, otherwise `error`.
+fn failed_check_status(store: &SkillStore, skill_id: &str) -> String {
+    store
+        .get_skill_by_id(skill_id)
+        .ok()
+        .flatten()
+        .map(|skill| skill.update_status)
+        .filter(|status| source_state::is_source_state(status))
+        .unwrap_or_else(|| "error".to_string())
 }
 
 fn select_skill_ids(
@@ -5588,6 +5678,84 @@ name: held
         assert!(message.contains("skills unpin held"), "{message}");
     }
 
+    const KEPT_LOCAL_PROBE_ENV: &str = "SKILLS_MANAGER_CLI_KEPT_LOCAL_PROBE";
+
+    /// sm-2eo.4: `skills show` and `skills status` report a baseline only for
+    /// a git or skills.sh skill. A keep-local stopped before removing the
+    /// baseline leaves one beside a local skill until the next start. Run in
+    /// a child test process, as above.
+    #[test]
+    fn show_and_status_report_no_baseline_left_beside_a_local_skill() {
+        let root = tempdir().unwrap();
+        let name = concat!(module_path!(), "::kept_local_probe").split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(KEPT_LOCAL_PROBE_ENV, root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by show_and_status_report_no_baseline_left_beside_a_local_skill in a child process"]
+    fn kept_local_probe() {
+        let Some(root) = std::env::var_os(KEPT_LOCAL_PROBE_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let base = root.join("base");
+        let skills = root.join("skills");
+        central_repo::set_runtime_base_dir_override(Some(base.clone()));
+        central_repo::set_runtime_skills_dir_override(Some(skills.clone()));
+        fs::create_dir_all(&base).unwrap();
+        let dir = skills.join("kept");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "---\nname: kept\n---\n").unwrap();
+        let store = SkillStore::new(&base.join("skills.db")).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "kept-id".to_string(),
+                name: "kept".to_string(),
+                description: None,
+                source_type: "git".to_string(),
+                source_ref: Some("https://kept-cli-test.invalid/r.git".to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: Some("1".repeat(40)),
+                remote_revision: Some("1".repeat(40)),
+                central_path: dir.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "up_to_date".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        let origin = app_lib::core::baseline::Origin::Install;
+        app_lib::core::baseline::record("kept-id", &"1".repeat(40), origin, &dir).unwrap();
+        assert!(show_skill(&store, "kept").unwrap().baseline.is_some());
+        assert!(skill_status(&store, "kept").unwrap().baseline.is_some());
+
+        // What a keep-local stopped after its save leaves: a local skill, and
+        // the baseline it no longer has a source for.
+        store
+            .update_skill_after_reinstall(
+                "kept-id", "kept", None, "local", None, None, None, None, None, None, None, "local_only",
+            )
+            .unwrap();
+        assert!(app_lib::core::baseline::load("kept-id").unwrap().is_some());
+        assert!(show_skill(&store, "kept").unwrap().baseline.is_none());
+        assert!(skill_status(&store, "kept").unwrap().baseline.is_none());
+    }
+
     // sm-69q.4: the update path itself is tested end to end in
     // core::baseline::overwrites; this pins the CLI's JSON shape.
     #[test]
@@ -5600,6 +5768,8 @@ name: held
             skipped: false,
             refreshed: false,
             error: None,
+            update_status: "up_to_date".to_string(),
+            suggested_sources: Vec::new(),
             held_back_removals: Vec::new(),
             pinned: false,
             overwrites,
@@ -5634,6 +5804,8 @@ name: held
             skipped: false,
             refreshed: outcome == UpdateOutcome::Merged,
             error: None,
+            update_status: "up_to_date".to_string(),
+            suggested_sources: Vec::new(),
             held_back_removals: Vec::new(),
             pinned: false,
             overwrites,

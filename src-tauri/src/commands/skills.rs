@@ -19,7 +19,7 @@ use crate::core::{
     skill_metadata::{self, is_valid_skill_dir},
     skill_store::{SkillRecord, SkillStore, SkillTargetRecord},
     skillssh_api::{self, validate_install_id},
-    sync_engine, sync_metadata,
+    source_state, sync_engine, sync_metadata,
     timing::should_log_first_or_slow,
     well_known,
 };
@@ -91,6 +91,11 @@ pub struct PendingRemoval {
 pub const LIBRARY_LOCATION: &str = "library";
 
 enum UpdateOutcome {
+    /// The fetched tree no longer has the skill (sm-2eo.4); nothing changed.
+    SourceGone,
+    /// The skill was removed, re-pointed, made local or updated again while
+    /// its source was read, so nothing was recorded for it (sm-2eo.4).
+    Superseded(AppError),
     Applied {
         content_changed: bool,
     },
@@ -226,6 +231,11 @@ pub struct BatchUpdateSkillsResult {
     pub held_back: Vec<String>,
     /// Pinned skills, skipped without trying (sm-69q.5).
     pub pinned: Vec<String>,
+    /// Skills whose copy is gone from their source repository; the local
+    /// copies are kept (sm-2eo.4).
+    pub source_gone: Vec<String>,
+    /// Skills whose repository could not be contacted (sm-2eo.4).
+    pub source_unreachable: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -267,6 +277,10 @@ pub struct ManagedSkillDto {
     pub tags: Vec<String>,
     /// Set while the skill is pinned (sm-69q.5).
     pub pin: Option<crate::core::pinning::PinState>,
+    /// Watched upstreams a skill whose source is gone could switch to
+    /// (sm-2eo.4).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggested_sources: Vec<source_state::SourceSuggestion>,
 }
 
 #[derive(Debug, Serialize)]
@@ -920,6 +934,16 @@ fn log_update_outcome(
 ) {
     let mut draft = AuditDraft::new("update").detail(source_label);
     match outcome {
+        Ok(result) if source_state::is_source_state(&result.skill.update_status) => {
+            let skill = &result.skill;
+            draft = draft
+                .skill(skill.id.clone(), skill.name.clone())
+                .detail(format!("{source_label}; {}", skill.update_status));
+            draft = match &skill.last_check_error {
+                Some(error) => draft.fail(error.clone()),
+                None => draft.ok(),
+            };
+        }
         Ok(result) if !result.pending_removals.is_empty() => {
             // Held back, not applied. Recording it as a successful "unchanged"
             // would make the audit trail disagree with what actually happened.
@@ -1921,75 +1945,93 @@ pub async fn batch_update_skills(
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<BatchUpdateSkillsResult, AppError> {
     let store = store.inner().clone();
-    let proxy_url = store.proxy_url();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut refreshed = 0usize;
-        let mut unchanged = 0usize;
-        let mut failed = Vec::new();
-        let mut held_back = Vec::new();
-        let mut pinned = Vec::new();
+    tauri::async_runtime::spawn_blocking(move || batch_update_skills_internal(&store, skill_ids)).await?
+}
 
-        for skill_id in skill_ids {
-            let skill = match store.get_skill_by_id(&skill_id).map_err(AppError::db)? {
-                Some(skill) => skill,
-                None => {
-                    failed.push(format!("{skill_id}: Skill not found"));
-                    continue;
-                }
-            };
-            if crate::core::pinning::holds(&skill_id) {
-                pinned.push(skill.name.clone()); // sm-69q.5: skipped, not failed
+/// Update or refresh each of `skill_ids` unattended, as the app's batch
+/// actions do, and say what became of each.
+pub fn batch_update_skills_internal(
+    store: &SkillStore,
+    skill_ids: Vec<String>,
+) -> Result<BatchUpdateSkillsResult, AppError> {
+    let proxy_url = store.proxy_url();
+    let mut refreshed = 0usize;
+    let mut unchanged = 0usize;
+    let mut failed = Vec::new();
+    let mut held_back = Vec::new();
+    let mut pinned = Vec::new();
+    let mut source_gone = Vec::new();
+    let mut source_unreachable = Vec::new();
+
+    for skill_id in skill_ids {
+        let skill = match store.get_skill_by_id(&skill_id).map_err(AppError::db)? {
+            Some(skill) => skill,
+            None => {
+                failed.push(format!("{skill_id}: Skill not found"));
                 continue;
             }
-
-            match skill.source_type.as_str() {
-                "git" | "skillssh" => {
-                    let outcome =
-                        update_git_skill_internal(&store, &skill_id, proxy_url.as_deref(), None, None);
-                    log_update_outcome(&store, &skill_id, "git", outcome.as_ref());
-                    match outcome {
-                        Ok(result) if result.is_held() => {
-                            // Held back rather than applied: it would have taken
-                            // away files the new version does not have, or
-                            // replaced local edits (sm-69q.4), and a batch has
-                            // nobody to ask.
-                            crate::core::baseline::log_held_overwrites(&skill_id, &result);
-                            held_back.push(skill.name.clone());
-                        }
-                        Ok(result) => {
-                            if result.content_changed {
-                                refreshed += 1;
-                            } else {
-                                unchanged += 1;
-                            }
-                        }
-                        Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
-                    }
-                }
-                "local" | "import" => {
-                    let outcome = reimport_local_skill_internal(&store, &skill_id, None);
-                    log_reimport_outcome(&store, &skill_id, outcome.as_ref());
-                    match outcome {
-                        Ok(result) if !result.pending_removals.is_empty() => {
-                            held_back.push(skill.name.clone());
-                        }
-                        Ok(_) => refreshed += 1,
-                        Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
-                    }
-                }
-                _ => failed.push(format!("{}: Source type cannot be refreshed", skill.name)),
-            }
+        };
+        if crate::core::pinning::holds_for(&skill_id, &skill.source_type) {
+            pinned.push(skill.name.clone()); // sm-69q.5: skipped, not failed
+            continue;
         }
 
-        Ok(BatchUpdateSkillsResult {
-            refreshed,
-            unchanged,
-            failed,
-            held_back,
-            pinned,
-        })
+        match skill.source_type.as_str() {
+            "git" | "skillssh" => {
+                let outcome =
+                    update_git_skill_internal(store, &skill_id, proxy_url.as_deref(), None, None);
+                log_update_outcome(store, &skill_id, "git", outcome.as_ref());
+                match outcome {
+                    Ok(result) if result.skill.update_status == source_state::SOURCE_GONE => {
+                        source_gone.push(skill.name.clone());
+                    }
+                    Ok(result) if result.skill.update_status == source_state::SOURCE_UNREACHABLE => {
+                        source_unreachable.push(skill.name.clone());
+                    }
+                    Ok(result) if result.is_held() => {
+                        // Held back rather than applied: it would have taken
+                        // away files the new version does not have, or
+                        // replaced local edits (sm-69q.4), and a batch has
+                        // nobody to ask.
+                        crate::core::baseline::log_held_overwrites(&skill_id, &result);
+                        held_back.push(skill.name.clone());
+                    }
+                    Ok(result) => {
+                        if result.content_changed {
+                            refreshed += 1;
+                        } else {
+                            unchanged += 1;
+                        }
+                    }
+                    Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
+                }
+            }
+            // Nothing to refresh it from: as current as it can be.
+            "local" if source_state::has_no_source(&skill) => unchanged += 1,
+            "local" | "import" => {
+                let outcome = reimport_local_skill_internal(store, &skill_id, None);
+                log_reimport_outcome(store, &skill_id, outcome.as_ref());
+                match outcome {
+                    Ok(result) if !result.pending_removals.is_empty() => {
+                        held_back.push(skill.name.clone());
+                    }
+                    Ok(_) => refreshed += 1,
+                    Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
+                }
+            }
+            _ => failed.push(format!("{}: Source type cannot be refreshed", skill.name)),
+        }
+    }
+
+    Ok(BatchUpdateSkillsResult {
+        refreshed,
+        unchanged,
+        failed,
+        held_back,
+        pinned,
+        source_gone,
+        source_unreachable,
     })
-    .await?
 }
 
 #[tauri::command]
@@ -2150,6 +2192,21 @@ pub async fn detach_local_skill_source(
     .await?
 }
 
+/// "Keep as local skill" in the app (sm-2eo.4); see
+/// [`keep_skill_as_local_internal`].
+#[tauri::command]
+pub async fn keep_skill_as_local(
+    skill_id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<ManagedSkillDto, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        keep_skill_as_local_internal(&store, &skill_id, false)?;
+        managed_skill_by_id(&store, &skill_id)
+    })
+    .await?
+}
+
 fn managed_skill_to_dto(
     store: &SkillStore,
     skill: SkillRecord,
@@ -2172,6 +2229,7 @@ fn managed_skill_to_dto(
 
     let preset_ids = store.get_scenarios_for_skill(&skill.id).unwrap_or_default();
     let tags = tags_map.get(&skill.id).cloned().unwrap_or_default();
+    let suggested_sources = source_state::switch_suggestions(&skill);
 
     // Prefer description from SKILL.md so the list view reflects edits made
     // directly on disk (file watcher emits a change event; this read serves
@@ -2181,7 +2239,7 @@ fn managed_skill_to_dto(
         .description
         .filter(|s| !s.trim().is_empty())
         .or(skill.description);
-    let pin = crate::core::pinning::active(&skill.id);
+    let pin = crate::core::pinning::active_for(&skill.id, &skill.source_type);
 
     ManagedSkillDto {
         id: skill.id,
@@ -2206,6 +2264,7 @@ fn managed_skill_to_dto(
         preset_ids,
         tags,
         pin,
+        suggested_sources,
     }
 }
 
@@ -2254,11 +2313,17 @@ pub fn update_git_skill_with(
     approved_removals: Option<&str>,
     merge: crate::core::skill_update_merge::MergeMode,
 ) -> Result<UpdateSkillResult, AppError> {
-    let mut merge_report = None;
-    let skill = store
-        .get_skill_by_id(skill_id)
-        .map_err(AppError::db)?
-        .ok_or_else(|| AppError::not_found("Skill not found"))?;
+    // Taken under the lock, before the network: whoever saves anything for
+    // the skill while its source is read owns it from then on.
+    let (skill, binding) = {
+        let _lock = RepoLock::acquire_foreground("read skill for update").map_err(AppError::db)?;
+        let skill = store
+            .get_skill_by_id(skill_id)
+            .map_err(AppError::db)?
+            .ok_or_else(|| AppError::not_found("Skill not found"))?;
+        let binding = Binding::of(store, &skill)?;
+        (skill, binding)
+    };
 
     library_dir(&skill.central_path)?;
     if !matches!(skill.source_type.as_str(), "git" | "skillssh") {
@@ -2270,51 +2335,322 @@ pub fn update_git_skill_with(
 
     let git_source = git_source_from_skill(&skill)?;
     git_fetcher::validate_git_url(&git_source.clone_url).map_err(AppError::git)?;
-    let remote_revision = git_fetcher::resolve_remote_revision(
+    let remote_revision = match git_fetcher::resolve_remote_revision(
         &git_source.clone_url,
         git_source.branch.as_deref(),
         proxy_url,
-    )
-    .map_err(|e| {
-        let message = e.to_string();
-        let _ = store.update_skill_check_state(
-            skill_id,
-            skill.remote_revision.as_deref(),
-            "error",
-            Some(&message),
-        );
-        AppError::git(message)
-    })?;
+    ) {
+        Ok(revision) => revision,
+        Err(e) => {
+            let previous = skill.remote_revision.as_deref();
+            return repository_read_failed(store, &skill, &binding, previous, AppError::git(e.to_string()));
+        }
+    };
 
-    store
-        .update_skill_update_status(skill_id, "updating")
-        .map_err(AppError::db)?;
+    mark_updating(store, &skill, &binding)?;
 
-    let temp_dir = git_fetcher::clone_repo_ref_scoped(
+    let temp_dir = match git_fetcher::clone_repo_ref_scoped(
         &git_source.clone_url,
         git_source.branch.as_deref(),
         git_source.subpath.as_deref(),
         cancel,
         proxy_url,
         None,
-    )
-    .map_err(AppError::classify_git_error)?;
+    ) {
+        Ok(dir) => dir,
+        Err(e) => {
+            let err = AppError::classify_git_error(e);
+            if matches!(err.kind, crate::core::error::ErrorKind::Cancelled) {
+                restore_cancelled(store, &skill, &binding)?;
+                return Err(err);
+            }
+            return repository_read_failed(store, &skill, &binding, Some(&remote_revision), err);
+        }
+    };
+    let result = apply_git_skill_update(
+        store,
+        &skill,
+        &binding,
+        &git_source,
+        &temp_dir,
+        &remote_revision,
+        approved_removals,
+        merge,
+        proxy_url,
+    );
+    git_fetcher::cleanup_temp(&temp_dir);
+    result
+}
+
+/// What an update attempt reads its skill's source for (sm-2eo.4): the
+/// source binding, the revision installed from it, the held merge, if any,
+/// and how many answers were saved for the skill so far. Whoever changes one
+/// of them while the source is read (keeping the skill as local, pointing it
+/// elsewhere, a newer held merge, or a newer attempt that saved any answer,
+/// even at the same revision, in this process or another) owns the skill
+/// from then on, and the attempt's answer is dropped unwritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Binding {
+    source_type: String,
+    source_ref: Option<String>,
+    source_ref_resolved: Option<String>,
+    source_branch: Option<String>,
+    source_subpath: Option<String>,
+    source_revision: Option<String>,
+    central_path: String,
+    held_merge: Option<String>,
+    saved_answers: u64,
+}
+
+impl Binding {
+    fn of(store: &SkillStore, skill: &SkillRecord) -> Result<Self, AppError> {
+        Ok(Self {
+            source_type: skill.source_type.clone(),
+            source_ref: skill.source_ref.clone(),
+            source_ref_resolved: skill.source_ref_resolved.clone(),
+            source_branch: skill.source_branch.clone(),
+            source_subpath: skill.source_subpath.clone(),
+            source_revision: skill.source_revision.clone(),
+            central_path: skill.central_path.clone(),
+            held_merge: crate::core::skill_update_merge::pending::fingerprint(&skill.id)
+                .map_err(AppError::io)?,
+            saved_answers: source_state::generation::current(store, &skill.id).map_err(AppError::db)?,
+        })
+    }
+
+    /// The stored row of `skill_id`, if it is still bound to this. Call with
+    /// the repo lock held, so the answer still holds for the write after it.
+    fn bound_row(&self, store: &SkillStore, skill_id: &str) -> Result<Option<SkillRecord>, AppError> {
+        let Some(current) = store.get_skill_by_id(skill_id).map_err(AppError::db)? else {
+            return Ok(None);
+        };
+        Ok((Self::of(store, &current)? == *self).then_some(current))
+    }
+
+    /// Count the answer the attempt holding this is about to save, and
+    /// return what the skill is bound to once it does. Call with the repo
+    /// lock held, after [`Self::bound_row`] found the skill still bound.
+    fn answered(&self, store: &SkillStore, skill_id: &str) -> Result<Self, AppError> {
+        let saved_answers = source_state::generation::advance(store, skill_id).map_err(AppError::db)?;
+        Ok(Self { saved_answers, ..self.clone() })
+    }
+}
+
+fn binding_changed(skill: &SkillRecord) -> AppError {
+    AppError::invalid_input(format!(
+        "{} was removed, re-pointed, made local or updated again while its source was being read; nothing was recorded",
+        skill.name
+    ))
+}
+
+/// Mark `skill` as updating, if it is still bound to what this attempt reads.
+fn mark_updating(store: &SkillStore, skill: &SkillRecord, binding: &Binding) -> Result<(), AppError> {
+    let _lock = RepoLock::acquire_foreground("start skill update").map_err(AppError::db)?;
+    if binding.bound_row(store, &skill.id)?.is_none() {
+        return Err(binding_changed(skill));
+    }
+    store
+        .update_skill_update_status(&skill.id, "updating")
+        .map_err(AppError::db)
+}
+
+/// The update of `skill` was cancelled while its source was read: the status
+/// it started from comes back, unless the skill has a new owner by now.
+fn restore_cancelled(store: &SkillStore, skill: &SkillRecord, binding: &Binding) -> Result<(), AppError> {
+    let _lock = RepoLock::acquire_foreground("restore cancelled update").map_err(AppError::db)?;
+    let Some(current) = binding.bound_row(store, &skill.id)? else {
+        return Err(binding_changed(skill));
+    };
+    if current.update_status == "updating" {
+        store
+            .update_skill_update_status(&skill.id, &skill.update_status)
+            .map_err(AppError::db)?;
+    }
+    Ok(())
+}
+
+/// Reading the repository of `skill` failed with `err`, before anything was
+/// changed. A repository that did not answer leaves the skill
+/// `source_unreachable` (sm-2eo.4): the update has an answer, not a failure,
+/// so the caller can report the state. Anything else is an error.
+fn repository_read_failed(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    binding: &Binding,
+    remote_revision: Option<&str>,
+    err: AppError,
+) -> Result<UpdateSkillResult, AppError> {
+    if source_state::status_for_contact_failure(&err.message) != source_state::SOURCE_UNREACHABLE {
+        if !record_failed_update(store, skill, binding, remote_revision, &err)? {
+            return Err(binding_changed(skill));
+        }
+        return Err(err);
+    }
+    {
+        let _lock = RepoLock::acquire_foreground("record unreachable source").map_err(AppError::db)?;
+        if binding.bound_row(store, &skill.id)?.is_none() {
+            return Err(binding_changed(skill));
+        }
+        source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
+        store
+            .update_skill_check_state(
+                &skill.id,
+                remote_revision,
+                source_state::SOURCE_UNREACHABLE,
+                Some(&err.message),
+            )
+            .map_err(AppError::db)?;
+    }
+    Ok(UpdateSkillResult {
+        skill: managed_skill_by_id(store, &skill.id)?,
+        content_changed: false,
+        pending_removals: Vec::new(),
+        removal_approval: None,
+        pending_overwrites: Vec::new(),
+        overwrite_reason: None,
+        merge: None,
+    })
+}
+
+/// An update of `skill` failed with `err` before it changed anything, without
+/// an answer about its source. `Ok(false)` when the skill has a new owner by
+/// now, and nothing was written. Otherwise the failure is recorded, unless a
+/// newer answer was recorded meanwhile.
+fn record_failed_update(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    binding: &Binding,
+    remote_revision: Option<&str>,
+    err: &AppError,
+) -> Result<bool, AppError> {
+    let _lock = RepoLock::acquire_foreground("record failed update").map_err(AppError::db)?;
+    let Some(current) = binding.bound_row(store, &skill.id)? else {
+        return Ok(false);
+    };
+    // Only this update's own marker, or the state it started from, is ours to
+    // replace; anything else is a newer answer recorded meanwhile.
+    if current.update_status == "updating" || current.update_status == skill.update_status {
+        source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
+        write_failed_update(store, skill, remote_revision, err)?;
+    }
+    Ok(true)
+}
+
+/// [`record_failed_update`] for an update that failed holding the repo lock
+/// it took while the skill was still bound to what it read; `binding` is the
+/// one it left by counting its answer, if it got that far. Whatever changed
+/// the binding since is this update's own doing, so the failure is recorded.
+fn record_failed_update_locked(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    binding: &Binding,
+    remote_revision: &str,
+    err: &AppError,
+) -> Result<(), AppError> {
+    if binding.bound_row(store, &skill.id)?.is_some() {
+        return write_failed_update(store, skill, Some(remote_revision), err);
+    }
+    store
+        .update_skill_check_state(&skill.id, Some(remote_revision), "error", Some(&err.message))
+        .map_err(AppError::db)
+}
+
+/// A skill already in a source state keeps it, since only a new diagnosis
+/// replaces the owner's state (sm-2eo.4); any other skill records the error.
+fn write_failed_update(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    remote_revision: Option<&str>,
+    err: &AppError,
+) -> Result<(), AppError> {
+    if source_state::is_source_state(&skill.update_status) {
+        store.update_skill_update_status(&skill.id, &skill.update_status)
+    } else {
+        store.update_skill_check_state(&skill.id, remote_revision, "error", Some(&err.message))
+    }
+    .map_err(AppError::db)
+}
+
+/// Whether the failed lookup `err` in a fetched checkout proves the skill was
+/// removed upstream; see [`source_state::absence`].
+fn upstream_absence_is_certain(repo_dir: &Path, source: &GitSkillSource, err: &AppError) -> bool {
+    use crate::core::error::ErrorKind;
+    matches!(err.kind, ErrorKind::NotFound | ErrorKind::Git)
+        && source_state::absence::proves_skill_gone(
+            repo_dir,
+            source.subpath.as_deref(),
+            source.locator_skill_id.as_deref(),
+        )
+}
+
+/// Record that `skill`'s source is gone, its held merge included. A held
+/// merge can never finish against a source that is gone, so it goes with the
+/// write: a merge left behind would be orphaned (owner's decision, detail 3).
+/// Call with the repo lock held, the skill still bound to what this attempt
+/// read (its held merge included) and the answer counted.
+fn record_source_gone_unlocked(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    remote_revision: &str,
+) -> Result<UpdateOutcome, AppError> {
+    source_state::drop_held_merge_unlocked(store, skill, || {
+        store
+            .update_skill_check_state(&skill.id, Some(remote_revision), source_state::SOURCE_GONE, None)
+            .map_err(AppError::db)
+    })?;
+    Ok(UpdateOutcome::SourceGone)
+}
+
+/// Apply a fetched revision; separated from transport so local Git fixtures
+/// exercise the same resolution, status writes and file guards as an update.
+#[allow(clippy::too_many_arguments)]
+fn apply_git_skill_update(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    binding: &Binding,
+    git_source: &GitSkillSource,
+    temp_dir: &Path,
+    remote_revision: &str,
+    approved_removals: Option<&str>,
+    merge: crate::core::skill_update_merge::MergeMode,
+    proxy_url: Option<&str>,
+) -> Result<UpdateSkillResult, AppError> {
+    let skill_id = skill.id.as_str();
+    let mut merge_report = None;
+    // Held from the final checks to the last write, and kept past a failure
+    // there until it is recorded.
+    let mut held_lock: Option<RepoLock> = None;
+    // What the skill is bound to once this attempt counted its answer.
+    let mut answered: Option<Binding> = None;
     let update_result = (|| -> Result<UpdateOutcome, AppError> {
-        git_fetcher::checkout_revision(&temp_dir, &remote_revision).map_err(AppError::git)?;
-        let skill_dir = resolve_skill_dir(
-            &temp_dir,
+        git_fetcher::checkout_revision(temp_dir, remote_revision).map_err(AppError::git)?;
+        let skill_dir = match resolve_skill_dir(
+            temp_dir,
             git_source.subpath.as_deref(),
             git_source.locator_skill_id.as_deref(),
-        )?;
+        ) {
+            Ok(dir) => dir,
+            Err(err) if upstream_absence_is_certain(temp_dir, git_source, &err) => {
+                // As for an update below: locked, checked and counted before
+                // the write, so a write that fails is recorded under the lock.
+                held_lock = Some(RepoLock::acquire_foreground("record removed source").map_err(AppError::db)?);
+                if binding.bound_row(store, skill_id)?.is_none() {
+                    return Ok(UpdateOutcome::Superseded(binding_changed(skill)));
+                }
+                answered = Some(binding.answered(store, skill_id)?);
+                return record_source_gone_unlocked(store, skill, remote_revision);
+            }
+            Err(err) => return Err(err),
+        };
 
         let new_hash =
             crate::core::content_hash::hash_directory(&skill_dir).map_err(AppError::io)?;
         let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str());
-        let source_subpath = git_fetcher::relative_subpath(&temp_dir, &skill_dir);
+        let source_subpath = git_fetcher::relative_subpath(temp_dir, &skill_dir);
         // sm-69q.6: off the lock, merge local changes onto the new tree.
         let prepared = match merge {
             crate::core::skill_update_merge::MergeMode::WhenLocallyChanged => {
-                crate::core::skill_update_merge::prepare(store, &skill, &skill_dir, &remote_revision, proxy_url)
+                crate::core::skill_update_merge::prepare(store, skill, &skill_dir, remote_revision, proxy_url)
                     .map_err(AppError::internal)?
             }
             crate::core::skill_update_merge::MergeMode::Never => None,
@@ -2322,16 +2658,22 @@ pub fn update_git_skill_with(
         merge_report = prepared.as_ref().map(|p| p.report.clone());
         let content_changed = prepared.as_ref().map_or(content_changed, |p| p.changes_library());
         // sm-69q.11: upstream still matches the baseline; the differences are all local.
-        let upstream_unchanged = prepared.is_none() && content_changed && crate::core::baseline::upstream_unchanged_since_baseline(store, &skill, &new_hash);
+        let upstream_unchanged = prepared.is_none() && content_changed && crate::core::baseline::upstream_unchanged_since_baseline(store, skill, &new_hash);
         let content_changed = content_changed && !upstream_unchanged;
         let staged_source = prepared.as_ref().map_or(skill_dir.as_path(), |p| p.merged_dir());
-        let _lock = RepoLock::acquire_foreground("update installed skill").map_err(AppError::db)?;
+        held_lock = Some(RepoLock::acquire_foreground("update installed skill").map_err(AppError::db)?);
+        if binding.bound_row(store, skill_id)?.is_none() {
+            return Ok(UpdateOutcome::Superseded(binding_changed(skill)));
+        }
+        // Whatever this attempt saves from here answers for the skill, so an
+        // attempt that started before it is out of date.
+        answered = Some(binding.answered(store, skill_id)?);
         if let Some(prepared) = &prepared {
             prepared.verify_library_unchanged().map_err(AppError::internal)?;
             if prepared.is_held() {
-                prepared.save_pending(&skill).map_err(AppError::internal)?;
+                prepared.save_pending(skill).map_err(AppError::internal)?;
                 store
-                    .update_skill_check_state(&skill.id, Some(&remote_revision), "update_available", None)
+                    .update_skill_check_state(&skill.id, Some(remote_revision), "update_available", None)
                     .map_err(AppError::db)?;
                 return Ok(UpdateOutcome::MergeHeld);
             }
@@ -2350,11 +2692,11 @@ pub fn update_git_skill_with(
             None
         };
         let staged_path = staged_install.as_ref().map(|(stage, _)| stage.contents());
-        let pending = pending_removals_for(store, &skill, staged_path.as_deref())?;
+        let pending = pending_removals_for(store, skill, staged_path.as_deref())?;
         // A merged tree carries over local changes, and a metadata-only update
         // never replaces them.
         let overwrites = match staged_path.as_deref() {
-            Some(path) if prepared.is_none() => crate::core::baseline::pending_overwrites(store, &skill, path)
+            Some(path) if prepared.is_none() => crate::core::baseline::pending_overwrites(store, skill, path)
                 .map_err(AppError::internal)?,
             _ => Default::default(),
         };
@@ -2368,7 +2710,7 @@ pub fn update_git_skill_with(
         // Skills Manager, not the agent processes writing into these very
         // directories. Narrowing that further needs the directories frozen
         // before the scan, not another scan.
-        let approval = held_approval_token(&remote_revision, &pending, &overwrites.files);
+        let approval = held_approval_token(remote_revision, &pending, &overwrites.files);
         if (!pending.is_empty() || !overwrites.is_empty()) && approved_removals != Some(approval.as_str()) {
             // Declining is not a failure: nothing was touched and the update is
             // still waiting. Clear the `updating` marker here, inside the lock,
@@ -2378,7 +2720,7 @@ pub fn update_git_skill_with(
             store
                 .update_skill_check_state(
                     &skill.id,
-                    Some(&remote_revision),
+                    Some(remote_revision),
                     "update_available",
                     None,
                 )
@@ -2394,7 +2736,7 @@ pub fn update_git_skill_with(
                     Some(&git_source.clone_url),
                     source_subpath.as_deref(),
                     git_source.branch.as_deref(),
-                    Some(&remote_revision),
+                    Some(remote_revision),
                 )
                 .map_err(AppError::db)?;
             store
@@ -2402,8 +2744,8 @@ pub fn update_git_skill_with(
                     &skill.id,
                     &skill.name,
                     install_result.description.as_deref(),
-                    Some(&remote_revision),
-                    Some(&remote_revision),
+                    Some(remote_revision),
+                    Some(remote_revision),
                     Some(&install_result.content_hash),
                     "up_to_date",
                 )
@@ -2417,11 +2759,11 @@ pub fn update_git_skill_with(
                     Some(&git_source.clone_url),
                     source_subpath.as_deref(),
                     git_source.branch.as_deref(),
-                    Some(&remote_revision),
+                    Some(remote_revision),
                 )
                 .map_err(AppError::db)?;
             store
-                .update_skill_check_state(&skill.id, Some(&remote_revision), "up_to_date", None)
+                .update_skill_check_state(&skill.id, Some(remote_revision), "up_to_date", None)
                 .map_err(AppError::db)?;
             resync_copy_targets(store, &skill.id)?;
             sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
@@ -2431,24 +2773,42 @@ pub fn update_git_skill_with(
             None => crate::core::baseline::Origin::Update,
         };
         if !prepared.as_ref().is_some_and(|p| p.is_noop()) && !upstream_unchanged {
-            crate::core::baseline::on_upstream_accepted_unlocked(&skill.id, &skill.name, &remote_revision, origin, &skill_dir);
+            crate::core::baseline::on_upstream_accepted_unlocked(&skill.id, &skill.name, remote_revision, origin, &skill_dir);
+        }
+        // The held merge this applied is done with. Removed under the lock,
+        // so a newer one saved later is not taken with it.
+        if prepared.is_some() {
+            if let Err(err) = crate::core::skill_update_merge::pending::remove(&skill.id) {
+                log::warn!("could not remove the applied pending merge of {skill_id}: {err:#}");
+            }
         }
         Ok(UpdateOutcome::Applied { content_changed })
     })();
-    git_fetcher::cleanup_temp(&temp_dir);
+
+    let failed_under_lock = update_result.is_err() && held_lock.is_some();
+    if let (true, Err(err)) = (failed_under_lock, &update_result) {
+        let own_binding = answered.as_ref().unwrap_or(binding);
+        if let Err(write_err) = record_failed_update_locked(store, skill, own_binding, remote_revision, err) {
+            log::warn!("could not record the failed update of {skill_id}: {}", write_err.message);
+        }
+    }
+    drop(held_lock);
 
     match update_result {
+        Ok(UpdateOutcome::Superseded(err)) => Err(err),
         Ok(outcome) => {
             let applied = matches!(outcome, UpdateOutcome::Applied { .. });
             let (content_changed, pending_removals, removal_approval, mut overwrites) = match outcome {
                 UpdateOutcome::Applied { content_changed } => (content_changed, Vec::new(), None, Default::default()),
                 UpdateOutcome::Held { pending, approval, overwrites } => (false, pending, Some(approval), overwrites),
-                UpdateOutcome::MergeHeld => (false, Vec::new(), None, Default::default()),
+                UpdateOutcome::MergeHeld | UpdateOutcome::SourceGone | UpdateOutcome::Superseded(_) => {
+                    (false, Vec::new(), None, Default::default())
+                }
             };
             // Off the lock: may probe upstream for the baseline's revision.
-            crate::core::baseline::refine_unknown_reason(&mut overwrites, &skill, proxy_url);
+            crate::core::baseline::refine_unknown_reason(&mut overwrites, skill, proxy_url);
             if let Some(report) = &merge_report {
-                crate::core::skill_update_merge::after_update(store, &skill, report, applied);
+                crate::core::skill_update_merge::log_merge(store, skill, report, applied);
             }
             let skill = managed_skill_by_id(store, skill_id)?;
             Ok(UpdateSkillResult {
@@ -2461,15 +2821,15 @@ pub fn update_git_skill_with(
                 merge: merge_report,
             })
         }
-        Err(e) => {
-            let _ = store.update_skill_check_state(
-                skill_id,
-                Some(&remote_revision),
-                "error",
-                Some(&e.message),
-            );
-            Err(e)
-        }
+        Err(e) if failed_under_lock => Err(e),
+        Err(e) => match record_failed_update(store, skill, binding, Some(remote_revision), &e) {
+            Ok(true) => Err(e),
+            Ok(false) => Err(binding_changed(skill)),
+            Err(write_err) => {
+                log::warn!("could not record the failed update of {skill_id}: {}", write_err.message);
+                Err(e)
+            }
+        },
     }
 }
 
@@ -2639,6 +2999,9 @@ pub fn set_git_source_internal(
                 "Skill changed while fetching the source; re-run the command",
             ));
         }
+        // Counted before anything is written: the new source answers for the
+        // skill, so an update that started before it is out of date.
+        source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
 
         store
             .update_skill_update_status(skill_id, "updating")
@@ -2729,6 +3092,140 @@ pub fn set_git_source_internal(
     }
 }
 
+/// What keeping a skill as a local skill did, or would do with `dry_run`.
+#[derive(Debug, Serialize)]
+pub struct KeepLocalResult {
+    pub skill_id: String,
+    pub name: String,
+    /// Source type before the change (`git` or `skillssh`), or `local` when
+    /// an earlier keep-local already changed it.
+    pub previous_source_type: String,
+    /// What it was installed from, else the URL it was fetched from, without
+    /// credentials, query or fragment.
+    pub previous_source_ref: Option<String>,
+    pub previous_update_status: String,
+    pub dry_run: bool,
+}
+
+/// Keep a git or skills.sh skill's library copy as a local skill, in place:
+/// the owner's way out of `source_gone` or `source_unreachable` when no other
+/// source will do (sm-2eo.4). `skills set-source --local` and the app's "Keep
+/// as local skill" both come here.
+///
+/// The id, name, library folder and its files, deployments, presets, tags,
+/// notes and watched upstreams all stay. What only meant something against
+/// the old source goes: its URL, branch, subpath and revisions, the update
+/// status, a held merge, the baseline, and a pin (a pin holds a revision of
+/// that source). Those files are removed only once the skill is saved as
+/// local, so a run stopped before that leaves the git skill it was, whole. A
+/// run stopped after leaves files that a skill with no source ignores; the
+/// next start removes them, and so does keeping the skill as local again.
+pub fn keep_skill_as_local_internal(
+    store: &SkillStore,
+    skill_id: &str,
+    dry_run: bool,
+) -> Result<KeepLocalResult, AppError> {
+    let _lock = RepoLock::acquire_foreground("keep skill as local").map_err(AppError::db)?;
+    let skill = store
+        .get_skill_by_id(skill_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found("Skill not found"))?;
+    let already_local = source_state::has_no_source(&skill);
+    if !already_local && !matches!(skill.source_type.as_str(), "git" | "skillssh") {
+        return Err(AppError::invalid_input(format!(
+            "{} is not a git or skills.sh skill; only those can be kept as local skills",
+            skill.name
+        )));
+    }
+    if !library_dir(&skill.central_path)?.is_dir() {
+        return Err(AppError::not_found(format!(
+            "The library copy of {} is missing ({}); there is nothing to keep",
+            skill.name, skill.central_path
+        )));
+    }
+    let previous_source_ref = skill
+        .source_ref
+        .as_deref()
+        .or(skill.source_ref_resolved.as_deref())
+        .map(source_state::redacted_source);
+    let result = KeepLocalResult {
+        skill_id: skill.id.clone(),
+        name: skill.name.clone(),
+        previous_source_type: skill.source_type.clone(),
+        previous_source_ref: previous_source_ref.clone(),
+        previous_update_status: skill.update_status.clone(),
+        dry_run,
+    };
+    if dry_run {
+        return Ok(result);
+    }
+
+    let source_files = source_state::source_files(&skill.id)?;
+    if already_local {
+        // A run that stopped before writing the metadata is finished here.
+        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+    } else {
+        // Noted before the row changes, so a hard stop between the row and
+        // the synced metadata leaves the next start a note to finish from;
+        // see `source_state::recover_at_startup`.
+        source_state::note_keeping_local(&skill.id)?;
+        if let Err(err) = save_as_local(store, &skill) {
+            source_state::clear_keeping_local(&skill.id);
+            return Err(err);
+        }
+    }
+    source_state::forget_source_files_unlocked(&skill.id, &source_files);
+    source_state::clear_keeping_local(&skill.id);
+
+    let detail = if !already_local {
+        let previous = previous_source_ref.as_deref().unwrap_or("an unrecorded source");
+        format!("was {} from {previous} ({})", skill.source_type, skill.update_status)
+    } else if !source_files.is_empty() {
+        "finished: removed what an earlier keep-local left behind".to_string()
+    } else {
+        return Ok(result);
+    };
+    store.log_audit(
+        AuditDraft::new("keep_local")
+            .skill(skill.id.clone(), skill.name.clone())
+            .detail(detail)
+            .ok(),
+    );
+    Ok(result)
+}
+
+/// Save `skill` as a local skill with no source, in the database and then in
+/// the synced metadata. When either write fails, the row is put back so the
+/// skill stays the git skill it was; its source files were never touched.
+fn save_as_local(store: &SkillStore, skill: &SkillRecord) -> Result<(), AppError> {
+    source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
+    store
+        .update_skill_after_reinstall(
+            &skill.id,
+            &skill.name,
+            skill.description.as_deref(),
+            "local",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            skill.content_hash.as_deref(),
+            "local_only",
+        )
+        .map_err(AppError::db)?;
+    let Err(err) = sync_metadata::write_all_from_db_unlocked(store) else {
+        return Ok(());
+    };
+    if let Err(undo_err) = store.upsert_skill(skill) {
+        log::error!("could not restore the source of {}: {undo_err:#}", skill.id);
+    } else if let Err(rewrite_err) = sync_metadata::write_all_from_db_unlocked(store) {
+        log::warn!("could not rewrite the metadata of {}: {rewrite_err:#}", skill.id);
+    }
+    Err(AppError::db(err))
+}
+
 /// Re-import a local skill from its recorded source path.
 ///
 /// `approved_removals` mirrors the git path: without it — or with one that no
@@ -2751,6 +3248,12 @@ pub fn reimport_local_skill_internal(
         ));
     }
 
+    if source_state::has_no_source(&skill) {
+        return Err(AppError::invalid_input(format!(
+            "{} is a local skill with no source folder; there is nothing to refresh it from",
+            skill.name
+        )));
+    }
     let source_path = skill
         .source_ref
         .clone()
@@ -3081,7 +3584,7 @@ pub fn check_skill_update_internal_with_remote(
                         .update_skill_check_state(
                             &skill.id,
                             skill.remote_revision.as_deref(),
-                            "error",
+                            source_state::status_for_contact_failure(&message),
                             Some(&message),
                         )
                         .map_err(AppError::db)?;
@@ -3175,6 +3678,11 @@ fn should_skip_update_check(
     skill: &SkillRecord,
     force: bool,
 ) -> Result<bool, AppError> {
+    // Unlike upstream 2962ed0, even a forced check leaves a source state
+    // alone: only an owner's act ends one (sm-2eo.4).
+    if source_state::is_source_state(&skill.update_status) {
+        return Ok(true);
+    }
     if force {
         return Ok(false);
     }
@@ -4676,6 +5184,623 @@ mod tests {
         store
             .update_skill_source_metadata(id, Some(url), subpath, None, Some(revision))
             .unwrap();
+    }
+
+    // ── Upstream removal (2962ed0, #655, #608; sm-2eo.4) ──
+
+    /// `apply_git_skill_update` as an unattended update calls it.
+    fn apply_fetched(
+        store: &SkillStore,
+        skill: &SkillRecord,
+        source: &GitSkillSource,
+        dir: &Path,
+        revision: &str,
+    ) -> UpdateSkillResult {
+        try_apply_fetched(store, skill, source, dir, revision).unwrap()
+    }
+
+    /// An attempt that read `skill` as it is passed in, starting now.
+    fn try_apply_fetched(
+        store: &SkillStore,
+        skill: &SkillRecord,
+        source: &GitSkillSource,
+        dir: &Path,
+        revision: &str,
+    ) -> Result<UpdateSkillResult, AppError> {
+        try_apply_read(store, skill, &Binding::of(store, skill).unwrap(), source, dir, revision)
+    }
+
+    /// An attempt that read `skill` and `binding` earlier, finishing now.
+    fn try_apply_read(
+        store: &SkillStore,
+        skill: &SkillRecord,
+        binding: &Binding,
+        source: &GitSkillSource,
+        dir: &Path,
+        revision: &str,
+    ) -> Result<UpdateSkillResult, AppError> {
+        use crate::core::skill_update_merge::MergeMode;
+        apply_git_skill_update(store, skill, binding, source, dir, revision, None, MergeMode::Never, None)
+    }
+
+    fn stored_skill(store: &SkillStore, id: &str) -> SkillRecord {
+        store.get_skill_by_id(id).unwrap().unwrap()
+    }
+
+    /// A held merge for `skill`, filed under its id and naming `owner`.
+    fn hold_merge(skill: &SkillRecord, owner: &str) {
+        use crate::core::skill_update_merge::pending::{self, PendingMerge};
+        let dir = pending::dir_for(&skill.id).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let record = PendingMerge {
+            skill_id: owner.to_string(),
+            skill_name: skill.name.clone(),
+            target_revision: "2".repeat(40),
+            baseline_revision: "1".repeat(40),
+            created_at: 1,
+            updated_at: 1,
+            merged: Vec::new(),
+            conflicts: Vec::new(),
+        };
+        fs::write(dir.join("merge.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn upstream_lookup_follows_locator_before_declaring_removal() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        // Without the baseline an install records, this fork holds the update
+        // over possible local edits (sm-69q.4).
+        let central = central_repo::skills_dir().join("a");
+        crate::core::baseline::record("a", &first, crate::core::baseline::Origin::Install, &central).unwrap();
+        git_in(&dir, &["mv", "skills/a", "skills/moved"]);
+        git_in(&dir, &["commit", "-qm", "move a"]);
+        let stored = repo.store.get_skill_by_id("a").unwrap().unwrap();
+        let mut source = git_source_from_skill(&stored).unwrap();
+        source.locator_skill_id = Some("a".to_string());
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let result = apply_fetched(&repo.store, &stored, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, "up_to_date");
+        // Recorded with the platform's separator, so `skills\moved` on Windows.
+        let subpath = result.skill.source_subpath.map(|path| path.replace('\\', "/"));
+        assert_eq!(subpath.as_deref(), Some("skills/moved"));
+
+        git_in(&dir, &["rm", "-r", "skills/moved"]);
+        git_in(&dir, &["commit", "-qm", "retire a"]);
+        // As every update does, from the row the last one left.
+        let stored = repo.store.get_skill_by_id("a").unwrap().unwrap();
+        let mut source = git_source_from_skill(&stored).unwrap();
+        source.locator_skill_id = Some("a".to_string());
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let result = apply_fetched(&repo.store, &stored, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, "source_gone");
+
+        // An explicit retry can recover the same locator at another location.
+        write_skill(&dir.join("restored"), "a");
+        git_in(&dir, &["add", "restored"]);
+        git_in(&dir, &["commit", "-qm", "restore a"]);
+        let stored = repo.store.get_skill_by_id("a").unwrap().unwrap();
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let result = apply_fetched(&repo.store, &stored, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, "up_to_date");
+    }
+
+    #[test]
+    fn upstream_symlink_modes_are_not_removals_even_when_materialized_as_files() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let stored = repo.store.get_skill_by_id("a").unwrap().unwrap();
+        let mut source = git_source_from_skill(&stored).unwrap();
+        source.subpath = Some("skills\\a".to_string());
+        assert!(!upstream_absence_is_certain(&dir, &source, &AppError::not_found("path separator")));
+        source.subpath = Some("skills/a".to_string());
+        // Real Git mode 120000, but a plain file on disk, as on Windows with
+        // core.symlinks=false. Cover both the leaf and its ancestor.
+        git_in(&dir, &["rm", "-r", "skills"]);
+        fs::write(dir.join("target"), "missing-target").unwrap();
+        let blob = git_in(&dir, &["hash-object", "-w", "target"]);
+        for path in ["skills/a", "skills"] {
+            git_in(&dir, &["read-tree", "--empty"]);
+            git_in(&dir, &["update-index", "--add", "--cacheinfo", "120000", &blob, path]);
+            git_in(&dir, &["commit", "-qm", path]);
+            let err = AppError::not_found("not materialized as a directory");
+            assert!(!upstream_absence_is_certain(&dir, &source, &err), "{path}");
+            source.locator_skill_id = Some("a".to_string());
+            assert!(!upstream_absence_is_certain(&dir, &source, &err), "locator {path}");
+            source.locator_skill_id = None;
+        }
+        // A regular file replacing the directory really does remove the skill.
+        git_in(&dir, &["read-tree", "--empty"]);
+        git_in(&dir, &["update-index", "--add", "--cacheinfo", "100644", &blob, "skills"]);
+        git_in(&dir, &["commit", "-qm", "ordinary file"]);
+        assert!(upstream_absence_is_certain(&dir, &source, &AppError::not_found("gone")));
+        assert!(!upstream_absence_is_certain(&dir, &source, &AppError::invalid_input("unsafe path")));
+        assert!(!upstream_absence_is_certain(&dir, &source, &AppError::io("unreadable")));
+    }
+
+    /// Makes `dir` unlistable, so a walk through it is incomplete. Returns
+    /// `false` where that cannot be done (root on Unix lists anything).
+    fn seal(dir: &Path, sealed: bool) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if sealed { 0o000 } else { 0o755 };
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // Everyone, by SID, so the locale's group name does not matter.
+            let rule = if sealed { ["/deny", "*S-1-1-0:(RD)"] } else { ["/remove:d", "*S-1-1-0"] };
+            let status = std::process::Command::new("icacls").arg(dir).args(rule).output().unwrap().status;
+            assert!(status.success(), "icacls {rule:?}");
+        }
+        fs::read_dir(dir).is_err() == sealed
+    }
+
+    /// sm-2eo.4 acceptance: an incomplete walk of the checkout is not proof
+    /// of removal either, so the update stays an ordinary, retryable error.
+    #[test]
+    fn an_incomplete_walk_is_not_a_removal() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        git_in(&dir, &["rm", "-rq", "skills/a"]);
+        git_in(&dir, &["commit", "-qm", "retire a"]);
+        let mut source = git_source_from_skill(&repo.store.get_skill_by_id("a").unwrap().unwrap()).unwrap();
+        source.locator_skill_id = Some("a".to_string());
+        let gone = AppError::not_found("gone");
+        assert!(upstream_absence_is_certain(&dir, &source, &gone), "complete walk");
+
+        let sealed = dir.join("sealed");
+        fs::create_dir_all(sealed.join("inner")).unwrap();
+        let walk_fails = seal(&sealed, true);
+        let certain = upstream_absence_is_certain(&dir, &source, &gone);
+        assert!(seal(&sealed, false));
+        if walk_fails {
+            assert!(!certain);
+        }
+    }
+
+    #[test]
+    fn deleted_upstream_skill_becomes_terminal_without_touching_library() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let central = central_repo::skills_dir().join("a");
+        fs::write(central.join("mine.txt"), "keep me").unwrap();
+        git_in(&dir, &["rm", "-r", "skills/a"]);
+        git_in(&dir, &["commit", "-qm", "retire a"]);
+
+        let stored = repo.store.get_skill_by_id("a").unwrap().unwrap();
+        let source = git_source_from_skill(&stored).unwrap();
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let result = apply_fetched(&repo.store, &stored, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, "source_gone");
+        assert!(!result.content_changed);
+        assert!(result.pending_removals.is_empty());
+        assert_eq!(fs::read_to_string(central.join("mine.txt")).unwrap(), "keep me");
+        assert_eq!(result.skill.source_ref.as_deref(), Some(url.as_str()));
+        assert_eq!(result.skill.source_revision.as_deref(), Some(first.as_str()));
+        assert!(prefetch_skill_remote(&repo.store, "a", false, None).is_none());
+        let dto =
+            check_skill_update_internal_with_remote(&repo.store, "a", false, prefetch(&url, "another-head"))
+                .unwrap();
+        assert_eq!(dto.update_status, "source_gone");
+        let stored = repo.store.get_skill_by_id("a").unwrap().unwrap();
+        // Upstream lets a forced check through; here only the owner's act ends
+        // the state (sm-2eo.4), so even a forced check passes over it.
+        assert!(should_skip_update_check(&repo.store, &stored, true).unwrap());
+        sync_metadata::write_all_from_db(&repo.store).unwrap();
+        sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+        assert_eq!(repo.store.get_skill_by_id("a").unwrap().unwrap().update_status, "source_gone");
+    }
+
+    /// The resolver's search stops six levels down. A skill moved deeper is
+    /// still upstream, so its failed lookup is a retryable error, and a manual
+    /// retry of a skill in a source state keeps that state (review #1, #3).
+    #[test]
+    fn a_skill_moved_beyond_the_search_depth_is_not_gone() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let deep = "l1/l2/l3/l4/l5/l6/l7/a";
+        fs::create_dir_all(dir.join("l1/l2/l3/l4/l5/l6/l7")).unwrap();
+        git_in(&dir, &["mv", "skills/a", deep]);
+        git_in(&dir, &["commit", "-qm", "move a deep"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let mut source = git_source_from_skill(&stored_skill(&repo.store, "a")).unwrap();
+        source.locator_skill_id = Some("a".to_string());
+        let err = resolve_skill_dir(&dir, source.subpath.as_deref(), Some("a")).unwrap_err();
+        assert!(!upstream_absence_is_certain(&dir, &source, &err));
+
+        for (prior, error) in [
+            ("up_to_date", None),
+            (source_state::SOURCE_GONE, None),
+            (source_state::SOURCE_UNREACHABLE, Some("offline")),
+        ] {
+            repo.store.update_skill_check_state("a", Some(&first), prior, error).unwrap();
+            let snapshot = stored_skill(&repo.store, "a");
+            // As `update_git_skill_with` marks it before the fetch.
+            repo.store.update_skill_update_status("a", "updating").unwrap();
+
+            let err = try_apply_fetched(&repo.store, &snapshot, &source, &dir, &head).unwrap_err();
+
+            let after = stored_skill(&repo.store, "a");
+            if prior == "up_to_date" {
+                assert_eq!(after.update_status, "error");
+                assert_eq!(after.last_check_error.as_deref(), Some(err.message.as_str()));
+            } else {
+                assert_eq!(after.update_status, prior);
+                assert_eq!(after.last_check_error.as_deref(), error);
+                assert_eq!(after.remote_revision.as_deref(), Some(first.as_str()));
+            }
+        }
+    }
+
+    /// A marker the resolver cannot read, or one that is a link, could be the
+    /// skill's own, so neither is proof that the skill is gone (review #1).
+    #[test]
+    fn markers_the_lookup_cannot_read_are_not_proof_of_absence() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        git_in(&dir, &["rm", "-rq", "skills/a"]);
+        git_in(&dir, &["commit", "-qm", "retire a"]);
+        let mut source = git_source_from_skill(&stored_skill(&repo.store, "a")).unwrap();
+        source.locator_skill_id = Some("a".to_string());
+        let gone = AppError::not_found("gone");
+        assert!(upstream_absence_is_certain(&dir, &source, &gone), "every marker names another skill");
+
+        // Not UTF-8: the resolver cannot read the name this marker holds.
+        fs::create_dir_all(dir.join("vendor/x")).unwrap();
+        fs::write(dir.join("vendor/x/SKILL.md"), [0xff, 0xfe, b'a']).unwrap();
+        git_in(&dir, &["add", "vendor"]);
+        git_in(&dir, &["commit", "-qm", "unreadable marker"]);
+        assert!(resolve_skill_dir(&dir, source.subpath.as_deref(), Some("a")).is_err());
+        assert!(!upstream_absence_is_certain(&dir, &source, &gone), "unreadable marker");
+
+        // A link (mode 120000) where a marker would be.
+        git_in(&dir, &["rm", "-rq", "vendor"]);
+        let target = repo._tmp.path().join("link-target");
+        fs::write(&target, "../elsewhere/SKILL.md").unwrap();
+        let blob = git_in(&dir, &["hash-object", "-w", target.to_str().unwrap()]);
+        git_in(&dir, &["update-index", "--add", "--cacheinfo", "120000", &blob, "vendor/y/SKILL.md"]);
+        git_in(&dir, &["commit", "-qm", "linked marker"]);
+        assert!(!upstream_absence_is_certain(&dir, &source, &gone), "linked marker");
+    }
+
+    /// A stored path that is not plain proves nothing: a missing directory
+    /// ahead of `..` says nothing about where the path ends (review #1).
+    #[test]
+    fn a_stored_path_that_is_not_plain_is_not_proof_of_absence() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let mut source = git_source_from_skill(&stored_skill(&repo.store, "a")).unwrap();
+        let gone = AppError::not_found("gone");
+        source.subpath = Some("missing/x".to_string());
+        assert!(upstream_absence_is_certain(&dir, &source, &gone), "a plain path that is missing");
+
+        for path in ["missing/../x", "missing\\..\\x", "missing/./x", "./missing", "/missing", "missing//x", ""] {
+            source.subpath = Some(path.to_string());
+            assert!(!upstream_absence_is_certain(&dir, &source, &gone), "{path:?}");
+            source.locator_skill_id = Some("x".to_string());
+            assert!(!upstream_absence_is_certain(&dir, &source, &gone), "locator {path:?}");
+            source.locator_skill_id = None;
+        }
+    }
+
+    /// A set-source that lands while an update reads the old source wins:
+    /// the stale diagnosis is not recorded and the held merge stays (review #2).
+    #[test]
+    fn a_repoint_during_an_update_survives_its_stale_diagnosis() {
+        use crate::core::skill_update_merge::pending;
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        git_in(&dir, &["rm", "-rq", "skills/a"]);
+        git_in(&dir, &["commit", "-qm", "retire a"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let snapshot = stored_skill(&repo.store, "a");
+        let source = git_source_from_skill(&snapshot).unwrap();
+        hold_merge(&snapshot, "a");
+
+        // What `set-source` writes while the update is fetching.
+        let fork = "https://example.test/fork.git";
+        repo.store
+            .update_skill_after_reinstall(
+                "a", "a", None, "git", Some(fork), Some(fork), Some("skills/a"), None,
+                Some(&first), Some(&first), None, "up_to_date",
+            )
+            .unwrap();
+        let repointed = stored_skill(&repo.store, "a");
+        let kept = |skill: &SkillRecord| {
+            (skill.source_ref.clone(), skill.update_status.clone(), skill.last_check_error.clone(), skill.last_checked_at)
+        };
+
+        let err = try_apply_fetched(&repo.store, &snapshot, &source, &dir, &head).unwrap_err();
+        assert!(err.message.contains("re-pointed"), "{}", err.message);
+        assert_eq!(kept(&stored_skill(&repo.store, "a")), kept(&repointed));
+        assert!(pending::load("a").unwrap().is_some());
+
+        let read = Binding::of(&repo.store, &snapshot).unwrap();
+        let unreachable = || AppError::git("fatal: unable to access: Could not resolve host: example.test");
+        let err = repository_read_failed(&repo.store, &snapshot, &read, None, unreachable()).unwrap_err();
+        assert!(err.message.contains("re-pointed"), "{}", err.message);
+        assert_eq!(kept(&stored_skill(&repo.store, "a")), kept(&repointed));
+
+        repo.store.delete_skill("a").unwrap();
+        assert!(repository_read_failed(&repo.store, &snapshot, &read, None, unreachable()).is_err());
+        assert!(repo.store.get_skill_by_id("a").unwrap().is_none());
+    }
+
+    /// Round 2, A1: an update that read the git skill before it was kept as
+    /// local writes nothing when it finishes, whichever way it finishes: the
+    /// local skill keeps its bytes, its type, no source and `local_only`.
+    #[test]
+    fn an_update_finishing_after_keep_local_leaves_the_local_skill_alone() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let mut snapshot = stored_skill(&repo.store, "a");
+        let read = Binding::of(&repo.store, &snapshot).unwrap();
+        let source = git_source_from_skill(&snapshot).unwrap();
+        keep_skill_as_local_internal(&repo.store, "a", false).unwrap();
+        let central = Path::new(&snapshot.central_path).to_path_buf();
+        let local = |store: &SkillStore| {
+            let skill = stored_skill(store, "a");
+            (
+                fs::read(central.join("SKILL.md")).unwrap(),
+                skill.source_type,
+                skill.source_ref,
+                skill.source_revision,
+                skill.update_status,
+                skill.last_check_error,
+            )
+        };
+        let kept = local(&repo.store);
+        assert_eq!((kept.1.as_str(), kept.4.as_str()), ("local", "local_only"));
+        let superseded = |result: Result<UpdateSkillResult, AppError>, path: &str| {
+            let err = result.err().unwrap_or_else(|| panic!("{path}: applied"));
+            assert!(err.message.contains("made local"), "{path}: {}", err.message);
+            assert_eq!(local(&repo.store), kept, "{path}");
+        };
+
+        let changed = commit_file(&dir, "skills/a/SKILL.md", "---\nname: a\n---\nchanged upstream\n");
+        superseded(try_apply_read(&repo.store, &snapshot, &read, &source, &dir, &changed), "apply");
+        snapshot.content_hash =
+            Some(crate::core::content_hash::hash_directory(&dir.join("skills/a")).unwrap());
+        superseded(try_apply_read(&repo.store, &snapshot, &read, &source, &dir, &changed), "identical content");
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        superseded(try_apply_read(&repo.store, &snapshot, &read, &source, &dir, missing), "error");
+        let inconclusive = AppError::git("fatal: Remote branch dev not found in upstream origin");
+        superseded(repository_read_failed(&repo.store, &snapshot, &read, None, inconclusive), "read error");
+        let offline = AppError::git("fatal: unable to access: Could not resolve host: example.test");
+        superseded(repository_read_failed(&repo.store, &snapshot, &read, None, offline), "unreachable");
+        superseded(mark_updating(&repo.store, &snapshot, &read).map(|_| unreachable!()), "start");
+        superseded(restore_cancelled(&repo.store, &snapshot, &read).map(|_| unreachable!()), "cancel");
+    }
+
+    /// Round 2, A1: an older attempt's gone answer, on the same URL, branch
+    /// and subpath, loses to a newer attempt that recorded a newer revision or
+    /// held a newer merge meanwhile; neither is overwritten or dropped.
+    #[test]
+    fn a_stale_gone_answer_leaves_a_newer_revision_and_merge_alone() {
+        use crate::core::skill_update_merge::pending;
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let older = stored_skill(&repo.store, "a");
+        let older_read = Binding::of(&repo.store, &older).unwrap();
+        let second = commit_file(&dir, "skills/a/SKILL.md", "---\nname: a\n---\nsecond\n");
+        git_in(&dir, &["rm", "-rq", "skills/a"]);
+        let gone = commit_file(&dir, "README.md", "a moved out\n");
+        let source = git_source_from_skill(&older).unwrap();
+
+        // A newer update installed `second` meanwhile.
+        repo.store
+            .update_skill_source_metadata("a", Some(&url), Some("skills/a"), None, Some(&second))
+            .unwrap();
+        repo.store.update_skill_check_state("a", Some(&second), "up_to_date", None).unwrap();
+        let err = try_apply_read(&repo.store, &older, &older_read, &source, &dir, &gone).unwrap_err();
+        assert!(err.message.contains("updated again"), "{}", err.message);
+        let after = stored_skill(&repo.store, "a");
+        assert_eq!(after.source_revision.as_deref(), Some(second.as_str()));
+        assert_eq!(after.update_status, "up_to_date");
+
+        // A newer attempt held a merge meanwhile.
+        let newer = stored_skill(&repo.store, "a");
+        let newer_read = Binding::of(&repo.store, &newer).unwrap();
+        hold_merge(&newer, "a");
+        repo.store.update_skill_check_state("a", Some(&second), "update_available", None).unwrap();
+        let held = pending::fingerprint("a").unwrap();
+        assert!(try_apply_read(&repo.store, &newer, &newer_read, &source, &dir, &gone).is_err());
+        assert_eq!(pending::fingerprint("a").unwrap(), held);
+        assert_eq!(stored_skill(&repo.store, "a").update_status, "update_available");
+
+        // An attempt that read that very merge drops it with the answer.
+        let current = stored_skill(&repo.store, "a");
+        let result = apply_fetched(&repo.store, &current, &source, &dir, &gone);
+        assert_eq!(result.skill.update_status, source_state::SOURCE_GONE);
+        assert!(pending::fingerprint("a").unwrap().is_none());
+    }
+
+    /// The library copy of monorepo skill `a`, as installed: what lets an
+    /// update of it at the same revision record without touching files.
+    fn as_installed(dir: &Path, mut skill: SkillRecord) -> SkillRecord {
+        skill.content_hash = Some(crate::core::content_hash::hash_directory(&dir.join("skills/a")).unwrap());
+        skill
+    }
+
+    const SAME_REVISION_PROBE_ENV: &str = "SKILLS_MANAGER_SAME_REVISION_PROBE";
+
+    /// Round 3 and Round 4, A1: two attempts read the same revision with
+    /// nothing held, so the skill's row looks the same to both. The newer
+    /// one, in another process (the CLI beside the desktop app), finds the
+    /// source back and saves `up_to_date`. The older one answering
+    /// afterwards, with a network failure, a gone source or another failure,
+    /// saves nothing.
+    #[test]
+    fn a_stale_answer_at_the_same_revision_leaves_a_newer_up_to_date_from_another_process_alone() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let source = git_source_from_skill(&stored_skill(&repo.store, "a")).unwrap();
+        // Recorded as an update records it, so the row's source fields are
+        // what the newer attempt writes again.
+        apply_fetched(&repo.store, &as_installed(&dir, stored_skill(&repo.store, "a")), &source, &dir, &first);
+        repo.store
+            .update_skill_check_state("a", Some(&first), source_state::SOURCE_UNREACHABLE, Some("offline"))
+            .unwrap();
+        let older = as_installed(&dir, stored_skill(&repo.store, "a"));
+        let older_read = Binding::of(&repo.store, &older).unwrap();
+
+        let name = concat!(module_path!(), "::same_revision_answer_probe").split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(SAME_REVISION_PROBE_ENV, repo._tmp.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stored_skill(&repo.store, "a").update_status, "up_to_date");
+        let answer = |store: &SkillStore| {
+            let skill = stored_skill(store, "a");
+            (skill.update_status, skill.last_check_error, skill.remote_revision, skill.source_revision, skill.last_checked_at)
+        };
+        let recovered = answer(&repo.store);
+        assert_eq!(recovered.1, None);
+        let superseded = |result: Result<UpdateSkillResult, AppError>, path: &str| {
+            let err = result.err().unwrap_or_else(|| panic!("{path}: recorded"));
+            assert!(err.message.contains("updated again"), "{path}: {}", err.message);
+            assert_eq!(answer(&repo.store), recovered, "{path}");
+        };
+
+        let offline = AppError::git("fatal: unable to access: Could not resolve host: example.test");
+        superseded(repository_read_failed(&repo.store, &older, &older_read, Some(&first), offline), "unreachable");
+        let inconclusive = AppError::git("fatal: Remote branch dev not found in upstream origin");
+        superseded(repository_read_failed(&repo.store, &older, &older_read, Some(&first), inconclusive), "error");
+        git_in(&dir, &["rm", "-rq", "skills/a"]);
+        let gone = commit_file(&dir, "README.md", "a moved out\n");
+        superseded(try_apply_read(&repo.store, &older, &older_read, &source, &dir, &gone), "gone");
+    }
+
+    /// The newer attempt of the test above, in a process of its own: the
+    /// library is the parent test's, named by its temp folder.
+    #[test]
+    #[ignore = "run by a_stale_answer_at_the_same_revision_leaves_a_newer_up_to_date_from_another_process_alone in a child process"]
+    fn same_revision_answer_probe() {
+        let Some(root) = std::env::var_os(SAME_REVISION_PROBE_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let _lock = central_repo::test_base_dir_lock();
+        central_repo::set_test_home_dir_override(Some(root.join("home")));
+        central_repo::set_test_config_path_override(Some(root.join("config.json")));
+        central_repo::set_test_base_dir_override(Some(root.join("repo")));
+        let store = SkillStore::new(&root.join("repo").join("test.db")).unwrap();
+        let dir = root.join("monorepo");
+        let revision = git_in(&dir, &["rev-parse", "HEAD"]);
+        let skill = as_installed(&dir, stored_skill(&store, "a"));
+        let source = git_source_from_skill(&skill).unwrap();
+
+        let newer = apply_fetched(&store, &skill, &source, &dir, &revision);
+        assert_eq!(newer.skill.update_status, "up_to_date");
+    }
+
+    /// Round 2, A2: the held merge goes only once `source_gone` is saved. A
+    /// write the database refuses puts it back, and the update stays a
+    /// retryable failure.
+    #[test]
+    fn a_gone_answer_that_cannot_be_saved_keeps_the_held_merge() {
+        use crate::core::skill_update_merge::pending;
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        git_in(&dir, &["rm", "-rq", "skills/a"]);
+        git_in(&dir, &["commit", "-qm", "retire a"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let snapshot = stored_skill(&repo.store, "a");
+        let source = git_source_from_skill(&snapshot).unwrap();
+        hold_merge(&snapshot, "a");
+        let held = pending::fingerprint("a").unwrap();
+
+        let db = rusqlite::Connection::open(central_repo::base_dir().join("test.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON skills WHEN NEW.update_status = 'source_gone' \
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+        )
+        .unwrap();
+        assert!(try_apply_fetched(&repo.store, &snapshot, &source, &dir, &head).is_err());
+        assert_eq!(pending::fingerprint("a").unwrap(), held);
+        assert_eq!(stored_skill(&repo.store, "a").update_status, "error");
+        db.execute_batch("DROP TRIGGER refuse;").unwrap();
+
+        let result = apply_fetched(&repo.store, &stored_skill(&repo.store, "a"), &source, &dir, &head);
+        assert_eq!(result.skill.update_status, source_state::SOURCE_GONE);
+        assert!(!pending::dir_for("a").unwrap().exists());
+    }
+
+    /// The held merge goes before the source is recorded gone. A record that
+    /// cannot be dropped keeps the update a retryable failure (review #7).
+    #[test]
+    fn a_held_merge_that_cannot_be_dropped_keeps_the_update_retryable() {
+        use crate::core::skill_update_merge::pending;
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        git_in(&dir, &["rm", "-rq", "skills/a"]);
+        git_in(&dir, &["commit", "-qm", "retire a"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let snapshot = stored_skill(&repo.store, "a");
+        let source = git_source_from_skill(&snapshot).unwrap();
+
+        hold_merge(&snapshot, "another-skill");
+        let err = try_apply_fetched(&repo.store, &snapshot, &source, &dir, &head).unwrap_err();
+        let after = stored_skill(&repo.store, "a");
+        assert_eq!(after.update_status, "error");
+        assert_eq!(after.last_check_error.as_deref(), Some(err.message.as_str()));
+        assert!(pending::dir_for("a").unwrap().join("merge.json").exists());
+
+        hold_merge(&snapshot, "a");
+        let result = apply_fetched(&repo.store, &stored_skill(&repo.store, "a"), &source, &dir, &head);
+        assert_eq!(result.skill.update_status, source_state::SOURCE_GONE);
+        assert!(!pending::dir_for("a").unwrap().exists());
+    }
+
+    /// A new diagnosis replaces a source state: an unreachable skill found
+    /// gone is gone, and an inconclusive failure keeps the state (review #3).
+    #[test]
+    fn only_a_new_diagnosis_replaces_a_source_state() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        repo.store
+            .update_skill_check_state("a", Some(&first), source_state::SOURCE_UNREACHABLE, Some("offline"))
+            .unwrap();
+        let snapshot = stored_skill(&repo.store, "a");
+
+        let inconclusive = AppError::git("fatal: Remote branch dev not found in upstream origin");
+        let read = Binding::of(&repo.store, &snapshot).unwrap();
+        let err = repository_read_failed(&repo.store, &snapshot, &read, Some("other"), inconclusive).unwrap_err();
+        assert!(err.message.contains("Remote branch"));
+        let after = stored_skill(&repo.store, "a");
+        assert_eq!(after.update_status, source_state::SOURCE_UNREACHABLE);
+        assert_eq!(after.last_check_error.as_deref(), Some("offline"));
+        assert_eq!(after.remote_revision.as_deref(), Some(first.as_str()));
+
+        git_in(&dir, &["rm", "-rq", "skills/a"]);
+        git_in(&dir, &["commit", "-qm", "retire a"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let source = git_source_from_skill(&snapshot).unwrap();
+        let result = apply_fetched(&repo.store, &snapshot, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, source_state::SOURCE_GONE);
+        assert!(result.skill.last_check_error.is_none());
     }
 
     /// The reported bug, end to end through the real check: a commit that only
