@@ -256,7 +256,7 @@ pub fn take_startup_conversion() -> Option<scenario_service::StartupConversion> 
 /// (#653). A no-op when every record matches. Never fatal, and whatever failed
 /// is still off its mode at the next launch, so it is retried.
 fn convert_deployments_at_startup(store: &SkillStore) -> Option<scenario_service::StartupConversion> {
-    let conversion = match scenario_service::convert_targets_to_sync_mode(store) {
+    let conversion = match scenario_service::convert_targets_at_startup(store) {
         Ok(conversion) => conversion,
         Err(err) => {
             central_repo::record_startup_error(format!(
@@ -540,12 +540,15 @@ fn journal_repointed_copy(
             .and_then(|skill| skill.content_hash);
         copy_journal::record_written_copy(
             store,
-            skill_id,
-            key.to_path_buf(),
-            link,
-            written_digest,
-            tools,
-            content_hash.as_deref(),
+            copy_journal::WrittenCopy {
+                skill_id,
+                key: key.to_path_buf(),
+                target: link,
+                written_digest,
+                source_hash: content_hash.as_deref(),
+                pending_rows: tools,
+                owed_reports: Vec::new(),
+            },
         );
     }
 }
@@ -939,6 +942,23 @@ mod tests {
                 RefusedRowWrites(conn)
             }
 
+            /// Make the database refuse the first row write of `skill` for
+            /// `agent` while the guard lives, as a write lost once to a busy
+            /// lock would; the writes after it go through.
+            fn refuse_first_row_write(&self, skill: &str, agent: &str) -> RefusedRowWrites {
+                let conn = rusqlite::Connection::open(self.tmp.path().join("test.db")).unwrap();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE refused_row_write (refused INTEGER); \
+                     CREATE TRIGGER refuse_row_writes BEFORE INSERT ON skill_targets \
+                     WHEN NEW.skill_id = '{skill}' AND NEW.tool = '{agent}' \
+                     AND NOT EXISTS (SELECT 1 FROM refused_row_write) \
+                     BEGIN INSERT INTO refused_row_write VALUES (1); \
+                     SELECT RAISE(FAIL, 'row write refused once for the test'); END;"
+                ))
+                .unwrap();
+                RefusedRowWrites(conn)
+            }
+
             /// Make the database refuse every audit row while the guard lives.
             fn refuse_audit_writes(&self) -> RefusedRowWrites {
                 let conn = rusqlite::Connection::open(self.tmp.path().join("test.db")).unwrap();
@@ -1065,9 +1085,10 @@ mod tests {
 
         impl Drop for RefusedRowWrites {
             fn drop(&mut self) {
-                let _ = self
-                    .0
-                    .execute_batch("DROP TRIGGER IF EXISTS refuse_row_writes");
+                let _ = self.0.execute_batch(
+                    "DROP TRIGGER IF EXISTS refuse_row_writes; \
+                     DROP TABLE IF EXISTS refused_row_write;",
+                );
             }
         }
 
@@ -1821,6 +1842,101 @@ mod tests {
             assert_eq!(lib.audited_agents(), [Some("antigravity".to_string())]);
 
             assert_claude_code_announced_once(&lib);
+        }
+
+        /// Round 6 B6a: the database refuses skill-a's row once, right after
+        /// its junction became a copy, and the deployment of skill-b in the
+        /// same pass records skill-a's copy before the pass counts. Both
+        /// conversions are announced and audited by this start, and skill-a
+        /// is not reported as still on the old mode.
+        #[cfg(windows)]
+        #[test]
+        fn a_row_healed_later_in_the_same_start_is_counted_by_that_start() {
+            let lib = library(&["antigravity"]);
+            let _withheld = sync_engine::withhold_symlink_privilege();
+            lib.deploy_as_junctions("skill-a", &["antigravity"]);
+            lib.deploy_as_junctions("skill-b", &["antigravity"]);
+            central_repo::take_startup_errors();
+
+            let refused = lib.refuse_first_row_write("skill-a", "antigravity");
+            let conversion = convert_deployments_at_startup(&lib.store).expect("a notice");
+            drop(refused);
+            assert_eq!(per_agent(&conversion), [("antigravity", "Antigravity", 2)]);
+            assert_eq!(conversion.converted, 2);
+            for skill in ["skill-a", "skill-b"] {
+                assert!(!lib.is_link(skill, "antigravity"), "{skill}: a copy");
+                assert!(lib.target(skill, "antigravity").join("SKILL.md").is_file());
+                assert_eq!(lib.recorded_mode(skill, "antigravity"), "copy", "{skill}");
+            }
+            let audits = lib.conversion_audits();
+            assert_eq!(audits.len(), 1);
+            assert_eq!(
+                audits[0].detail.as_deref(),
+                Some("startup: converted 2 deployment(s) to their sync mode: antigravity (2)")
+            );
+            assert_eq!(audits[0].tool.as_deref(), Some("antigravity"));
+            let errors = central_repo::take_startup_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+
+            assert_eq!(convert_deployments_at_startup(&lib.store), None, "once");
+            assert_eq!(lib.conversion_audits().len(), 1);
+            assert!(!lib.journal_file().exists(), "nothing left owed");
+        }
+
+        /// Round 6 B6b: a fresh conversion is recorded, and the audit row of
+        /// the start that announces it cannot be written. The conversion stays
+        /// owed, and the next start announces it again and writes the row:
+        /// for a junction made a copy, and for one made a true symlink, which
+        /// journals no copy.
+        #[cfg(windows)]
+        #[test]
+        fn a_fresh_conversion_stays_owed_until_it_is_audited() {
+            for to_copy in [true, false] {
+                let lib = library(&["antigravity"]);
+                let _withheld = to_copy.then(sync_engine::withhold_symlink_privilege);
+                if !to_copy && !sync_engine::true_dir_symlinks_available(lib.tmp.path()) {
+                    eprintln!("skipped: this machine cannot make a true directory symlink");
+                    continue;
+                }
+                let case = if to_copy { "copy" } else { "symlink" };
+                lib.deploy_as_junctions("demo", &["antigravity"]);
+                central_repo::take_startup_errors();
+
+                {
+                    let _refused = lib.refuse_audit_writes();
+                    let unaudited = convert_deployments_at_startup(&lib.store).expect("a notice");
+                    assert_eq!(
+                        per_agent(&unaudited),
+                        [("antigravity", "Antigravity", 1)],
+                        "{case}"
+                    );
+                }
+                assert_eq!(lib.recorded_mode("demo", "antigravity"), case);
+                assert_eq!(lib.is_link("demo", "antigravity"), !to_copy, "{case}");
+                assert!(lib.conversion_audits().is_empty(), "{case}");
+
+                let audited = convert_deployments_at_startup(&lib.store)
+                    .unwrap_or_else(|| panic!("{case}: the conversion is announced again"));
+                assert_eq!(
+                    per_agent(&audited),
+                    [("antigravity", "Antigravity", 1)],
+                    "{case}"
+                );
+                assert_eq!(
+                    lib.audited_agents(),
+                    [Some("antigravity".to_string())],
+                    "{case}"
+                );
+
+                assert_eq!(
+                    convert_deployments_at_startup(&lib.store),
+                    None,
+                    "{case}: once"
+                );
+                assert_eq!(lib.conversion_audits().len(), 1, "{case}");
+                assert!(central_repo::take_startup_errors().is_empty(), "{case}");
+                assert!(!lib.journal_file().exists(), "{case}: nothing left owed");
+            }
         }
 
         /// Round 2 B6: a conversion whose write failed and that left a pair

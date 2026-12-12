@@ -423,11 +423,24 @@ fn reconcile_unrecorded_copies(
     Ok(reconciled)
 }
 
-/// The conversions an earlier start made but could not count, whose rows now
-/// say `copy` (by `rows`). Reading them takes nothing: only a start that
+/// The conversions at app start still to be announced and audited, whatever
+/// their deployments are now. Reading them takes nothing: only a start that
 /// announces and audits them removes them ([`record_startup_conversion`]).
-fn owed_reports(store: &SkillStore, rows: &[SkillTargetRecord]) -> Vec<(String, String)> {
-    copy_journal::Journal::load(store).owed_reports(rows)
+fn owed_reports(store: &SkillStore) -> Vec<(String, String)> {
+    copy_journal::Journal::load(store).owed_reports()
+}
+
+/// The conversions `announced` at app start stay owed until their audit row
+/// is written ([`acknowledge_reports`]).
+fn owe_reports(store: &SkillStore, announced: &[(String, String)]) {
+    let mut journal = copy_journal::Journal::load(store);
+    journal.owe_reports(announced);
+    if let Err(err) = journal.save(store) {
+        log::warn!(
+            "Cannot update the journal of unrecorded copies: {err:#}; \
+             if their audit row cannot be written either, no start announces them again"
+        );
+    }
 }
 
 /// The conversions `reported` were announced and audited.
@@ -442,34 +455,6 @@ fn acknowledge_reports(store: &SkillStore, reported: &[(String, String)]) {
             "Cannot update the journal of unrecorded copies: {err:#}; \
              the next start announces these conversions again"
         );
-    }
-}
-
-/// The pairs a conversion at app start wrote but could not count because a
-/// row did not follow: a later start announces them once their rows are
-/// recorded.
-fn defer_reports(store: &SkillStore, failed: &[(String, String)]) {
-    let rows = match store.get_all_targets() {
-        Ok(rows) => rows,
-        Err(err) => {
-            log::warn!("Cannot read the deployments to journal their conversions: {err}");
-            return;
-        }
-    };
-    let mut journal = copy_journal::Journal::load(store);
-    let mut memo = HashMap::new();
-    for (skill_id, tool) in failed {
-        let row = rows
-            .iter()
-            .find(|row| row.skill_id == *skill_id && row.tool == *tool);
-        if let Some(row) = row {
-            let key = ownership_key(Path::new(&row.target_path), &mut memo);
-            journal.defer_report(skill_id, &key, tool);
-        }
-    }
-    journal.prune(&rows);
-    if let Err(err) = journal.save(store) {
-        log::warn!("Cannot update the journal of unrecorded copies: {err:#}");
     }
 }
 
@@ -538,8 +523,8 @@ fn targets_off_sync_mode(store: &SkillStore) -> Result<OffModeTargets, AppError>
 /// the ownership checks and the shared-directory handling are the batch's own
 /// and no pair that was not deployed gets deployed. Returns how many pairs
 /// were converted; any pair still on the old mode afterwards is an error, not
-/// a silent success. Conversions an earlier start could not count stay owed
-/// to the next start's notice: this pass reports none of them.
+/// a silent success. Conversions a start still owes its notice stay owed:
+/// this pass reports none of them.
 pub fn resync_targets_to_sync_mode(store: &SkillStore) -> Result<usize, AppError> {
     let conversion = convert_targets_to_sync_mode(store)?;
     match conversion.error {
@@ -548,17 +533,16 @@ pub fn resync_targets_to_sync_mode(store: &SkillStore) -> Result<usize, AppError
     }
 }
 
-/// What [`convert_targets_to_sync_mode`] changed, pair by pair.
+/// What [`convert_targets_to_sync_mode`] or [`convert_targets_at_startup`]
+/// changed, pair by pair.
 #[derive(Debug, Default)]
 pub struct SyncModeConversion {
     /// `(skill_id, tool)` pairs that were off their mode and no longer are.
     pub converted: Vec<(String, String)>,
-    /// Pairs an earlier start converted but could not count, whose rows now
-    /// say `copy`. They stay owed until a start announces and audits them
-    /// ([`record_startup_conversion`]); no other caller reports them.
+    /// At app start only: pairs an earlier start converted but could not
+    /// announce and audit, now deployed as their rows say. They stay owed
+    /// until a start announces and audits them ([`record_startup_conversion`]).
     pub deferred: Vec<(String, String)>,
-    /// Pairs that were off their mode and still are.
-    pub not_converted: Vec<(String, String)>,
     /// Why the rest were not converted; they stay off their mode, so the
     /// next conversion retries them.
     pub error: Option<AppError>,
@@ -570,23 +554,35 @@ pub struct SyncModeConversion {
 /// pair that could not be inspected is reported, never counted.
 ///
 /// Rows that an earlier write left unrecorded are first brought to what is on
-/// disk. A pair an earlier start converted but could not count for that
-/// reason is returned in `deferred` once its row is recorded, and stays owed:
-/// this pass announces nothing and takes nothing out of the journal.
+/// disk. This pass owes no conversion to the notice at app start and takes
+/// none out of the journal.
 pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConversion, AppError> {
+    convert_off_mode_targets(store, AddPurpose::Deploy)
+}
+
+/// [`convert_targets_to_sync_mode`] for the conversion at app start, whose
+/// notice and audit row tell the owner what changed
+/// ([`record_startup_conversion`]).
+///
+/// Each copy it writes owes that report from the moment it is journaled,
+/// before any row is written ([`copy_journal`]). A pair whose row failed
+/// still counts as converted once another skill's deployment in this pass
+/// records it, and one left unrecorded is reported by a later start, once
+/// its row is: neither is lost nor taken for still on the old mode.
+pub fn convert_targets_at_startup(store: &SkillStore) -> Result<SyncModeConversion, AppError> {
+    convert_off_mode_targets(store, AddPurpose::ConvertAtStartup)
+}
+
+fn convert_off_mode_targets(
+    store: &SkillStore,
+    purpose: AddPurpose,
+) -> Result<SyncModeConversion, AppError> {
     let mut rows = store.get_all_targets().map_err(AppError::db)?;
     reconcile_unrecorded_copies(store, &mut rows, true)?;
-    let deferred = owed_reports(store, &rows);
     let OffModeTargets {
         stale,
         uninspectable,
     } = targets_off_sync_mode(store)?;
-    if stale.is_empty() && uninspectable.is_empty() {
-        return Ok(SyncModeConversion {
-            deferred,
-            ..SyncModeConversion::default()
-        });
-    }
     let mut tools_by_skill: Vec<(String, Vec<String>)> = Vec::new();
     for (skill_id, tool) in &stale {
         match tools_by_skill.last_mut() {
@@ -597,7 +593,7 @@ pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConver
     let mut first_error: Option<AppError> = None;
     let mut written: HashSet<(String, String)> = HashSet::new();
     for (skill_id, tools) in &tools_by_skill {
-        match apply_add(store, std::slice::from_ref(skill_id), tools, false) {
+        match apply_add(store, std::slice::from_ref(skill_id), tools, purpose) {
             Ok(outcome) => written.extend(outcome.written),
             Err(e) => {
                 log::warn!("sync mode resync: skill {skill_id} was not converted: {e}");
@@ -607,10 +603,22 @@ pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConver
     }
 
     let mut judge = OffModeJudge::new(store)?;
+    let owed = if purpose == AddPurpose::ConvertAtStartup {
+        owed_reports(store)
+    } else {
+        Vec::new()
+    };
     let total = stale.len() + uninspectable.len();
     let (converted, not_converted): (Vec<_>, Vec<_>) = stale.into_iter().partition(|pair| {
-        written.contains(pair) && deployment_verified(store, &mut judge, &pair.0, &pair.1)
+        (written.contains(pair) || owed.contains(pair))
+            && deployment_verified(store, &mut judge, &pair.0, &pair.1)
     });
+    let deferred = owed
+        .into_iter()
+        .filter(|pair| {
+            !converted.contains(pair) && deployment_verified(store, &mut judge, &pair.0, &pair.1)
+        })
+        .collect();
     let mut still_off_mode: Vec<String> = not_converted
         .iter()
         .map(|(skill_id, tool)| format!("{skill_id}@{tool}"))
@@ -635,7 +643,6 @@ pub fn convert_targets_to_sync_mode(store: &SkillStore) -> Result<SyncModeConver
     Ok(SyncModeConversion {
         converted,
         deferred,
-        not_converted,
         error,
     })
 }
@@ -697,16 +704,15 @@ pub struct StartupConversion {
 /// stops following library edits, so the owner is told how many changed and
 /// for which agent. Nothing converted: no row and no notice.
 ///
-/// The conversions an earlier start could not count (`deferred`) are
-/// announced with this start's, and leave the journal only once the audit row
-/// is written; the caller keeps the notice until the window asks, which
-/// cannot fail. The pairs this start wrote but could not count are journaled
-/// for a later start instead.
+/// The conversions an earlier start could not announce and audit
+/// (`deferred`) are announced with this start's. Every announced conversion
+/// is owed in the journal until the audit row is written, so a start whose
+/// audit fails leaves them all to the next one; the caller keeps the notice
+/// until the window asks, which cannot fail.
 pub fn record_startup_conversion(
     store: &SkillStore,
     conversion: &SyncModeConversion,
 ) -> Option<StartupConversion> {
-    defer_reports(store, &conversion.not_converted);
     let mut converted = conversion.converted.clone();
     for pair in &conversion.deferred {
         if !converted.contains(pair) {
@@ -742,11 +748,12 @@ pub fn record_startup_conversion(
     if let [only] = agents.as_slice() {
         draft = draft.tool(only.agent.clone());
     }
+    owe_reports(store, &converted);
     match store.try_log_audit(draft.ok()) {
-        Ok(()) => acknowledge_reports(store, &conversion.deferred),
+        Ok(()) => acknowledge_reports(store, &converted),
         Err(err) => log::warn!(
             "Cannot write the audit row of the conversion at startup: {err:#}; \
-             the conversions an earlier start could not count stay to be announced"
+             the next start announces these conversions again"
         ),
     }
 
@@ -1205,6 +1212,9 @@ fn adopted_target_record(
 /// to it: a row whose update fails is then recognized later by what was
 /// written, not by what the library holds by then. Nothing to journal after a
 /// link, when nothing was written, or when every row already says `copy`.
+///
+/// The conversions of those rows' agents among `owed_at_startup` are owed to
+/// the notice at app start in the same write.
 fn journal_written_copy(
     store: &SkillStore,
     evidence: &mut PathEvidence,
@@ -1212,12 +1222,13 @@ fn journal_written_copy(
     target: &Path,
     deployed: &sync_engine::Deployment,
     source_hash: Option<&str>,
+    owed_at_startup: &[String],
 ) {
     let Some(written_digest) = deployed.written_digest.as_deref() else {
         return;
     };
     let key = evidence.key(target);
-    let pending_rows = evidence
+    let pending_rows: Vec<String> = evidence
         .rows
         .get(&key)
         .into_iter()
@@ -1225,14 +1236,22 @@ fn journal_written_copy(
         .filter(|(owner, _, mode)| owner == skill_id && mode != deployed.mode.as_str())
         .map(|(_, tool, _)| tool.clone())
         .collect();
+    let owed_reports = pending_rows
+        .iter()
+        .filter(|tool| owed_at_startup.contains(tool))
+        .cloned()
+        .collect();
     copy_journal::record_written_copy(
         store,
-        skill_id,
-        key,
-        target,
-        written_digest,
-        pending_rows,
-        source_hash,
+        copy_journal::WrittenCopy {
+            skill_id,
+            key,
+            target,
+            written_digest,
+            source_hash,
+            pending_rows,
+            owed_reports,
+        },
     );
 }
 
@@ -1325,6 +1344,7 @@ pub(crate) fn refresh_from_library(
         target,
         &deployed,
         skill.content_hash.as_deref(),
+        &[],
     );
     let actual = deployed.mode;
     for mut row in rows.into_iter().filter(|row| row.skill_id == skill.id) {
@@ -1522,6 +1542,7 @@ pub fn sync_desired_targets(
                     &desired.target,
                     &deployed,
                     desired.source_hash.as_deref(),
+                    &[],
                 );
                 if let Err(e) = record_shared_mode(
                     store,
@@ -1897,6 +1918,7 @@ pub fn sync_skill_to_active_scenario(
                             &target,
                             &deployed,
                             skill.content_hash.as_deref(),
+                            &[],
                         );
                         if let Err(e) = record_shared_mode(
                             store,
@@ -2232,6 +2254,7 @@ pub fn sync_single_skill_to_tool(
         &target,
         &deployed,
         skill.content_hash.as_deref(),
+        &[],
     );
     let actual_mode = deployed.mode;
 
@@ -2355,7 +2378,7 @@ pub fn add_skills_to_tools(
         return Ok(HashSet::new());
     }
     set_active_preset_tool_toggles(store, skill_ids, tool_keys, true)?;
-    apply_add(store, skill_ids, tool_keys, false).map(|outcome| outcome.written)
+    apply_add(store, skill_ids, tool_keys, AddPurpose::Deploy).map(|outcome| outcome.written)
 }
 
 /// Check the same targets and ownership rules as batch deployment without writing.
@@ -2367,7 +2390,18 @@ pub fn preflight_add_skills_to_tools(
     if skill_ids.is_empty() || tool_keys.is_empty() {
         return Ok(());
     }
-    apply_add(store, skill_ids, tool_keys, true).map(|_| ())
+    apply_add(store, skill_ids, tool_keys, AddPurpose::Preflight).map(|_| ())
+}
+
+/// What a batch deployment ([`apply_add`]) is run for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddPurpose {
+    /// Check every pair as a deployment would, writing nothing.
+    Preflight,
+    Deploy,
+    /// Convert the pairs off their mode at app start: each copy written for
+    /// one of them owes the start's notice and audit ([`copy_journal`]).
+    ConvertAtStartup,
 }
 
 /// What a batch deployment wrote.
@@ -2383,8 +2417,14 @@ fn apply_add(
     store: &SkillStore,
     skill_ids: &[String],
     tool_keys: &[String],
-    preflight_only: bool,
+    purpose: AddPurpose,
 ) -> Result<AddOutcome, AppError> {
+    let preflight_only = purpose == AddPurpose::Preflight;
+    let owed_at_startup: &[String] = if purpose == AddPurpose::ConvertAtStartup {
+        tool_keys
+    } else {
+        &[]
+    };
     let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
     let disabled = tool_service::get_disabled_tools(store);
 
@@ -2611,6 +2651,7 @@ fn apply_add(
                     target,
                     &deployed,
                     skill.content_hash.as_deref(),
+                    owed_at_startup,
                 );
                 match record_shared_mode(
                     store,
