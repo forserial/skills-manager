@@ -14,12 +14,67 @@ use std::{collections::BTreeMap, path::Path, sync::OnceLock, time::Duration};
 
 const SETTING: &str = "backup_push_health";
 
+/// `text` with every remote URL in it cut down to what may be kept or shown:
+/// no user part (`https://user:token@host/…`, `user@host:path`), query or
+/// fragment, any of which can carry a secret or an account name (sm-2eo.6).
+/// The value of an `Authorization` header, or of a `Bearer` or `Basic`
+/// credential a host or helper repeats, goes too.
 pub fn sanitize(text: &str) -> String {
     static USERINFO: OnceLock<Regex> = OnceLock::new();
-    USERINFO
+    static QUERY: OnceLock<Regex> = OnceLock::new();
+    static SCP_USER: OnceLock<Regex> = OnceLock::new();
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    static SCHEME: OnceLock<Regex> = OnceLock::new();
+    let text = HEADER
+        .get_or_init(|| Regex::new(r"(?i)\b((?:proxy-)?authorization\s*:)[^\r\n]*").unwrap())
+        .replace_all(text, "${1} ***");
+    // A credential, not a word: it has a digit or a base64 or token symbol.
+    let text = SCHEME
+        .get_or_init(|| Regex::new(r"(?i)\b(bearer|basic)(\s+)([A-Za-z0-9._~+/=\-]{6,})").unwrap())
+        .replace_all(&text, |caps: &regex::Captures| {
+            let value = &caps[3];
+            if value.chars().any(|c| c.is_ascii_digit() || "._~+/=-".contains(c)) {
+                format!("{}{}***", &caps[1], &caps[2])
+            } else {
+                caps[0].to_string()
+            }
+        });
+    let text = USERINFO
         .get_or_init(|| Regex::new(r"([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/\s?#]*@").unwrap())
-        .replace_all(text, "${1}")
+        .replace_all(&text, "${1}");
+    let text = QUERY
+        .get_or_init(|| {
+            Regex::new(r#"([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s?#'"<>]*)[?#][^\s'"<>]*"#).unwrap()
+        })
+        .replace_all(&text, "${1}");
+    // Git's scp-like form, wherever a word starts.
+    SCP_USER
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?m)(^|[\s'"(\[=,])[A-Za-z0-9._~%+\-]+@([A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:)"#,
+            )
+            .unwrap()
+        })
+        .replace_all(&text, "${1}${2}")
         .into_owned()
+}
+
+/// A private key for the endpoint git addresses with `url`, so remotes that
+/// look alike once shown (two routes on one gateway, two SSH users on one
+/// host) keep apart records. It is a hash: the settings never hold the query
+/// or user it includes. An http(s) user part is left out of it: that is a
+/// credential, not part of the address.
+pub(crate) fn endpoint_key(url: &str) -> String {
+    let url = url.trim();
+    let mut address = super::git_credentials::split_credentials_from_url(url)
+        .map_or_else(|| url.to_string(), |(_, clean)| clean);
+    let lower = address.to_ascii_lowercase();
+    if lower.contains("://") && !lower.starts_with("file://") {
+        if let Some(fragment) = address.find('#') {
+            address.truncate(fragment);
+        }
+    }
+    format!("{:x}", Sha256::digest(address.as_bytes()))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -33,6 +88,9 @@ pub struct PushHistory {
 #[derive(Default, Serialize, Deserialize, PartialEq)]
 struct Stored {
     remote: String,
+    /// [`endpoint_key`] of the remote; absent in histories kept before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
     branch: String,
     #[serde(default)]
     snapshot_tags: Option<BTreeMap<String, String>>,
@@ -42,7 +100,7 @@ struct Stored {
 
 // Standalone repositories do not have manager settings. Never create a
 // database as a side effect of asking Git for status.
-fn connection(dir: &Path, flags: OpenFlags) -> Result<Option<Connection>> {
+pub(super) fn connection(dir: &Path, flags: OpenFlags) -> Result<Option<Connection>> {
     let Some(path) = central_repo::backup_settings_path(dir) else {
         return Ok(None);
     };
@@ -54,7 +112,7 @@ fn connection(dir: &Path, flags: OpenFlags) -> Result<Option<Connection>> {
     Ok(Some(conn))
 }
 
-fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+pub(super) fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| {
             r.get(0)
@@ -62,7 +120,7 @@ fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-fn save(conn: &Connection, key: &str, value: &str) -> Result<()> {
+pub(super) fn save(conn: &Connection, key: &str, value: &str) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
         params![key, value],
@@ -85,18 +143,30 @@ pub(super) fn sanitize_legacy_setting(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn load(raw: Option<&str>, remote: &str, branch: &str) -> Result<Stored> {
+/// The history for origin at `url` (its raw URL, empty without one) and
+/// `branch`, or a new one.
+fn load(raw: Option<&str>, url: &str, branch: &str) -> Result<Stored> {
+    let remote = sanitize(url.trim());
+    let endpoint = endpoint_key(url);
     if let Some(raw) = raw {
         let mut stored: Stored =
             serde_json::from_str(raw).context("Invalid backup push history")?;
-        if stored.remote == remote && stored.branch == branch {
+        // Kept before the key existed, it matches by how the remote is shown.
+        let same_remote = match &stored.endpoint {
+            Some(kept) => *kept == endpoint,
+            None => sanitize(&stored.remote) == remote,
+        };
+        if same_remote && stored.branch == branch {
+            stored.remote = remote;
+            stored.endpoint = Some(endpoint);
             stored.history.last_push_error =
                 stored.history.last_push_error.as_deref().map(sanitize);
             return Ok(stored);
         }
     }
     Ok(Stored {
-        remote: remote.into(),
+        remote,
+        endpoint: Some(endpoint),
         branch: branch.into(),
         ..Default::default()
     })
@@ -238,10 +308,7 @@ fn persist_push(dir: &Path, error: Option<&str>) -> Result<()> {
     let Some(mut conn) = connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
         return Ok(());
     };
-    let remote = git_backup::raw_remote_url(dir)
-        .as_deref()
-        .map(sanitize)
-        .unwrap_or_default();
+    let remote = git_backup::raw_remote_url(dir).unwrap_or_default();
     let branch = git_backup::current_branch(dir);
     let local_tags = local_snapshot_tags(dir)?;
     if error.is_none() {
@@ -330,14 +397,16 @@ fn looks_like_push_error(msg: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-fn read(conn: &Connection, remote: &str, branch: &str) -> Result<(Stored, Option<String>)> {
+/// The push history for origin at `url` (raw, empty without one) and the
+/// automatic round's last error.
+fn read(conn: &Connection, url: &str, branch: &str) -> Result<(Stored, Option<String>)> {
     let raw = setting(conn, SETTING)?;
-    let mut stored = load(raw.as_deref(), remote, branch)?;
+    let mut stored = load(raw.as_deref(), url, branch)?;
     let mut auto_error = setting(conn, SETTING_LAST_ERROR)?
         .filter(|v| !v.trim().is_empty())
         .map(|v| sanitize(&v));
     if raw.is_none()
-        && !remote.is_empty()
+        && !url.trim().is_empty()
         && auto_error.as_deref().is_some_and(looks_like_push_error)
     {
         stored.history.last_push_error = auto_error.take();
@@ -351,12 +420,13 @@ pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
         return Ok(());
     };
     let branch = status.branch.as_deref().unwrap_or_default();
+    let url = status
+        .remote_url
+        .as_ref()
+        .and_then(|_| git_backup::raw_remote_url(dir))
+        .unwrap_or_default();
     let tx = conn.transaction()?;
-    let (stored, auto_error) = read(
-        &tx,
-        status.remote_url.as_deref().unwrap_or_default(),
-        branch,
-    )?;
+    let (stored, auto_error) = read(&tx, &url, branch)?;
     tx.commit()?;
     let failed = stored.history.last_push_error.is_some();
     if failed && matches!(status.upstream_health.as_str(), "healthy" | "no_upstream") {
@@ -375,9 +445,8 @@ pub(super) fn after_fetch(dir: &Path, branch: &str) -> Result<()> {
         let _ = refresh_transferred_tip(dir, &url, branch, None);
         return Ok(());
     };
-    let remote = sanitize(&url);
     let tx = conn.transaction()?;
-    let (observed, _) = read(&tx, &remote, branch)?;
+    let (observed, _) = read(&tx, &url, branch)?;
     tx.commit()?;
     if observed.history.last_push_error.is_none() {
         let _ = refresh_transferred_tip(dir, &url, branch, None);
@@ -390,7 +459,7 @@ pub(super) fn after_fetch(dir: &Path, branch: &str) -> Result<()> {
     // The network check ran without a SQLite write lock. A concurrent push
     // may have recorded a newer failure while the remote was answering.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (mut current, auto_error) = read(&tx, &remote, branch)?;
+    let (mut current, auto_error) = read(&tx, &url, branch)?;
     if current == observed {
         if auto_error.is_none() || auto_error == current.history.last_push_error {
             tx.execute("DELETE FROM settings WHERE key=?1", [SETTING_LAST_ERROR])?;
@@ -417,7 +486,7 @@ fn confirmed_at_destination(dir: &Path, branch: &str, stored: &Stored) -> Result
     let check_origin_branch = pushes_current_branch_to_origin(dir, branch);
     // For triangular workflows or custom refspecs, let git report the
     // actual destination of the branch, independently of origin's tags.
-    if !check_origin_branch && !default_push_is_current(dir, branch, &urls)? {
+    if !check_origin_branch && !default_push_is_current(dir, branch)? {
         return Ok(false);
     }
     for url in urls.lines() {
@@ -453,6 +522,10 @@ pub(super) fn uses_git2_for_push(dir: &Path, urls: &str) -> bool {
 }
 
 pub(super) fn pushes_current_branch_to_origin(dir: &Path, branch: &str) -> bool {
+    // A plain push git would refuse goes nowhere, origin included.
+    if git_backup::BranchTarget::resolve(dir, branch).is_err() {
+        return false;
+    }
     // Ask the git executable that performs the push, including its conditional
     // includes and environment config. A custom or ambiguous mapping needs a
     // push report. The usual clone's fetch setting is present even before the
@@ -482,31 +555,39 @@ pub(super) fn pushes_current_branch_to_origin(dir: &Path, branch: &str) -> bool 
     })
 }
 
-pub(super) fn default_push_remote_is_origin(dir: &Path, branch: &str) -> bool {
-    let branch_ref = format!("refs/heads/{branch}");
-    git_backup::run_git(
-        dir,
-        &["for-each-ref", "--format=%(push:remotename)", &branch_ref],
-    )
-    .is_ok_and(|remote| remote == "origin")
-}
-
-pub(super) fn default_push_is_current(dir: &Path, branch: &str, urls: &str) -> Result<bool> {
-    let env = if urls.lines().count() == 1 && default_push_remote_is_origin(dir, branch) {
-        super::git_credentials::credential_env_for_url(urls)
-    } else {
-        Vec::new()
+/// Whether every push URL of the branch's push remote already holds what a
+/// backup push would send there. Each is asked on its own, through an
+/// endpoint bound to it, with a dry run that only reads its refs: the same
+/// credentials as a push, recorded as a contact with that endpoint. Never
+/// when a plain push would be refused: nothing is asked then.
+pub(super) fn default_push_is_current(dir: &Path, branch: &str) -> Result<bool> {
+    let Ok(target) = git_backup::BranchTarget::resolve(dir, branch) else {
+        return Ok(false);
     };
-    let output = git_backup::run_git_env(
-        dir,
-        &["push", "--dry-run", "--porcelain", "--no-verify"],
-        &env,
-    )?;
-    // A dry run can exit successfully while reporting refs it would update.
-    Ok(push_included_branch(&output, branch)
-        && output
-            .lines()
-            .all(|line| !line.contains('\t') || line.starts_with("=\t")))
+    let (options, refspecs) = target.push_args();
+    let urls = git_backup::push_urls(dir, &target.remote)?;
+    let endpoints = urls
+        .iter()
+        .map(|url| git_backup::Endpoint::bind(dir, &target.remote, url))
+        .collect::<Result<Vec<_>>>()?;
+    for (url, endpoint) in urls.iter().zip(&endpoints) {
+        let mut args = vec!["push", "--dry-run", "--porcelain", "--no-verify"];
+        args.extend(options.iter().map(String::as_str));
+        args.push(endpoint.name());
+        args.extend(refspecs.iter().map(String::as_str));
+        let output = super::backup_identity::contact(Some(dir), url, |env| {
+            git_backup::run_git_env(dir, &args, &endpoint.env(env))
+        })?;
+        // A dry run can exit successfully while reporting refs it would update.
+        let current = push_included_branch(&output, branch)
+            && output
+                .lines()
+                .all(|line| !line.contains('\t') || line.starts_with("=\t"));
+        if !current {
+            return Ok(false);
+        }
+    }
+    Ok(!urls.is_empty())
 }
 
 pub(super) fn push_included_branch(output: &str, branch: &str) -> bool {
@@ -544,29 +625,48 @@ pub(super) fn push_included_branch(output: &str, branch: &str) -> bool {
     destinations > 0 && branch_seen.is_none()
 }
 
+/// The branches a push receipt shows `branch` reaching, accepted or already
+/// there.
+pub(super) fn branch_destinations(output: &str, branch: &str) -> Vec<String> {
+    let branch_ref = format!("refs/heads/{branch}");
+    output
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(flag, _)| matches!(*flag, "=" | " " | "*" | "+"))
+        .filter_map(|(_, row)| row.split_once('\t')?.0.split_once(':'))
+        .filter(|(src, dst)| {
+            (*src == branch_ref || *src == "HEAD") && dst.starts_with("refs/heads/")
+        })
+        .map(|(_, dst)| dst.to_string())
+        .collect()
+}
+
 fn advertised_backup_refs(
     dir: &Path,
     url: &str,
     branch_ref: &str,
 ) -> Result<BTreeMap<String, String>> {
     if super::git2_engine::applies_to(url) {
-        return Ok(super::git2_engine::ls_remote_oids(url)?
+        return Ok(super::git2_engine::ls_remote_oids(Some(dir), url)?
             .into_iter()
             .collect());
     }
-    let env = super::git_credentials::credential_env_for_url(url);
-    let refs = git_backup::run_git_env(
-        dir,
-        &[
-            "ls-remote",
-            "--refs",
-            "--",
-            url,
-            branch_ref,
-            "refs/tags/sm-v-*",
-        ],
-        &env,
-    )?;
+    // Addressed through a remote bound to `url`, so git asks exactly the
+    // endpoint the record and the credential are for.
+    let endpoint = git_backup::Endpoint::bind(dir, "origin", url)?;
+    let refs = super::backup_identity::contact(Some(dir), url, |env| {
+        git_backup::run_git_env(
+            dir,
+            &[
+                "ls-remote",
+                "--refs",
+                endpoint.name(),
+                branch_ref,
+                "refs/tags/sm-v-*",
+            ],
+            &endpoint.env(env),
+        )
+    })?;
     Ok(parse_refs(&refs))
 }
 

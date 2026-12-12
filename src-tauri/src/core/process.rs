@@ -29,7 +29,7 @@ const STDERR_CAP: usize = 64 * 1024;
 /// How long to wait, after the child exits, for its output pipes to close. A
 /// grandchild that inherited the pipes can hold them open forever; past this
 /// the remaining output is abandoned rather than hanging the caller.
-const DRAIN_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// A `Command` that never flashes a console window on Windows, and does not
 /// leak the AppImage's bundled libraries into the child on Linux. Same policy
@@ -244,8 +244,10 @@ fn read_capped(mut source: impl Read, cap: usize) -> String {
 /// Kill `child` and everything it started, then reap it.
 ///
 /// The child is still unreaped when this runs, so its PID (and on Unix its
-/// process-group ID) cannot have been reused by an unrelated process.
-fn kill_tree(child: &mut Child) {
+/// process-group ID) cannot have been reused by an unrelated process. On
+/// Unix only a child spawned as a process-group leader takes its group with
+/// it; any other child is killed alone.
+pub(crate) fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     {
         let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());

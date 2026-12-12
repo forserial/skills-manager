@@ -770,6 +770,7 @@ export function Backup() {
   const canBackupNow = mode === "pending_changes" || mode === "up_to_date";
   const remoteLabel = gitStatus?.remote_url || remoteConfig || t("backup.connection.none");
   const branchLabel = gitStatus?.branch || t("backup.connection.unknown");
+  const lastContact = gitStatus?.last_remote_contact ?? null;
 
   return (
     <div className="app-page">
@@ -817,6 +818,18 @@ export function Backup() {
                     <div>
                       <div className="text-faint">{t("backup.connection.branch")}</div>
                       <div className="font-mono text-secondary">{branchLabel}</div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-faint">{t("backup.credential.label")}</div>
+                      <div
+                        className="truncate text-secondary"
+                        title={lastContact ? t("backup.credential.at", { time: formatDateTime(lastContact.at) }) : undefined}
+                      >
+                        {lastContact ? t(`backup.credential.${lastContact.credential_source}`) : t("backup.credential.unknown")}
+                        {lastContact && !lastContact.succeeded && (
+                          <span className="text-amber-700 dark:text-amber-300"> · {t("backup.credential.failed")}</span>
+                        )}
+                      </div>
                     </div>
                     <div className="min-w-0">
                       <div className="text-faint">{t("backup.device.label")}</div>

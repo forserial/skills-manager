@@ -30,3 +30,37 @@ describe("an operation that stopped for local-only files", () => {
     );
   });
 });
+
+// The backend's own words: src-tauri/src/core/backup_identity.rs.
+const notFoundHint =
+  'Hosts also answer "repository not found" when the account that signed in has no access to the repository.';
+
+describe("a repository the host says it cannot find", () => {
+  it("shows the explanation and the credential used, whichever source it names", () => {
+    for (const source of [
+      "the token stored in Skills Manager",
+      "the system git credential helper",
+      "an SSH key",
+      "none seen answering",
+    ]) {
+      const message = `fatal: repository 'https://github.com/o/r.git/' not found\n${notFoundHint} Credential used: ${source}.`;
+      expect(mapGitErrorMessage({ kind: "git", message }, t)).toBe(`settings.gitErrorGeneric (${message})`);
+    }
+  });
+
+  it("keeps the explanation when the message also reads as an auth or network failure", () => {
+    const explanation = `${notFoundHint} Credential used: the token stored in Skills Manager, then the system git credential helper.`;
+    for (const [kind, failure] of [
+      ["git", "git2 fetch failed: Authentication failed: unexpected http status code: 404"],
+      ["git", "fatal: Authentication failed for 'https://h.invalid/r.git/'\nremote: Repository not found."],
+      ["network", "remote: Repository not found.\nfatal: unable to access the remote: Failed to connect"],
+    ]) {
+      const message = `${failure}\n${explanation}`;
+      expect(mapGitErrorMessage({ kind, message }, t)).toBe(`settings.gitErrorGeneric (${message})`);
+    }
+    // Without the explanation the usual labels still apply.
+    expect(
+      mapGitErrorMessage({ kind: "git", message: "fatal: Authentication failed for 'x'" }, t),
+    ).toBe("settings.gitErrorAuth");
+  });
+});

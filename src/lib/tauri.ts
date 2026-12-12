@@ -639,6 +639,19 @@ export interface GitBackupStatus {
   consecutive_push_failures: number;
   last_push_error: string | null;
   last_auto_error: string | null;
+  /** Which credential answered the last contact with the backup remote. */
+  last_remote_contact: GitRemoteContact | null;
+}
+
+export type GitCredentialSource = "stored_token" | "credential_helper" | "ssh_agent" | "none";
+
+export interface GitRemoteContact {
+  /** The remote's URL without any user part. */
+  remote: string;
+  credential_source: GitCredentialSource;
+  /** When the contact ended (RFC 3339). */
+  at: string;
+  succeeded: boolean;
 }
 
 export interface GitBackupVersion {

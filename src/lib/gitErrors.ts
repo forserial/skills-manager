@@ -1,6 +1,10 @@
 import type { TFunction } from "i18next";
 import { getErrorKind, getErrorMessage } from "./error";
 
+/** How the backend begins its explanation of a "repository not found"
+ *  (src-tauri/src/core/backup_identity.rs), which names the credential used. */
+const REPOSITORY_NOT_FOUND_HINT = 'Hosts also answer "repository not found"';
+
 /**
  * Map a git backup error to the plain-language copy under `settings.gitError*`.
  * Shared by the Backup page and the first-run restore dialog.
@@ -22,6 +26,12 @@ export function mapGitErrorMessage(error: unknown, t: TFunction): string {
   const differing = differingSkillNames(error);
   if (differing) {
     return t("settings.gitErrorCloneLocalDiffers", { names: differing.join(", ") });
+  }
+
+  // The explanation and the credential it names are what the user needs: an
+  // auth or network label would hide them, compound messages included.
+  if (message.includes(REPOSITORY_NOT_FOUND_HINT)) {
+    return `${t("settings.gitErrorGeneric")} (${message.trim()})`;
   }
 
   if (kind === "network") return t("settings.gitErrorNetwork");

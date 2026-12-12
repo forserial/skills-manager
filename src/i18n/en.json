@@ -161,6 +161,16 @@
       "rename": "Rename device",
       "renamed": "Device renamed. Future backups will be signed with the new name."
     },
+    "credential": {
+      "label": "Credential used last",
+      "stored_token": "Token stored in Skills Manager",
+      "credential_helper": "System git credential helper",
+      "ssh_agent": "SSH key",
+      "none": "None seen answering",
+      "unknown": "Not contacted yet",
+      "failed": "failed",
+      "at": "Last contact: {{time}}"
+    },
     "github": {
       "title": "Connect with GitHub",
       "desc": "Sign in with GitHub and the private backup repository is set up for you. Your credentials are stored in the system keychain, never in files.",

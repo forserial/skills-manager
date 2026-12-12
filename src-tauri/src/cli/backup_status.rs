@@ -23,6 +23,20 @@ pub fn render(dir: &Path, json: bool) -> Result<String> {
         "\nConsecutive failed pushes: {}",
         history.consecutive_push_failures
     )?;
+    match &status.last_remote_contact {
+        Some(contact) => write!(
+            output,
+            "\nLast contact credential: {} ({}, {})",
+            contact.credential_source.as_str(),
+            if contact.succeeded {
+                "succeeded"
+            } else {
+                "failed"
+            },
+            contact.at
+        )?,
+        None => output.push_str("\nLast contact credential: unknown"),
+    }
     for (label, value) in [
         ("Last successful push", &history.last_push_success_at),
         ("Last failed push", &history.last_push_failure_at),
