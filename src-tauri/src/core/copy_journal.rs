@@ -10,13 +10,16 @@
 //! a directory someone else put there. Comparing it with the library proves
 //! nothing once the owner has edited the skill, so each such write is
 //! journaled here before its rows: the directory entry, a digest of exactly
-//! what was written ([`sync_engine::tree_digest`]) and the agents whose rows
-//! still have to follow. A directory that still has that digest is ours,
-//! whatever the library holds now; one that matches neither it nor the
-//! library stays the user's.
+//! what was written and the agents whose rows still have to follow. The
+//! digest is taken from the staged copy before it was published
+//! ([`crate::core::sync_engine::Deployment::written_digest`]), so an edit made
+//! at the target since is never taken for ours. A directory that still has
+//! that digest is ours, whatever the library holds now; one that matches
+//! neither it nor the library stays the user's.
 //!
-//! The journal also keeps the conversions a conversion pass could not count,
-//! so the next one announces and audits them, once.
+//! The journal also keeps the conversions a conversion pass at app start could
+//! not count. Healing their rows leaves them in; only the start that announces
+//! and audits them takes them out, so each is reported once.
 //!
 //! It is one small JSON file beside the database, in the library's base
 //! directory and never in a skills or agent directory, and it needs no
@@ -32,7 +35,6 @@ use serde::{Deserialize, Serialize};
 
 use super::scenario_service::ownership_key;
 use super::skill_store::{SkillStore, SkillTargetRecord};
-use super::sync_engine;
 
 pub(crate) const FILE_NAME: &str = "pending-sync-conversions.json";
 
@@ -46,15 +48,17 @@ pub(crate) struct PendingCopy {
     /// The path it was written at, for messages.
     pub target_path: PathBuf,
     pub skill_id: String,
-    /// [`sync_engine::tree_digest`] of what was written.
+    /// [`crate::core::sync_engine::tree_digest`] of what was written, taken
+    /// before it was published.
     pub written_tree_digest: String,
     /// The library's content hash it was written from: what a row brought to
     /// it records, so the next deploy still sees a library edited since.
     pub source_hash: Option<String>,
     /// Agents whose row naming it does not say `copy` yet.
     pub pending_rows: Vec<String>,
-    /// Agents whose conversion a conversion pass could not count. The next
-    /// one announces and audits it once the agent's row says `copy`.
+    /// Agents whose conversion a conversion pass at app start could not count.
+    /// A later start announces and audits it once the agent's row says
+    /// `copy`, and only then is it removed.
     #[serde(default)]
     pub pending_startup_report: Vec<String>,
 }
@@ -226,20 +230,30 @@ impl Journal {
     }
 
     /// The `(skill_id, tool)` pairs whose conversion is still to be announced
-    /// and whose row now says `copy`, taken out of the journal.
-    pub(crate) fn take_reports(&mut self, rows: &[SkillTargetRecord]) -> Vec<(String, String)> {
-        let mut taken = Vec::new();
+    /// and whose row now says `copy`. They stay in the journal until
+    /// [`Self::acknowledge_reports`].
+    pub(crate) fn owed_reports(&self, rows: &[SkillTargetRecord]) -> Vec<(String, String)> {
+        let mut owed = Vec::new();
+        for entry in &self.entries {
+            for tool in &entry.pending_startup_report {
+                if row_for(rows, &entry.skill_id, tool).is_some_and(is_recorded_copy) {
+                    owed.push((entry.skill_id.clone(), tool.clone()));
+                }
+            }
+        }
+        owed
+    }
+
+    /// The conversions `reported` were announced and audited: forget them.
+    pub(crate) fn acknowledge_reports(&mut self, reported: &[(String, String)]) {
         for entry in &mut self.entries {
             entry.pending_startup_report.retain(|tool| {
-                let recorded = row_for(rows, &entry.skill_id, tool).is_some_and(is_recorded_copy);
-                if recorded {
-                    taken.push((entry.skill_id.clone(), tool.clone()));
-                }
-                !recorded
+                !reported
+                    .iter()
+                    .any(|(skill_id, reported)| *skill_id == entry.skill_id && reported == tool)
             });
         }
         self.drop_settled();
-        taken
     }
 
     /// Forget what no longer needs proving, by the current `rows`: a pending
@@ -283,36 +297,30 @@ impl Journal {
 
 /// Journal the copy of `skill_id` just written at `target` (directory entry
 /// `key`) from content hashed `source_hash`, for the agents whose rows naming
-/// it do not say `copy` yet. Call it before those rows are written. Best
-/// effort: a journal that cannot be written costs only its proof, so it is
-/// logged and the deployment goes on.
+/// it do not say `copy` yet. `written_digest` is the digest of what was
+/// written, taken before it was published
+/// ([`crate::core::sync_engine::Deployment::written_digest`]): never one read
+/// back from `target`, which another program may have changed by now. Call it
+/// before those rows are written. Best effort: a journal that cannot be
+/// written costs only its proof, so it is logged and the deployment goes on.
 pub(crate) fn record_written_copy(
     store: &SkillStore,
     skill_id: &str,
     key: PathBuf,
     target: &Path,
+    written_digest: &str,
     pending_rows: Vec<String>,
     source_hash: Option<&str>,
 ) {
     if pending_rows.is_empty() {
         return;
     }
-    let digest = match sync_engine::tree_digest(target) {
-        Ok(digest) => digest,
-        Err(err) => {
-            log::warn!(
-                "Cannot journal the copy written at {}: {err:#}",
-                target.display()
-            );
-            return;
-        }
-    };
     let mut journal = Journal::load(store);
     journal.record(PendingCopy {
         ownership_key: key,
         target_path: target.to_path_buf(),
         skill_id: skill_id.to_string(),
-        written_tree_digest: digest,
+        written_tree_digest: written_digest.to_string(),
         source_hash: source_hash.map(str::to_string),
         pending_rows,
         pending_startup_report: Vec::new(),
@@ -363,6 +371,8 @@ mod tests {
         tools.iter().map(|tool| tool.to_string()).collect()
     }
 
+    const STAGED_DIGEST: &str = "digest of the staged copy";
+
     #[test]
     fn a_written_copy_is_journaled_beside_the_database_until_its_rows_follow() {
         let tmp = tempdir().unwrap();
@@ -375,6 +385,7 @@ mod tests {
             "demo",
             key(&target),
             &target,
+            STAGED_DIGEST,
             Vec::new(),
             Some("h1"),
         );
@@ -385,6 +396,7 @@ mod tests {
             "demo",
             key(&target),
             &target,
+            STAGED_DIGEST,
             pending(&["antigravity", "claude_code"]),
             Some("h1"),
         );
@@ -394,8 +406,8 @@ mod tests {
             .pending_write("demo", &key(&target), "claude_code")
             .expect("journaled");
         assert_eq!(
-            entry.written_tree_digest,
-            sync_engine::tree_digest(&target).unwrap()
+            entry.written_tree_digest, STAGED_DIGEST,
+            "the digest of what was written, not one read back from the target"
         );
         assert_eq!(entry.source_hash.as_deref(), Some("h1"));
         assert!(journal
@@ -428,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_report_is_taken_once_its_row_says_copy() {
+    fn a_deferred_report_stays_owed_until_acknowledged() {
         let tmp = tempdir().unwrap();
         let store = store_in(tmp.path());
         let target = written_copy(tmp.path());
@@ -437,6 +449,7 @@ mod tests {
             "demo",
             key(&target),
             &target,
+            STAGED_DIGEST,
             pending(&["claude_code"]),
             None,
         );
@@ -446,25 +459,31 @@ mod tests {
         journal.defer_report("demo", &key(&target), "claude_code");
         let unhealed = [row("demo", "claude_code", &target, "symlink")];
         assert!(
-            journal.take_reports(&unhealed).is_empty(),
+            journal.owed_reports(&unhealed).is_empty(),
             "not recorded yet"
         );
         journal.prune(&unhealed);
         journal.save(&store).unwrap();
 
+        // A pass that heals the row, such as a sync-mode change in Settings,
+        // leaves the report for a start to announce.
         let healed = [row("demo", "claude_code", &target, "copy")];
         let mut journal = Journal::load(&store);
         journal.prune(&healed);
+        journal.save(&store).unwrap();
+        let owed = [("demo".to_string(), "claude_code".to_string())];
+        assert_eq!(Journal::load(&store).owed_reports(&healed), owed);
         assert_eq!(
-            journal.take_reports(&healed),
-            [("demo".to_string(), "claude_code".to_string())]
+            Journal::load(&store).owed_reports(&healed),
+            owed,
+            "reading it takes nothing"
         );
+
+        let mut journal = Journal::load(&store);
+        journal.acknowledge_reports(&owed);
         journal.save(&store).unwrap();
         assert!(!tmp.path().join(FILE_NAME).exists());
-        assert!(
-            Journal::load(&store).take_reports(&healed).is_empty(),
-            "once"
-        );
+        assert!(Journal::load(&store).owed_reports(&healed).is_empty());
     }
 
     #[test]
@@ -477,6 +496,7 @@ mod tests {
             "demo",
             key(&target),
             &target,
+            STAGED_DIGEST,
             pending(&["claude_code"]),
             None,
         );
@@ -504,6 +524,7 @@ mod tests {
             "demo",
             key(&target),
             &target,
+            STAGED_DIGEST,
             pending(&["claude_code"]),
             None,
         );

@@ -270,7 +270,7 @@ fn convert_deployments_at_startup(store: &SkillStore) -> Option<scenario_service
             "sync mode: some deployments could not be converted ({err})"
         ));
     }
-    scenario_service::record_startup_conversion(store, &conversion.converted)
+    scenario_service::record_startup_conversion(store, &conversion)
 }
 
 impl StartupTimings {
@@ -482,16 +482,18 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
         };
         let key = scenario_service::ownership_key(&link, &mut memo);
         let link_readers = readers.get(&key).into_iter().flatten().map(String::as_str);
-        match sync_engine::sync_skill_with_fallback(
+        match sync_engine::deploy_skill_with_fallback(
             &moved,
             &link,
             sync_engine::SyncMode::Symlink,
             sync_engine::ReplacePolicy::Recorded { mode: "symlink" },
             sync_engine::link_fallback_for_tools(link_readers),
         ) {
-            Ok(sync_engine::SyncMode::Symlink) => {}
-            Ok(sync_engine::SyncMode::Copy) => {
-                journal_repointed_copy(store, &targets, &key, &link, &mut memo);
+            Ok(deployed) if deployed.mode == sync_engine::SyncMode::Symlink => {}
+            Ok(deployed) => {
+                if let Some(written_digest) = &deployed.written_digest {
+                    journal_repointed_copy(store, &targets, &key, &link, written_digest, &mut memo);
+                }
                 failures += record_repointed_copy(store, &targets, &key, &mut memo);
             }
             Err(err) => {
@@ -517,6 +519,7 @@ fn journal_repointed_copy(
     targets: &[SkillTargetRecord],
     key: &Path,
     link: &Path,
+    written_digest: &str,
     memo: &mut HashMap<PathBuf, PathBuf>,
 ) {
     let mut pending: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -540,6 +543,7 @@ fn journal_repointed_copy(
             skill_id,
             key.to_path_buf(),
             link,
+            written_digest,
             tools,
             content_hash.as_deref(),
         );
@@ -933,6 +937,28 @@ mod tests {
                 ))
                 .unwrap();
                 RefusedRowWrites(conn)
+            }
+
+            /// Make the database refuse every audit row while the guard lives.
+            fn refuse_audit_writes(&self) -> RefusedRowWrites {
+                let conn = rusqlite::Connection::open(self.tmp.path().join("test.db")).unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER refuse_row_writes BEFORE INSERT ON audit_log \
+                     BEGIN SELECT RAISE(ABORT, 'audit write refused for the test'); END;",
+                )
+                .unwrap();
+                RefusedRowWrites(conn)
+            }
+
+            /// The agent of each conversion audit row, sorted.
+            fn audited_agents(&self) -> Vec<Option<String>> {
+                let mut agents: Vec<Option<String>> = self
+                    .conversion_audits()
+                    .into_iter()
+                    .map(|audit| audit.tool)
+                    .collect();
+                agents.sort();
+                agents
             }
 
             fn set_content_hash(&self, name: &str, hash: &str) {
@@ -1470,14 +1496,8 @@ mod tests {
                         lib.library_skill_md("demo"),
                         "{case}: the copy follows the library"
                     );
-                    let mut audited: Vec<Option<String>> = lib
-                        .conversion_audits()
-                        .into_iter()
-                        .map(|audit| audit.tool)
-                        .collect();
-                    audited.sort();
                     assert_eq!(
-                        audited,
+                        lib.audited_agents(),
                         [
                             Some("antigravity".to_string()),
                             Some("claude_code".to_string())
@@ -1630,6 +1650,48 @@ mod tests {
             let shared = lib.target("demo", "claude_code");
             fs::write(shared.join("SKILL.md"), "their own bytes").unwrap();
 
+            assert_left_to_its_owner(&lib, &shared);
+        }
+
+        /// Round 4 B3: someone changes a file in the shared copy right after it
+        /// is published, before its write is journaled, and the database then
+        /// refuses Claude Code's row. The journal holds the digest of the copy
+        /// as it was staged, so the edit is not taken for what was written.
+        #[cfg(windows)]
+        #[test]
+        fn a_copy_changed_before_it_is_journaled_is_not_taken_for_ours() {
+            let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
+            let _withheld = sync_engine::withhold_symlink_privilege();
+            lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
+            let mut edited = false;
+            let edit = sync_engine::on_swap_step(move |step, target| {
+                if step == sync_engine::SwapStep::Published && !edited {
+                    fs::write(target.join("SKILL.md"), "their own bytes").unwrap();
+                    edited = true;
+                }
+            });
+            let refused = lib.refuse_row_writes("claude_code");
+            let first = convert_deployments_at_startup(&lib.store).expect("a notice");
+            drop(refused);
+            drop(edit);
+            assert_eq!(per_agent(&first), [("antigravity", "Antigravity", 1)]);
+            central_repo::take_startup_errors();
+            let shared = lib.target("demo", "claude_code");
+            assert_eq!(
+                fs::read_to_string(shared.join("SKILL.md")).unwrap(),
+                "their own bytes",
+                "edited after it was published"
+            );
+
+            assert_left_to_its_owner(&lib, &shared);
+        }
+
+        /// The shared copy at `shared` holds someone else's `SKILL.md` and
+        /// Claude Code's row was never recorded over it: the directory stays
+        /// theirs. Its row is not recorded as a copy, nothing is announced,
+        /// and a deploy refuses to replace it.
+        #[cfg(windows)]
+        fn assert_left_to_its_owner(lib: &Library, shared: &Path) {
             assert_eq!(convert_deployments_at_startup(&lib.store), None);
             assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
             let result = scenario_service::apply_skills_to_tools(
@@ -1649,6 +1711,116 @@ mod tests {
             );
             assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
             assert_eq!(convert_deployments_at_startup(&lib.store), None);
+        }
+
+        /// The first start converts the shared directory, announcing
+        /// Antigravity, and the database refuses Claude Code's row: Claude
+        /// Code's conversion is owed to a later start.
+        #[cfg(windows)]
+        fn start_owing_claude_codes_conversion() -> Library {
+            let lib = library_sharing_one_dir(&["antigravity", "claude_code"]);
+            {
+                let _withheld = sync_engine::withhold_symlink_privilege();
+                lib.deploy_as_junctions("demo", &["antigravity", "claude_code"]);
+                let _refused = lib.refuse_row_writes("claude_code");
+                let first = convert_deployments_at_startup(&lib.store).expect("a notice");
+                assert_eq!(per_agent(&first), [("antigravity", "Antigravity", 1)]);
+            }
+            central_repo::take_startup_errors();
+            assert!(!lib.is_link("demo", "claude_code"), "the copy is on disk");
+            assert_eq!(lib.recorded_mode("demo", "claude_code"), "symlink");
+            lib
+        }
+
+        /// The start after `lib`'s row was healed announces and audits Claude
+        /// Code's conversion, and nothing is owed after it: one notice and one
+        /// audit row per agent in all.
+        #[cfg(windows)]
+        fn assert_claude_code_announced_once(lib: &Library) {
+            let _withheld = sync_engine::withhold_symlink_privilege();
+            let owed = convert_deployments_at_startup(&lib.store)
+                .expect("Claude Code's conversion is announced");
+            assert_eq!(per_agent(&owed), [("claude_code", "Claude Code", 1)]);
+            assert_eq!(convert_deployments_at_startup(&lib.store), None, "once");
+            assert_eq!(
+                lib.audited_agents(),
+                [
+                    Some("antigravity".to_string()),
+                    Some("claude_code".to_string())
+                ]
+            );
+            assert!(central_repo::take_startup_errors().is_empty());
+            assert!(!lib.journal_file().exists(), "nothing left owed");
+        }
+
+        /// Round 4 B6: the owner switches Sync Mode to Copy in Settings before
+        /// the app starts again. That pass heals Claude Code's row but reports
+        /// no conversion, so the next start still announces and audits it.
+        #[cfg(windows)]
+        #[test]
+        fn a_conversion_owed_to_the_next_start_survives_a_sync_mode_change() {
+            let lib = start_owing_claude_codes_conversion();
+
+            lib.store.set_setting("sync_mode", "copy").unwrap();
+            {
+                let _withheld = sync_engine::withhold_symlink_privilege();
+                assert_eq!(
+                    scenario_service::resync_targets_to_sync_mode(&lib.store).unwrap(),
+                    0
+                );
+            }
+            assert_eq!(lib.recorded_mode("demo", "claude_code"), "copy", "healed");
+            assert_eq!(
+                lib.audited_agents(),
+                [Some("antigravity".to_string())],
+                "Settings audits no conversion"
+            );
+
+            assert_claude_code_announced_once(&lib);
+        }
+
+        /// Round 4 B6: a start heals Claude Code's row and then fails to look
+        /// for deployments off their mode. Its conversion is still owed, and
+        /// the next start announces and audits it.
+        #[cfg(windows)]
+        #[test]
+        fn a_conversion_owed_to_the_next_start_survives_a_start_that_fails_after_healing() {
+            let lib = start_owing_claude_codes_conversion();
+
+            {
+                let _withheld = sync_engine::withhold_symlink_privilege();
+                let _failing = scenario_service::fail_off_mode_lookup();
+                assert_eq!(convert_deployments_at_startup(&lib.store), None);
+            }
+            assert_eq!(lib.recorded_mode("demo", "claude_code"), "copy", "healed");
+            let errors = central_repo::take_startup_errors();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("cannot look for deployments to convert")),
+                "{errors:?}"
+            );
+
+            assert_claude_code_announced_once(&lib);
+        }
+
+        /// Round 4 B6: a start announces Claude Code's owed conversion but
+        /// cannot write its audit row. The conversion stays owed until a start
+        /// audits it, so the next one announces it again and writes the row.
+        #[cfg(windows)]
+        #[test]
+        fn a_conversion_owed_to_the_next_start_stays_owed_until_it_is_audited() {
+            let lib = start_owing_claude_codes_conversion();
+
+            {
+                let _withheld = sync_engine::withhold_symlink_privilege();
+                let _refused = lib.refuse_audit_writes();
+                let unaudited = convert_deployments_at_startup(&lib.store).expect("a notice");
+                assert_eq!(per_agent(&unaudited), [("claude_code", "Claude Code", 1)]);
+            }
+            assert_eq!(lib.audited_agents(), [Some("antigravity".to_string())]);
+
+            assert_claude_code_announced_once(&lib);
         }
 
         /// Round 2 B6: a conversion whose write failed and that left a pair

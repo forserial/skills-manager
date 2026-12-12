@@ -518,6 +518,42 @@ pub fn sync_skill_with_fallback(
     policy: ReplacePolicy<'_>,
     fallback: LinkFallback,
 ) -> Result<SyncMode> {
+    deploy(source, target, mode, policy, fallback, false).map(|deployed| deployed.mode)
+}
+
+/// What [`deploy_skill_with_fallback`] made at the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deployment {
+    /// The mode actually made, which a link fallback can turn into `Copy`.
+    pub mode: SyncMode,
+    /// For a copy written by this call, the [`tree_digest`] of the staged copy
+    /// taken before it was published at the target: exactly the bytes this
+    /// call wrote, whatever another program does at the target afterwards.
+    /// `None` after a link, when the target was already current, or when the
+    /// digest could not be taken.
+    pub written_digest: Option<String>,
+}
+
+/// [`sync_skill_with_fallback`] for a caller that journals the copy it writes
+/// (`copy_journal`) and so needs to know exactly what it wrote.
+pub fn deploy_skill_with_fallback(
+    source: &Path,
+    target: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+    fallback: LinkFallback,
+) -> Result<Deployment> {
+    deploy(source, target, mode, policy, fallback, true)
+}
+
+fn deploy(
+    source: &Path,
+    target: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+    fallback: LinkFallback,
+    digest_copy: bool,
+) -> Result<Deployment> {
     // Internal self-check uses no hash context, so Copy mode always
     // proceeds — the caller (e.g. `sync_desired_targets`) is the place
     // that knows about freshness and can short-circuit. A junction resolves
@@ -528,7 +564,10 @@ pub fn sync_skill_with_fallback(
             .with_context(|| format!("Cannot inspect existing target {:?}", target))?
             == EntryKind::Junction;
     if !skipped_junction && is_target_current(source, target, mode, None, None) {
-        return Ok(mode);
+        return Ok(Deployment {
+            mode,
+            written_digest: None,
+        });
     }
 
     // Decide what we are allowed to destroy before touching anything. This
@@ -561,11 +600,34 @@ pub fn sync_skill_with_fallback(
     };
     #[cfg(test)]
     swap_step(SwapStep::Staged, target);
+    // Taken while the copy is still private: once it is at the target, any
+    // program can change it before the caller looks.
+    let written_digest = (digest_copy && written == SyncMode::Copy)
+        .then(|| staged_digest(&staged, target))
+        .flatten();
     if let Err(err) = swap_into_place(source, target, state, policy, &staged) {
         discard_staged(&staged);
         return Err(err);
     }
-    Ok(written)
+    #[cfg(test)]
+    swap_step(SwapStep::Published, target);
+    Ok(Deployment {
+        mode: written,
+        written_digest,
+    })
+}
+
+fn staged_digest(staged: &Path, target: &Path) -> Option<String> {
+    match tree_digest(staged) {
+        Ok(digest) => Some(digest),
+        Err(err) => {
+            log::warn!(
+                "Cannot take the digest of the copy staged for {}: {err:#}",
+                target.display()
+            );
+            None
+        }
+    }
 }
 
 /// Make a deployment of `source` at `at`, where nothing is. Returns the mode
@@ -1199,6 +1261,8 @@ pub(crate) enum SwapStep {
     Staged,
     /// The previous deployment was moved aside; the target path is empty.
     SetAside,
+    /// The new deployment is at the target; its caller has not seen it yet.
+    Published,
 }
 
 #[cfg(test)]
