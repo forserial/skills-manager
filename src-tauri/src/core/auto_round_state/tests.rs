@@ -26,10 +26,12 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, MutexGuard};
+use std::time::Instant;
 use tempfile::{tempdir, TempDir};
 
 const REVISION: &str = "1111111111111111111111111111111111111111";
 const OTHER_REVISION: &str = "2222222222222222222222222222222222222222";
+const THIRD_REVISION: &str = "3333333333333333333333333333333333333333";
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
 struct TestRepo {
@@ -129,6 +131,8 @@ struct Host {
     url: String,
     requests: Arc<AtomicUsize>,
     reply: Arc<Mutex<Vec<u8>>>,
+    /// What a fetch of objects gets instead, if anything.
+    fetch_reply: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl Host {
@@ -137,14 +141,19 @@ impl Host {
         let url = format!("http://{}/owner/skills.git", listener.local_addr().unwrap());
         let requests = Arc::new(AtomicUsize::new(0));
         let reply = Arc::new(Mutex::new(reply));
-        let (counted, replying) = (requests.clone(), reply.clone());
+        let fetch_reply = Arc::new(Mutex::new(None));
+        let (counted, replying, replying_to_fetches) =
+            (requests.clone(), reply.clone(), fetch_reply.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let mut request = [0u8; 8192];
-                let _ = stream.read(&mut request);
+                let request = read_request(&mut stream);
                 counted.fetch_add(1, Ordering::SeqCst);
-                let reply = replying.lock().unwrap().clone();
+                let fetch_reply = replying_to_fetches.lock().unwrap().clone();
+                let reply = match fetch_reply {
+                    Some(reply) if request.starts_with(b"POST ") => reply,
+                    _ => replying.lock().unwrap().clone(),
+                };
                 let _ = stream.write_all(&reply);
             }
         });
@@ -152,11 +161,17 @@ impl Host {
             url,
             requests,
             reply,
+            fetch_reply,
         }
     }
 
     fn answer(&self, reply: Vec<u8>) {
         *self.reply.lock().unwrap() = reply;
+    }
+
+    /// Answer fetches of objects with `reply`, and everything else as before.
+    fn answer_fetches(&self, reply: Vec<u8>) {
+        *self.fetch_reply.lock().unwrap() = Some(reply);
     }
 
     fn requests(&self) -> usize {
@@ -173,6 +188,39 @@ impl Host {
     }
 }
 
+/// A request, read to its end: closing a connection with part of a request
+/// unread resets it, and the client then sees no answer.
+fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let body_starts = |request: &[u8]| {
+        request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|end| end + 4)
+    };
+    while body_starts(&request).is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return request,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let start = body_starts(&request).unwrap();
+    let headers = String::from_utf8_lossy(&request[..start]).to_ascii_lowercase();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while request.len() < start + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    request
+}
+
 /// An HTTP answer with no body.
 fn status(line: &str) -> Vec<u8> {
     format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
@@ -184,18 +232,41 @@ fn hidden() -> Vec<u8> {
     status("404 Not Found")
 }
 
+/// `payload` as a git pkt-line.
+fn pkt_line(payload: &str) -> String {
+    format!("{:04x}{payload}", payload.len() + 4)
+}
+
 /// A smart HTTP ref advertisement of a repository whose `main`, its default
-/// branch, is at [`REVISION`]. Enough for `ls-remote`.
+/// branch, is at [`REVISION`]. Enough for `ls-remote`, and for a fetch to
+/// ask for objects by id the way the subtree comparison does.
 fn advertisement() -> Vec<u8> {
-    let pkt = |payload: &str| format!("{:04x}{payload}", payload.len() + 4);
+    let pkt = pkt_line;
+    let capabilities = "multi_ack_detailed no-done side-band-64k shallow filter \
+                        allow-tip-sha1-in-want allow-reachable-sha1-in-want";
     let body = format!(
         "{}0000{}{}0000",
         pkt("# service=git-upload-pack\n"),
-        pkt(&format!("{REVISION} HEAD\0multi_ack\n")),
+        pkt(&format!("{REVISION} HEAD\0{capabilities}\n")),
         pkt(&format!("{REVISION} refs/heads/main\n")),
     );
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// A fetch of objects turned away as a mirror relays its own upstream's
+/// outage: git repeats the message, which names a URL with a credential and
+/// a signed query.
+fn relayed_outage() -> Vec<u8> {
+    let body = pkt_line(
+        "ERR upstream https://user:secret-token@mirror.test/o/r.git?key=secret returned error: 503\n",
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
@@ -350,6 +421,15 @@ fn repositories_are_told_apart_by_route_and_named_without_credentials() {
     assert_eq!(
         shown("deploy@host.test:owner/skills.git"),
         "host.test:owner/skills"
+    );
+    // A query or fragment can carry a token in an scp-like address too.
+    assert_eq!(
+        shown("git@host.test:owner/skills.git?key=secret#frag"),
+        "host.test:owner/skills"
+    );
+    assert_ne!(
+        key("git@host.test:owner/skills.git?key=a"),
+        key("git@host.test:owner/skills.git?key=b")
     );
     assert_ne!(
         key("https://gw.test/r?repo=a"),
@@ -645,6 +725,57 @@ fn a_round_asks_a_failing_repository_once_whatever_the_lock_and_its_watches() {
     assert_eq!(watches[0].check_error, None, "the watch was not asked");
 }
 
+/// Skills that only watch a repository, with no installed skill of its to
+/// ask it first: an automatic check of their watches asks a failing
+/// repository once, and still resolves every watch of one that answers.
+#[test]
+fn watches_ask_a_failing_repository_once_and_all_resolve_on_one_that_answers() {
+    let repo = test_repo();
+    let failing = Host::answering(status("503 Service Unavailable"));
+    let one_read = failing.requests_per_read();
+    let answering = Host::answering(advertisement());
+    let ids = ["a", "b"];
+    for id in ids {
+        installed(
+            &repo.store,
+            SkillRecord {
+                source_type: "local".to_string(),
+                ..git_skill(id, "/skills/local")
+            },
+        );
+        for host in [&failing, &answering] {
+            let watch = NewWatch {
+                git_url: host.url.clone(),
+                revision: Some(OTHER_REVISION.to_string()),
+                ..Default::default()
+            };
+            watched_upstreams::add(&repo.store, id, watch, None).unwrap();
+        }
+    }
+
+    let before = failing.requests();
+    watched_upstreams::batch::check_library(&repo.store, false, None);
+    assert_eq!(failing.requests() - before, one_read);
+    assert_eq!(backoff(&failing.url), (1, 1));
+    let watches_of = |host: &Host| {
+        let key = repository_for_url(&host.url).key;
+        ids.iter()
+            .flat_map(|id| watched_upstreams::list(id).unwrap())
+            .filter(|watch| repository_for_url(&watch.git_url).key == key)
+            .collect::<Vec<_>>()
+    };
+    let asked = watches_of(&failing)
+        .iter()
+        .filter(|watch| watch.check_error.is_some())
+        .count();
+    assert_eq!(asked, 1);
+    let moved: Vec<(Option<String>, bool)> = watches_of(&answering)
+        .into_iter()
+        .map(|watch| (watch.remote_revision, watch.moved))
+        .collect();
+    assert_eq!(moved, vec![(Some(REVISION.to_string()), true); 2]);
+}
+
 /// A missing branch is about the skill that names it: the repository
 /// answered.
 #[test]
@@ -721,6 +852,88 @@ fn credentials_reach_neither_the_round_state_nor_the_stored_check_error() {
     let entry = reachability(&url).unwrap();
     assert_eq!(entry.consecutive_failures, 0, "the repository answered");
     assert_eq!(entry.display_url, host.url.replace(".git", ""));
+}
+
+/// The repository advertises its refs, then fails the fetch of objects that
+/// compares a moved subdirectory: the failure counts against it, so its
+/// other skill waits, and the message it relays loses its secrets.
+#[test]
+fn a_failed_object_fetch_backs_off_its_repository_and_its_secrets_are_not_kept() {
+    let repo = test_repo();
+    let host = Host::answering(advertisement());
+    host.answer_fetches(relayed_outage());
+    let url = host.url.replace("http://", "http://user:secret-token@");
+    let ids = ["a", "b"];
+    for id in ids {
+        installed(
+            &repo.store,
+            SkillRecord {
+                source_revision: Some(OTHER_REVISION.to_string()),
+                remote_revision: Some(OTHER_REVISION.to_string()),
+                ..git_skill(id, &url)
+            },
+        );
+    }
+
+    let round = run_round_blocking(&repo.store).unwrap();
+    let errors: Vec<String> = ids
+        .iter()
+        .filter_map(|id| stored(&repo.store, id).last_check_error)
+        .collect();
+    let saved = fs::read_to_string(state_path()).unwrap_or_default();
+    for text in errors.iter().chain([&saved]) {
+        assert!(
+            !text.contains("secret") && !text.contains("user:"),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        (round.checked, round.failed, round.skipped_backoff),
+        (1, 1, 1)
+    );
+    assert_eq!(backoff(&url), (1, 1));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(source_state::is_service_outage(&errors[0]), "{}", errors[0]);
+}
+
+/// An update reads the repository's head, then fails to clone it: the
+/// failure counts against the repository, and its message loses its
+/// secrets.
+#[test]
+fn a_failed_clone_backs_off_its_repository_and_its_secrets_are_not_kept() {
+    let repo = test_repo();
+    let host = Host::answering(advertisement());
+    host.answer_fetches(relayed_outage());
+    let url = host.url.replace("http://", "http://user:secret-token@");
+    installed(
+        &repo.store,
+        SkillRecord {
+            source_revision: Some(OTHER_REVISION.to_string()),
+            remote_revision: Some(OTHER_REVISION.to_string()),
+            ..git_skill("a", &url)
+        },
+    );
+
+    // The update returns the failure, or records it as the skill's state.
+    let returned = match cmd::update_git_skill_internal(&repo.store, "a", None, None, None) {
+        Ok(result) => result.skill.last_check_error.unwrap_or_default(),
+        Err(err) => err.message,
+    };
+    let stored_error = stored(&repo.store, "a")
+        .last_check_error
+        .unwrap_or_default();
+    let saved = fs::read_to_string(state_path()).unwrap_or_default();
+    for text in [&returned, &stored_error, &saved] {
+        assert!(
+            !text.contains("secret") && !text.contains("user:"),
+            "{text}"
+        );
+    }
+    assert!(
+        source_state::is_service_outage(&stored_error),
+        "{stored_error}"
+    );
+    assert_eq!(backoff(&url), (1, 1));
 }
 
 // ── what forgets a hold ──
@@ -839,22 +1052,50 @@ fn a_hold_past_its_installed_revision_or_source_is_forgotten() {
     }
 }
 
+/// A hold whose skill is up to date has nothing left to hold, wherever it
+/// came from (another device, a build before a route forgot it): a round
+/// forgets it, though a check of an up-to-date skill never reads it.
+#[test]
+fn a_round_forgets_the_hold_of_a_skill_that_is_up_to_date() {
+    let repo = test_repo();
+    let host = Host::answering(advertisement());
+    installed_from(&repo.store, "a", &host.url);
+    plant_hold(&repo.store, "a", OTHER_REVISION);
+
+    run_round_blocking(&repo.store).unwrap();
+    assert_eq!(stored(&repo.store, "a").update_status, "up_to_date");
+    assert_eq!(auto_hold("a"), None);
+}
+
 /// An owner's act that comes after a round's update was held, but before
-/// the round remembers the hold, wins: the hold is not remembered. A real
-/// apply in that window is in `held_revision_probe`.
+/// the round remembers the hold, wins: the hold is not remembered. So does
+/// a check that finds the remote moved on again: the hold would be about a
+/// revision the round never tried. A real apply in that window is in
+/// `held_revision_probe`.
 #[test]
 fn a_late_hold_does_not_undo_an_owners_act() {
     let repo = test_repo();
     let url = closed_port_url();
-    let ids = ["pinned", "removed", "applied", "unchanged"];
+    let ids = [
+        "pinned",
+        "pinned_and_unpinned",
+        "removed",
+        "applied",
+        "checked_again",
+        "unchanged",
+    ];
     let mut attempts = Vec::new();
     for id in ids {
         installed_from(&repo.store, id, &url);
-        attempts.push(HoldAttempt::before(&repo.store, id).unwrap());
+        attempts.push(HoldAttempt::before(&repo.store, id, OTHER_REVISION).unwrap());
         save_held_answer(&repo.store, id, OTHER_REVISION);
     }
 
     pinning::pin(&repo.store, "pinned", None).unwrap();
+    // Undone, the pin leaves the skill as it was; the owner acted all the
+    // same.
+    pinning::pin(&repo.store, "pinned_and_unpinned", None).unwrap();
+    pinning::unpin(&repo.store, "pinned_and_unpinned").unwrap();
     cmd::delete_managed_skills_by_ids(&repo.store, &["removed".to_string()]).unwrap();
     {
         // What an applied update saves: an answer, and the new revision.
@@ -873,23 +1114,33 @@ fn a_late_hold_does_not_undo_an_owners_act() {
             .update_skill_check_state("applied", Some(OTHER_REVISION), "up_to_date", None)
             .unwrap();
     }
+    {
+        // What a manual check that finds a newer revision saves: no answer.
+        let _lock = RepoLock::acquire_foreground("test").unwrap();
+        repo.store
+            .update_skill_check_state(
+                "checked_again",
+                Some(THIRD_REVISION),
+                "update_available",
+                None,
+            )
+            .unwrap();
+    }
 
     let remembered: Vec<bool> = attempts
         .iter()
-        .map(|attempt| {
-            attempt.remember_at(
-                &repo.store,
-                OTHER_REVISION.to_string(),
-                UpdateOutcome::HeldOverwrites,
-            )
-        })
+        .map(|attempt| attempt.remember_as(&repo.store, UpdateOutcome::HeldOverwrites))
         .collect();
-    assert_eq!(remembered, [false, false, false, true]);
+    assert_eq!(remembered, [false, false, false, false, false, true]);
     let held: Vec<&str> = ids
         .into_iter()
         .filter(|id| auto_hold(id).is_some())
         .collect();
     assert_eq!(held, ["unchanged"]);
+    assert_eq!(
+        auto_hold("unchanged").unwrap().remote_revision,
+        OTHER_REVISION
+    );
     assert!(held_at_checked_remote(&repo.store, "unchanged"));
 }
 
@@ -898,12 +1149,12 @@ fn a_late_hold_does_not_undo_an_owners_act() {
 const PROBE_ENV: &str = "SKILLS_MANAGER_AUTO_ROUND_PROBE";
 const FAKE_HOST: &str = "https://auto-round-test.invalid/";
 
-/// Run the ignored test `probe` of this module in a child process whose git
-/// fetches [`FAKE_HOST`] from a new temporary folder.
-fn run_probe(probe: &str) {
-    let root = tempdir().unwrap();
+/// A child process that runs the ignored test `probe` of this module with
+/// `root` as its folder, and whose git fetches [`FAKE_HOST`] from `root`.
+fn probe_command(probe: &str, root: &Path) -> Command {
     let module = module_path!().split_once("::").unwrap().1;
-    let output = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args([
             "--exact",
             &format!("{module}::{probe}"),
@@ -911,21 +1162,31 @@ fn run_probe(probe: &str) {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(PROBE_ENV, root.path())
+        .env(PROBE_ENV, root)
         .env("GIT_CONFIG_COUNT", "1")
         .env(
             "GIT_CONFIG_KEY_0",
-            format!("url.{}/.insteadOf", file_url(root.path())),
+            format!("url.{}/.insteadOf", file_url(root)),
         )
-        .env("GIT_CONFIG_VALUE_0", FAKE_HOST)
-        .output()
-        .unwrap();
+        .env("GIT_CONFIG_VALUE_0", FAKE_HOST);
+    command
+}
+
+/// That the probe a child process ran passed.
+fn assert_probe_passed(output: &std::process::Output) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Run the ignored test `probe` of this module in a child process, with a
+/// new temporary folder.
+fn run_probe(probe: &str) {
+    let root = tempdir().unwrap();
+    assert_probe_passed(&probe_command(probe, root.path()).output().unwrap());
 }
 
 /// The probe's folder, in the child process [`run_probe`] starts.
@@ -1121,8 +1382,8 @@ fn held_revision_probe() {
     // The owner approves and applies the update after a round's attempt was
     // held and before the round remembers the hold: it is not remembered.
     write(&library, "SKILL.md", "---\nname: a\n---\nmine again\n");
-    commit(&up, "skills/a/notes.md", "notes v5\n");
-    let attempt = HoldAttempt::before(&repo.store, &a).unwrap();
+    let fifth = commit(&up, "skills/a/notes.md", "notes v5\n");
+    let attempt = HoldAttempt::before(&repo.store, &a, &fifth).unwrap();
     let held = cmd::update_git_skill_internal(&repo.store, &a, None, None, None).unwrap();
     let approval = held.removal_approval.clone().expect("held for approval");
     cmd::update_git_skill_internal(&repo.store, &a, None, None, Some(&approval)).unwrap();
@@ -1143,6 +1404,66 @@ fn held_revision_probe() {
     )
     .unwrap_or_else(|err| panic!("{}", err.message));
     assert_eq!(auto_hold(&a), None);
+}
+
+#[test]
+fn an_accepted_update_that_installs_no_new_files_forgets_the_hold_at_once() {
+    run_probe("accepted_update_probe");
+}
+
+/// The two routes that accept upstream's revision without a new baseline:
+/// an update that never merges while upstream still matches the baseline
+/// (sm-69q.11), and a merge with nothing left to do. The hold's file is gone
+/// as soon as either returns.
+#[test]
+#[ignore = "run by an_accepted_update_that_installs_no_new_files_forgets_the_hold_at_once in a child process"]
+fn accepted_update_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let repo = test_repo();
+    let up = root.join("up");
+    write(&up, "skills/a/SKILL.md", "---\nname: a\n---\nv1\n");
+    init_upstream(&up);
+    let first = commit(&up, "skills/a/notes.md", "notes v1\n");
+    let url = format!("{FAKE_HOST}up");
+    let a = install(&repo.store, &url, "skills/a", &first);
+    let library = PathBuf::from(stored(&repo.store, &a).central_path);
+    let hold_file = fork_files::path_for(ForkConcern::AutoHold, &a).unwrap();
+
+    // A local edit, and upstream moves on: a merge takes both.
+    write(&library, "SKILL.md", "---\nname: a\n---\nmine\n");
+    let second = commit(&up, "skills/a/notes.md", "notes v2\n");
+    let merge = || {
+        cmd::update_git_skill_with(
+            &repo.store,
+            &a,
+            None,
+            None,
+            None,
+            MergeMode::WhenLocallyChanged,
+        )
+        .unwrap_or_else(|err| panic!("{}", err.message))
+    };
+    let merged = merge();
+    assert!(merged.content_changed && !merged.is_held(), "{merged:?}");
+
+    // Upstream has not moved since: nothing to take.
+    plant_hold(&repo.store, &a, &second);
+    let unchanged = cmd::update_git_skill_internal(&repo.store, &a, None, None, None).unwrap();
+    assert!(
+        !unchanged.content_changed && !unchanged.is_held(),
+        "{unchanged:?}"
+    );
+    assert!(!hold_file.exists(), "kept after an unchanged upstream");
+
+    plant_hold(&repo.store, &a, &second);
+    let noop = merge();
+    assert!(!noop.content_changed && !noop.is_held(), "{noop:?}");
+    assert!(!hold_file.exists(), "kept after a merge with nothing to do");
+    assert!(fs::read_to_string(library.join("SKILL.md"))
+        .unwrap()
+        .contains("mine"));
 }
 
 #[test]
@@ -1173,4 +1494,106 @@ fn empty_upstream_commit_probe() {
         "{round:?}"
     );
     assert_eq!(stored(&repo.store, &id).update_status, "up_to_date");
+}
+
+// ── other processes ──
+
+const PROBE_URL_FILE: &str = "probe-url";
+const PROBE_STARTED_FILE: &str = "probe-started";
+
+/// The desktop app finishes a round while the CLI's manual check, in another
+/// process, reaches the repository and ends its day's wait. The round saves
+/// its summary onto what the check saved: the wait stays ended.
+#[test]
+fn a_wait_another_process_ends_while_a_round_finishes_stays_ended() {
+    let _repo = test_repo();
+    let url = "https://example.test/owner/skills";
+    plant_failures(url, 6);
+    let base = central_repo::base_dir();
+    fs::write(base.join(PROBE_URL_FILE), url).unwrap();
+
+    let mut check = None;
+    change_state(|state| {
+        let mut child = probe_command("manual_check_probe", &base)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The other process is about to save what it found, while this one
+        // holds what it read. Give the save time to land, if nothing makes
+        // it wait.
+        let started = Instant::now();
+        while !base.join(PROBE_STARTED_FILE).exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "the check did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let saving = Instant::now();
+        while saving.elapsed() < Duration::from_secs(1) && child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        check = Some(child);
+        state.last_round = Some(RoundSummary {
+            finished_at: now_ms(),
+            counts: RoundCounts::default(),
+            interval_secs: None,
+            next_due_at: None,
+        });
+        true
+    });
+    assert_probe_passed(&check.unwrap().wait_with_output().unwrap());
+
+    let entry = reachability(url).unwrap();
+    assert_eq!((entry.consecutive_failures, entry.retry_after), (0, None));
+    assert!(load_state().last_round.is_some(), "the round's summary");
+}
+
+/// What a manual check that reaches the repository notes, from another
+/// process, on the library of the test that started it.
+#[test]
+#[ignore = "run by a_wait_another_process_ends_while_a_round_finishes_stays_ended in a child process"]
+fn manual_check_probe() {
+    let Some(base) = probe_root() else {
+        return;
+    };
+    let _lock = central_repo::test_base_dir_lock();
+    central_repo::set_test_base_dir_override(Some(base.clone()));
+    let url = fs::read_to_string(base.join(PROBE_URL_FILE)).unwrap();
+    fs::write(base.join(PROBE_STARTED_FILE), "").unwrap();
+    note_remote_reachable(&url);
+    central_repo::set_test_base_dir_override(None);
+}
+
+#[test]
+fn a_remote_read_that_falls_back_to_libgit2_leaves_no_temporary_repository() {
+    run_probe("temporary_repository_probe");
+}
+
+/// A host system git cannot read, so every read falls back to libgit2,
+/// which reads it into a temporary bare repository.
+#[test]
+#[ignore = "run by a_remote_read_that_falls_back_to_libgit2_leaves_no_temporary_repository in a child process"]
+fn temporary_repository_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let temp = root.join("temp");
+    fs::create_dir_all(&temp).unwrap();
+    // This process runs this test alone.
+    for name in ["TMP", "TEMP", "TMPDIR"] {
+        std::env::set_var(name, &temp);
+    }
+    assert_eq!(std::env::temp_dir(), temp);
+    let host = Host::answering(status("503 Service Unavailable"));
+    for _ in 0..3 {
+        assert!(git_fetcher::resolve_remote_revision(&host.url, None, None).is_err());
+    }
+    let left: Vec<String> = fs::read_dir(&temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("skills-manager-remote-"))
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
 }

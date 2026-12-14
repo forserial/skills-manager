@@ -12,8 +12,10 @@
 //!   merge that is applied, a pin or an unpin, an install or reinstall,
 //!   `skills set-source`, keeping the skill as local, resolving a sync
 //!   conflict on it, and removing the skill. A round remembers a hold only if
-//!   none of those came first. It is a fork file, so it syncs with the
-//!   library: the library content that was held on one device is held on
+//!   none of those came during its attempt (this device counts them), and
+//!   only at the remote revision it checked and tried. A round forgets the
+//!   hold of a skill that is up to date. It is a fork file, so it syncs with
+//!   the library: the library content that was held on one device is held on
 //!   another.
 //! - **Repository backoff.** A remote read that cannot reach a repository,
 //!   or that finds its host failing with a server error, counts against the
@@ -46,6 +48,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -163,46 +166,47 @@ pub(crate) struct HoldAttempt {
     skill_id: String,
     source_key: String,
     installed_revision: Option<String>,
+    /// The remote revision the round checked and tries: the only one a hold
+    /// of the attempt can be about.
+    attempted_revision: String,
     /// Answers saved for the skill before the attempt. A held attempt saves
     /// exactly one more.
     answers_before: u64,
+    /// The skill's last owner's act before the attempt; see
+    /// [`last_owner_act`].
+    owner_act_before: u64,
 }
 
 impl HoldAttempt {
-    /// Read `skill_id` as an update attempt is about to. `None` when it
+    /// Read `skill_id` as an update attempt at `attempted_revision`, the
+    /// remote revision the round checked, is about to. `None` when it
     /// cannot be read; nothing is remembered for that attempt.
-    pub(crate) fn before(store: &SkillStore, skill_id: &str) -> Option<Self> {
+    pub(crate) fn before(
+        store: &SkillStore,
+        skill_id: &str,
+        attempted_revision: &str,
+    ) -> Option<Self> {
         let skill = store.get_skill_by_id(skill_id).ok().flatten()?;
         Some(Self {
             source_key: source_key(&skill)?,
             installed_revision: skill.source_revision,
+            attempted_revision: attempted_revision.to_string(),
             answers_before: generation::current(store, skill_id).ok()?,
+            owner_act_before: last_owner_act(skill_id),
             skill_id: skill_id.to_string(),
         })
     }
 
     /// Remember the hold `result` reports for the attempt.
     pub(crate) fn remember(self, store: &SkillStore, result: &UpdateSkillResult) {
-        let Some(remote_revision) = result.skill.remote_revision.clone() else {
-            return;
-        };
-        self.remember_at(
-            store,
-            remote_revision,
-            UpdateOutcome::from_git_update(result),
-        );
+        self.remember_as(store, UpdateOutcome::from_git_update(result));
     }
 
-    /// Remember that the attempt was held at `remote_revision`, unless the
-    /// skill changed since; see [`Self::still_held_at`]. Under the repo lock,
-    /// so no owner's act comes between the look and the write. Whether it
-    /// was remembered.
-    fn remember_at(
-        &self,
-        store: &SkillStore,
-        remote_revision: String,
-        outcome: UpdateOutcome,
-    ) -> bool {
+    /// Remember that the attempt was held, with `outcome`, unless the skill
+    /// changed since; see [`Self::still_held`]. Under the repo lock, so no
+    /// owner's act comes between the look and the write. Whether it was
+    /// remembered.
+    fn remember_as(&self, store: &SkillStore, outcome: UpdateOutcome) -> bool {
         let skill_id = self.skill_id.as_str();
         let _lock = match RepoLock::acquire_foreground("remember automatic hold") {
             Ok(lock) => lock,
@@ -211,12 +215,12 @@ impl HoldAttempt {
                 return false;
             }
         };
-        if !self.still_held_at(store, &remote_revision) {
+        if !self.still_held(store) {
             log::info!("skill auto-updater: {skill_id} changed after its update was held; the hold is not remembered");
             return false;
         }
         let hold = AutoHold {
-            remote_revision,
+            remote_revision: self.attempted_revision.clone(),
             outcome,
             held_at: now_ms(),
             source_key: self.source_key.clone(),
@@ -230,30 +234,89 @@ impl HoldAttempt {
     }
 
     /// Whether the skill is as the held attempt left it: still there and
-    /// not pinned, installed from the same source at the same revision, with
-    /// no answer saved since the attempt's own, and waiting for the update
-    /// at `remote_revision`. Call with the repo lock held.
-    fn still_held_at(&self, store: &SkillStore, remote_revision: &str) -> bool {
+    /// not pinned, with no owner's act since the attempt started (a pin
+    /// undone by an unpin included), installed from the same source at the
+    /// same revision, with no answer saved since the attempt's own, and
+    /// waiting for the update at the attempted revision (a check since may
+    /// have found a newer one). Call with the repo lock held.
+    fn still_held(&self, store: &SkillStore) -> bool {
         let Some(skill) = store.get_skill_by_id(&self.skill_id).ok().flatten() else {
             return false;
         };
         let answers = generation::current(store, &self.skill_id).ok();
         answers == Some(self.answers_before + 1)
+            && last_owner_act(&self.skill_id) == self.owner_act_before
             && !pinning::holds_for(&skill.id, &skill.source_type)
             && source_key(&skill).as_deref() == Some(self.source_key.as_str())
             && skill.source_revision == self.installed_revision
             && skill.update_status == "update_available"
-            && skill.remote_revision.as_deref() == Some(remote_revision)
+            && skill.remote_revision.as_deref() == Some(self.attempted_revision.as_str())
     }
 }
 
 /// Forget the automatic hold of `skill_id`, because the owner acted on the
-/// skill. Call with the repo lock held, as part of that act. Best effort: a
-/// record left behind only keeps rounds from trying the skill until its
-/// remote moves, and a manual update still tries.
+/// skill, and count the act, so that no update attempt that started before
+/// it remembers a hold. Call with the repo lock held, as part of that act.
+/// Best effort: a record left behind only keeps rounds from trying the
+/// skill until its remote moves, and a manual update still tries.
 pub(crate) fn forget_hold_unlocked(skill_id: &str) {
     if let Err(err) = fork_files::remove_unlocked(ForkConcern::AutoHold, skill_id) {
         log::warn!("could not forget the automatic hold of {skill_id}: {err:#}");
+    }
+    if may_save_state() {
+        change_state(|state| {
+            state.owner_acts = state.owner_acts.saturating_add(1);
+            state
+                .last_owner_act
+                .insert(skill_id.to_string(), state.owner_acts);
+            true
+        });
+    }
+}
+
+/// Which owner's act on this device was the last on `skill_id`, numbered
+/// across all skills; 0 for none on record. Only acts that forget the
+/// automatic hold count; see [`forget_hold_unlocked`].
+fn last_owner_act(skill_id: &str) -> u64 {
+    load_state()
+        .last_owner_act
+        .get(skill_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Forget the holds of `skills` that are up to date: nothing is left to
+/// hold. Every route that accepts an update forgets its skill's hold; this
+/// catches one left from elsewhere (another device, an older build), which a
+/// check of an up-to-date skill never reads.
+pub(crate) fn forget_settled_holds(store: &SkillStore, skills: &[SkillRecord]) {
+    let has_hold = |skill_id: &str| {
+        fork_files::path_for(ForkConcern::AutoHold, skill_id).is_ok_and(|path| path.exists())
+    };
+    let settled: Vec<&str> = skills
+        .iter()
+        .filter(|skill| skill.update_status == "up_to_date" && has_hold(&skill.id))
+        .map(|skill| skill.id.as_str())
+        .collect();
+    if settled.is_empty() {
+        return;
+    }
+    let _lock = match RepoLock::acquire_foreground("forget settled automatic holds") {
+        Ok(lock) => lock,
+        Err(err) => {
+            log::warn!("could not forget the automatic holds of up-to-date skills: {err:#}");
+            return;
+        }
+    };
+    for skill_id in settled {
+        let still_up_to_date = store
+            .get_skill_by_id(skill_id)
+            .ok()
+            .flatten()
+            .is_some_and(|skill| skill.update_status == "up_to_date");
+        if still_up_to_date {
+            forget_hold_unlocked(skill_id);
+        }
     }
 }
 
@@ -277,10 +340,12 @@ pub(crate) fn repository_for_url(url: &str) -> Repository {
     let url = url.trim();
     let (path, suffix) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
     let path = path.trim_end_matches('/');
-    let address = format!("{}{suffix}", path.strip_suffix(".git").unwrap_or(path));
+    let path = path.strip_suffix(".git").unwrap_or(path);
     Repository {
-        key: backup_health::endpoint_key(&address),
-        display_url: backup_health::sanitize(&address),
+        key: backup_health::endpoint_key(&format!("{path}{suffix}")),
+        // Shown without the query and fragment, which can carry a token in
+        // an scp-like address as well as in a URL.
+        display_url: backup_health::sanitize(path),
     }
 }
 
@@ -356,7 +421,7 @@ pub(crate) fn backing_off_url(url: &str) -> bool {
 /// answered. It ends the repository's wait, whoever asked: a round, a
 /// manual check or update, an install or a watched upstream.
 pub(crate) fn note_remote_reachable(url: &str) {
-    if !records_contacts() {
+    if !may_save_state() {
         return;
     }
     let key = repository_for_url(url).key;
@@ -369,7 +434,7 @@ pub(crate) fn note_remote_reachable(url: &str) {
 /// error at its host ([`source_state::is_service_outage`]) counts against
 /// the repository. Anything else, a missing branch say, is about one skill.
 pub(crate) fn note_remote_failure(url: &str, message: &str) {
-    if !records_contacts()
+    if !may_save_state()
         || !(source_state::is_unreachable(message) || source_state::is_service_outage(message))
     {
         return;
@@ -382,8 +447,9 @@ pub(crate) fn note_remote_failure(url: &str, message: &str) {
     });
 }
 
-/// Tests record only into a library they set up, never the developer's own.
-fn records_contacts() -> bool {
+/// Tests save state only into a library they set up, never the developer's
+/// own.
+fn may_save_state() -> bool {
     #[cfg(test)]
     if !central_repo::base_dir_override_active() {
         return false;
@@ -484,9 +550,10 @@ pub fn last_round(store: &SkillStore) -> Option<RoundSummary> {
 }
 
 /// Save the summary of the round that counted `counts` over `skills`, and
-/// forget what it no longer needs to know about repositories: those no
-/// skill is updated from that answered again, or failed long ago.
-/// `interval` is how often rounds are set to run.
+/// forget what it no longer needs to know: repositories no skill is updated
+/// from that answered again, or failed long ago, and the owner's acts on
+/// skills no longer in the library. `interval` is how often rounds are set
+/// to run.
 pub(crate) fn finish_round(
     skills: &[SkillRecord],
     counts: RoundCounts,
@@ -497,6 +564,7 @@ pub(crate) fn finish_round(
         .filter_map(repository_of)
         .map(|repository| repository.key)
         .collect();
+    let in_library: HashSet<&str> = skills.iter().map(|skill| skill.id.as_str()).collect();
     let summary = RoundSummary {
         finished_at: now_ms(),
         counts,
@@ -505,6 +573,9 @@ pub(crate) fn finish_round(
     };
     change_state(|state| {
         state.forget_unused(&used, summary.finished_at);
+        state
+            .last_owner_act
+            .retain(|skill_id, _| in_library.contains(skill_id.as_str()));
         state.last_round = Some(summary);
         true
     });
@@ -513,6 +584,8 @@ pub(crate) fn finish_round(
 // ── fork-auto-round.json ──
 
 const STATE_FILE: &str = "fork-auto-round.json";
+/// Locked while the desktop app or the CLI changes [`STATE_FILE`].
+const STATE_LOCK_FILE: &str = "fork-auto-round.lock";
 
 /// Beside the database, outside the synced library.
 fn state_path() -> PathBuf {
@@ -525,6 +598,14 @@ struct RoundState {
     repositories: Vec<RepositoryReachability>,
     #[serde(default)]
     last_round: Option<RoundSummary>,
+    /// How many owner's acts were counted on this device; see
+    /// [`forget_hold_unlocked`].
+    #[serde(default)]
+    owner_acts: u64,
+    /// Per skill, the number of the last of them that was on it. Never
+    /// reused, so a skill's number cannot come back to an earlier value.
+    #[serde(default)]
+    last_owner_act: BTreeMap<String, u64>,
 }
 
 impl RoundState {
@@ -596,21 +677,55 @@ impl RoundState {
     }
 }
 
-/// Serializes this process's changes to the file. The desktop app and the
-/// CLI may still both write it: the last write wins, and at worst a
-/// repository is asked once more than needed or waits once more.
+/// Serializes this process's changes to the file; [`StateFileLock`]
+/// serializes them with the other process's, the desktop app's or the CLI's.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Load the state, let `change` change it, and save it when `change` says
-/// it changed anything.
+/// it changed anything. Every change is made to the file as it is now, so
+/// none overwrites another's, in this process or another. Nothing slow may
+/// run in `change`: both locks are held.
 fn change_state(change: impl FnOnce(&mut RoundState) -> bool) {
     let _guard = STATE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let _file_lock = match StateFileLock::acquire() {
+        Ok(lock) => lock,
+        Err(err) => {
+            log::warn!("could not lock what automatic rounds know about repositories: {err:#}");
+            return;
+        }
+    };
     let mut state = load_state();
     if !change(&mut state) {
         return;
     }
     if let Err(err) = save_state(&state) {
         log::warn!("could not save what automatic rounds know about repositories: {err:#}");
+    }
+}
+
+/// An exclusive lock on [`STATE_LOCK_FILE`], held from reading the state to
+/// replacing it. It waits for another process's change to finish, which
+/// takes no longer than writing a small file.
+struct StateFileLock(fs::File);
+
+impl StateFileLock {
+    fn acquire() -> io::Result<Self> {
+        let base = central_repo::base_dir();
+        fs::create_dir_all(&base)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(base.join(STATE_LOCK_FILE))?;
+        file.lock_exclusive()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for StateFileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 

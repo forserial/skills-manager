@@ -601,8 +601,8 @@ pub fn clone_repo_ref_scoped(
         }
     }
 
-    // sm-2eo.3: the error is stored and shown.
-    clone_repo_full(url, branch, cancel, proxy_url, on_progress).map_err(without_credentials)
+    clone_repo_full(url, branch, cancel, proxy_url, on_progress)
+        .map_err(|err| transfer_failed(url, err))
 }
 
 /// Whether an error is a user cancellation rather than a fault worth retrying
@@ -1218,9 +1218,11 @@ fn read_remote_revision(
         return Ok(revision);
     }
 
-    let repo = Repository::init_bare(
+    // Declared before the repository, so its handles close first.
+    let temp = RemovedOnDrop(
         std::env::temp_dir().join(format!("skills-manager-remote-{}", uuid::Uuid::new_v4())),
-    )?;
+    );
+    let repo = Repository::init_bare(&temp.0)?;
     let mut remote = repo.remote_anonymous(url)?;
     let mut proxy_opts = git2::ProxyOptions::new();
     if let Some(proxy) = proxy_url.filter(|s| !s.is_empty()) {
@@ -1254,17 +1256,51 @@ fn read_remote_revision(
     anyhow::bail!("Unable to resolve remote revision for {}", url)
 }
 
+/// A temporary directory, removed with what is in it when this is dropped.
+struct RemovedOnDrop(PathBuf);
+
+impl Drop for RemovedOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// `err` with every remote URL in its message cut down to what may be kept
 /// and shown: no credentials, user, query or fragment (sm-2eo.3). An error
 /// that names none is returned as it was.
 fn without_credentials(err: anyhow::Error) -> anyhow::Error {
     let message = format!("{err:#}");
-    let shown = backup_health::sanitize(&message);
+    let shown = without_scp_suffixes(&backup_health::sanitize(&message)).into_owned();
     if shown == message {
         err
     } else {
         anyhow::anyhow!(shown)
     }
+}
+
+/// `text` without the query and fragment of any scp-like address in it
+/// (`host:path?...#...`), which can carry a token as a URL's can.
+/// `backup_health::sanitize` takes them from URLs only.
+fn without_scp_suffixes(text: &str) -> std::borrow::Cow<'_, str> {
+    static SCP_SUFFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    SCP_SUFFIX
+        .get_or_init(|| {
+            regex::Regex::new(
+                r#"(?m)(^|[\s'"(\[=,])([A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:[^\s'"<>?#/][^\s'"<>?#]*)[?#][^\s'"<>]*"#,
+            )
+            .unwrap()
+        })
+        .replace_all(text, "${1}${2}")
+}
+
+/// `err`, from a transfer from `url` after its refs were read, cut down as
+/// [`without_credentials`] does. A failure to reach the repository, or a
+/// server error at its host, counts against it for the automatic rounds'
+/// backoff, as a failed read of its refs does (sm-2eo.3); a missing object
+/// or path is about the one transfer.
+fn transfer_failed(url: &str, err: anyhow::Error) -> anyhow::Error {
+    auto_round_state::note_remote_failure(url, &format!("{err:#}"));
+    without_credentials(err)
 }
 
 /// Which `(revision, subpath)` pairs hold exactly the same directory at `head`.
@@ -1313,7 +1349,8 @@ pub fn unchanged_subtrees(
         revs.dedup();
         let mut args = vec!["fetch", "--no-tags", "--depth=1", "--filter=blob:none", url];
         args.extend(revs);
-        run_git_watched_at(&temp, &args, proxy_url, None, &None)?;
+        run_git_watched_at(&temp, &args, proxy_url, None, &None)
+            .map_err(|err| transfer_failed(url, err))?;
 
         let repo = Repository::open_bare(&temp)?;
         // The directory's tree, then the `.gitattributes` entry (or its absence)
@@ -1347,7 +1384,8 @@ pub fn unchanged_subtrees(
             .collect())
     })();
     let _ = std::fs::remove_dir_all(&temp);
-    result
+    // sm-2eo.3: the error is stored and shown.
+    result.map_err(without_credentials)
 }
 
 pub fn checkout_revision(repo_dir: &Path, revision: &str) -> Result<()> {
@@ -1756,6 +1794,29 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    // ── errors that are stored and shown (sm-2eo.3) ──
+
+    #[test]
+    fn a_shown_error_keeps_no_credential_query_or_fragment_of_any_address() {
+        let shown = |message: &str| without_credentials(anyhow::anyhow!("{message}")).to_string();
+        assert_eq!(
+            shown("fatal: could not read from git@host.test:owner/skills.git?key=secret#frag"),
+            "fatal: could not read from host.test:owner/skills.git"
+        );
+        assert_eq!(
+            shown("'deploy@host.test:o/r?token=secret' and https://u:secret@h.test/o/r.git?key=secret ok"),
+            "'host.test:o/r' and https://h.test/o/r.git ok"
+        );
+        // Text that only looks alike stays as it was.
+        for message in [
+            "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503",
+            "status code: 503? retry later",
+            "fatal: remote error: upload-pack: not our ref 1111",
+        ] {
+            assert_eq!(shown(message), message);
+        }
+    }
 
     // ── parse_git_source ──
 

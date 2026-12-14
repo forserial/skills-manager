@@ -153,6 +153,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
         .get_all_skills()
         .map_err(|err| format!("get_all_skills failed: {err}"))?;
     let probes = auto_round_state::due_probes(&all_skills); // sm-2eo.3
+    auto_round_state::forget_settled_holds(store, &all_skills); // sm-2eo.3
     let skills = all_skills
         .iter()
         .filter(|skill| !crate::core::source_state::skipped_by_rounds(skill)); // sm-2eo.4
@@ -183,7 +184,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
 
         // The check holds the repo lock; it must be released before applying,
         // because update_git_skill_internal acquires the lock itself.
-        let status = {
+        let (status, checked_remote) = {
             let _lock = match RepoLock::acquire("auto-update check") {
                 Ok(lock) => lock,
                 Err(_) => {
@@ -193,7 +194,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
                 }
             };
             match check_skill_update_internal_with_remote(store, skill_id, true, prefetched) {
-                Ok(dto) => dto.update_status,
+                Ok(dto) => (dto.update_status, dto.remote_revision),
                 Err(err) => {
                     // A check that could not reach the repository has an
                     // answer: it recorded the state.
@@ -203,7 +204,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
                         log::warn!("skill auto-updater: check failed for {skill_id}: {err}");
                         continue;
                     }
-                    status
+                    (status, None)
                 }
             }
         };
@@ -229,7 +230,10 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
             );
             continue;
         }
-        let attempt = HoldAttempt::before(store, skill_id); // sm-2eo.3
+        // sm-2eo.3: a hold is remembered only at the revision checked here.
+        let attempt = checked_remote
+            .as_deref()
+            .and_then(|revision| HoldAttempt::before(store, skill_id, revision));
         match update_git_skill_internal(store, skill_id, proxy.as_deref(), None, None) {
             Ok(result) => {
                 counts.count_update(UpdateOutcome::from_git_update(&result));

@@ -2768,6 +2768,7 @@ fn apply_git_skill_update(
             resync_copy_targets(store, &skill.id)?;
             sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
         }
+        crate::core::auto_round_state::forget_hold_unlocked(&skill.id); // sm-2eo.3: accepted, nothing left to hold
         let origin = match prepared {
             Some(_) => crate::core::baseline::Origin::Merge,
             None => crate::core::baseline::Origin::Update,
