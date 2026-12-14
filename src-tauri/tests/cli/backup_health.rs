@@ -698,32 +698,57 @@ fn shell_path(path: &Path) -> String {
 /// Run `snippet`, shell commands, once the `nth` read of origin from now
 /// has answered and before that read ends. Returns the file that arms it.
 fn after_read(dir: &Path, nth: u32, snippet: &str) -> std::path::PathBuf {
-    let armed = dir.parent().unwrap().join("armed");
-    let script = dir.parent().unwrap().join("upload-pack.sh");
+    after_reads(dir, &[(nth, snippet)]).remove(0)
+}
+
+/// [`after_read`] for several reads. Returns the files that arm them, in
+/// order; each goes once its snippet has run.
+fn after_reads(dir: &Path, snippets: &[(u32, &str)]) -> Vec<std::path::PathBuf> {
+    let root = dir.parent().unwrap();
+    let reads = root.join("reads");
+    let hooks = root.join("read-hooks");
+    let script = root.join("upload-pack.sh");
+    fs::create_dir_all(&hooks).unwrap();
     fs::write(
         &script,
         format!(
-            "if [ -e '{armed}' ]; then\n\
-             left=$(cat '{armed}')\n\
-             if [ \"$left\" -gt 1 ]; then\n\
-             echo $((left - 1)) > '{armed}'\n\
-             else\n\
-             rm '{armed}'\n\
+            "read=$(( $(cat '{reads}') + 1 ))\n\
+             echo $read > '{reads}'\n\
              git upload-pack \"$@\"\n\
              status=$?\n\
-             {snippet}\n\
-             exit $status\n\
+             if [ -e '{hooks}/'$read ]; then\n\
+             . '{hooks}/'$read\n\
+             rm '{hooks}/'$read\n\
              fi\n\
-             fi\n\
-             exec git upload-pack \"$@\"\n",
-            armed = shell_path(&armed),
+             exit $status\n",
+            reads = shell_path(&reads),
+            hooks = shell_path(&hooks),
         ),
     )
     .unwrap();
     let upload_pack = format!("sh '{}'", shell_path(&script));
     git(dir, &["config", "remote.origin.uploadpack", &upload_pack]);
-    fs::write(&armed, nth.to_string()).unwrap();
-    armed
+    fs::write(&reads, "0").unwrap();
+    snippets
+        .iter()
+        .map(|(nth, snippet)| {
+            let armed = hooks.join(nth.to_string());
+            fs::write(&armed, snippet).unwrap();
+            armed
+        })
+        .collect()
+}
+
+/// Wait for `done`, for at most `limit`. Returns whether it happened.
+fn wait_until(limit: std::time::Duration, done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
 }
 
 #[test]
@@ -1179,8 +1204,61 @@ fn a_push_racing_the_prune_of_a_stale_tracking_ref_leaves_no_false_count() {
         let head = git(dir, &["rev-parse", "HEAD"]);
         assert_eq!(git(remote, &["rev-parse", "main"]), head);
         assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        // The pruned tracking ref is back where the push left origin.
+        assert_eq!(git(dir, &["rev-parse", "refs/remotes/origin/main"]), head);
+        let summary = git(dir, &["status", "-sb"]);
+        assert!(!summary.contains("[gone]"), "{summary}");
         git_backup::fetch_remote(dir).unwrap();
         assert_eq!(status(dir)["commits_waiting"], 0);
+    });
+}
+
+#[test]
+fn an_older_network_observation_cannot_replace_a_later_one() {
+    with_library(|dir, remote, _store| {
+        let first = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["commit", "--allow-empty", "-m", "second"]);
+        git_backup::push(dir).unwrap();
+        // With the evidence retired, the next fetch asks origin for the branch.
+        super::forget_branch_evidence(dir).unwrap();
+        let root = dir.parent().unwrap();
+        let (stalled, resume) = (root.join("stalled"), root.join("resume"));
+        // The fetch's second read answers with the delivered tip and stalls.
+        // Setup's fetch reads third; once it has answered, origin is reset
+        // to the first commit.
+        let stall = format!(
+            ": > '{stalled}'\n\
+             tries=0\n\
+             while [ ! -e '{resume}' ] && [ $tries -lt 600 ]; do\n\
+             sleep 0.1\n\
+             tries=$((tries + 1))\n\
+             done",
+            stalled = shell_path(&stalled),
+            resume = shell_path(&resume),
+        );
+        let reset = format!(
+            "git -C '{}' update-ref refs/heads/main {first}",
+            shell_path(remote)
+        );
+        let armed = after_reads(dir, &[(2, &stall), (3, &reset)]);
+        let limit = std::time::Duration::from_secs(60);
+        std::thread::scope(|scope| {
+            let fetch = scope.spawn(|| git_backup::fetch_remote(dir));
+            let has_stalled = wait_until(limit, || stalled.exists());
+            assert!(has_stalled, "the fetch never stalled");
+            let setup = scope.spawn(|| git_backup::set_remote(dir, "../remote.git"));
+            let was_reset = wait_until(limit, || !armed[1].exists());
+            assert!(was_reset, "origin was never reset");
+            // Setup sees the reset unless it waits for the stalled fetch.
+            wait_until(std::time::Duration::from_secs(3), || setup.is_finished());
+            fs::write(&resume, "").unwrap();
+            fetch.join().unwrap().unwrap();
+            setup.join().unwrap().unwrap();
+        });
+        assert_eq!(git(remote, &["rev-parse", "main"]), first);
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
     });
 }
 
