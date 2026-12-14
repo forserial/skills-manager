@@ -317,6 +317,7 @@ pub fn on_installed_unlocked(
     revision: Option<&str>,
     installed_dir: &Path,
 ) {
+    super::auto_round_state::forget_hold_unlocked(skill_id); // sm-2eo.3
     match revision.filter(|_| is_git_source(source_type)) {
         Some(revision) => {
             record_or_forget_unlocked(skill_id, revision, Origin::Install, installed_dir)
@@ -341,6 +342,7 @@ pub fn on_upstream_accepted_unlocked(
     origin: Origin,
     checkout_skill_dir: &Path,
 ) {
+    super::auto_round_state::forget_hold_unlocked(skill_id); // sm-2eo.3
     let result = with_staged(checkout_skill_dir, skill_name, |staged| {
         record_unlocked(skill_id, revision, origin, staged)
     });
@@ -386,6 +388,7 @@ pub fn after_conflict_resolved_unlocked(
     action: ResolveAction,
     theirs_commit: Option<Oid>,
 ) {
+    super::auto_round_state::forget_hold_unlocked(skill_id); // sm-2eo.3
     if let Err(err) = apply_rule_b(skills_dir, skill_id, action, theirs_commit) {
         log::warn!("baseline of {skill_id} after conflict resolution is unknown: {err:#}");
         if let Err(err) = forget_unlocked(skill_id) {

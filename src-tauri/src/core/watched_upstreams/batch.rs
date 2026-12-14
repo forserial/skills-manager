@@ -17,8 +17,12 @@
 //!   default 60). That memory is per process: `checked_at` is deliberately not
 //!   written on a check that changes nothing (no backup commit per check), so
 //!   the file can't carry it.
+//! - Unforced checks also leave alone a watch whose repository the automatic
+//!   rounds are backing off from (sm-2eo.3), and ask one watch per repository
+//!   before the others, so a round asks a failing repository once, however
+//!   many skills and watches share it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -26,9 +30,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::{any_moved, apply_unlocked, list, resolve, Resolved, WatchedUpstream};
-use crate::core::central_repo;
 use crate::core::repo_lock::RepoLock;
 use crate::core::skill_store::SkillStore;
+use crate::core::{auto_round_state, central_repo};
 
 /// Upper bound on concurrent remote lookups, as for the skill checks.
 const MAX_CONCURRENCY: usize = 8;
@@ -71,7 +75,7 @@ pub fn check_library(store: &SkillStore, force: bool, proxy_url: Option<&str>) -
         }
     };
     let skip_within = (!force).then(|| ttl(store));
-    let summary = check_skills_with(&ids, skip_within, |w| resolve(w, proxy_url));
+    let summary = check_watches_with(&ids, skip_within, !force, |w| resolve(w, proxy_url));
     if summary.watches_checked > 0 || !summary.failed_skills.is_empty() {
         log::info!(
             "watched upstreams: checked {} watch(es) of {} skill(s); moved: {}; unreachable: {}; failed: {}",
@@ -124,14 +128,33 @@ pub(crate) fn check_skills_with<F>(
 where
     F: Fn(&WatchedUpstream) -> Resolved + Sync,
 {
+    check_watches_with(skill_ids, skip_within, false, resolver)
+}
+
+/// [`check_skills_with`]. When `spare_failing_repositories`, as for an
+/// unforced check, a watch whose repository the automatic rounds are backing
+/// off from is left alone, before the batch or once another watch on the
+/// repository failed to reach it; see [`resolve_sparing_failing_repositories`].
+fn check_watches_with<F>(
+    skill_ids: &[String],
+    skip_within: Option<Duration>,
+    spare_failing_repositories: bool,
+    resolver: F,
+) -> BatchSummary
+where
+    F: Fn(&WatchedUpstream) -> Resolved + Sync,
+{
     let mut summary = BatchSummary::default();
+    let askable = |watch: &WatchedUpstream| {
+        !spare_failing_repositories || !auto_round_state::backing_off_url(&watch.git_url)
+    };
 
     // Which watches to resolve, as (index into `skills`, watch).
     let mut skills: Vec<&String> = Vec::new();
     let mut jobs: Vec<(usize, WatchedUpstream)> = Vec::new();
     for skill_id in skill_ids {
-        let watches = match list(skill_id) {
-            Ok(watches) => watches,
+        let watches: Vec<WatchedUpstream> = match list(skill_id) {
+            Ok(watches) => watches.into_iter().filter(|watch| askable(watch)).collect(),
             Err(err) => {
                 log::warn!(
                     "watched upstreams: could not read {skill_id}'s: {}",
@@ -152,10 +175,14 @@ where
     }
 
     // Network, off the lock.
-    let resolved = run_concurrent(&jobs, |(_, watch)| resolver(watch));
+    let resolved = if spare_failing_repositories {
+        resolve_sparing_failing_repositories(&jobs, &resolver)
+    } else {
+        run_concurrent(&jobs, |(_, watch)| Some(resolver(watch)))
+    };
     let mut per_skill: Vec<Vec<Resolved>> = vec![Vec::new(); skills.len()];
     for ((index, _), result) in jobs.iter().zip(resolved) {
-        per_skill[*index].push(result);
+        per_skill[*index].extend(result);
     }
 
     // One lock for the whole batch, only for the writes.
@@ -171,6 +198,9 @@ where
     };
     let now = chrono::Utc::now().timestamp_millis();
     for (skill_id, results) in skills.into_iter().zip(per_skill) {
+        if results.is_empty() {
+            continue; // every watch of it was left alone
+        }
         match apply_unlocked(skill_id, &results, now) {
             Ok(stored) => {
                 summary.skills_checked += 1;
@@ -191,6 +221,38 @@ where
         }
     }
     summary
+}
+
+/// Resolve `jobs`, asking each repository once before asking it again:
+/// first one watch per repository, then the others of each repository that
+/// the automatic rounds are not backing off from after it (sm-2eo.3). A
+/// repository that answered still resolves every watch on it. `None` for a
+/// watch left alone.
+fn resolve_sparing_failing_repositories<F>(
+    jobs: &[(usize, WatchedUpstream)],
+    resolver: &F,
+) -> Vec<Option<Resolved>>
+where
+    F: Fn(&WatchedUpstream) -> Resolved + Sync,
+{
+    let mut asked = HashSet::new();
+    let (first, others): (Vec<usize>, Vec<usize>) = (0..jobs.len()).partition(|&index| {
+        asked.insert(auto_round_state::repository_for_url(&jobs[index].1.git_url).key)
+    });
+    let mut resolved: Vec<Option<Resolved>> = vec![None; jobs.len()];
+    let mut resolve = |indices: &[usize]| {
+        let results = run_concurrent(indices, |&index| resolver(&jobs[index].1));
+        for (&index, result) in indices.iter().zip(results) {
+            resolved[index] = Some(result);
+        }
+    };
+    resolve(&first);
+    let others: Vec<usize> = others
+        .into_iter()
+        .filter(|&index| !auto_round_state::backing_off_url(&jobs[index].1.git_url))
+        .collect();
+    resolve(&others);
+    resolved
 }
 
 fn ttl(store: &SkillStore) -> Duration {

@@ -2906,6 +2906,7 @@ fn apply_git_skill_update(
                     None,
                 )
                 .map_err(AppError::db)?;
+            crate::core::auto_round_state::remember_hold_unlocked(skill, remote_revision, &pending); // sm-2eo.3: what this staged
             return Ok(UpdateOutcome::Held { pending, approval, overwrites });
         }
 
@@ -2974,6 +2975,8 @@ fn apply_git_skill_update(
         };
         if !prepared.as_ref().is_some_and(|p| p.is_noop()) && !upstream_unchanged {
             crate::core::baseline::on_upstream_accepted_unlocked(&skill.id, &skill.name, remote_revision, origin, &skill_dir);
+        } else {
+            crate::core::auto_round_state::forget_hold_unlocked(&skill.id); // sm-2eo.3: as the baseline hook does
         }
         // The held merge this applied is done with. Removed under the lock,
         // so a newer one saved later is not taken with it.

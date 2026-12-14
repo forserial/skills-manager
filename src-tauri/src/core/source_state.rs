@@ -45,8 +45,9 @@ pub fn is_source_state(update_status: &str) -> bool {
 }
 
 /// Whether automatic update rounds pass over `skill` without contacting its
-/// source. The backoff schedule for unreachable repositories (sm-2eo.3) is
-/// meant to be decided here as well.
+/// source. A repository that cannot be reached is still asked again on its
+/// backoff schedule, by a round itself when all its skills are passed over,
+/// without changing them; see `auto_round_state` (sm-2eo.3).
 pub fn skipped_by_rounds(skill: &SkillRecord) -> bool {
     is_source_state(&skill.update_status)
 }
@@ -83,9 +84,11 @@ const UNREACHABLE_MARKERS: &[&str] = &[
     "could not connect",
     "connection timed out",
     "operation timed out",
-    // `git_fetcher`'s own limit on a network clone. Its local cache copy
-    // ("Local clone from cache timed out") is a disk matter, not this.
+    // `git_fetcher`'s own limits on a network clone and on the other network
+    // git commands it watches. Its local cache copy ("Local clone from cache
+    // timed out") is a disk matter, not this.
     "git clone timed out",
+    "git timed out after",
     "network is unreachable",
     "connection reset",
     "connection was reset",
@@ -114,6 +117,29 @@ const UNREACHABLE_MARKERS: &[&str] = &[
     "returned error: 404",
 ];
 
+/// Phrases git, curl and libgit2 (including its WinHTTP transport) use when
+/// the host answered with a server error: it is down or overloaded for every
+/// repository it serves.
+const OUTAGE_MARKERS: &[&str] = &[
+    "status code: 500",
+    "status code: 502",
+    "status code: 503",
+    "status code: 504",
+    "returned error: 500",
+    "returned error: 502",
+    "returned error: 503",
+    "returned error: 504",
+];
+
+/// Whether a failed remote read means the repository's host is failing
+/// (sm-2eo.3). Unlike [`is_unreachable`], it leaves the skill's own status
+/// alone: an outage ends by itself, so it is no state for an owner to end.
+/// It still counts against the repository in the automatic rounds' backoff.
+pub fn is_service_outage(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    OUTAGE_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// Whether a failed `ls-remote` or clone means the repository could not be
 /// contacted, rather than that it answered and the request itself failed (a
 /// missing branch, an unsupported URL, a local disk error).
@@ -130,9 +156,10 @@ pub fn is_unreachable(message: &str) -> bool {
 
 /// Drop the held merge of a skill whose source is gone as part of `record`,
 /// the write that records it: the merge can never finish against that source
-/// (owner's decision, detail 3). The library copy, local edits included, and
-/// the baseline stay. Call with the repo lock held. A record that names
-/// another skill, or cannot be read, is refused and kept.
+/// (owner's decision, detail 3), and so does an automatic round's hold. The
+/// library copy, local edits included, and the baseline stay. Call with the
+/// repo lock held. A record that names another skill, or cannot be read, is
+/// refused and kept.
 ///
 /// The merge moves to a fixed name beside it first, so nothing takes it for
 /// held while `record` runs, and is deleted once `record` is saved. A failed
@@ -167,6 +194,8 @@ pub(crate) fn drop_held_merge_unlocked(
         }
         return Err(err);
     }
+    // No update of the skill can be held against a source that is gone.
+    super::auto_round_state::forget_hold_unlocked(&skill.id); // sm-2eo.3
     if !moved {
         return Ok(());
     }
@@ -185,15 +214,17 @@ pub(crate) fn drop_held_merge_unlocked(
 }
 
 /// What only means something against a skill's source, as kept on disk:
-/// its held merge (also one set aside for dropping), baseline and pin. The
-/// ones present for `skill_id`. One that cannot be looked at is an error, so
-/// a change can stop before it saves anything.
+/// its held merge (also one set aside for dropping), baseline, pin, and the
+/// revision an automatic round was held at (sm-2eo.3). The ones present for
+/// `skill_id`. One that cannot be looked at is an error, so a change can
+/// stop before it saves anything.
 pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
     let paths = [
         pending::dir_for(skill_id),
         pending::dropping_dir_for(skill_id),
         fork_files::path_for(ForkConcern::Baseline, skill_id),
         fork_files::path_for(ForkConcern::Pin, skill_id),
+        fork_files::path_for(ForkConcern::AutoHold, skill_id),
     ];
     let mut present = Vec::new();
     for path in paths {

@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use super::error::{AppError, ErrorKind};
 use super::fork_files::{self, ForkConcern};
+use super::repo_lock::RepoLock;
 use super::skill_store::{SkillRecord, SkillStore};
 use super::{baseline, git_fetcher};
 
@@ -157,7 +158,11 @@ pub fn pin(store: &SkillStore, skill_id: &str, note: Option<&str>) -> Result<Pin
             note,
         },
     };
-    fork_files::write(ForkConcern::Pin, skill_id, &state).map_err(AppError::io)?;
+    // sm-2eo.3: with the automatic hold forgotten under the same lock, a
+    // pinned skill never keeps one.
+    let _lock = RepoLock::acquire_foreground("pin skill").map_err(AppError::io)?;
+    fork_files::write_unlocked(ForkConcern::Pin, skill_id, &state).map_err(AppError::io)?;
+    super::auto_round_state::forget_hold_unlocked(skill_id);
     Ok(state)
         .inspect(|state| end_audit_hold_if_changed(store, skill_id, was_pinned, state))
 }
@@ -181,7 +186,11 @@ pub fn unpin(store: &SkillStore, skill_id: &str) -> Result<PinState, AppError> {
     if matches!(load(skill_id), Ok(None)) || matches!(load(skill_id), Ok(Some(s)) if !s.pinned) {
         return Ok(state);
     }
-    fork_files::write(ForkConcern::Pin, skill_id, &state).map_err(AppError::io)?;
+    // sm-2eo.3: an automatic hold left from while the skill was pinned (one
+    // synced from another device, say) would keep rounds from trying it.
+    let _lock = RepoLock::acquire_foreground("unpin skill").map_err(AppError::io)?;
+    fork_files::write_unlocked(ForkConcern::Pin, skill_id, &state).map_err(AppError::io)?;
+    super::auto_round_state::forget_hold_unlocked(skill_id);
     Ok(state)
         .inspect(|state| end_audit_hold_if_changed(store, skill_id, was_pinned, state))
 }

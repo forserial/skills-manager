@@ -167,6 +167,10 @@ pub fn reindex_from_metadata(store: &SkillStore) -> Result<()> {
 pub(crate) fn reindex_from_metadata_unlocked(store: &SkillStore) -> Result<()> {
     let result = reindex_from_metadata_once(store);
     super::reindex_guard::record_reindex_outcome(&result);
+    if result.is_ok() {
+        // sm-2eo.3: a pull can bring what makes an automatic hold stale.
+        super::auto_round_state::revalidate_holds_unlocked(store);
+    }
     result
 }
 

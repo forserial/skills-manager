@@ -3,6 +3,7 @@ pub mod app_state;
 pub mod audit_log;
 pub mod audit_policy;
 pub mod auto_backup;
+pub mod auto_round_state; // sm-2eo.3
 pub(crate) mod backup_commit; // sm-m4g
 pub mod backup_health;
 pub mod backup_identity; // sm-2eo.6
