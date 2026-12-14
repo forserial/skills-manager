@@ -31,6 +31,11 @@ fn invoke(case: &str, target: &str, expected_status: i32) -> (String, String) {
 /// Run `skills-manager-cli --json skills <args>` against the seeded `case`.
 fn invoke_skills(case: &str, args: &[&str], expected_status: i32) -> (String, String) {
     let temp = tempdir().unwrap();
+    invoke_in(temp.path(), case, args, expected_status)
+}
+
+/// [`invoke_skills`] with the probe's library in `root`, left for the caller.
+fn invoke_in(root: &Path, case: &str, args: &[&str], expected_status: i32) -> (String, String) {
     let probe = format!(
         "{}::update_probe",
         module_path!().split_once("::").unwrap().1
@@ -43,13 +48,13 @@ fn invoke_skills(case: &str, args: &[&str], expected_status: i32) -> (String, St
             "--nocapture",
             "--test-threads=1",
         ])
-        .env(PROBE_ENV, temp.path())
+        .env(PROBE_ENV, root)
         .env(CASE_ENV, case)
         .env(ARGS_ENV, args.join("\n"))
         .env("GIT_CONFIG_COUNT", "1")
         .env(
             "GIT_CONFIG_KEY_0",
-            format!("url.{}/.insteadOf", file_url(&temp.path().join("up"))),
+            format!("url.{}/.insteadOf", file_url(&root.join("up"))),
         )
         .env("GIT_CONFIG_VALUE_0", FAKE_HOST)
         .output()
@@ -110,8 +115,9 @@ fn clean_batch_reports_each_skill_and_preserves_legacy_fields() {
     assert_eq!(rows["clean"]["refreshed"], false);
     assert_eq!(rows["changed"]["outcome"], "applied");
     assert_eq!(rows["changed"]["refreshed"], true);
-    assert_eq!(rows["reimport"]["outcome"], "applied");
-    assert_eq!(rows["reimport"]["refreshed"], true);
+    // Its source folder is what the library already holds (sm-2eo.2).
+    assert_eq!(rows["reimport"]["outcome"], "unchanged");
+    assert_eq!(rows["reimport"]["refreshed"], false);
 }
 
 #[test]
@@ -226,6 +232,63 @@ fn a_local_edit_is_merged_only_when_there_is_an_update() {
     let unchanged = reports("only-local", "edited", 0);
     assert_eq!(unchanged["edited"]["outcome"], "unchanged");
     assert_eq!(unchanged["edited"]["refreshed"], false);
+}
+
+/// The update and merge rows `skills update <args>` wrote for the seeded
+/// `case`, as "action: detail" per skill name, oldest first.
+fn update_audit(case: &str, args: &[&str], expected_status: i32) -> BTreeMap<String, Vec<String>> {
+    let temp = tempdir().unwrap();
+    invoke_in(temp.path(), case, args, expected_status);
+    let store = SkillStore::new(&temp.path().join("fixture.db")).unwrap();
+    let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in store.list_audit(None).unwrap().into_iter().rev() {
+        if matches!(row.action.as_str(), "update" | "merge") {
+            by_name
+                .entry(row.skill_name.unwrap_or_default())
+                .or_default()
+                .push(format!("{}: {}", row.action, row.detail.unwrap_or_default()));
+        }
+    }
+    by_name
+}
+
+/// The one row `rows` holds, which must start with `prefix`.
+fn only_row_starting<'a>(rows: &'a [String], prefix: &str) -> &'a str {
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].starts_with(prefix), "{rows:?}");
+    &rows[0]
+}
+
+/// sm-2eo.2: `skills update` writes the rows the app's update writes. An
+/// update that changed and held nothing writes none, and a hold says so.
+#[test]
+fn update_audits_what_happened_and_nothing_for_an_unchanged_skill() {
+    let clean = update_audit("clean", &["update", "--all"], 0);
+    assert_eq!(clean.get("clean"), None, "{clean:?}");
+    assert_eq!(clean["changed"], ["update: git; applied"]);
+    assert_eq!(clean.get("reimport"), None, "{clean:?}");
+
+    let mixed = update_audit("mixed", &["update", "--all"], 3);
+    let held = only_row_starting(
+        &mixed["overwrite"],
+        "update: git; held_overwrites — would replace 1 locally edited file(s) (local_changes); remote ",
+    );
+    assert!(!held.contains("unchanged"), "{held}");
+
+    let conflict = update_audit("conflict", &["update", "edited"], 3);
+    only_row_starting(
+        &conflict["edited"],
+        "update: git; held_merge_conflict — 1 conflict(s) to resolve; remote ",
+    );
+
+    let merged = update_audit("merge", &["update", "edited"], 0);
+    assert_eq!(merged["edited"].len(), 2, "{merged:?}");
+    assert!(merged["edited"][0].starts_with("merge: applied; 1 merged"), "{merged:?}");
+    assert_eq!(merged["edited"][1], "update: git; merged");
+
+    // Carrying the same local edit again, with nothing new upstream.
+    let carried = update_audit("only-local", &["update", "edited"], 0);
+    assert_eq!(carried.get("edited"), None, "{carried:?}");
 }
 
 /// sm-2eo.4: a named update finds the skill gone from its fetched source.

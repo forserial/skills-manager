@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use app_lib::commands::{
-    presets as preset_cmd, projects as project_cmd, skills as cmd, tools as tool_cmd,
+    pinning as pin_cmd, presets as preset_cmd, projects as project_cmd,
+    skill_update_merge as merge_cmd, skills as cmd, tools as tool_cmd,
 };
 use app_lib::core::{
     agent_runner, app_state, audit_log::AuditDraft, central_repo, error::AppError, evaluation,
@@ -1415,12 +1416,12 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
         SkillsCommand::Watch(args) => run_watch(args, store, json)?,
         SkillsCommand::Pin { reference, note } => {
             let skill = resolve_skill(store, &reference)?;
-            let pin = pinning::pin(store, &skill.id, note.as_deref()).map_err(map_app_err)?;
+            let pin = pin_cmd::pin_skill_internal(store, &skill.id, note.as_deref()).map_err(map_app_err)?;
             print_json(&PinReport::new(&skill, pin), json);
         }
         SkillsCommand::Unpin { reference } => {
             let skill = resolve_skill(store, &reference)?;
-            let pin = pinning::unpin(store, &skill.id).map_err(map_app_err)?;
+            let pin = pin_cmd::unpin_skill_internal(store, &skill.id).map_err(map_app_err)?;
             print_json(&PinReport::new(&skill, pin), json);
         }
         SkillsCommand::Diff {
@@ -1992,7 +1993,8 @@ fn run_merge(store: &SkillStore, args: MergeArgs, json: bool) -> anyhow::Result<
             print_json(&run_update(store, Some(&reference), false)?, json);
         }
         MergeCommand::Abort { reference } => {
-            print_json(&merge::abort(&resolve_skill(store, &reference)?)?, json);
+            let skill = resolve_skill(store, &reference)?;
+            print_json(&merge_cmd::abort_merge(store, &skill).map_err(map_app_err)?, json);
         }
     }
     Ok(())
@@ -3033,17 +3035,19 @@ fn run_update(
             "git" | "skillssh" => {
                 #[cfg(test)]
                 adapted_skills_tests::update_outcomes::pin_after_precheck(store, &skill.id);
-                cmd::update_git_skill_with(store, &skill.id, proxy_url.as_deref(), None, None, merge)
-                    .map(|r| UpdateReport {
-                        refreshed: r.content_changed,
-                        held_back_removals: removal_paths(&r.pending_removals),
-                        overwrites: HeldOverwrites::of(&r),
-                        ..UpdateReport::new(&skill, UpdateOutcome::from_git_update(&r))
-                    })
+                let outcome =
+                    cmd::update_git_skill_with(store, &skill.id, proxy_url.as_deref(), None, None, merge);
+                outcome.map(|r| UpdateReport {
+                    refreshed: r.content_changed,
+                    held_back_removals: removal_paths(&r.pending_removals),
+                    overwrites: HeldOverwrites::of(&r),
+                    ..UpdateReport::new(&skill, UpdateOutcome::from_git_update(&r))
+                })
             }
             "local" | "import" => {
-                cmd::reimport_local_skill_internal(store, &skill.id, None).map(|r| UpdateReport {
-                    refreshed: r.pending_removals.is_empty(),
+                let outcome = cmd::reimport_local_skill_internal(store, &skill.id, None);
+                outcome.map(|r| UpdateReport {
+                    refreshed: r.content_changed,
                     held_back_removals: removal_paths(&r.pending_removals),
                     ..UpdateReport::new(&skill, UpdateOutcome::from_reimport(&r))
                 })

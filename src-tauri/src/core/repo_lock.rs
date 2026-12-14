@@ -1,7 +1,11 @@
 use anyhow::{Context, Result};
 use fs2::FileExt;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use super::central_repo;
@@ -30,31 +34,58 @@ pub const FOREGROUND_WAIT: Duration = Duration::from_secs(20);
 /// window instead of being starved by the background re-acquiring immediately.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The central-repository write lock, held until dropped.
+///
+/// A blocking acquire on a thread that holds the lock already shares that
+/// hold instead of waiting for itself, so an operation can take the lock for
+/// its whole scope and still call helpers that take it for their own writes;
+/// the lock is released when the outermost guard drops. A guard stays on the
+/// thread that took it, so no other thread can share a hold (sm-2eo.2).
 pub struct RepoLock {
+    /// Kept for its drop: the last share to go releases the lock.
+    _held: Rc<HeldLock>,
+}
+
+/// The lock file, locked while any guard of the thread that took it lives.
+struct HeldLock {
     file: File,
+    path: PathBuf,
+}
+
+thread_local! {
+    /// The holds this thread has, by lock file.
+    static HELD_BY_THIS_THREAD: RefCell<HashMap<PathBuf, Weak<HeldLock>>> =
+        RefCell::new(HashMap::new());
 }
 
 impl RepoLock {
-    /// Acquire the lock, failing immediately if it is already held. Used by
-    /// background loops that prefer to skip a unit of work and retry on the
-    /// next round rather than block a user-initiated operation.
+    /// Acquire the lock, failing immediately if it is already held, by this
+    /// thread too. Used by background loops that prefer to skip a unit of
+    /// work and retry on the next round rather than block a user-initiated
+    /// operation.
     pub fn acquire(operation: &str) -> Result<Self> {
-        let file = open_lock_file()?;
+        let path = lock_file_path()?;
+        let file = open_lock_file(&path)?;
         file.try_lock_exclusive()
             .with_context(|| format!("skills repository is busy: {operation}"))?;
-        Self::stamp(file, operation)
+        Self::stamp(file, path, operation)
     }
 
     /// Acquire the lock, waiting up to `timeout` for a concurrent holder to
     /// release it before reporting the repository as busy. Used by
     /// user-initiated operations so transient contention with background work
     /// (update checks, auto-backup) surfaces as a short wait, not an error.
+    /// A thread that holds the lock already gets a share of its hold.
     pub fn acquire_blocking(operation: &str, timeout: Duration) -> Result<Self> {
-        let file = open_lock_file()?;
+        let path = lock_file_path()?;
+        if let Some(held) = held_by_this_thread(&path) {
+            return Ok(Self { _held: held });
+        }
+        let file = open_lock_file(&path)?;
         let start = Instant::now();
         loop {
             match file.try_lock_exclusive() {
-                Ok(()) => return Self::stamp(file, operation),
+                Ok(()) => return Self::stamp(file, path, operation),
                 // Retry on any error (not just `WouldBlock`): on Windows
                 // `LockFileEx` reports contention as `ERROR_LOCK_VIOLATION`,
                 // which does not map to `ErrorKind::WouldBlock`, so gating on
@@ -91,7 +122,7 @@ impl RepoLock {
     /// system as 2.1 GB of "file backed memory dirtied", 24x over the
     /// disk-writes limit, with the truncate and write above stalled behind the
     /// same barriers.
-    fn stamp(mut file: File, operation: &str) -> Result<Self> {
+    fn stamp(mut file: File, path: PathBuf, operation: &str) -> Result<Self> {
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         writeln!(
@@ -104,25 +135,48 @@ impl RepoLock {
             operation,
             chrono::Utc::now().to_rfc3339()
         )?;
-        Ok(Self { file })
+        let held = Rc::new(HeldLock { file, path });
+        HELD_BY_THIS_THREAD.with(|holds| {
+            holds
+                .borrow_mut()
+                .insert(held.path.clone(), Rc::downgrade(&held))
+        });
+        Ok(Self { _held: held })
     }
 }
 
-fn open_lock_file() -> Result<File> {
+/// The hold this thread has on the lock file at `path`, if it has one.
+fn held_by_this_thread(path: &Path) -> Option<Rc<HeldLock>> {
+    HELD_BY_THIS_THREAD.with(|holds| holds.borrow().get(path).and_then(Weak::upgrade))
+}
+
+/// The lock file's path, the same however the base directory is spelled, so
+/// one thread's holds are found again.
+fn lock_file_path() -> Result<PathBuf> {
     let base = central_repo::base_dir();
     std::fs::create_dir_all(&base)?;
-    let lock_path = base.join(LOCK_FILE_NAME);
+    let base = std::fs::canonicalize(&base).unwrap_or(base);
+    Ok(base.join(LOCK_FILE_NAME))
+}
+
+fn open_lock_file(lock_path: &Path) -> Result<File> {
     OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
-        .open(&lock_path)
+        .open(lock_path)
         .with_context(|| format!("failed to open repo lock {}", lock_path.display()))
 }
 
-impl Drop for RepoLock {
+impl Drop for HeldLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
+        // Gone with its thread, the map needs no tidying then.
+        let _ = HELD_BY_THIS_THREAD.try_with(|holds| {
+            if let Ok(mut holds) = holds.try_borrow_mut() {
+                holds.remove(&self.path);
+            }
+        });
     }
 }
 
@@ -209,7 +263,7 @@ mod tests {
         let base = tmp.path().join("base");
         central_repo::set_test_base_dir_override(Some(base));
 
-        let held = RepoLock::acquire("holder").unwrap();
+        let holder = HolderThread::start();
 
         let start = Instant::now();
         let busy = RepoLock::acquire_blocking("waiter", Duration::from_millis(300));
@@ -220,11 +274,68 @@ mod tests {
             start.elapsed()
         );
 
-        drop(held);
+        holder.release();
         let recovered = RepoLock::acquire_blocking("waiter", Duration::from_millis(300));
         assert!(recovered.is_ok(), "should acquire once the holder releases");
         drop(recovered);
 
         central_repo::set_test_base_dir_override(None);
+    }
+
+    /// A thread holding the lock shares its hold with a blocking acquire of
+    /// its own, nested in it, instead of waiting for itself; a try acquire
+    /// still finds the repository busy, every other thread waits while any
+    /// guard lives, and the last guard to go releases it (sm-2eo.2).
+    #[test]
+    fn a_thread_that_holds_the_lock_shares_it_and_no_other_thread_does() {
+        let _guard = central_repo::test_base_dir_lock();
+        let tmp = tempdir().unwrap();
+        central_repo::set_test_base_dir_override(Some(tmp.path().join("base")));
+        let short = Duration::from_millis(300);
+        let other_thread_gets_it = || {
+            std::thread::spawn(move || RepoLock::acquire_blocking("other thread", short).is_ok())
+                .join()
+                .unwrap()
+        };
+
+        let outer = RepoLock::acquire_foreground("outer").unwrap();
+        let start = Instant::now();
+        let inner = RepoLock::acquire_blocking("inner", short).expect("shares the hold");
+        assert!(start.elapsed() < short, "does not wait for itself");
+        assert!(RepoLock::acquire("background").is_err());
+        assert!(!other_thread_gets_it());
+
+        drop(outer);
+        assert!(!other_thread_gets_it(), "the inner guard still holds it");
+
+        drop(inner);
+        assert!(other_thread_gets_it(), "released with the last guard");
+
+        central_repo::set_test_base_dir_override(None);
+    }
+
+    /// The lock, held on a thread of its own until released.
+    struct HolderThread {
+        release: std::sync::mpsc::Sender<()>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl HolderThread {
+        fn start() -> Self {
+            let (taken, is_taken) = std::sync::mpsc::channel();
+            let (release, is_released) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let _held = RepoLock::acquire("holder").unwrap();
+                taken.send(()).unwrap();
+                let _ = is_released.recv();
+            });
+            is_taken.recv().unwrap();
+            Self { release, thread }
+        }
+
+        fn release(self) {
+            let _ = self.release.send(());
+            self.thread.join().unwrap();
+        }
     }
 }

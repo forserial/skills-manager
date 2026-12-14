@@ -449,3 +449,142 @@ fn a_skill_deleted_on_one_device_is_gone_on_the_other_after_sync() {
         central_repo::set_test_base_dir_override(None);
     }
 }
+
+// ── a pull ends the audit holds of what it changed, on every route (sm-2eo.2) ──
+
+/// Put `id` in an audit hold, as an update that held it logs it.
+fn hold(store: &SkillStore, id: &str) {
+    store.log_audit(
+        crate::core::audit_log::AuditDraft::new("update")
+            .skill(id, id)
+            .ok()
+            .holds(format!("{id} held over a local edit")),
+    );
+}
+
+/// Whether `id` is in an audit hold.
+fn held(store: &SkillStore, id: &str) -> bool {
+    let slot = store
+        .get_setting(&format!("audit_active_hold:{id}"))
+        .unwrap();
+    slot.and_then(|slot| serde_json::from_str::<serde_json::Value>(&slot).ok())
+        .is_some_and(|slot| !slot["hold"].is_null())
+}
+
+/// Devices `a` and `b` backing up to one remote, each with skills `x` and
+/// `y`, indexed.
+fn two_devices(root: &Path) -> (Device, Device) {
+    let remote = root.join("remote.git");
+    git(
+        root,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            remote.to_str().unwrap(),
+        ],
+    );
+
+    let a = Device::new(root, "a");
+    std::fs::write(a.skills().join(".gitattributes"), "* -text\n").unwrap();
+    crate::core::git_backup::init_repo(&a.skills(), "Device A").unwrap();
+    a.activate();
+    add_skill(&a.store, "x");
+    add_skill(&a.store, "y");
+    git(
+        &a.skills(),
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    a.sync();
+    git(
+        &a.skills(),
+        &["branch", "-q", "--set-upstream-to=origin/main"],
+    );
+    sync_metadata::reindex_from_metadata_unlocked(&a.store).unwrap();
+
+    let b = Device::new(root, "b");
+    crate::core::git_backup::clone_into_strict(&b.skills(), remote.to_str().unwrap()).unwrap();
+    crate::core::git_backup::configure_device_identity(&b.skills(), "Device B").unwrap();
+    b.activate();
+    sync_metadata::reindex_from_metadata_unlocked(&b.store).unwrap();
+    (a, b)
+}
+
+/// A skill edited here since the library was last indexed, and backed up,
+/// is no different after a pull that brings nothing: its hold stays, with
+/// either merge engine.
+#[test]
+fn a_pull_that_brings_nothing_keeps_the_hold_of_a_skill_edited_here() {
+    for engine in ["object", "system"] {
+        let _guard = central_repo::test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, _b) = two_devices(tmp.path());
+        a.activate();
+        a.store
+            .set_setting(crate::core::merge::SETTING_MERGE_ENGINE, engine)
+            .unwrap();
+        hold(&a.store, "x");
+        std::fs::write(a.skills().join("x/SKILL.md"), "---\nname: x\n---\nmine\n").unwrap();
+        a.sync();
+
+        let skills = a.skills();
+        crate::commands::git_backup::pull_and_reconcile_unlocked(&a.store, &skills).unwrap();
+
+        assert!(held(&a.store, "x"), "{engine}: the hold of x ended");
+        central_repo::set_test_base_dir_override(None);
+    }
+}
+
+/// The CLI's pull, the app's sync and the automatic backup each end the hold
+/// of the skill the pull changed, and keep the other's.
+#[test]
+fn every_route_that_pulls_ends_the_hold_of_the_skill_it_changed_only() {
+    let _guard = central_repo::test_base_dir_lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = two_devices(tmp.path());
+    let cli = |b: &Device| {
+        let skills = b.skills();
+        super::pull_and_reindex(&b.store, &skills, "Device B").unwrap();
+    };
+    let app_sync = |b: &Device| {
+        let skills = b.skills();
+        let _lock = crate::core::repo_lock::RepoLock::acquire_foreground("sync").unwrap();
+        crate::commands::git_backup::run_sync_blocking(&b.store, &skills, "sync").unwrap();
+    };
+    let auto_backup = |b: &Device| {
+        b.activate();
+        let outcome = crate::core::auto_backup::run_round_blocking(&b.store);
+        assert!(
+            matches!(
+                outcome,
+                crate::core::auto_backup::Outcome::UpToDate
+                    | crate::core::auto_backup::Outcome::BackedUp
+            ),
+            "{outcome:?}"
+        );
+    };
+    let routes: [(&str, &dyn Fn(&Device)); 3] = [
+        ("cli", &cli),
+        ("app sync", &app_sync),
+        ("auto backup", &auto_backup),
+    ];
+
+    for (round, (route, pull)) in routes.into_iter().enumerate() {
+        b.activate();
+        hold(&b.store, "x");
+        hold(&b.store, "y");
+        // Another device changes y and backs it up.
+        a.pull();
+        let y = a.skills().join("y/SKILL.md");
+        std::fs::write(y, format!("---\nname: y\n---\nround {round}\n")).unwrap();
+        a.sync();
+
+        pull(&b);
+
+        assert!(held(&b.store, "x"), "{route}: the hold of x ended");
+        assert!(!held(&b.store, "y"), "{route}: the hold of y stayed");
+    }
+    central_repo::set_test_base_dir_override(None);
+}

@@ -23,8 +23,10 @@ pub async fn pin_skill(
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<PinState, AppError> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || pinning::pin(&store, &skill_id, note.as_deref()))
-        .await?
+    tauri::async_runtime::spawn_blocking(move || {
+        pin_skill_internal(&store, &skill_id, note.as_deref())
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -33,7 +35,22 @@ pub async fn unpin_skill(
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<PinState, AppError> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || pinning::unpin(&store, &skill_id)).await?
+    tauri::async_runtime::spawn_blocking(move || unpin_skill_internal(&store, &skill_id)).await?
+}
+
+/// Pin `skill_id`, for the app and `skills pin`. Pinning ends the skill's
+/// audit hold itself (`core::pinning`, sm-2eo.2).
+pub fn pin_skill_internal(
+    store: &SkillStore,
+    skill_id: &str,
+    note: Option<&str>,
+) -> Result<PinState, AppError> {
+    pinning::pin(store, skill_id, note)
+}
+
+/// Unpin `skill_id`, for the app and `skills unpin`; see [`pin_skill_internal`].
+pub fn unpin_skill_internal(store: &SkillStore, skill_id: &str) -> Result<PinState, AppError> {
+    pinning::unpin(store, skill_id)
 }
 
 /// Upstream commits since the skill's baseline that touch its directory.

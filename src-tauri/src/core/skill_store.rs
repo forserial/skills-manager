@@ -1,10 +1,10 @@
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::audit_log::{AuditDraft, AuditEntry, MAX_ENTRIES as AUDIT_MAX_ENTRIES};
+use super::audit_log::{AuditDraft, AuditEntry};
 use super::crypto;
 
 /// Settings keys whose values are encrypted at rest with AES-256-GCM.
@@ -18,6 +18,9 @@ pub struct SkillStore {
     /// The directory holding the database, where the library keeps its other
     /// state files.
     state_dir: PathBuf,
+    /// This store's claim on the audit rows its update attempts keep as
+    /// intents when they decide them (sm-2eo.2).
+    pub(super) audit_owner: super::audit_log::AuditOwner,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,11 +137,18 @@ impl SkillStore {
             .unwrap_or_else(|| PathBuf::from(".secret.key"));
         let secret_key = crypto::load_or_create_key(&key_path)?;
 
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             secret_key,
             state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
-        })
+            audit_owner: Default::default(),
+        };
+        // Audit rows journaled or kept as intents but not written, as when
+        // the app stopped after an update decided (sm-2eo.2).
+        if let Err(err) = super::audit_log::recover(&store) {
+            log::warn!("cannot write the waiting audit rows yet: {err:#}");
+        }
+        Ok(store)
     }
 
     /// The directory holding the database: the library's base directory, or a
@@ -524,10 +534,14 @@ impl SkillStore {
         Ok(())
     }
 
+    /// Delete the row of `id`. The hold the audit log had for it ends in the
+    /// same write, so a skill brought back under the id has its next hold
+    /// logged, whoever deleted the row (a reindex, a sync) (sm-2eo.2).
     pub fn delete_skill(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM skills WHERE id = ?1", params![id])?;
-        Ok(())
+        self.in_write_transaction(|conn| {
+            conn.execute("DELETE FROM skills WHERE id = ?1", params![id])?;
+            super::audit_policy::end_active_hold(conn, id)
+        })
     }
 
     // ── Targets ──
@@ -1412,50 +1426,56 @@ impl SkillStore {
     // ── Audit log ──
 
     /// Append an audit entry. Best-effort: errors are swallowed so callers
-    /// never have to wrap or propagate them. Auto-prunes when the table
-    /// grows beyond AUDIT_MAX_ENTRIES.
+    /// never have to wrap or propagate them. Auto-prunes as
+    /// [`super::audit_policy`] says.
     pub fn log_audit(&self, draft: AuditDraft) {
         let _ = self.try_log_audit(draft);
     }
 
     /// [`Self::log_audit`] for a caller that acts only once the entry is
-    /// written. Pruning stays best effort.
+    /// recorded: written, or, while a transaction is open on the connection,
+    /// journaled to be written when it ends ([`super::audit_log::record`]).
+    /// An error means it is neither; pruning stays best effort.
     pub fn try_log_audit(&self, draft: AuditDraft) -> Result<()> {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        super::audit_log::record(self, draft)
+    }
 
-        let conn = self
+    /// Run `work` as one write, all or nothing (sm-2eo.2). On its own it is
+    /// a `BEGIN IMMEDIATE` transaction: another connection, in this process
+    /// or another, waits for it (up to the busy timeout) instead of acting on
+    /// what it is about to change. Inside a transaction already open on this
+    /// connection (the reindex's savepoint), it is a savepoint in that one,
+    /// since SQLite cannot begin a transaction within a transaction, and the
+    /// open one already holds the database's write lock or takes it with
+    /// its first write.
+    pub(crate) fn in_write_transaction<T>(
+        &self,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
-        conn.execute(
-            "INSERT INTO audit_log (ts, action, skill_id, skill_name, tool, success, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                ts,
-                draft.action,
-                draft.skill_id,
-                draft.skill_name,
-                draft.tool,
-                draft.success as i32,
-                draft.detail,
-            ],
-        )?;
-        // Prune to MAX_ENTRIES newest. Cheap when under the cap (DELETE matches 0 rows).
-        let _ = conn.execute(
-            "DELETE FROM audit_log WHERE id IN (
-                 SELECT id FROM audit_log ORDER BY id DESC LIMIT -1 OFFSET ?1
-             )",
-            params![AUDIT_MAX_ENTRIES],
-        );
-        Ok(())
+        if conn.is_autocommit() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = work(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        } else {
+            let savepoint = conn.savepoint_with_name("sm_audit")?;
+            let value = work(&savepoint)?;
+            savepoint.commit()?;
+            Ok(value)
+        }
     }
 
-    /// Read the most recent audit entries (newest first). When `limit` is
-    /// `None`, returns everything.
+    /// Read the most recent audit entries (newest first), with every waiting
+    /// one that can be written by now. When `limit` is `None`, returns
+    /// everything.
     pub fn list_audit(&self, limit: Option<i64>) -> Result<Vec<AuditEntry>> {
+        if let Err(err) = super::audit_log::flush(self) {
+            log::warn!("cannot write the waiting audit rows yet: {err:#}");
+        }
         let conn = self.conn.lock().unwrap();
         let sql = if limit.is_some() {
             "SELECT id, ts, action, skill_id, skill_name, tool, success, detail

@@ -540,10 +540,11 @@ fn clean_merge_probe() {
     assert_eq!(baseline::load(&id).unwrap().unwrap(), recorded);
     assert_eq!(library_status(), Vec::<String>::new());
 
-    // One audit entry per merge.
+    // One audit entry per merge, and none for the no-op that carried the
+    // same local edit again (sm-2eo.2).
     let audits = repo.store.list_audit(Some(50)).unwrap();
     let merges = audits.iter().filter(|a| a.action == "merge").count();
-    assert_eq!(merges, 2);
+    assert_eq!(merges, 1);
 }
 
 #[test]
@@ -748,6 +749,103 @@ fn never_merge_probe() {
     );
     assert_eq!(snapshot(&dest), before);
     no_staged_leftovers();
+}
+
+/// The details of the update rows written about `id`, oldest first.
+fn update_audit(store: &SkillStore, id: &str) -> Vec<String> {
+    let mut rows: Vec<String> = store
+        .list_audit(None)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.action == "update" && row.skill_id.as_deref() == Some(id))
+        .map(|row| row.detail.unwrap_or_default())
+        .collect();
+    rows.reverse();
+    rows
+}
+
+/// sm-2eo.2: the automatic round, a batch and an unattended update each
+/// audit an attempt once, and a hold once however often it is met.
+#[test]
+fn every_update_caller_audits_each_attempt_once() {
+    run_probe("audited_once_probe", None);
+}
+
+#[test]
+#[ignore = "run by every_update_caller_audits_each_attempt_once"]
+fn audited_once_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let edited_up = Upstream::new(&root, "edited", &[("notes.md", b"v1\n")]);
+    let plain_up = Upstream::new(&root, "plain", &[("notes.md", b"v1\n")]);
+    let (edited, edited_dir) = install(&repo.store, &edited_up, "edited");
+    let (plain, _) = install(&repo.store, &plain_up, "plain");
+
+    // Nothing new upstream: an unattended update changes nothing and says so
+    // by writing nothing.
+    let unchanged = cmd::update_git_skill_internal(&repo.store, &plain, None, None, None).unwrap();
+    assert!(!unchanged.content_changed);
+    assert_eq!(update_audit(&repo.store, &plain), Vec::<String>::new());
+
+    // The automatic round holds the edited skill and applies the other; the
+    // next round meets the same hold, which is not news.
+    write(&edited_dir, "notes.md", b"mine\n");
+    let held_at = edited_up.commit(&[("notes.md", b"v2\n")], &[]);
+    plain_up.commit(&[("notes.md", b"v2\n")], &[]);
+    repo.store.set_setting("auto_update_apply", "on").unwrap();
+    let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.updated, round.held_back), (1, 1));
+    let hold = format!(
+        "git; held_overwrites — would replace 1 locally edited file(s) (local_changes); remote {}",
+        &held_at[..12]
+    );
+    assert_eq!(update_audit(&repo.store, &edited), [hold.as_str()]);
+    assert_eq!(update_audit(&repo.store, &plain), ["git; applied"]);
+    // Met again, or skipped as a hold already known (sm-2eo.3): no row
+    // either way.
+    let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
+    assert_eq!(round.updated, 0);
+    assert!(round.held_back <= 1);
+    assert_eq!(update_audit(&repo.store, &edited), [hold.as_str()]);
+
+    // A batch: one row for the applied update, none for the same hold.
+    plain_up.commit(&[("notes.md", b"v3\n")], &[]);
+    let batch =
+        cmd::batch_update_skills_internal(&repo.store, vec![plain.clone(), edited.clone()]).unwrap();
+    assert_eq!((batch.refreshed, batch.held_back.len()), (1, 1));
+    assert_eq!(update_audit(&repo.store, &edited), [hold.as_str()]);
+    assert_eq!(update_audit(&repo.store, &plain), ["git; applied", "git; applied"]);
+}
+
+/// sm-2eo.2: aborting a held merge ends its hold, so the same conflict met
+/// again afterwards is a new row.
+#[test]
+fn a_held_merge_met_again_after_an_abort_is_audited_again() {
+    run_probe("abort_audit_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_held_merge_met_again_after_an_abort_is_audited_again"]
+fn abort_audit_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let up = Upstream::new(&root, "up", &[("notes.md", FIVE)]);
+    let (id, dest) = install(&repo.store, &up, "demo");
+    let skill = repo.store.get_skill_by_id(&id).unwrap().unwrap();
+    write(&dest, "notes.md", b"mine\n");
+    let held_at = up.commit(&[("notes.md", b"theirs\n")], &[]);
+
+    assert!(update(&repo.store, &id, None).is_held());
+    assert!(update(&repo.store, &id, None).is_held());
+    let aborted = crate::commands::skill_update_merge::abort_merge(&repo.store, &skill).unwrap();
+    assert!(aborted.aborted);
+    assert!(update(&repo.store, &id, None).is_held());
+
+    let hold = format!(
+        "git; held_merge_conflict — 1 conflict(s) to resolve; remote {}",
+        &held_at[..12]
+    );
+    assert_eq!(update_audit(&repo.store, &id), [hold.as_str(), hold.as_str()]);
 }
 
 #[test]

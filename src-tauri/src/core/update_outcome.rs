@@ -20,9 +20,8 @@ pub enum UpdateOutcome {
 
 impl UpdateOutcome {
     pub fn from_git_update(result: &UpdateSkillResult) -> Self {
-        if let Some(state) = Self::from_source_state(&result.skill.update_status) {
-            return state;
-        }
+        // A hold was decided under the lock. The skill's status is read again
+        // afterwards, when another writer may have changed it (sm-2eo.2).
         if result.merge.as_ref().is_some_and(|merge| merge.is_held()) {
             return Self::HeldMergeConflict;
         }
@@ -33,6 +32,9 @@ impl UpdateOutcome {
         }
         if !result.pending_overwrites.is_empty() {
             return Self::HeldOverwrites;
+        }
+        if let Some(state) = Self::from_source_state(&result.skill.update_status) {
+            return state;
         }
         if let Some(merge) = &result.merge {
             // Preparing a merge can find only the same local edits as last
@@ -58,11 +60,13 @@ impl UpdateOutcome {
     }
 
     pub fn from_reimport(result: &ReimportSkillResult) -> Self {
-        // A successful reimport swaps in the staged local source.
-        if result.pending_removals.is_empty() {
+        if !result.pending_removals.is_empty() {
+            Self::HeldRemovals
+        } else if result.content_changed {
             Self::Applied
         } else {
-            Self::HeldRemovals
+            // The source matched the library copy (sm-2eo.2).
+            Self::Unchanged
         }
     }
 

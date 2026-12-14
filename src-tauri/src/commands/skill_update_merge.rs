@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tauri::State;
 
+use crate::core::audit_policy;
 use crate::core::error::AppError;
 use crate::core::file_manager;
 use crate::core::skill_store::{SkillRecord, SkillStore};
@@ -64,10 +65,19 @@ pub async fn abort_skill_merge(
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<AbortReport, AppError> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        merge::abort(&skill_by_id(&store, &skill_id)?).map_err(AppError::internal)
-    })
-    .await?
+    tauri::async_runtime::spawn_blocking(move || abort_merge(&store, &skill_by_id(&store, &skill_id)?))
+        .await?
+}
+
+/// Drop `skill`'s pending merge, for the app and `skills merge abort`. The
+/// hold the audit log had for it is over with it, so the next held merge is
+/// news even when it is the same (sm-2eo.2).
+pub fn abort_merge(store: &SkillStore, skill: &SkillRecord) -> Result<AbortReport, AppError> {
+    let report = merge::abort(skill).map_err(AppError::internal)?;
+    if report.aborted {
+        audit_policy::end_hold(store, &skill.id);
+    }
+    Ok(report)
 }
 
 /// Open the folder holding the versions of one conflicted file ("open both

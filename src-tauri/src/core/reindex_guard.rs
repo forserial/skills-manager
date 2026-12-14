@@ -50,7 +50,7 @@ fn reconcile(store: &SkillStore) -> Result<()> {
 }
 
 /// CLI `git pull`: the merge and the reindex under the one lock, as the app's
-/// `git_backup_pull` does.
+/// `git_backup_pull` does, ending the audit holds of what it changed.
 pub fn pull_and_reindex(
     store: &SkillStore,
     skills_dir: &Path,
@@ -58,9 +58,7 @@ pub fn pull_and_reindex(
 ) -> Result<merge::MergeSummary> {
     let _lock = RepoLock::acquire_foreground("git pull")?;
     let _ = git_backup::configure_device_identity(skills_dir, device_name);
-    let summary = merge::gated_pull_unlocked(store, skills_dir)?;
-    reconcile(store)?;
-    Ok(summary)
+    crate::commands::git_backup::pull_and_reconcile_unlocked(store, skills_dir)
 }
 
 /// CLI `git restore`: as the app's `git_backup_restore_version`. Returns the
@@ -148,6 +146,8 @@ const SAVEPOINT: &str = "sm_reindex";
 ///
 /// The transaction is on the store's one connection, which other threads share;
 /// keep it short (the reindex reads and hashes every skill before it begins).
+/// Audit rows logged meanwhile wait in their journal, outside it, and are
+/// written once it ends, however it ends (sm-2eo.2).
 pub(crate) struct ReindexTransaction<'a> {
     store: &'a SkillStore,
     open: bool,
@@ -170,7 +170,14 @@ impl<'a> ReindexTransaction<'a> {
             .unwrap()
             .execute_batch(&format!("RELEASE {SAVEPOINT}"))?;
         self.open = false;
+        write_waiting_audit_rows(self.store);
         Ok(())
+    }
+}
+
+fn write_waiting_audit_rows(store: &SkillStore) {
+    if let Err(err) = super::audit_log::flush(store) {
+        log::warn!("reindex: cannot write the audit rows logged meanwhile yet: {err:#}");
     }
 }
 
@@ -185,6 +192,8 @@ impl Drop for ReindexTransaction<'_> {
         {
             log::error!("reindex: rolling back its writes failed: {err}");
         }
+        drop(conn);
+        write_waiting_audit_rows(self.store);
     }
 }
 
