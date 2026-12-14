@@ -578,7 +578,8 @@ fn a_failed_backup_push_needs_the_owner_until_a_push_succeeds() {
     let backup_remote = &report.remotes[0];
     assert_eq!(backup_remote.scope, ContactScope::Backup);
     assert_eq!(backup_remote.last_successful_contact, pushed_at);
-    assert_eq!(backup_remote.consecutive_failures, 1);
+    // The failures are origin's as a whole, told on the backup card only.
+    assert_eq!(backup_remote.consecutive_failures, 0);
     let text = plain(store);
     for line in [
         "Health: needs the owner (the backup)\n",

@@ -414,8 +414,7 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
     let backup_status =
         git_backup::origin_url(&skills_dir).and_then(|_| git_backup::get_status(&skills_dir));
     let backup = backup_health(&skills_dir, &backup_status, backup_fetch_error);
-    let push_history = backup_status.ok().map(|status| status.push_history);
-    let mut remotes = backup_remotes(&skills_dir, &base, push_history.as_ref());
+    let mut remotes = backup_remotes(&skills_dir, &base);
     remotes.extend(source_remotes(
         &skills,
         &reachability,
@@ -799,14 +798,10 @@ fn unreadable_backup(skills_dir: &Path, error: &str, fetch_error: Option<String>
 // ── remotes ──
 
 /// Origin's fetch address, and each push address of its own: an address
-/// that is both is one row. A push's history is kept for the push as a
-/// whole, so it is told on the row of the one address that pushes, if only
-/// one does, and on the backup card always.
-fn backup_remotes(
-    skills_dir: &Path,
-    base: &Path,
-    push_history: Option<&backup_health::PushHistory>,
-) -> Vec<RemoteHealth> {
+/// that is both is one row, with the contacts kept for that address. The
+/// push history is kept for origin's fetch address and branch, whatever
+/// addresses pushed, so it is told on the backup card only.
+fn backup_remotes(skills_dir: &Path, base: &Path) -> Vec<RemoteHealth> {
     let Some(fetch_url) = git_backup::raw_remote_url(skills_dir) else {
         return Vec::new();
     };
@@ -839,18 +834,12 @@ fn backup_remotes(
             endpoints.push((url, RemoteRole::Push));
         }
     }
-    let pushing = endpoints
-        .iter()
-        .filter(|(_, role)| *role != RemoteRole::Fetch)
-        .count();
-    let history = push_history.filter(|_| pushing == 1);
 
     endpoints
         .into_iter()
         .map(|(url, role)| {
-            let history = history.filter(|_| role != RemoteRole::Fetch);
             let repository = auto_round_state::repository_for_url(&url);
-            let mut contacts = vec![
+            let contact = latest_contact(vec![
                 kept_contact(remote_contacts::last_success(
                     base,
                     ContactScope::Backup,
@@ -861,14 +850,7 @@ fn backup_remotes(
                     ContactScope::Backup,
                     &url,
                 )),
-            ];
-            if let Some(pushed_at) = history.and_then(|h| h.last_push_success_at.clone()) {
-                contacts.push(Some(Contact {
-                    at: pushed_at,
-                    credential_source: None,
-                }));
-            }
-            let contact = latest_contact(contacts);
+            ]);
             RemoteHealth {
                 scope: ContactScope::Backup,
                 role,
@@ -877,8 +859,8 @@ fn backup_remotes(
                 skill_count: 0,
                 last_successful_contact: contact.as_ref().map(|contact| contact.at.clone()),
                 credential_source: contact.and_then(|contact| contact.credential_source),
-                consecutive_failures: history.map_or(0, |h| h.consecutive_push_failures),
-                last_failure_at: history.and_then(|h| h.last_push_failure_at.clone()),
+                consecutive_failures: 0,
+                last_failure_at: None,
                 retry_after: None,
             }
         })

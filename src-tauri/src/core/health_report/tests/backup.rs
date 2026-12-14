@@ -226,3 +226,34 @@ fn a_backup_with_a_push_url_lists_the_fetch_and_push_remotes_apart() {
         ]
     );
 }
+
+/// The push history is kept for origin as a whole: a push address set since
+/// the last push was never contacted, and its row says so. The backup card
+/// still has the history.
+#[test]
+fn a_push_address_set_since_the_last_push_inherits_no_contact() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let store = &lib.store;
+    pushed_backup(&lib);
+    let other = lib.tmp.path().join("other.git");
+    git(
+        lib.tmp.path(),
+        &["init", "-q", "--bare", "-b", "main", "other.git"],
+    );
+    let dir = central_repo::skills_dir();
+    git(
+        &dir,
+        &["remote", "set-url", "--push", "origin", &file_url(&other)],
+    );
+
+    let (report, json, _) = health(store, false);
+    let push_row = report
+        .remotes
+        .iter()
+        .find(|remote| remote.role == RemoteRole::Push)
+        .unwrap_or_else(|| panic!("no push row: {json}"));
+    assert_eq!(push_row.last_successful_contact, None, "{json}");
+    assert_eq!(push_row.consecutive_failures, 0);
+    assert!(report.backup.last_successful_push.is_some(), "{json}");
+}
