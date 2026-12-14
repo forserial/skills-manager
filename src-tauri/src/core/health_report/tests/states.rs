@@ -276,3 +276,31 @@ fn holds_that_cannot_be_read_stop_the_report() {
         .expect_err("the holds could not be read");
     assert_eq!(health_cli::exit_code_for(&err), health_cli::EXIT_CANNOT_RUN);
 }
+
+/// A skill whose row cannot be read stops the report, offline and with
+/// --check: a report that left it out would count a library it never read
+/// in full.
+#[test]
+fn a_skill_row_that_cannot_be_read_stops_the_report() {
+    let lib = library();
+    let store = &lib.store;
+    add(store, git_skill("a", TEAM_URL));
+    add(store, git_skill("b", TEAM_URL));
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch("UPDATE skills SET name = x'ff' WHERE id = 'b';")
+        .unwrap();
+
+    for check in [false, true] {
+        let Err(err) = health_cli::run(store, check, true) else {
+            panic!("--check {check}: a report without the unreadable skill");
+        };
+        assert_eq!(
+            health_cli::exit_code_for(&err),
+            1,
+            "--check {check}: {err:#}"
+        );
+    }
+}

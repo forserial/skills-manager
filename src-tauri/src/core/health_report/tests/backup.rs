@@ -147,8 +147,16 @@ fn a_backup_whose_git_config_cannot_be_read_needs_the_owner() {
     for check in [false, true] {
         let (_, json, exit_code) = health(store, check);
         assert_eq!(exit_code, 3, "--check {check}: {json}");
-        assert_eq!(json["backup"]["needs_owner"], json!(true), "--check {check}");
-        assert_ne!(json["backup"]["status"], json!("no_remote"), "--check {check}");
+        assert_eq!(
+            json["backup"]["needs_owner"],
+            json!(true),
+            "--check {check}"
+        );
+        assert_ne!(
+            json["backup"]["status"],
+            json!("no_remote"),
+            "--check {check}"
+        );
     }
 }
 

@@ -90,7 +90,8 @@ fn another_writer(sql: String) -> impl Fn() + Send + 'static {
     let db = central_repo::db_path();
     move || {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
         conn.execute_batch(&sql).unwrap();
     }
 }
@@ -101,10 +102,13 @@ fn another_writer(sql: String) -> impl Fn() + Send + 'static {
 fn a_refused_check_is_unrecorded_though_another_writer_touched_the_skill() {
     let lib = library();
     let store = &lib.store;
-    let refusal = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let refusal =
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let url = host_meanwhile(
         refusal.to_vec(),
-        another_writer("UPDATE skills SET last_checked_at = last_checked_at + 1 WHERE id = 'a';".into()),
+        another_writer(
+            "UPDATE skills SET last_checked_at = last_checked_at + 1 WHERE id = 'a';".into(),
+        ),
     );
     add(store, git_skill("a", &url));
     store
@@ -119,7 +123,10 @@ fn a_refused_check_is_unrecorded_though_another_writer_touched_the_skill() {
         .unwrap();
 
     let (report, json, exit_code) = health(store, true);
-    assert!(stored(store, "a").last_checked_at > Some(1), "the other writer never ran");
+    assert!(
+        stored(store, "a").last_checked_at > Some(1),
+        "the other writer never ran"
+    );
     assert_eq!(report.updates.unrecorded_checks.len(), 1, "{json}");
     assert_eq!(exit_code, 3);
 }
@@ -149,7 +156,10 @@ fn a_skill_repointed_during_the_read_is_checked_at_its_new_source() {
 
     let (report, json, exit_code) = health(store, true);
     let checked = stored(store, "a");
-    assert_eq!(checked.source_ref_resolved.as_deref(), Some(new_source.as_str()));
+    assert_eq!(
+        checked.source_ref_resolved.as_deref(),
+        Some(new_source.as_str())
+    );
     assert!(checked.last_checked_at > Some(1), "{json}");
     assert_eq!(checked.remote_revision.as_deref(), Some(REVISION));
     assert_eq!(report.updates.counts[&SkillState::UpToDate], 1, "{json}");

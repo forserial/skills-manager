@@ -77,3 +77,34 @@ fn a_contact_kept_with_the_credential_records_counts_for_its_endpoint() {
         "a failed contact is no success"
     );
 }
+
+/// Past the cap, a contact goes only when the library says no skill comes
+/// from its repository: while that cannot be read, none goes.
+#[test]
+fn an_installed_skills_repository_keeps_its_last_contact_while_the_skills_cannot_be_read() {
+    let lib = library();
+    let store = &lib.store;
+    add(store, git_skill("a", TEAM_URL));
+    remote_contacts::note_source_success(TEAM_URL, None);
+    for n in 0..255 {
+        remote_contacts::note_source_success(&format!("https://git.test/other/{n}.git"), None);
+    }
+    let base = central_repo::base_dir();
+    assert_eq!(remote_contacts::successful_contacts(&base).len(), 256);
+
+    let skills_table = |sql: &str| store.conn.lock().unwrap().execute_batch(sql).unwrap();
+    skills_table("ALTER TABLE skills RENAME TO skills_away;");
+    remote_contacts::note_source_success("https://git.test/other/last.git", None);
+    skills_table("ALTER TABLE skills_away RENAME TO skills;");
+
+    assert!(
+        remote_contacts::last_success(&base, ContactScope::Source, TEAM_URL).is_some(),
+        "an installed source's contact went while the skills could not be read"
+    );
+    assert!(remote_contacts::last_success(
+        &base,
+        ContactScope::Source,
+        "https://git.test/other/last.git"
+    )
+    .is_some());
+}

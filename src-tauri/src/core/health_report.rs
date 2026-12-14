@@ -397,7 +397,7 @@ struct Checks {
 }
 
 fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthReport, AppError> {
-    let skills = store.get_all_skills().map_err(AppError::db)?;
+    let skills = store.get_all_skills_strict().map_err(AppError::db)?;
     let now = Utc::now();
     let reachability = auto_round_state::repositories();
     let base = central_repo::base_dir();
@@ -411,8 +411,8 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
     let updates = updates_health(store, &skills, &reachability, now, unrecorded)?;
     // A configuration git cannot read leaves get_status no origin to report:
     // that is no backup that is not set up.
-    let backup_status = git_backup::origin_url(&skills_dir)
-        .and_then(|_| git_backup::get_status(&skills_dir));
+    let backup_status =
+        git_backup::origin_url(&skills_dir).and_then(|_| git_backup::get_status(&skills_dir));
     let backup = backup_health(&skills_dir, &backup_status, backup_fetch_error);
     let push_history = backup_status.ok().map(|status| status.push_history);
     let mut remotes = backup_remotes(&skills_dir, &base, push_history.as_ref());
@@ -1039,7 +1039,7 @@ fn check_sources(store: &SkillStore) -> Result<Vec<UnrecordedCheck>, AppError> {
     use crate::commands::skills::prefetch_skill_remotes;
 
     let skills: Vec<SkillRecord> = store
-        .get_all_skills()
+        .get_all_skills_strict()
         .map_err(AppError::db)?
         .into_iter()
         .filter(|skill| {
@@ -1109,7 +1109,8 @@ fn check_one(
             remote = prefetch_skill_remote(store, skill_id, true, proxy);
             continue;
         }
-        let Err(err) = check_skill_update_internal_with_remote(store, skill_id, true, remote) else {
+        let Err(err) = check_skill_update_internal_with_remote(store, skill_id, true, remote)
+        else {
             return Ok(Checked::Recorded);
         };
         let error = addresses_shown(&err.message);

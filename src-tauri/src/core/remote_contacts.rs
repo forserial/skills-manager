@@ -153,6 +153,9 @@ fn record_success(
     at: DateTime<Utc>,
 ) {
     let repository = repository_for_url(url);
+    // Read off both locks, and only when the record is full: the library
+    // may be slow to answer, and every writer waits on the locks.
+    let installed = (load(base).remotes.len() >= MAX_REMOTES).then(|| installed_sources(base));
     let changed = change(base, |file| {
         let kept = file
             .remotes
@@ -174,7 +177,7 @@ fn record_success(
                 credential_source,
             },
         );
-        make_room(base, &mut file.remotes);
+        make_room(&mut file.remotes, installed.as_ref());
         true
     });
     if let Err(err) = changed {
@@ -189,14 +192,20 @@ fn ended(contact: &SuccessfulContact) -> Option<DateTime<Utc>> {
 }
 
 /// Cut `remotes` to [`MAX_REMOTES`]: the oldest contacts with sources no
-/// skill of the library in `base` comes from go. When the library cannot be
-/// read, any source may go, the oldest first.
-fn make_room(base: &Path, remotes: &mut Vec<SuccessfulContact>) {
+/// skill comes from, by `installed`, go. Without a reading of the library's
+/// skills nothing goes: the record stays over the cap until a later contact
+/// can tell which sources are installed.
+fn make_room(
+    remotes: &mut Vec<SuccessfulContact>,
+    installed: Option<&anyhow::Result<HashSet<String>>>,
+) {
     let excess = remotes.len().saturating_sub(MAX_REMOTES);
     if excess == 0 {
         return;
     }
-    let installed = installed_sources(base);
+    let Some(Ok(installed)) = installed else {
+        return;
+    };
     let mut removable: Vec<(Option<DateTime<Utc>>, String)> = remotes
         .iter()
         .filter(|contact| {
@@ -214,18 +223,16 @@ fn make_room(base: &Path, remotes: &mut Vec<SuccessfulContact>) {
 }
 
 /// The repositories skills of the library in `base` are installed from.
-fn installed_sources(base: &Path) -> HashSet<String> {
-    match skill_store::skills_in(&base.join(central_repo::DB_FILE_NAME)) {
-        Ok(skills) => skills
-            .iter()
-            .filter_map(repository_of)
-            .map(|repository| repository.key)
-            .collect(),
-        Err(err) => {
-            log::warn!("could not read which sources skills come from: {err:#}");
-            HashSet::new()
-        }
-    }
+fn installed_sources(base: &Path) -> anyhow::Result<HashSet<String>> {
+    let skills =
+        skill_store::skills_in(&base.join(central_repo::DB_FILE_NAME)).inspect_err(|err| {
+            log::warn!("could not read which sources skills come from, so none makes way: {err:#}");
+        })?;
+    Ok(skills
+        .iter()
+        .filter_map(repository_of)
+        .map(|repository| repository.key)
+        .collect())
 }
 
 /// Serializes this process's changes to the file; [`ContactsFileLock`]

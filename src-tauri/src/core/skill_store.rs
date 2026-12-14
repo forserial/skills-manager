@@ -289,7 +289,14 @@ impl SkillStore {
 
     pub fn get_all_skills(&self) -> Result<Vec<SkillRecord>> {
         let conn = self.conn.lock().unwrap();
-        all_skills(&conn)
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, source_type, source_ref, source_ref_resolved, source_subpath,
+                    source_branch, source_revision, remote_revision, central_path, content_hash, enabled,
+                    created_at, updated_at, status, update_status, last_checked_at, last_check_error
+             FROM skills ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], map_skill_row)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     pub fn get_skill_by_id(&self, id: &str) -> Result<Option<SkillRecord>> {
@@ -1690,23 +1697,35 @@ mod scenario_membership_tests {
     }
 }
 
-fn all_skills(conn: &Connection) -> Result<Vec<SkillRecord>> {
+impl SkillStore {
+    /// Every skill, as [`Self::get_all_skills`] reads them, but a row that
+    /// cannot be read is an error, never left out: the health report and
+    /// the contacts kept for installed sources must not miss one (sm-2eo.7).
+    pub(crate) fn get_all_skills_strict(&self) -> Result<Vec<SkillRecord>> {
+        let conn = self.conn.lock().unwrap();
+        all_skills_strict(&conn)
+    }
+}
+
+fn all_skills_strict(conn: &Connection) -> Result<Vec<SkillRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, description, source_type, source_ref, source_ref_resolved, source_subpath,
                 source_branch, source_revision, remote_revision, central_path, content_hash, enabled,
                 created_at, updated_at, status, update_status, last_checked_at, last_check_error
          FROM skills ORDER BY name",
     )?;
-    let rows = stmt.query_map([], map_skill_row)?;
-    Ok(rows.filter_map(|r| r.ok()).collect())
+    let skills = stmt
+        .query_map([], map_skill_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(skills)
 }
 
-/// The skills in the database at `db_path`, read without opening a store:
-/// no migration runs and nothing is written (sm-2eo.7).
+/// The skills in the database at `db_path`, read strictly without opening a
+/// store: no migration runs and nothing is written (sm-2eo.7).
 pub(crate) fn skills_in(db_path: &Path) -> Result<Vec<SkillRecord>> {
     let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    all_skills(&conn)
+    all_skills_strict(&conn)
 }
 
 fn map_skill_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {
