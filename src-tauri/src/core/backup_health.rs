@@ -625,8 +625,12 @@ fn refresh_transferred_tip(
     let _turn = observation_turn(dir)?;
     let repo = git2::Repository::open(dir)?;
     let tracking = origin_tracking_tip(&repo, branch);
-    // An invalidated value cannot show that the file is current.
-    let kept = kept_evidence(&repo).filter(|value| !invalidated(&repo, Some(value)));
+    // Only a value that stands on its own can show that the file is current:
+    // a pending observation may be later than the file, and an invalidated
+    // value no longer counts.
+    let nothing_pending = matches!(pending_evidence(dir), Ok(None));
+    let kept =
+        kept_evidence(&repo).filter(|value| nothing_pending && !invalidated(&repo, Some(value)));
     let file_tip = kept
         .as_deref()
         .and_then(|value| witnessed_tip(value, url, branch, tracking.as_deref()));
@@ -637,7 +641,7 @@ fn refresh_transferred_tip(
         };
         let tracking_ref = format!("refs/remotes/origin/{branch}");
         if at_tip(&tracking_ref) && push_source.map_or(true, at_tip) {
-            // The file is current: confirm it, retiring anything pending.
+            // The file is current: confirm it.
             return record_branch_evidence(dir, without_token(kept));
         }
     }

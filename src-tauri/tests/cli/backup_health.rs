@@ -739,6 +739,21 @@ fn after_reads(dir: &Path, snippets: &[(u32, &str)]) -> Vec<std::path::PathBuf> 
         .collect()
 }
 
+/// Shell commands that create `stalled`, then wait for `resume` to appear,
+/// for at most a minute.
+fn stall_until(stalled: &Path, resume: &Path) -> String {
+    format!(
+        ": > '{stalled}'\n\
+         tries=0\n\
+         while [ ! -e '{resume}' ] && [ $tries -lt 600 ]; do\n\
+         sleep 0.1\n\
+         tries=$((tries + 1))\n\
+         done",
+        stalled = shell_path(stalled),
+        resume = shell_path(resume),
+    )
+}
+
 /// Wait for `done`, for at most `limit`. Returns whether it happened.
 fn wait_until(limit: std::time::Duration, done: impl Fn() -> bool) -> bool {
     let deadline = std::time::Instant::now() + limit;
@@ -1226,16 +1241,7 @@ fn an_older_network_observation_cannot_replace_a_later_one() {
         // The fetch's second read answers with the delivered tip and stalls.
         // Setup's fetch reads third; once it has answered, origin is reset
         // to the first commit.
-        let stall = format!(
-            ": > '{stalled}'\n\
-             tries=0\n\
-             while [ ! -e '{resume}' ] && [ $tries -lt 600 ]; do\n\
-             sleep 0.1\n\
-             tries=$((tries + 1))\n\
-             done",
-            stalled = shell_path(&stalled),
-            resume = shell_path(&resume),
-        );
+        let stall = stall_until(&stalled, &resume);
         let reset = format!(
             "git -C '{}' update-ref refs/heads/main {first}",
             shell_path(remote)
@@ -1254,6 +1260,47 @@ fn an_older_network_observation_cannot_replace_a_later_one() {
             fs::write(&resume, "").unwrap();
             fetch.join().unwrap().unwrap();
             setup.join().unwrap().unwrap();
+        });
+        assert_eq!(git(remote, &["rev-parse", "main"]), first);
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
+    });
+}
+
+#[test]
+fn a_fetch_finishing_late_cannot_confirm_the_file_over_a_later_observation() {
+    with_library(|dir, remote, store| {
+        let first = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["commit", "--allow-empty", "-m", "second"]);
+        git_backup::push(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+        let root = dir.parent().unwrap();
+        let (stalled, resume) = (root.join("stalled"), root.join("resume"));
+        // The fetch stalls once origin has sent the delivered tip. Setup's
+        // fetch reads second; once it has answered, origin is reset to the
+        // first commit and another Git process takes the config lock.
+        let lock = dir.join(".git/config.lock");
+        let stall = stall_until(&stalled, &resume);
+        let reset = format!(
+            "git -C '{}' update-ref refs/heads/main {first}\n\
+             : > '{}'",
+            shell_path(remote),
+            shell_path(&lock),
+        );
+        let armed = after_reads(dir, &[(1, &stall), (2, &reset)]);
+        let limit = std::time::Duration::from_secs(60);
+        std::thread::scope(|scope| {
+            let fetch = scope.spawn(|| git_backup::fetch_remote(dir));
+            let has_stalled = wait_until(limit, || stalled.exists());
+            assert!(has_stalled, "the fetch never stalled");
+            git_backup::set_remote(dir, "../remote.git").unwrap();
+            assert!(!armed[1].exists(), "origin was never reset");
+            assert!(pending_row(store).is_some(), "setup kept nothing pending");
+            assert_eq!(status(dir)["commits_waiting"], Value::Null);
+            fs::remove_file(&lock).unwrap();
+            fs::write(&resume, "").unwrap();
+            fetch.join().unwrap().unwrap();
         });
         assert_eq!(git(remote, &["rev-parse", "main"]), first);
         assert_eq!(status(dir)["commits_waiting"], Value::Null);
