@@ -1003,19 +1003,23 @@ pub(crate) fn log_reimport_outcome(
 
 /// Write the row an update attempt that decided at `decided` deserves. One
 /// that changed and held nothing writes none, but its skill's hold is over.
-/// A pin's refusal is not a failure: the update was skipped, as the owner
-/// asked (sm-69q.5), and pinning already ended any hold.
+/// One that settled its hold and reserved its row when it decided writes
+/// its row in the reserved one's place. A pin's refusal is not a failure:
+/// the update was skipped, as the owner asked (sm-69q.5), and pinning
+/// already ended any hold.
 fn log_attempt(
     store: &SkillStore,
     skill_id: &str,
     entry: Result<Option<AuditDraft>, &AppError>,
     decided: Option<&DecidedAt>,
 ) {
-    match entry {
-        Ok(Some(draft)) => store.log_audit(draft.decided_at(decided.cloned())),
-        Ok(None) => audit_policy::end_hold_as_decided(store, skill_id, decided),
-        Err(e) if e.kind == crate::core::error::ErrorKind::SkillPinned => {}
-        Err(e) => store.log_audit(failed_update_entry(store, skill_id, e).decided_at(decided.cloned())),
+    let reserved = decided.filter(|decided| decided.reserved.is_some());
+    match (entry, reserved) {
+        (Ok(draft), Some(reserved)) => audit_policy::publish(store, reserved, draft),
+        (Ok(Some(draft)), None) => store.log_audit(draft.decided_at(decided.cloned())),
+        (Ok(None), None) => audit_policy::end_hold_as_decided(store, skill_id, decided),
+        (Err(e), _) if e.kind == crate::core::error::ErrorKind::SkillPinned => {}
+        (Err(e), _) => store.log_audit(failed_update_entry(store, skill_id, e).decided_at(decided.cloned())),
     }
 }
 
@@ -2529,16 +2533,26 @@ fn repository_read_failed(
         if binding.bound_row(store, &skill.id)?.is_none() {
             return Err(binding_changed(skill));
         }
-        source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
-        store
-            .update_skill_check_state(
-                &skill.id,
-                remote_revision,
-                source_state::SOURCE_UNREACHABLE,
-                Some(&err.message),
-            )
-            .map_err(AppError::db)?;
-        audit_policy::decide(store, &skill.id)
+        let mut unreachable = decided_result(store, &skill.id, binding, remote_revision)?;
+        unreachable.skill.update_status = source_state::SOURCE_UNREACHABLE.to_string();
+        unreachable.skill.last_check_error = Some(err.message.clone());
+        let decided = reserve_audit_row(store, &unreachable, None)?;
+        let recorded = (|| -> Result<(), AppError> {
+            source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
+            store
+                .update_skill_check_state(
+                    &skill.id,
+                    remote_revision,
+                    source_state::SOURCE_UNREACHABLE,
+                    Some(&err.message),
+                )
+                .map_err(AppError::db)
+        })();
+        if let Err(write_err) = recorded {
+            audit_policy::abandon(store, &skill.id, &decided);
+            return Err(write_err);
+        }
+        Some(decided)
     };
     Ok(UpdateSkillResult {
         skill: managed_skill_by_id(store, &skill.id)?,
@@ -2550,6 +2564,42 @@ fn repository_read_failed(
         merge: None,
         attempted: AttemptedSource::of(binding, remote_revision, decided),
     })
+}
+
+/// What an attempt at `skill_id` that decided against `binding` and
+/// `remote_revision` reports, as far as it knows when it decides under the
+/// lock: nothing changed or held yet, and the skill as on record. Each
+/// decision fills in its outcome before it reserves its row (sm-2eo.2).
+fn decided_result(
+    store: &SkillStore,
+    skill_id: &str,
+    binding: &Binding,
+    remote_revision: Option<&str>,
+) -> Result<UpdateSkillResult, AppError> {
+    Ok(UpdateSkillResult {
+        skill: managed_skill_by_id(store, skill_id)?,
+        content_changed: false,
+        pending_removals: Vec::new(),
+        removal_approval: None,
+        pending_overwrites: Vec::new(),
+        overwrite_reason: None,
+        merge: None,
+        attempted: AttemptedSource::of(binding, remote_revision, None),
+    })
+}
+
+/// Settle the audit hold of the skill an attempt decided `decided` for, and
+/// reserve the row that outcome deserves, before the attempt changes
+/// anything for it ([`audit_policy::reserve`]); `applied` is what an update
+/// that replaces the skill's folder puts there. An error stops the attempt
+/// there (sm-2eo.2).
+fn reserve_audit_row(
+    store: &SkillStore,
+    decided: &UpdateSkillResult,
+    applied: Option<crate::core::audit_log::AppliedUpdate>,
+) -> Result<DecidedAt, AppError> {
+    let row = audit_policy::update_entry("git", decided);
+    audit_policy::reserve(store, &decided.skill.id, row, applied).map_err(AppError::db)
 }
 
 /// An update of `skill` failed with `err` before it changed anything, without
@@ -2662,8 +2712,10 @@ fn apply_git_skill_update(
     let mut held_lock: Option<RepoLock> = None;
     // What the skill is bound to once this attempt counted its answer.
     let mut answered: Option<Binding> = None;
-    // When it decided, for its audit entry (sm-2eo.2).
+    // When it decided, with the audit row it reserved then (sm-2eo.2).
     let mut decided = None;
+    // What it reports as it decides, before the outcome is filled in.
+    let decided_result = || decided_result(store, skill_id, binding, Some(remote_revision));
     let update_result = (|| -> Result<UpdateOutcome, AppError> {
         git_fetcher::checkout_revision(temp_dir, remote_revision).map_err(AppError::git)?;
         let skill_dir = match resolve_skill_dir(
@@ -2680,7 +2732,10 @@ fn apply_git_skill_update(
                     return Ok(UpdateOutcome::Superseded(binding_changed(skill)));
                 }
                 answered = Some(binding.answered(store, skill_id)?);
-                decided = audit_policy::decide(store, skill_id);
+                let mut gone = decided_result()?;
+                gone.skill.update_status = source_state::SOURCE_GONE.to_string();
+                gone.skill.last_check_error = None;
+                decided = Some(reserve_audit_row(store, &gone, None)?);
                 return record_source_gone_unlocked(store, skill, remote_revision);
             }
             Err(err) => return Err(err),
@@ -2711,10 +2766,14 @@ fn apply_git_skill_update(
         // Whatever this attempt saves from here answers for the skill, so an
         // attempt that started before it is out of date.
         answered = Some(binding.answered(store, skill_id)?);
-        decided = audit_policy::decide(store, skill_id);
         if let Some(prepared) = &prepared {
             prepared.verify_library_unchanged().map_err(AppError::internal)?;
             if prepared.is_held() {
+                let held = UpdateSkillResult {
+                    merge: merge_report.clone(),
+                    ..decided_result()?
+                };
+                decided = Some(reserve_audit_row(store, &held, None)?);
                 prepared.save_pending(skill).map_err(AppError::internal)?;
                 store
                     .update_skill_check_state(&skill.id, Some(remote_revision), "update_available", None)
@@ -2761,6 +2820,15 @@ fn apply_git_skill_update(
             // rather than after releasing it — doing it later lets a concurrent
             // update overwrite the state, and swallowing the error would leave
             // the skill showing "updating" forever.
+            let held = UpdateSkillResult {
+                pending_removals: pending.clone(),
+                removal_approval: Some(approval.clone()),
+                pending_overwrites: overwrites.files.clone(),
+                overwrite_reason: overwrites.reason,
+                merge: merge_report.clone(),
+                ..decided_result()?
+            };
+            decided = Some(reserve_audit_row(store, &held, None)?);
             store
                 .update_skill_check_state(
                     &skill.id,
@@ -2773,6 +2841,16 @@ fn apply_git_skill_update(
         }
 
         if let Some((stage, install_result)) = staged_install {
+            let applied = UpdateSkillResult {
+                content_changed: true,
+                merge: merge_report.clone(),
+                ..decided_result()?
+            };
+            let lands = crate::core::audit_log::AppliedUpdate {
+                skill_dir: skill.central_path.clone(),
+                content_hash: install_result.content_hash.clone(),
+            };
+            decided = Some(reserve_audit_row(store, &applied, Some(lands))?);
             swap_skill_directory(&stage.contents(), Path::new(&skill.central_path))?;
             store
                 .update_skill_source_metadata(
@@ -2797,6 +2875,11 @@ fn apply_git_skill_update(
             resync_copy_targets(store, &skill.id)?;
             sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
         } else {
+            let unchanged = UpdateSkillResult {
+                merge: merge_report.clone(),
+                ..decided_result()?
+            };
+            decided = Some(reserve_audit_row(store, &unchanged, None)?);
             store
                 .update_skill_source_metadata(
                     &skill.id,
@@ -2835,6 +2918,11 @@ fn apply_git_skill_update(
         if let Err(write_err) = record_failed_update_locked(store, skill, own_binding, remote_revision, err) {
             log::warn!("could not record the failed update of {skill_id}: {}", write_err.message);
         }
+        // Still under the lock: the failure it reports stands for what it
+        // reserved (sm-2eo.2).
+        if let Some(decided) = &decided {
+            audit_policy::abandon(store, skill_id, decided);
+        }
     }
 
     match update_result {
@@ -2859,10 +2947,6 @@ fn apply_git_skill_update(
                 // Checked under the lock to be what the skill was bound to.
                 attempted: AttemptedSource::of(binding, Some(remote_revision), decided),
             };
-            // Journaled while the lock still holds what the attempt decided,
-            // so an app that stops before the attempt's row is logged logs it
-            // on its next start (sm-2eo.2).
-            crate::core::audit_policy::journal_decided(store, "git", &result);
             drop(held_lock);
             // Off the lock: may probe upstream for the baseline's revision.
             crate::core::baseline::refine_unknown_reason(&mut overwrites, skill, proxy_url);

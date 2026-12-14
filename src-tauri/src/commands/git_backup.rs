@@ -367,10 +367,8 @@ pub async fn git_backup_pull(
             apply_device_identity(&store, &skills_dir);
             // Object merge by default since 3d-β; merge_engine=system is the
             // escape hatch back to the line-level git merge.
-            let before = LibraryContents::of(&store);
-            let summary = merge::gated_pull_unlocked(&store, &skills_dir)?;
-            reconcile_skills_index_unlocked(&store)?;
-            record_pull(&store, &summary, &before);
+            let summary = pull_and_reconcile_unlocked(&store, &skills_dir)?;
+            log_pull(&store, &summary);
             Ok(summary)
         })
         .map_err(classify_git_chain)
@@ -378,48 +376,30 @@ pub async fn git_backup_pull(
     .await?
 }
 
-/// The content hash of every skill in the library, by id: what a pull that
-/// changed a skill's files leaves different once it is reindexed.
-pub(crate) struct LibraryContents(std::collections::HashMap<String, Option<String>>);
-
-impl LibraryContents {
-    pub(crate) fn of(store: &SkillStore) -> Self {
-        let skills = store.get_all_skills().unwrap_or_default();
-        Self(
-            skills
-                .into_iter()
-                .map(|skill| (skill.id, skill.content_hash))
-                .collect(),
-        )
-    }
+/// Pull the library and reindex it, under the caller's repo lock. Every
+/// route that pulls comes through here: the app's pull and its sync, the
+/// automatic backup and the CLI. So each ends the audit hold of every skill
+/// the pull changed, as the skill's library folder before and after it
+/// shows, and of no other (sm-2eo.2).
+pub(crate) fn pull_and_reconcile_unlocked(
+    store: &SkillStore,
+    skills_dir: &Path,
+) -> anyhow::Result<merge::MergeSummary> {
+    let held = crate::core::audit_policy::HeldBeforePull::snapshot(store);
+    let pulled = merge::gated_pull_unlocked(store, skills_dir);
+    let reindexed = match &pulled {
+        Ok(_) => reconcile_skills_index_unlocked(store),
+        Err(_) => Ok(()),
+    };
+    // Whatever failed, the folders show what the pull changed.
+    held.end_holds_it_changed(store, pulled.as_ref().ok());
+    let summary = pulled?;
+    reindexed?;
+    Ok(summary)
 }
 
-/// Log a pull that ran on a library whose contents were `before`, and end the
-/// audit hold of every skill it changed: those the merge took from the
-/// remote, kept local over a conflict or left in conflict, and any whose
-/// files the reindex found changed, which is all a line-level merge tells.
-/// A skill a pull did not change stays in its hold (sm-2eo.2).
-pub(crate) fn record_pull(
-    store: &SkillStore,
-    summary: &merge::MergeSummary,
-    before: &LibraryContents,
-) {
-    let after = LibraryContents::of(store);
-    let mut changed: std::collections::BTreeSet<&str> = summary
-        .updated
-        .iter()
-        .map(|skill| skill.skill_id.as_str())
-        .chain(summary.kept_local.iter().map(String::as_str))
-        .chain(summary.new_conflicts.iter().map(String::as_str))
-        .collect();
-    changed.extend(
-        after
-            .0
-            .iter()
-            .filter(|(id, hash)| before.0.get(*id).is_some_and(|was| was != *hash))
-            .map(|(id, _)| id.as_str()),
-    );
-    crate::core::audit_policy::end_holds_for(store, changed);
+/// Log a pull the app ran, as `summary` reports it.
+fn log_pull(store: &SkillStore, summary: &merge::MergeSummary) {
     store.log_audit(
         crate::core::audit_log::AuditDraft::new("sync_merge")
             .detail(format!(
@@ -502,9 +482,7 @@ pub(crate) fn run_sync_blocking(
     for attempt in 0..SYNC_PUSH_ATTEMPTS {
         let status = git_backup::get_status(skills_dir)?;
         if status.behind > 0 {
-            let summary = merge::gated_pull_unlocked(store, skills_dir)?;
-            reconcile_skills_index_unlocked(store)?;
-            merge_summary = Some(summary);
+            merge_summary = Some(pull_and_reconcile_unlocked(store, skills_dir)?);
         }
 
         let status = git_backup::get_status(skills_dir)?;

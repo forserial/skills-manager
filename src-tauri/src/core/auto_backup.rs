@@ -293,14 +293,10 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Outcome {
             Ok(false) => {}
             Err(e) => return Outcome::Failed(format!("{e:#}")),
         }
-        match merge::gated_pull_unlocked(store, &skills_dir) {
-            Ok(_summary) => {
-                if let Err(e) = crate::commands::git_backup::reconcile_skills_index_unlocked(store)
-                {
-                    return Outcome::Failed(format!("{e:#}"));
-                }
-            }
-            Err(e) => return Outcome::Failed(format!("{e:#}")),
+        // sm-2eo.2: as every pull, it ends the audit holds of what it changed.
+        let pulled = crate::commands::git_backup::pull_and_reconcile_unlocked(store, &skills_dir);
+        if let Err(e) = pulled {
+            return Outcome::Failed(format!("{e:#}"));
         }
     }
 

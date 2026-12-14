@@ -2,7 +2,6 @@
 //! caller uses: the app's update and batch commands and `skills update`.
 
 use super::*;
-use crate::commands::git_backup::{record_pull, LibraryContents};
 use crate::commands::skills::{self as cmd, AttemptedSource, PendingRemoval};
 use crate::core::audit_log::AuditEntry;
 use crate::core::baseline::{OverwriteReason, PendingOverwrite};
@@ -758,12 +757,11 @@ fn a_library_sync_that_changed_no_skill_leaves_every_hold_as_one() {
     add_git_skill(&lib.store, "a");
     hold_over_one_edit(&lib.store, "a");
 
-    let before = LibraryContents::of(&lib.store);
-    record_pull(&lib.store, &pulled(&[]), &before);
+    let before = HeldBeforePull::snapshot(&lib.store);
+    before.end_holds_it_changed(&lib.store, Some(&pulled(&[])));
     hold_over_one_edit(&lib.store, "a");
 
     assert_eq!(update_rows(&lib.store).len(), 1);
-    assert_eq!(count_rows(&lib.store, "sync_merge"), 1);
 }
 
 #[test]
@@ -774,8 +772,8 @@ fn a_library_sync_ends_the_holds_of_the_skills_it_changed_only() {
     hold_over_one_edit(&lib.store, "a");
     hold_over_one_edit(&lib.store, "b");
 
-    let before = LibraryContents::of(&lib.store);
-    record_pull(&lib.store, &pulled(&["b"]), &before);
+    let before = HeldBeforePull::snapshot(&lib.store);
+    before.end_holds_it_changed(&lib.store, Some(&pulled(&["b"])));
     hold_over_one_edit(&lib.store, "a");
     hold_over_one_edit(&lib.store, "b");
 
@@ -787,37 +785,39 @@ fn a_library_sync_ends_the_holds_of_the_skills_it_changed_only() {
     );
 }
 
-/// A line-level merge names no skills; the reindex after it shows which
-/// ones it changed.
+/// A line-level merge names no skills; the library folders show which ones
+/// it changed: the files of `b`, and `c`, gone. The hash the database keeps
+/// is no witness: the reindex after a pull that changed nothing can still
+/// record a hash `a`'s folder had before (sm-2eo.2, round 4).
 #[test]
-fn a_line_level_sync_ends_the_hold_of_a_skill_whose_files_it_changed() {
+fn a_line_level_sync_ends_the_holds_of_the_skills_whose_folders_it_changed() {
     let lib = library();
-    add_git_skill(&lib.store, "a");
-    add_git_skill(&lib.store, "b");
-    hold_over_one_edit(&lib.store, "a");
-    hold_over_one_edit(&lib.store, "b");
+    for id in ["a", "b", "c"] {
+        add_git_skill(&lib.store, id);
+        hold_over_one_edit(&lib.store, id);
+    }
 
-    let before = LibraryContents::of(&lib.store);
+    let before = HeldBeforePull::snapshot(&lib.store);
+    fs::write(
+        central_repo::skills_dir().join("b").join("SKILL.md"),
+        "pulled\n",
+    )
+    .unwrap();
+    fs::remove_dir_all(central_repo::skills_dir().join("c")).unwrap();
     lib.store
         .upsert_skill(&SkillRecord {
-            content_hash: Some("pulled".to_string()),
-            ..git_record("b")
+            content_hash: Some("reindexed".to_string()),
+            ..git_record("a")
         })
         .unwrap();
     let line_level = MergeSummary {
         engine: "system".to_string(),
         ..MergeSummary::default()
     };
-    record_pull(&lib.store, &line_level, &before);
-    hold_over_one_edit(&lib.store, "a");
-    hold_over_one_edit(&lib.store, "b");
+    before.end_holds_it_changed(&lib.store, Some(&line_level));
 
-    let rows = update_rows(&lib.store);
-    assert_eq!(
-        (rows_of(&rows, "a"), rows_of(&rows, "b")),
-        (1, 2),
-        "{rows:?}"
-    );
+    assert!(held(&lib, "a").is_some());
+    assert_eq!((held(&lib, "b"), held(&lib, "c")), (None, None));
 }
 
 const SECRET_URL: &str = "https://user:super-secret-token@example.com/repo.git?token=query-secret";
@@ -1088,6 +1088,17 @@ fn journal_file(lib: &Library) -> PathBuf {
     lib.db_path.with_file_name("pending-audit-events.json")
 }
 
+/// How many decided rows the library keeps for their attempts.
+fn intents(lib: &Library) -> usize {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM settings WHERE key LIKE 'audit_pending:%'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap() as usize
+}
+
 /// The reindex keeps a savepoint open on the store's one connection, which
 /// other threads share; a row logged meanwhile is no part of it.
 #[test]
@@ -1154,11 +1165,12 @@ fn a_row_committed_before_the_app_stopped_is_written_once() {
 }
 
 /// What an attempt that holds `id` over one local edit decided under the
-/// repo lock, before it refines the reason off it.
+/// repo lock, with its row reserved then, before it refines the reason off
+/// it.
 fn decided_hold(store: &SkillStore, id: &str, reason: OverwriteReason) -> UpdateSkillResult {
     let mut held = held_over_local_edits(store, id, &["notes.md"]);
     held.overwrite_reason = Some(reason);
-    held.attempted.decided = decide(store, id);
+    held.attempted.decided = Some(reserve(store, id, update_entry("git", &held), None).unwrap());
     held
 }
 
@@ -1168,8 +1180,7 @@ fn an_update_decided_before_the_app_stopped_logs_its_row_when_the_library_next_o
     add_git_skill(&lib.store, "a");
     {
         let app = SkillStore::new(&lib.db_path).unwrap();
-        let held = decided_hold(&app, "a", OverwriteReason::LocalChanges);
-        journal_decided(&app, "git", &held);
+        decided_hold(&app, "a", OverwriteReason::LocalChanges);
         // While the app may still log the attempt, nobody else writes its row.
         assert!(update_rows(&lib.store).is_empty());
         // The app stops here, before it logs the attempt's outcome.
@@ -1185,7 +1196,7 @@ fn an_update_decided_before_the_app_stopped_logs_its_row_when_the_library_next_o
     let again = SkillStore::new(&lib.db_path).unwrap();
     hold_over_one_edit(&again, "a");
     assert_eq!(update_rows(&again).len(), 1);
-    assert!(!journal_file(&lib).exists());
+    assert_eq!(intents(&lib), 0);
 }
 
 #[test]
@@ -1193,7 +1204,6 @@ fn an_update_logs_its_decided_row_once_with_the_reason_refined_off_the_lock() {
     let lib = library();
     add_git_skill(&lib.store, "a");
     let mut held = decided_hold(&lib.store, "a", OverwriteReason::BaselineNotBackfilled);
-    journal_decided(&lib.store, "git", &held);
 
     // The log is written and read meanwhile, here and by another process.
     lib.store.log_audit(AuditDraft::new("deploy").ok());
@@ -1214,7 +1224,7 @@ fn an_update_logs_its_decided_row_once_with_the_reason_refined_off_the_lock() {
         update_rows(&SkillStore::new(&lib.db_path).unwrap()).len(),
         1
     );
-    assert!(!journal_file(&lib).exists());
+    assert_eq!(intents(&lib), 0);
 }
 
 /// The database refuses rows of `action` until the trigger is dropped.
@@ -1253,7 +1263,6 @@ fn an_update_whose_final_row_is_refused_keeps_the_row_it_decided() {
     {
         let app = SkillStore::new(&lib.db_path).unwrap();
         let held = decided_hold(&app, "a", OverwriteReason::LocalChanges);
-        journal_decided(&app, "git", &held);
         let refusing = refuse_rows(&lib, "update");
         cmd::log_update_outcome(&app, "a", "git", Ok(&held), None);
         refusing.execute_batch("DROP TRIGGER refuse_rows;").unwrap();
@@ -1263,7 +1272,7 @@ fn an_update_whose_final_row_is_refused_keeps_the_row_it_decided() {
     let rows = update_rows(&lib.store);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(details(&rows)[0].contains("(local_changes)"), "{rows:?}");
-    assert!(!journal_file(&lib).exists());
+    assert_eq!(intents(&lib), 0);
 }
 
 /// Pinning and unpinning end the hold themselves, before they return, so
@@ -1315,4 +1324,470 @@ fn an_scp_like_source_keeps_its_query_and_fragment_out_of_the_log() {
         detail.contains("host.example:/srv/repo.git and"),
         "{detail}"
     );
+}
+
+// ── round 4 review (sm-2eo.2) ──
+
+/// The claim files in the library's state folder, by name.
+fn claim_files(lib: &Library) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(lib.store.state_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("pending-audit-events.") && name.ends_with(".owner"))
+        .collect();
+    names.sort();
+    names
+}
+
+fn claim_file(owner: &str) -> String {
+    format!("pending-audit-events.{owner}.owner")
+}
+
+/// What an app killed while it claimed `owner` leaves: the claim file,
+/// which nobody holds any more.
+fn leave_claim_behind(lib: &Library, owner: &str) {
+    fs::write(lib.store.state_dir().join(claim_file(owner)), "").unwrap();
+}
+
+/// The database refuses the intents of update attempts until the trigger is
+/// dropped.
+fn refuse_intents(lib: &Library) -> Connection {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_intents BEFORE INSERT ON settings
+         WHEN NEW.key LIKE 'audit_pending:%' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .unwrap();
+    conn
+}
+
+/// What an update that replaces the folder of `skill` with `content_hash`
+/// says it puts there.
+fn lands(skill: &SkillRecord, content_hash: &str) -> AppliedUpdate {
+    AppliedUpdate {
+        skill_dir: skill.central_path.clone(),
+        content_hash: content_hash.to_string(),
+    }
+}
+
+/// An update of `id` decides under the lock to replace its folder with one
+/// whose content hash is `content_hash`, in a store that stops right after.
+fn decided_to_apply(lib: &Library, skill: &SkillRecord, content_hash: &str) {
+    let app = SkillStore::new(&lib.db_path).unwrap();
+    let row = update_entry("git", &applied(&app, &skill.id));
+    reserve(&app, &skill.id, row, Some(lands(skill, content_hash))).unwrap();
+    assert_eq!(intents(lib), 1);
+}
+
+#[test]
+fn an_update_the_app_stopped_before_its_files_landed_logs_nothing_when_the_library_next_opens() {
+    let lib = library();
+    let skill = add_git_skill(&lib.store, "a");
+    decided_to_apply(&lib, &skill, "the hash of a folder never swapped in");
+
+    let reopened = SkillStore::new(&lib.db_path).unwrap();
+    assert!(update_rows(&reopened).is_empty());
+    assert_eq!(intents(&lib), 0);
+}
+
+#[test]
+fn an_update_the_app_stopped_after_its_files_landed_logs_its_row_once_when_the_library_next_opens()
+{
+    let lib = library();
+    let skill = add_git_skill(&lib.store, "a");
+    // The folder was swapped in; the database does not record it yet.
+    let landed = crate::core::content_hash::hash_directory(Path::new(&skill.central_path)).unwrap();
+    decided_to_apply(&lib, &skill, &landed);
+
+    let reopened = SkillStore::new(&lib.db_path).unwrap();
+    assert_eq!(details(&update_rows(&reopened)), ["git; applied"]);
+    drop(reopened);
+    let again = SkillStore::new(&lib.db_path).unwrap();
+    assert_eq!(update_rows(&again).len(), 1);
+    assert_eq!(intents(&lib), 0);
+}
+
+/// A git skill whose repository does not answer: an update finds it
+/// unreachable.
+fn add_unreachable_skill(lib: &Library, id: &str) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let url = format!("http://127.0.0.1:{port}/owner/skills.git");
+    add_git_skill(&lib.store, id);
+    lib.store
+        .upsert_skill(&SkillRecord {
+            source_ref: Some(url.clone()),
+            source_ref_resolved: Some(url),
+            ..git_record(id)
+        })
+        .unwrap();
+}
+
+fn update_now(store: &SkillStore, id: &str) -> Result<UpdateSkillResult, AppError> {
+    let never = crate::core::skill_update_merge::MergeMode::Never;
+    cmd::update_git_skill_with(store, id, None, None, None, never)
+}
+
+/// An update keeps the row it decided before it records its outcome: one
+/// whose row cannot be kept records nothing.
+#[test]
+fn an_update_whose_row_cannot_be_kept_stops_before_it_records_its_outcome() {
+    let lib = library();
+    add_unreachable_skill(&lib, "a");
+
+    let refusing = refuse_intents(&lib);
+    let refused = update_now(&lib.store, "a");
+    refusing
+        .execute_batch("DROP TRIGGER refuse_intents;")
+        .unwrap();
+
+    assert!(refused.is_err(), "{refused:?}");
+    let skill = lib.store.get_skill_by_id("a").unwrap().unwrap();
+    assert_eq!(
+        (skill.update_status.as_str(), skill.last_check_error),
+        ("update_available", None)
+    );
+    assert_eq!(intents(&lib), 0);
+    // Once the row can be kept, the next attempt records the outcome.
+    let recorded = update_now(&lib.store, "a").unwrap();
+    assert_eq!(recorded.skill.update_status, "source_unreachable");
+}
+
+#[test]
+fn an_unreachable_source_the_app_was_killed_before_logging_is_logged_once_when_the_library_next_opens(
+) {
+    let lib = library();
+    add_unreachable_skill(&lib, "a");
+    let owner = {
+        let app = SkillStore::new(&lib.db_path).unwrap();
+        let refusing = refuse_rows(&lib, "update");
+        let unreachable = update_now(&app, "a").unwrap();
+        refusing.execute_batch("DROP TRIGGER refuse_rows;").unwrap();
+        assert_eq!(unreachable.skill.update_status, "source_unreachable");
+        // Nobody else writes its row while the app may still write it.
+        assert!(update_rows(&lib.store).is_empty());
+        app.audit_owner.claim(app.state_dir()).unwrap()
+    };
+    leave_claim_behind(&lib, &owner);
+
+    let reopened = SkillStore::new(&lib.db_path).unwrap();
+    let rows = update_rows(&reopened);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(details(&rows)[0].contains("source_unreachable"), "{rows:?}");
+    assert!(claim_files(&lib).is_empty(), "{:?}", claim_files(&lib));
+    drop(reopened);
+    assert_eq!(
+        update_rows(&SkillStore::new(&lib.db_path).unwrap()).len(),
+        1
+    );
+}
+
+#[test]
+fn a_claim_a_killed_app_left_is_removed_when_the_library_next_opens_and_a_live_one_is_kept() {
+    let lib = library();
+    let live = SkillStore::new(&lib.db_path).unwrap();
+    let live_owner = live.audit_owner.claim(live.state_dir()).unwrap();
+    leave_claim_behind(&lib, &uuid::Uuid::now_v7().simple().to_string());
+    // Not a name a claim is made under: nobody's to remove.
+    leave_claim_behind(&lib, "notes");
+
+    drop(SkillStore::new(&lib.db_path).unwrap());
+
+    let mut kept = vec![claim_file(&live_owner), claim_file("notes")];
+    kept.sort();
+    assert_eq!(claim_files(&lib), kept);
+}
+
+/// Two attempts decide the same hold before either writes its row; the
+/// owner then pins the skill, and both rows come in. The hold was one.
+#[test]
+fn two_attempts_that_decided_one_hold_leave_one_row_whenever_they_write() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let first = decided_hold(&lib.store, "a", OverwriteReason::LocalChanges);
+    let second = decided_hold(&lib.store, "a", OverwriteReason::LocalChanges);
+    assert!(held(&lib, "a").is_some());
+
+    pinning::pin(&lib.store, "a", None).unwrap();
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+
+    assert_eq!(update_rows(&lib.store).len(), 1);
+    assert_eq!(held(&lib, "a"), None);
+    assert_eq!(intents(&lib), 0);
+}
+
+#[test]
+fn an_attempt_that_decides_on_no_hold_ends_the_hold_as_it_decides() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    let mut nothing = unchanged(&lib.store, "a");
+    let row = update_entry("git", &nothing);
+    nothing.attempted.decided = Some(reserve(&lib.store, "a", row, None).unwrap());
+    assert_eq!(held(&lib, "a"), None);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&nothing), None);
+    // The same hold met next is news again.
+    hold_over_one_edit(&lib.store, "a");
+
+    assert_eq!(update_rows(&lib.store).len(), 2);
+}
+
+/// Two unpins of a pinned skill: the second waits for the repo lock while
+/// the first unpins it and an update holds it. The second finds the skill
+/// unpinned and leaves that hold.
+#[test]
+fn an_unpin_that_waited_for_another_leaves_the_hold_an_update_took_meanwhile() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    pinning::pin(&lib.store, "a", None).unwrap();
+
+    std::thread::scope(|scope| {
+        let lock = crate::core::repo_lock::RepoLock::acquire_foreground("first unpin").unwrap();
+        let second = scope.spawn(|| pinning::unpin(&lib.store, "a").map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        pinning::unpin(&lib.store, "a").unwrap();
+        let held_update = decided_hold(&lib.store, "a", OverwriteReason::LocalChanges);
+        cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held_update), None);
+        drop(lock);
+        second.join().unwrap().unwrap();
+    });
+
+    assert!(held(&lib, "a").is_some());
+    assert_eq!(update_rows(&lib.store).len(), 1);
+}
+
+/// git's scp-like addresses, without a user and with a bracketed IPv6 host,
+/// each with a query or fragment that is kept out.
+const SCP_ADDRESSES: [&str; 4] = [
+    "mirror.test:/srv/r.git?review_marker=sample",
+    "mirror.test:owner/r.git?review_marker=sample#frag",
+    "git@[::1]:/srv/r.git?review_marker=sample",
+    "[::1]:/srv/r.git?review_marker=sample",
+];
+
+fn assert_no_marker(text: &str) {
+    assert!(!text.contains("review_marker"), "{text}");
+    assert!(!text.contains("frag"), "{text}");
+}
+
+#[test]
+fn every_scp_like_address_keeps_its_query_and_fragment_out_of_the_log_and_the_journal() {
+    let lib = library();
+    let failed = |address: &str| {
+        AuditDraft::new("backup").fail(format!("push to {address} failed; fatal: '{address}'"))
+    };
+
+    for address in SCP_ADDRESSES {
+        lib.store.log_audit(failed(address));
+    }
+    let reindex = crate::core::reindex_guard::ReindexTransaction::begin(&lib.store).unwrap();
+    for address in SCP_ADDRESSES {
+        lib.store.log_audit(failed(address));
+    }
+    let journaled = fs::read_to_string(journal_file(&lib)).unwrap();
+    reindex.commit().unwrap();
+
+    assert_no_marker(&journaled);
+    let rows = lib.store.list_audit(None).unwrap();
+    assert_eq!(rows.len(), 2 * SCP_ADDRESSES.len());
+    for row in &rows {
+        assert_no_marker(row.detail.as_deref().unwrap());
+    }
+    let first = rows.last().unwrap().detail.clone().unwrap();
+    assert!(first.contains("mirror.test:/srv/r.git failed"), "{first}");
+}
+
+// ── a real update the app is killed in (sm-2eo.2 review 4) ──
+//
+// Updates refuse `file://` URLs, so the update runs in a child test process
+// whose git is told, through `GIT_CONFIG_*` in the child's environment only,
+// to fetch a made-up https host from a local repository, as in
+// `core::source_state`. Nothing leaves the machine.
+
+const PROBE_ENV: &str = "SKILLS_MANAGER_AUDIT_PROBE";
+const FAKE_HOST: &str = "https://audit-policy-test.invalid/";
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        .args(args)
+        .output()
+        .expect("git must be runnable");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// `file://` wants forward slashes and, on Windows, a slash before the drive.
+fn file_url(path: &Path) -> String {
+    let raw = path.display().to_string().replace('\\', "/");
+    if raw.starts_with('/') {
+        format!("file://{raw}")
+    } else {
+        format!("file:///{raw}")
+    }
+}
+
+fn write_at(dir: &Path, rel: &str, body: &str) {
+    let path = dir.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+fn commit_all(dir: &Path, subject: &str) -> String {
+    git_in(dir, &["add", "-A"]);
+    git_in(dir, &["commit", "-qm", subject]);
+    git_in(dir, &["rev-parse", "HEAD"])
+}
+
+/// Install `subpath` of `url` at `revision`, as the install command does.
+fn install(store: &SkillStore, url: &str, subpath: &str, revision: &str) -> String {
+    let checkout =
+        crate::core::git_fetcher::clone_repo_ref_scoped(url, None, Some(subpath), None, None, None)
+            .unwrap();
+    crate::core::git_fetcher::checkout_revision(&checkout, revision).unwrap();
+    let name = Path::new(subpath).file_name().unwrap().to_str().unwrap();
+    let dest = central_repo::skills_dir().join(name);
+    let result =
+        installer::install_skill_dir_to_destination(&checkout.join(subpath), name, &dest).unwrap();
+    crate::core::git_fetcher::cleanup_temp(&checkout);
+    let meta = cmd::InstallSourceMetadata {
+        source_type: "git".to_string(),
+        source_ref: Some(url.to_string()),
+        source_ref_resolved: Some(url.to_string()),
+        source_subpath: Some(subpath.to_string()),
+        source_branch: None,
+        source_revision: Some(revision.to_string()),
+        remote_revision: Some(revision.to_string()),
+        update_status: "up_to_date".to_string(),
+    };
+    let _lock = crate::core::repo_lock::RepoLock::acquire_foreground("test").unwrap();
+    cmd::store_installed_skill_unlocked(store, &result, &meta, None).unwrap()
+}
+
+/// The rows of updates that applied.
+fn applied_rows(lib: &Library) -> usize {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM audit_log WHERE action = 'update' AND detail = 'git; applied'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .unwrap() as usize
+}
+
+#[test]
+fn a_real_update_the_app_was_killed_in_after_its_files_landed_is_logged_once() {
+    let root = tempdir().unwrap();
+    let name = concat!(module_path!(), "::applied_update_probe")
+        .split_once("::")
+        .unwrap()
+        .1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            name,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(PROBE_ENV, root.path())
+        .env("GIT_CONFIG_COUNT", "2")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}/.insteadOf", file_url(root.path())),
+        )
+        .env("GIT_CONFIG_VALUE_0", FAKE_HOST)
+        .env("GIT_CONFIG_KEY_1", "uploadpack.allowFilter")
+        .env("GIT_CONFIG_VALUE_1", "true")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "run by a_real_update_the_app_was_killed_in_after_its_files_landed_is_logged_once in a child process"]
+fn applied_update_probe() {
+    let Some(root) = std::env::var_os(PROBE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let lib = library();
+    let up = root.join("up");
+    write_at(&up, "skills/app/SKILL.md", "---\nname: app\n---\nv1\n");
+    write_at(&up, ".gitattributes", "* -text\n");
+    git_in(&up, &["init", "-q", "-b", "main"]);
+    let v1 = commit_all(&up, "v1");
+    let id = install(&lib.store, &format!("{FAKE_HOST}up"), "skills/app", &v1);
+    let skill_md = PathBuf::from(
+        &lib.store
+            .get_skill_by_id(&id)
+            .unwrap()
+            .unwrap()
+            .central_path,
+    )
+    .join("SKILL.md");
+    write_at(&up, "skills/app/SKILL.md", "---\nname: app\n---\nv2\n");
+    commit_all(&up, "v2");
+
+    // An update whose row cannot be kept changes nothing.
+    let refusing = refuse_intents(&lib);
+    let refused = update_now(&lib.store, &id);
+    refusing
+        .execute_batch("DROP TRIGGER refuse_intents;")
+        .unwrap();
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(fs::read_to_string(&skill_md).unwrap().contains("v1"));
+    let skill = lib.store.get_skill_by_id(&id).unwrap().unwrap();
+    assert_eq!(skill.source_revision.as_deref(), Some(v1.as_str()));
+    assert_eq!(intents(&lib), 0);
+
+    // An app updates the skill and is killed before it writes the row: the
+    // journal's lock is held elsewhere until then.
+    let owner = {
+        let app = SkillStore::new(&lib.db_path).unwrap();
+        let owner = app.audit_owner.claim(app.state_dir()).unwrap();
+        let journal = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(app.state_dir().join("pending-audit-events.lock"))
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&journal).unwrap();
+        let updated = update_now(&app, &id).unwrap();
+        assert!(updated.content_changed, "{updated:?}");
+        assert!(fs::read_to_string(&skill_md).unwrap().contains("v2"));
+        assert_eq!((applied_rows(&lib), intents(&lib)), (0, 1));
+        owner
+    };
+    leave_claim_behind(&lib, &owner);
+
+    let reopened = SkillStore::new(&lib.db_path).unwrap();
+    assert_eq!((applied_rows(&lib), intents(&lib)), (1, 0));
+    // The killed app's claim is gone; the open library keeps its own, made
+    // by the update it refused.
+    let own = lib.store.audit_owner.claim(lib.store.state_dir()).unwrap();
+    assert_eq!(claim_files(&lib), [claim_file(&own)]);
+    drop(reopened);
+    drop(SkillStore::new(&lib.db_path).unwrap());
+    assert_eq!(applied_rows(&lib), 1);
 }

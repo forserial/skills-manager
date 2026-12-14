@@ -9,8 +9,11 @@
 //!
 //! An entry that cannot be written yet waits in a journal beside the database
 //! (see [`record`]), so it is never lost with a transaction it is not part
-//! of, or because the app stopped before its row was written (sm-2eo.2).
+//! of. The row an update attempt decides on is kept as an intent in the
+//! database before the attempt changes anything ([`insert_intent`]), so it is
+//! not lost because the app stopped before its row was written (sm-2eo.2).
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -83,6 +86,21 @@ pub struct DecidedAt {
     pub epoch: u64,
     /// The hold, as the digest the log keeps of it.
     pub hold: Option<String>,
+    /// Set when the attempt settled its skill's hold as it decided, under the
+    /// repo lock, and reserved its row then
+    /// ([`super::audit_policy::reserve`]): its final row only takes the
+    /// place of the one it reserved.
+    #[serde(skip)]
+    pub reserved: Option<Reserved>,
+}
+
+/// What an update attempt reserved for its row when it decided (sm-2eo.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reserved {
+    /// No row: its outcome repeats the hold its skill is in, or is no news.
+    NoRow,
+    /// The key of the intent its final row replaces.
+    Intent(String),
 }
 
 impl AuditDraft {
@@ -146,16 +164,12 @@ impl AuditDraft {
 // transaction is open on the store's connection for something else (the
 // reindex's savepoint), the entry waits in the journal instead, so a rollback
 // of that transaction cannot take it, and the reindex writes it once it ends.
-//
-// An update attempt journals the row it decided on while it still holds the
-// repo lock ([`defer`]), then logs its final row, with the reason it refines
-// off the lock, in its place. Should the app stop in between, the next store
-// to open the library, or to read its log, writes the decided row.
 
 /// Beside the database, like the database it describes, so never synced.
 const JOURNAL_FILE: &str = "pending-audit-events.json";
 
-/// Held by whoever reads or rewrites the journal, in this process or another.
+/// Held by whoever reads or rewrites the journal, settles an intent, or
+/// makes or removes a store's claim file, in this process or another.
 const JOURNAL_LOCK_FILE: &str = "pending-audit-events.lock";
 
 /// How long recording an entry waits for another writer of the journal.
@@ -175,11 +189,11 @@ struct JournaledEntry {
     ts: i64,
     /// Its detail is cut free of credentials before it is journaled.
     draft: AuditDraft,
-    /// The store that journaled the row an update attempt decided on, and
-    /// that replaces it with the attempt's final row. Nobody else writes it
-    /// until that store is closed; `None` for an entry ready to be written.
-    #[serde(default)]
-    owner: Option<String>,
+    /// The key of the intent an update attempt kept when it decided, which
+    /// this, its final row, replaces: written only in the intent's place,
+    /// and only while that is still there ([`publish`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -189,72 +203,58 @@ struct StoredJournal {
 }
 
 /// Record `draft`: commit its row now, in a transaction of its own, after
-/// the journaled rows that are ready. While a transaction is open on the
-/// store's connection for something else, which could roll back with it, it
-/// is journaled instead, to be written when that transaction ends. An error
-/// means it is neither written nor journaled.
+/// the journaled rows. While a transaction is open on the store's connection
+/// for something else, which could roll back with it, it is journaled
+/// instead, to be written when that transaction ends. An error means it is
+/// neither written nor journaled.
 pub(crate) fn record(store: &SkillStore, draft: AuditDraft) -> anyhow::Result<()> {
     let mut journal = Journal::lock(store)?;
-    if let Err(err) = journal.write_ready() {
+    if let Err(err) = journal.write_journaled() {
         log::warn!("journaled audit rows not written yet: {err:#}");
     }
     journal.write_or_journal(JournaledEntry::new(draft, None))
 }
 
-/// Journal `draft`, the row an update attempt decided on, without writing
-/// it: the attempt's [`record`] of its final row takes its place. If `store`
-/// is closed first, as when the app stops, the next flush writes it.
-pub(crate) fn defer(store: &SkillStore, draft: AuditDraft) -> anyhow::Result<()> {
-    let owner = store.journal_owner.claim(store.state_dir())?;
-    let mut journal = Journal::lock(store)?;
-    journal.add(JournaledEntry::new(draft, Some(owner)));
-    journal.save()
-}
-
-/// Write every journaled entry that is ready: when a store opens, before its
-/// log is read, and when the reindex's transaction ends.
+/// Write what is waiting: every journaled entry, and the intent of every
+/// update attempt of a store closed before it wrote its row. When a store
+/// opens, before its log is read, and when the reindex's transaction ends.
 pub(crate) fn flush(store: &SkillStore) -> anyhow::Result<()> {
-    if !journal_path(store).exists() {
+    if !journal_path(store).exists() && !has_intents(store)? {
         return Ok(());
     }
-    Journal::lock(store)?.write_ready()
+    let mut journal = Journal::lock(store)?;
+    journal.write_journaled()?;
+    journal.settle_intents_of_closed_stores()
+}
+
+/// [`flush`] for a store just opened, which also removes the claim files of
+/// closed stores that no intent names: left by an app that was stopped.
+pub(crate) fn recover(store: &SkillStore) -> anyhow::Result<()> {
+    let mut journal = Journal::lock(store)?;
+    journal.write_journaled()?;
+    journal.settle_intents_of_closed_stores()?;
+    journal.remove_stale_claims()
 }
 
 impl JournaledEntry {
-    fn new(mut draft: AuditDraft, owner: Option<String>) -> Self {
+    fn new(mut draft: AuditDraft, replaces: Option<String>) -> Self {
         draft.detail = draft
             .detail
             .map(|detail| super::audit_policy::sanitize_detail(&detail));
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
         Self {
             id: uuid::Uuid::now_v7().simple().to_string(),
-            ts,
+            ts: now_seconds(),
             draft,
-            owner,
+            replaces,
         }
     }
+}
 
-    /// Whether it can be written now: not while the store that journaled it
-    /// as an attempt's decision may still replace it.
-    fn is_ready(&self, state_dir: &Path, own_owner: Option<&str>) -> bool {
-        match self.owner.as_deref() {
-            None => true,
-            Some(owner) => Some(owner) != own_owner && owner_is_gone(state_dir, owner),
-        }
-    }
-
-    /// Whether this is the decided row `final_row` replaces: one row per
-    /// attempt's decision about a skill.
-    fn is_decided_row_for(&self, final_row: &JournaledEntry) -> bool {
-        let decision = |entry: &JournaledEntry| {
-            let epoch = entry.draft.decided_at.as_ref()?.epoch;
-            Some((entry.draft.skill_id.clone(), epoch))
-        };
-        self.owner.is_some() && decision(self).is_some() && decision(self) == decision(final_row)
-    }
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// The journal, locked against every other reader and writer while held.
@@ -275,13 +275,6 @@ impl<'a> Journal<'a> {
         })
     }
 
-    fn add(&mut self, entry: JournaledEntry) {
-        self.stored
-            .entries
-            .retain(|journaled| !journaled.is_decided_row_for(&entry));
-        self.stored.entries.push(entry);
-    }
-
     fn save(&self) -> anyhow::Result<()> {
         write_journal(&journal_path(self.store), &self.stored)
     }
@@ -293,53 +286,38 @@ impl<'a> Journal<'a> {
             .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))
     }
 
-    /// Commit `entry`'s row with the marks of the decided rows it replaces,
-    /// and take those out. While a transaction is open on the store's
-    /// connection, journal it in their place instead.
+    /// Commit `entry`'s row. While a transaction is open on the store's
+    /// connection, journal it instead.
     fn write_or_journal(&mut self, entry: JournaledEntry) -> anyhow::Result<()> {
-        let replaced: Vec<String> = self
-            .stored
-            .entries
-            .iter()
-            .filter(|journaled| journaled.is_decided_row_for(&entry))
-            .map(|journaled| journaled.id.clone())
-            .collect();
         let mut conn = self.connection()?;
         if !conn.is_autocommit() {
             drop(conn);
-            self.add(entry);
+            self.stored.entries.push(entry);
             return self.save();
         }
-        commit_entry(&mut conn, &entry, &replaced)?;
-        drop(conn);
-        if let Err(err) = self.take_out(&replaced) {
-            log::warn!("audit row written, its decided row still journaled: {err:#}");
-        }
+        commit_entry(&mut conn, &entry, false)?;
         Ok(())
     }
 
-    /// Commit the rows of the entries that are ready, oldest first, and take
-    /// them out of the journal. Stops at the first that fails.
-    fn write_ready(&mut self) -> anyhow::Result<()> {
+    /// Commit the rows of the journaled entries, oldest first, and take them
+    /// out of the journal. Stops at the first that fails.
+    fn write_journaled(&mut self) -> anyhow::Result<()> {
         let mut committed = Vec::new();
-        let result = self.commit_ready(&mut committed);
+        let result = self.commit_journaled(&mut committed);
         self.take_out(&committed)?;
         result
     }
 
     /// None while a transaction is open on the store's connection: its
     /// rollback would take them.
-    fn commit_ready(&self, committed: &mut Vec<String>) -> anyhow::Result<()> {
-        let own_owner = self.store.journal_owner.id();
+    fn commit_journaled(&self, committed: &mut Vec<String>) -> anyhow::Result<()> {
         let mut conn = self.connection()?;
         if !conn.is_autocommit() {
             return Ok(());
         }
         for entry in &self.stored.entries {
-            if entry.is_ready(self.store.state_dir(), own_owner.as_deref()) {
-                commit_entry(&mut conn, entry, std::slice::from_ref(&entry.id))?;
-                committed.push(entry.id.clone());
-            }
+            commit_entry(&mut conn, entry, true)?;
+            committed.push(entry.id.clone());
         }
         Ok(())
     }
@@ -356,30 +334,104 @@ impl<'a> Journal<'a> {
         forget_written_marks(self.store, ids);
         Ok(())
     }
+
+    /// The intents kept in the database, by key.
+    fn intents(&self) -> anyhow::Result<Vec<(String, Intent)>> {
+        let conn = self.connection()?;
+        Ok(read_intents(&conn)?)
+    }
+
+    /// Settle every intent of a store that is closed now: it will never
+    /// write its row itself. Nothing while a transaction is open on the
+    /// store's connection: its rollback would take what was settled.
+    fn settle_intents_of_closed_stores(&self) -> anyhow::Result<()> {
+        if !self.connection()?.is_autocommit() {
+            return Ok(());
+        }
+        let own_owner = self.store.audit_owner.id();
+        for (key, intent) in self.intents()? {
+            let closed = Some(&intent.owner) != own_owner.as_ref()
+                && owner_is_gone(self.store.state_dir(), &intent.owner);
+            if closed {
+                self.settle(&key, &intent, Settling::StoreClosed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the row of the intent `key` in its place if it is true, and
+    /// take the intent out. A row about an update that replaces the skill's
+    /// folder is true once the folder landed; any other is true as it was
+    /// decided, unless the attempt failed: the failure it reports stands.
+    fn settle(&self, key: &str, intent: &Intent, settling: Settling) -> anyhow::Result<()> {
+        let recorded_hash = intent
+            .draft
+            .skill_id
+            .as_deref()
+            .and_then(|skill_id| self.store.get_skill_by_id(skill_id).ok().flatten())
+            .and_then(|skill| skill.content_hash);
+        let true_now = match &intent.applied {
+            Some(applied) => applied.landed(recorded_hash.as_deref()),
+            None => settling == Settling::StoreClosed,
+        };
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if read_intent(&tx, key)?.is_some() {
+            if true_now {
+                super::audit_policy::write(&tx, intent.ts, &intent.draft)?;
+            }
+            delete_intent(&tx, key)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove every claim file whose store is closed and that no intent
+    /// names. Under the journal lock, under which every claim is made, so
+    /// one being made is never taken for one left behind.
+    fn remove_stale_claims(&self) -> anyhow::Result<()> {
+        let state_dir = self.store.state_dir();
+        let mut named: HashSet<String> = self
+            .intents()?
+            .into_iter()
+            .map(|(_, intent)| intent.owner)
+            .collect();
+        named.extend(self.store.audit_owner.id());
+        for entry in fs::read_dir(state_dir)? {
+            let name = entry?.file_name();
+            let Some(owner) = name.to_str().and_then(owner_of_claim_file) else {
+                continue;
+            };
+            if !named.contains(owner) {
+                // Removes the file when nobody holds it.
+                owner_is_gone(state_dir, owner);
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Commit `entry`'s row with the marks of the journaled entries it stands
-/// for: itself, when it is journaled, or the decided rows an update's final
-/// row replaces. If one of them is marked already, its row is in the table,
-/// and this one is not written again.
+/// Commit `entry`'s row in a transaction of its own: in the place of the
+/// intent it replaces, if it replaces one. A `journaled` entry's row is
+/// committed with its mark, and not again once its mark is there.
 fn commit_entry(
     conn: &mut Connection,
     entry: &JournaledEntry,
-    stands_for: &[String],
+    journaled: bool,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut already_written = false;
-    for entry_id in stands_for {
-        already_written |= is_marked(&tx, entry_id)?;
+    if journaled && is_marked(&tx, &entry.id)? {
+        return tx.commit();
     }
-    if !already_written {
-        super::audit_policy::write(&tx, entry.ts, &entry.draft)?;
-        for entry_id in stands_for {
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
-                params![written_key(entry_id)],
-            )?;
-        }
+    match &entry.replaces {
+        Some(intent) => replace_intent(&tx, intent, entry.ts, &entry.draft)?,
+        None => super::audit_policy::write(&tx, entry.ts, &entry.draft)?,
+    }
+    if journaled {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '1')",
+            params![written_key(&entry.id)],
+        )?;
     }
     tx.commit()
 }
@@ -488,13 +540,210 @@ fn lock_file(path: &Path) -> anyhow::Result<File> {
     }
 }
 
-// ── who may still replace a decided row ──
+// ── intents: the rows update attempts decided on (sm-2eo.2) ──
+//
+// An update attempt decides its outcome under the repo lock and writes its
+// row later, after work off the lock. Before it changes anything for the
+// skill, it keeps the row it decided on as an intent in the `settings`
+// table, in the transaction that settles the skill's hold
+// ([`super::audit_policy::reserve`]). Its final row takes the intent's place
+// ([`publish`]). Should the app stop first, the next store to open the
+// library, or to read its log, writes the intent's row, unless it reports an
+// update whose files did not land ([`AppliedUpdate`]).
 
-/// A store's claim on the decided rows it journals ([`defer`]): a file it
-/// keeps locked while it is open, so another store can tell whether it is
-/// still there to replace them. Made with the first one.
+/// Prefix of the `settings` key of an intent.
+const INTENT_KEY_PREFIX: &str = "audit_pending:";
+/// Intent keys sort from their prefix up to this key: the prefix with its
+/// last character, ':', moved on to the next one.
+const INTENT_KEYS_END: &str = "audit_pending;";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Intent {
+    /// The store whose attempt keeps it: nobody else settles it while that
+    /// store is open.
+    owner: String,
+    /// Unix seconds when it was decided, which its row keeps.
+    ts: i64,
+    /// The row, its hold settled already and its detail free of credentials.
+    draft: AuditDraft,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied: Option<AppliedUpdate>,
+}
+
+/// What an update that replaces a skill's library folder puts there: its
+/// row is true only once the folder landed (sm-2eo.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedUpdate {
+    /// The library folder it replaces.
+    pub skill_dir: String,
+    /// The content hash of the folder it puts there.
+    pub content_hash: String,
+}
+
+impl AppliedUpdate {
+    /// Whether the folder landed: the library folder holds it, or the
+    /// database records it there, its `recorded_hash`.
+    fn landed(&self, recorded_hash: Option<&str>) -> bool {
+        recorded_hash == Some(self.content_hash.as_str())
+            || super::content_hash::hash_directory(Path::new(&self.skill_dir))
+                .is_ok_and(|hash| hash == self.content_hash)
+    }
+}
+
+/// Who settles an intent other than its own attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settling {
+    /// The next store, once the attempt's store is closed.
+    StoreClosed,
+    /// The attempt itself, failed after it kept the intent.
+    AttemptFailed,
+}
+
+/// Keep `draft` as the intent of the update attempt `owner`'s store makes,
+/// inside `conn`'s open transaction, and return its key. Its hold is settled
+/// already, so its row settles none.
+pub(crate) fn insert_intent(
+    conn: &Connection,
+    owner: &str,
+    mut draft: AuditDraft,
+    applied: Option<AppliedUpdate>,
+) -> rusqlite::Result<String> {
+    draft.detail = draft
+        .detail
+        .map(|detail| super::audit_policy::sanitize_detail(&detail));
+    let intent = Intent {
+        owner: owner.to_string(),
+        ts: now_seconds(),
+        draft: settled(draft),
+        applied,
+    };
+    let key = format!("{INTENT_KEY_PREFIX}{}", uuid::Uuid::now_v7().simple());
+    let value = serde_json::to_string(&intent)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(key)
+}
+
+/// Write `final_row`, an update attempt's last word, in the place of the
+/// intent `key` it kept when it decided; `None` writes the intent's own row.
+/// Once the intent is settled already, nothing is written. While a
+/// transaction is open on the store's connection, it is journaled to be
+/// written when that ends.
+pub(crate) fn publish(
+    store: &SkillStore,
+    key: &str,
+    final_row: Option<AuditDraft>,
+) -> anyhow::Result<()> {
+    let mut journal = Journal::lock(store)?;
+    if let Err(err) = journal.write_journaled() {
+        log::warn!("journaled audit rows not written yet: {err:#}");
+    }
+    let draft = match final_row {
+        Some(draft) => draft,
+        None => match read_intent(&*journal.connection()?, key)? {
+            Some(intent) => intent.draft,
+            None => return Ok(()),
+        },
+    };
+    journal.write_or_journal(JournaledEntry::new(settled(draft), Some(key.to_string())))
+}
+
+/// Settle the intent `key` of an update attempt that failed after it kept
+/// it: its row is written only if it reports an update whose files landed,
+/// and the failure the attempt reports stands for the rest.
+pub(crate) fn settle_failed_attempt(store: &SkillStore, key: &str) -> anyhow::Result<()> {
+    let journal = Journal::lock(store)?;
+    if !journal.connection()?.is_autocommit() {
+        anyhow::bail!("a transaction is open on the database");
+    }
+    let Some(intent) = read_intent(&*journal.connection()?, key)? else {
+        return Ok(());
+    };
+    journal.settle(key, &intent, Settling::AttemptFailed)
+}
+
+/// `draft` without what it says about holds: its hold was settled when its
+/// attempt decided.
+fn settled(mut draft: AuditDraft) -> AuditDraft {
+    draft.hold = HoldMark::Unrelated;
+    draft.decided_at = None;
+    draft
+}
+
+/// Write `draft`'s row in the place of the intent `key`, inside `conn`'s
+/// open transaction, if the intent is still there.
+fn replace_intent(
+    conn: &Connection,
+    key: &str,
+    ts: i64,
+    draft: &AuditDraft,
+) -> rusqlite::Result<()> {
+    if read_intent(conn, key)?.is_some() {
+        super::audit_policy::write(conn, ts, draft)?;
+        delete_intent(conn, key)?;
+    }
+    Ok(())
+}
+
+fn has_intents(store: &SkillStore) -> anyhow::Result<bool> {
+    let conn = store
+        .conn
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM settings WHERE key >= ?1 AND key < ?2 LIMIT 1",
+            params![INTENT_KEY_PREFIX, INTENT_KEYS_END],
+            |_| Ok(()),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Every intent, by key, oldest first. One that does not parse is no
+/// intent of ours, and left as it is.
+fn read_intents(conn: &Connection) -> rusqlite::Result<Vec<(String, Intent)>> {
+    let mut stmt =
+        conn.prepare("SELECT key, value FROM settings WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
+    let rows = stmt.query_map(params![INTENT_KEY_PREFIX, INTENT_KEYS_END], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut intents = Vec::new();
+    for row in rows {
+        let (key, value) = row?;
+        if let Ok(intent) = serde_json::from_str(&value) {
+            intents.push((key, intent));
+        }
+    }
+    Ok(intents)
+}
+
+fn read_intent(conn: &Connection, key: &str) -> rusqlite::Result<Option<Intent>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.and_then(|value| serde_json::from_str(&value).ok()))
+}
+
+fn delete_intent(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
+// ── who may still write an intent's row ──
+
+/// A store's claim on the intents its update attempts keep: a file it keeps
+/// locked while it is open, so another store can tell whether it is still
+/// there to write their rows. Made with the first one.
 #[derive(Default)]
-pub(crate) struct JournalOwner(std::sync::Mutex<Option<OwnerClaim>>);
+pub(crate) struct AuditOwner(std::sync::Mutex<Option<OwnerClaim>>);
 
 struct OwnerClaim {
     id: String,
@@ -502,13 +751,20 @@ struct OwnerClaim {
     file: Option<File>,
 }
 
-impl JournalOwner {
-    /// The claim's id, made now if there is none yet.
-    fn claim(&self, state_dir: &Path) -> io::Result<String> {
+impl AuditOwner {
+    /// The claim's id, made now if there is none yet: under the journal lock,
+    /// as every stale claim is removed under it, so a claim being made is
+    /// never taken for one left behind. The journal lock comes first, as
+    /// everywhere it is taken with this claim.
+    pub(crate) fn claim(&self, state_dir: &Path) -> anyhow::Result<String> {
+        if let Some(id) = self.id() {
+            return Ok(id);
+        }
+        let _journal = lock_file(&state_dir.join(JOURNAL_LOCK_FILE))?;
         let mut claim = self
             .0
             .lock()
-            .map_err(|_| io::Error::other("the journal claim is poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("the audit claim is poisoned"))?;
         if let Some(claim) = claim.as_ref() {
             return Ok(claim.id.clone());
         }
@@ -550,15 +806,30 @@ impl Drop for OwnerClaim {
     }
 }
 
+const CLAIM_FILE_PREFIX: &str = "pending-audit-events.";
+const CLAIM_FILE_SUFFIX: &str = ".owner";
+
 fn owner_path(state_dir: &Path, owner: &str) -> PathBuf {
-    state_dir.join(format!("pending-audit-events.{owner}.owner"))
+    state_dir.join(format!("{CLAIM_FILE_PREFIX}{owner}{CLAIM_FILE_SUFFIX}"))
+}
+
+/// The owner a claim file named `file_name` is for, if it is one.
+fn owner_of_claim_file(file_name: &str) -> Option<&str> {
+    let owner = file_name
+        .strip_prefix(CLAIM_FILE_PREFIX)?
+        .strip_suffix(CLAIM_FILE_SUFFIX)?;
+    is_owner_id(owner).then_some(owner)
+}
+
+/// An id is a UUID's hex digits: anything else names no file of ours.
+fn is_owner_id(owner: &str) -> bool {
+    !owner.is_empty() && owner.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Whether the store that claimed `owner` is closed: its file is gone, or
 /// nobody holds it locked. A closed store's file is removed.
 fn owner_is_gone(state_dir: &Path, owner: &str) -> bool {
-    // An id is a UUID: anything else names no file of ours.
-    if owner.is_empty() || !owner.chars().all(|c| c.is_ascii_hexdigit()) {
+    if !is_owner_id(owner) {
         return true;
     }
     let path = owner_path(state_dir, owner);

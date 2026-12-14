@@ -132,6 +132,8 @@ fn is_git_source(skill: &SkillRecord) -> bool {
 /// is already pinned keeps its revision and time, and replaces the note when
 /// one is given. Pinning ends the skill's audit hold ([`end_audit_hold_if_changed`]).
 pub fn pin(store: &SkillStore, skill_id: &str, note: Option<&str>) -> Result<PinState, AppError> {
+    let _lock =
+        super::repo_lock::RepoLock::acquire_foreground("pin skill").map_err(AppError::io)?; // sm-2eo.2
     let skill = skill_or_not_found(store, skill_id)?;
     let was_pinned = holds(skill_id);
     if !is_git_source(&skill) {
@@ -164,6 +166,8 @@ pub fn pin(store: &SkillStore, skill_id: &str, note: Option<&str>) -> Result<Pin
 /// reports the (unpinned) state. Unpinning ends the skill's audit hold
 /// ([`end_audit_hold_if_changed`]).
 pub fn unpin(store: &SkillStore, skill_id: &str) -> Result<PinState, AppError> {
+    let _lock =
+        super::repo_lock::RepoLock::acquire_foreground("unpin skill").map_err(AppError::io)?; // sm-2eo.2
     skill_or_not_found(store, skill_id)?;
     let was_pinned = holds(skill_id);
     let state = PinState {
@@ -185,10 +189,12 @@ pub fn unpin(store: &SkillStore, skill_id: &str) -> Result<PinState, AppError> {
 /// End the audit log's hold of `skill_id` once [`pin`] or [`unpin`] changed
 /// whether it is pinned, so the next hold after the pin is lifted is news
 /// (sm-2eo.2). Re-pinning a pinned skill to change its note leaves the hold
-/// as one. Both call it in their tail expression, which runs before their
-/// locals are dropped: when they hold the repo lock for their write
-/// (sm-2eo.3), it runs under that lock, so an update that holds the skill
-/// the moment the lock is free comes after the end, and its hold stands.
+/// as one. Both take the repo lock before they read the skill and its pin,
+/// and call this in their tail expression, which runs before the lock is
+/// dropped: what they read, decide, write and end is one step under it. So
+/// a second unpin waiting on the lock finds the skill unpinned and changes
+/// nothing, and an update that holds the skill once the lock is free comes
+/// after the end, and its hold stands.
 fn end_audit_hold_if_changed(
     store: &SkillStore,
     skill_id: &str,

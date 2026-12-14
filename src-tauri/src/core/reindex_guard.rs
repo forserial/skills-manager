@@ -50,7 +50,7 @@ fn reconcile(store: &SkillStore) -> Result<()> {
 }
 
 /// CLI `git pull`: the merge and the reindex under the one lock, as the app's
-/// `git_backup_pull` does.
+/// `git_backup_pull` does, ending the audit holds of what it changed.
 pub fn pull_and_reindex(
     store: &SkillStore,
     skills_dir: &Path,
@@ -58,9 +58,7 @@ pub fn pull_and_reindex(
 ) -> Result<merge::MergeSummary> {
     let _lock = RepoLock::acquire_foreground("git pull")?;
     let _ = git_backup::configure_device_identity(skills_dir, device_name);
-    let summary = merge::gated_pull_unlocked(store, skills_dir)?;
-    reconcile(store)?;
-    Ok(summary)
+    crate::commands::git_backup::pull_and_reconcile_unlocked(store, skills_dir)
 }
 
 /// CLI `git restore`: as the app's `git_backup_restore_version`. Returns the

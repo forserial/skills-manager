@@ -18,9 +18,9 @@ pub struct SkillStore {
     /// The directory holding the database, where the library keeps its other
     /// state files.
     state_dir: PathBuf,
-    /// This store's claim on the audit rows its update attempts journal as
-    /// they decide them (sm-2eo.2).
-    pub(super) journal_owner: super::audit_log::JournalOwner,
+    /// This store's claim on the audit rows its update attempts keep as
+    /// intents when they decide them (sm-2eo.2).
+    pub(super) audit_owner: super::audit_log::AuditOwner,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -141,12 +141,12 @@ impl SkillStore {
             conn: Mutex::new(conn),
             secret_key,
             state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
-            journal_owner: Default::default(),
+            audit_owner: Default::default(),
         };
-        // Audit rows journaled but not written, as when the app stopped
-        // after an update decided (sm-2eo.2).
-        if let Err(err) = super::audit_log::flush(&store) {
-            log::warn!("cannot write the journaled audit rows yet: {err:#}");
+        // Audit rows journaled or kept as intents but not written, as when
+        // the app stopped after an update decided (sm-2eo.2).
+        if let Err(err) = super::audit_log::recover(&store) {
+            log::warn!("cannot write the waiting audit rows yet: {err:#}");
         }
         Ok(store)
     }
@@ -1469,12 +1469,12 @@ impl SkillStore {
         }
     }
 
-    /// Read the most recent audit entries (newest first), with every
-    /// journaled one that can be written by now. When `limit` is `None`,
-    /// returns everything.
+    /// Read the most recent audit entries (newest first), with every waiting
+    /// one that can be written by now. When `limit` is `None`, returns
+    /// everything.
     pub fn list_audit(&self, limit: Option<i64>) -> Result<Vec<AuditEntry>> {
         if let Err(err) = super::audit_log::flush(self) {
-            log::warn!("cannot write the journaled audit rows yet: {err:#}");
+            log::warn!("cannot write the waiting audit rows yet: {err:#}");
         }
         let conn = self.conn.lock().unwrap();
         let sql = if limit.is_some() {

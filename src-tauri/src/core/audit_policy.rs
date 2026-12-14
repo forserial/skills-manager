@@ -23,31 +23,40 @@
 //! An attempt decides its outcome under the repo lock but writes its row
 //! later, after work off the lock. So each decision and each owner action
 //! takes the next epoch of its skill, and the hold a skill is in records the
-//! epoch that left it there; meeting the same hold again moves it on to the
-//! newer epoch. A row whose attempt decided before that epoch is out of
-//! date: it is written if it was news when decided, but it changes the
-//! skill's hold no longer, so a slow attempt can neither end a newer hold
-//! nor bring back one an owner ended. The row an attempt decided on is
-//! journaled under the lock, so the app stopping before it is written does
-//! not lose it ([`journal_decided`]).
+//! epoch that left it there. An update settles the skill's hold as it
+//! decides, in decision order, and keeps the row it decided on as an intent
+//! in the same transaction, before it changes anything ([`reserve`]): its
+//! final row only takes that one's place, so two attempts that meet one hold
+//! write one row whatever order they finish in, and the app stopping before
+//! the row is written does not lose it. A row settled when it is written
+//! instead, as a failure's, is out of date if its attempt started before
+//! the epoch that left the skill's hold: it is written if it was news then,
+//! but it changes the skill's hold no longer, so a slow attempt can neither
+//! end a newer hold nor bring back one an owner ended.
+//!
+//! A pull ends the holds of the skills whose library folders it changed,
+//! on every route that pulls ([`HeldBeforePull`]).
 //!
 //! Every row's detail is cut free of URL credentials, query strings and
 //! fragments before it is journaled or written.
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::commands::skills::{
     AttemptedSource, PendingRemoval, ReimportSkillResult, UpdateSkillResult,
 };
-use crate::core::audit_log::{AuditDraft, DecidedAt, HoldMark};
+use crate::core::audit_log::{self, AppliedUpdate, AuditDraft, DecidedAt, HoldMark, Reserved};
 use crate::core::backup_health;
 use crate::core::baseline::{OverwriteReason, PendingOverwrite};
+use crate::core::merge::MergeSummary;
 use crate::core::skill_store::SkillStore;
 use crate::core::skill_update_merge::MergeConflict;
 use crate::core::update_outcome::UpdateOutcome;
@@ -126,8 +135,8 @@ pub(crate) fn write(conn: &Connection, ts: i64, draft: &AuditDraft) -> rusqlite:
 }
 
 /// Take the next epoch of `skill_id` for an update attempt, with the hold the
-/// skill is in: when the attempt starts, and again under the repo lock when
-/// it decides its outcome. Best effort: `None` when the database does not
+/// skill is in, when the attempt starts: a failure it reports later is
+/// settled as of then. Best effort: `None` when the database does not
 /// answer, and the attempt's entry is then settled as of its writing.
 pub fn decide(store: &SkillStore, skill_id: &str) -> Option<DecidedAt> {
     store
@@ -135,9 +144,111 @@ pub fn decide(store: &SkillStore, skill_id: &str) -> Option<DecidedAt> {
             Ok(DecidedAt {
                 epoch: issue_epoch(conn, skill_id)?,
                 hold: hold_slot(conn, skill_id)?.hold,
+                reserved: None,
             })
         })
         .ok()
+}
+
+/// Settle the hold of `skill_id` as an update attempt decides its outcome,
+/// under the repo lock and before it changes anything for the skill, and
+/// keep `row`, the row that outcome deserves (`None` for none), as an intent
+/// in the same transaction; `applied` says what an update that replaces the
+/// skill's folder puts there. A hold the skill is in already is not news:
+/// it keeps no row, but the hold moves on to this decision. The attempt's
+/// final row takes the intent's place ([`publish`]); should the app stop
+/// first, the next store to open the library writes it. An error means
+/// nothing was kept or settled, and the attempt must stop before it changes
+/// anything.
+pub fn reserve(
+    store: &SkillStore,
+    skill_id: &str,
+    row: Option<AuditDraft>,
+    applied: Option<AppliedUpdate>,
+) -> anyhow::Result<DecidedAt> {
+    // Claimed first: the claim takes the journal lock, which comes before
+    // the connection.
+    let owner = match &row {
+        Some(_) => Some(store.audit_owner.claim(store.state_dir())?),
+        None => None,
+    };
+    let mut conn = store
+        .conn
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+    if !conn.is_autocommit() {
+        // Its rollback would take the intent the attempt relies on.
+        anyhow::bail!("a transaction is open on the database: the audit row cannot be kept");
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let epoch = issue_epoch(&tx, skill_id)?;
+    let slot = hold_slot(&tx, skill_id)?;
+    let identity = row.as_ref().and_then(|row| match &row.hold {
+        HoldMark::Holds(identity) => Some(identity.clone()),
+        HoldMark::Unrelated | HoldMark::Ends => None,
+    });
+    let met_again = identity.is_some() && slot.hold == identity;
+    set_hold_slot(
+        &tx,
+        skill_id,
+        &HoldSlot {
+            hold: identity,
+            epoch,
+        },
+    )?;
+    let reserved = match (row, owner) {
+        (Some(row), Some(owner)) if !met_again => {
+            Reserved::Intent(audit_log::insert_intent(&tx, &owner, row, applied)?)
+        }
+        _ => Reserved::NoRow,
+    };
+    tx.commit()?;
+    Ok(DecidedAt {
+        epoch,
+        hold: slot.hold,
+        reserved: Some(reserved),
+    })
+}
+
+/// Write the final row of an attempt that reserved its row when it decided
+/// ([`reserve`]) in the place of the one it reserved: `row`, refined off the
+/// lock since, or the reserved one itself when its last word is no row. An
+/// attempt that reserved none writes none. Best effort: a row not written
+/// now is written once this store is closed.
+pub fn publish(store: &SkillStore, decided: &DecidedAt, row: Option<AuditDraft>) {
+    let Some(Reserved::Intent(key)) = &decided.reserved else {
+        return;
+    };
+    if let Err(err) = audit_log::publish(store, key, row) {
+        log::warn!("audit row not written yet, kept until this store closes: {err:#}");
+    }
+}
+
+/// Undo what an attempt at `skill_id` that failed after it reserved its row
+/// settled when it decided at `decided`: its row is written only if it
+/// reports an update whose files landed, and the hold it left ends, unless
+/// a newer decision or owner action moved it on. The failure the attempt
+/// reports stands for the rest. Best effort.
+pub fn abandon(store: &SkillStore, skill_id: &str, decided: &DecidedAt) {
+    if let Some(Reserved::Intent(key)) = &decided.reserved {
+        if let Err(err) = audit_log::settle_failed_attempt(store, key) {
+            log::warn!("audit row of a failed update kept until this store closes: {err:#}");
+        }
+    }
+    let _ = store.in_write_transaction(|conn| {
+        let slot = hold_slot(conn, skill_id)?;
+        if slot.epoch == decided.epoch && slot.hold.is_some() {
+            set_hold_slot(
+                conn,
+                skill_id,
+                &HoldSlot {
+                    hold: None,
+                    epoch: slot.epoch,
+                },
+            )?;
+        }
+        Ok(())
+    });
 }
 
 /// End the hold `skill_id` is in, writing no row: an owner's action, taken
@@ -163,40 +274,115 @@ pub fn end_holds_for<'a>(store: &SkillStore, skill_ids: impl IntoIterator<Item =
     });
 }
 
-/// Journal the row a git update's `result` deserves as the attempt decided
-/// it, while the repo lock still holds what it decided: before the reason
-/// of a hold over local edits is refined off the lock. The attempt's
-/// [`crate::commands::skills::log_update_outcome`] then logs its final row
-/// in its place. Should the app stop first, the next store to open the
-/// library, or to read its log, writes this one. Best effort.
-pub fn journal_decided(store: &SkillStore, source_label: &str, result: &UpdateSkillResult) {
-    let Some(decided) = result.attempted.decided.clone() else {
-        return;
-    };
-    let Some(draft) = update_entry(source_label, result) else {
-        return;
-    };
-    if let Err(err) = crate::core::audit_log::defer(store, draft.decided_at(Some(decided))) {
-        log::warn!(
-            "cannot journal the decided audit row of {}: {err:#}",
-            result.skill.id
-        );
+/// `detail` as it may be kept: free of URL credentials, of the query and
+/// fragment of any URL, and of the user, query and fragment of git's
+/// scp-like `[user@]host:path` form, which [`backup_health::sanitize`] keeps
+/// the path of. The query and fragment are cut before and after it, so none
+/// survives whatever it leaves.
+pub(crate) fn sanitize_detail(detail: &str) -> String {
+    let without_queries = strip_scp_queries(detail);
+    strip_scp_queries(&backup_health::sanitize(&without_queries))
+}
+
+/// `text` without the query and fragment of any scp-like `[user@]host:path`
+/// in it. The host is a bracketed IPv6 literal or a name of two characters
+/// or more, so a Windows drive (`C:\`) is none; the path starts right after
+/// the colon and an optional slash, so neither `scheme://` nor `a::b` is one.
+fn strip_scp_queries(text: &str) -> String {
+    static SCP_QUERY: OnceLock<Regex> = OnceLock::new();
+    let scp_query = SCP_QUERY.get_or_init(|| {
+        Regex::new(concat!(
+            r#"(?m)("#,
+            // Where a word starts.
+            r#"(?:^|[\s'"(\[=,])"#,
+            // The user.
+            r#"(?:[A-Za-z0-9._~%+\-]+@)?"#,
+            // The host.
+            r#"(?:\[[0-9A-Fa-f:%._\-]+\]|[A-Za-z0-9][A-Za-z0-9._\-]+)"#,
+            // The path.
+            r#":/?[^\s/:?#'"<>][^\s?#'"<>]*"#,
+            // The query and fragment, cut.
+            r#")[?#][^\s'"<>]*"#,
+        ))
+        .unwrap()
+    });
+    scp_query.replace_all(text, "${1}").into_owned()
+}
+
+// ── what a pull changed ──
+
+/// The skills in a hold as a pull is about to run, each with what its
+/// library folder holds then: a pull ends the holds of the skills it
+/// changes, and only theirs (sm-2eo.2). Taken under the repo lock before
+/// the pull and settled after its reindex, on every route that pulls
+/// ([`crate::commands::git_backup::pull_and_reconcile_unlocked`]).
+pub(crate) struct HeldBeforePull(Vec<(String, Option<String>)>);
+
+impl HeldBeforePull {
+    pub(crate) fn snapshot(store: &SkillStore) -> Self {
+        let held = held_skill_ids(store).unwrap_or_default();
+        Self(
+            held.into_iter()
+                .map(|skill_id| {
+                    let contents = folder_contents(store, &skill_id);
+                    (skill_id, contents)
+                })
+                .collect(),
+        )
+    }
+
+    /// End the hold of every skill in it that the pull changed: one its
+    /// `summary` says the merge took from the remote, kept local over a
+    /// conflicting remote one or left in conflict, and one whose library
+    /// folder holds something else now, or is gone with the skill. Best
+    /// effort.
+    pub(crate) fn end_holds_it_changed(self, store: &SkillStore, summary: Option<&MergeSummary>) {
+        let mut named: BTreeSet<&str> = BTreeSet::new();
+        if let Some(summary) = summary {
+            named.extend(summary.updated.iter().map(|skill| skill.skill_id.as_str()));
+            named.extend(summary.kept_local.iter().map(String::as_str));
+            named.extend(summary.new_conflicts.iter().map(String::as_str));
+        }
+        // Read before the holds are ended: that holds the connection.
+        let changed: Vec<&str> = self
+            .0
+            .iter()
+            .filter(|(skill_id, before)| {
+                named.contains(skill_id.as_str()) || folder_contents(store, skill_id) != *before
+            })
+            .map(|(skill_id, _)| skill_id.as_str())
+            .collect();
+        end_holds_for(store, changed);
     }
 }
 
-/// `detail` as it may be kept: free of URL credentials, of the query and
-/// fragment of any URL, and of the user, query and fragment of git's
-/// scp-like `user@host:path` form, which [`backup_health::sanitize`] keeps
-/// the path of.
-pub(crate) fn sanitize_detail(detail: &str) -> String {
-    static SCP_QUERY: OnceLock<Regex> = OnceLock::new();
-    let scp_query = SCP_QUERY.get_or_init(|| {
-        Regex::new(
-            r#"(?m)((?:^|[\s'"(\[=,])[A-Za-z0-9._~%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:[^\s?#'"<>]*)[?#][^\s'"<>]*"#,
-        )
-        .unwrap()
-    });
-    backup_health::sanitize(&scp_query.replace_all(detail, "${1}"))
+/// The skills in a hold.
+fn held_skill_ids(store: &SkillStore) -> anyhow::Result<Vec<String>> {
+    let conn = store
+        .conn
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+    let mut stmt = conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, ?2) = ?1")?;
+    let rows = stmt.query_map(
+        params![ACTIVE_HOLD_KEY_PREFIX, ACTIVE_HOLD_KEY_PREFIX.len()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut held = Vec::new();
+    for row in rows {
+        let (key, value) = row?;
+        let slot: HoldSlot = serde_json::from_str(&value).unwrap_or_default();
+        if slot.hold.is_some() {
+            held.push(key[ACTIVE_HOLD_KEY_PREFIX.len()..].to_string());
+        }
+    }
+    Ok(held)
+}
+
+/// What the library folder of `skill_id` holds, as its content hash: `None`
+/// once the skill or its folder is gone.
+fn folder_contents(store: &SkillStore, skill_id: &str) -> Option<String> {
+    let skill = store.get_skill_by_id(skill_id).ok().flatten()?;
+    crate::core::content_hash::hash_directory(Path::new(&skill.central_path)).ok()
 }
 
 /// End the hold of `skill_id` inside `conn`'s open transaction, as an action
