@@ -396,10 +396,12 @@ impl<'a> Journal<'a> {
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Read again: an update about to replace the folder may have
-        // witnessed since that it landed.
+        // witnessed since that it landed. Once a later attempt's row of the
+        // hold episode it began was written first, what it reserved is out
+        // of date.
         if let Some(intent) = read_intent(&tx, key)? {
-            if (true_as_read || intent.landed) && intent.row_is_news(&intent.draft) {
-                super::audit_policy::write(&tx, intent.ts, &intent.draft)?;
+            if (true_as_read || intent.landed) && intent.superseded_by.is_none() {
+                super::audit_policy::write(&tx, intent.ts, &intent.reserved_row())?;
             }
             delete_intent(&tx, key)?;
         }
@@ -590,6 +592,10 @@ struct Intent {
     draft: AuditDraft,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied: Option<AppliedUpdate>,
+    /// The hold episode its row begins, if it begins one: written in its
+    /// place, that row is settled as the episode's ([`Intent::reserved_row`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opens: Option<EpisodeRow>,
     /// Whether the folder of its `applied` update is known to have landed,
     /// whatever replaced it since ([`note_landed`]).
     #[serde(default)]
@@ -613,11 +619,20 @@ impl Intent {
         }
     }
 
+    /// Its reserved row, as written in its place when its attempt leaves
+    /// no final word: the first row of the hold episode it began, if it
+    /// began one.
+    fn reserved_row(&self) -> AuditDraft {
+        let mut row = self.draft.clone();
+        if let Some(opens) = &self.opens {
+            row.hold = HoldMark::Begins(opens.clone());
+        }
+        row
+    }
+
     /// Whether `row`, written in this intent's place, is news. Once a later
-    /// attempt's row of its hold episode was written first, only this
-    /// attempt's final word on the hold is, and only if it holds the skill
-    /// as another identity: the reserved row itself says what was known
-    /// before either looked off the lock.
+    /// attempt's row of its hold episode was written first, only a row that
+    /// holds the skill as another identity is.
     fn row_is_news(&self, row: &AuditDraft) -> bool {
         match &self.superseded_by {
             None => true,
@@ -659,12 +674,14 @@ enum Settling {
 
 /// Keep `draft` as the intent of the update attempt `owner`'s store makes,
 /// inside `conn`'s open transaction, and return its key. Its hold is settled
-/// already, so its row settles none.
+/// already, so its row settles none but the hold episode it `opens`, if it
+/// begins one.
 pub(crate) fn insert_intent(
     conn: &Connection,
     owner: &str,
     mut draft: AuditDraft,
     applied: Option<AppliedUpdate>,
+    opens: Option<EpisodeRow>,
 ) -> rusqlite::Result<String> {
     draft.detail = draft
         .detail
@@ -674,6 +691,7 @@ pub(crate) fn insert_intent(
         ts: now_seconds(),
         draft: settled(draft),
         applied,
+        opens,
         landed: false,
         superseded_by: None,
     };
@@ -703,7 +721,7 @@ pub(crate) fn publish(
     let draft = match final_row {
         Some(draft) => draft,
         None => match read_intent(&*journal.connection()?, key)? {
-            Some(intent) => intent.draft,
+            Some(intent) => intent.reserved_row(),
             None => return Ok(()),
         },
     };

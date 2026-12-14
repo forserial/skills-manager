@@ -107,8 +107,8 @@ struct HoldSlot {
     epoch: u64,
     /// The episode `hold` is: the epoch of the decision that began it.
     episode: u64,
-    /// The identity the episode's rows hold the skill as: `hold` until an
-    /// attempt refines its reason.
+    /// The identity the episode's rows hold the skill as; `None` until one
+    /// of them is written.
     published: Option<String>,
     /// The epoch of the decision whose row set `published`.
     published_epoch: u64,
@@ -120,8 +120,8 @@ struct HoldSlot {
 impl HoldSlot {
     /// The slot once a decision or owner action at `epoch` leaves its skill
     /// in `hold` (`None`: in none). The hold it is in already stays the same
-    /// episode; any other begins one, whose rows hold the skill as `hold`
-    /// until an attempt says otherwise, and which no intent opened yet.
+    /// episode; any other begins one, whose rows hold the skill as `hold`,
+    /// as the row written with the decision does.
     fn moved_on(&self, hold: Option<String>, epoch: u64) -> Self {
         match hold {
             Some(identity) if self.hold.as_ref() == Some(&identity) => Self {
@@ -141,6 +141,16 @@ impl HoldSlot {
                 ..Self::default()
             },
         }
+    }
+
+    /// The episode this slot just began, opened by an attempt that kept its
+    /// row as the intent `key`: none of the episode's rows is written yet,
+    /// so they say nothing until one is ([`settle_episode_row`]).
+    fn opened_by_intent(mut self, key: &str) -> Self {
+        self.published = None;
+        self.published_epoch = 0;
+        self.opened_by = Some(key.to_string());
+        self
     }
 
     /// Whether the skill is still in the hold episode `episode`.
@@ -255,9 +265,16 @@ pub fn reserve(
             episode: moved.episode,
         },
         (Some(row), Some(owner)) => {
-            let key = audit_log::insert_intent(&tx, &owner, row, applied)?;
-            if moved.hold.is_some() {
-                moved.opened_by = Some(key.clone());
+            // A hold not met again begins an episode, with this row first.
+            let opens = moved.hold.clone().map(|identity| EpisodeRow {
+                episode: moved.episode,
+                epoch,
+                identity,
+            });
+            let begins_episode = opens.is_some();
+            let key = audit_log::insert_intent(&tx, &owner, row, applied, opens)?;
+            if begins_episode {
+                moved = moved.opened_by_intent(&key);
             }
             Reserved::Intent {
                 key,
@@ -571,12 +588,12 @@ fn settle(
 /// whether it is news. The row of the attempt that `began` the episode is,
 /// in its intent's place. A later attempt's is only while the episode is
 /// its skill's and if it holds the skill as another identity than the
-/// episode's rows do: a reason refined since. Written first, it is noted in
-/// the intent that began the episode, whose row is then written only if it
-/// says something else ([`audit_log::supersede_intent`]). Either is what
-/// the episode's rows say from then on, unless a newer decision's row said
-/// something already: the beginning row that follows a later one is
-/// written as what its attempt found, and the later one stays the
+/// episode's rows do, or none of them is written yet. Written first, it is
+/// noted in the intent that began the episode, whose row is then written
+/// only if it says something else ([`audit_log::supersede_intent`]). Either
+/// is what the episode's rows say from then on, unless a newer decision's
+/// row said something already: the beginning row that follows a later one
+/// is written as what its attempt found, and the later one stays the
 /// episode's.
 fn settle_episode_row(
     conn: &Connection,
@@ -598,7 +615,7 @@ fn settle_episode_row(
             audit_log::supersede_intent(conn, &opened_by, &row.identity)?;
         }
     }
-    if row.epoch >= slot.published_epoch {
+    if slot.published.is_none() || row.epoch >= slot.published_epoch {
         slot.published = Some(row.identity.clone());
         slot.published_epoch = row.epoch;
     }
@@ -649,13 +666,14 @@ fn issue_epoch(conn: &Connection, skill_id: &str) -> rusqlite::Result<u64> {
 }
 
 /// The hold `skill_id` is in. A value that does not read as one is none.
-/// A slot kept before hold episodes has its rows hold the skill as its hold.
+/// A slot kept before hold episodes, all of episode 0, has its rows hold
+/// the skill as its hold: each was written as its attempt decided.
 fn hold_slot(conn: &Connection, skill_id: &str) -> rusqlite::Result<HoldSlot> {
     let value = read_setting(conn, &active_hold_key(skill_id))?;
     let mut slot: HoldSlot = value
         .and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default();
-    if slot.published.is_none() {
+    if slot.episode == 0 && slot.published.is_none() {
         slot.published = slot.hold.clone();
     }
     Ok(slot)

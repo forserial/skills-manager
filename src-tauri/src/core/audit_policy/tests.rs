@@ -2088,24 +2088,42 @@ fn two_attempts_that_decided_one_hold_leave_one_row_when_the_later_writes_first(
     assert_eq!(intents(&lib), 0);
 }
 
-/// Two attempts decide the same hold for a baseline not backfilled, and
-/// both find its revision gone upstream off the lock.
-fn hold_refined_twice(store: &SkillStore, id: &str) -> [UpdateSkillResult; 2] {
-    [(); 2].map(|()| {
+/// Attempts that decide the same hold for a baseline not backfilled before
+/// any logs its outcome, and find it off the lock for the reasons `found`:
+/// upstream can drop the baseline's revision between their probes, or
+/// bring it back.
+fn hold_found_as<const N: usize>(
+    store: &SkillStore,
+    id: &str,
+    found: [OverwriteReason; N],
+) -> [UpdateSkillResult; N] {
+    found.map(|reason| {
         let mut held = decided_hold(store, id, OverwriteReason::BaselineNotBackfilled);
-        held.overwrite_reason = Some(OverwriteReason::BaselineUnrecoverable);
+        held.overwrite_reason = Some(reason);
         held
     })
 }
 
-fn assert_one_unrecoverable_row(lib: &Library) {
+/// Two attempts decide the same hold for a baseline not backfilled, and
+/// both find its revision gone upstream off the lock.
+fn hold_refined_twice(store: &SkillStore, id: &str) -> [UpdateSkillResult; 2] {
+    hold_found_as(store, id, [OverwriteReason::BaselineUnrecoverable; 2])
+}
+
+/// The update rows of `lib` hold its skill for `reasons`, oldest first, and
+/// no intent is left.
+fn assert_reasons_logged(lib: &Library, reasons: &[OverwriteReason], case: &str) {
     let rows = update_rows(&lib.store);
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert!(
-        details(&rows)[0].contains("(baseline_unrecoverable)"),
-        "{rows:?}"
-    );
-    assert_eq!(intents(lib), 0);
+    assert_eq!(rows.len(), reasons.len(), "{case}: {rows:?}");
+    for (detail, reason) in details(&rows).into_iter().zip(reasons) {
+        let named = format!("({})", wire_name(reason));
+        assert!(detail.contains(&named), "{case}: {rows:?}");
+    }
+    assert_eq!(intents(lib), 0, "{case}");
+}
+
+fn assert_one_unrecoverable_row(lib: &Library) {
+    assert_reasons_logged(lib, &[OverwriteReason::BaselineUnrecoverable], "");
 }
 
 #[test]
@@ -2151,58 +2169,103 @@ fn a_hold_a_later_attempt_refined_is_not_logged_again_when_the_library_next_open
     assert_one_unrecoverable_row(&lib);
 }
 
-/// Two attempts decide the same hold for a baseline not backfilled. The
-/// first finds it so off the lock; the second, after upstream dropped the
-/// baseline's revision, finds it unrecoverable and writes its row first.
-fn hold_found_two_ways(store: &SkillStore, id: &str) -> [UpdateSkillResult; 2] {
-    let first = decided_hold(store, id, OverwriteReason::BaselineNotBackfilled);
-    let mut second = decided_hold(store, id, OverwriteReason::BaselineNotBackfilled);
-    second.overwrite_reason = Some(OverwriteReason::BaselineUnrecoverable);
-    [first, second]
-}
-
-fn assert_both_reasons_logged(lib: &Library) {
-    let rows = update_rows(&lib.store);
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert!(
-        details(&rows)[0].contains("(baseline_unrecoverable)"),
-        "{rows:?}"
-    );
-    assert!(
-        details(&rows)[1].contains("(baseline_not_backfilled)"),
-        "{rows:?}"
-    );
-    assert_eq!(intents(lib), 0);
-}
-
-#[test]
-fn two_attempts_that_find_one_hold_for_different_reasons_log_both_when_the_later_writes_first() {
+/// Both directions a hold's reason can change in between two attempts'
+/// probes: to a revision gone upstream, and back.
+const REASON_CHANGES: [[OverwriteReason; 2]; 2] = {
     use OverwriteReason::{BaselineNotBackfilled as NotBackfilled, BaselineUnrecoverable};
-    let lib = library();
-    add_git_skill(&lib.store, "a");
-    let [first, second] = hold_found_two_ways(&lib.store, "a");
+    [
+        [NotBackfilled, BaselineUnrecoverable],
+        [BaselineUnrecoverable, NotBackfilled],
+    ]
+};
 
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
-    assert_both_reasons_logged(&lib);
+/// Two attempts decide the same hold and each finds it for a reason of its
+/// own. Both are logged once, whichever writes first, and the later
+/// decision's stays the hold's: an attempt that finds it again is no news.
+#[test]
+fn two_attempts_that_find_one_hold_for_different_reasons_log_both_in_either_order() {
+    for found in REASON_CHANGES {
+        for later_writes_first in [false, true] {
+            let case = format!("{found:?}, the later writes first: {later_writes_first}");
+            let lib = library();
+            add_git_skill(&lib.store, "a");
+            let mut attempts = hold_found_as(&lib.store, "a", found);
+            if later_writes_first {
+                attempts.reverse();
+            }
 
-    // The later reason is the hold's: an attempt that finds it again is no
-    // news.
-    hold_refined(&lib.store, "a", NotBackfilled, BaselineUnrecoverable);
-    assert_both_reasons_logged(&lib);
+            for held in &attempts {
+                cmd::log_update_outcome(&lib.store, "a", "git", Ok(held), None);
+            }
+            let written = attempts.map(|held| held.overwrite_reason.unwrap());
+            assert_reasons_logged(&lib, &written, &case);
+
+            let [decided, later] = [OverwriteReason::BaselineNotBackfilled, found[1]];
+            hold_refined(&lib.store, "a", decided, later);
+            assert_reasons_logged(&lib, &written, &case);
+        }
+    }
 }
 
 #[test]
 fn an_attempt_that_found_its_hold_for_another_reason_logs_it_after_the_hold_ended() {
+    for found in REASON_CHANGES {
+        let case = format!("{found:?}");
+        let lib = library();
+        add_git_skill(&lib.store, "a");
+        let [first, second] = hold_found_as(&lib.store, "a", found);
+
+        cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+        pinning::pin(&lib.store, "a", None).unwrap();
+        cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+
+        assert_reasons_logged(&lib, &[found[1], found[0]], &case);
+    }
+}
+
+/// Three attempts decide the same hold before any logs its outcome. The
+/// newest decision's reason stays the hold's, though an older attempt that
+/// found another is logged after it.
+#[test]
+fn an_older_attempt_logged_after_a_newer_one_leaves_the_newer_reason_the_holds() {
+    use OverwriteReason::{BaselineNotBackfilled as NotBackfilled, BaselineUnrecoverable};
     let lib = library();
     add_git_skill(&lib.store, "a");
-    let [first, second] = hold_found_two_ways(&lib.store, "a");
+    let [first, second, third] = hold_found_as(
+        &lib.store,
+        "a",
+        [NotBackfilled, NotBackfilled, BaselineUnrecoverable],
+    );
 
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
-    pinning::pin(&lib.store, "a", None).unwrap();
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+    for held in [&first, &third, &second] {
+        cmd::log_update_outcome(&lib.store, "a", "git", Ok(held), None);
+    }
+    let logged = [NotBackfilled, BaselineUnrecoverable, NotBackfilled];
+    assert_reasons_logged(&lib, &logged, "logged out of order");
 
-    assert_both_reasons_logged(&lib);
+    hold_refined(&lib.store, "a", NotBackfilled, BaselineUnrecoverable);
+    assert_reasons_logged(&lib, &logged, "the newest reason again");
+}
+
+/// The app stops before it logs an attempt that began a hold. The next
+/// store to open the library writes its row, and an attempt that finds the
+/// same hold after that is no news.
+#[test]
+fn a_hold_logged_when_the_library_next_opens_is_not_logged_again_by_the_next_attempt() {
+    use OverwriteReason::BaselineNotBackfilled as NotBackfilled;
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    {
+        let app = SkillStore::new(&lib.db_path).unwrap();
+        decided_hold(&app, "a", NotBackfilled);
+        // The app stops here, before it logs the attempt's outcome.
+    }
+    drop(SkillStore::new(&lib.db_path).unwrap());
+    assert_reasons_logged(&lib, &[NotBackfilled], "recovered");
+
+    hold_refined(&lib.store, "a", NotBackfilled, NotBackfilled);
+
+    assert_reasons_logged(&lib, &[NotBackfilled], "found again");
 }
 
 #[test]
