@@ -1,5 +1,5 @@
-use super::backup_identity;
 use super::git_command::git_command;
+use super::{auto_round_state, backup_health, backup_identity};
 use crate::core::central_repo;
 use crate::core::git_credentials;
 use crate::core::skill_metadata;
@@ -590,16 +590,19 @@ pub fn clone_repo_ref_scoped(
     if let Some(subpath) = sparse_pattern(subpath) {
         match clone_repo_sparse(url, branch, &subpath, cancel, proxy_url, &on_progress) {
             Ok(dir) => return Ok(dir),
-            Err(e) if is_cancellation(&e) => return Err(e),
+            Err(e) if is_cancellation(&e) => return Err(without_credentials(e)),
             Err(e) => {
                 log::info!(
-                    "narrow clone of '{subpath}' from {url} unavailable, using a full checkout: {e}"
+                    "narrow clone of '{subpath}' from {} unavailable, using a full checkout: {}",
+                    backup_health::sanitize(url),
+                    without_credentials(e)
                 );
             }
         }
     }
 
-    clone_repo_full(url, branch, cancel, proxy_url, on_progress)
+    // sm-2eo.3: the error is stored and shown.
+    clone_repo_full(url, branch, cancel, proxy_url, on_progress).map_err(without_credentials)
 }
 
 /// Whether an error is a user cancellation rather than a fault worth retrying
@@ -1191,12 +1194,27 @@ pub fn get_head_revision(repo_dir: &Path) -> Result<String> {
     Ok(head.id().to_string())
 }
 
+/// The revision `branch` of `url` is at, or its default branch's.
+///
+/// Every remote read of a repository starts here, so it notes whether the
+/// repository answered for the automatic rounds' backoff (sm-2eo.3), and its
+/// errors name the repository without credentials, query or fragment: they
+/// end up stored and shown.
 pub fn resolve_remote_revision(
     url: &str,
     branch: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<String> {
+    read_remote_revision(url, branch, proxy_url).map_err(without_credentials)
+}
+
+fn read_remote_revision(
+    url: &str,
+    branch: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<String> {
     if let Ok(revision) = resolve_remote_revision_with_git(url, branch, proxy_url) {
+        auto_round_state::note_remote_reachable(url);
         return Ok(revision);
     }
 
@@ -1221,6 +1239,10 @@ pub fn resolve_remote_revision(
                 .collect::<Vec<_>>())
         });
     backup_identity::note_source_contact(url, &observer, refs.is_ok());
+    match &refs {
+        Ok(_) => auto_round_state::note_remote_reachable(url),
+        Err(err) => auto_round_state::note_remote_failure(url, &err.to_string()),
+    }
     let refs = refs?;
 
     for wanted in candidate_ref_names(branch) {
@@ -1230,6 +1252,19 @@ pub fn resolve_remote_revision(
     }
 
     anyhow::bail!("Unable to resolve remote revision for {}", url)
+}
+
+/// `err` with every remote URL in its message cut down to what may be kept
+/// and shown: no credentials, user, query or fragment (sm-2eo.3). An error
+/// that names none is returned as it was.
+fn without_credentials(err: anyhow::Error) -> anyhow::Error {
+    let message = format!("{err:#}");
+    let shown = backup_health::sanitize(&message);
+    if shown == message {
+        err
+    } else {
+        anyhow::anyhow!(shown)
+    }
 }
 
 /// Which `(revision, subpath)` pairs hold exactly the same directory at `head`.

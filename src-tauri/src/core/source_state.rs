@@ -45,8 +45,9 @@ pub fn is_source_state(update_status: &str) -> bool {
 }
 
 /// Whether automatic update rounds pass over `skill` without contacting its
-/// source. The other skills of a repository a round found unreachable wait
-/// out a backoff; see `auto_round_state` (sm-2eo.3).
+/// source. A repository that cannot be reached is still asked again on its
+/// backoff schedule, by a round itself when all its skills are passed over,
+/// without changing them; see `auto_round_state` (sm-2eo.3).
 pub fn skipped_by_rounds(skill: &SkillRecord) -> bool {
     is_source_state(&skill.update_status)
 }
@@ -114,6 +115,29 @@ const UNREACHABLE_MARKERS: &[&str] = &[
     "returned error: 404",
 ];
 
+/// Phrases git, curl and libgit2 (including its WinHTTP transport) use when
+/// the host answered with a server error: it is down or overloaded for every
+/// repository it serves.
+const OUTAGE_MARKERS: &[&str] = &[
+    "status code: 500",
+    "status code: 502",
+    "status code: 503",
+    "status code: 504",
+    "returned error: 500",
+    "returned error: 502",
+    "returned error: 503",
+    "returned error: 504",
+];
+
+/// Whether a failed remote read means the repository's host is failing
+/// (sm-2eo.3). Unlike [`is_unreachable`], it leaves the skill's own status
+/// alone: an outage ends by itself, so it is no state for an owner to end.
+/// It still counts against the repository in the automatic rounds' backoff.
+pub fn is_service_outage(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    OUTAGE_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 /// Whether a failed `ls-remote` or clone means the repository could not be
 /// contacted, rather than that it answered and the request itself failed (a
 /// missing branch, an unsupported URL, a local disk error).
@@ -130,9 +154,10 @@ pub fn is_unreachable(message: &str) -> bool {
 
 /// Drop the held merge of a skill whose source is gone as part of `record`,
 /// the write that records it: the merge can never finish against that source
-/// (owner's decision, detail 3). The library copy, local edits included, and
-/// the baseline stay. Call with the repo lock held. A record that names
-/// another skill, or cannot be read, is refused and kept.
+/// (owner's decision, detail 3), and so does an automatic round's hold. The
+/// library copy, local edits included, and the baseline stay. Call with the
+/// repo lock held. A record that names another skill, or cannot be read, is
+/// refused and kept.
 ///
 /// The merge moves to a fixed name beside it first, so nothing takes it for
 /// held while `record` runs, and is deleted once `record` is saved. A failed
@@ -167,6 +192,8 @@ pub(crate) fn drop_held_merge_unlocked(
         }
         return Err(err);
     }
+    // No update of the skill can be held against a source that is gone.
+    super::auto_round_state::forget_hold_unlocked(&skill.id); // sm-2eo.3
     if !moved {
         return Ok(());
     }

@@ -17,6 +17,9 @@
 //!   default 60). That memory is per process: `checked_at` is deliberately not
 //!   written on a check that changes nothing (no backup commit per check), so
 //!   the file can't carry it.
+//! - Unforced checks also leave alone a watch whose repository the automatic
+//!   rounds are backing off from (sm-2eo.3), so a round asks a failing
+//!   repository once, however many skills and watches share it.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,9 +29,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::{any_moved, apply_unlocked, list, resolve, Resolved, WatchedUpstream};
-use crate::core::central_repo;
 use crate::core::repo_lock::RepoLock;
 use crate::core::skill_store::SkillStore;
+use crate::core::{auto_round_state, central_repo};
 
 /// Upper bound on concurrent remote lookups, as for the skill checks.
 const MAX_CONCURRENCY: usize = 8;
@@ -71,7 +74,9 @@ pub fn check_library(store: &SkillStore, force: bool, proxy_url: Option<&str>) -
         }
     };
     let skip_within = (!force).then(|| ttl(store));
-    let summary = check_skills_with(&ids, skip_within, |w| resolve(w, proxy_url));
+    let askable =
+        |watch: &WatchedUpstream| force || !auto_round_state::backing_off_url(&watch.git_url);
+    let summary = check_watches_with(&ids, skip_within, askable, |w| resolve(w, proxy_url));
     if summary.watches_checked > 0 || !summary.failed_skills.is_empty() {
         log::info!(
             "watched upstreams: checked {} watch(es) of {} skill(s); moved: {}; unreachable: {}; failed: {}",
@@ -124,14 +129,28 @@ pub(crate) fn check_skills_with<F>(
 where
     F: Fn(&WatchedUpstream) -> Resolved + Sync,
 {
+    check_watches_with(skill_ids, skip_within, |_| true, resolver)
+}
+
+/// [`check_skills_with`], resolving only the watches `askable` lets it.
+fn check_watches_with<A, F>(
+    skill_ids: &[String],
+    skip_within: Option<Duration>,
+    askable: A,
+    resolver: F,
+) -> BatchSummary
+where
+    A: Fn(&WatchedUpstream) -> bool,
+    F: Fn(&WatchedUpstream) -> Resolved + Sync,
+{
     let mut summary = BatchSummary::default();
 
     // Which watches to resolve, as (index into `skills`, watch).
     let mut skills: Vec<&String> = Vec::new();
     let mut jobs: Vec<(usize, WatchedUpstream)> = Vec::new();
     for skill_id in skill_ids {
-        let watches = match list(skill_id) {
-            Ok(watches) => watches,
+        let watches: Vec<WatchedUpstream> = match list(skill_id) {
+            Ok(watches) => watches.into_iter().filter(|watch| askable(watch)).collect(),
             Err(err) => {
                 log::warn!(
                     "watched upstreams: could not read {skill_id}'s: {}",
