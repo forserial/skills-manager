@@ -2890,6 +2890,7 @@ fn apply_git_skill_update(
                 store
                     .update_skill_check_state(&skill.id, Some(remote_revision), "update_available", None)
                     .map_err(AppError::db)?;
+                crate::core::auto_round_state::remember_manual_merge_hold_unlocked(skill, &prepared.report.target_revision); // sm-2eo.7
                 return Ok(UpdateOutcome::MergeHeld);
             }
         }

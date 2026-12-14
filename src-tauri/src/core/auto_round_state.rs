@@ -363,6 +363,28 @@ pub(crate) fn remember_manual_hold_unlocked(
     remote_revision: &str,
     pending_removals: &[PendingRemoval],
 ) {
+    let outcome = if pending_removals.is_empty() {
+        UpdateOutcome::HeldOverwrites
+    } else {
+        UpdateOutcome::HeldRemovals
+    };
+    remember_manual_outcome_unlocked(skill, remote_revision, outcome);
+}
+
+/// [`remember_manual_hold_unlocked`] for a manual update that merged local
+/// changes onto `target_revision` and held over conflicts: rounds never
+/// stage their own update over the merge that waits for the owner. Ending
+/// the merge forgets it as any owner's act does: resolving it and taking
+/// the update, dropping it with a source found gone, or aborting it.
+pub(crate) fn remember_manual_merge_hold_unlocked(skill: &SkillRecord, target_revision: &str) {
+    remember_manual_outcome_unlocked(skill, target_revision, UpdateOutcome::HeldMergeConflict);
+}
+
+fn remember_manual_outcome_unlocked(
+    skill: &SkillRecord,
+    remote_revision: &str,
+    outcome: UpdateOutcome,
+) {
     if AUTOMATIC_ATTEMPT.with(|attempt| attempt.borrow().is_some())
         || pinning::holds_for(&skill.id, &skill.source_type)
     {
@@ -375,11 +397,6 @@ pub(crate) fn remember_manual_hold_unlocked(
     }
     let Some(source_key) = source_key(skill) else {
         return;
-    };
-    let outcome = if pending_removals.is_empty() {
-        UpdateOutcome::HeldOverwrites
-    } else {
-        UpdateOutcome::HeldRemovals
     };
     let hold = AutoHold {
         manual: true,

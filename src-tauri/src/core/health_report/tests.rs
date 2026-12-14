@@ -1038,3 +1038,84 @@ fn held_update_probe() {
         1
     );
 }
+
+/// A named update that merges a local edit and holds over the conflict is
+/// a hold the rounds pass over too, from the first round on: they never
+/// stage their own update over the merge that waits for the owner. Aborting
+/// the merge ends that hold, and the next round tries the update again.
+#[test]
+fn a_named_update_held_over_a_merge_conflict_is_passed_over_by_the_rounds() {
+    run_probe("held_merge_probe");
+}
+
+#[test]
+#[ignore = "run by a_named_update_held_over_a_merge_conflict_is_passed_over_by_the_rounds in a child process"]
+fn held_merge_probe() {
+    let Some(root) = std::env::var_os(PROBE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let lib = library();
+    let store = &lib.store;
+    let up = root.join("up");
+    write(&up, ".gitattributes", "* -text\n");
+    write(&up, "skills/a/SKILL.md", "---\nname: a\n---\nv1\n");
+    git(&up, &["init", "-q", "-b", "main"]);
+    git(&up, &["config", "uploadpack.allowFilter", "true"]);
+    let first = commit(&up, "skills/a/notes.md", "one\ntwo\nthree\n");
+    let url = format!("{FAKE_HOST}up");
+    let a = install(store, &url, "skills/a", &first);
+    let library_copy = PathBuf::from(stored(store, &a).central_path);
+    write(&library_copy, "notes.md", "one\nMINE\nthree\n");
+    store.set_setting("auto_update_apply", "on").unwrap();
+    let second = commit(&up, "skills/a/notes.md", "one\nTHEIRS\nthree\n");
+
+    let result =
+        cmd::update_git_skill_with(store, &a, None, None, None, MergeMode::WhenLocallyChanged)
+            .unwrap();
+    assert_eq!(
+        UpdateOutcome::from_git_update(&result),
+        UpdateOutcome::HeldMergeConflict
+    );
+    let held_merge = || skill_update_merge::pending::load(&a).unwrap();
+    assert_eq!(held_merge().unwrap().target_revision, second);
+
+    let round = run_round_blocking(store).unwrap();
+    assert_eq!(
+        (round.held_back, round.skipped_held, round.updated),
+        (0, 1, 0),
+        "{round:?}"
+    );
+    assert_eq!(held_merge().unwrap().target_revision, second);
+    assert_eq!(
+        fs::read_to_string(library_copy.join("notes.md")).unwrap(),
+        "one\nMINE\nthree\n"
+    );
+    let remembered = auto_round_state::auto_hold(&a).unwrap();
+    assert!(remembered.manual);
+    assert_eq!(
+        (remembered.outcome, remembered.remote_revision.as_str()),
+        (UpdateOutcome::HeldMergeConflict, second.as_str())
+    );
+    let (report, _, exit_code) = health(store, false);
+    assert_eq!(exit_code, 3);
+    assert_eq!(
+        report.updates.groups[0].cause,
+        SkillState::HeldMergeConflict
+    );
+
+    let aborted = crate::commands::skill_update_merge::abort_merge(store, &stored(store, &a));
+    assert!(aborted.unwrap().aborted);
+    assert_eq!(auto_round_state::auto_hold(&a), None);
+    let (report, _, _) = health(store, false);
+    assert!(
+        report
+            .updates
+            .groups
+            .iter()
+            .all(|group| group.cause != SkillState::HeldMergeConflict),
+        "{:?}",
+        report.updates.groups
+    );
+    let round = run_round_blocking(store).unwrap();
+    assert_eq!((round.held_back, round.skipped_held), (1, 0), "{round:?}");
+}

@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use tauri::State;
 
-use crate::core::audit_policy;
 use crate::core::error::AppError;
 use crate::core::file_manager;
+use crate::core::repo_lock::RepoLock;
 use crate::core::skill_store::{SkillRecord, SkillStore};
 use crate::core::skill_update_merge::{self as merge, AbortReport, MergeStatus, Take};
+use crate::core::{audit_policy, auto_round_state};
 
 fn skill_by_id(store: &SkillStore, skill_id: &str) -> Result<SkillRecord, AppError> {
     store
@@ -71,11 +72,14 @@ pub async fn abort_skill_merge(
 
 /// Drop `skill`'s pending merge, for the app and `skills merge abort`. The
 /// hold the audit log had for it is over with it, so the next held merge is
-/// news even when it is the same (sm-2eo.2).
+/// news even when it is the same (sm-2eo.2). So is the hold rounds pass over
+/// it by: the next round tries the update again (sm-2eo.7).
 pub fn abort_merge(store: &SkillStore, skill: &SkillRecord) -> Result<AbortReport, AppError> {
+    let _lock = RepoLock::acquire_foreground("abort held merge").map_err(AppError::io)?;
     let report = merge::abort(skill).map_err(AppError::internal)?;
     if report.aborted {
         audit_policy::end_hold(store, &skill.id);
+        auto_round_state::forget_hold_unlocked(&skill.id);
     }
     Ok(report)
 }
