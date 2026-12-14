@@ -667,6 +667,189 @@ fn unavailable_refresh_after_a_branch_push_discards_the_superseded_count() {
     });
 }
 
+fn all_settings(store: &SkillStore) -> Vec<(String, String)> {
+    let conn = store.conn.lock().unwrap();
+    let mut query = conn
+        .prepare("SELECT key, value FROM settings ORDER BY key")
+        .unwrap();
+    let rows = query
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+#[test]
+fn system_git_branch_push_under_a_config_lock_reports_the_delivered_count() {
+    verify_push_under_config_lock(|dir, _url| git_backup::push(dir));
+}
+
+#[test]
+fn libgit2_branch_push_under_a_config_lock_reports_the_delivered_count() {
+    verify_push_under_config_lock(|dir, url| {
+        super::record_push(dir, git_backup::push_via_git2(dir, "main", url))
+    });
+}
+
+// Another Git process holds `.git/config.lock` while the branch is delivered,
+// so the evidence the push supersedes cannot be rewritten in the file.
+fn verify_push_under_config_lock(push: impl Fn(&Path, &str) -> anyhow::Result<()>) {
+    with_library(|dir, remote, store| {
+        let url = reqwest::Url::from_file_path(remote).unwrap();
+        git_backup::set_remote(dir, url.as_str()).unwrap();
+        git(
+            dir,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "delivered under a config lock",
+            ],
+        );
+        assert_eq!(status(dir)["commits_waiting"], 1);
+
+        let lock = dir.join(".git/config.lock");
+        fs::write(&lock, "").unwrap();
+        let config = fs::read(dir.join(".git/config")).unwrap();
+        push(dir, url.as_str()).unwrap();
+        assert_eq!(
+            git(remote, &["rev-parse", "HEAD"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(fs::read(dir.join(".git/config")).unwrap(), config);
+
+        let settings = all_settings(store);
+        let delivered = status(dir);
+        assert_eq!(delivered["upstream_health"], "healthy");
+        assert_eq!(delivered["commits_waiting"], 0);
+        assert!(backup_status::render(dir, false)
+            .unwrap()
+            .contains("Commits waiting: 0"));
+        assert_eq!(
+            git_backup::get_status(dir).unwrap().commits_waiting,
+            Some(0)
+        );
+        assert_eq!(
+            all_settings(store),
+            settings,
+            "status polling wrote settings"
+        );
+        assert_eq!(fs::read(dir.join(".git/config")).unwrap(), config);
+
+        // A fetch while the lock is still held observes the same delivery.
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_ne!(fs::read(dir.join(".git/config")).unwrap(), config);
+        assert_eq!(status(dir)["commits_waiting"], 0);
+        git(dir, &["commit", "--allow-empty", "-m", "after the lock"]);
+        assert_eq!(status(dir)["commits_waiting"], 1);
+    });
+}
+
+#[test]
+fn config_lock_and_unreadable_destination_after_a_branch_push_leave_the_count_unknown() {
+    with_library(|dir, remote, _store| {
+        git(
+            dir,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "transfer under a config lock",
+            ],
+        );
+        assert_eq!(status(dir)["commits_waiting"], 1);
+        // The push has connected when Git runs pre-push. Make later reads of
+        // the file remote fail, then hold the config lock as another writer.
+        let hook = dir.join(".git/hooks/pre-push");
+        fs::write(
+            &hook,
+            "#!/bin/sh\ngit config --local protocol.file.allow never\n: > \"$(git rev-parse --git-dir)/config.lock\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_backup::push(dir).unwrap();
+        let lock = dir.join(".git/config.lock");
+        assert!(lock.exists());
+        assert_eq!(
+            git(remote, &["rev-parse", "HEAD"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        let pending = status(dir);
+        assert_eq!(pending["upstream_health"], "healthy");
+        assert_eq!(pending["commits_waiting"], Value::Null);
+        assert!(backup_status::render(dir, false)
+            .unwrap()
+            .contains("Commits waiting: unknown"));
+        assert_eq!(git_backup::get_status(dir).unwrap().commits_waiting, None);
+
+        fs::remove_file(&lock).unwrap();
+        fs::remove_file(&hook).unwrap();
+        git(dir, &["config", "--unset", "protocol.file.allow"]);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+    });
+}
+
+#[test]
+fn first_push_to_an_empty_remote_under_a_config_lock_counts_its_delivery() {
+    with_library(|dir, _old, _store| {
+        let replacement = dir.parent().unwrap().join("empty.git");
+        let url = replacement.to_str().unwrap();
+        git(dir, &["init", "--bare", "--initial-branch=main", url]);
+        git_backup::set_remote(dir, url).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
+
+        let lock = dir.join(".git/config.lock");
+        fs::write(&lock, "").unwrap();
+        git_backup::push(dir).unwrap();
+        assert_eq!(
+            git(&replacement, &["rev-parse", "main"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(status(dir)["commits_waiting"], 0);
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+    });
+}
+
+#[test]
+fn destination_reset_after_a_locked_delivery_counts_from_the_reset_tip() {
+    with_library(|dir, remote, _store| {
+        let first = git(dir, &["rev-parse", "HEAD"]);
+        git(
+            dir,
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "delivered, then reset away",
+            ],
+        );
+        let lock = dir.join(".git/config.lock");
+        fs::write(&lock, "").unwrap();
+        git_backup::push(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+
+        // Another machine resets the destination to the tip the file still holds.
+        git(remote, &["update-ref", "refs/heads/main", &first]);
+        // A fetch outside the app moves the tracking ref past the pending tip.
+        git(dir, &["fetch", "origin"]);
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
+    });
+}
+
 #[test]
 fn branch_success_does_not_clear_rejected_snapshot_on_a_separate_push_url() {
     with_library(|dir, fetch_remote, _store| {
