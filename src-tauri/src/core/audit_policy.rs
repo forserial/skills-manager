@@ -37,7 +37,9 @@
 //! Off the lock, an attempt can find a better reason for its hold than the
 //! one it decided on. Each stay of a skill in one hold is an episode, which
 //! keeps what its rows say: an attempt that met the episode writes a row of
-//! its own only when its final word changes that ([`publish`]).
+//! its own only when its final word changes that ([`publish`]). Written
+//! before the row of the attempt that began the episode, it takes that
+//! row's place.
 //!
 //! A pull ends the holds of the skills whose library folders it changed,
 //! on every route that pulls ([`HeldBeforePull`]).
@@ -109,13 +111,16 @@ struct HoldSlot {
     published: Option<String>,
     /// The epoch of the decision whose row set `published`.
     published_epoch: u64,
+    /// The intent of the attempt that began the episode, until a row of the
+    /// episode is written.
+    opened_by: Option<String>,
 }
 
 impl HoldSlot {
     /// The slot once a decision or owner action at `epoch` leaves its skill
     /// in `hold` (`None`: in none). The hold it is in already stays the same
     /// episode; any other begins one, whose rows hold the skill as `hold`
-    /// until an attempt says otherwise.
+    /// until an attempt says otherwise, and which no intent opened yet.
     fn moved_on(&self, hold: Option<String>, epoch: u64) -> Self {
         match hold {
             Some(identity) if self.hold.as_ref() == Some(&identity) => Self {
@@ -128,6 +133,7 @@ impl HoldSlot {
                 episode: epoch,
                 published: Some(identity),
                 published_epoch: epoch,
+                opened_by: None,
             },
             None => Self {
                 epoch,
@@ -242,18 +248,24 @@ pub fn reserve(
         _ => None,
     });
     let met_again = identity.is_some() && slot.hold == identity;
-    let moved = slot.moved_on(identity, epoch);
-    set_hold_slot(&tx, skill_id, &moved)?;
+    let mut moved = slot.moved_on(identity, epoch);
     let reserved = match (row, owner) {
         (Some(_), _) if met_again => Reserved::Confirming {
             episode: moved.episode,
         },
-        (Some(row), Some(owner)) => Reserved::Intent {
-            key: audit_log::insert_intent(&tx, &owner, row, applied)?,
-            episode: moved.episode,
-        },
+        (Some(row), Some(owner)) => {
+            let key = audit_log::insert_intent(&tx, &owner, row, applied)?;
+            if moved.hold.is_some() {
+                moved.opened_by = Some(key.clone());
+            }
+            Reserved::Intent {
+                key,
+                episode: moved.episode,
+            }
+        }
         _ => Reserved::NoRow,
     };
+    set_hold_slot(&tx, skill_id, &moved)?;
     tx.commit()?;
     Ok(DecidedAt {
         epoch,
@@ -264,10 +276,11 @@ pub fn reserve(
 
 /// Write the final row of an attempt that reserved its row when it decided
 /// ([`reserve`]): `row`, refined off the lock since, or the reserved one
-/// itself when its last word is no row, in the place of the intent it kept.
-/// An attempt that met the hold episode its skill was in kept none: its row
-/// is written only if the episode is still the skill's and the row changes
-/// what the episode's rows say. An attempt that reserved no row writes none.
+/// itself when its last word is no row, in the place of the intent it kept,
+/// unless a later attempt's row took that place. An attempt that met the
+/// hold episode its skill was in kept none: its row is written only if the
+/// episode is still the skill's and the row changes what the episode's rows
+/// say. An attempt that reserved no row writes none.
 /// Best effort: a row kept as an intent and not written now is written once
 /// this store is closed.
 pub fn publish(store: &SkillStore, decided: &DecidedAt, row: Option<AuditDraft>) {
@@ -557,9 +570,11 @@ fn settle(
 /// whether it is news. The row of the attempt that `began` the episode is,
 /// in its intent's place. A later attempt's is only while the episode is
 /// its skill's and if it holds the skill as another identity than the
-/// episode's rows do: a reason refined since. Either is what the episode's
-/// rows say from then on, unless a newer decision's row said something
-/// already.
+/// episode's rows do: a reason refined since. Written first, it takes the
+/// place of the intent that began the episode, which then writes no row:
+/// the episode's rows say what this one does already, from a newer
+/// decision. Either is what the episode's rows say from then on, unless a
+/// newer decision's row said something already.
 fn settle_episode_row(
     conn: &Connection,
     skill_id: &str,
@@ -570,11 +585,21 @@ fn settle_episode_row(
     let in_episode = slot.in_episode(row.episode);
     let changes = slot.published.as_deref() != Some(row.identity.as_str());
     let news = began || (in_episode && changes);
-    if news && in_episode && row.epoch >= slot.published_epoch {
+    if !(news && in_episode) {
+        return Ok(news);
+    }
+    // The episode's first row is written now: a later attempt's takes the
+    // place of the intent that began it.
+    if let Some(opened_by) = slot.opened_by.take() {
+        if !began {
+            audit_log::delete_intent(conn, &opened_by)?;
+        }
+    }
+    if row.epoch >= slot.published_epoch {
         slot.published = Some(row.identity.clone());
         slot.published_epoch = row.epoch;
-        set_hold_slot(conn, skill_id, &slot)?;
     }
+    set_hold_slot(conn, skill_id, &slot)?;
     Ok(news)
 }
 

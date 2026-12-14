@@ -854,7 +854,10 @@ fn intent_value(intent: &Intent) -> rusqlite::Result<String> {
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
 }
 
-fn delete_intent(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+/// Take out the intent `key`, if it is still there, inside `conn`'s open
+/// transaction. Its row is not written: the caller writes it or one that
+/// takes its place.
+pub(crate) fn delete_intent(conn: &Connection, key: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
     Ok(())
 }
@@ -950,7 +953,8 @@ fn is_owner_id(owner: &str) -> bool {
         && owner
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && uuid::Uuid::try_parse(owner).is_ok_and(|id| id.get_version_num() == 7)
+        && uuid::Uuid::try_parse(owner)
+            .is_ok_and(|id| id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122)
 }
 
 /// Whether the store that claimed `owner` is closed: its file is gone, or

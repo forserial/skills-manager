@@ -2088,6 +2088,69 @@ fn two_attempts_that_decided_one_hold_leave_one_row_when_the_later_writes_first(
     assert_eq!(intents(&lib), 0);
 }
 
+/// Two attempts decide the same hold for a baseline not backfilled, and
+/// both find its revision gone upstream off the lock.
+fn hold_refined_twice(store: &SkillStore, id: &str) -> [UpdateSkillResult; 2] {
+    [(); 2].map(|()| {
+        let mut held = decided_hold(store, id, OverwriteReason::BaselineNotBackfilled);
+        held.overwrite_reason = Some(OverwriteReason::BaselineUnrecoverable);
+        held
+    })
+}
+
+fn assert_one_unrecoverable_row(lib: &Library) {
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        details(&rows)[0].contains("(baseline_unrecoverable)"),
+        "{rows:?}"
+    );
+    assert_eq!(intents(lib), 0);
+}
+
+#[test]
+fn two_attempts_that_refine_one_hold_alike_leave_one_row_when_the_later_writes_first() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let [first, second] = hold_refined_twice(&lib.store, "a");
+
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+
+    assert_one_unrecoverable_row(&lib);
+}
+
+#[test]
+fn an_attempt_that_refines_its_hold_as_a_later_one_wrote_leaves_no_row_after_the_hold_ended() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let [first, second] = hold_refined_twice(&lib.store, "a");
+
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+    pinning::pin(&lib.store, "a", None).unwrap();
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+
+    assert_one_unrecoverable_row(&lib);
+}
+
+#[test]
+fn a_hold_a_later_attempt_refined_is_not_logged_again_when_the_library_next_opens() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    {
+        let app = SkillStore::new(&lib.db_path).unwrap();
+        decided_hold(&app, "a", OverwriteReason::BaselineNotBackfilled);
+        let mut second = decided_hold(&lib.store, "a", OverwriteReason::BaselineNotBackfilled);
+        second.overwrite_reason = Some(OverwriteReason::BaselineUnrecoverable);
+        cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+        // The app stops here, before it logs the first attempt's outcome.
+    }
+
+    drop(SkillStore::new(&lib.db_path).unwrap());
+
+    assert_one_unrecoverable_row(&lib);
+}
+
 #[test]
 fn a_windows_path_in_a_detail_is_kept_whole_in_the_log_and_the_journal() {
     let lib = library();
@@ -2112,6 +2175,8 @@ fn opening_the_library_removes_a_stale_claim_and_leaves_names_a_claim_is_never_m
     let not_claims = [
         "cafe".to_string(),
         uuid::Uuid::new_v4().simple().to_string(),
+        // Version 7, but not of the variant a UUIDv7 is made with.
+        "00000000000070000000000000000000".to_string(),
     ];
     for name in &not_claims {
         leave_claim_behind(&lib, name);
