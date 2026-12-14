@@ -51,7 +51,7 @@ use super::skill_store::{SkillRecord, SkillStore};
 use super::skill_update_merge::pending::PendingMerge;
 use super::source_state;
 use super::update_outcome::UpdateOutcome;
-use super::{audit_policy, backup_health, central_repo, git_backup, pinning, skill_update_merge};
+use super::{audit_policy, central_repo, git_backup, pinning, skill_update_merge};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthReport {

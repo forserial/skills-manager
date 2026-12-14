@@ -15,7 +15,7 @@ use crate::core::baseline::{self, OverwriteReason, PendingOverwrite};
 use crate::core::health_report;
 use crate::core::skill_auto_updater::run_round_blocking;
 use crate::core::skill_update_merge::MergeMode;
-use crate::core::{app_state, git_credentials, git_fetcher, installer};
+use crate::core::{app_state, backup_health, git_credentials, git_fetcher, installer};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write as _};

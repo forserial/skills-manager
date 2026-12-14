@@ -114,9 +114,8 @@ pub(crate) fn note_source_reached(url: &str) {
     }
 }
 
-/// Note a successful contact with the backup remote at `url` from the library
-/// whose skills folder is `skills_dir`. A folder that is no library's (a
-/// repository on its own) has nowhere to keep it.
+/// A contact with the backup remote that ends now.
+#[cfg(test)]
 pub(crate) fn note_backup_success(
     skills_dir: &Path,
     url: &str,
@@ -125,7 +124,9 @@ pub(crate) fn note_backup_success(
     note_backup_success_at(skills_dir, url, credential_source, Utc::now());
 }
 
-/// [`note_backup_success`] for a contact that ended `at`.
+/// Note a successful contact with the backup remote at `url`, which ended
+/// `at`, from the library whose skills folder is `skills_dir`. A folder that
+/// is no library's (a repository on its own) has nowhere to keep it.
 pub(crate) fn note_backup_success_at(
     skills_dir: &Path,
     url: &str,
