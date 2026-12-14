@@ -801,8 +801,12 @@ fn audited_once_probe() {
     );
     assert_eq!(update_audit(&repo.store, &edited), [hold.as_str()]);
     assert_eq!(update_audit(&repo.store, &plain), ["git; applied"]);
+    // Met again, or skipped as a hold already known (sm-2eo.3): no row
+    // either way.
     let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
-    assert_eq!((round.updated, round.held_back), (0, 1));
+    assert_eq!(round.updated, 0);
+    assert!(round.held_back <= 1);
+    assert_eq!(update_audit(&repo.store, &edited), [hold.as_str()]);
 
     // A batch: one row for the applied update, none for the same hold.
     plain_up.commit(&[("notes.md", b"v3\n")], &[]);

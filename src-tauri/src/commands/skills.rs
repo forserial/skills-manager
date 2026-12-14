@@ -8,7 +8,7 @@ use tauri::State;
 use walkdir::WalkDir;
 
 use crate::core::{
-    audit_log::AuditDraft,
+    audit_log::{AuditDraft, DecidedAt},
     audit_policy,
     central_repo,
     error::AppError,
@@ -69,21 +69,26 @@ pub struct AttemptedSource {
     pub source_subpath: Option<String>,
     /// The full remote revision; `None` for a local source.
     pub revision: Option<String>,
+    /// When the attempt decided, taken under the repo lock, so its audit
+    /// entry written afterwards cannot undo a newer one.
+    pub decided: Option<DecidedAt>,
 }
 
 impl AttemptedSource {
-    fn of(binding: &Binding, revision: Option<&str>) -> Self {
+    fn of(binding: &Binding, revision: Option<&str>, decided: Option<DecidedAt>) -> Self {
         Self {
             source_ref: binding.source_ref.clone(),
             source_branch: binding.source_branch.clone(),
             source_subpath: binding.source_subpath.clone(),
             revision: revision.map(str::to_string),
+            decided,
         }
     }
 
-    fn local(source_path: &str) -> Self {
+    fn local(source_path: &str, decided: Option<DecidedAt>) -> Self {
         Self {
             source_ref: Some(source_path.to_string()),
+            decided,
             ..Self::default()
         }
     }
@@ -930,12 +935,10 @@ pub fn delete_managed_skills_by_ids(
             crate::core::fork_files::remove_all_for_unlocked(skill_id)?;
             crate::core::baseline::forget_base_content(skill_id);
             crate::core::skill_update_merge::cleanup::forget(skill_id);
-            // A skill installed again under this id starts afresh (sm-2eo.2).
             store.log_audit(
                 AuditDraft::new("remove")
                     .skill(skill_id.clone(), skill.name.clone())
-                    .ok()
-                    .ends_hold(),
+                    .ok(),
             );
             deleted += 1;
         }
@@ -971,14 +974,18 @@ fn log_install_outcome(
 /// Record what an update attempt of `skill_id` did, as
 /// [`audit_policy::update_entry`] decides (sm-2eo.2). Every update goes
 /// through [`update_git_skill_with`], which calls this once per attempt.
+/// `started` is when the attempt started: an attempt that failed reports
+/// that, and one with an outcome when it decided it, under the repo lock.
 pub(crate) fn log_update_outcome(
     store: &SkillStore,
     skill_id: &str,
     source_label: &str,
     outcome: Result<&UpdateSkillResult, &AppError>,
+    started: Option<&DecidedAt>,
 ) {
+    let decided = outcome.ok().and_then(|result| result.attempted.decided.as_ref());
     let entry = outcome.map(|result| audit_policy::update_entry(source_label, result));
-    log_attempt(store, skill_id, entry);
+    log_attempt(store, skill_id, entry, decided.or(started));
 }
 
 /// [`log_update_outcome`] for a local skill's re-import, called once per
@@ -987,20 +994,28 @@ pub(crate) fn log_reimport_outcome(
     store: &SkillStore,
     skill_id: &str,
     outcome: Result<&ReimportSkillResult, &AppError>,
+    started: Option<&DecidedAt>,
 ) {
-    log_attempt(store, skill_id, outcome.map(audit_policy::reimport_entry));
+    let decided = outcome.ok().and_then(|result| result.attempted.decided.as_ref());
+    let entry = outcome.map(audit_policy::reimport_entry);
+    log_attempt(store, skill_id, entry, decided.or(started));
 }
 
-/// Write the row an update attempt deserves. One that changed and held
-/// nothing writes none, but its skill's hold is over. A pin's refusal is not
-/// a failure: the update was skipped, as the owner asked (sm-69q.5), and
-/// pinning already ended any hold.
-fn log_attempt(store: &SkillStore, skill_id: &str, entry: Result<Option<AuditDraft>, &AppError>) {
+/// Write the row an update attempt that decided at `decided` deserves. One
+/// that changed and held nothing writes none, but its skill's hold is over.
+/// A pin's refusal is not a failure: the update was skipped, as the owner
+/// asked (sm-69q.5), and pinning already ended any hold.
+fn log_attempt(
+    store: &SkillStore,
+    skill_id: &str,
+    entry: Result<Option<AuditDraft>, &AppError>,
+    decided: Option<&DecidedAt>,
+) {
     match entry {
-        Ok(Some(draft)) => store.log_audit(draft),
-        Ok(None) => audit_policy::end_hold(store, skill_id),
+        Ok(Some(draft)) => store.log_audit(draft.decided_at(decided.cloned())),
+        Ok(None) => audit_policy::end_hold_as_decided(store, skill_id, decided),
         Err(e) if e.kind == crate::core::error::ErrorKind::SkillPinned => {}
-        Err(e) => store.log_audit(failed_update_entry(store, skill_id, e)),
+        Err(e) => store.log_audit(failed_update_entry(store, skill_id, e).decided_at(decided.cloned())),
     }
 }
 
@@ -2139,7 +2154,7 @@ fn relink_local_skill_internal(
             content_changed: pending_removals.is_empty(),
             pending_removals,
             removal_approval,
-            attempted: AttemptedSource::local(source_path),
+            attempted: AttemptedSource::local(source_path, None),
         }),
         Err(e) => {
             let _ = store.update_skill_check_state(skill_id, None, "error", Some(&e.message));
@@ -2318,11 +2333,14 @@ pub fn update_git_skill_with(
     approved_removals: Option<&str>,
     merge: crate::core::skill_update_merge::MergeMode,
 ) -> Result<UpdateSkillResult, AppError> {
-    let outcome = attempt_git_update(store, skill_id, proxy_url, cancel, approved_removals, merge);
-    log_update_outcome(store, skill_id, "git", outcome.as_ref());
+    let mut started = None;
+    let outcome = attempt_git_update(store, skill_id, proxy_url, cancel, approved_removals, merge, &mut started);
+    log_update_outcome(store, skill_id, "git", outcome.as_ref(), started.as_ref());
     outcome
 }
 
+/// The update behind [`update_git_skill_with`]; `started` is set when it
+/// starts, for the audit entry of an attempt that fails.
 fn attempt_git_update(
     store: &SkillStore,
     skill_id: &str,
@@ -2330,6 +2348,7 @@ fn attempt_git_update(
     cancel: Option<&Arc<AtomicBool>>,
     approved_removals: Option<&str>,
     merge: crate::core::skill_update_merge::MergeMode,
+    started: &mut Option<DecidedAt>,
 ) -> Result<UpdateSkillResult, AppError> {
     // Taken under the lock, before the network: whoever saves anything for
     // the skill while its source is read owns it from then on.
@@ -2340,6 +2359,7 @@ fn attempt_git_update(
             .map_err(AppError::db)?
             .ok_or_else(|| AppError::not_found("Skill not found"))?;
         let binding = Binding::of(store, &skill)?;
+        *started = audit_policy::decide(store, skill_id);
         (skill, binding)
     };
 
@@ -2504,7 +2524,7 @@ fn repository_read_failed(
         }
         return Err(err);
     }
-    {
+    let decided = {
         let _lock = RepoLock::acquire_foreground("record unreachable source").map_err(AppError::db)?;
         if binding.bound_row(store, &skill.id)?.is_none() {
             return Err(binding_changed(skill));
@@ -2518,7 +2538,8 @@ fn repository_read_failed(
                 Some(&err.message),
             )
             .map_err(AppError::db)?;
-    }
+        audit_policy::decide(store, &skill.id)
+    };
     Ok(UpdateSkillResult {
         skill: managed_skill_by_id(store, &skill.id)?,
         content_changed: false,
@@ -2527,7 +2548,7 @@ fn repository_read_failed(
         pending_overwrites: Vec::new(),
         overwrite_reason: None,
         merge: None,
-        attempted: AttemptedSource::of(binding, remote_revision),
+        attempted: AttemptedSource::of(binding, remote_revision, decided),
     })
 }
 
@@ -2641,6 +2662,8 @@ fn apply_git_skill_update(
     let mut held_lock: Option<RepoLock> = None;
     // What the skill is bound to once this attempt counted its answer.
     let mut answered: Option<Binding> = None;
+    // When it decided, for its audit entry (sm-2eo.2).
+    let mut decided = None;
     let update_result = (|| -> Result<UpdateOutcome, AppError> {
         git_fetcher::checkout_revision(temp_dir, remote_revision).map_err(AppError::git)?;
         let skill_dir = match resolve_skill_dir(
@@ -2657,6 +2680,7 @@ fn apply_git_skill_update(
                     return Ok(UpdateOutcome::Superseded(binding_changed(skill)));
                 }
                 answered = Some(binding.answered(store, skill_id)?);
+                decided = audit_policy::decide(store, skill_id);
                 return record_source_gone_unlocked(store, skill, remote_revision);
             }
             Err(err) => return Err(err),
@@ -2687,6 +2711,7 @@ fn apply_git_skill_update(
         // Whatever this attempt saves from here answers for the skill, so an
         // attempt that started before it is out of date.
         answered = Some(binding.answered(store, skill_id)?);
+        decided = audit_policy::decide(store, skill_id);
         if let Some(prepared) = &prepared {
             prepared.verify_library_unchanged().map_err(AppError::internal)?;
             if prepared.is_held() {
@@ -2835,7 +2860,7 @@ fn apply_git_skill_update(
                 overwrite_reason: overwrites.reason,
                 merge: merge_report,
                 // Checked under the lock to be what the skill was bound to.
-                attempted: AttemptedSource::of(binding, Some(remote_revision)),
+                attempted: AttemptedSource::of(binding, Some(remote_revision), decided),
             };
             // A held merge is recorded as the update's hold, and a merge that
             // carried the same local edits again merged nothing (sm-2eo.2).
@@ -3268,20 +3293,25 @@ pub fn reimport_local_skill_internal(
     skill_id: &str,
     approved_removals: Option<&str>,
 ) -> Result<ReimportSkillResult, AppError> {
-    let outcome = attempt_reimport(store, skill_id, approved_removals);
-    log_reimport_outcome(store, skill_id, outcome.as_ref());
+    let mut started = None;
+    let outcome = attempt_reimport(store, skill_id, approved_removals, &mut started);
+    log_reimport_outcome(store, skill_id, outcome.as_ref(), started.as_ref());
     outcome
 }
 
+/// The re-import behind [`reimport_local_skill_internal`]; `started` is set
+/// when it starts, for the audit entry of an attempt that fails.
 fn attempt_reimport(
     store: &SkillStore,
     skill_id: &str,
     approved_removals: Option<&str>,
+    started: &mut Option<DecidedAt>,
 ) -> Result<ReimportSkillResult, AppError> {
     let skill = store
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
+    *started = audit_policy::decide(store, skill_id);
 
     library_dir(&skill.central_path)?;
     if !matches!(skill.source_type.as_str(), "local" | "import") {
@@ -3317,8 +3347,11 @@ fn attempt_reimport(
         .update_skill_update_status(skill_id, "updating")
         .map_err(AppError::db)?;
 
+    // When it decided, for its audit entry (sm-2eo.2).
+    let mut decided = None;
     let result = (|| -> Result<(Vec<PendingRemoval>, Option<String>, bool), AppError> {
         let _lock = RepoLock::acquire_foreground("reimport local skill").map_err(AppError::db)?;
+        decided = audit_policy::decide(store, skill_id);
         let stage = StagedSkill::new(&skill.central_path)?;
         let staged_path = stage.contents();
         let install_result =
@@ -3375,7 +3408,7 @@ fn attempt_reimport(
             content_changed,
             pending_removals,
             removal_approval,
-            attempted: AttemptedSource::local(&source_path),
+            attempted: AttemptedSource::local(&source_path, decided),
         }),
         Err(e) => {
             let _ = store.update_skill_check_state(skill_id, None, "error", Some(&e.message));
@@ -4059,15 +4092,18 @@ pub fn swap_skill_directory(staged_path: &Path, current_path: &Path) -> Result<(
 }
 
 /// Whether two skill folders hold exactly the same tree: the same paths,
-/// each the same kind of entry, files with the same bytes and links with the
-/// same target. Anything that cannot be read counts as a difference.
+/// each the same kind of entry, files with the same bytes and permissions
+/// and links with the same target. Anything that cannot be read counts as a
+/// difference.
 fn trees_match(left: &Path, right: &Path) -> bool {
     let (Ok(left_entries), Ok(right_entries)) = (tree_entries(left), tree_entries(right)) else {
         return false;
     };
     left_entries == right_entries
         && left_entries.iter().all(|(path, entry)| {
-            *entry != TreeEntry::File || same_bytes(&left.join(path), &right.join(path))
+            let (left_file, right_file) = (left.join(path), right.join(path));
+            *entry != TreeEntry::File
+                || (same_bytes(&left_file, &right_file) && same_permissions(&left_file, &right_file))
         })
 }
 
@@ -4101,6 +4137,28 @@ fn same_bytes(left: &Path, right: &Path) -> bool {
     match (std::fs::read(left), std::fs::read(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
+    }
+}
+
+fn same_permissions(left: &Path, right: &Path) -> bool {
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(left), Ok(right)) => permissions_match(&left.permissions(), &right.permissions()),
+        _ => false,
+    }
+}
+
+/// Whether two files carry the same permissions, as far as the installer
+/// copies them with a file: its read, write and execute bits on Unix, so a
+/// script made executable is a change, and its read-only flag elsewhere.
+fn permissions_match(left: &std::fs::Permissions, right: &std::fs::Permissions) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        left.mode() & 0o777 == right.mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        left.readonly() == right.readonly()
     }
 }
 
@@ -6596,5 +6654,47 @@ mod tests {
         .unwrap();
         assert_eq!(installed.name, "lark-doc-2");
         assert_eq!(fs::read_to_string(stray.join("notes.md")).unwrap(), "mine");
+    }
+
+    /// sm-2eo.2 round 2: the installer copies a file's permissions with it.
+    #[test]
+    fn trees_match_counts_a_read_only_flag_as_a_difference() {
+        let tmp = tempdir().unwrap();
+        let (left, right) = (tmp.path().join("left"), tmp.path().join("right"));
+        for dir in [&left, &right] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("SKILL.md"), "same").unwrap();
+        }
+        assert!(trees_match(&left, &right));
+
+        let file = right.join("SKILL.md");
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions.clone()).unwrap();
+        let matched = trees_match(&left, &right);
+        permissions.set_readonly(false);
+        fs::set_permissions(&file, permissions).unwrap();
+        assert!(!matched);
+    }
+
+    #[test]
+    fn permissions_match_compares_what_the_installer_copies() {
+        let tmp = tempdir().unwrap();
+        let file = tmp.path().join("SKILL.md");
+        fs::write(&file, "x").unwrap();
+        let writable = fs::metadata(&file).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+
+        assert!(permissions_match(&writable, &writable.clone()));
+        assert!(!permissions_match(&writable, &read_only));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::Permissions::from_mode;
+            assert!(!permissions_match(&mode(0o644), &mode(0o755)));
+            // The file-type bits of a mode are not permissions.
+            assert!(permissions_match(&mode(0o100644), &mode(0o644)));
+        }
     }
 }

@@ -46,16 +46,26 @@ pub fn pin_skill_internal(
     skill_id: &str,
     note: Option<&str>,
 ) -> Result<PinState, AppError> {
+    let was_pinned = pinning::holds(skill_id);
     let state = pinning::pin(store, skill_id, note)?;
-    audit_policy::end_hold(store, skill_id);
+    end_hold_if_pin_changed(store, skill_id, was_pinned);
     Ok(state)
 }
 
 /// Unpin `skill_id`, for the app and `skills unpin`; see [`pin_skill_internal`].
 pub fn unpin_skill_internal(store: &SkillStore, skill_id: &str) -> Result<PinState, AppError> {
+    let was_pinned = pinning::holds(skill_id);
     let state = pinning::unpin(store, skill_id)?;
-    audit_policy::end_hold(store, skill_id);
+    end_hold_if_pin_changed(store, skill_id, was_pinned);
     Ok(state)
+}
+
+/// Only pinning or unpinning ends a hold: re-pinning a pinned skill to
+/// change its note, or unpinning one that was not pinned, leaves it as one.
+fn end_hold_if_pin_changed(store: &SkillStore, skill_id: &str, was_pinned: bool) {
+    if pinning::holds(skill_id) != was_pinned {
+        audit_policy::end_hold(store, skill_id);
+    }
 }
 
 /// Upstream commits since the skill's baseline that touch its directory.

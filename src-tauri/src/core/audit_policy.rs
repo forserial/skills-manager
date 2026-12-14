@@ -12,20 +12,35 @@
 //! hold is the same hold while the source and full remote revision the
 //! attempt decided against, the outcome, its reason and every path it holds
 //! over stay the same. The hold each skill is in lives in the `settings`
-//! table, so pruning cannot forget it and another process sees it. It ends
-//! when an update finishes any other way, and when the skill is pinned or
-//! unpinned, its held merge aborted, its source changed, or the skill
-//! removed or installed again: the next hold after that is news.
+//! table, so pruning cannot forget it and another process sees it; only a
+//! digest of it is kept there, never the source URL, which can carry a
+//! token. It ends when an update finishes any other way, and when the skill
+//! is pinned or unpinned, its held merge aborted, its source changed, a
+//! library conflict resolved or the library synced, or the skill removed or
+//! installed again, by whoever deletes its row: the next hold after that is
+//! news.
+//!
+//! An attempt decides its outcome under the repo lock but writes its row
+//! later, after work off the lock. So each decision and each owner action
+//! takes the next epoch of its skill, and the hold a skill is in records the
+//! epoch that left it there. A row whose attempt decided before that epoch
+//! is out of date: it is written if it was news when decided, but it changes
+//! the skill's hold no longer, so a slow attempt can neither end a newer
+//! hold nor bring back one an owner ended.
+//!
+//! Every row's detail is cut free of URL credentials and query strings
+//! before it is written.
 
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transaction};
-use serde::Serialize;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::commands::skills::{
     AttemptedSource, PendingRemoval, ReimportSkillResult, UpdateSkillResult,
 };
-use crate::core::audit_log::{AuditDraft, HoldMark};
+use crate::core::audit_log::{AuditDraft, DecidedAt, HoldMark};
+use crate::core::backup_health;
 use crate::core::baseline::{OverwriteReason, PendingOverwrite};
 use crate::core::skill_store::SkillStore;
 use crate::core::skill_update_merge::MergeConflict;
@@ -42,8 +57,26 @@ pub const MAX_ROWS: i64 = HIGH_VOLUME_ROWS + RARE_ROWS;
 /// action is a rare event. A "merge" row is written only by an update.
 const HIGH_VOLUME_ACTIONS: &[&str] = &["update", "check", "merge"];
 
+/// Actions that change the library's files outside an update: they end the
+/// hold of the skill they name, or of every skill when they name none.
+const HOLD_ENDING_ACTIONS: &[&str] = &["resolve_conflict", "sync_merge"];
+
 /// Prefix of the `settings` key holding the hold a skill is in.
 const ACTIVE_HOLD_KEY_PREFIX: &str = "audit_active_hold:";
+
+/// Prefix of the `settings` key holding the last epoch a skill handed out.
+/// It outlives the skill's row, so an attempt that decided before the skill
+/// was deleted stays out of date for one brought back under its id.
+const HOLD_EPOCH_KEY_PREFIX: &str = "audit_hold_epoch:";
+
+/// The hold a skill is in, as the `settings` table keeps it.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HoldSlot {
+    /// The SHA-256 digest of the hold's identity; `None` between holds.
+    hold: Option<String>,
+    /// The epoch of the decision or owner action that left `hold`.
+    epoch: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKind {
@@ -60,22 +93,14 @@ impl RowKind {
     }
 }
 
-/// Write `draft` inside `tx` as this policy says: not at all when it repeats
-/// the hold its skill is in, and with both kinds pruned after it.
-pub(crate) fn write(tx: &Transaction, ts: i64, draft: &AuditDraft) -> rusqlite::Result<()> {
-    if let Some(skill_id) = &draft.skill_id {
-        match &draft.hold {
-            HoldMark::Holds(identity) => {
-                if active_hold(tx, skill_id)?.as_deref() == Some(identity.as_str()) {
-                    return Ok(());
-                }
-                set_active_hold(tx, skill_id, identity)?;
-            }
-            HoldMark::Ends => end_active_hold(tx, skill_id)?,
-            HoldMark::Unrelated => {}
-        }
+/// Write `draft` inside `conn`'s open transaction as this policy says: not
+/// at all when it repeats the hold its skill is in, and with both kinds
+/// pruned after it.
+pub(crate) fn write(conn: &Connection, ts: i64, draft: &AuditDraft) -> rusqlite::Result<()> {
+    if !settle_holds(conn, draft)? {
+        return Ok(());
     }
-    tx.execute(
+    conn.execute(
         "INSERT INTO audit_log (ts, action, skill_id, skill_name, tool, success, detail)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
@@ -85,47 +110,170 @@ pub(crate) fn write(tx: &Transaction, ts: i64, draft: &AuditDraft) -> rusqlite::
             draft.skill_name,
             draft.tool,
             draft.success as i32,
-            draft.detail,
+            draft.detail.as_deref().map(backup_health::sanitize),
         ],
     )?;
     // Best effort: a prune that fails leaves the row written.
-    let _ = prune(tx);
+    let _ = prune(conn);
     Ok(())
 }
 
-/// End the hold `skill_id` is in, writing no row. Best effort, like every
-/// audit write.
+/// Take the next epoch of `skill_id` for an update attempt, with the hold the
+/// skill is in: when the attempt starts, and again under the repo lock when
+/// it decides its outcome. Best effort: `None` when the database does not
+/// answer, and the attempt's entry is then settled as of its writing.
+pub fn decide(store: &SkillStore, skill_id: &str) -> Option<DecidedAt> {
+    store
+        .in_write_transaction(|conn| {
+            Ok(DecidedAt {
+                epoch: issue_epoch(conn, skill_id)?,
+                hold: hold_slot(conn, skill_id)?.hold,
+            })
+        })
+        .ok()
+}
+
+/// End the hold `skill_id` is in, writing no row: an owner's action, taken
+/// now. Best effort, like every audit write.
 pub fn end_hold(store: &SkillStore, skill_id: &str) {
-    let _ = store.in_immediate_transaction(|tx| end_active_hold(tx, skill_id));
+    let _ = store.in_write_transaction(|conn| end_active_hold(conn, skill_id));
+}
+
+/// End the hold of `skill_id` for an update attempt that decided at
+/// `decided` and changed nothing, writing no row. Best effort.
+pub fn end_hold_as_decided(store: &SkillStore, skill_id: &str, decided: Option<&DecidedAt>) {
+    let _ = store.in_write_transaction(|conn| settle(conn, skill_id, &HoldMark::Ends, decided));
+}
+
+/// End the hold of `skill_id` inside `conn`'s open transaction, as an action
+/// taken now. A skill no attempt ever decided for has no hold to end.
+pub(crate) fn end_active_hold(conn: &Connection, skill_id: &str) -> rusqlite::Result<()> {
+    if read_setting(conn, &hold_epoch_key(skill_id))?.is_none() {
+        return Ok(());
+    }
+    let epoch = issue_epoch(conn, skill_id)?;
+    set_hold_slot(conn, skill_id, &HoldSlot { hold: None, epoch })
+}
+
+/// Settle what `draft` says about holds, and say whether its row is news.
+fn settle_holds(conn: &Connection, draft: &AuditDraft) -> rusqlite::Result<bool> {
+    let ends_holds = HOLD_ENDING_ACTIONS.contains(&draft.action.as_str());
+    match (&draft.skill_id, ends_holds) {
+        (Some(skill_id), true) => end_active_hold(conn, skill_id).map(|()| true),
+        (None, true) => end_every_hold(conn).map(|()| true),
+        (Some(skill_id), false) => settle(conn, skill_id, &draft.hold, draft.decided_at.as_ref()),
+        (None, false) => Ok(true),
+    }
+}
+
+/// Apply `mark` to the hold of `skill_id` for an attempt that decided at
+/// `decided` (now, when `None`), and say whether the row it comes with is
+/// news: a hold the skill is in already is not. An attempt that decided
+/// before the epoch that left the skill's hold changes nothing, and its hold
+/// is news only if it was when the attempt decided. The same goes for a
+/// skill no longer in the library.
+fn settle(
+    conn: &Connection,
+    skill_id: &str,
+    mark: &HoldMark,
+    decided: Option<&DecidedAt>,
+) -> rusqlite::Result<bool> {
+    let identity = match mark {
+        HoldMark::Unrelated => return Ok(true),
+        HoldMark::Holds(identity) => Some(identity.as_str()),
+        HoldMark::Ends => None,
+    };
+    let news_when_decided =
+        identity.is_none() || decided.map_or(true, |d| d.hold.as_deref() != identity);
+    if !skill_exists(conn, skill_id)? {
+        return Ok(news_when_decided);
+    }
+    let slot = hold_slot(conn, skill_id)?;
+    if identity.is_some() && slot.hold.as_deref() == identity {
+        return Ok(false);
+    }
+    let epoch = match decided {
+        Some(decided) => decided.epoch,
+        None => issue_epoch(conn, skill_id)?,
+    };
+    if epoch < slot.epoch {
+        return Ok(news_when_decided);
+    }
+    let hold = identity.map(str::to_string);
+    set_hold_slot(conn, skill_id, &HoldSlot { hold, epoch })?;
+    Ok(true)
+}
+
+/// End the hold of every skill an attempt ever decided for.
+fn end_every_hold(conn: &Connection) -> rusqlite::Result<()> {
+    let skill_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT key FROM settings WHERE key GLOB ?1")?;
+        let keys = stmt.query_map(params![format!("{HOLD_EPOCH_KEY_PREFIX}*")], |row| {
+            row.get::<_, String>(0)
+        })?;
+        keys.filter_map(Result::ok)
+            .filter_map(|key| key.strip_prefix(HOLD_EPOCH_KEY_PREFIX).map(str::to_string))
+            .collect()
+    };
+    for skill_id in skill_ids {
+        end_active_hold(conn, &skill_id)?;
+    }
+    Ok(())
+}
+
+fn skill_exists(conn: &Connection, skill_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM skills WHERE id = ?1)",
+        params![skill_id],
+        |row| row.get(0),
+    )
 }
 
 fn active_hold_key(skill_id: &str) -> String {
     format!("{ACTIVE_HOLD_KEY_PREFIX}{skill_id}")
 }
 
-fn active_hold(conn: &Connection, skill_id: &str) -> rusqlite::Result<Option<String>> {
+fn hold_epoch_key(skill_id: &str) -> String {
+    format!("{HOLD_EPOCH_KEY_PREFIX}{skill_id}")
+}
+
+fn read_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT value FROM settings WHERE key = ?1",
-        params![active_hold_key(skill_id)],
+        params![key],
         |row| row.get(0),
     )
     .optional()
 }
 
-fn set_active_hold(conn: &Connection, skill_id: &str, identity: &str) -> rusqlite::Result<()> {
+fn write_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-        params![active_hold_key(skill_id), identity],
+        params![key, value],
     )?;
     Ok(())
 }
 
-fn end_active_hold(conn: &Connection, skill_id: &str) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM settings WHERE key = ?1",
-        params![active_hold_key(skill_id)],
-    )?;
-    Ok(())
+/// Hand out the next epoch of `skill_id`.
+fn issue_epoch(conn: &Connection, skill_id: &str) -> rusqlite::Result<u64> {
+    let key = hold_epoch_key(skill_id);
+    let last = read_setting(conn, &key)?.and_then(|value| value.parse::<u64>().ok());
+    let epoch = last.unwrap_or(0) + 1;
+    write_setting(conn, &key, &epoch.to_string())?;
+    Ok(epoch)
+}
+
+/// The hold `skill_id` is in. A value that does not read as one is none.
+fn hold_slot(conn: &Connection, skill_id: &str) -> rusqlite::Result<HoldSlot> {
+    let value = read_setting(conn, &active_hold_key(skill_id))?;
+    Ok(value
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default())
+}
+
+fn set_hold_slot(conn: &Connection, skill_id: &str, slot: &HoldSlot) -> rusqlite::Result<()> {
+    let value = serde_json::to_string(slot).unwrap_or_default();
+    write_setting(conn, &active_hold_key(skill_id), &value)
 }
 
 /// Delete the oldest rows of each kind beyond its limit. Both kinds are
@@ -284,7 +432,8 @@ impl HeldOver<'_> {
     }
 }
 
-/// What makes two holds the same one, as kept in the `settings` table.
+/// What makes two holds the same one. The `settings` table keeps only its
+/// digest: the source can be a URL with a token in it.
 #[derive(Serialize)]
 struct HoldIdentity<'a> {
     source_ref: Option<&'a str>,
@@ -299,7 +448,8 @@ struct HoldIdentity<'a> {
     paths_digest: String,
 }
 
-/// The canonical JSON identity of a hold decided against `attempted`.
+/// The SHA-256 digest of the canonical JSON identity of a hold decided
+/// against `attempted`.
 fn hold_identity(
     attempted: &AttemptedSource,
     outcome: UpdateOutcome,
@@ -318,7 +468,8 @@ fn hold_identity(
         conflicts: held_over.conflicts.len(),
         paths_digest: held_over.digest(),
     };
-    serde_json::to_string(&identity).unwrap_or_default()
+    let json = serde_json::to_vec(&identity).unwrap_or_default();
+    format!("{:x}", Sha256::digest(json))
 }
 
 /// What a held git update holds back, led by its outcome name.

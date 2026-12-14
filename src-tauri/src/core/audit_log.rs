@@ -40,6 +40,9 @@ pub struct AuditDraft {
     pub detail: Option<String>,
     /// What the entry says about its skill's hold (sm-2eo.2).
     pub hold: HoldMark,
+    /// When the update attempt the entry reports decided, or `None` for an
+    /// entry about something that happens as it is written (sm-2eo.2).
+    pub decided_at: Option<DecidedAt>,
 }
 
 /// What an entry says about its skill's hold. A held update is one hold
@@ -54,6 +57,17 @@ pub enum HoldMark {
     Holds(String),
     /// Whatever held the skill is over.
     Ends,
+}
+
+/// Where a skill's hold stood when an update attempt decided its outcome:
+/// the epoch the attempt took then, and the hold the skill was in. The
+/// attempt's entry is written later, and it changes the skill's hold only if
+/// no newer decision or owner action has since (sm-2eo.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecidedAt {
+    pub epoch: u64,
+    /// The hold, as the digest the log keeps of it.
+    pub hold: Option<String>,
 }
 
 impl AuditDraft {
@@ -101,6 +115,12 @@ impl AuditDraft {
     /// Whatever held the skill is over, so its next hold is news (sm-2eo.2).
     pub fn ends_hold(mut self) -> Self {
         self.hold = HoldMark::Ends;
+        self
+    }
+
+    /// The entry reports an update attempt that decided at `decided`.
+    pub fn decided_at(mut self, decided: Option<DecidedAt>) -> Self {
+        self.decided_at = decided;
         self
     }
 }

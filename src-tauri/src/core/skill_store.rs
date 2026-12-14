@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -524,10 +524,14 @@ impl SkillStore {
         Ok(())
     }
 
+    /// Delete the row of `id`. The hold the audit log had for it ends in the
+    /// same write, so a skill brought back under the id has its next hold
+    /// logged, whoever deleted the row (a reindex, a sync) (sm-2eo.2).
     pub fn delete_skill(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM skills WHERE id = ?1", params![id])?;
-        Ok(())
+        self.in_write_transaction(|conn| {
+            conn.execute("DELETE FROM skills WHERE id = ?1", params![id])?;
+            super::audit_policy::end_active_hold(conn, id)
+        })
     }
 
     // ── Targets ──
@@ -1425,24 +1429,36 @@ impl SkillStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        self.in_immediate_transaction(|tx| super::audit_policy::write(tx, ts, &draft))
+        self.in_write_transaction(|conn| super::audit_policy::write(conn, ts, &draft))
     }
 
-    /// Run `work` in one `BEGIN IMMEDIATE` transaction. Another connection,
-    /// in this process or another, waits for it (up to the busy timeout)
-    /// instead of acting on what it is about to change (sm-2eo.2).
-    pub(crate) fn in_immediate_transaction<T>(
+    /// Run `work` as one write, all or nothing (sm-2eo.2). On its own it is
+    /// a `BEGIN IMMEDIATE` transaction: another connection, in this process
+    /// or another, waits for it (up to the busy timeout) instead of acting on
+    /// what it is about to change. Inside a transaction already open on this
+    /// connection (the reindex's savepoint), it is a savepoint in that one,
+    /// since SQLite cannot begin a transaction within a transaction, and the
+    /// open one already holds the database's write lock or takes it with
+    /// its first write.
+    pub(crate) fn in_write_transaction<T>(
         &self,
-        work: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
-        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-        let value = work(&tx)?;
-        tx.commit()?;
-        Ok(value)
+        if conn.is_autocommit() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let value = work(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        } else {
+            let savepoint = conn.savepoint_with_name("sm_audit")?;
+            let value = work(&savepoint)?;
+            savepoint.commit()?;
+            Ok(value)
+        }
     }
 
     /// Read the most recent audit entries (newest first). When `limit` is

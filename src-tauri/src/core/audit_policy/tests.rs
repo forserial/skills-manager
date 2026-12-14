@@ -5,6 +5,7 @@ use super::*;
 use crate::commands::skills::{self as cmd, AttemptedSource, PendingRemoval};
 use crate::core::audit_log::AuditEntry;
 use crate::core::baseline::{OverwriteReason, PendingOverwrite};
+use crate::core::error::AppError;
 use crate::core::skill_store::{SkillRecord, SkillStore};
 use crate::core::skill_update_merge::{ConflictKind, MergeConflict, MergeReport};
 use crate::core::{central_repo, installer, pinning};
@@ -191,7 +192,7 @@ fn an_update_held_over_local_edits_writes_one_held_row_with_its_reason_and_file_
     add_git_skill(&lib.store, "a");
 
     let held = held_over_local_edits(&lib.store, "a", &["notes.md", "guide.md"]);
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held));
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held), None);
 
     let rows = update_rows(&lib.store);
     assert_eq!(rows.len(), 1);
@@ -211,7 +212,7 @@ fn a_held_merge_writes_one_held_row_with_its_conflict_count() {
     add_git_skill(&lib.store, "a");
 
     let held = held_merge(&lib.store, "a", &["SKILL.md", "notes.md"]);
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held));
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held), None);
 
     let rows = lib.store.list_audit(None).unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -234,7 +235,7 @@ fn an_update_held_over_removals_names_the_overwrites_it_holds_too() {
         }],
         ..held_over_local_edits(&lib.store, "a", &["notes.md"])
     };
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held));
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held), None);
 
     assert_eq!(
         details(&update_rows(&lib.store)),
@@ -247,7 +248,13 @@ fn an_update_that_changes_and_holds_nothing_writes_no_row() {
     let lib = library();
     let record = add_git_skill(&lib.store, "a");
 
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&unchanged(&lib.store, "a")));
+    cmd::log_update_outcome(
+        &lib.store,
+        "a",
+        "git",
+        Ok(&unchanged(&lib.store, "a")),
+        None,
+    );
     // A merge that carried the same local edits again merged nothing.
     let carried = UpdateSkillResult {
         merge: Some(MergeReport {
@@ -257,16 +264,16 @@ fn an_update_that_changes_and_holds_nothing_writes_no_row() {
         }),
         ..unchanged(&lib.store, "a")
     };
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&carried));
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&carried), None);
     // A pin refused it: skipped, as the owner asked, not failed.
     pinning::pin(&lib.store, "a", None).unwrap();
     let refused = pinning::refuse_update_if_pinned(&record).unwrap_err();
-    cmd::log_update_outcome(&lib.store, "a", "git", Err(&refused));
+    cmd::log_update_outcome(&lib.store, "a", "git", Err(&refused), None);
 
     let rows = update_rows(&lib.store);
     assert!(rows.is_empty(), "{rows:?}");
 
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&applied(&lib.store, "a")));
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&applied(&lib.store, "a")), None);
     assert_eq!(details(&update_rows(&lib.store)), ["git; applied"]);
 }
 
@@ -277,13 +284,13 @@ fn the_same_hold_attempted_twice_at_one_remote_revision_leaves_one_row() {
     add_git_skill(&lib.store, "b");
     let hold_a = |files: &[&str]| {
         let held = held_over_local_edits(&lib.store, "a", files);
-        cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held));
+        cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held), None);
     };
 
     hold_a(&["notes.md"]);
     // Another skill's row in between does not end a's hold.
     let held_b = held_over_local_edits(&lib.store, "b", &["notes.md"]);
-    cmd::log_update_outcome(&lib.store, "b", "git", Ok(&held_b));
+    cmd::log_update_outcome(&lib.store, "b", "git", Ok(&held_b), None);
     hold_a(&["notes.md"]);
     let rows = update_rows(&lib.store);
     assert_eq!(rows.len(), 2, "{rows:?}");
@@ -300,9 +307,9 @@ fn the_same_hold_attempted_twice_at_one_remote_revision_leaves_one_row() {
     hold_a(&["notes.md"]);
     hold_a(&["notes.md"]);
     let merge = held_merge(&lib.store, "a", &["SKILL.md"]);
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&merge));
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&merge));
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&applied(&lib.store, "a")));
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&merge), None);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&merge), None);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&applied(&lib.store, "a")), None);
     hold_a(&["notes.md"]);
 
     let rows: Vec<AuditEntry> = update_rows(&lib.store)
@@ -339,8 +346,8 @@ fn a_reimport_held_twice_over_the_same_removals_leaves_one_row() {
         },
     };
 
-    cmd::log_reimport_outcome(&lib.store, "a", Ok(&held));
-    cmd::log_reimport_outcome(&lib.store, "a", Ok(&held));
+    cmd::log_reimport_outcome(&lib.store, "a", Ok(&held), None);
+    cmd::log_reimport_outcome(&lib.store, "a", Ok(&held), None);
 
     assert_eq!(
         details(&update_rows(&lib.store)),
@@ -483,7 +490,7 @@ fn the_audit_table_keeps_its_columns() {
 /// Hold `id` over one local edit, as an update reports it.
 fn hold_over_one_edit(store: &SkillStore, id: &str) {
     let held = held_over_local_edits(store, id, &["notes.md"]);
-    cmd::log_update_outcome(store, id, "git", Ok(&held));
+    cmd::log_update_outcome(store, id, "git", Ok(&held), None);
 }
 
 #[test]
@@ -540,7 +547,7 @@ fn two_connections_writing_the_same_hold_at_once_leave_one_row() {
                 let (held, start) = (&held, &start);
                 scope.spawn(move || {
                     start.wait();
-                    cmd::log_update_outcome(store, id, "git", Ok(held));
+                    cmd::log_update_outcome(store, id, "git", Ok(held), None);
                 });
             }
         });
@@ -564,7 +571,13 @@ fn an_unreachable_source_row_keeps_its_state_beside_the_error() {
         .update_skill_check_state("a", Some(REV1), "source_unreachable", Some("fatal: 403"))
         .unwrap();
 
-    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&unchanged(&lib.store, "a")));
+    cmd::log_update_outcome(
+        &lib.store,
+        "a",
+        "git",
+        Ok(&unchanged(&lib.store, "a")),
+        None,
+    );
 
     let rows = update_rows(&lib.store);
     assert_eq!(details(&rows), ["git; source_unreachable; fatal: 403"]);
@@ -635,4 +648,317 @@ fn refreshing_an_unchanged_local_skill_reports_unchanged_and_writes_no_row() {
     let batch = cmd::batch_update_skills_internal(&lib.store, vec!["mine".to_string()]).unwrap();
     assert_eq!((batch.refreshed, batch.unchanged), (1, 0));
     assert_eq!(details(&update_rows(&lib.store)), ["local; applied"]);
+}
+
+// ── round 2 review (sm-2eo.2) ──
+
+/// The reindex keeps a savepoint open on the store's one connection, which
+/// other threads share while it runs.
+#[test]
+fn an_audit_row_logged_while_a_reindex_transaction_is_open_is_kept() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+
+    let reindex = crate::core::reindex_guard::ReindexTransaction::begin(&lib.store).unwrap();
+    let logged = lib
+        .store
+        .try_log_audit(AuditDraft::new("deploy").skill("a", "a").ok());
+    reindex.commit().unwrap();
+
+    assert!(logged.is_ok(), "{logged:?}");
+    assert_eq!(count_rows(&lib.store, "deploy"), 1);
+}
+
+/// A reindex or a sync deletes rows directly, writing no "remove" row.
+#[test]
+fn a_skill_row_a_reindex_deleted_logs_its_next_hold_when_it_comes_back() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    let reindex = crate::core::reindex_guard::ReindexTransaction::begin(&lib.store).unwrap();
+    lib.store.delete_skill("a").unwrap();
+    reindex.commit().unwrap();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+#[test]
+fn unpinning_a_skill_that_was_not_pinned_leaves_its_hold_as_one() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    crate::commands::pinning::unpin_skill_internal(&lib.store, "a").unwrap();
+    hold_over_one_edit(&lib.store, "a");
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+}
+
+#[test]
+fn a_resolved_library_conflict_ends_the_hold_of_its_skill_only() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    add_git_skill(&lib.store, "b");
+    hold_over_one_edit(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "b");
+
+    lib.store.log_audit(
+        AuditDraft::new("resolve_conflict")
+            .skill("a", "a")
+            .detail("action=KeepLocal")
+            .ok(),
+    );
+    hold_over_one_edit(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "b");
+
+    let rows = update_rows(&lib.store);
+    let written = |id: &str| {
+        rows.iter()
+            .filter(|row| row.skill_id.as_deref() == Some(id))
+            .count()
+    };
+    assert_eq!((written("a"), written("b")), (2, 1), "{rows:?}");
+}
+
+#[test]
+fn a_library_sync_ends_the_hold_of_every_skill() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    add_git_skill(&lib.store, "b");
+    hold_over_one_edit(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "b");
+
+    lib.store.log_audit(
+        AuditDraft::new("sync_merge")
+            .detail("engine=object updated=2 kept_local=0 conflicts=0 pending=0")
+            .ok(),
+    );
+    hold_over_one_edit(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "b");
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+}
+
+const SECRET_URL: &str = "https://user:super-secret-token@example.com/repo.git?token=query-secret";
+
+/// Every settings key and value, and every audit row's text.
+fn stored_text(lib: &Library) -> Vec<String> {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    let mut text = Vec::new();
+    for sql in [
+        "SELECT key || ' ' || value FROM settings",
+        "SELECT action || ' ' || coalesce(skill_name, '') || ' ' || coalesce(detail, '') FROM audit_log",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+        text.extend(rows.map(Result::unwrap));
+    }
+    text
+}
+
+#[test]
+fn a_source_url_with_a_token_stays_out_of_the_settings_and_the_log() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    lib.store
+        .upsert_skill(&SkillRecord {
+            source_ref: Some(SECRET_URL.to_string()),
+            source_ref_resolved: Some(SECRET_URL.to_string()),
+            ..git_record("a")
+        })
+        .unwrap();
+
+    let no_secret_stored = || {
+        for text in stored_text(&lib) {
+            assert!(!text.contains("super-secret-token"), "{text}");
+            assert!(!text.contains("query-secret"), "{text}");
+        }
+    };
+    // The hold the skill is in, while it is in it.
+    hold_over_one_edit(&lib.store, "a");
+    no_secret_stored();
+    // A row whose error names the source.
+    lib.store
+        .update_skill_check_state(
+            "a",
+            Some(REV1),
+            "source_unreachable",
+            Some(&format!("fatal: unable to access '{SECRET_URL}/': 403")),
+        )
+        .unwrap();
+    let unreachable = update_entry("git", &unchanged(&lib.store, "a")).unwrap();
+    lib.store.log_audit(unreachable);
+    no_secret_stored();
+
+    assert_eq!(update_rows(&lib.store).len(), 2);
+}
+
+fn set_read_only(path: &std::path::Path, read_only: bool) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(read_only);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+/// The installer copies a file's permissions with it, so a change to them
+/// alone is a change to the skill.
+#[test]
+fn refreshing_a_local_skill_whose_only_change_is_its_read_only_flag_applies_it() {
+    let lib = library();
+    let source = add_local_skill(&lib, "mine");
+    let source_file = source.join("SKILL.md");
+    let library_file = central_repo::skills_dir().join("mine").join("SKILL.md");
+
+    set_read_only(&source_file, true);
+    let refreshed = cmd::reimport_local_skill_internal(&lib.store, "mine", None);
+    let library_read_only = fs::metadata(&library_file)
+        .unwrap()
+        .permissions()
+        .readonly();
+    // Writable again before anything can fail, so the scratch folder goes.
+    set_read_only(&source_file, false);
+    set_read_only(&library_file, false);
+
+    assert!(refreshed.unwrap().content_changed);
+    assert!(library_read_only);
+    assert_eq!(details(&update_rows(&lib.store)), ["local; applied"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn refreshing_a_local_skill_whose_only_change_is_its_execute_bit_applies_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let lib = library();
+    let source = add_local_skill(&lib, "mine");
+    let script = source.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+    cmd::reimport_local_skill_internal(&lib.store, "mine", None).unwrap();
+
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let refreshed = cmd::reimport_local_skill_internal(&lib.store, "mine", None).unwrap();
+
+    assert!(refreshed.content_changed);
+    let installed = central_repo::skills_dir().join("mine").join("run.sh");
+    let mode = fs::metadata(installed).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(
+        details(&update_rows(&lib.store)),
+        ["local; applied", "local; applied"]
+    );
+}
+
+/// An attempt that decides now holds `id` over one local edit, and its row
+/// is written later, as `late` says when.
+fn hold_decided_at(store: &SkillStore, id: &str, files: &[&str], late: Option<DecidedAt>) {
+    let mut held = held_over_local_edits(store, id, files);
+    held.attempted.decided = late;
+    cmd::log_update_outcome(store, id, "git", Ok(&held), None);
+}
+
+/// [`hold_decided_at`] for an attempt whose row follows its decision.
+fn hold_decided_now(store: &SkillStore, id: &str) {
+    hold_decided_at(store, id, &["notes.md"], decide(store, id));
+}
+
+/// The digest of the hold `id` is in.
+fn held(lib: &Library, id: &str) -> Option<String> {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    hold_slot(&conn, id).unwrap().hold
+}
+
+#[test]
+fn a_failure_superseded_by_a_newer_hold_leaves_that_hold_as_one() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+
+    // A starts reading the source; meanwhile B decides and logs a hold.
+    let a_started = decide(&lib.store, "a");
+    hold_decided_now(&lib.store, "a");
+    // A finds the skill answered by B, and fails last.
+    let superseded = AppError::invalid_input(
+        "a was removed, re-pointed, made local or updated again while its source was being read; nothing was recorded",
+    );
+    cmd::log_update_outcome(&lib.store, "a", "git", Err(&superseded), a_started.as_ref());
+    assert!(held(&lib, "a").is_some());
+    // The next attempt meets B's hold again.
+    hold_decided_now(&lib.store, "a");
+
+    let rows = update_rows(&lib.store);
+    let holds = rows.iter().filter(|row| row.success).count();
+    assert_eq!((rows.len(), holds), (2, 1), "{rows:?}");
+}
+
+#[test]
+fn a_pin_after_an_attempt_decided_is_not_undone_by_the_row_it_writes_later() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_decided_now(&lib.store, "a");
+
+    // The next attempt decides the same hold, then works off the lock while
+    // the owner pins the skill.
+    let late = decide(&lib.store, "a");
+    crate::commands::pinning::pin_skill_internal(&lib.store, "a", None).unwrap();
+    hold_decided_at(&lib.store, "a", &["notes.md"], late);
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(held(&lib, "a"), None);
+}
+
+#[test]
+fn a_pin_after_an_attempt_decided_a_new_hold_keeps_its_row_but_not_its_hold() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+
+    let late = decide(&lib.store, "a");
+    crate::commands::pinning::pin_skill_internal(&lib.store, "a", None).unwrap();
+    hold_decided_at(&lib.store, "a", &["notes.md"], late);
+
+    assert_eq!(update_rows(&lib.store).len(), 1);
+    assert_eq!(held(&lib, "a"), None);
+}
+
+#[test]
+fn an_older_attempts_hold_written_late_does_not_replace_a_newer_one() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+
+    let older = decide(&lib.store, "a");
+    let newer = decide(&lib.store, "a");
+    hold_decided_at(&lib.store, "a", &["notes.md", "guide.md"], newer);
+    let newer_hold = held(&lib, "a");
+    hold_decided_at(&lib.store, "a", &["notes.md"], older);
+    assert_eq!(held(&lib, "a"), newer_hold);
+    // The newer hold met again is not news; the older one was, when decided.
+    hold_decided_at(
+        &lib.store,
+        "a",
+        &["notes.md", "guide.md"],
+        decide(&lib.store, "a"),
+    );
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+}
+
+#[test]
+fn an_unchanged_attempt_decided_before_a_newer_hold_does_not_end_it() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+
+    let unchanged_at = decide(&lib.store, "a");
+    hold_decided_now(&lib.store, "a");
+    let mut nothing = unchanged(&lib.store, "a");
+    nothing.attempted.decided = unchanged_at;
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&nothing), None);
+    hold_decided_now(&lib.store, "a");
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
 }
