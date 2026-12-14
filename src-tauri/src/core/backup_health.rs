@@ -6,11 +6,18 @@ use super::{
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
+use fs2::FileExt;
 use regex::Regex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::Path, sync::OnceLock, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
+};
 
 const SETTING: &str = "backup_push_health";
 
@@ -175,46 +182,436 @@ fn load(raw: Option<&str>, url: &str, branch: &str) -> Result<Stored> {
 // Git keeps origin's tracking refs when its URL is replaced. Keep the last
 // observed tip separately, including an explicit observation of a missing
 // branch. Hash the URL so embedded credentials never enter this cache.
+//
+// A value reads `<identity> <tip> <witness> <token>`. The witness is origin's
+// tracking ref when the tip was observed: the tip stands only while the ref
+// is still there. A missing branch stands only while origin has no tracking
+// ref for it. The token is new on every write, so no value recurs.
 const BRANCH_EVIDENCE: &str = "skillsmanager.backup-branch-evidence";
+/// Evidence that matches no remote, so the waiting count is unknown.
+const FORGOTTEN_EVIDENCE: &str = "unknown";
+/// The witness when origin has no tracking ref for the branch.
+const NO_TRACKING: &str = "none";
+
+// Another Git process can hold `.git/config.lock` just as a push or fetch
+// observes a new tip. The library settings then keep that observation in place
+// of the exact value the file still holds. Any later write to the file gives
+// it a new token, which retires the observation for good.
+//
+// An observation is later than another only if it read the stores after the
+// other was written. Two observations that each read the stores before the
+// other was written cannot be ordered, so they leave the count unknown. So
+// does an observation that neither store takes: a marker file beside
+// `.git/config` then invalidates the value the file holds. The marker needs
+// neither the config lock nor the settings.
+const PENDING_EVIDENCE: &str = "backup_branch_evidence";
+/// A marker's file name starts so, and ends with a digest of the value.
+const INVALIDATION_MARKER_PREFIX: &str = "skills-manager-backup-invalidated-";
+
+// Observations of origin take turns, across processes, from before one reads
+// the tracking ref until its evidence is kept. So an observation is never
+// kept after one that asked origin later, even when both find the file and
+// the settings as they were. Status reads take no turn.
+const OBSERVATION_TURN: &str = "skills-manager-backup-evidence-observe.lock";
+
+#[derive(Serialize, Deserialize)]
+struct PendingEvidence {
+    /// The `.git/config` value, token included, that refused `evidence`.
+    replaces: Option<String>,
+    evidence: String,
+}
+
+/// The pending row as a writer read it before writing. Each row carries a new
+/// token, so a row that still reads the same was not rewritten meanwhile.
+enum SeenPending {
+    Nothing,
+    Row(String),
+    Unreadable,
+}
+
+impl SeenPending {
+    fn read(dir: &Path) -> Self {
+        let row = connection(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|conn| conn.map_or(Ok(None), |conn| setting(&conn, PENDING_EVIDENCE)));
+        match row {
+            Ok(None) => Self::Nothing,
+            Ok(Some(row)) => Self::Row(row),
+            Err(_) => Self::Unreadable,
+        }
+    }
+
+    /// Whether `row` is the row that was read.
+    fn is(&self, row: Option<&str>) -> bool {
+        match self {
+            Self::Nothing => row.is_none(),
+            Self::Row(seen) => row == Some(seen.as_str()),
+            Self::Unreadable => false,
+        }
+    }
+}
+
+/// What became of an observation that `.git/config` refused.
+enum PendingOutcome {
+    Kept,
+    /// A later observation, over the file's current value, stands.
+    Superseded,
+    /// The file's current value cannot be ordered against the observation.
+    Unordered(Option<String>),
+}
 
 fn evidence_prefix(url: &str, branch: &str) -> String {
     let identity = Sha256::digest(format!("{url}\0{branch}").as_bytes());
     format!("{identity:x} ")
 }
 
+fn with_token(evidence: &str) -> String {
+    format!("{evidence} {}", uuid::Uuid::new_v4().simple())
+}
+
+fn without_token(value: &str) -> &str {
+    value
+        .rsplit_once(' ')
+        .map_or(value, |(evidence, _)| evidence)
+}
+
 fn local_config(repo: &git2::Repository) -> Result<git2::Config> {
     Ok(repo.config()?.open_level(git2::ConfigLevel::Local)?)
 }
 
+/// Wait for this library's turn to observe origin and keep the evidence. The
+/// turn lasts while the returned file is open. Its holder never waits for the
+/// repository lock or the store's shared connection, which a waiting setup or
+/// push may hold.
+fn observation_turn(dir: &Path) -> Result<File> {
+    // Beside the settings, like the repository lock: an open file inside the
+    // worktree would stop a reclone from renaming it on Windows.
+    let path = match central_repo::backup_settings_path(dir) {
+        Some(settings) => settings.with_file_name(OBSERVATION_TURN),
+        None => git2::Repository::open(dir)?.path().join(OBSERVATION_TURN),
+    };
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .context("Could not open the backup observation lock")?;
+    file.lock_exclusive()
+        .context("Could not wait for another backup observation")?;
+    Ok(file)
+}
+
+/// Retire the branch evidence before origin's URL changes. Fails when the
+/// file cannot take it, so the URL never changes under the old evidence.
 pub(super) fn forget_branch_evidence(dir: &Path) -> Result<()> {
-    git_backup::run_git(dir, &["config", "--local", BRANCH_EVIDENCE, "unknown"])?;
+    let _turn = observation_turn(dir)?;
+    let repo = git2::Repository::open(dir)?;
+    let replaced = kept_evidence(&repo);
+    let seen = SeenPending::read(dir);
+    let forgotten = with_token(FORGOTTEN_EVIDENCE);
+    git_backup::run_git(dir, &["config", "--local", BRANCH_EVIDENCE, &forgotten])?;
+    settle_written_evidence(dir, &repo, replaced.as_deref(), &seen, &forgotten);
     Ok(())
 }
 
-fn cached_tip(repo: &git2::Repository, url: &str, branch: &str) -> Option<String> {
-    let value = local_config(repo).ok()?.get_string(BRANCH_EVIDENCE).ok()?;
-    value.strip_prefix(&evidence_prefix(url, branch)).map(str::to_owned)
+fn kept_evidence(repo: &git2::Repository) -> Option<String> {
+    local_config(repo).ok()?.get_string(BRANCH_EVIDENCE).ok()
 }
 
+fn origin_tracking_tip(repo: &git2::Repository, branch: &str) -> Option<String> {
+    let tracking_ref = format!("refs/remotes/origin/{branch}");
+    repo.refname_to_id(&tracking_ref)
+        .ok()
+        .map(|oid| oid.to_string())
+}
+
+/// The tip `value` records for `url` and `branch`, while origin's tracking
+/// ref (`tracking`) is still the witness it was observed with.
+fn witnessed_tip(value: &str, url: &str, branch: &str, tracking: Option<&str>) -> Option<String> {
+    let fields = value.strip_prefix(&evidence_prefix(url, branch))?;
+    // Values kept before witnesses have no witness to check against.
+    let [tip, witness, _token] = fields.split(' ').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    // Only a missing tracking ref can witness a missing branch.
+    let coherent = tip != "absent" || witness == NO_TRACKING;
+    (coherent && witness == tracking.unwrap_or(NO_TRACKING)).then(|| tip.to_owned())
+}
+
+/// The tip a status read counts from, read without writing anything: the
+/// evidence in `.git/config`, or the pending observation that replaced it.
+/// Unknown once the tracking ref has moved on, when the file's value was
+/// invalidated, or when the settings cannot tell whether an observation is
+/// pending.
+fn observed_tip(dir: &Path, repo: &git2::Repository, url: &str, branch: &str) -> Option<String> {
+    let kept = kept_evidence(repo);
+    if invalidated(repo, kept.as_deref()) {
+        return None;
+    }
+    let value = match pending_evidence(dir).ok()? {
+        Some(pending) if pending.replaces == kept => pending.evidence,
+        _ => kept?,
+    };
+    let tracking = origin_tracking_tip(repo, branch);
+    witnessed_tip(&value, url, branch, tracking.as_deref())
+}
+
+/// The pending observation, if there is one, or an error when the settings
+/// cannot be read or hold one that does not parse.
+fn pending_evidence(dir: &Path) -> Result<Option<PendingEvidence>> {
+    let Some(conn) = connection(dir, OpenFlags::SQLITE_OPEN_READ_ONLY)? else {
+        return Ok(None);
+    };
+    let Some(raw) = setting(&conn, PENDING_EVIDENCE)? else {
+        return Ok(None);
+    };
+    let pending = serde_json::from_str(&raw).context("Invalid pending backup branch evidence")?;
+    Ok(Some(pending))
+}
+
+/// Whether the pending `row` was kept in place of `value`.
+fn row_replaces(row: &str, value: Option<&str>) -> bool {
+    serde_json::from_str::<PendingEvidence>(row)
+        .is_ok_and(|pending| pending.replaces.as_deref() == value)
+}
+
+/// Write `evidence` to `.git/config` under a new token, or keep it pending in
+/// the library settings when the file cannot take it, as while another writer
+/// holds its lock. Evidence the file already holds gets a new token too, so
+/// what an earlier observation kept never stands for this one.
+fn record_branch_evidence(dir: &Path, evidence: &str) -> Result<()> {
+    let repo = git2::Repository::open(dir)?;
+    let mut config = local_config(&repo)?;
+    let kept = config.get_string(BRANCH_EVIDENCE).ok();
+    let seen = SeenPending::read(dir);
+    let value = with_token(evidence);
+    if let Err(refused) = config.set_str(BRANCH_EVIDENCE, &value) {
+        let pending = PendingEvidence {
+            replaces: kept,
+            evidence: value,
+        };
+        return keep_pending_evidence(dir, &pending, &seen).with_context(|| refused.to_string());
+    }
+    settle_written_evidence(dir, &repo, kept.as_deref(), &seen, &value);
+    Ok(())
+}
+
+/// Keep `pending` in the library settings, unless either store changed since
+/// the writer read them (`seen`). When the settings refuse it too, or the
+/// change cannot be ordered against it, invalidate the file's value instead.
+fn keep_pending_evidence(dir: &Path, pending: &PendingEvidence, seen: &SeenPending) -> Result<()> {
+    let repo = git2::Repository::open(dir)?;
+    match save_pending_evidence(dir, pending, seen) {
+        Ok(PendingOutcome::Kept | PendingOutcome::Superseded) => Ok(()),
+        Ok(PendingOutcome::Unordered(current)) => invalidate(&repo, current.as_deref()),
+        Err(refused) => {
+            if let Err(error) = invalidate(&repo, kept_evidence(&repo).as_deref()) {
+                log::warn!("{error:#}");
+            }
+            Err(refused)
+        }
+    }
+}
+
+fn save_pending_evidence(
+    dir: &Path,
+    pending: &PendingEvidence,
+    seen: &SeenPending,
+) -> Result<PendingOutcome> {
+    let mut conn = connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+        .context("No library settings can keep the branch evidence")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row = setting(&tx, PENDING_EVIDENCE)?;
+    // Read with the settings locked, so no other observation is kept meanwhile.
+    let current = kept_evidence(&git2::Repository::open(dir)?);
+    if current == pending.replaces && seen.is(row.as_deref()) {
+        save(&tx, PENDING_EVIDENCE, &serde_json::to_string(pending)?)?;
+        tx.commit()?;
+        return Ok(PendingOutcome::Kept);
+    }
+    // A row kept over the file's new value was kept by a writer that read the
+    // stores after this observation did.
+    let superseded = current != pending.replaces
+        && row
+            .as_deref()
+            .is_some_and(|row| row_replaces(row, current.as_deref()));
+    Ok(if superseded {
+        PendingOutcome::Superseded
+    } else {
+        PendingOutcome::Unordered(current)
+    })
+}
+
+/// Tidy up once `written` has replaced `replaced` in `.git/config`, and
+/// clear the marker of `replaced`. When the settings cannot be tidied, they
+/// may hold a later observation, so neither `written` nor the file's current
+/// value stands.
+fn settle_written_evidence(
+    dir: &Path,
+    repo: &git2::Repository,
+    replaced: Option<&str>,
+    seen: &SeenPending,
+    written: &str,
+) {
+    if let Err(error) = retire_pending_evidence(dir, seen, written) {
+        log::warn!("Could not discard pending backup branch evidence: {error:#}");
+        let current = git2::Repository::open(dir)
+            .ok()
+            .and_then(|fresh| kept_evidence(&fresh));
+        if let Err(error) = invalidate_both(repo, written, current.as_deref()) {
+            log::warn!("{error:#}");
+        }
+    }
+    if let Err(error) = clear_invalidation(repo, replaced) {
+        log::warn!("Could not clear invalidated backup branch evidence: {error:#}");
+    }
+}
+
+/// Delete the pending row that `written` superseded. A row kept over
+/// `written`, or over a value written to the file since, is later and stays.
+/// The row the writer read (`seen`) is earlier and goes, while the file still
+/// holds `written`. Any other row cannot be ordered against either value, so
+/// both are invalidated before it goes.
+fn retire_pending_evidence(dir: &Path, seen: &SeenPending, written: &str) -> Result<()> {
+    let Some(mut conn) = connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
+        return Ok(());
+    };
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(row) = setting(&tx, PENDING_EVIDENCE)? else {
+        return Ok(());
+    };
+    // Read with the settings locked, so no other observation is kept meanwhile.
+    let repo = git2::Repository::open(dir)?;
+    let current = kept_evidence(&repo);
+    if row_replaces(&row, Some(written)) || row_replaces(&row, current.as_deref()) {
+        return Ok(());
+    }
+    if current.as_deref() != Some(written) || !seen.is(Some(&row)) {
+        invalidate_both(&repo, written, current.as_deref())?;
+    }
+    tx.execute("DELETE FROM settings WHERE key=?1", [PENDING_EVIDENCE])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn invalidation_marker(repo: &git2::Repository, value: Option<&str>) -> PathBuf {
+    let digest = Sha256::digest(value.unwrap_or_default().as_bytes());
+    let name = format!("{INVALIDATION_MARKER_PREFIX}{digest:x}");
+    repo.path().join(name)
+}
+
+/// Whether `value`, as `.git/config` holds it, was invalidated. Only reads.
+fn invalidated(repo: &git2::Repository, value: Option<&str>) -> bool {
+    // A marker that cannot be ruled out counts.
+    !matches!(invalidation_marker(repo, value).try_exists(), Ok(false))
+}
+
+fn invalidate(repo: &git2::Repository, value: Option<&str>) -> Result<()> {
+    // The marker's presence is the record; its text only helps a reader.
+    fs::write(invalidation_marker(repo, value), value.unwrap_or_default())
+        .context("Could not invalidate the backup branch evidence")
+}
+
+fn invalidate_both(repo: &git2::Repository, written: &str, current: Option<&str>) -> Result<()> {
+    invalidate(repo, Some(written))?;
+    invalidate(repo, current)
+}
+
+/// Remove the marker of `value`, which the file no longer holds.
+fn clear_invalidation(repo: &git2::Repository, value: Option<&str>) -> Result<()> {
+    match fs::remove_file(invalidation_marker(repo, value)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Record what `refs`, as `url` advertised them, show of `branch`, given
+/// origin's tracking ref from before they were asked for, in the caller's
+/// observation turn. A tip is kept only with the tracking ref at it. A
+/// missing branch is kept only with the ref unchanged, then pruned, and the
+/// absence confirmed. So no tip is paired with a witness from another
+/// moment, and a branch that comes back always moves the witness.
 fn cache_advertised_tip(
     dir: &Path,
     url: &str,
     branch: &str,
     refs: &BTreeMap<String, String>,
+    tracking_before: Option<&str>,
 ) -> Result<()> {
-    let mut config = local_config(&git2::Repository::open(dir)?)?;
-    let branch_ref = format!("refs/heads/{branch}");
-    let tip = refs.get(&branch_ref).map_or("absent", String::as_str);
-    let value = format!("{}{tip}", evidence_prefix(url, branch));
-    if config.get_string(BRANCH_EVIDENCE).ok().as_ref() != Some(&value) {
-        config.set_str(BRANCH_EVIDENCE, &value)?;
+    // Only the usual tracking ref witnesses the branch, and only it is pruned.
+    if !tracks_branch_as_usual(dir, branch) {
+        return record_branch_evidence(dir, FORGOTTEN_EVIDENCE);
     }
-    Ok(())
+    let tracking = origin_tracking_tip(&git2::Repository::open(dir)?, branch);
+    let identity = evidence_prefix(url, branch);
+    let evidence = match refs.get(&format!("refs/heads/{branch}")) {
+        Some(tip) if tracking.as_deref() == Some(tip.as_str()) => {
+            format!("{identity}{tip} {tip}")
+        }
+        None if tracking.as_deref() == tracking_before => {
+            if absence_confirmed(dir, url, branch, tracking.as_deref()) {
+                format!("{identity}absent {NO_TRACKING}")
+            } else {
+                FORGOTTEN_EVIDENCE.to_owned()
+            }
+        }
+        _ => FORGOTTEN_EVIDENCE.to_owned(),
+    };
+    record_branch_evidence(dir, &evidence)
+}
+
+/// Whether origin's fetch refspec maps `branch` to its usual tracking ref.
+fn tracks_branch_as_usual(dir: &Path, branch: &str) -> bool {
+    let Ok(specs) = git_backup::run_git(dir, &["config", "--get-all", "remote.origin.fetch"])
+    else {
+        return false;
+    };
+    let spec = specs.trim_start_matches('+');
+    spec == "refs/heads/*:refs/remotes/origin/*"
+        || spec == format!("refs/heads/{branch}:refs/remotes/origin/{branch}")
+}
+
+/// Whether origin is left with no tracking ref for a branch that `url` did
+/// not have. A ref still at `stale` is deleted, as `git fetch --prune` would,
+/// and `url` is asked again, since a push may have brought the branch back
+/// before the ref went. Such a branch gets its tracking ref back.
+fn absence_confirmed(dir: &Path, url: &str, branch: &str, stale: Option<&str>) -> bool {
+    let Some(stale) = stale else {
+        return true;
+    };
+    // The ref tracks the fetch URL; another push URL says nothing about it.
+    if git_backup::raw_remote_url(dir).as_deref() != Some(url) {
+        return false;
+    }
+    let tracking_ref = format!("refs/remotes/origin/{branch}");
+    if git_backup::run_git(dir, &["update-ref", "-d", &tracking_ref, stale]).is_err() {
+        return false;
+    }
+    let branch_ref = format!("refs/heads/{branch}");
+    let Ok(refs) = advertised_backup_refs(dir, url, &branch_ref) else {
+        return false;
+    };
+    if let Some(tip) = refs.get(&branch_ref) {
+        // Only where no other fetch or push has put the ref meanwhile. Git
+        // refuses a tip whose commit was never fetched; a fetch restores it.
+        let restored = git_backup::run_git(dir, &["update-ref", &tracking_ref, tip, ""]);
+        if let Err(error) = restored {
+            log::debug!("Tracking ref left for the next fetch: {error:#}");
+        }
+        return false;
+    }
+    git2::Repository::open(dir).is_ok_and(|repo| origin_tracking_tip(&repo, branch).is_none())
 }
 
 pub(super) fn refresh_branch_evidence(dir: &Path, url: &str, branch: &str) -> Result<()> {
+    let _turn = observation_turn(dir)?;
+    observe_branch(dir, url, branch)
+}
+
+/// Ask `url` for `branch` and keep what it shows, in the caller's turn.
+fn observe_branch(dir: &Path, url: &str, branch: &str) -> Result<()> {
+    let tracking_before = origin_tracking_tip(&git2::Repository::open(dir)?, branch);
     let refs = advertised_backup_refs(dir, url, &format!("refs/heads/{branch}"))?;
-    cache_advertised_tip(dir, url, branch, &refs)
+    cache_advertised_tip(dir, url, branch, &refs, tracking_before.as_deref())
 }
 
 // A changed tracking ref or push source supersedes the old count even if the
@@ -225,19 +622,32 @@ fn refresh_transferred_tip(
     branch: &str,
     push_source: Option<&str>,
 ) -> Result<()> {
+    let _turn = observation_turn(dir)?;
     let repo = git2::Repository::open(dir)?;
-    if let Some(cached) = cached_tip(&repo, url, branch) {
-        let matches_cached_tip = |name: &str| {
+    let tracking = origin_tracking_tip(&repo, branch);
+    // Only a value that stands on its own can show that the file is current:
+    // a pending observation may be later than the file, and an invalidated
+    // value no longer counts.
+    let nothing_pending = matches!(pending_evidence(dir), Ok(None));
+    let kept =
+        kept_evidence(&repo).filter(|value| nothing_pending && !invalidated(&repo, Some(value)));
+    let file_tip = kept
+        .as_deref()
+        .and_then(|value| witnessed_tip(value, url, branch, tracking.as_deref()));
+    if let (Some(kept), Some(tip)) = (kept.as_deref(), file_tip) {
+        let at_tip = |name: &str| {
             repo.refname_to_id(name)
-                .is_ok_and(|oid| oid.to_string() == cached)
+                .is_ok_and(|oid| oid.to_string() == tip)
         };
         let tracking_ref = format!("refs/remotes/origin/{branch}");
-        if matches_cached_tip(&tracking_ref) && push_source.map_or(true, matches_cached_tip) {
-            return Ok(());
+        if at_tip(&tracking_ref) && push_source.map_or(true, at_tip) {
+            // The file is current: confirm it.
+            return record_branch_evidence(dir, without_token(kept));
         }
-        forget_branch_evidence(dir)?;
     }
-    refresh_branch_evidence(dir, url, branch)
+    // Retire what either store holds before the destination is asked.
+    record_branch_evidence(dir, FORGOTTEN_EVIDENCE)?;
+    observe_branch(dir, url, branch)
 }
 
 pub(super) fn after_branch_push(dir: &Path, push_url: &str, branch: &str) {
@@ -269,16 +679,10 @@ pub(super) fn commits_waiting(dir: &Path, branch: &str, fetch_url: &str) -> Opti
         return None;
     }
     let head = head.target()?;
-    let tracking_ref = format!("refs/remotes/origin/{branch}");
-    let fetch_specs =
-        git_backup::run_git(dir, &["config", "--get-all", "remote.origin.fetch"]).ok()?;
-    let fetch_spec = fetch_specs.trim_start_matches('+');
-    if fetch_spec != "refs/heads/*:refs/remotes/origin/*"
-        && fetch_spec != format!("refs/heads/{branch}:{tracking_ref}")
-    {
+    if !tracks_branch_as_usual(dir, branch) {
         return None;
     }
-    let tip = cached_tip(&repo, fetch_url, branch)?;
+    let tip = observed_tip(dir, &repo, fetch_url, branch)?;
     let waiting = if tip == "absent" {
         let mut walk = repo.revwalk().ok()?;
         walk.push(head).ok()?;
@@ -489,10 +893,13 @@ fn confirmed_at_destination(dir: &Path, branch: &str, stored: &Stored) -> Result
     if !check_origin_branch && !default_push_is_current(dir, branch)? {
         return Ok(false);
     }
+    // The tracking ref is read in the turn that keeps what origin shows.
+    let _turn = observation_turn(dir)?;
+    let tracking_before = origin_tracking_tip(&repo, branch);
     for url in urls.lines() {
         let refs = advertised_backup_refs(dir, url, &branch_ref)?;
         if check_origin_branch {
-            let _ = cache_advertised_tip(dir, url, branch, &refs);
+            let _ = cache_advertised_tip(dir, url, branch, &refs, tracking_before.as_deref());
         }
         if tags.iter().any(|(name, oid)| refs.get(name) != Some(oid)) {
             return Ok(false);
