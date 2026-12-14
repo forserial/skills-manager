@@ -420,8 +420,18 @@ fn a_read_of_the_refs_ends_no_failure_of_a_transfer() {
     assert_eq!(failures(&state), 0);
     assert_eq!(state.entry(key).unwrap().retry_after, None);
 
+    // A failure of the refs between two of a transfer ends nothing either:
+    // no objects came since.
     state.record_failure(&repository, now, Contact::Transfer);
     now = state.entry(key).unwrap().retry_after.unwrap();
+    state.record_failure(&repository, now, Contact::Refs);
+    assert!(state.entry(key).unwrap().failed_in_transfer);
+    assert!(!state.record_success(key, now, Contact::Refs));
+    assert_eq!(failures(&state), 2);
+    assert!(state.record_success(key, now, Contact::Transfer));
+    assert!(!state.entry(key).unwrap().failed_in_transfer);
+
+    // Failures of the refs alone end once the refs answer.
     state.record_failure(&repository, now, Contact::Refs);
     assert!(state.record_success(key, now, Contact::Refs));
     assert_eq!(failures(&state), 0);
@@ -968,38 +978,62 @@ fn a_failed_clone_backs_off_its_repository_and_its_secrets_are_not_kept() {
 }
 
 /// The outage a host relays names an scp-like address with an absolute path
-/// and a query. The error the check stores and the one the fetch returns
-/// keep the address and lose the query.
+/// and a query: with a user or none, at a host name or a bracketed IPv6
+/// literal. The error the check stores and the one the fetch returns keep
+/// the address and lose the query and fragment.
 #[test]
-fn an_absolute_scp_path_in_a_transfer_error_loses_its_query() {
+fn an_scp_address_in_a_transfer_error_loses_its_query_whatever_its_host() {
     let repo = test_repo();
-    let host = Host::answering(advertisement());
-    host.answer_fetches(relayed_error(
-        "upstream git@mirror.test:/srv/r.git?review_marker=sample returned error: 503",
-    ));
-    installed(
-        &repo.store,
-        SkillRecord {
-            source_revision: Some(OTHER_REVISION.to_string()),
-            remote_revision: Some(OTHER_REVISION.to_string()),
-            ..git_skill("a", &host.url)
-        },
-    );
-
-    let checked = cmd::check_skill_update_internal(&repo.store, "a", true, None);
-    assert!(checked.is_err(), "the comparison failed");
-    let stored_error = stored(&repo.store, "a")
-        .last_check_error
-        .unwrap_or_default();
     let compared = HashSet::from([(OTHER_REVISION.to_string(), "skills/a".to_string())]);
-    let returned = git_fetcher::unchanged_subtrees(&host.url, REVISION, &compared, None)
-        .map(|_| String::new())
-        .unwrap_or_else(|err| format!("{err:#}"));
-    for text in [&stored_error, &returned] {
-        assert!(
-            text.contains("mirror.test:/srv/r.git") && !text.contains("review_marker"),
-            "{text}"
+    for (id, relayed, kept) in [
+        (
+            "named",
+            "git@mirror.test:/srv/r.git?review_marker=sample",
+            "mirror.test:/srv/r.git",
+        ),
+        (
+            "userless",
+            "mirror.test:/srv/r.git?review_marker=sample",
+            "mirror.test:/srv/r.git",
+        ),
+        (
+            "bracketed",
+            "git@[::1]:/srv/r.git?review_marker=sample",
+            "[::1]:/srv/r.git",
+        ),
+        (
+            "bracketed_userless",
+            "[::1]:/srv/r.git?review_marker=sample#frag",
+            "[::1]:/srv/r.git",
+        ),
+    ] {
+        let host = Host::answering(advertisement());
+        host.answer_fetches(relayed_error(&format!(
+            "upstream {relayed} returned error: 503"
+        )));
+        installed(
+            &repo.store,
+            SkillRecord {
+                source_revision: Some(OTHER_REVISION.to_string()),
+                remote_revision: Some(OTHER_REVISION.to_string()),
+                ..git_skill(id, &host.url)
+            },
         );
+
+        let checked = cmd::check_skill_update_internal(&repo.store, id, true, None);
+        assert!(checked.is_err(), "{id}: the comparison failed");
+        let stored_error = stored(&repo.store, id).last_check_error.unwrap_or_default();
+        let returned = git_fetcher::unchanged_subtrees(&host.url, REVISION, &compared, None)
+            .map(|_| String::new())
+            .unwrap_or_else(|err| format!("{err:#}"));
+        for text in [&stored_error, &returned] {
+            assert!(
+                text.contains(&format!("upstream {kept} returned error: 503"))
+                    && !text.contains("review_marker")
+                    && !text.contains("frag"),
+                "{id}: {text}"
+            );
+        }
     }
 }
 
@@ -1591,6 +1625,138 @@ fn object_outage_probe() {
     assert!(held.is_held(), "{held:?}");
     let entry = reachability(&url).unwrap();
     assert_eq!((entry.consecutive_failures, entry.retry_after), (0, None));
+}
+
+#[test]
+fn a_mixed_outage_keeps_doubling_its_wait_until_a_transfer_goes_through() {
+    run_probe("mixed_outage_probe");
+}
+
+/// One host fails the fetch of objects, then the read of the refs, then the
+/// fetch of objects again after its refs answer, each time for a skill a
+/// round checks. No objects came in all that time, so each failure doubles
+/// the wait. A fetch of objects that goes through ends the failures.
+///
+/// The read of the refs that fails falls back to libgit2, which cannot
+/// follow this test's route to the host and finds the repository
+/// unreachable: the skill it was for leaves the rounds. So the repository
+/// has two skills, and the other one is checked after.
+#[test]
+#[ignore = "run by a_mixed_outage_keeps_doubling_its_wait_until_a_transfer_goes_through in a child process"]
+fn mixed_outage_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let repo = test_repo();
+    let (a, up) = locally_edited_skill(&repo.store, &root);
+    repo.store.set_setting("auto_update_apply", "off").unwrap();
+    let url = format!("{FAKE_HOST}up");
+    write(&up, "skills/b/SKILL.md", "---\nname: b\n---\nv1\n");
+    let b_installed = commit(&up, "skills/b/notes.md", "notes v1\n");
+    let b = install(&repo.store, &url, "skills/b", &b_installed);
+    let head = commit(&up, "skills/a/notes.md", "notes v2\n");
+    let host = Host::answering(advertisement_at(&head));
+    host.answer_fetches(relayed_outage());
+    route_fake_host_to(host.url.strip_suffix("/owner/skills.git").unwrap());
+    let in_transfer = || reachability(&url).unwrap().failed_in_transfer;
+    let checked = || {
+        [&a, &b]
+            .into_iter()
+            .filter(|id| !source_state::skipped_by_rounds(&stored(&repo.store, id)))
+            .count()
+    };
+
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.failed), (1, 1));
+    assert_eq!(backoff(&url), (1, 1), "the objects did not come");
+    assert!(in_transfer());
+
+    end_waits();
+    host.answer(status("503 Service Unavailable"));
+    run_round_blocking(&repo.store).unwrap();
+    assert_eq!(backoff(&url), (2, 2), "the refs did not answer");
+    assert!(in_transfer(), "no objects came since the transfer failed");
+    assert_eq!(checked(), 1);
+
+    end_waits();
+    host.answer(advertisement_at(&head));
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.failed, round.probed), (1, 1, 0));
+    assert_eq!(
+        backoff(&url),
+        (3, 4),
+        "the refs answered, the objects did not come"
+    );
+
+    end_waits();
+    route_fake_host_to(&file_url(&root));
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.failed, round.probed), (1, 0, 0));
+    let entry = reachability(&url).unwrap();
+    assert_eq!(
+        (
+            entry.consecutive_failures,
+            entry.retry_after,
+            entry.failed_in_transfer
+        ),
+        (0, None, false)
+    );
+}
+
+#[test]
+fn a_probe_of_a_repository_whose_objects_failed_asks_for_objects() {
+    run_probe("terminal_skill_probe");
+}
+
+/// The only skill of a repository is unreachable since its clone failed
+/// after the refs answered, so no round checks it. When each wait is over,
+/// the round's probe asks for objects as well as the refs: their failure
+/// doubles the wait, and a fetch that goes through ends the failures. The
+/// skill stays unreachable: that is the owner's to end.
+#[test]
+#[ignore = "run by a_probe_of_a_repository_whose_objects_failed_asks_for_objects in a child process"]
+fn terminal_skill_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let repo = test_repo();
+    let (a, up) = locally_edited_skill(&repo.store, &root);
+    let head = commit(&up, "skills/a/notes.md", "notes v2\n");
+    let url = format!("{FAKE_HOST}up");
+    let host = Host::answering(advertisement_at(&head));
+    host.answer_fetches(relayed_outage());
+    route_fake_host_to(host.url.strip_suffix("/owner/skills.git").unwrap());
+
+    let _ = cmd::update_git_skill_internal(&repo.store, &a, None, None, None);
+    let unreachable = stored(&repo.store, &a);
+    assert_eq!(unreachable.update_status, source_state::SOURCE_UNREACHABLE);
+    assert_eq!(backoff(&url), (1, 1));
+    assert!(reachability(&url).unwrap().failed_in_transfer);
+
+    end_waits();
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.probed), (0, 1));
+    assert_eq!(backoff(&url), (2, 2), "the probe's objects did not come");
+
+    end_waits();
+    route_fake_host_to(&file_url(&root));
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.probed), (0, 1));
+    let entry = reachability(&url).unwrap();
+    assert_eq!(
+        (
+            entry.consecutive_failures,
+            entry.retry_after,
+            entry.failed_in_transfer
+        ),
+        (0, None, false)
+    );
+    let after = stored(&repo.store, &a);
+    assert_eq!(
+        (after.update_status, after.last_check_error),
+        (unreachable.update_status, unreachable.last_check_error),
+        "a probe changes no skill"
+    );
 }
 
 #[test]

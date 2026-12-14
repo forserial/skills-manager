@@ -1284,21 +1284,30 @@ fn without_credentials(err: anyhow::Error) -> anyhow::Error {
 }
 
 /// `text` with every remote address in it cut down as
-/// [`without_credentials`] does.
+/// [`without_credentials`] does. Scp-like addresses are cut down both before
+/// and after `backup_health::sanitize`, so that its own rewrites running
+/// first cannot keep one from being recognized.
 fn shown(text: &str) -> String {
-    without_scp_suffixes(&backup_health::sanitize(text)).into_owned()
+    let sanitized = backup_health::sanitize(&scp_addresses_shown(text));
+    scp_addresses_shown(&sanitized).into_owned()
 }
 
-/// `text` without the query and fragment of any scp-like address in it
-/// (`host:path?...#...`, the path relative or absolute), which can carry a
-/// token as a URL's can. `backup_health::sanitize` takes them from URLs
-/// only. A URL's `scheme://` is no scp-like address.
-fn without_scp_suffixes(text: &str) -> std::borrow::Cow<'_, str> {
-    static SCP_SUFFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    SCP_SUFFIX
+/// `text` with every scp-like address in it, `[user@]host:path`, cut down to
+/// its host and path: the user goes, and so do the query and fragment, which
+/// can carry a token as a URL's can. `backup_health::sanitize` takes those
+/// from URLs, and the user from an address at a host name only.
+///
+/// The host is a name of two characters or more, so a Windows drive (`C:`)
+/// is none, or a bracketed literal, as OpenSSH spells an IPv6 address
+/// (`[fe80::1%eth0]`). The path, relative or absolute, starts with neither
+/// `/` nor `:`, so neither a URL's `scheme://` nor a Rust path
+/// (`core::fetch`) is an address.
+fn scp_addresses_shown(text: &str) -> std::borrow::Cow<'_, str> {
+    static SCP_ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    SCP_ADDRESS
         .get_or_init(|| {
             regex::Regex::new(
-                r#"(?m)(^|[\s'"(\[=,])([A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:/?[^\s'"<>?#/][^\s'"<>?#]*)[?#][^\s'"<>]*"#,
+                r#"(?m)(^|[\s'"(\[=,])(?:[^\s'"<>@/\[\]]+@)?((?:\[[0-9A-Za-z:%._\-]+\]|[A-Za-z0-9][A-Za-z0-9._\-]+):/?[^\s'"<>?#/:][^\s'"<>?#]*)(?:[?#][^\s'"<>]*)?"#,
             )
             .unwrap()
         })
@@ -1314,6 +1323,35 @@ fn without_scp_suffixes(text: &str) -> std::borrow::Cow<'_, str> {
 fn transfer_failed(url: &str, err: anyhow::Error) -> anyhow::Error {
     auto_round_state::note_transfer_failure(url, &format!("{err:#}"));
     without_credentials(err)
+}
+
+/// Fetch the commit and trees of `revision` of `url` into a throwaway
+/// repository, only to learn whether objects come from it again. A round
+/// asks this of a repository whose objects failed to come, when no skill it
+/// checks will fetch any (sm-2eo.3): a read of the refs ends no such failure.
+/// The outcome is noted as a transfer's.
+pub(crate) fn fetch_head_objects(url: &str, revision: &str, proxy_url: Option<&str>) -> Result<()> {
+    // Only an object id reaches the command line.
+    if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("not an object id: {revision}");
+    }
+    // Declared before the repository, so its handles close first.
+    let temp = RemovedOnDrop(
+        std::env::temp_dir().join(format!("skills-manager-objects-{}", uuid::Uuid::new_v4())),
+    );
+    Repository::init_bare(&temp.0)?;
+    let args = [
+        "fetch",
+        "--no-tags",
+        "--depth=1",
+        "--filter=blob:none",
+        url,
+        revision,
+    ];
+    run_git_watched_at(&temp.0, &args, proxy_url, None, &None)
+        .map_err(|err| transfer_failed(url, err))?;
+    auto_round_state::note_transfer_succeeded(url);
+    Ok(())
 }
 
 /// Which `(revision, subpath)` pairs hold exactly the same directory at `head`.
@@ -1826,11 +1864,28 @@ mod tests {
             shown("'deploy@host.test:o/r?token=secret' and https://u:secret@h.test/o/r.git?key=secret ok"),
             "'host.test:o/r' and https://h.test/o/r.git ok"
         );
+        // With no user, and at a bracketed IPv6 literal, as OpenSSH spells it.
+        assert_eq!(
+            shown("upstream mirror.test:/srv/r.git?review_marker=sample returned error: 503"),
+            "upstream mirror.test:/srv/r.git returned error: 503"
+        );
+        assert_eq!(
+            shown("upstream git@[::1]:/srv/r.git?review_marker=sample returned error: 503"),
+            "upstream [::1]:/srv/r.git returned error: 503"
+        );
+        assert_eq!(
+            shown(
+                "from [::1]:/srv/r.git?review_marker=sample#frag and 'git@[fe80::1%eth0]:o/r#frag'"
+            ),
+            "from [::1]:/srv/r.git and '[fe80::1%eth0]:o/r'"
+        );
         // Text that only looks alike stays as it was.
         for message in [
             "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503",
             "status code: 503? retry later",
             "fatal: remote error: upload-pack: not our ref 1111",
+            r"could not lock C:\Users\me\repo?x and C:/Users/me/repo#x",
+            "panicked at core::fetch::run? see [1]: below",
         ] {
             assert_eq!(shown(message), message);
         }

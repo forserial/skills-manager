@@ -25,10 +25,11 @@
 //!   later rounds wait 1h, 2h, 4h and so on, up to 24h, after each failure in
 //!   a row. During the wait no automatic read asks it: its skills and
 //!   watched upstreams count as skipped. Any read that reaches the repository
-//!   ends the wait, a manual check or update included. When the refs answered
-//!   and the objects did not come (a clone, or the fetch that compares a
-//!   subdirectory), only a transfer that goes through ends it: a read of the
-//!   refs alone does not. Whether a repository
+//!   ends the wait, a manual check or update included. Once the refs
+//!   answered and the objects did not come (a clone, or the fetch that
+//!   compares a subdirectory), only a transfer that goes through ends it: a
+//!   read of the refs alone does not, nor does a failure of the refs before
+//!   objects come again. Whether a repository
 //!   can be reached depends on this device's network and credentials, so this
 //!   state lives in `fork-auto-round.json` beside the database, not in the
 //!   synced library. It names repositories without credentials, query or
@@ -42,8 +43,9 @@
 //! gone or unreachable until the owner acts
 //! ([`source_state::skipped_by_rounds`]). So when a wait is over and no skill
 //! a round checks is from that repository, the round asks the repository
-//! itself, once ([`due_probes`]). The answer moves the backoff on or ends it
-//! and changes no skill: ending `source_unreachable` stays the owner's act.
+//! itself, once ([`due_probes`]), and asks for objects as well when objects
+//! failed to come. The answer moves the backoff on or ends it and changes no
+//! skill: ending `source_unreachable` stays the owner's act.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
@@ -381,9 +383,10 @@ pub struct RepositoryReachability {
     /// Unix milliseconds of the last read that reached the repository since
     /// it first failed, and ended its failures.
     pub last_success_at: Option<i64>,
-    /// Whether the last failure was a transfer's: the refs answered, the
-    /// objects did not come. A read of the refs does not end such failures;
-    /// a transfer that goes through does.
+    /// Whether a transfer failed since objects last came: the refs answered,
+    /// the objects did not come. A read of the refs does not end such
+    /// failures, and a failure of the refs leaves this set; a transfer that
+    /// goes through ends them.
     pub failed_in_transfer: bool,
 }
 
@@ -415,8 +418,8 @@ enum Contact {
 
 /// Note that a read of `url`'s refs reached the repository, whatever it
 /// answered. It ends the repository's wait, whoever asked (a round, a manual
-/// check or update, an install or a watched upstream), unless the
-/// repository's last failure was a transfer's: see
+/// check or update, an install or a watched upstream), unless a transfer
+/// from the repository failed since objects last came: see
 /// [`note_transfer_succeeded`].
 pub(crate) fn note_remote_reachable(url: &str) {
     note_success(url, Contact::Refs);
@@ -446,8 +449,9 @@ pub(crate) fn note_remote_failure(url: &str, message: &str) {
 }
 
 /// Note that a transfer of objects from `url` failed with `message`, after
-/// its refs answered. It counts as [`note_remote_failure`] says, and a read
-/// of the refs alone does not end it: the refs answered all along.
+/// its refs answered. It counts as [`note_remote_failure`] says, and only a
+/// transfer that goes through ends it: the refs answered all along, and a
+/// later failure of theirs does not mean objects came.
 pub(crate) fn note_transfer_failure(url: &str, message: &str) {
     note_failure(url, message, Contact::Transfer);
 }
@@ -483,17 +487,34 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    /// Ask the repository for its head. `git_fetcher` notes the outcome; no
-    /// skill changes.
+    /// Ask the repository for its head. If a transfer from it failed since
+    /// objects last came, ask for the head's objects too: the refs answering
+    /// ends no such failure, so without them the failures and the wait that
+    /// is over would stay as they are, and every round would ask again.
+    /// `git_fetcher` notes the outcome; no skill changes.
     pub(crate) fn run(&self, proxy_url: Option<&str>) {
-        if let Err(err) =
+        let asked =
             git_fetcher::resolve_remote_revision(&self.url, self.branch.as_deref(), proxy_url)
-        {
+                .and_then(|head| {
+                    if self.failed_in_transfer() {
+                        git_fetcher::fetch_head_objects(&self.url, &head, proxy_url)
+                    } else {
+                        Ok(())
+                    }
+                });
+        if let Err(err) = asked {
             log::info!(
                 "skill auto-updater: asked {} again: {err:#}",
                 repository_for_url(&self.url).display_url
             );
         }
+    }
+
+    fn failed_in_transfer(&self) -> bool {
+        let key = repository_for_url(&self.url).key;
+        load_state()
+            .entry(&key)
+            .is_some_and(|entry| entry.failed_in_transfer)
     }
 }
 
@@ -665,7 +686,9 @@ impl RoundState {
         let entry = &mut self.repositories[index];
         entry.display_url = repository.display_url.clone();
         entry.last_failure_at = Some(now);
-        entry.failed_in_transfer = contact == Contact::Transfer;
+        // A failure of the refs after one of a transfer keeps it outstanding:
+        // no objects came between them.
+        entry.failed_in_transfer |= contact == Contact::Transfer;
         if !waiting {
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             entry.retry_after =
@@ -674,8 +697,8 @@ impl RoundState {
     }
 
     /// Whether anything changed: a repository with no failure on record has
-    /// nothing to note, and nor does one whose objects failed to come when
-    /// only its refs answered.
+    /// nothing to note, and nor does one whose objects failed to come since
+    /// they last did, when only its refs answered.
     fn record_success(&mut self, key: &str, now: i64, contact: Contact) -> bool {
         let Some(entry) = self.repositories.iter_mut().find(|entry| entry.key == key) else {
             return false;
