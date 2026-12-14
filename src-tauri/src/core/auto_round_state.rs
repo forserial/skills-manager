@@ -11,10 +11,11 @@
 //!   updates never read the record. An owner's act forgets it: an update or
 //!   merge that is applied, a pin or an unpin, an install or reinstall,
 //!   `skills set-source`, keeping the skill as local, resolving a sync
-//!   conflict on it, and removing the skill. A round remembers a hold only if
-//!   none of those came during its attempt (this device counts them), and
-//!   only at the remote revision it checked and tried. A round forgets the
-//!   hold of a skill that is up to date. It is a fork file, so it syncs with
+//!   conflict on it, and removing the skill. The update itself remembers the
+//!   hold as it decides on it, under the repo lock, at the remote revision it
+//!   staged, and only for a round's attempt during which none of those came
+//!   (this device counts them). A round forgets the hold of a skill that is
+//!   up to date. It is a fork file, so it syncs with
 //!   the library: the library content that was held on one device is held on
 //!   another.
 //! - **Repository backoff.** A remote read that cannot reach a repository,
@@ -24,7 +25,10 @@
 //!   later rounds wait 1h, 2h, 4h and so on, up to 24h, after each failure in
 //!   a row. During the wait no automatic read asks it: its skills and
 //!   watched upstreams count as skipped. Any read that reaches the repository
-//!   ends the wait, a manual check or update included. Whether a repository
+//!   ends the wait, a manual check or update included. When the refs answered
+//!   and the objects did not come (a clone, or the fetch that compares a
+//!   subdirectory), only a transfer that goes through ends it: a read of the
+//!   refs alone does not. Whether a repository
 //!   can be reached depends on this device's network and credentials, so this
 //!   state lives in `fork-auto-round.json` beside the database, not in the
 //!   synced library. It names repositories without credentials, query or
@@ -41,6 +45,7 @@
 //! itself, once ([`due_probes`]). The answer moves the backoff on or ends it
 //! and changes no skill: ending `source_unreachable` stays the owner's act.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
@@ -56,10 +61,10 @@ use super::fork_files::{self, ForkConcern};
 use super::repo_lock::RepoLock;
 use super::skill_auto_updater::{self, RoundCounts};
 use super::skill_store::{SkillRecord, SkillStore};
-use super::source_state::{self, generation};
+use super::source_state;
 use super::update_outcome::UpdateOutcome;
 use super::{backup_health, central_repo, git_fetcher, pinning};
-use crate::commands::skills::{git_source_from_skill, UpdateSkillResult};
+use crate::commands::skills::{git_source_from_skill, PendingRemoval};
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -160,102 +165,80 @@ fn forget_stale_hold(store: &SkillStore, skill_id: &str) {
     }
 }
 
-/// What a round's update attempt starts from, read just before it, so that
-/// a hold it reports is remembered only if nobody acted on the skill since.
-pub(crate) struct HoldAttempt {
-    skill_id: String,
-    source_key: String,
-    installed_revision: Option<String>,
-    /// The remote revision the round checked and tries: the only one a hold
-    /// of the attempt can be about.
-    attempted_revision: String,
-    /// Answers saved for the skill before the attempt. A held attempt saves
-    /// exactly one more.
-    answers_before: u64,
-    /// The skill's last owner's act before the attempt; see
-    /// [`last_owner_act`].
-    owner_act_before: u64,
+thread_local! {
+    /// The automatic round's update attempt this thread runs, if any: the
+    /// skill, and its last owner's act when the attempt began.
+    static AUTOMATIC_ATTEMPT: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
 }
 
-impl HoldAttempt {
-    /// Read `skill_id` as an update attempt at `attempted_revision`, the
-    /// remote revision the round checked, is about to. `None` when it
-    /// cannot be read; nothing is remembered for that attempt.
-    pub(crate) fn before(
-        store: &SkillStore,
-        skill_id: &str,
-        attempted_revision: &str,
-    ) -> Option<Self> {
-        let skill = store.get_skill_by_id(skill_id).ok().flatten()?;
-        Some(Self {
-            source_key: source_key(&skill)?,
-            installed_revision: skill.source_revision,
-            attempted_revision: attempted_revision.to_string(),
-            answers_before: generation::current(store, skill_id).ok()?,
-            owner_act_before: last_owner_act(skill_id),
-            skill_id: skill_id.to_string(),
-        })
-    }
+/// An automatic round's update attempt of one skill, for as long as this
+/// lives. A hold the update decides on is remembered
+/// ([`remember_hold_unlocked`]); a manual update's never is. A round runs on
+/// one thread, its updates included.
+pub(crate) struct AutomaticAttempt(());
 
-    /// Remember the hold `result` reports for the attempt.
-    pub(crate) fn remember(self, store: &SkillStore, result: &UpdateSkillResult) {
-        self.remember_as(store, UpdateOutcome::from_git_update(result));
+impl AutomaticAttempt {
+    pub(crate) fn begin(skill_id: &str) -> Self {
+        let began = (skill_id.to_string(), last_owner_act(skill_id));
+        AUTOMATIC_ATTEMPT.with(|attempt| *attempt.borrow_mut() = Some(began));
+        Self(())
     }
+}
 
-    /// Remember that the attempt was held, with `outcome`, unless the skill
-    /// changed since; see [`Self::still_held`]. Under the repo lock, so no
-    /// owner's act comes between the look and the write. Whether it was
-    /// remembered.
-    fn remember_as(&self, store: &SkillStore, outcome: UpdateOutcome) -> bool {
-        let skill_id = self.skill_id.as_str();
-        let _lock = match RepoLock::acquire_foreground("remember automatic hold") {
-            Ok(lock) => lock,
-            Err(err) => {
-                log::warn!("could not remember the automatic hold of {skill_id}; the next round tries it again: {err:#}");
-                return false;
-            }
-        };
-        if !self.still_held(store) {
-            log::info!("skill auto-updater: {skill_id} changed after its update was held; the hold is not remembered");
-            return false;
-        }
-        let hold = AutoHold {
-            remote_revision: self.attempted_revision.clone(),
-            outcome,
-            held_at: now_ms(),
-            source_key: self.source_key.clone(),
-            installed_revision: self.installed_revision.clone(),
-        };
-        if let Err(err) = fork_files::write_unlocked(ForkConcern::AutoHold, skill_id, &hold) {
-            log::warn!("could not remember the automatic hold of {skill_id}; the next round tries it again: {err:#}");
-            return false;
-        }
-        true
+impl Drop for AutomaticAttempt {
+    fn drop(&mut self) {
+        AUTOMATIC_ATTEMPT.with(|attempt| attempt.borrow_mut().take());
     }
+}
 
-    /// Whether the skill is as the held attempt left it: still there and
-    /// not pinned, with no owner's act since the attempt started (a pin
-    /// undone by an unpin included), installed from the same source at the
-    /// same revision, with no answer saved since the attempt's own, and
-    /// waiting for the update at the attempted revision (a check since may
-    /// have found a newer one). Call with the repo lock held.
-    fn still_held(&self, store: &SkillStore) -> bool {
-        let Some(skill) = store.get_skill_by_id(&self.skill_id).ok().flatten() else {
-            return false;
-        };
-        let answers = generation::current(store, &self.skill_id).ok();
-        answers == Some(self.answers_before + 1)
-            && last_owner_act(&self.skill_id) == self.owner_act_before
-            && !pinning::holds_for(&skill.id, &skill.source_type)
-            && source_key(&skill).as_deref() == Some(self.source_key.as_str())
-            && skill.source_revision == self.installed_revision
-            && skill.update_status == "update_available"
-            && skill.remote_revision.as_deref() == Some(self.attempted_revision.as_str())
+/// Remember that the update of `skill` was held at `remote_revision`, the
+/// revision it staged: for approval of `pending_removals`, or of overwrites
+/// when there are none. Only for an automatic round's attempt
+/// ([`AutomaticAttempt`]) during which no owner's act came (a pin undone by
+/// an unpin included), and not while the skill is pinned.
+///
+/// The update calls this as it decides, with the repo lock held and `skill`,
+/// as the attempt read it, still what the skill is bound to: no answer saved
+/// since, the same source and installed revision.
+pub(crate) fn remember_hold_unlocked(
+    skill: &SkillRecord,
+    remote_revision: &str,
+    pending_removals: &[PendingRemoval],
+) {
+    let began = AUTOMATIC_ATTEMPT.with(|attempt| attempt.borrow().clone());
+    let Some((_, owner_act_before)) = began.filter(|(skill_id, _)| *skill_id == skill.id) else {
+        return;
+    };
+    let skill_id = skill.id.as_str();
+    if last_owner_act(skill_id) != owner_act_before
+        || pinning::holds_for(skill_id, &skill.source_type)
+    {
+        log::info!("skill auto-updater: the owner acted on {skill_id} while its update ran; its hold is not remembered");
+        return;
+    }
+    let Some(source_key) = source_key(skill) else {
+        return;
+    };
+    // One approval can cover both; the removals are the risk reported first.
+    let outcome = if pending_removals.is_empty() {
+        UpdateOutcome::HeldOverwrites
+    } else {
+        UpdateOutcome::HeldRemovals
+    };
+    let hold = AutoHold {
+        remote_revision: remote_revision.to_string(),
+        outcome,
+        held_at: now_ms(),
+        source_key,
+        installed_revision: skill.source_revision.clone(),
+    };
+    if let Err(err) = fork_files::write_unlocked(ForkConcern::AutoHold, skill_id, &hold) {
+        log::warn!("could not remember the automatic hold of {skill_id}; the next round tries it again: {err:#}");
     }
 }
 
 /// Forget the automatic hold of `skill_id`, because the owner acted on the
-/// skill, and count the act, so that no update attempt that started before
+/// skill, and count the act, so that no automatic attempt that began before
 /// it remembers a hold. Call with the repo lock held, as part of that act.
 /// Best effort: a record left behind only keeps rounds from trying the
 /// skill until its remote moves, and a manual update still tries.
@@ -396,8 +379,12 @@ pub struct RepositoryReachability {
     /// alone. `None` once it answered again.
     pub retry_after: Option<i64>,
     /// Unix milliseconds of the last read that reached the repository since
-    /// it first failed.
+    /// it first failed, and ended its failures.
     pub last_success_at: Option<i64>,
+    /// Whether the last failure was a transfer's: the refs answered, the
+    /// objects did not come. A read of the refs does not end such failures;
+    /// a transfer that goes through does.
+    pub failed_in_transfer: bool,
 }
 
 /// The repositories remote reads failed to reach lately, and those that
@@ -417,23 +404,55 @@ pub(crate) fn backing_off_url(url: &str) -> bool {
     load_state().is_waiting(&repository_for_url(url).key, now_ms())
 }
 
-/// Note that a remote read of `url` reached the repository, whatever it
-/// answered. It ends the repository's wait, whoever asked: a round, a
-/// manual check or update, an install or a watched upstream.
+/// What a remote read asked a repository for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Contact {
+    /// Its refs: `ls-remote`, or the advertisement a fetch starts with.
+    Refs,
+    /// Objects, after its refs: a clone, or the subtree comparison's fetch.
+    Transfer,
+}
+
+/// Note that a read of `url`'s refs reached the repository, whatever it
+/// answered. It ends the repository's wait, whoever asked (a round, a manual
+/// check or update, an install or a watched upstream), unless the
+/// repository's last failure was a transfer's: see
+/// [`note_transfer_succeeded`].
 pub(crate) fn note_remote_reachable(url: &str) {
+    note_success(url, Contact::Refs);
+}
+
+/// Note that a transfer of objects from `url` went through. It ends the
+/// repository's wait and failures, a transfer's included.
+pub(crate) fn note_transfer_succeeded(url: &str) {
+    note_success(url, Contact::Transfer);
+}
+
+fn note_success(url: &str, contact: Contact) {
     if !may_save_state() {
         return;
     }
     let key = repository_for_url(url).key;
     let now = now_ms();
-    change_state(|state| state.record_success(&key, now));
+    change_state(|state| state.record_success(&key, now, contact));
 }
 
-/// Note that a remote read of `url` failed with `message`. Only a failure
+/// Note that a read of `url`'s refs failed with `message`. Only a failure
 /// to reach the repository ([`source_state::is_unreachable`]) or a server
 /// error at its host ([`source_state::is_service_outage`]) counts against
 /// the repository. Anything else, a missing branch say, is about one skill.
 pub(crate) fn note_remote_failure(url: &str, message: &str) {
+    note_failure(url, message, Contact::Refs);
+}
+
+/// Note that a transfer of objects from `url` failed with `message`, after
+/// its refs answered. It counts as [`note_remote_failure`] says, and a read
+/// of the refs alone does not end it: the refs answered all along.
+pub(crate) fn note_transfer_failure(url: &str, message: &str) {
+    note_failure(url, message, Contact::Transfer);
+}
+
+fn note_failure(url: &str, message: &str, contact: Contact) {
     if !may_save_state()
         || !(source_state::is_unreachable(message) || source_state::is_service_outage(message))
     {
@@ -442,7 +461,7 @@ pub(crate) fn note_remote_failure(url: &str, message: &str) {
     let repository = repository_for_url(url);
     let now = now_ms();
     change_state(|state| {
-        state.record_failure(&repository, now);
+        state.record_failure(&repository, now, contact);
         true
     });
 }
@@ -627,7 +646,7 @@ impl RoundState {
     /// A failure during the wait does not lengthen it: rounds ask nothing
     /// then, so it came from a read someone asked for, and the wait is
     /// counted in automatic attempts.
-    fn record_failure(&mut self, repository: &Repository, now: i64) {
+    fn record_failure(&mut self, repository: &Repository, now: i64, contact: Contact) {
         let waiting = self.is_waiting(&repository.key, now);
         let index = match self
             .repositories
@@ -646,6 +665,7 @@ impl RoundState {
         let entry = &mut self.repositories[index];
         entry.display_url = repository.display_url.clone();
         entry.last_failure_at = Some(now);
+        entry.failed_in_transfer = contact == Contact::Transfer;
         if !waiting {
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             entry.retry_after =
@@ -654,14 +674,19 @@ impl RoundState {
     }
 
     /// Whether anything changed: a repository with no failure on record has
-    /// nothing to note.
-    fn record_success(&mut self, key: &str, now: i64) -> bool {
+    /// nothing to note, and nor does one whose objects failed to come when
+    /// only its refs answered.
+    fn record_success(&mut self, key: &str, now: i64, contact: Contact) -> bool {
         let Some(entry) = self.repositories.iter_mut().find(|entry| entry.key == key) else {
             return false;
         };
+        if entry.failed_in_transfer && contact == Contact::Refs {
+            return false;
+        }
         entry.consecutive_failures = 0;
         entry.retry_after = None;
         entry.last_success_at = Some(now);
+        entry.failed_in_transfer = false;
         true
     }
 

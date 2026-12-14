@@ -589,20 +589,25 @@ pub fn clone_repo_ref_scoped(
 ) -> Result<PathBuf> {
     if let Some(subpath) = sparse_pattern(subpath) {
         match clone_repo_sparse(url, branch, &subpath, cancel, proxy_url, &on_progress) {
-            Ok(dir) => return Ok(dir),
+            Ok(dir) => {
+                auto_round_state::note_transfer_succeeded(url);
+                return Ok(dir);
+            }
             Err(e) if is_cancellation(&e) => return Err(without_credentials(e)),
             Err(e) => {
                 log::info!(
                     "narrow clone of '{subpath}' from {} unavailable, using a full checkout: {}",
-                    backup_health::sanitize(url),
+                    shown(url),
                     without_credentials(e)
                 );
             }
         }
     }
 
-    clone_repo_full(url, branch, cancel, proxy_url, on_progress)
-        .map_err(|err| transfer_failed(url, err))
+    let dir = clone_repo_full(url, branch, cancel, proxy_url, on_progress)
+        .map_err(|err| transfer_failed(url, err))?;
+    auto_round_state::note_transfer_succeeded(url);
+    Ok(dir)
 }
 
 /// Whether an error is a user cancellation rather than a fault worth retrying
@@ -1270,7 +1275,7 @@ impl Drop for RemovedOnDrop {
 /// that names none is returned as it was.
 fn without_credentials(err: anyhow::Error) -> anyhow::Error {
     let message = format!("{err:#}");
-    let shown = without_scp_suffixes(&backup_health::sanitize(&message)).into_owned();
+    let shown = shown(&message);
     if shown == message {
         err
     } else {
@@ -1278,15 +1283,22 @@ fn without_credentials(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// `text` with every remote address in it cut down as
+/// [`without_credentials`] does.
+fn shown(text: &str) -> String {
+    without_scp_suffixes(&backup_health::sanitize(text)).into_owned()
+}
+
 /// `text` without the query and fragment of any scp-like address in it
-/// (`host:path?...#...`), which can carry a token as a URL's can.
-/// `backup_health::sanitize` takes them from URLs only.
+/// (`host:path?...#...`, the path relative or absolute), which can carry a
+/// token as a URL's can. `backup_health::sanitize` takes them from URLs
+/// only. A URL's `scheme://` is no scp-like address.
 fn without_scp_suffixes(text: &str) -> std::borrow::Cow<'_, str> {
     static SCP_SUFFIX: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     SCP_SUFFIX
         .get_or_init(|| {
             regex::Regex::new(
-                r#"(?m)(^|[\s'"(\[=,])([A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:[^\s'"<>?#/][^\s'"<>?#]*)[?#][^\s'"<>]*"#,
+                r#"(?m)(^|[\s'"(\[=,])([A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:/?[^\s'"<>?#/][^\s'"<>?#]*)[?#][^\s'"<>]*"#,
             )
             .unwrap()
         })
@@ -1296,10 +1308,11 @@ fn without_scp_suffixes(text: &str) -> std::borrow::Cow<'_, str> {
 /// `err`, from a transfer from `url` after its refs were read, cut down as
 /// [`without_credentials`] does. A failure to reach the repository, or a
 /// server error at its host, counts against it for the automatic rounds'
-/// backoff, as a failed read of its refs does (sm-2eo.3); a missing object
-/// or path is about the one transfer.
+/// backoff, as a failed read of its refs does (sm-2eo.3), and only a transfer
+/// that goes through ends it; a missing object or path is about the one
+/// transfer.
 fn transfer_failed(url: &str, err: anyhow::Error) -> anyhow::Error {
-    auto_round_state::note_remote_failure(url, &format!("{err:#}"));
+    auto_round_state::note_transfer_failure(url, &format!("{err:#}"));
     without_credentials(err)
 }
 
@@ -1351,6 +1364,7 @@ pub fn unchanged_subtrees(
         args.extend(revs);
         run_git_watched_at(&temp, &args, proxy_url, None, &None)
             .map_err(|err| transfer_failed(url, err))?;
+        auto_round_state::note_transfer_succeeded(url);
 
         let repo = Repository::open_bare(&temp)?;
         // The directory's tree, then the `.gitattributes` entry (or its absence)
@@ -1803,6 +1817,10 @@ mod tests {
         assert_eq!(
             shown("fatal: could not read from git@host.test:owner/skills.git?key=secret#frag"),
             "fatal: could not read from host.test:owner/skills.git"
+        );
+        assert_eq!(
+            shown("fatal: remote error: upstream git@mirror.test:/srv/r.git?review_marker=sample#frag returned error: 503"),
+            "fatal: remote error: upstream mirror.test:/srv/r.git returned error: 503"
         );
         assert_eq!(
             shown("'deploy@host.test:o/r?token=secret' and https://u:secret@h.test/o/r.git?key=secret ok"),

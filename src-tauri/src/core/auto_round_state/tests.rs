@@ -18,6 +18,7 @@ use crate::commands::skills as cmd;
 use crate::core::merge::resolve::ResolveAction;
 use crate::core::skill_auto_updater::run_round_blocking;
 use crate::core::skill_update_merge::MergeMode;
+use crate::core::source_state::generation;
 use crate::core::watched_upstreams::{self, NewWatch};
 use crate::core::{baseline, installer};
 use std::io::{Read, Write};
@@ -31,7 +32,6 @@ use tempfile::{tempdir, TempDir};
 
 const REVISION: &str = "1111111111111111111111111111111111111111";
 const OTHER_REVISION: &str = "2222222222222222222222222222222222222222";
-const THIRD_REVISION: &str = "3333333333333333333333333333333333333333";
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
 struct TestRepo {
@@ -241,14 +241,19 @@ fn pkt_line(payload: &str) -> String {
 /// branch, is at [`REVISION`]. Enough for `ls-remote`, and for a fetch to
 /// ask for objects by id the way the subtree comparison does.
 fn advertisement() -> Vec<u8> {
+    advertisement_at(REVISION)
+}
+
+/// [`advertisement`], with `main` at `head`.
+fn advertisement_at(head: &str) -> Vec<u8> {
     let pkt = pkt_line;
     let capabilities = "multi_ack_detailed no-done side-band-64k shallow filter \
                         allow-tip-sha1-in-want allow-reachable-sha1-in-want";
     let body = format!(
         "{}0000{}{}0000",
         pkt("# service=git-upload-pack\n"),
-        pkt(&format!("{REVISION} HEAD\0{capabilities}\n")),
-        pkt(&format!("{REVISION} refs/heads/main\n")),
+        pkt(&format!("{head} HEAD\0{capabilities}\n")),
+        pkt(&format!("{head} refs/heads/main\n")),
     );
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\
@@ -262,9 +267,14 @@ fn advertisement() -> Vec<u8> {
 /// outage: git repeats the message, which names a URL with a credential and
 /// a signed query.
 fn relayed_outage() -> Vec<u8> {
-    let body = pkt_line(
-        "ERR upstream https://user:secret-token@mirror.test/o/r.git?key=secret returned error: 503\n",
-    );
+    relayed_error(
+        "upstream https://user:secret-token@mirror.test/o/r.git?key=secret returned error: 503",
+    )
+}
+
+/// A fetch of objects turned away with `message`, which git repeats.
+fn relayed_error(message: &str) -> Vec<u8> {
+    let body = pkt_line(&format!("ERR {message}\n"));
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-result\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -300,7 +310,7 @@ fn plant_failures(url: &str, failures: u32) {
         consecutive_failures: failures,
         last_failure_at: Some(now),
         retry_after: Some(now + millis(wait_after(failures))),
-        last_success_at: None,
+        ..RepositoryReachability::default()
     });
     save_state(&state).unwrap();
 }
@@ -329,16 +339,6 @@ fn plant_hold(store: &SkillStore, skill_id: &str, remote_revision: &str) {
     fork_files::write(ForkConcern::AutoHold, skill_id, &hold).unwrap();
 }
 
-/// What a held update saves for `skill_id`: one answer, waiting at
-/// `remote_revision`.
-fn save_held_answer(store: &SkillStore, skill_id: &str, remote_revision: &str) {
-    let _lock = RepoLock::acquire_foreground("test").unwrap();
-    generation::advance(store, skill_id).unwrap();
-    store
-        .update_skill_check_state(skill_id, Some(remote_revision), "update_available", None)
-        .unwrap();
-}
-
 // ── the backoff schedule ──
 
 #[test]
@@ -359,12 +359,12 @@ fn a_repository_that_fails_is_asked_again_after_a_growing_wait_and_a_success_res
     let mut now = 1_000;
     let mut waits = Vec::new();
     for _ in 0..7 {
-        state.record_failure(&repository, now);
+        state.record_failure(&repository, now, Contact::Refs);
         let retry_after = state.entry(key).unwrap().retry_after.unwrap();
         assert!(state.is_waiting(key, retry_after - 1));
         assert!(!state.is_waiting(key, retry_after));
         // A read someone asked for during the wait does not lengthen it.
-        state.record_failure(&repository, retry_after - 1);
+        state.record_failure(&repository, retry_after - 1, Contact::Refs);
         assert_eq!(state.entry(key).unwrap().retry_after, Some(retry_after));
         waits.push((retry_after - now) / HOUR_MS);
         now = retry_after;
@@ -376,7 +376,7 @@ fn a_repository_that_fails_is_asked_again_after_a_growing_wait_and_a_success_res
         now
     ));
 
-    assert!(state.record_success(key, now));
+    assert!(state.record_success(key, now, Contact::Refs));
     let entry = state.entry(key).unwrap();
     assert_eq!(
         (
@@ -386,14 +386,45 @@ fn a_repository_that_fails_is_asked_again_after_a_growing_wait_and_a_success_res
         ),
         (0, None, Some(now))
     );
-    state.record_failure(&repository, now);
+    state.record_failure(&repository, now, Contact::Refs);
     let entry = state.entry(key).unwrap();
     assert_eq!(
         (entry.consecutive_failures, entry.retry_after),
         (1, Some(now + HOUR_MS))
     );
     // A repository that never failed has nothing to note.
-    assert!(!RoundState::default().record_success(key, now));
+    assert!(!RoundState::default().record_success(key, now, Contact::Refs));
+}
+
+/// The refs of a repository answer and its objects do not come: a read of
+/// the refs alone, which is the start of every transfer, ends nothing, so
+/// the wait keeps doubling. A transfer that goes through ends it. Once the
+/// refs themselves fail, their answer ends it again.
+#[test]
+fn a_read_of_the_refs_ends_no_failure_of_a_transfer() {
+    let repository = repository_for_url("https://example.test/owner/skills");
+    let key = repository.key.as_str();
+    let mut state = RoundState::default();
+    let failures = |state: &RoundState| state.entry(key).unwrap().consecutive_failures;
+    let mut now = 1_000;
+    for expected in 1..=3 {
+        // The refs answer before the objects fail.
+        assert!(!state.record_success(key, now, Contact::Refs));
+        state.record_failure(&repository, now, Contact::Transfer);
+        assert_eq!(failures(&state), expected);
+        now = state.entry(key).unwrap().retry_after.unwrap();
+    }
+    assert_eq!(state.entry(key).unwrap().last_success_at, None);
+
+    assert!(state.record_success(key, now, Contact::Transfer));
+    assert_eq!(failures(&state), 0);
+    assert_eq!(state.entry(key).unwrap().retry_after, None);
+
+    state.record_failure(&repository, now, Contact::Transfer);
+    now = state.entry(key).unwrap().retry_after.unwrap();
+    state.record_failure(&repository, now, Contact::Refs);
+    assert!(state.record_success(key, now, Contact::Refs));
+    assert_eq!(failures(&state), 0);
 }
 
 #[test]
@@ -936,6 +967,42 @@ fn a_failed_clone_backs_off_its_repository_and_its_secrets_are_not_kept() {
     assert_eq!(backoff(&url), (1, 1));
 }
 
+/// The outage a host relays names an scp-like address with an absolute path
+/// and a query. The error the check stores and the one the fetch returns
+/// keep the address and lose the query.
+#[test]
+fn an_absolute_scp_path_in_a_transfer_error_loses_its_query() {
+    let repo = test_repo();
+    let host = Host::answering(advertisement());
+    host.answer_fetches(relayed_error(
+        "upstream git@mirror.test:/srv/r.git?review_marker=sample returned error: 503",
+    ));
+    installed(
+        &repo.store,
+        SkillRecord {
+            source_revision: Some(OTHER_REVISION.to_string()),
+            remote_revision: Some(OTHER_REVISION.to_string()),
+            ..git_skill("a", &host.url)
+        },
+    );
+
+    let checked = cmd::check_skill_update_internal(&repo.store, "a", true, None);
+    assert!(checked.is_err(), "the comparison failed");
+    let stored_error = stored(&repo.store, "a")
+        .last_check_error
+        .unwrap_or_default();
+    let compared = HashSet::from([(OTHER_REVISION.to_string(), "skills/a".to_string())]);
+    let returned = git_fetcher::unchanged_subtrees(&host.url, REVISION, &compared, None)
+        .map(|_| String::new())
+        .unwrap_or_else(|err| format!("{err:#}"));
+    for text in [&stored_error, &returned] {
+        assert!(
+            text.contains("mirror.test:/srv/r.git") && !text.contains("review_marker"),
+            "{text}"
+        );
+    }
+}
+
 // ── what forgets a hold ──
 
 /// The owner's acts that need no upstream. Applying an update, completing
@@ -1067,81 +1134,65 @@ fn a_round_forgets_the_hold_of_a_skill_that_is_up_to_date() {
     assert_eq!(auto_hold("a"), None);
 }
 
-/// An owner's act that comes after a round's update was held, but before
-/// the round remembers the hold, wins: the hold is not remembered. So does
-/// a check that finds the remote moved on again: the hold would be about a
-/// revision the round never tried. A real apply in that window is in
-/// `held_revision_probe`.
+/// The update of a skill remembers the hold it decides on only for an
+/// automatic round's attempt of that skill, and only if no owner's act came
+/// during the attempt and the skill is not pinned. An update whose skill was
+/// removed, re-pointed or answered for again while its source was read
+/// decides nothing (sm-2eo.4).
 #[test]
-fn a_late_hold_does_not_undo_an_owners_act() {
+fn only_a_rounds_attempt_that_no_owners_act_interrupted_remembers_its_hold() {
     let repo = test_repo();
     let url = closed_port_url();
     let ids = [
         "pinned",
         "pinned_and_unpinned",
-        "removed",
-        "applied",
-        "checked_again",
+        "another_skills_attempt",
+        "manual",
         "unchanged",
     ];
-    let mut attempts = Vec::new();
     for id in ids {
         installed_from(&repo.store, id, &url);
-        attempts.push(HoldAttempt::before(&repo.store, id, OTHER_REVISION).unwrap());
-        save_held_answer(&repo.store, id, OTHER_REVISION);
     }
-
-    pinning::pin(&repo.store, "pinned", None).unwrap();
-    // Undone, the pin leaves the skill as it was; the owner acted all the
-    // same.
-    pinning::pin(&repo.store, "pinned_and_unpinned", None).unwrap();
-    pinning::unpin(&repo.store, "pinned_and_unpinned").unwrap();
-    cmd::delete_managed_skills_by_ids(&repo.store, &["removed".to_string()]).unwrap();
-    {
-        // What an applied update saves: an answer, and the new revision.
+    // What the update calls as it decides to hold, at the revision it staged.
+    let decide = |id: &str| {
         let _lock = RepoLock::acquire_foreground("test").unwrap();
-        generation::advance(&repo.store, "applied").unwrap();
-        repo.store
-            .update_skill_source_metadata(
-                "applied",
-                Some(&url),
-                Some("skills/a"),
-                None,
-                Some(OTHER_REVISION),
-            )
-            .unwrap();
-        repo.store
-            .update_skill_check_state("applied", Some(OTHER_REVISION), "up_to_date", None)
-            .unwrap();
+        remember_hold_unlocked(&stored(&repo.store, id), OTHER_REVISION, &[]);
+    };
+
+    {
+        let _attempt = AutomaticAttempt::begin("pinned");
+        pinning::pin(&repo.store, "pinned", None).unwrap();
+        decide("pinned");
     }
     {
-        // What a manual check that finds a newer revision saves: no answer.
-        let _lock = RepoLock::acquire_foreground("test").unwrap();
-        repo.store
-            .update_skill_check_state(
-                "checked_again",
-                Some(THIRD_REVISION),
-                "update_available",
-                None,
-            )
-            .unwrap();
+        // Undone, the pin leaves the skill as it was; the owner acted all
+        // the same.
+        let _attempt = AutomaticAttempt::begin("pinned_and_unpinned");
+        pinning::pin(&repo.store, "pinned_and_unpinned", None).unwrap();
+        pinning::unpin(&repo.store, "pinned_and_unpinned").unwrap();
+        decide("pinned_and_unpinned");
+    }
+    {
+        let _attempt = AutomaticAttempt::begin("unchanged");
+        decide("another_skills_attempt");
+    }
+    decide("manual");
+    {
+        let _attempt = AutomaticAttempt::begin("unchanged");
+        decide("unchanged");
     }
 
-    let remembered: Vec<bool> = attempts
-        .iter()
-        .map(|attempt| attempt.remember_as(&repo.store, UpdateOutcome::HeldOverwrites))
-        .collect();
-    assert_eq!(remembered, [false, false, false, false, false, true]);
     let held: Vec<&str> = ids
         .into_iter()
         .filter(|id| auto_hold(id).is_some())
         .collect();
     assert_eq!(held, ["unchanged"]);
+    let hold = auto_hold("unchanged").unwrap();
     assert_eq!(
-        auto_hold("unchanged").unwrap().remote_revision,
-        OTHER_REVISION
+        (hold.remote_revision.as_str(), hold.outcome),
+        (OTHER_REVISION, UpdateOutcome::HeldOverwrites)
     );
-    assert!(held_at_checked_remote(&repo.store, "unchanged"));
+    assert_eq!(hold.installed_revision.as_deref(), Some(REVISION));
 }
 
 // ── against a real upstream, in a child process ──
@@ -1274,6 +1325,33 @@ fn update_attempts(store: &SkillStore, skill_id: &str) -> u64 {
     generation::current(store, skill_id).unwrap()
 }
 
+/// A manual check of `skill_id`, as `skills check` makes it.
+fn check(store: &SkillStore, skill_id: &str) {
+    cmd::check_skill_update_internal(store, skill_id, true, None)
+        .unwrap_or_else(|err| panic!("{}", err.message));
+}
+
+/// A skill installed from `skills/a` of a new upstream at `root/up`, with a
+/// local edit an unattended update would replace, in a library whose rounds
+/// apply updates. Its id, and the upstream's folder.
+fn locally_edited_skill(store: &SkillStore, root: &Path) -> (String, PathBuf) {
+    let up = root.join("up");
+    write(&up, "skills/a/SKILL.md", "---\nname: a\n---\nv1\n");
+    init_upstream(&up);
+    let first = commit(&up, "skills/a/notes.md", "notes v1\n");
+    let a = install(store, &format!("{FAKE_HOST}up"), "skills/a", &first);
+    let library = PathBuf::from(stored(store, &a).central_path);
+    write(&library, "SKILL.md", "---\nname: a\n---\nmine\n");
+    store.set_setting("auto_update_apply", "on").unwrap();
+    (a, up)
+}
+
+/// From now on, this process's git fetches [`FAKE_HOST`] from `base`. Only
+/// in a probe's child process, which runs nothing else.
+fn route_fake_host_to(base: &str) {
+    std::env::set_var("GIT_CONFIG_KEY_0", format!("url.{base}/.insteadOf"));
+}
+
 #[test]
 fn a_held_skill_waits_for_its_remote_to_move_and_manual_updates_always_try() {
     run_probe("held_revision_probe");
@@ -1379,17 +1457,6 @@ fn held_revision_probe() {
     assert!(applied.content_changed && !applied.is_held());
     assert_eq!(auto_hold(&a), None);
 
-    // The owner approves and applies the update after a round's attempt was
-    // held and before the round remembers the hold: it is not remembered.
-    write(&library, "SKILL.md", "---\nname: a\n---\nmine again\n");
-    let fifth = commit(&up, "skills/a/notes.md", "notes v5\n");
-    let attempt = HoldAttempt::before(&repo.store, &a, &fifth).unwrap();
-    let held = cmd::update_git_skill_internal(&repo.store, &a, None, None, None).unwrap();
-    let approval = held.removal_approval.clone().expect("held for approval");
-    cmd::update_git_skill_internal(&repo.store, &a, None, None, Some(&approval)).unwrap();
-    attempt.remember(&repo.store, &held);
-    assert_eq!(auto_hold(&a), None);
-
     // Pointing the skill at a source forgets the hold.
     plant_hold(&repo.store, &a, REVISION);
     cmd::set_git_source_internal(
@@ -1407,6 +1474,126 @@ fn held_revision_probe() {
 }
 
 #[test]
+fn a_hold_names_the_revision_its_update_staged_not_the_one_checked_before() {
+    run_probe("staged_revision_probe");
+}
+
+/// The remote moves on between a round's check and its update. The update
+/// stages the newer revision and is held there, so the hold names that
+/// revision, and the next round, finding the remote still there, passes the
+/// skill over.
+#[test]
+#[ignore = "run by a_hold_names_the_revision_its_update_staged_not_the_one_checked_before in a child process"]
+fn staged_revision_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let repo = test_repo();
+    let (a, up) = locally_edited_skill(&repo.store, &root);
+    let checked = commit(&up, "skills/a/notes.md", "notes v2\n");
+    check(&repo.store, &a);
+    let staged = commit(&up, "skills/a/notes.md", "notes v3\n");
+
+    let attempt = AutomaticAttempt::begin(&a);
+    let held = cmd::update_git_skill_internal(&repo.store, &a, None, None, None).unwrap();
+    drop(attempt);
+    assert!(held.is_held(), "{held:?}");
+    assert_ne!(checked, staged);
+    assert_eq!(auto_hold(&a).map(|hold| hold.remote_revision), Some(staged));
+
+    let attempts = update_attempts(&repo.store, &a);
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.skipped_held, round.held_back), (1, 0), "{round:?}");
+    assert_eq!(update_attempts(&repo.store, &a), attempts);
+}
+
+#[test]
+fn a_round_tries_a_revision_no_update_staged_after_upstream_goes_back_to_it() {
+    run_probe("reset_upstream_probe");
+}
+
+/// A round checks R1, and its update stages R2 and is held there. Upstream
+/// then goes back to R1, and a manual check finds it there. No update ever
+/// staged R1, so the next round tries it.
+#[test]
+#[ignore = "run by a_round_tries_a_revision_no_update_staged_after_upstream_goes_back_to_it in a child process"]
+fn reset_upstream_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let repo = test_repo();
+    let (a, up) = locally_edited_skill(&repo.store, &root);
+    let checked = commit(&up, "skills/a/notes.md", "notes v2\n");
+    check(&repo.store, &a);
+    commit(&up, "skills/a/notes.md", "notes v3\n");
+
+    let attempt = AutomaticAttempt::begin(&a);
+    let held = cmd::update_git_skill_internal(&repo.store, &a, None, None, None).unwrap();
+    drop(attempt);
+    assert!(held.is_held(), "{held:?}");
+    git_in(&up, &["reset", "-q", "--hard", &checked]);
+    check(&repo.store, &a);
+    assert_eq!(
+        stored(&repo.store, &a).remote_revision.as_deref(),
+        Some(checked.as_str())
+    );
+
+    let attempts = update_attempts(&repo.store, &a);
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.skipped_held, round.held_back), (0, 1), "{round:?}");
+    assert_eq!(update_attempts(&repo.store, &a), attempts + 1);
+    assert_eq!(auto_hold(&a).unwrap().remote_revision, checked);
+}
+
+#[test]
+fn an_object_outage_doubles_its_wait_until_a_transfer_goes_through() {
+    run_probe("object_outage_probe");
+}
+
+/// A host advertises the repository's refs and fails every fetch of its
+/// objects with a 503, round after round: each failure doubles the wait,
+/// though the refs answer. Once a fetch of objects goes through, the
+/// failures end. So does a clone that goes through.
+#[test]
+#[ignore = "run by an_object_outage_doubles_its_wait_until_a_transfer_goes_through in a child process"]
+fn object_outage_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let repo = test_repo();
+    let (a, up) = locally_edited_skill(&repo.store, &root);
+    repo.store.set_setting("auto_update_apply", "off").unwrap();
+    let head = commit(&up, "skills/a/notes.md", "notes v2\n");
+    let url = format!("{FAKE_HOST}up");
+
+    let host = Host::answering(advertisement_at(&head));
+    host.answer_fetches(relayed_outage());
+    route_fake_host_to(host.url.strip_suffix("/owner/skills.git").unwrap());
+    for (failures, wait_hours) in [(1, 1), (2, 2)] {
+        run_round_blocking(&repo.store).unwrap();
+        assert_eq!(backoff(&url), (failures, wait_hours));
+        end_waits();
+    }
+
+    route_fake_host_to(&file_url(&root));
+    run_round_blocking(&repo.store).unwrap();
+    let entry = reachability(&url).unwrap();
+    assert_eq!((entry.consecutive_failures, entry.retry_after), (0, None));
+    assert_eq!(stored(&repo.store, &a).update_status, "update_available");
+
+    // The outage again, then a manual update: its read of the refs ends
+    // nothing, and its clone, which goes through, ends the failures.
+    route_fake_host_to(host.url.strip_suffix("/owner/skills.git").unwrap());
+    run_round_blocking(&repo.store).unwrap();
+    assert_eq!(backoff(&url), (1, 1));
+    route_fake_host_to(&file_url(&root));
+    let held = cmd::update_git_skill_internal(&repo.store, &a, None, None, None).unwrap();
+    assert!(held.is_held(), "{held:?}");
+    let entry = reachability(&url).unwrap();
+    assert_eq!((entry.consecutive_failures, entry.retry_after), (0, None));
+}
+
+#[test]
 fn an_accepted_update_that_installs_no_new_files_forgets_the_hold_at_once() {
     run_probe("accepted_update_probe");
 }
@@ -1414,7 +1601,8 @@ fn an_accepted_update_that_installs_no_new_files_forgets_the_hold_at_once() {
 /// The two routes that accept upstream's revision without a new baseline:
 /// an update that never merges while upstream still matches the baseline
 /// (sm-69q.11), and a merge with nothing left to do. The hold's file is gone
-/// as soon as either returns.
+/// as soon as either returns. Every accepted update, these two and the ones
+/// that record a new baseline, counts as one owner's act.
 #[test]
 #[ignore = "run by an_accepted_update_that_installs_no_new_files_forgets_the_hold_at_once in a child process"]
 fn accepted_update_probe() {
@@ -1430,10 +1618,18 @@ fn accepted_update_probe() {
     let a = install(&repo.store, &url, "skills/a", &first);
     let library = PathBuf::from(stored(&repo.store, &a).central_path);
     let hold_file = fork_files::path_for(ForkConcern::AutoHold, &a).unwrap();
+    let owner_acts = || load_state().owner_acts;
+
+    // Upstream moves on and nothing was edited here: an ordinary update.
+    commit(&up, "skills/a/notes.md", "notes v2\n");
+    let acts = owner_acts();
+    let applied = cmd::update_git_skill_internal(&repo.store, &a, None, None, None).unwrap();
+    assert!(applied.content_changed && !applied.is_held(), "{applied:?}");
+    assert_eq!(owner_acts(), acts + 1, "an ordinary update");
 
     // A local edit, and upstream moves on: a merge takes both.
     write(&library, "SKILL.md", "---\nname: a\n---\nmine\n");
-    let second = commit(&up, "skills/a/notes.md", "notes v2\n");
+    let third = commit(&up, "skills/a/notes.md", "notes v3\n");
     let merge = || {
         cmd::update_git_skill_with(
             &repo.store,
@@ -1445,22 +1641,28 @@ fn accepted_update_probe() {
         )
         .unwrap_or_else(|err| panic!("{}", err.message))
     };
+    let acts = owner_acts();
     let merged = merge();
     assert!(merged.content_changed && !merged.is_held(), "{merged:?}");
+    assert_eq!(owner_acts(), acts + 1, "a merge");
 
     // Upstream has not moved since: nothing to take.
-    plant_hold(&repo.store, &a, &second);
+    plant_hold(&repo.store, &a, &third);
+    let acts = owner_acts();
     let unchanged = cmd::update_git_skill_internal(&repo.store, &a, None, None, None).unwrap();
     assert!(
         !unchanged.content_changed && !unchanged.is_held(),
         "{unchanged:?}"
     );
     assert!(!hold_file.exists(), "kept after an unchanged upstream");
+    assert_eq!(owner_acts(), acts + 1, "an unchanged upstream");
 
-    plant_hold(&repo.store, &a, &second);
+    plant_hold(&repo.store, &a, &third);
+    let acts = owner_acts();
     let noop = merge();
     assert!(!noop.content_changed && !noop.is_held(), "{noop:?}");
     assert!(!hold_file.exists(), "kept after a merge with nothing to do");
+    assert_eq!(owner_acts(), acts + 1, "a merge with nothing to do");
     assert!(fs::read_to_string(library.join("SKILL.md"))
         .unwrap()
         .contains("mine"));

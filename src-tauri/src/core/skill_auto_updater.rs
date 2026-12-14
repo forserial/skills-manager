@@ -8,7 +8,7 @@ use tauri::{AppHandle, Emitter, Runtime};
 use crate::commands::skills::{
     check_skill_update_internal_with_remote, prefetch_skill_remote, update_git_skill_internal,
 };
-use crate::core::auto_round_state::{self, HoldAttempt};
+use crate::core::auto_round_state::{self, AutomaticAttempt};
 use crate::core::error::{AppError, ErrorKind};
 use crate::core::repo_lock::RepoLock;
 use crate::core::skill_store::SkillStore;
@@ -184,7 +184,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
 
         // The check holds the repo lock; it must be released before applying,
         // because update_git_skill_internal acquires the lock itself.
-        let (status, checked_remote) = {
+        let status = {
             let _lock = match RepoLock::acquire("auto-update check") {
                 Ok(lock) => lock,
                 Err(_) => {
@@ -194,7 +194,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
                 }
             };
             match check_skill_update_internal_with_remote(store, skill_id, true, prefetched) {
-                Ok(dto) => (dto.update_status, dto.remote_revision),
+                Ok(dto) => dto.update_status,
                 Err(err) => {
                     // A check that could not reach the repository has an
                     // answer: it recorded the state.
@@ -204,7 +204,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
                         log::warn!("skill auto-updater: check failed for {skill_id}: {err}");
                         continue;
                     }
-                    (status, None)
+                    status
                 }
             }
         };
@@ -230,10 +230,9 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
             );
             continue;
         }
-        // sm-2eo.3: a hold is remembered only at the revision checked here.
-        let attempt = checked_remote
-            .as_deref()
-            .and_then(|revision| HoldAttempt::before(store, skill_id, revision));
+        // sm-2eo.3: the update remembers a hold it decides on, at the
+        // revision it staged.
+        let _attempt = AutomaticAttempt::begin(skill_id);
         match update_git_skill_internal(store, skill_id, proxy.as_deref(), None, None) {
             Ok(result) => {
                 counts.count_update(UpdateOutcome::from_git_update(&result));
@@ -244,9 +243,6 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
                         result.pending_removals.len()
                     );
                     crate::core::baseline::log_held_overwrites(skill_id, &result); // sm-69q.4
-                    if let Some(attempt) = attempt {
-                        attempt.remember(store, &result);
-                    }
                 }
             }
             Err(err) => {
