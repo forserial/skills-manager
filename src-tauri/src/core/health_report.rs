@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 
 use super::auto_round_state::{self, AutoHold, RepositoryReachability};
 use super::backup_identity::{self, CredentialSource};
-use super::error::AppError;
+use super::error::{AppError, ErrorKind};
 use super::git_fetcher::addresses_shown;
 use super::local_only::LocalOnly;
 use super::remote_contacts;
@@ -409,7 +409,10 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
     };
 
     let updates = updates_health(store, &skills, &reachability, now, unrecorded)?;
-    let backup_status = git_backup::get_status(&skills_dir);
+    // A configuration git cannot read leaves get_status no origin to report:
+    // that is no backup that is not set up.
+    let backup_status = git_backup::origin_url(&skills_dir)
+        .and_then(|_| git_backup::get_status(&skills_dir));
     let backup = backup_health(&skills_dir, &backup_status, backup_fetch_error);
     let push_history = backup_status.ok().map(|status| status.push_history);
     let mut remotes = backup_remotes(&skills_dir, &base, push_history.as_ref());
@@ -768,9 +771,10 @@ fn backup_health(
 /// A backup whose status cannot be read needs the owner: nothing says its
 /// pushes land.
 fn unreadable_backup(skills_dir: &Path, error: &str, fetch_error: Option<String>) -> BackupHealth {
-    let remote_url = git_backup::raw_remote_url(skills_dir);
+    let origin = git_backup::origin_url(skills_dir);
+    let remote_url = origin.as_ref().ok().cloned().flatten();
     BackupHealth {
-        configured: skills_dir.join(".git").exists() && remote_url.is_some(),
+        configured: !matches!(origin, Ok(None)),
         needs_owner: true,
         status: "unknown".to_string(),
         remote_url: remote_url.as_deref().map(addresses_shown),
@@ -1032,9 +1036,7 @@ fn automatic_rounds(
 /// from there; one that could not be recorded is returned. A database that
 /// cannot be read stops the check.
 fn check_sources(store: &SkillStore) -> Result<Vec<UnrecordedCheck>, AppError> {
-    use crate::commands::skills::{
-        check_skill_update_internal_with_remote, prefetch_skill_remotes,
-    };
+    use crate::commands::skills::prefetch_skill_remotes;
 
     let skills: Vec<SkillRecord> = store
         .get_all_skills()
@@ -1053,25 +1055,13 @@ fn check_sources(store: &SkillStore) -> Result<Vec<UnrecordedCheck>, AppError> {
 
     let mut unrecorded = Vec::new();
     for skill in &skills {
-        let _lock = RepoLock::acquire_foreground("health check").map_err(AppError::db)?;
-        let checked = check_skill_update_internal_with_remote(
-            store,
-            &skill.id,
-            true,
-            prefetched.remove(&skill.id),
-        );
-        let Err(err) = checked else {
-            continue;
-        };
-        let error = addresses_shown(&err.message);
-        let after = store.get_skill_by_id(&skill.id).map_err(AppError::db)?;
-        match after {
-            // Gone since: nothing to check.
-            None => {}
-            Some(after) if check_recorded(skill, &after) => {
+        let remote = prefetched.remove(&skill.id);
+        match check_one(store, &skill.id, remote, proxy.as_deref())? {
+            Checked::Recorded | Checked::Gone => {}
+            Checked::FailureRecorded(error) => {
                 log::info!("health check: {} could not be checked: {error}", skill.id);
             }
-            Some(_) => unrecorded.push(UnrecordedCheck {
+            Checked::Unrecorded(error) => unrecorded.push(UnrecordedCheck {
                 id: skill.id.clone(),
                 name: skill.name.clone(),
                 error,
@@ -1081,11 +1071,72 @@ fn check_sources(store: &SkillStore) -> Result<Vec<UnrecordedCheck>, AppError> {
     Ok(unrecorded)
 }
 
-/// Whether a check left its mark on the skill's record.
-fn check_recorded(before: &SkillRecord, after: &SkillRecord) -> bool {
-    after.last_checked_at != before.last_checked_at
-        || after.update_status != before.update_status
-        || after.last_check_error != before.last_check_error
+/// What checking one skill left on its record. Errors are scrubbed.
+enum Checked {
+    /// Its outcome was written.
+    Recorded,
+    /// The check failed, and its failure was written.
+    FailureRecorded(String),
+    /// Nothing this check found was written.
+    Unrecorded(String),
+    /// The skill was removed meanwhile: nothing to check.
+    Gone,
+}
+
+/// How often a skill whose source moved while its remote was read is read
+/// again, at the source it reads now.
+const REMOTE_READS: usize = 3;
+
+/// Check `skill_id` under the repo lock against `remote`, read off it. A
+/// repoint while the remote was read leaves `remote` behind: the skill's
+/// current source is read then, off the lock again, rather than the skill
+/// passed over as though it were checked.
+fn check_one(
+    store: &SkillStore,
+    skill_id: &str,
+    mut remote: Option<crate::commands::skills::PrefetchedRemote>,
+    proxy: Option<&str>,
+) -> Result<Checked, AppError> {
+    use crate::commands::skills::{check_skill_update_internal_with_remote, prefetch_skill_remote};
+
+    for _ in 0..REMOTE_READS {
+        let lock = RepoLock::acquire_foreground("health check").map_err(AppError::db)?;
+        let Some(current) = store.get_skill_by_id(skill_id).map_err(AppError::db)? else {
+            return Ok(Checked::Gone);
+        };
+        if reads_a_remote(&current) && !remote.as_ref().is_some_and(|read| read.is_for(&current)) {
+            drop(lock);
+            remote = prefetch_skill_remote(store, skill_id, true, proxy);
+            continue;
+        }
+        let Err(err) = check_skill_update_internal_with_remote(store, skill_id, true, remote) else {
+            return Ok(Checked::Recorded);
+        };
+        let error = addresses_shown(&err.message);
+        let after = store.get_skill_by_id(skill_id).map_err(AppError::db)?;
+        return Ok(match after {
+            None => Checked::Gone,
+            Some(after) if failure_recorded(&err, &after) => Checked::FailureRecorded(error),
+            Some(_) => Checked::Unrecorded(error),
+        });
+    }
+    Ok(Checked::Unrecorded(
+        "The skill's source changed each time it was read; check again.".to_string(),
+    ))
+}
+
+/// Whether checking `skill` reads its remote, which happens off the lock.
+fn reads_a_remote(skill: &SkillRecord) -> bool {
+    matches!(skill.source_type.as_str(), "git" | "skillssh")
+        && !source_state::is_source_state(&skill.update_status)
+}
+
+/// Whether the failed check `err` wrote its failure, as read back under the
+/// same lock. The check reports a git error only once the failure is
+/// written; a refused write is a database error, whatever else wrote the
+/// skill's record meanwhile.
+fn failure_recorded(err: &AppError, after: &SkillRecord) -> bool {
+    err.kind == ErrorKind::Git && after.last_check_error.as_deref() == Some(err.message.as_str())
 }
 
 /// Fetch from the backup remote, which refreshes what the Backup page shows

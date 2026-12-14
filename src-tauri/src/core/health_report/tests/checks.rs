@@ -68,3 +68,90 @@ fn a_check_whose_outcome_could_not_be_kept_needs_the_owner() {
     let text = health_cli::run(store, true, false).unwrap().output;
     assert!(text.contains("could not be recorded"), "{text}");
 }
+
+/// A local HTTP host that runs `meanwhile` on every request, as another
+/// writer would while the check reads the remote, then answers `answer`.
+fn host_meanwhile(answer: Vec<u8>, meanwhile: impl Fn() + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/owner/skills.git", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            read_request(&mut stream);
+            meanwhile();
+            let _ = stream.write_all(&answer);
+        }
+    });
+    url
+}
+
+/// Runs `sql` on the library's database from a connection of its own.
+fn another_writer(sql: String) -> impl Fn() + Send + 'static {
+    let db = central_repo::db_path();
+    move || {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        conn.execute_batch(&sql).unwrap();
+    }
+}
+
+/// Another writer that touched the skill while its remote was read says
+/// nothing of whether this check's own outcome was kept.
+#[test]
+fn a_refused_check_is_unrecorded_though_another_writer_touched_the_skill() {
+    let lib = library();
+    let store = &lib.store;
+    let refusal = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let url = host_meanwhile(
+        refusal.to_vec(),
+        another_writer("UPDATE skills SET last_checked_at = last_checked_at + 1 WHERE id = 'a';".into()),
+    );
+    add(store, git_skill("a", &url));
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_failures BEFORE UPDATE ON skills
+             WHEN NEW.last_check_error IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+        )
+        .unwrap();
+
+    let (report, json, exit_code) = health(store, true);
+    assert!(stored(store, "a").last_checked_at > Some(1), "the other writer never ran");
+    assert_eq!(report.updates.unrecorded_checks.len(), 1, "{json}");
+    assert_eq!(exit_code, 3);
+}
+
+/// A skill pointed at another source while its old one was read is checked
+/// against the source it reads now, not skipped as though it were checked.
+#[test]
+fn a_skill_repointed_during_the_read_is_checked_at_its_new_source() {
+    let lib = library();
+    let store = &lib.store;
+    let new_source = advertising_host();
+    let old_source = host_meanwhile(
+        advertisement(),
+        another_writer(format!(
+            "UPDATE skills SET source_ref = '{new_source}', source_ref_resolved = '{new_source}' \
+             WHERE id = 'a';"
+        )),
+    );
+    add(
+        store,
+        SkillRecord {
+            remote_revision: None,
+            update_status: "unknown".to_string(),
+            ..git_skill("a", &old_source)
+        },
+    );
+
+    let (report, json, exit_code) = health(store, true);
+    let checked = stored(store, "a");
+    assert_eq!(checked.source_ref_resolved.as_deref(), Some(new_source.as_str()));
+    assert!(checked.last_checked_at > Some(1), "{json}");
+    assert_eq!(checked.remote_revision.as_deref(), Some(REVISION));
+    assert_eq!(report.updates.counts[&SkillState::UpToDate], 1, "{json}");
+    assert_eq!(exit_code, 0);
+}

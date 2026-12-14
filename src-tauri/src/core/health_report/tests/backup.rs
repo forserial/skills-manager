@@ -130,6 +130,28 @@ fn a_backup_status_that_cannot_be_read_needs_the_owner_and_says_why() {
     assert!(!text.contains("not configured"), "{text}");
 }
 
+/// A backup whose Git configuration cannot be read is no backup that is
+/// not set up: nothing says where, or whether, it pushes.
+#[test]
+fn a_backup_whose_git_config_cannot_be_read_needs_the_owner() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let store = &lib.store;
+    pushed_backup(&lib);
+    fs::write(
+        central_repo::skills_dir().join(".git").join("config"),
+        "[remote \"origin\"\n\turl = \"unterminated\n",
+    )
+    .unwrap();
+
+    for check in [false, true] {
+        let (_, json, exit_code) = health(store, check);
+        assert_eq!(exit_code, 3, "--check {check}: {json}");
+        assert_eq!(json["backup"]["needs_owner"], json!(true), "--check {check}");
+        assert_ne!(json["backup"]["status"], json!("no_remote"), "--check {check}");
+    }
+}
+
 #[test]
 fn a_check_that_cannot_reach_the_backup_remote_needs_the_owner() {
     git_credentials::use_mock_keyring();

@@ -170,11 +170,10 @@ pub fn fetch_remote(skills_dir: &Path) -> Result<()> {
 /// [`fetch_remote`], with the failure of the fetch itself, which it keeps
 /// to itself, as `Ok(Some(error))` (sm-2eo.7).
 pub(crate) fn fetch_remote_reporting(skills_dir: &Path) -> Result<Option<anyhow::Error>> {
-    if !skills_dir.join(".git").exists() {
-        return Ok(None);
-    }
-    if run_git(skills_dir, &["remote", "get-url", "origin"]).is_err() {
-        return Ok(None);
+    match origin_url(skills_dir) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(None),
+        Err(unreadable) => return Ok(Some(unreadable)),
     }
 
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
@@ -205,6 +204,21 @@ pub(crate) fn fetch_remote_reporting(skills_dir: &Path) -> Result<Option<anyhow:
 /// not-yet-migrated repos.
 pub(crate) fn raw_remote_url(skills_dir: &Path) -> Option<String> {
     run_git(skills_dir, &["remote", "get-url", "origin"]).ok()
+}
+
+/// [`raw_remote_url`], telling a library with no origin, `Ok(None)`, from
+/// one whose Git configuration cannot be read, an error (sm-2eo.7).
+pub(crate) fn origin_url(skills_dir: &Path) -> Result<Option<String>> {
+    if !skills_dir.join(".git").exists() {
+        return Ok(None);
+    }
+    if let Ok(url) = run_git(skills_dir, &["remote", "get-url", "origin"]) {
+        return Ok(Some(url));
+    }
+    // A configuration git reads in full, with no origin in it.
+    run_git(skills_dir, &["config", "--list"])
+        .map(|_| None)
+        .context("The backup's Git configuration cannot be read")
 }
 
 /// Run one network command against `url`, recording which credential source

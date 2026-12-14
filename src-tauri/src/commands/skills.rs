@@ -1786,10 +1786,19 @@ pub struct PrefetchedRemote {
     result: Result<String, String>,
     /// The `(source_revision, subpath)` pairs whose directory is the same tree
     /// at the resolved revision — see [`git_fetcher::unchanged_subtrees`].
-    unchanged: HashSet<(String, String)>,
+    /// Shared by every skill of the remote (sm-2eo.7).
+    unchanged: Arc<HashSet<(String, String)>>,
     /// Why those directories could not be compared. A resolved head alone
     /// does not establish whether an installed subtree changed.
     comparison_error: Option<String>,
+}
+
+impl PrefetchedRemote {
+    /// Whether this was resolved for the remote `skill` reads now: a repoint
+    /// since leaves it behind (sm-2eo.7).
+    pub(crate) fn is_for(&self, skill: &SkillRecord) -> bool {
+        git_source_from_skill(skill).is_ok_and(|source| self.key.matches(&source))
+    }
 }
 
 /// The directory a subpath skill was installed from, as `(revision, subpath)`.
@@ -1823,7 +1832,7 @@ fn resolve_remote(
     PrefetchedRemote {
         key,
         result,
-        unchanged,
+        unchanged: Arc::new(unchanged),
         comparison_error,
     }
 }
@@ -1858,9 +1867,6 @@ pub fn prefetch_skill_remote(
     ))
 }
 
-/// Upper bound on concurrent `ls-remote` queries during a batch check. Collapses
-/// the wall-clock cost of a large library from "sum of every remote" to "slowest
-/// single remote" without opening an unbounded number of git subprocesses.
 /// [`prefetch_skill_remote`] for each of `skills`, reading each distinct
 /// remote once, as a check of every skill does: by skill id (sm-2eo.7).
 pub fn prefetch_skill_remotes(
@@ -1895,6 +1901,9 @@ pub fn prefetch_skill_remotes(
         .collect()
 }
 
+/// Upper bound on concurrent `ls-remote` queries during a batch check. Collapses
+/// the wall-clock cost of a large library from "sum of every remote" to "slowest
+/// single remote" without opening an unbounded number of git subprocesses.
 const MAX_CHECK_CONCURRENCY: usize = 8;
 
 /// Resolve each remote's head revision concurrently, without the central-repo
@@ -5230,7 +5239,7 @@ mod tests {
         Some(PrefetchedRemote {
             key: remote(url, None),
             result: Ok(revision.to_string()),
-            unchanged: HashSet::new(),
+            unchanged: Default::default(),
             comparison_error: None,
         })
     }
@@ -5395,7 +5404,7 @@ mod tests {
             Some(PrefetchedRemote {
                 key: remote("https://example.test/a.git", None),
                 result: Err("could not read from remote".to_string()),
-                unchanged: HashSet::new(),
+                unchanged: Default::default(),
                 comparison_error: None,
             }),
         )
@@ -6241,7 +6250,7 @@ mod tests {
         let out = resolve_remotes_concurrent(HashMap::from([(key.clone(), installed)]), None);
 
         assert_eq!(
-            out[&key].unchanged,
+            *out[&key].unchanged,
             HashSet::from([(second, "skills/b".to_string())])
         );
     }
