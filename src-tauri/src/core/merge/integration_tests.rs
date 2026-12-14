@@ -171,8 +171,13 @@ impl Device {
     fn commit(&self, message: &str) {
         self.activate();
         self.reindex();
+        // Where Git converts line endings on checkout (core.autocrlf=true, the
+        // Git for Windows default), files the app rewrote can differ from the
+        // index in their line endings only. git status lists them, but staging
+        // normalizes them and leaves nothing to commit, which is not an error
+        // for a test step that commits whatever is there.
         if git_backup::has_uncommitted_changes(&self.skills).unwrap() {
-            git_backup::commit_all_unlocked(&self.skills, message).unwrap();
+            git_backup::stage_and_commit_unlocked(&self.skills, message).unwrap();
         }
     }
 
