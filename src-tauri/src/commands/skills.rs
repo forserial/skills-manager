@@ -9,6 +9,7 @@ use walkdir::WalkDir;
 
 use crate::core::{
     audit_log::AuditDraft,
+    audit_policy,
     central_repo,
     error::AppError,
     git_fetcher,
@@ -926,90 +927,52 @@ fn log_install_outcome(
     store.log_audit(draft);
 }
 
-fn log_update_outcome(
+/// Record what an update of `skill_id` did, as [`audit_policy::update_entry`]
+/// decides: nothing for an update that changed and held nothing, or that a
+/// pin refused, and one row for a hold (sm-2eo.2).
+pub fn log_update_outcome(
     store: &SkillStore,
     skill_id: &str,
     source_label: &str,
     outcome: Result<&UpdateSkillResult, &AppError>,
 ) {
-    let mut draft = AuditDraft::new("update").detail(source_label);
-    match outcome {
-        Ok(result) if source_state::is_source_state(&result.skill.update_status) => {
-            let skill = &result.skill;
-            draft = draft
-                .skill(skill.id.clone(), skill.name.clone())
-                .detail(format!("{source_label}; {}", skill.update_status));
-            draft = match &skill.last_check_error {
-                Some(error) => draft.fail(error.clone()),
-                None => draft.ok(),
-            };
-        }
-        Ok(result) if !result.pending_removals.is_empty() => {
-            // Held back, not applied. Recording it as a successful "unchanged"
-            // would make the audit trail disagree with what actually happened.
-            draft = draft
-                .skill(result.skill.id.clone(), result.skill.name.clone())
-                .detail(format!(
-                    "{source_label}; held back — would remove {} path(s)",
-                    result.pending_removals.len()
-                ))
-                .ok();
-        }
-        Ok(result) => {
-            draft = draft
-                .skill(result.skill.id.clone(), result.skill.name.clone())
-                .detail(if result.content_changed {
-                    format!("{source_label}; content changed")
-                } else {
-                    format!("{source_label}; unchanged")
-                })
-                .ok();
-        }
-        Err(e) => {
-            let name = store
-                .get_skill_by_id(skill_id)
-                .ok()
-                .flatten()
-                .map(|s| s.name)
-                .unwrap_or_default();
-            draft = draft.skill(skill_id.to_string(), name).fail(e.to_string());
-        }
+    let draft = match outcome {
+        Ok(result) => audit_policy::update_entry(source_label, result),
+        Err(e) => failed_update_entry(store, skill_id, e),
+    };
+    if let Some(draft) = draft {
+        store.log_audit(draft);
     }
-    store.log_audit(draft);
 }
 
-fn log_reimport_outcome(
+/// [`log_update_outcome`] for a local skill's re-import.
+pub fn log_reimport_outcome(
     store: &SkillStore,
     skill_id: &str,
     outcome: Result<&ReimportSkillResult, &AppError>,
 ) {
-    let mut draft = AuditDraft::new("update").detail("local");
-    match outcome {
-        Ok(result) if !result.pending_removals.is_empty() => {
-            draft = draft
-                .skill(result.skill.id.clone(), result.skill.name.clone())
-                .detail(format!(
-                    "local; held back — would remove {} path(s)",
-                    result.pending_removals.len()
-                ))
-                .ok();
-        }
-        Ok(result) => {
-            draft = draft
-                .skill(result.skill.id.clone(), result.skill.name.clone())
-                .ok();
-        }
-        Err(e) => {
-            let name = store
-                .get_skill_by_id(skill_id)
-                .ok()
-                .flatten()
-                .map(|s| s.name)
-                .unwrap_or_default();
-            draft = draft.skill(skill_id.to_string(), name).fail(e.to_string());
-        }
+    let draft = match outcome {
+        Ok(result) => Some(audit_policy::reimport_entry(result)),
+        Err(e) => failed_update_entry(store, skill_id, e),
+    };
+    if let Some(draft) = draft {
+        store.log_audit(draft);
     }
-    store.log_audit(draft);
+}
+
+/// The row of an update that failed with `e`. A pin's refusal is not a
+/// failure: the update was skipped, as the owner asked (sm-69q.5).
+fn failed_update_entry(store: &SkillStore, skill_id: &str, e: &AppError) -> Option<AuditDraft> {
+    if e.kind == crate::core::error::ErrorKind::SkillPinned {
+        return None;
+    }
+    let name = store
+        .get_skill_by_id(skill_id)
+        .ok()
+        .flatten()
+        .map(|s| s.name)
+        .unwrap_or_default();
+    Some(AuditDraft::new("update").skill(skill_id.to_string(), name).fail(e.to_string()))
 }
 
 #[tauri::command]
@@ -2807,19 +2770,23 @@ fn apply_git_skill_update(
             };
             // Off the lock: may probe upstream for the baseline's revision.
             crate::core::baseline::refine_unknown_reason(&mut overwrites, skill, proxy_url);
-            if let Some(report) = &merge_report {
-                crate::core::skill_update_merge::log_merge(store, skill, report, applied);
-            }
-            let skill = managed_skill_by_id(store, skill_id)?;
-            Ok(UpdateSkillResult {
-                skill,
+            let result = UpdateSkillResult {
+                skill: managed_skill_by_id(store, skill_id)?,
                 content_changed,
                 pending_removals,
                 removal_approval,
                 pending_overwrites: overwrites.files,
                 overwrite_reason: overwrites.reason,
                 merge: merge_report,
-            })
+            };
+            // A held merge is recorded as the update's hold, and a merge that
+            // carried the same local edits again merged nothing (sm-2eo.2).
+            let merged = crate::core::update_outcome::UpdateOutcome::from_git_update(&result)
+                == crate::core::update_outcome::UpdateOutcome::Merged;
+            if let Some(report) = result.merge.as_ref().filter(|_| merged) {
+                crate::core::skill_update_merge::log_merge(store, skill, report, applied);
+            }
+            Ok(result)
         }
         Err(e) if failed_under_lock => Err(e),
         Err(e) => match record_failed_update(store, skill, binding, Some(remote_revision), &e) {

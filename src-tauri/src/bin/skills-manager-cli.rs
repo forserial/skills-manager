@@ -3033,16 +3033,20 @@ fn run_update(
             "git" | "skillssh" => {
                 #[cfg(test)]
                 adapted_skills_tests::update_outcomes::pin_after_precheck(store, &skill.id);
-                cmd::update_git_skill_with(store, &skill.id, proxy_url.as_deref(), None, None, merge)
-                    .map(|r| UpdateReport {
-                        refreshed: r.content_changed,
-                        held_back_removals: removal_paths(&r.pending_removals),
-                        overwrites: HeldOverwrites::of(&r),
-                        ..UpdateReport::new(&skill, UpdateOutcome::from_git_update(&r))
-                    })
+                let outcome =
+                    cmd::update_git_skill_with(store, &skill.id, proxy_url.as_deref(), None, None, merge);
+                cmd::log_update_outcome(store, &skill.id, "git", outcome.as_ref()); // sm-2eo.2
+                outcome.map(|r| UpdateReport {
+                    refreshed: r.content_changed,
+                    held_back_removals: removal_paths(&r.pending_removals),
+                    overwrites: HeldOverwrites::of(&r),
+                    ..UpdateReport::new(&skill, UpdateOutcome::from_git_update(&r))
+                })
             }
             "local" | "import" => {
-                cmd::reimport_local_skill_internal(store, &skill.id, None).map(|r| UpdateReport {
+                let outcome = cmd::reimport_local_skill_internal(store, &skill.id, None);
+                cmd::log_reimport_outcome(store, &skill.id, outcome.as_ref()); // sm-2eo.2
+                outcome.map(|r| UpdateReport {
                     refreshed: r.pending_removals.is_empty(),
                     held_back_removals: removal_paths(&r.pending_removals),
                     ..UpdateReport::new(&skill, UpdateOutcome::from_reimport(&r))

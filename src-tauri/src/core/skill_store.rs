@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::audit_log::{AuditDraft, AuditEntry, MAX_ENTRIES as AUDIT_MAX_ENTRIES};
+use super::audit_log::{AuditDraft, AuditEntry};
 use super::crypto;
 
 /// Settings keys whose values are encrypted at rest with AES-256-GCM.
@@ -1412,8 +1412,8 @@ impl SkillStore {
     // ── Audit log ──
 
     /// Append an audit entry. Best-effort: errors are swallowed so callers
-    /// never have to wrap or propagate them. Auto-prunes when the table
-    /// grows beyond AUDIT_MAX_ENTRIES.
+    /// never have to wrap or propagate them. Auto-prunes as
+    /// [`super::audit_policy`] says.
     pub fn log_audit(&self, draft: AuditDraft) {
         let _ = self.try_log_audit(draft);
     }
@@ -1430,6 +1430,9 @@ impl SkillStore {
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+        if draft.skip_repeat && super::audit_policy::repeats_latest(&conn, &draft) {
+            return Ok(());
+        }
         conn.execute(
             "INSERT INTO audit_log (ts, action, skill_id, skill_name, tool, success, detail)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1443,13 +1446,9 @@ impl SkillStore {
                 draft.detail,
             ],
         )?;
-        // Prune to MAX_ENTRIES newest. Cheap when under the cap (DELETE matches 0 rows).
-        let _ = conn.execute(
-            "DELETE FROM audit_log WHERE id IN (
-                 SELECT id FROM audit_log ORDER BY id DESC LIMIT -1 OFFSET ?1
-             )",
-            params![AUDIT_MAX_ENTRIES],
-        );
+        // Only the new row's kind is pruned (sm-2eo.2). Cheap when under the
+        // cap (DELETE matches 0 rows).
+        let _ = super::audit_policy::prune_kind_of(&conn, &draft.action);
         Ok(())
     }
 

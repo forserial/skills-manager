@@ -1,6 +1,7 @@
 pub mod agent_runner;
 pub mod app_state;
 pub mod audit_log;
+pub mod audit_policy;
 pub mod auto_backup;
 pub(crate) mod backup_commit; // sm-m4g
 pub mod backup_health;

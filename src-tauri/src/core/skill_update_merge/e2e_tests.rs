@@ -540,10 +540,11 @@ fn clean_merge_probe() {
     assert_eq!(baseline::load(&id).unwrap().unwrap(), recorded);
     assert_eq!(library_status(), Vec::<String>::new());
 
-    // One audit entry per merge.
+    // One audit entry per merge, and none for the no-op that carried the
+    // same local edit again (sm-2eo.2).
     let audits = repo.store.list_audit(Some(50)).unwrap();
     let merges = audits.iter().filter(|a| a.action == "merge").count();
-    assert_eq!(merges, 2);
+    assert_eq!(merges, 1);
 }
 
 #[test]

@@ -4,13 +4,13 @@
 //! best-effort: failures are swallowed so they never block the user action
 //! they accompany. Reads return newest-first.
 //!
-//! The log is auto-pruned to `MAX_ENTRIES` rows on each write so the table
-//! cannot grow unbounded.
+//! The log is auto-pruned on each write so the table cannot grow unbounded.
+//! What is kept, per kind of row, is set in `audit_policy` (sm-2eo.2).
 
 use serde::Serialize;
 
 /// Hard cap on log size. Older rows are dropped on insert.
-pub const MAX_ENTRIES: i64 = 10_000;
+pub const MAX_ENTRIES: i64 = super::audit_policy::MAX_ROWS;
 
 /// One audit log entry as exposed to the frontend / exports.
 #[derive(Debug, Clone, Serialize)]
@@ -38,6 +38,9 @@ pub struct AuditDraft {
     pub tool: Option<String>,
     pub success: bool,
     pub detail: Option<String>,
+    /// Skip the entry when it repeats the latest one of its action about the
+    /// same skill. See [`AuditDraft::unless_repeat`].
+    pub skip_repeat: bool,
 }
 
 impl AuditDraft {
@@ -72,6 +75,14 @@ impl AuditDraft {
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Written only when the latest entry of this action about this skill
+    /// says something else, so a hold repeated at the same remote revision
+    /// is one entry (sm-2eo.2).
+    pub fn unless_repeat(mut self) -> Self {
+        self.skip_repeat = true;
         self
     }
 }
