@@ -788,6 +788,122 @@ A project must be registered before any project command touches it. `<project>` 
 - If a project path no longer exists (`path_exists: false`), `deploy`, `undeploy` and `import` are refused. Ask the user whether it moved; do not `projects add` a new path on their behalf. `projects remove` still works to unregister it.
 - Project commands cannot be combined with `--skills-root`.
 
+## Does anything need the owner? `health`
+
+`health` gives one report on whether anything needs the owner. It covers
+skills that are held or stuck in a source state, the backup, the last
+successful contact with each remote, and the automatic update rounds. The
+app's Health page shows the same report.
+
+```bash
+"$SM" --json health                 # what is on record; contacts no remote
+"$SM" --json health --check         # check the skill sources and the backup remote first
+"$SM" --skills-root <path> --json health   # the library at <path>
+```
+
+- **Offline by default.** Without `--check` the command reads only what is on
+  record and contacts nothing, so it is cheap to run at any time.
+- **`--check`** first reads every skill source that `skills check --all
+  --force` reads, then fetches from the backup remote. Skills already in a
+  source state are left for a named `skills update`. A check records what it
+  finds. It changes no skill files, pins or local edits. It needs the network
+  and can take a while.
+- **`--skills-root <path>`** reports on that library. Its skills, holds,
+  rounds and remote contacts are kept in its own namespaced state folder, as
+  for every other command.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Nothing needs the owner. |
+| `1` | The report could not be made, for example because the library database could not be opened. |
+| `2` | The CLI rejected an argument or flag. |
+| `3` | Something needs the owner. The whole report is already on stdout. stderr says how many groups of skills need the owner, and whether the backup does. |
+
+With `--json`, stdout holds one object. On exit `3`, stderr also carries
+`{"ok": false, "code": "COMMAND_FAILED", "message": "Owner action required: ..."}`.
+Read the report from stdout, not from that envelope. The following excerpt
+shows the report's shape; `...` stands for an RFC 3339 time or a field left
+out.
+
+```jsonc
+{
+  "generated_at": "2026-12-14T10:00:00+00:00",
+  "checked": false,                    // true after --check
+  "needs_owner": true,
+  "updates": {
+    "total": 6, "needs_owner": 4,      // skills, and those that need the owner
+    "counts": { "up_to_date": 1, "pinned": 1, "held_overwrites": 1, "source_unreachable": 3, ... },
+    "groups": [{
+      "id": "source_unreachable:<repository key>",
+      "cause": "source_unreachable",
+      "repository": { "key": "<repository key>", "url": "https://github.com/team/skills.git" },
+      "error": "fatal: unable to access ...: 403",   // stated once for the group
+      "since": "...", "next_retry_at": "...",
+      "actions": ["retry", "point_at_another_source", "keep_local", "pin"],
+      "skills": [{ "id": "...", "name": "a", "source_type": "git", "error": null, "hold": null }]
+    }],
+    "pinned_in_source_state": [{ "id": "...", "name": "p", "source_state": "source_gone" }]
+  },
+  "backup": {
+    "configured": true, "needs_owner": true, "status": "push_failed",
+    "remote_url": "https://github.com/me/backup.git", "branch": "main",
+    "last_successful_push": "...", "last_failed_push": "...", "consecutive_push_failures": 2,
+    "commits_waiting": 2, "last_error": "remote: Repository not found.",
+    "credential_source": "stored_token", "last_contact_at": "...", "last_contact_succeeded": false,
+    "actions": ["open_backup"]
+  },
+  "remotes": [{
+    "scope": "source", "key": "<repository key>", "url": "https://github.com/team/skills.git",
+    "skill_count": 3, "last_successful_contact": null, "credential_source": null,
+    "consecutive_failures": 3, "last_failure_at": "...", "retry_after": "..."
+  }],
+  "automatic_rounds": {
+    "enabled": true, "interval_secs": 21600, "applies_updates": true, "last_run_at": "...",
+    "last_round": { "finished_at": "...", "counts": { "checked": 5, "skipped_held": 1, ... } },
+    "next_due_at": "...", "repositories_backing_off": 1
+  }
+}
+```
+
+- **States.** `counts` lists all twelve states, including the ones at zero.
+  Seven states need the owner: `held_removals`, `held_overwrites`,
+  `held_merge_conflict`, `held_back`, `source_gone`, `source_unreachable` and
+  `failed`. Each name matches the update outcome that leaves a skill in that
+  state (see [Reading an update report](#reading-an-update-report)).
+  `held_back` means the skill is held, but the audit row that said why is no
+  longer kept.
+- **Groups.** A group holds the skills from one repository that need the
+  owner for one cause. The cause's error is stated once. A skill's own
+  `error` appears only where it differs from the group's. `next_retry_at` says
+  until when automatic reads leave the repository alone. Local skills have
+  `repository: null` and offer only `retry` and `point_at_another_source`.
+- **Holds.** A held skill's `hold` has `automatic: true` and the
+  `remote_revision` when an automatic round held it. Rounds then skip it
+  (`skipped_held`) until the remote moves past that revision. A hold from a
+  named update has `automatic: false`.
+- **Actions** map to commands. `retry` is `skills update <skill>`.
+  `point_at_another_source` is `skills set-source <skill> --git-url ...`; use
+  the skill's `suggested_sources` when it has them. `keep_local` is `skills
+  set-source <skill> --local`. `pin` is `skills pin <skill>`. `open_backup` is
+  the app's Backup page. Ask the owner before you take any of them on their
+  behalf.
+- **Pinned skills** count as `pinned` even when their source is gone or
+  unreachable, and do not need the owner. `pinned_in_source_state` lists them
+  so the source state is not lost.
+- **Backup.** `needs_owner` is true exactly when the app shows the backup
+  banner, which is when the last push failed. `commits_waiting` is `null` when
+  the remote's tip has never been seen. `credential_source` is the source that
+  answered at the last contact: `stored_token`, `credential_helper`,
+  `ssh_agent` or `none`. `last_contact_succeeded` says whether that contact
+  worked.
+- **Remotes.** There is one row for the backup remote, when there is one, and
+  one per repository that skills are installed from. `last_successful_contact` is kept from any successful read or
+  push, whether the app, the CLI or an automatic round made it. `retry_after`
+  is set while automatic rounds back off the repository.
+- **Rounds.** `interval_secs` is `null` when automatic updates are off.
+  `last_round.counts` are the counts the last finished round recorded.
+- URLs and errors in the report never carry credentials.
+
 ## Health check
 
 When sync misbehaves or a command errors in a confusing way:
@@ -847,6 +963,12 @@ The `preset_ids`, `presets`, `deployed_to`, `tags`, and `source_type` fields are
 ```
 
 Report each skill's `outcome`, including on exit `3`. Leave pins in place unless the user asks to unpin. For held skills, list the paths and explain the reason (see [Reading an update report](#reading-an-update-report)). For a skill held by `--all` with `held_back_reason: "local_changes"`, offer a named `skills update <skill>` to merge its edits.
+
+### "Does anything need me?" / "Is my library healthy?"
+
+1. Run `"$SM" --json health`. On exit `0`, tell the user nothing needs them.
+2. On exit `3`, report each group from `updates.groups`: its cause, its repository, its error (once) and its skills. Offer the group's `actions`. Report the backup too when `backup.needs_owner` is true.
+3. Run `health --check` only when the user wants fresh answers from the remotes. Tell them first that it contacts every skill source and the backup remote.
 
 ## Pitfalls
 

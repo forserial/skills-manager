@@ -7,6 +7,7 @@ import {
   Globe,
   Download,
   CloudUpload,
+  HeartPulse,
   Settings,
   Plus,
   Pencil,
@@ -170,6 +171,7 @@ export function Sidebar() {
     { name: t("sidebar.mySkills"), path: "/my-skills", icon: Layers },
     { name: t("sidebar.installSkills"), path: "/install", icon: Download },
     { name: t("sidebar.backup"), path: "/backup", icon: CloudUpload },
+    { name: t("sidebar.health"), path: "/health", icon: HeartPulse },
   ];
 
   const handleSwitchPreset = (id: string) => {
