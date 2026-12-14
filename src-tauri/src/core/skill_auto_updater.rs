@@ -83,7 +83,7 @@ pub fn record_round_completion<R: Runtime>(app: &AppHandle<R>, store: &SkillStor
     }
 }
 
-fn read_interval(store: &SkillStore) -> Option<Duration> {
+pub(crate) fn read_interval(store: &SkillStore) -> Option<Duration> {
     let raw = store.get_setting(SETTING_INTERVAL).ok().flatten()?;
     parse_interval(raw.trim())
 }
@@ -98,7 +98,7 @@ fn parse_interval(raw: &str) -> Option<Duration> {
     }
 }
 
-fn read_last_run(store: &SkillStore) -> Option<DateTime<Utc>> {
+pub(crate) fn read_last_run(store: &SkillStore) -> Option<DateTime<Utc>> {
     let raw = store.get_setting(SETTING_LAST_RUN).ok().flatten()?;
     DateTime::parse_from_rfc3339(raw.trim())
         .ok()
@@ -139,7 +139,7 @@ async fn run_round<R: Runtime>(_app: &AppHandle<R>, store: &Arc<SkillStore>) -> 
 
 /// Whether the user has opted in to applying updates automatically (vs. only
 /// checking and surfacing the badge).
-fn apply_enabled(store: &SkillStore) -> bool {
+pub(crate) fn apply_enabled(store: &SkillStore) -> bool {
     matches!(
         store.get_setting(SETTING_APPLY).ok().flatten().as_deref(),
         Some("on")

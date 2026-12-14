@@ -18,6 +18,9 @@ use app_lib::core::watched_upstreams;
 use app_lib::core::reindex_guard; // sm-69q.18
 #[path = "../cli/backup_status.rs"]
 mod backup_status;
+#[path = "../cli/health.rs"]
+mod health_cli; // sm-2eo.7
+use app_lib::core::health_report;
 // sm-69q.16: `skills orphans`. CLI-only modules live in src/cli/, not in a
 // folder under src/bin/: Tauri's bundler treats every src/bin/ subfolder as
 // a binary to package, and the release build fails looking for it.
@@ -52,6 +55,16 @@ enum Commands {
     Presets(PresetArgs),
     Git(GitArgs),
     Projects(ProjectsArgs),
+    /// Whether anything needs the owner: updates, backup, remotes and
+    /// automatic rounds, from recorded state (sm-2eo.7)
+    Health(HealthArgs),
+}
+
+#[derive(Args, Debug)]
+struct HealthArgs {
+    /// Check the skill sources and the backup remote first (network)
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1137,7 +1150,7 @@ fn finish_cli(
         } else {
             eprintln!("error: {err:#}");
         }
-        std::process::exit(if err.is::<UpdatesNeedOwner>() { 3 } else { 1 });
+        std::process::exit(if err.is::<UpdatesNeedOwner>() { 3 } else { health_cli::exit_code_for(&err) });
     }
 }
 
@@ -1175,7 +1188,16 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Presets(args) => run_presets(args, &store, cli.json),
         Commands::Git(args) => run_git(args, &store, cli.skills_root.is_some(), cli.json),
         Commands::Projects(args) => run_projects(args, &store, cli.json),
+        Commands::Health(args) => run_health(args, &store, cli.json),
     }
+}
+
+/// `health` (sm-2eo.7): the report is printed before the exit code says
+/// whether anything needs the owner.
+fn run_health(args: HealthArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
+    let rendered = health_cli::run(store, args.check, json)?;
+    println!("{}", rendered.output);
+    rendered.finish()
 }
 
 // ── repo ──────────────────────────────────────────────────────────────────
@@ -6068,6 +6090,11 @@ mod no_active_preset_tests;
 #[cfg(test)]
 #[path = "../cli/tests/sync_mode_deploy.rs"]
 mod sync_mode_deploy_tests;
+
+// sm-2eo.7: `health` parses and exits as `skills update` does.
+#[cfg(test)]
+#[path = "../cli/tests/health.rs"]
+mod health_tests;
 
 #[cfg(test)]
 mod project_tests {

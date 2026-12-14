@@ -694,6 +694,68 @@ fn settle_episode_row(
     Ok(news)
 }
 
+/// The skills an update attempt left in a hold, manual or automatic, each
+/// with the held outcome its newest update row names: `None` once that row
+/// is no longer kept (sm-2eo.7). Reads only. A database that does not answer
+/// reads as no holds.
+pub(crate) fn active_holds(
+    store: &SkillStore,
+) -> std::collections::BTreeMap<String, Option<UpdateOutcome>> {
+    let conn = store.conn.lock().unwrap_or_else(|err| err.into_inner());
+    read_active_holds(&conn).unwrap_or_else(|err| {
+        log::warn!("could not read which skills are held: {err}");
+        Default::default()
+    })
+}
+
+fn read_active_holds(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::BTreeMap<String, Option<UpdateOutcome>>> {
+    let mut slots = conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, ?2) = ?1")?;
+    let held: Vec<String> = slots
+        .query_map(
+            params![ACTIVE_HOLD_KEY_PREFIX, ACTIVE_HOLD_KEY_PREFIX.len() as i64],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .filter_map(Result::ok)
+        .filter_map(|(key, value)| {
+            let slot: HoldSlot = serde_json::from_str(&value).ok()?;
+            slot.hold?;
+            key.strip_prefix(ACTIVE_HOLD_KEY_PREFIX).map(str::to_string)
+        })
+        .collect();
+    let mut holds = std::collections::BTreeMap::new();
+    for skill_id in held {
+        let detail: Option<String> = conn
+            .query_row(
+                "SELECT detail FROM audit_log WHERE skill_id = ?1 AND action = 'update'
+                 ORDER BY id DESC LIMIT 1",
+                params![skill_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        holds.insert(skill_id, detail.as_deref().and_then(held_outcome_named));
+    }
+    Ok(holds)
+}
+
+/// The held outcome a hold row's detail names: `<source>; <outcome> — …`.
+fn held_outcome_named(detail: &str) -> Option<UpdateOutcome> {
+    [
+        UpdateOutcome::HeldRemovals,
+        UpdateOutcome::HeldOverwrites,
+        UpdateOutcome::HeldMergeConflict,
+    ]
+    .into_iter()
+    .find(|outcome| {
+        let name = wire_name(outcome);
+        detail
+            .split("; ")
+            .any(|part| part == name || part.starts_with(&format!("{name} ")))
+    })
+}
+
 /// Whether `skill_id` is still in the hold episode `episode`.
 pub(crate) fn in_hold_episode(
     conn: &Connection,

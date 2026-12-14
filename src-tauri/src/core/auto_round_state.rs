@@ -250,6 +250,13 @@ pub(crate) fn held_at_checked_remote(store: &SkillStore, skill_id: &str) -> bool
     skill.remote_revision.as_deref() == Some(hold.remote_revision.as_str())
 }
 
+/// The hold a round recorded for `skill`, if it is still about the skill as
+/// installed now ([`AutoHold::binds`]). Reads only: a stale hold is left for
+/// the next round to forget (sm-2eo.7).
+pub(crate) fn current_hold(skill: &SkillRecord) -> Option<AutoHold> {
+    auto_hold(&skill.id).filter(|hold| hold.binds(skill))
+}
+
 /// Forget the hold of `skill_id` if, under the repo lock, it is still stale.
 fn forget_stale_hold(store: &SkillStore, skill_id: &str) {
     let _lock = match RepoLock::acquire_foreground("forget stale automatic hold") {
@@ -574,6 +581,7 @@ pub(crate) fn note_transfer_succeeded(url: &str) {
 }
 
 fn note_success(url: &str, contact: Contact) {
+    super::remote_contacts::note_source_success(url, None); // sm-2eo.7
     if !may_save_state() {
         return;
     }

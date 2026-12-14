@@ -280,6 +280,9 @@ fn finish<T>(
 /// settings, beside the backup remote's, so every remote contact can be
 /// reviewed. They are capped apart and never count as the backup's own.
 pub(crate) fn note_source_contact(url: &str, observer: &CredentialObserver, succeeded: bool) {
+    if succeeded {
+        super::remote_contacts::note_source_success(url, Some(observer.source())); // sm-2eo.7
+    }
     let Some(dir) = source_contacts_library() else {
         return;
     };
@@ -561,6 +564,9 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
                 "Could not record which credential reached the backup remote: {}",
                 backup_health::sanitize(&format!("{error:#}"))
             );
+        }
+        if result.is_ok() && scope.is_backup() {
+            super::remote_contacts::note_backup_success(dir, url, source); // sm-2eo.7
         }
     }
     result
