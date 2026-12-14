@@ -591,3 +591,119 @@ it("shows the newest report when an older one answers late", async () => {
   expect(node.textContent).toContain("health.fromCheck(");
   expect(node.textContent).not.toContain("health.allClear");
 });
+
+/** `troubled`, with the unreachable group listing only the skills named. */
+function troubledWith(...skillIds: string[]): HealthReport {
+  const skills = unreachable.skills.filter((skill) => skillIds.includes(skill.id));
+  return {
+    ...troubled,
+    updates: { ...troubled.updates, groups: [held, { ...unreachable, skills }] },
+  };
+}
+
+/** Answer `get_health_report` with each report in turn, the last one after. */
+function reportsInTurn(...reports: HealthReport[]) {
+  let answered = 0;
+  return () => reports[Math.min(answered++, reports.length - 1)];
+}
+
+it("never brings back a replacement the owner allowed once the chosen skill leaves and returns", async () => {
+  await render(troubled, {
+    get_health_report: reportsInTurn(troubled, troubledWith("one-id", "three-id"), troubled),
+  });
+  const card = () => group("source_unreachable:team");
+  await click(button(card(), "health.actions.pointAtAnotherSource"));
+  await choose(card().querySelector("select")!, "two-id");
+  await click(repointFields(card().querySelector("form")!).replace);
+  expect(repointFields(card().querySelector("form")!).replace.checked).toBe(true);
+
+  await click(button(node, "settings.refresh"));
+  await click(button(node, "settings.refresh"));
+
+  const form = card().querySelector("form")!;
+  const fields = repointFields(form);
+  expect(form.querySelector("select")!.value).toBe("one-id");
+  expect(fields.replace.checked).toBe(false);
+  expect([fields.url.value, fields.subpath.value, fields.branch.value]).toEqual(["", "", ""]);
+});
+
+it("holds the group's actions until the report has reloaded after a repoint", async () => {
+  const reload = deferred<HealthReport>();
+  let loads = 0;
+  await render(troubled, {
+    get_health_report: () => (++loads === 1 ? troubled : reload.promise),
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
+  });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  await choose(card.querySelector("select")!, "two-id");
+  await click(button(card, "health.repoint.submit"));
+
+  expect(toast.success).toHaveBeenCalled();
+  expect(button(card, "health.actions.retry").disabled).toBe(true);
+  await act(async () => reload.resolve(troubled));
+  expect(button(group("source_unreachable:team"), "health.actions.retry").disabled).toBe(false);
+});
+
+it("holds the group actions while a check runs, and the check while an action runs", async () => {
+  const checking = deferred<HealthReport>();
+  const pinning = deferred<unknown>();
+  await render(troubled, {
+    check_health: () => checking.promise,
+    pin_skill: () => pinning.promise,
+  });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  await type(repointFields(card.querySelector("form")!).url, "https://git.test/other/skills.git");
+
+  await click(button(node, "health.checkNow"));
+  for (const action of ["health.actions.retry", "health.actions.keepLocal", "health.actions.pin"]) {
+    expect(button(card, action).disabled).toBe(true);
+  }
+  expect(button(card, "health.repoint.submit").disabled).toBe(true);
+  await act(async () => checking.resolve({ ...troubled, checked: true }));
+  expect(node.textContent).toContain("health.fromCheck(");
+
+  const after = group("source_unreachable:team");
+  await click(button(after, "health.actions.pin"));
+  expect(button(node, "health.checkNow").disabled).toBe(true);
+  expect(button(node, "settings.refresh").disabled).toBe(true);
+  await act(async () => pinning.resolve(null));
+  expect(button(node, "health.checkNow").disabled).toBe(false);
+  expect(button(node, "settings.refresh").disabled).toBe(false);
+});
+
+it("names the skill a repoint failed for even when the reload takes its group away", async () => {
+  await render(troubled, {
+    get_health_report: reportsInTurn(troubled, healthy),
+    set_skill_git_source: new Error("the source changed, but copying it failed"),
+  });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  await choose(card.querySelector("select")!, "two-id");
+  await click(button(card, "health.repoint.submit"));
+
+  expect(node.querySelector("[data-group]")).toBeNull();
+  expect(toast.error).toHaveBeenCalledWith(
+    "health.actions.failed(two, the source changed, but copying it failed)"
+  );
+});
+
+it("never says a retry went through while the source is still unreachable", async () => {
+  await render(troubled, {
+    update_skill: { ...UPDATED, content_changed: false, skill: { update_status: "source_unreachable" } },
+  });
+  await click(button(group("source_unreachable:team"), "health.actions.retry"));
+  expect(calls("update_skill")).toHaveLength(3);
+  expect(toast.success).not.toHaveBeenCalled();
+  expect(toast.warning).toHaveBeenCalledWith("health.actions.stillFailing(3)");
+});
+
+it("never says no skill needs the owner while a check could not be recorded", async () => {
+  await render({
+    ...troubled,
+    updates: { ...troubled.updates, groups: [], pinned_in_source_state: [] },
+  });
+  expect(node.textContent).toContain("health.updates.unrecorded(1)");
+  expect(node.textContent).not.toContain("health.updates.nothing");
+});

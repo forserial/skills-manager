@@ -20,6 +20,10 @@ interface Props {
   group: OwnerGroup;
   /** Reload the report after an action changed something. */
   onChanged: () => Promise<void>;
+  /** A check, or another group's action, is running: nothing starts here. */
+  locked: boolean;
+  /** Tell the page an action of this group started or, report reloaded, ended. */
+  onActing: (acting: boolean) => void;
 }
 
 const ACTION_ICONS = {
@@ -38,8 +42,13 @@ const ACTION_LABELS: Record<GroupAction, string> = {
   pin: "health.actions.pin",
 };
 
-/** What an action left a skill in: done, or still waiting for the owner. */
-type Outcome = "resolved" | "held";
+/** What an action left a skill in: done, waiting for the owner's decision,
+ *  or as unresolved as before (its source still gone or unreachable). */
+type Outcome = "resolved" | "held" | "unresolved";
+
+/** Update states an update or a re-import can return without an error,
+ *  though the skill's source is no better than before. */
+const UNRESOLVED_STATUSES = new Set(["source_unreachable", "source_gone", "source_missing", "error"]);
 
 function isGroupAction(action: OwnerAction): action is GroupAction {
   return action in ACTION_ICONS;
@@ -59,43 +68,54 @@ function waitsForOwner(result: UpdateSkillResult | ReimportSkillResult): boolean
 
 async function retry(skill: OwnerSkill): Promise<Outcome> {
   const result = isLocal(skill) ? await reimportLocalSkill(skill.id) : await updateSkill(skill.id);
-  return waitsForOwner(result) ? "held" : "resolved";
+  if (waitsForOwner(result)) return "held";
+  return UNRESOLVED_STATUSES.has(result.skill?.update_status ?? "") ? "unresolved" : "resolved";
 }
 
 /** Skills that need the owner for one cause, from one repository, with the
  *  cause stated once and the actions that fit it. One action runs at a time. */
-export function OwnerGroupCard({ group, onChanged }: Props) {
+export function OwnerGroupCard({ group, onChanged, locked, onActing }: Props) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState<GroupAction | null>(null);
   const [repointing, setRepointing] = useState(false);
   const [confirmingKeepLocal, setConfirmingKeepLocal] = useState(false);
+  const held = busy !== null || locked;
+
+  // Run `work` as `action`, holding every action and check on the page until
+  // it and the reload it ends with are done.
+  const run = async (action: GroupAction, work: () => Promise<void>) => {
+    setBusy(action);
+    onActing(true);
+    try {
+      await work();
+    } finally {
+      setBusy(null);
+      onActing(false);
+    }
+  };
 
   // Run `act` on every skill of the group in turn, then say what happened.
-  const forEachSkill = async (
+  const forEachSkill = (
     action: GroupAction,
     act: (skill: OwnerSkill) => Promise<Outcome>,
     resolvedKey: string
-  ) => {
-    setBusy(action);
-    const tally: Record<Outcome, number> = { resolved: 0, held: 0 };
-    try {
-      for (const skill of group.skills) {
-        try {
-          tally[await act(skill)] += 1;
-        } catch (error) {
-          toast.error(t("health.actions.failed", {
-            name: skill.name,
-            error: getErrorMessage(error, t("common.requestFailed")),
-          }));
-        }
+  ) => run(action, async () => {
+    const tally: Record<Outcome, number> = { resolved: 0, held: 0, unresolved: 0 };
+    for (const skill of group.skills) {
+      try {
+        tally[await act(skill)] += 1;
+      } catch (error) {
+        toast.error(t("health.actions.failed", {
+          name: skill.name,
+          error: getErrorMessage(error, t("common.requestFailed")),
+        }));
       }
-      if (tally.resolved > 0) toast.success(t(resolvedKey, { count: tally.resolved }));
-      if (tally.held > 0) toast.warning(t("health.actions.stillHeld", { count: tally.held }));
-      await onChanged();
-    } finally {
-      setBusy(null);
     }
-  };
+    if (tally.resolved > 0) toast.success(t(resolvedKey, { count: tally.resolved }));
+    if (tally.held > 0) toast.warning(t("health.actions.stillHeld", { count: tally.held }));
+    if (tally.unresolved > 0) toast.warning(t("health.actions.stillFailing", { count: tally.unresolved }));
+    await onChanged();
+  });
 
   const onAction = (action: GroupAction) => {
     switch (action) {
@@ -164,7 +184,7 @@ export function OwnerGroupCard({ group, onChanged }: Props) {
                   key={action}
                   type="button"
                   onClick={() => void onAction(action)}
-                  disabled={busy !== null}
+                  disabled={held}
                   className={BUTTON_CLASS}
                 >
                   {busy === action ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Icon className="h-3.5 w-3.5" />}
@@ -177,8 +197,9 @@ export function OwnerGroupCard({ group, onChanged }: Props) {
           {repointing && (
             <RepointForm
               skills={group.skills}
-              busy={busy}
-              onSaving={(saving) => setBusy(saving ? "point_at_another_source" : null)}
+              locked={held}
+              saving={busy === "point_at_another_source"}
+              run={(work) => run("point_at_another_source", work)}
               onClose={() => setRepointing(false)}
               onChanged={onChanged}
             />
@@ -261,45 +282,53 @@ function given(value: string): string | null {
 
 interface RepointProps {
   skills: OwnerSkill[];
-  /** The group action running, if any: nothing else starts meanwhile. */
-  busy: GroupAction | null;
-  onSaving: (saving: boolean) => void;
+  /** An action or a check is running: nothing starts meanwhile. */
+  locked: boolean;
+  /** This form's change is the action running. */
+  saving: boolean;
+  /** Run the change as the group's action, holding the page until it ends. */
+  run: (work: () => Promise<void>) => Promise<void>;
   onClose: () => void;
   onChanged: () => Promise<void>;
 }
 
 /** Point one skill of the group at another Git source, in place. */
-function RepointForm({ skills, busy, onSaving, onClose, onChanged }: RepointProps) {
+function RepointForm({ skills, locked, saving, run, onClose, onChanged }: RepointProps) {
   const { t } = useTranslation();
-  const [kept, setFields] = useState(() => fieldsFor(skills[0]));
-  // A reloaded report may no longer list the skill chosen: start over.
-  const fields = skills.some((skill) => skill.id === kept.skillId) ? kept : fieldsFor(skills[0]);
+  const [fields, setFields] = useState(() => fieldsFor(skills[0]));
+  // A reloaded report may no longer list the skill chosen: start over, so
+  // that its consent to replace the library copy never comes back with it.
+  if (skills.length > 0 && !skills.some((skill) => skill.id === fields.skillId)) {
+    setFields(fieldsFor(skills[0]));
+  }
   const edit = (change: Partial<RepointFields>) => setFields({ ...fields, ...change });
-  const saving = busy === "point_at_another_source";
-  const locked = busy !== null;
 
-  const submit = async (event: React.FormEvent) => {
+  const submit = (event: React.FormEvent) => {
     event.preventDefault();
     // What the owner submitted, whatever the form shows meanwhile.
     const target = fields;
-    onSaving(true);
-    try {
-      const result = await setSkillGitSource(
-        target.skillId,
-        target.url.trim(),
-        target.watchId,
-        given(target.subpath),
-        given(target.branch),
-        target.replace
-      );
-      toast.success(t("health.repoint.done", { name: result.name, url: result.clone_url }));
-      onClose();
-    } catch (error) {
-      setFields({ ...target, error: getErrorMessage(error, t("common.requestFailed")) });
-    } finally {
-      onSaving(false);
-    }
-    await onChanged();
+    const name = skills.find((skill) => skill.id === target.skillId)?.name ?? target.skillId;
+    void run(async () => {
+      try {
+        const result = await setSkillGitSource(
+          target.skillId,
+          target.url.trim(),
+          target.watchId,
+          given(target.subpath),
+          given(target.branch),
+          target.replace
+        );
+        toast.success(t("health.repoint.done", { name: result.name, url: result.clone_url }));
+        onClose();
+      } catch (error) {
+        const message = getErrorMessage(error, t("common.requestFailed"));
+        setFields({ ...target, error: message });
+        // The source may have changed before the error: the reload can take
+        // this form away, and the toast still says what went wrong.
+        toast.error(t("health.actions.failed", { name, error: message }));
+      }
+      await onChanged();
+    });
   };
 
   return (

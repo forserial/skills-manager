@@ -19,6 +19,9 @@ export function Health() {
   const [report, setReport] = useState<HealthReport | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  // A group action and its reload are running. A check and an action never
+  // overlap: a reload after the action would hide what only the check says.
+  const [acting, setActing] = useState(false);
   const latestFetch = useRef(0);
 
   // Show what `fetchReport` answers, or `onFailure` its error, unless a later
@@ -71,11 +74,11 @@ export function Health() {
           <p className="mt-1 text-[13px] text-muted">{t("health.subtitle")}</p>
         </div>
         <div className="flex gap-2">
-          <button type="button" onClick={() => void load()} disabled={checking} className={BUTTON_CLASS}>
+          <button type="button" onClick={() => void load()} disabled={checking || acting} className={BUTTON_CLASS}>
             <RefreshCw className="h-3.5 w-3.5" />
             {t("settings.refresh")}
           </button>
-          <button type="button" onClick={() => void check()} disabled={checking} className={BUTTON_CLASS}>
+          <button type="button" onClick={() => void check()} disabled={checking || acting} className={BUTTON_CLASS}>
             {checking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Stethoscope className="h-3.5 w-3.5" />}
             {checking ? t("health.checking") : t("health.checkNow")}
           </button>
@@ -97,7 +100,13 @@ export function Health() {
           </div>
         )
       ) : (
-        <HealthPage report={report} onChanged={afterAction} onOpenBackup={() => navigate("/backup")} />
+        <HealthPage
+          report={report}
+          onChanged={afterAction}
+          locked={checking || acting}
+          onActing={setActing}
+          onOpenBackup={() => navigate("/backup")}
+        />
       )}
     </div>
   );
@@ -106,10 +115,13 @@ export function Health() {
 interface PageProps {
   report: HealthReport;
   onChanged: () => Promise<void>;
+  /** A check or a group action is running: no group action starts. */
+  locked: boolean;
+  onActing: (acting: boolean) => void;
   onOpenBackup: () => void;
 }
 
-function HealthPage({ report, onChanged, onOpenBackup }: PageProps) {
+function HealthPage({ report, onChanged, locked, onActing, onOpenBackup }: PageProps) {
   const { t } = useTranslation();
   const { updates } = report;
   const counted = (Object.entries(updates.counts) as [SkillState, number][]).filter(([, count]) => count > 0);
@@ -138,7 +150,7 @@ function HealthPage({ report, onChanged, onOpenBackup }: PageProps) {
                 ))}
               </div>
             )}
-            {updates.groups.length === 0 && (
+            {updates.groups.length === 0 && updates.unrecorded_checks.length === 0 && (
               <p className="mt-2 text-[13px] text-muted">{t("health.updates.nothing")}</p>
             )}
             {updates.unrecorded_checks.length > 0 && (
@@ -176,7 +188,7 @@ function HealthPage({ report, onChanged, onOpenBackup }: PageProps) {
             )}
           </section>
           {updates.groups.map((group) => (
-            <OwnerGroupCard key={group.id} group={group} onChanged={onChanged} />
+            <OwnerGroupCard key={group.id} group={group} onChanged={onChanged} locked={locked} onActing={onActing} />
           ))}
         </div>
 

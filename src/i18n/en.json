@@ -254,8 +254,8 @@
     "fromRecord": "From recorded state, without contacting any remote · {{time}}",
     "fromCheck": "After checking the skill sources and the backup remote · {{time}}",
     "allClear": "Nothing needs you",
-    "allClearHint": "No skill on record is held, failing or cut off from its source, and no backup push problem is on record.",
-    "allClearHintNoBackup": "No skill on record is held, failing or cut off from its source. No backup remote is set up.",
+    "allClearHint": "No skill waits for your decision, and no backup push problem is on record.",
+    "allClearHintNoBackup": "No skill waits for your decision. No backup remote is set up.",
     "needsOwner": "Something needs you",
     "needsOwnerGroups_one": "{{count}} group of skills needs your decision.",
     "needsOwnerGroups_other": "{{count}} groups of skills need your decision.",
@@ -307,7 +307,9 @@
       "keptLocal_one": "{{count}} skill is now a local skill",
       "keptLocal_other": "{{count}} skills are now local skills",
       "stillHeld_one": "{{count}} skill is still held for your decision",
-      "stillHeld_other": "{{count}} skills are still held for your decision"
+      "stillHeld_other": "{{count}} skills are still held for your decision",
+      "stillFailing_one": "{{count}} skill still has the same problem",
+      "stillFailing_other": "{{count}} skills still have the same problem"
     },
     "keepLocal": {
       "title": "Keep the local copies?",

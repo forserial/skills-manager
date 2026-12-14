@@ -254,8 +254,8 @@
     "fromRecord": "来自已记录的状态，未连接任何远程仓库 · {{time}}",
     "fromCheck": "已先检查技能来源和备份远程仓库 · {{time}}",
     "allClear": "没有需要你处理的事项",
-    "allClearHint": "记录中没有被暂缓、失败或与来源断开的技能，也没有备份推送问题的记录。",
-    "allClearHintNoBackup": "记录中没有被暂缓、失败或与来源断开的技能。尚未设置备份远程仓库。",
+    "allClearHint": "没有等待你决定的技能，也没有备份推送问题的记录。",
+    "allClearHintNoBackup": "没有等待你决定的技能。尚未设置备份远程仓库。",
     "needsOwner": "有事项需要你处理",
     "needsOwnerGroups_one": "{{count}} 组技能需要你决定。",
     "needsOwnerGroups_other": "{{count}} 组技能需要你决定。",
@@ -307,7 +307,9 @@
       "keptLocal_one": "{{count}} 个技能已转为本地技能",
       "keptLocal_other": "{{count}} 个技能已转为本地技能",
       "stillHeld_one": "{{count}} 个技能仍在等待你决定",
-      "stillHeld_other": "{{count}} 个技能仍在等待你决定"
+      "stillHeld_other": "{{count}} 个技能仍在等待你决定",
+      "stillFailing_one": "{{count}} 个技能的问题仍未解决",
+      "stillFailing_other": "{{count}} 个技能的问题仍未解决"
     },
     "keepLocal": {
       "title": "保留本地副本？",
