@@ -2825,3 +2825,32 @@ fn http_probe() {
         "a credential reached the logs"
     );
 }
+
+/// A refused push counts as a contact from when its check got in, not from
+/// when the refusal came: a success meanwhile stays the last (sm-2eo.7).
+#[test]
+fn a_slow_refused_push_never_outdates_a_success_since_its_check() {
+    use crate::core::remote_contacts::{self, ContactScope};
+    use std::time::Duration;
+
+    with_library(|dir| {
+        let base = central_repo::base_dir();
+        let url = "https://git.test/team/backup.git";
+        let checked = |_| Attempt::new(Source::StoredToken, Ok(()));
+        let refused_after_a_success = |_| {
+            std::thread::sleep(Duration::from_millis(5));
+            remote_contacts::note_backup_success(dir, url, Source::CredentialHelper);
+            std::thread::sleep(Duration::from_millis(5));
+            Attempt::<()>::new(
+                Source::StoredToken,
+                Err(anyhow::anyhow!("! [rejected] main -> main (fetch first)")),
+            )
+        };
+
+        let pushed = checked_push(true, checked, refused_after_a_success);
+        record(Some(dir), url, Scope::Backup, pushed).unwrap_err();
+
+        let contact = remote_contacts::last_success(&base, ContactScope::Backup, url).unwrap();
+        assert_eq!(contact.credential_source, Some(Source::CredentialHelper));
+    });
+}

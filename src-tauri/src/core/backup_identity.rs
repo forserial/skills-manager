@@ -28,7 +28,7 @@ use super::{
     git_credentials,
 };
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -464,9 +464,11 @@ struct Attempt<T> {
     used: Vec<CredentialSource>,
     /// Secret values offered, kept out of the error.
     secrets: Vec<String>,
-    /// The source a check before a push got in with: a successful contact
-    /// even if the push itself is then refused (sm-2eo.7).
-    checked_in: Option<CredentialSource>,
+    /// The source a check before a push got in with, and when: a successful
+    /// contact even if the push itself is then refused (sm-2eo.7).
+    checked_in: Option<(CredentialSource, DateTime<Utc>)>,
+    /// When the operation ended: an attempt is made once its result is in.
+    ended_at: DateTime<Utc>,
 }
 
 impl<T> Attempt<T> {
@@ -477,12 +479,16 @@ impl<T> Attempt<T> {
             used: vec![source],
             secrets: Vec::new(),
             checked_in: None,
+            ended_at: Utc::now(),
         }
     }
 
     /// This push, made after `check` got in, if it did.
     fn checked_by(mut self, check: &Attempt<()>) -> Self {
-        self.checked_in = check.result.is_ok().then_some(check.source);
+        self.checked_in = check
+            .result
+            .is_ok()
+            .then_some((check.source, check.ended_at));
         self
     }
 
@@ -521,6 +527,7 @@ impl Attempt<()> {
             used: self.used,
             secrets: self.secrets,
             checked_in: None,
+            ended_at: self.ended_at,
         }
     }
 }
@@ -584,6 +591,7 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
         used,
         mut secrets,
         checked_in,
+        ended_at,
     } = attempt;
     if let Some((cred, _)) = git_credentials::split_credentials_from_url(url) {
         secrets.extend(git_credentials::credential_secrets(&cred.username, &cred.password));
@@ -601,14 +609,15 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
                 backup_health::sanitize(&format!("{error:#}"))
             );
         }
-        // sm-2eo.7: the last successful contact, a push's check included.
+        // sm-2eo.7: the last successful contact, a push's check included,
+        // as of when the check got in.
         let answered = if result.is_ok() {
-            Some(source)
+            Some((source, ended_at))
         } else {
             checked_in
         };
-        if let Some(answered) = answered.filter(|_| scope.is_backup()) {
-            super::remote_contacts::note_backup_success(dir, url, answered);
+        if let Some((answered, at)) = answered.filter(|_| scope.is_backup()) {
+            super::remote_contacts::note_backup_success_at(dir, url, answered, at);
         }
     }
     result

@@ -22,13 +22,14 @@
 //! with sources no installed skill comes from make room; the backup remote's
 //! and an installed skill's source stay.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
@@ -72,18 +73,45 @@ struct ContactsFile {
     remotes: Vec<SuccessfulContact>,
 }
 
+thread_local! {
+    /// The repository whose read this thread noted last, and when: the
+    /// round-state note that follows for the same read is no second contact.
+    static JUST_NOTED: RefCell<Option<(String, DateTime<Utc>)>> = const { RefCell::new(None) };
+}
+
+/// How soon after a read's own note a round-state note of the same
+/// repository is that read's: long enough for a clone to be checked out.
+const SAME_READ: TimeDelta = TimeDelta::minutes(5);
+
 /// Note a successful read of the skill source at `url`, with the credential
 /// source seen answering it if the read could tell.
 pub(crate) fn note_source_success(url: &str, credential_source: Option<CredentialSource>) {
     if !may_record_sources() {
         return;
     }
-    note_success(
+    let at = Utc::now();
+    record_success(
         &central_repo::base_dir(),
         ContactScope::Source,
         url,
         credential_source,
+        at,
     );
+    JUST_NOTED.set(Some((repository_for_url(url).key, at)));
+}
+
+/// Note that a read of the skill source at `url` reached it, for the
+/// automatic rounds. A read that noted itself just before, with what
+/// answered it, is that one contact; any other is a contact of its own,
+/// whose credential source cannot be told.
+pub(crate) fn note_source_reached(url: &str) {
+    let key = repository_for_url(url).key;
+    let noted_by_the_read = JUST_NOTED
+        .take()
+        .is_some_and(|(noted, at)| noted == key && Utc::now() - at < SAME_READ);
+    if !noted_by_the_read {
+        note_source_success(url, None);
+    }
 }
 
 /// Note a successful contact with the backup remote at `url` from the library
@@ -94,10 +122,26 @@ pub(crate) fn note_backup_success(
     url: &str,
     credential_source: CredentialSource,
 ) {
+    note_backup_success_at(skills_dir, url, credential_source, Utc::now());
+}
+
+/// [`note_backup_success`] for a contact that ended `at`.
+pub(crate) fn note_backup_success_at(
+    skills_dir: &Path,
+    url: &str,
+    credential_source: CredentialSource,
+    at: DateTime<Utc>,
+) {
     let Some(base) = library_base(skills_dir) else {
         return;
     };
-    note_success(&base, ContactScope::Backup, url, Some(credential_source));
+    record_success(
+        &base,
+        ContactScope::Backup,
+        url,
+        Some(credential_source),
+        at,
+    );
 }
 
 /// Every remote's last successful contact on record beside the database in
@@ -132,15 +176,6 @@ fn may_record_sources() -> bool {
         return false;
     }
     true
-}
-
-fn note_success(
-    base: &Path,
-    scope: ContactScope,
-    url: &str,
-    credential_source: Option<CredentialSource>,
-) {
-    record_success(base, scope, url, credential_source, Utc::now());
 }
 
 /// Keep the contact with `url` that ended `at` as its last successful one,
@@ -307,6 +342,15 @@ fn save(base: &Path, file: &ContactsFile) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn note_success(
+        base: &Path,
+        scope: ContactScope,
+        url: &str,
+        credential_source: Option<CredentialSource>,
+    ) {
+        record_success(base, scope, url, credential_source, Utc::now());
+    }
 
     #[test]
     fn a_success_is_kept_per_remote_and_scope_with_the_credential_that_answered() {

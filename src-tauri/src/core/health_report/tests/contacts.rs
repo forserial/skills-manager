@@ -108,3 +108,36 @@ fn an_installed_skills_repository_keeps_its_last_contact_while_the_skills_cannot
     )
     .is_some());
 }
+
+/// One libgit2 read is one contact: the round-state note that follows its
+/// own note keeps the credential seen answering it. A later read that saw
+/// none is a contact of its own.
+#[test]
+fn a_libgit2_read_keeps_the_credential_that_answered_it() {
+    use crate::core::backup_identity::{self, CredentialObserver};
+
+    let _lib = library();
+    let base = central_repo::base_dir();
+    let observer = CredentialObserver::default();
+    observer.offered(CredentialSource::StoredToken);
+    let credential_of = |url: &str| {
+        remote_contacts::last_success(&base, ContactScope::Source, url)
+            .expect("a contact")
+            .credential_source
+    };
+
+    // A ref listing, then the reachability it shows.
+    backup_identity::note_source_contact(TEAM_URL, &observer, true);
+    auto_round_state::note_remote_reachable(TEAM_URL);
+    assert_eq!(credential_of(TEAM_URL), Some(CredentialSource::StoredToken));
+
+    // A clone, then the transfer it was.
+    let cloned = "https://git.test/team/cloned.git";
+    backup_identity::note_source_contact(cloned, &observer, true);
+    auto_round_state::note_transfer_succeeded(cloned);
+    assert_eq!(credential_of(cloned), Some(CredentialSource::StoredToken));
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    auto_round_state::note_remote_reachable(TEAM_URL);
+    assert_eq!(credential_of(TEAM_URL), None);
+}
