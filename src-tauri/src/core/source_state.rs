@@ -84,9 +84,11 @@ const UNREACHABLE_MARKERS: &[&str] = &[
     "could not connect",
     "connection timed out",
     "operation timed out",
-    // `git_fetcher`'s own limit on a network clone. Its local cache copy
-    // ("Local clone from cache timed out") is a disk matter, not this.
+    // `git_fetcher`'s own limits on a network clone and on the other network
+    // git commands it watches. Its local cache copy ("Local clone from cache
+    // timed out") is a disk matter, not this.
     "git clone timed out",
+    "git timed out after",
     "network is unreachable",
     "connection reset",
     "connection was reset",

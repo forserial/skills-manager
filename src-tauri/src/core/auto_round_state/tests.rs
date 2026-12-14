@@ -20,7 +20,7 @@ use crate::core::skill_auto_updater::run_round_blocking;
 use crate::core::skill_update_merge::MergeMode;
 use crate::core::source_state::generation;
 use crate::core::watched_upstreams::{self, NewWatch};
-use crate::core::{baseline, installer};
+use crate::core::{baseline, git_backup, installer, reindex_guard, sync_metadata};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -246,15 +246,21 @@ fn advertisement() -> Vec<u8> {
 
 /// [`advertisement`], with `main` at `head`.
 fn advertisement_at(head: &str) -> Vec<u8> {
-    let pkt = pkt_line;
+    advertising(&[format!("{head} HEAD"), format!("{head} refs/heads/main")])
+}
+
+/// A smart HTTP advertisement of `refs`, each `<id> <name>`. With none, a new
+/// empty repository's.
+fn advertising(refs: &[String]) -> Vec<u8> {
     let capabilities = "multi_ack_detailed no-done side-band-64k shallow filter \
                         allow-tip-sha1-in-want allow-reachable-sha1-in-want";
-    let body = format!(
-        "{}0000{}{}0000",
-        pkt("# service=git-upload-pack\n"),
-        pkt(&format!("{head} HEAD\0{capabilities}\n")),
-        pkt(&format!("{head} refs/heads/main\n")),
-    );
+    let no_ref = format!("{} capabilities^{{}}", "0".repeat(40));
+    let first = refs.first().unwrap_or(&no_ref);
+    let lines: String = std::iter::once(format!("{first}\0{capabilities}\n"))
+        .chain(refs.iter().skip(1).map(|line| format!("{line}\n")))
+        .map(|line| pkt_line(&line))
+        .collect();
+    let body = format!("{}0000{lines}0000", pkt_line("# service=git-upload-pack\n"));
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -315,6 +321,22 @@ fn plant_failures(url: &str, failures: u32) {
     save_state(&state).unwrap();
 }
 
+/// [`plant_failures`] of transfers: the refs answered, the objects did not
+/// come.
+fn plant_transfer_failures(url: &str, failures: u32) {
+    plant_failures(url, failures);
+    let key = repository_for_url(url).key;
+    let mut state = load_state();
+    for entry in state
+        .repositories
+        .iter_mut()
+        .filter(|entry| entry.key == key)
+    {
+        entry.failed_in_transfer = true;
+    }
+    save_state(&state).unwrap();
+}
+
 /// End every backoff wait, as if its time had passed.
 fn end_waits() {
     let mut state = load_state();
@@ -329,13 +351,26 @@ fn end_waits() {
 /// A hold as a round leaves it for `skill_id` as stored now.
 fn plant_hold(store: &SkillStore, skill_id: &str, remote_revision: &str) {
     let skill = stored(store, skill_id);
-    let hold = AutoHold {
-        remote_revision: remote_revision.to_string(),
-        outcome: UpdateOutcome::HeldOverwrites,
-        held_at: 1,
-        source_key: source_key(&skill).unwrap(),
-        installed_revision: skill.source_revision,
-    };
+    let hold = AutoHold::decided(
+        &skill,
+        source_key(&skill).unwrap(),
+        remote_revision,
+        UpdateOutcome::HeldOverwrites,
+    );
+    fork_files::write(ForkConcern::AutoHold, skill_id, &hold).unwrap();
+}
+
+/// [`plant_hold`], as a build before holds kept what library copy and
+/// baseline they were decided on wrote it.
+fn plant_legacy_hold(store: &SkillStore, skill_id: &str, remote_revision: &str) {
+    let skill = stored(store, skill_id);
+    let hold = serde_json::json!({
+        "remote_revision": remote_revision,
+        "outcome": UpdateOutcome::HeldOverwrites,
+        "held_at": 1,
+        "source_key": source_key(&skill).unwrap(),
+        "installed_revision": skill.source_revision,
+    });
     fork_files::write(ForkConcern::AutoHold, skill_id, &hold).unwrap();
 }
 
@@ -437,6 +472,46 @@ fn a_read_of_the_refs_ends_no_failure_of_a_transfer() {
     assert_eq!(failures(&state), 0);
 }
 
+/// A probe asks for the objects of a ref the repository still has: the
+/// skill's branch or tag, else the default branch, else the first branch or
+/// tag. A repository with none of those has nothing to ask for.
+#[test]
+fn a_probe_asks_for_the_skills_ref_else_the_default_branch_else_any_branch_or_tag() {
+    let asked = |names: &[&str], branch: Option<&str>| {
+        let refs: Vec<RemoteRef> = names
+            .iter()
+            .map(|name| RemoteRef {
+                name: name.to_string(),
+                oid: REVISION.to_string(),
+            })
+            .collect();
+        ref_to_ask_for(&refs, branch).map(|wanted| wanted.name.clone())
+    };
+    let advertised = ["HEAD", "refs/heads/main", "refs/heads/dev", "refs/tags/v1"];
+    for (branch, wanted) in [
+        (Some("dev"), "refs/heads/dev"),
+        (Some("v1"), "refs/tags/v1"),
+        (Some("deleted"), "HEAD"),
+        (None, "HEAD"),
+    ] {
+        assert_eq!(
+            asked(&advertised, branch).as_deref(),
+            Some(wanted),
+            "{branch:?}"
+        );
+    }
+    assert_eq!(
+        asked(
+            &["refs/tags/v1^{}", "refs/tags/v1", "refs/heads/main"],
+            Some("gone")
+        )
+        .as_deref(),
+        Some("refs/tags/v1")
+    );
+    assert_eq!(asked(&["refs/pull/1/head"], None), None);
+    assert_eq!(asked(&[], Some("main")), None);
+}
+
 #[test]
 fn repositories_are_told_apart_by_route_and_named_without_credentials() {
     let _repo = test_repo();
@@ -477,6 +552,25 @@ fn repositories_are_told_apart_by_route_and_named_without_credentials() {
         key("https://gw.test/r?repo=b")
     );
     assert_eq!(shown("https://gw.test/r?repo=a"), "https://gw.test/r");
+    // An scp-like address loses its user at any host, as an error that names
+    // it does; a Windows path is no address.
+    for (url, kept) in [
+        ("git@h:owner/r.git?review_marker=sample", "h:owner/r"),
+        (
+            "git@[fe80::1%eth0]:/srv/r.git?review_marker=sample",
+            "[fe80::1%eth0]:/srv/r",
+        ),
+        (
+            "mirror.test:/srv/r.git?review_marker=sample",
+            "mirror.test:/srv/r",
+        ),
+        (
+            r"C:\Users\alice\skill\SKILL.md",
+            r"C:\Users\alice\skill\SKILL.md",
+        ),
+    ] {
+        assert_eq!(shown(url), kept, "{url}");
+    }
 
     let local = SkillRecord {
         source_type: "local".to_string(),
@@ -709,6 +803,40 @@ fn a_repository_whose_skills_are_gone_is_not_asked() {
     assert_eq!(host.requests(), 0);
 }
 
+/// The objects of a repository failed to come, and its only skill is
+/// unreachable. When the wait is over, the probe finds the repository
+/// advertising no ref at all: there are no objects to ask for, and nothing is
+/// settled. The wait begins again, as long as the last one, rather than
+/// staying over and having every round ask.
+#[test]
+fn a_probe_that_finds_no_ref_to_fetch_waits_again_rather_than_ask_every_round() {
+    let repo = test_repo();
+    let host = Host::answering(advertising(&[]));
+    installed(
+        &repo.store,
+        SkillRecord {
+            update_status: source_state::SOURCE_UNREACHABLE.to_string(),
+            ..git_skill("a", &host.url)
+        },
+    );
+    plant_transfer_failures(&host.url, 2);
+    end_waits();
+
+    let probed_from = now_ms();
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.probed), (0, 1));
+    let entry = reachability(&host.url).unwrap();
+    assert_eq!(entry.consecutive_failures, 2);
+    let retry_after = entry.retry_after.unwrap();
+    assert!(
+        (probed_from + 2 * HOUR_MS..=now_ms() + 2 * HOUR_MS).contains(&retry_after),
+        "a new wait of 2h, not {retry_after}"
+    );
+
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!(round.probed, 0, "the repository waits");
+}
+
 /// The first failed read, its skill skipped for a busy repo lock, already
 /// counts; a server error counts like a repository that cannot be reached,
 /// though it leaves the skill no source state; and the due watched upstream
@@ -838,6 +966,21 @@ fn a_failure_that_is_about_one_skill_does_not_back_off_its_repository() {
     );
     assert_eq!(stored(&repo.store, "b").update_status, "up_to_date");
     assert_eq!(reachability(&host.url), None);
+}
+
+/// `git_fetcher` stops a network git command that runs too long and says so
+/// in its own words. The repository did not answer in time: once its wait is
+/// over, the stopped transfer counts against it, and the wait doubles.
+#[test]
+fn a_git_command_stopped_for_running_too_long_counts_against_its_repository() {
+    let _repo = test_repo();
+    let url = "https://example.test/owner/skills";
+    plant_failures(url, 1);
+    end_waits();
+
+    note_transfer_failure(url, "git timed out after 300s");
+    assert_eq!(backoff(url), (2, 2));
+    assert!(reachability(url).unwrap().retry_after.unwrap() > now_ms());
 }
 
 /// A manual check that reaches the repository ends its wait at once. A
@@ -977,15 +1120,31 @@ fn a_failed_clone_backs_off_its_repository_and_its_secrets_are_not_kept() {
     assert_eq!(backoff(&url), (1, 1));
 }
 
-/// The outage a host relays names an scp-like address with an absolute path
-/// and a query: with a user or none, at a host name or a bracketed IPv6
+/// The outage a host relays names an scp-like address with a query: with a
+/// user or none, at a host name, a one-letter one or a bracketed IPv6
 /// literal. The error the check stores and the one the fetch returns keep
-/// the address and lose the query and fragment.
+/// the address and lose the query and fragment, and so does the name rounds
+/// show the repository by. A Windows path is no address: it is kept whole.
 #[test]
 fn an_scp_address_in_a_transfer_error_loses_its_query_whatever_its_host() {
     let repo = test_repo();
     let compared = HashSet::from([(OTHER_REVISION.to_string(), "skills/a".to_string())]);
     for (id, relayed, kept) in [
+        (
+            "one_letter",
+            "git@h:owner/r.git?review_marker=sample",
+            "h:owner/r.git",
+        ),
+        (
+            "zoned",
+            "git@[fe80::1%eth0]:/srv/r.git?review_marker=sample",
+            "[fe80::1%eth0]:/srv/r.git",
+        ),
+        (
+            "windows_path",
+            r"C:\Users\alice\skill\SKILL.md",
+            r"C:\Users\alice\skill\SKILL.md",
+        ),
         (
             "named",
             "git@mirror.test:/srv/r.git?review_marker=sample",
@@ -1034,6 +1193,11 @@ fn an_scp_address_in_a_transfer_error_loses_its_query_whatever_its_host() {
                 "{id}: {text}"
             );
         }
+        assert_eq!(
+            repository_for_url(relayed).display_url,
+            kept.strip_suffix(".git").unwrap_or(kept),
+            "{id}"
+        );
     }
 }
 
@@ -1151,6 +1315,76 @@ fn a_hold_past_its_installed_revision_or_source_is_forgotten() {
         assert!(!held_at_checked_remote(&repo.store, id), "{id}");
         assert_eq!(auto_hold(id), None, "{id}");
     }
+}
+
+/// What a pull can bring, and what the reindex after it forgets: the hold of
+/// a skill no longer in the library, and that of a skill whose library copy
+/// or baseline is no longer what the hold was decided on (another device put
+/// the local edit back as upstream had it, or took the update). A hold from
+/// before holds kept these can still tell one case: a library copy that
+/// matches its baseline has no local edit left to hold. The other holds stay,
+/// and no owner's act is counted on their skills.
+#[test]
+fn a_reindex_forgets_the_holds_a_pull_made_stale() {
+    let repo = test_repo();
+    let url = closed_port_url();
+    let library = |id: &str| central_repo::skills_dir().join(id);
+    let ids = [
+        "kept",
+        "put_back",
+        "rebaselined",
+        "legacy_kept",
+        "legacy_settled",
+        "gone",
+    ];
+    for id in ids {
+        installed_from(&repo.store, id, &url);
+        if id != "legacy_settled" {
+            write(
+                &library(id),
+                "SKILL.md",
+                &format!("---\nname: {id}\n---\nmine\n"),
+            );
+        }
+        if id.starts_with("legacy") {
+            plant_legacy_hold(&repo.store, id, REVISION);
+        } else {
+            plant_hold(&repo.store, id, REVISION);
+        }
+    }
+    write(
+        &library("put_back"),
+        "SKILL.md",
+        "---\nname: put_back\n---\nv1\n",
+    );
+    let rebaselined = library("rebaselined");
+    baseline::record(
+        "rebaselined",
+        OTHER_REVISION,
+        baseline::Origin::Install,
+        &rebaselined,
+    )
+    .unwrap();
+    repo.store.delete_skill("gone").unwrap();
+
+    {
+        let _lock = RepoLock::acquire_foreground("test").unwrap();
+        sync_metadata::reindex_from_metadata_unlocked(&repo.store).unwrap();
+    }
+    let held: Vec<&str> = ids
+        .into_iter()
+        .filter(|id| {
+            fork_files::path_for(ForkConcern::AutoHold, id)
+                .unwrap()
+                .exists()
+        })
+        .collect();
+    assert_eq!(held, ["kept", "legacy_kept"]);
+    for id in held {
+        assert!(held_at_checked_remote(&repo.store, id), "{id}");
+    }
+    let acted_on: Vec<String> = load_state().last_owner_act.into_keys().collect();
+    assert_eq!(acted_on, ["legacy_settled", "put_back", "rebaselined"]);
 }
 
 /// A hold whose skill is up to date has nothing left to hold, wherever it
@@ -1757,6 +1991,188 @@ fn terminal_skill_probe() {
         (unreachable.update_status, unreachable.last_check_error),
         "a probe changes no skill"
     );
+}
+
+#[test]
+fn a_probe_asks_for_the_objects_of_a_ref_the_repository_still_has() {
+    run_probe("deleted_branch_probe");
+}
+
+/// The only skill of a repository names a branch upstream deleted since, and
+/// is unreachable since a transfer from the repository failed. When the wait
+/// is over, the round's probe asks for the objects of the default branch,
+/// which the repository still has: they come, and the failures end. The skill
+/// stays unreachable, the owner's to end, and the next round asks the
+/// repository nothing: it answered after the skill was found unreachable.
+#[test]
+#[ignore = "run by a_probe_asks_for_the_objects_of_a_ref_the_repository_still_has in a child process"]
+fn deleted_branch_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let repo = test_repo();
+    let up = root.join("up");
+    write(&up, "skills/a/SKILL.md", "---\nname: a\n---\nv1\n");
+    init_upstream(&up);
+    let first = commit(&up, "skills/a/notes.md", "notes v1\n");
+    git_in(&up, &["branch", "release"]);
+    let url = format!("{FAKE_HOST}up");
+    let a = install(&repo.store, &url, "skills/a", &first);
+    repo.store
+        .update_skill_source_metadata(
+            &a,
+            Some(&url),
+            Some("skills/a"),
+            Some("release"),
+            Some(&first),
+        )
+        .unwrap();
+    git_in(&up, &["branch", "-D", "release"]);
+    repo.store
+        .update_skill_check_state(
+            &a,
+            Some(&first),
+            source_state::SOURCE_UNREACHABLE,
+            Some("the objects did not come"),
+        )
+        .unwrap();
+    let unreachable = stored(&repo.store, &a);
+    plant_transfer_failures(&url, 1);
+    end_waits();
+
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.probed), (0, 1));
+    let entry = reachability(&url).unwrap();
+    assert_eq!(
+        (
+            entry.consecutive_failures,
+            entry.retry_after,
+            entry.failed_in_transfer
+        ),
+        (0, None, false)
+    );
+    assert!(entry.last_success_at.is_some());
+    let after = stored(&repo.store, &a);
+    assert_eq!(
+        (after.update_status, after.last_check_error),
+        (unreachable.update_status, unreachable.last_check_error),
+        "a probe changes no skill"
+    );
+
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.probed), (0, 0));
+}
+
+#[test]
+fn a_pull_that_puts_a_held_skill_back_lets_the_next_round_update_it() {
+    run_probe("two_device_pull_probe");
+}
+
+/// Device 1 holds the updates of two skills it edited, and the holds sync
+/// with the library. Device 2 puts one skill back as upstream had it and
+/// backs up. Device 1's pull brings that, and its reindex forgets that
+/// skill's hold, so the next round applies its update; the other hold stays.
+/// A pull that brings nothing leaves both holds alone.
+#[test]
+#[ignore = "run by a_pull_that_puts_a_held_skill_back_lets_the_next_round_update_it in a child process"]
+fn two_device_pull_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let repo = test_repo();
+    let remote = root.join("library.git");
+    let remote = remote.to_str().unwrap();
+    git_in(&root, &["init", "-q", "--bare", "-b", "main", remote]);
+    let first_device = central_repo::base_dir();
+    let skills = central_repo::skills_dir();
+    // Both devices keep the library's bytes as they are.
+    write(&skills, ".gitattributes", "* -text\n");
+    git_backup::init_repo(&skills, "Device 1").unwrap();
+    git_in(&skills, &["remote", "add", "origin", remote]);
+
+    // Two skills, `a` and `b`, each in a folder of that name.
+    let up = root.join("up");
+    let names = ["a", "b"];
+    let skill_md = |name: &str, body: &str| format!("---\nname: {name}\n---\n{body}\n");
+    for name in names {
+        write(
+            &up,
+            &format!("skills/{name}/SKILL.md"),
+            &skill_md(name, "v1"),
+        );
+        write(&up, &format!("skills/{name}/notes.md"), "notes v1\n");
+    }
+    init_upstream(&up);
+    let first = commit(&up, "README.md", "upstream\n");
+    let url = format!("{FAKE_HOST}up");
+    let [a, b] = names.map(|name| install(&repo.store, &url, &format!("skills/{name}"), &first));
+    for name in names {
+        write(&skills.join(name), "SKILL.md", &skill_md(name, "mine"));
+        commit(&up, &format!("skills/{name}/notes.md"), "notes v2\n");
+    }
+    repo.store.set_setting("auto_update_apply", "on").unwrap();
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!(round.held_back, 2, "{round:?}");
+    back_up(&repo.store);
+    git_in(&skills, &["branch", "-q", "--set-upstream-to=origin/main"]);
+
+    let hold_file = |id: &str| fork_files::path_for(ForkConcern::AutoHold, id).unwrap();
+    let holds = || [&a, &b].map(|id| fs::read(hold_file(id)).ok());
+    let held = holds();
+    assert!(held.iter().all(Option::is_some));
+    let owner_acts = load_state().owner_acts;
+    pull(&repo.store, "Device 1");
+    assert_eq!(holds(), held, "a pull that brings nothing");
+    assert_eq!(
+        load_state().owner_acts,
+        owner_acts,
+        "a pull that brings nothing"
+    );
+
+    let second_device = root.join("device2");
+    central_repo::set_test_base_dir_override(Some(second_device.clone()));
+    let second_skills = central_repo::skills_dir();
+    fs::create_dir_all(&second_skills).unwrap();
+    git_backup::clone_into_strict(&second_skills, remote).unwrap();
+    git_backup::configure_device_identity(&second_skills, "Device 2").unwrap();
+    let second_store = SkillStore::new(&second_device.join("test.db")).unwrap();
+    {
+        let _lock = RepoLock::acquire_foreground("test").unwrap();
+        sync_metadata::reindex_from_metadata_unlocked(&second_store).unwrap();
+    }
+    assert!(
+        [&a, &b].into_iter().all(|id| hold_file(id).exists()),
+        "device 2 keeps the holds, though it has no record of the installs"
+    );
+    write(&second_skills.join("a"), "SKILL.md", &skill_md("a", "v1"));
+    back_up(&second_store);
+
+    central_repo::set_test_base_dir_override(Some(first_device));
+    pull(&repo.store, "Device 1");
+    assert!(!hold_file(&a).exists(), "the hold of the skill put back");
+    assert!(!held_at_checked_remote(&repo.store, &a));
+    assert!(held_at_checked_remote(&repo.store, &b), "the other hold");
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.updated, round.skipped_held), (1, 1), "{round:?}");
+    assert_eq!(
+        fs::read_to_string(skills.join("a").join("notes.md")).unwrap(),
+        "notes v2\n"
+    );
+}
+
+/// Back up the active device's library and push it, as its sync does.
+fn back_up(store: &SkillStore) {
+    let skills = central_repo::skills_dir();
+    sync_metadata::write_all_from_db_unlocked(store).unwrap();
+    git_backup::commit_all(&skills, "backup").unwrap();
+    git_in(&skills, &["push", "-q", "origin", "HEAD:main"]);
+}
+
+/// Pull the active device's library, as `skills git pull` does.
+fn pull(store: &SkillStore, device_name: &str) {
+    let skills = central_repo::skills_dir();
+    git_backup::fetch_remote(&skills).unwrap();
+    reindex_guard::pull_and_reindex(store, &skills, device_name).unwrap();
 }
 
 #[test]

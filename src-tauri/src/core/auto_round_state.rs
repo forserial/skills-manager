@@ -4,11 +4,14 @@
 //! - **Held revisions.** When a round's update of a skill is held for the
 //!   owner (removals or overwrites), the remote revision it was held at is
 //!   kept, with why, in `.skills-manager/fork-auto-hold.<skill_id>.json`,
-//!   together with what the skill was installed from. While the remote is
-//!   still at that revision, later rounds do not clone and stage the skill
-//!   again: they count it as skipped. A new remote revision makes the next
-//!   round try again, and so does a new source or installed revision. Manual
-//!   updates never read the record. An owner's act forgets it: an update or
+//!   together with what the skill was installed from and the library copy
+//!   and baseline the hold was decided on. While the remote is still at that
+//!   revision, later rounds do not clone and stage the skill again: they
+//!   count it as skipped. A new remote revision makes the next round try
+//!   again, and so does a new source or installed revision, a library copy
+//!   or baseline that changed (a pull that put the local edit back, say: the
+//!   reindex after it forgets the hold at once). Manual updates never read
+//!   the record. An owner's act forgets it: an update or
 //!   merge that is applied, a pin or an unpin, an install or reinstall,
 //!   `skills set-source`, keeping the skill as local, resolving a sync
 //!   conflict on it, and removing the skill. The update itself remembers the
@@ -43,15 +46,18 @@
 //! gone or unreachable until the owner acts
 //! ([`source_state::skipped_by_rounds`]). So when a wait is over and no skill
 //! a round checks is from that repository, the round asks the repository
-//! itself, once ([`due_probes`]), and asks for objects as well when objects
-//! failed to come. The answer moves the backoff on or ends it and changes no
-//! skill: ending `source_unreachable` stays the owner's act.
+//! itself, once ([`due_probes`]), and asks for the objects of a ref it still
+//! has as well when objects failed to come. The answer moves the backoff on
+//! or ends it, and an answer that settles nothing begins the wait again; it
+//! changes no skill: ending `source_unreachable` stays the owner's act. Once
+//! the repository answered, rounds ask it nothing more until it fails again
+//! or one of its skills is found unreachable again.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -60,12 +66,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::fork_files::{self, ForkConcern};
+use super::git_fetcher::RemoteRef;
 use super::repo_lock::RepoLock;
 use super::skill_auto_updater::{self, RoundCounts};
 use super::skill_store::{SkillRecord, SkillStore};
 use super::source_state;
 use super::update_outcome::UpdateOutcome;
-use super::{backup_health, central_repo, git_fetcher, pinning};
+use super::{
+    backup_health, baseline, central_repo, content_hash, git_fetcher, pinning, sync_metadata,
+};
 use crate::commands::skills::{git_source_from_skill, PendingRemoval};
 
 fn now_ms() -> i64 {
@@ -94,15 +103,91 @@ pub struct AutoHold {
     /// The revision the skill was installed at.
     #[serde(default)]
     pub installed_revision: Option<String>,
+    /// The library copy the update was held for, as
+    /// [`library_copy_hash`] hashes it. `None` in a hold from before holds
+    /// kept it, or when it could not be read.
+    #[serde(default)]
+    pub local_content_hash: Option<String>,
+    /// The baseline the library copy was compared with, as
+    /// [`baseline_digest`] digests it. `None` when the skill had none, and in
+    /// a hold from before holds kept it.
+    #[serde(default)]
+    pub baseline_digest: Option<String>,
 }
 
 impl AutoHold {
+    /// The hold of `skill`'s update at `remote_revision`, decided now, on the
+    /// library copy and baseline as they are.
+    fn decided(
+        skill: &SkillRecord,
+        source_key: String,
+        remote_revision: &str,
+        outcome: UpdateOutcome,
+    ) -> Self {
+        Self {
+            remote_revision: remote_revision.to_string(),
+            outcome,
+            held_at: now_ms(),
+            source_key,
+            installed_revision: skill.source_revision.clone(),
+            local_content_hash: library_copy_hash(skill),
+            baseline_digest: baseline_digest(&skill.id),
+        }
+    }
+
     /// Whether the hold is about `skill` as installed now: the same source,
-    /// at the same installed revision.
+    /// at the same installed revision, and the library copy and baseline it
+    /// was decided on. A pull can change those two: another device put the
+    /// local edit back as upstream had it, say, or took the update.
     fn binds(&self, skill: &SkillRecord) -> bool {
         source_key(skill).as_deref() == Some(self.source_key.as_str())
             && skill.source_revision == self.installed_revision
+            && self.holds_library_copy(skill)
     }
+
+    /// Whether `skill`'s library copy and baseline are those the hold was
+    /// decided on. A hold from before holds kept them can tell one case
+    /// only: a library copy that matches its baseline has no local edit left
+    /// to hold.
+    fn holds_library_copy(&self, skill: &SkillRecord) -> bool {
+        match &self.local_content_hash {
+            Some(held) => {
+                library_copy_hash(skill).as_ref() == Some(held)
+                    && baseline_digest(&skill.id) == self.baseline_digest
+            }
+            None => !matches_baseline(skill),
+        }
+    }
+}
+
+/// A hash of `skill`'s library copy that is the same on every device the
+/// library syncs to: line endings and dependency installs left out.
+fn library_copy_hash(skill: &SkillRecord) -> Option<String> {
+    content_hash::hash_directory_eol_insensitive(Path::new(&skill.central_path)).ok()
+}
+
+/// A digest of `skill_id`'s baseline: its revision and its files. `None`
+/// when it has none or it cannot be read.
+fn baseline_digest(skill_id: &str) -> Option<String> {
+    let baseline = baseline::load(skill_id).ok().flatten()?;
+    let mut files: Vec<String> = baseline
+        .files
+        .iter()
+        .map(|file| format!("{}\0{}", file.path, file.sha256))
+        .collect();
+    files.sort();
+    let digested = format!("{}\n{}", baseline.revision, files.join("\n"));
+    Some(format!("{:x}", Sha256::digest(digested.as_bytes())))
+}
+
+/// Whether `skill`'s library copy has no file that differs from its
+/// baseline. `false` with no baseline, or a copy that cannot be read.
+fn matches_baseline(skill: &SkillRecord) -> bool {
+    let Some(baseline) = baseline::load(&skill.id).ok().flatten() else {
+        return false;
+    };
+    baseline::manifest_of(Path::new(&skill.central_path))
+        .is_ok_and(|current| baseline::differing_paths(&baseline.files, &current).is_empty())
 }
 
 /// What `skill` is updated from, as a hash of its repository (without
@@ -227,13 +312,7 @@ pub(crate) fn remember_hold_unlocked(
     } else {
         UpdateOutcome::HeldRemovals
     };
-    let hold = AutoHold {
-        remote_revision: remote_revision.to_string(),
-        outcome,
-        held_at: now_ms(),
-        source_key,
-        installed_revision: skill.source_revision.clone(),
-    };
+    let hold = AutoHold::decided(skill, source_key, remote_revision, outcome);
     if let Err(err) = fork_files::write_unlocked(ForkConcern::AutoHold, skill_id, &hold) {
         log::warn!("could not remember the automatic hold of {skill_id}; the next round tries it again: {err:#}");
     }
@@ -268,6 +347,51 @@ fn last_owner_act(skill_id: &str) -> u64 {
         .get(skill_id)
         .copied()
         .unwrap_or(0)
+}
+
+/// Forget the holds a pull made stale, as a reindex finds the library after
+/// it: the hold of a skill no longer in the library, and one whose library
+/// copy or baseline is no longer what it was decided on
+/// ([`AutoHold::holds_library_copy`]): another device put the local edit back
+/// as upstream had it, say, or took the update. The next round then tries
+/// the update. Other holds stay as they are, and so does their sync to other
+/// devices. What source and revision a skill was installed from is each
+/// device's own record, which a pull does not bring, so a round checks those
+/// as it reads the hold ([`held_at_checked_remote`]). Call with the repo lock
+/// held.
+pub(crate) fn revalidate_holds_unlocked(store: &SkillStore) {
+    for skill_id in held_skill_ids() {
+        let Some(hold) = auto_hold(&skill_id) else {
+            continue;
+        };
+        match store.get_skill_by_id(&skill_id) {
+            // Gone from the library: nothing is left to hold, and no round
+            // attempts the skill again.
+            Ok(None) => {
+                if let Err(err) = fork_files::remove_unlocked(ForkConcern::AutoHold, &skill_id) {
+                    log::warn!("could not forget the automatic hold of {skill_id}: {err:#}");
+                }
+            }
+            Ok(Some(skill)) if !hold.holds_library_copy(&skill) => forget_hold_unlocked(&skill_id),
+            _ => {}
+        }
+    }
+}
+
+/// The skills an automatic hold is on record for.
+fn held_skill_ids() -> Vec<String> {
+    let prefix = format!("{}.", ForkConcern::AutoHold.stem());
+    let Ok(entries) = fs::read_dir(sync_metadata::metadata_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter_map(|name| {
+            let skill_id = name.strip_prefix(&prefix)?.strip_suffix(".json")?;
+            Some(skill_id.to_string())
+        })
+        .filter(|skill_id| fork_files::path_for(ForkConcern::AutoHold, skill_id).is_ok())
+        .collect()
 }
 
 /// Forget the holds of `skills` that are up to date: nothing is left to
@@ -329,8 +453,9 @@ pub(crate) fn repository_for_url(url: &str) -> Repository {
     Repository {
         key: backup_health::endpoint_key(&format!("{path}{suffix}")),
         // Shown without the query and fragment, which can carry a token in
-        // an scp-like address as well as in a URL.
-        display_url: backup_health::sanitize(path),
+        // an scp-like address as well as in a URL, and cut down as the
+        // errors that name it are.
+        display_url: git_fetcher::addresses_shown(path),
     }
 }
 
@@ -487,26 +612,34 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    /// Ask the repository for its head. If a transfer from it failed since
-    /// objects last came, ask for the head's objects too: the refs answering
-    /// ends no such failure, so without them the failures and the wait that
-    /// is over would stay as they are, and every round would ask again.
-    /// `git_fetcher` notes the outcome; no skill changes.
+    /// Ask the repository for its refs. If a transfer from it failed since
+    /// objects last came, ask for the objects of a ref it still has too
+    /// ([`ref_to_ask_for`]): the refs answering ends no such failure, so
+    /// without them the failures and the wait that is over would stay as they
+    /// are, and every round would ask again. `git_fetcher` notes the outcome;
+    /// no skill changes. An answer that settles nothing begins the wait again
+    /// ([`RoundState::wait_again`]).
     pub(crate) fn run(&self, proxy_url: Option<&str>) {
+        let wants_objects = self.failed_in_transfer();
         let asked =
-            git_fetcher::resolve_remote_revision(&self.url, self.branch.as_deref(), proxy_url)
-                .and_then(|head| {
-                    if self.failed_in_transfer() {
-                        git_fetcher::fetch_head_objects(&self.url, &head, proxy_url)
-                    } else {
-                        Ok(())
+            git_fetcher::list_remote_refs(&self.url, proxy_url).and_then(
+                |refs| match ref_to_ask_for(&refs, self.branch.as_deref()) {
+                    Some(wanted) if wants_objects => {
+                        git_fetcher::fetch_ref_objects(&self.url, wanted, proxy_url)
                     }
-                });
+                    _ => Ok(()),
+                },
+            );
         if let Err(err) = asked {
             log::info!(
                 "skill auto-updater: asked {} again: {err:#}",
                 repository_for_url(&self.url).display_url
             );
+        }
+        if may_save_state() {
+            let key = repository_for_url(&self.url).key;
+            let now = now_ms();
+            change_state(|state| state.wait_again(&key, now));
         }
     }
 
@@ -518,11 +651,38 @@ impl Probe {
     }
 }
 
+/// The ref whose objects a probe asks for: the skill's branch or tag while
+/// the repository still has it, else its default branch (`HEAD`), else its
+/// first branch or tag. `None` when it has none of those.
+fn ref_to_ask_for<'a>(refs: &'a [RemoteRef], branch: Option<&str>) -> Option<&'a RemoteRef> {
+    let named = |name: &str| refs.iter().find(|remote_ref| remote_ref.name == name);
+    let first_branch_or_tag = || {
+        refs.iter().find(|remote_ref| {
+            let name = remote_ref.name.as_str();
+            (name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
+                && !name.ends_with("^{}")
+        })
+    };
+    branch
+        .into_iter()
+        .flat_map(|branch| {
+            [
+                format!("refs/heads/{branch}"),
+                format!("refs/tags/{branch}"),
+            ]
+        })
+        .chain(["HEAD".to_string()])
+        .find_map(|name| named(&name))
+        .or_else(first_branch_or_tag)
+}
+
 /// The repositories a round asks after its skills, once each: those whose
-/// skills `skills` all leave out of the round, being in a source state, while
-/// one of the skills is unreachable or the repository failed lately, and
-/// whose wait is over. Plan it before the round checks any skill, so that a
-/// skill the round finds unreachable does not get its repository asked twice.
+/// skills `skills` all leave out of the round, being in a source state, and
+/// whose wait is over, while the repository failed lately or one of the
+/// skills was found unreachable since it last answered
+/// ([`RoundState::is_due_for_probe`]). Plan it before the round checks any
+/// skill, so that a skill the round finds unreachable does not get its
+/// repository asked twice.
 pub(crate) fn due_probes(skills: &[SkillRecord]) -> Vec<Probe> {
     let checked: HashSet<String> = skills
         .iter()
@@ -530,9 +690,9 @@ pub(crate) fn due_probes(skills: &[SkillRecord]) -> Vec<Probe> {
         .filter_map(repository_of)
         .map(|repository| repository.key)
         .collect();
-    // Per repository: one of its skills to ask about, and whether any of
-    // them is unreachable.
-    let mut passed_over: BTreeMap<String, (Probe, bool)> = BTreeMap::new();
+    // Per repository: one of its skills to ask about, and when the last of
+    // them found unreachable was checked, if any is.
+    let mut passed_over: BTreeMap<String, (Probe, Option<i64>)> = BTreeMap::new();
     for skill in skills
         .iter()
         .filter(|skill| source_state::skipped_by_rounds(skill))
@@ -544,21 +704,24 @@ pub(crate) fn due_probes(skills: &[SkillRecord]) -> Vec<Probe> {
         if checked.contains(&repository.key) {
             continue;
         }
-        let (_, unreachable) = passed_over.entry(repository.key).or_insert_with(|| {
+        let (_, last_found_unreachable) = passed_over.entry(repository.key).or_insert_with(|| {
             let probe = Probe {
                 url: source.clone_url,
                 branch: source.branch,
             };
-            (probe, false)
+            (probe, None)
         });
-        *unreachable |= skill.update_status == source_state::SOURCE_UNREACHABLE;
+        if skill.update_status == source_state::SOURCE_UNREACHABLE {
+            let checked_at = skill.last_checked_at.unwrap_or(0);
+            *last_found_unreachable = (*last_found_unreachable).max(Some(checked_at));
+        }
     }
     let state = load_state();
     let now = now_ms();
     passed_over
         .into_iter()
-        .filter(|(key, (_, unreachable))| {
-            (*unreachable || state.is_failing(key)) && !state.is_waiting(key, now)
+        .filter(|(key, (_, last_found_unreachable))| {
+            state.is_due_for_probe(key, *last_found_unreachable, now)
         })
         .map(|(_, (probe, _))| probe)
         .collect()
@@ -664,6 +827,27 @@ impl RoundState {
             .is_some_and(|entry| entry.consecutive_failures > 0)
     }
 
+    /// Whether a round asks a repository no skill it checks is from: not
+    /// during its wait; when it failed lately; and else only if one of its
+    /// skills was found unreachable, by the check at `last_found_unreachable`,
+    /// since the repository last answered. Once it answered after that, there
+    /// is nothing left to learn by asking until a skill is found unreachable
+    /// again, or the repository fails.
+    fn is_due_for_probe(&self, key: &str, last_found_unreachable: Option<i64>, now: i64) -> bool {
+        if self.is_waiting(key, now) {
+            return false;
+        }
+        if self.is_failing(key) {
+            return true;
+        }
+        let answered_since = |found: i64| {
+            self.entry(key)
+                .and_then(|entry| entry.last_success_at)
+                .is_some_and(|answered| answered >= found)
+        };
+        last_found_unreachable.is_some_and(|found| !answered_since(found))
+    }
+
     /// A failure during the wait does not lengthen it: rounds ask nothing
     /// then, so it came from a read someone asked for, and the wait is
     /// counted in automatic attempts.
@@ -710,6 +894,23 @@ impl RoundState {
         entry.retry_after = None;
         entry.last_success_at = Some(now);
         entry.failed_in_transfer = false;
+        true
+    }
+
+    /// Begin again the wait of a repository that is still failing and whose
+    /// wait is over, as long a wait as after its last failure. A probe whose
+    /// answer settles nothing does this: there was no ref to ask objects for,
+    /// or the error was about neither the repository nor its host. Without a
+    /// wait, every round would ask again. Whether anything changed.
+    fn wait_again(&mut self, key: &str, now: i64) -> bool {
+        if !self.is_failing(key) || self.is_waiting(key, now) {
+            return false;
+        }
+        let Some(entry) = self.repositories.iter_mut().find(|entry| entry.key == key) else {
+            return false;
+        };
+        entry.retry_after =
+            Some(now.saturating_add(millis(wait_after(entry.consecutive_failures))));
         true
     }
 

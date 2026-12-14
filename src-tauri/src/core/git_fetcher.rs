@@ -597,7 +597,7 @@ pub fn clone_repo_ref_scoped(
             Err(e) => {
                 log::info!(
                     "narrow clone of '{subpath}' from {} unavailable, using a full checkout: {}",
-                    shown(url),
+                    addresses_shown(url),
                     without_credentials(e)
                 );
             }
@@ -1223,6 +1223,57 @@ fn read_remote_revision(
         return Ok(revision);
     }
 
+    let refs = list_refs_with_git2(url, proxy_url)?;
+    for wanted in candidate_ref_names(branch) {
+        if let Some(found) = refs.iter().find(|remote_ref| remote_ref.name == wanted) {
+            return Ok(found.oid.clone());
+        }
+    }
+
+    anyhow::bail!("Unable to resolve remote revision for {}", url)
+}
+
+/// A ref a repository advertises: its name (`HEAD`, `refs/heads/main`) and
+/// the object id it is at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteRef {
+    pub(crate) name: String,
+    pub(crate) oid: String,
+}
+
+/// Every ref `url` advertises, `HEAD` included. A read of the refs like
+/// [`resolve_remote_revision`]: it notes whether the repository answered, and
+/// its errors name the repository without credentials, query or fragment.
+pub(crate) fn list_remote_refs(url: &str, proxy_url: Option<&str>) -> Result<Vec<RemoteRef>> {
+    let mut cmd = git_command();
+    if let Some(proxy) = proxy_url.filter(|s| !s.is_empty()) {
+        cmd.arg("-c").arg(format!("http.proxy={proxy}"));
+        cmd.arg("-c").arg(format!("https.proxy={proxy}"));
+    }
+    let listed = cmd
+        .args(["ls-remote", url])
+        .output()
+        .ok()
+        .filter(|output| output.status.success());
+    if let Some(output) = listed {
+        auto_round_state::note_remote_reachable(url);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Ok(stdout
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let oid = parts.next()?.to_string();
+                let name = parts.next()?.to_string();
+                Some(RemoteRef { name, oid })
+            })
+            .collect());
+    }
+    list_refs_with_git2(url, proxy_url).map_err(without_credentials)
+}
+
+/// The refs `url` advertises, read with libgit2, for when system git could
+/// not read them. Notes whether the repository answered.
+fn list_refs_with_git2(url: &str, proxy_url: Option<&str>) -> Result<Vec<RemoteRef>> {
     // Declared before the repository, so its handles close first.
     let temp = RemovedOnDrop(
         std::env::temp_dir().join(format!("skills-manager-remote-{}", uuid::Uuid::new_v4())),
@@ -1242,7 +1293,10 @@ fn read_remote_revision(
             let heads = remote.list()?;
             Ok(heads
                 .iter()
-                .map(|head| (head.name().to_string(), head.oid()))
+                .map(|head| RemoteRef {
+                    name: head.name().to_string(),
+                    oid: head.oid().to_string(),
+                })
                 .collect::<Vec<_>>())
         });
     backup_identity::note_source_contact(url, &observer, refs.is_ok());
@@ -1250,15 +1304,7 @@ fn read_remote_revision(
         Ok(_) => auto_round_state::note_remote_reachable(url),
         Err(err) => auto_round_state::note_remote_failure(url, &err.to_string()),
     }
-    let refs = refs?;
-
-    for wanted in candidate_ref_names(branch) {
-        if let Some((_, oid)) = refs.iter().find(|(name, _)| *name == wanted) {
-            return Ok(oid.to_string());
-        }
-    }
-
-    anyhow::bail!("Unable to resolve remote revision for {}", url)
+    Ok(refs?)
 }
 
 /// A temporary directory, removed with what is in it when this is dropped.
@@ -1275,7 +1321,7 @@ impl Drop for RemovedOnDrop {
 /// that names none is returned as it was.
 fn without_credentials(err: anyhow::Error) -> anyhow::Error {
     let message = format!("{err:#}");
-    let shown = shown(&message);
+    let shown = addresses_shown(&message);
     if shown == message {
         err
     } else {
@@ -1283,11 +1329,13 @@ fn without_credentials(err: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// `text` with every remote address in it cut down as
-/// [`without_credentials`] does. Scp-like addresses are cut down both before
-/// and after `backup_health::sanitize`, so that its own rewrites running
-/// first cannot keep one from being recognized.
-fn shown(text: &str) -> String {
+/// `text` with every remote address in it cut down to what may be kept and
+/// shown: no credentials, user, query or fragment. Errors are cut down so
+/// ([`without_credentials`]), and so is the name automatic rounds show a
+/// repository by. Scp-like addresses are cut down both before and after
+/// `backup_health::sanitize`, so that its own rewrites running first cannot
+/// keep one from being recognized.
+pub(crate) fn addresses_shown(text: &str) -> String {
     let sanitized = backup_health::sanitize(&scp_addresses_shown(text));
     scp_addresses_shown(&sanitized).into_owned()
 }
@@ -1297,21 +1345,25 @@ fn shown(text: &str) -> String {
 /// can carry a token as a URL's can. `backup_health::sanitize` takes those
 /// from URLs, and the user from an address at a host name only.
 ///
-/// The host is a name of two characters or more, so a Windows drive (`C:`)
-/// is none, or a bracketed literal, as OpenSSH spells an IPv6 address
-/// (`[fe80::1%eth0]`). The path, relative or absolute, starts with neither
-/// `/` nor `:`, so neither a URL's `scheme://` nor a Rust path
-/// (`core::fetch`) is an address.
+/// The host is a bracketed literal, as OpenSSH spells an IPv6 address
+/// (`[fe80::1%eth0]`), or a name. A name of one character is a host only
+/// after a user (`git@h:`), so that a Windows drive (`C:`) is none. The path,
+/// relative or absolute, starts with none of `/`, `:` and `\`, so neither a
+/// URL's `scheme://`, a Rust path (`core::fetch`) nor a Windows path is an
+/// address.
 fn scp_addresses_shown(text: &str) -> std::borrow::Cow<'_, str> {
     static SCP_ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     SCP_ADDRESS
         .get_or_init(|| {
-            regex::Regex::new(
-                r#"(?m)(^|[\s'"(\[=,])(?:[^\s'"<>@/\[\]]+@)?((?:\[[0-9A-Za-z:%._\-]+\]|[A-Za-z0-9][A-Za-z0-9._\-]+):/?[^\s'"<>?#/:][^\s'"<>?#]*)(?:[?#][^\s'"<>]*)?"#,
-            )
+            let user = r#"[^\s'"<>@:/\\\[\]]+@"#;
+            let bracketed = r"\[[0-9A-Za-z:%._\-]+\]";
+            let path = r#":/?[^\s'"<>?#:/\\][^\s'"<>?#]*"#;
+            regex::Regex::new(&format!(
+                r#"(?m)(^|[\s'"(\[=,])(?:{user}((?:{bracketed}|[A-Za-z0-9][A-Za-z0-9._\-]*){path})|((?:{bracketed}|[A-Za-z0-9][A-Za-z0-9._\-]+){path}))(?:[?#][^\s'"<>]*)?"#
+            ))
             .unwrap()
         })
-        .replace_all(text, "${1}${2}")
+        .replace_all(text, "${1}${2}${3}")
 }
 
 /// `err`, from a transfer from `url` after its refs were read, cut down as
@@ -1325,16 +1377,19 @@ fn transfer_failed(url: &str, err: anyhow::Error) -> anyhow::Error {
     without_credentials(err)
 }
 
-/// Fetch the commit and trees of `revision` of `url` into a throwaway
+/// Fetch the commit and trees `wanted` names from `url` into a throwaway
 /// repository, only to learn whether objects come from it again. A round
 /// asks this of a repository whose objects failed to come, when no skill it
 /// checks will fetch any (sm-2eo.3): a read of the refs ends no such failure.
 /// The outcome is noted as a transfer's.
-pub(crate) fn fetch_head_objects(url: &str, revision: &str, proxy_url: Option<&str>) -> Result<()> {
-    // Only an object id reaches the command line.
-    if revision.is_empty() || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
-        anyhow::bail!("not an object id: {revision}");
-    }
+pub(crate) fn fetch_ref_objects(
+    url: &str,
+    wanted: &RemoteRef,
+    proxy_url: Option<&str>,
+) -> Result<()> {
+    let Some(refspec) = refspec_to_fetch(wanted) else {
+        anyhow::bail!("no ref to fetch: {}", wanted.name);
+    };
     // Declared before the repository, so its handles close first.
     let temp = RemovedOnDrop(
         std::env::temp_dir().join(format!("skills-manager-objects-{}", uuid::Uuid::new_v4())),
@@ -1346,12 +1401,32 @@ pub(crate) fn fetch_head_objects(url: &str, revision: &str, proxy_url: Option<&s
         "--depth=1",
         "--filter=blob:none",
         url,
-        revision,
+        refspec,
     ];
     run_git_watched_at(&temp.0, &args, proxy_url, None, &None)
         .map_err(|err| transfer_failed(url, err))?;
     auto_round_state::note_transfer_succeeded(url);
     Ok(())
+}
+
+/// What to ask a server for to fetch `wanted`: its name, which every server
+/// serves for a ref it advertises, unlike an object id. Its id only when the
+/// name is none git takes as one ref on a command line; `None` when the id
+/// is no object id either.
+fn refspec_to_fetch(wanted: &RemoteRef) -> Option<&str> {
+    let name = wanted.name.as_str();
+    let is_one_ref = (name == "HEAD" || name.starts_with("refs/"))
+        && !name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || ":?*[\\^~".contains(c));
+    let is_object_id = wanted.oid.len() == 40 && wanted.oid.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_one_ref {
+        Some(name)
+    } else if is_object_id {
+        Some(&wanted.oid)
+    } else {
+        None
+    }
 }
 
 /// Which `(revision, subpath)` pairs hold exactly the same directory at `head`.
@@ -1879,16 +1954,56 @@ mod tests {
             ),
             "from [::1]:/srv/r.git and '[fe80::1%eth0]:o/r'"
         );
+        // A user makes a one-letter host an address too.
+        assert_eq!(
+            shown("upstream git@h:owner/r.git?review_marker=sample returned error: 503"),
+            "upstream h:owner/r.git returned error: 503"
+        );
+        assert_eq!(
+            shown(
+                "upstream git@[fe80::1%eth0]:/srv/r.git?review_marker=sample returned error: 503"
+            ),
+            "upstream [fe80::1%eth0]:/srv/r.git returned error: 503"
+        );
         // Text that only looks alike stays as it was.
         for message in [
             "error: RPC failed; HTTP 503 curl 22 The requested URL returned error: 503",
             "status code: 503? retry later",
             "fatal: remote error: upload-pack: not our ref 1111",
             r"could not lock C:\Users\me\repo?x and C:/Users/me/repo#x",
+            r"could not read C:\Users\alice\skill\SKILL.md",
             "panicked at core::fetch::run? see [1]: below",
         ] {
             assert_eq!(shown(message), message);
         }
+    }
+
+    /// The objects of an advertised ref are asked for by its name. Its id
+    /// stands in for a name that is no one ref on a command line: a refspec, an
+    /// option, a peeled tag.
+    #[test]
+    fn a_ref_is_fetched_by_name_and_an_odd_one_by_its_id() {
+        let id = "1111111111111111111111111111111111111111";
+        let refspec = |name: &str, oid: &str| {
+            let wanted = RemoteRef {
+                name: name.to_string(),
+                oid: oid.to_string(),
+            };
+            refspec_to_fetch(&wanted).map(str::to_string)
+        };
+        for name in ["HEAD", "refs/heads/main", "refs/tags/v1.0"] {
+            assert_eq!(refspec(name, id).as_deref(), Some(name));
+        }
+        for name in [
+            "refs/heads/a:refs/heads/b",
+            "--upload-pack=evil",
+            "refs/tags/v1^{}",
+            "refs/heads/two words",
+            "main",
+        ] {
+            assert_eq!(refspec(name, id).as_deref(), Some(id), "{name}");
+        }
+        assert_eq!(refspec("refs/heads/a:b", "--upload-pack=evil"), None);
     }
 
     // ── parse_git_source ──
