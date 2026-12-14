@@ -837,6 +837,47 @@ fn a_probe_that_finds_no_ref_to_fetch_waits_again_rather_than_ask_every_round() 
     assert_eq!(round.probed, 0, "the repository waits");
 }
 
+/// A skill found unreachable before rounds kept any record of its repository
+/// (in a library from an older build, say) has the repository asked once:
+/// its answer is remembered, so the next round asks nothing. A repository a
+/// round checks and finds answering is still not recorded.
+#[test]
+fn a_repository_with_no_record_that_answers_a_probe_is_not_asked_again() {
+    let repo = test_repo();
+    let host = Host::answering(advertisement());
+    installed(
+        &repo.store,
+        SkillRecord {
+            update_status: source_state::SOURCE_UNREACHABLE.to_string(),
+            ..git_skill("a", &host.url)
+        },
+    );
+    let healthy = Host::answering(advertisement());
+    installed_from(&repo.store, "b", &healthy.url);
+    assert!(repositories().is_empty());
+
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.probed), (1, 1));
+    let round = run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.checked, round.probed), (1, 0));
+
+    let entry = reachability(&host.url).expect("the probe's answer");
+    assert_eq!(
+        (
+            entry.consecutive_failures,
+            entry.retry_after,
+            entry.failed_in_transfer
+        ),
+        (0, None, false)
+    );
+    assert!(entry.last_success_at.is_some());
+    assert!(reachability(&healthy.url).is_none());
+    assert_eq!(
+        stored(&repo.store, "a").update_status,
+        source_state::SOURCE_UNREACHABLE
+    );
+}
+
 /// The first failed read, its skill skipped for a busy repo lock, already
 /// counts; a server error counts like a repository that cannot be reached,
 /// though it leaves the skill no source state; and the due watched upstream
@@ -1385,6 +1426,64 @@ fn a_reindex_forgets_the_holds_a_pull_made_stale() {
     }
     let acted_on: Vec<String> = load_state().last_owner_act.into_keys().collect();
     assert_eq!(acted_on, ["legacy_settled", "put_back", "rebaselined"]);
+}
+
+/// The library copy a hold was decided on is fingerprinted the same on every
+/// system: CRLF or LF, executable or not, `\` or `/` between path parts. So a
+/// hold that a device on another system wrote survives a reindex that changes
+/// nothing. A file in a dependency directory counts, as it does in the
+/// baseline.
+#[test]
+fn a_hold_from_a_device_on_another_system_survives_a_reindex() {
+    // Computed apart from this code: for each file, in the byte order of its
+    // path (`notes.md` before `notes/more.md`, which a walk in `Path` order
+    // reverses), the path's length (u64, little-endian), the path, and the
+    // hex SHA-256 of its content with CRLF folded to LF.
+    const FINGERPRINT: &str = "f19d1e7e8d4b225a9807293afbad83e67f52f22ceb09411904f68bda7cdfaa82";
+    let repo = test_repo();
+    installed_from(&repo.store, "a", &closed_port_url());
+    let library = central_repo::skills_dir().join("a");
+    let edit = |eol: &str| {
+        for (file, body) in [
+            ("SKILL.md", format!("---{eol}name: a{eol}---{eol}mine{eol}")),
+            ("notes.md", format!("notes{eol}")),
+            ("notes/more.md", format!("more{eol}")),
+            ("scripts/run.sh", format!("#!/bin/sh{eol}echo mine{eol}")),
+            ("venv/contract.txt", format!("v1{eol}")),
+        ] {
+            write(&library, file, &body);
+        }
+    };
+    let skill = stored(&repo.store, "a");
+    let fingerprint = || library_copy_hash(&skill);
+    edit("\r\n");
+    assert_eq!(fingerprint().as_deref(), Some(FINGERPRINT), "CRLF");
+    edit("\n");
+    assert_eq!(fingerprint().as_deref(), Some(FINGERPRINT), "LF");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = library.join("scripts/run.sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fingerprint().as_deref(), Some(FINGERPRINT), "executable");
+    }
+
+    let from_another_system = AutoHold {
+        local_content_hash: Some(FINGERPRINT.to_string()),
+        ..AutoHold::decided(
+            &skill,
+            source_key(&skill).unwrap(),
+            REVISION,
+            UpdateOutcome::HeldOverwrites,
+        )
+    };
+    fork_files::write(ForkConcern::AutoHold, "a", &from_another_system).unwrap();
+    {
+        let _lock = RepoLock::acquire_foreground("test").unwrap();
+        sync_metadata::reindex_from_metadata_unlocked(&repo.store).unwrap();
+    }
+    assert!(held_at_checked_remote(&repo.store, "a"));
+    assert!(load_state().last_owner_act.is_empty());
 }
 
 /// A hold whose skill is up to date has nothing left to hold, wherever it
@@ -2068,6 +2167,11 @@ fn a_pull_that_puts_a_held_skill_back_lets_the_next_round_update_it() {
     run_probe("two_device_pull_probe");
 }
 
+#[test]
+fn a_pull_that_puts_back_a_file_in_a_dependency_directory_lets_the_next_round_update_it() {
+    run_probe("dependency_file_pull_probe");
+}
+
 /// Device 1 holds the updates of two skills it edited, and the holds sync
 /// with the library. Device 2 puts one skill back as upstream had it and
 /// backs up. Device 1's pull brings that, and its reindex forgets that
@@ -2076,6 +2180,22 @@ fn a_pull_that_puts_a_held_skill_back_lets_the_next_round_update_it() {
 #[test]
 #[ignore = "run by a_pull_that_puts_a_held_skill_back_lets_the_next_round_update_it in a child process"]
 fn two_device_pull_probe() {
+    put_back_on_another_device("SKILL.md");
+}
+
+/// [`two_device_pull_probe`], where the one file device 1 edited in `a` is
+/// one upstream keeps in a `venv` directory. It is in the baseline, so the
+/// edit holds the update, and putting it back lets the update through.
+#[test]
+#[ignore = "run by a_pull_that_puts_back_a_file_in_a_dependency_directory_lets_the_next_round_update_it in a child process"]
+fn dependency_file_pull_probe() {
+    put_back_on_another_device("venv/contract.txt");
+}
+
+/// What [`two_device_pull_probe`] describes, with device 1's edit of skill
+/// `a`, which device 2 puts back, in its file `edited`. Device 1 edits `b`'s
+/// `SKILL.md`.
+fn put_back_on_another_device(edited: &str) {
     let Some(root) = probe_root() else {
         return;
     };
@@ -2093,21 +2213,26 @@ fn two_device_pull_probe() {
     // Two skills, `a` and `b`, each in a folder of that name.
     let up = root.join("up");
     let names = ["a", "b"];
-    let skill_md = |name: &str, body: &str| format!("---\nname: {name}\n---\n{body}\n");
+    let as_upstream_has = |name: &str, file: &str| match file {
+        "SKILL.md" => format!("---\nname: {name}\n---\nv1\n"),
+        _ => format!("{file} v1\n"),
+    };
     for name in names {
-        write(
-            &up,
-            &format!("skills/{name}/SKILL.md"),
-            &skill_md(name, "v1"),
-        );
-        write(&up, &format!("skills/{name}/notes.md"), "notes v1\n");
+        for file in ["SKILL.md", "notes.md", "venv/contract.txt"] {
+            write(
+                &up,
+                &format!("skills/{name}/{file}"),
+                &as_upstream_has(name, file),
+            );
+        }
     }
     init_upstream(&up);
     let first = commit(&up, "README.md", "upstream\n");
     let url = format!("{FAKE_HOST}up");
     let [a, b] = names.map(|name| install(&repo.store, &url, &format!("skills/{name}"), &first));
-    for name in names {
-        write(&skills.join(name), "SKILL.md", &skill_md(name, "mine"));
+    for (name, file) in [("a", edited), ("b", "SKILL.md")] {
+        let mine = as_upstream_has(name, file).replace("v1", "mine");
+        write(&skills.join(name), file, &mine);
         commit(&up, &format!("skills/{name}/notes.md"), "notes v2\n");
     }
     repo.store.set_setting("auto_update_apply", "on").unwrap();
@@ -2144,7 +2269,11 @@ fn two_device_pull_probe() {
         [&a, &b].into_iter().all(|id| hold_file(id).exists()),
         "device 2 keeps the holds, though it has no record of the installs"
     );
-    write(&second_skills.join("a"), "SKILL.md", &skill_md("a", "v1"));
+    write(
+        &second_skills.join("a"),
+        edited,
+        &as_upstream_has("a", edited),
+    );
     back_up(&second_store);
 
     central_repo::set_test_base_dir_override(Some(first_device));

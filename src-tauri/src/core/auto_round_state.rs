@@ -20,7 +20,7 @@
 //!   (this device counts them). A round forgets the hold of a skill that is
 //!   up to date. It is a fork file, so it syncs with
 //!   the library: the library content that was held on one device is held on
-//!   another.
+//!   another, whatever its system.
 //! - **Repository backoff.** A remote read that cannot reach a repository,
 //!   or that finds its host failing with a server error, counts against the
 //!   repository; `git_fetcher` notes every read's outcome here, whoever
@@ -72,9 +72,7 @@ use super::skill_auto_updater::{self, RoundCounts};
 use super::skill_store::{SkillRecord, SkillStore};
 use super::source_state;
 use super::update_outcome::UpdateOutcome;
-use super::{
-    backup_health, baseline, central_repo, content_hash, git_fetcher, pinning, sync_metadata,
-};
+use super::{backup_health, baseline, central_repo, git_fetcher, pinning, sync_metadata};
 use crate::commands::skills::{git_source_from_skill, PendingRemoval};
 
 fn now_ms() -> i64 {
@@ -161,9 +159,27 @@ impl AutoHold {
 }
 
 /// A hash of `skill`'s library copy that is the same on every device the
-/// library syncs to: line endings and dependency installs left out.
+/// library syncs to, whatever its system. It covers the files a baseline
+/// does, those in dependency directories included, as
+/// [`baseline::manifest_of`] lists them: each path with `/` between its
+/// parts, and each content with CRLF folded to LF. No mode bits, which only
+/// Unix has. `None` when the copy cannot be read or has no file.
+///
+/// Not `content_hash::hash_directory_eol_insensitive`: that leaves out
+/// dependency directories, and reads the executable bit on Unix only.
 fn library_copy_hash(skill: &SkillRecord) -> Option<String> {
-    content_hash::hash_directory_eol_insensitive(Path::new(&skill.central_path)).ok()
+    let mut files = baseline::manifest_of(Path::new(&skill.central_path)).ok()?;
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut hasher = Sha256::new();
+    for file in &files {
+        hasher.update((file.path.len() as u64).to_le_bytes());
+        hasher.update(file.path.as_bytes());
+        hasher.update(file.sha256.as_bytes());
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 /// A digest of `skill_id`'s baseline: its revision and its files. `None`
@@ -506,7 +522,8 @@ pub struct RepositoryReachability {
     /// alone. `None` once it answered again.
     pub retry_after: Option<i64>,
     /// Unix milliseconds of the last read that reached the repository since
-    /// it first failed, and ended its failures.
+    /// it first failed, and ended its failures; or of a probe's answer, if
+    /// the repository had no entry before ([`Probe::run`]).
     pub last_success_at: Option<i64>,
     /// Whether a transfer failed since objects last came: the refs answered,
     /// the objects did not come. A read of the refs does not end such
@@ -515,8 +532,8 @@ pub struct RepositoryReachability {
     pub failed_in_transfer: bool,
 }
 
-/// The repositories remote reads failed to reach lately, and those that
-/// answered again since.
+/// The repositories remote reads failed to reach lately, those that
+/// answered again since, and those that answered a probe.
 pub fn repositories() -> Vec<RepositoryReachability> {
     load_state().repositories
 }
@@ -618,28 +635,32 @@ impl Probe {
     /// without them the failures and the wait that is over would stay as they
     /// are, and every round would ask again. `git_fetcher` notes the outcome;
     /// no skill changes. An answer that settles nothing begins the wait again
-    /// ([`RoundState::wait_again`]).
+    /// ([`RoundState::wait_again`]), and the refs answering a repository with
+    /// no entry are remembered ([`RoundState::remember_first_answer`]).
     pub(crate) fn run(&self, proxy_url: Option<&str>) {
         let wants_objects = self.failed_in_transfer();
-        let asked =
-            git_fetcher::list_remote_refs(&self.url, proxy_url).and_then(
-                |refs| match ref_to_ask_for(&refs, self.branch.as_deref()) {
-                    Some(wanted) if wants_objects => {
-                        git_fetcher::fetch_ref_objects(&self.url, wanted, proxy_url)
-                    }
-                    _ => Ok(()),
-                },
-            );
+        let listed = git_fetcher::list_remote_refs(&self.url, proxy_url);
+        let answered = listed.is_ok();
+        let asked = listed.and_then(|refs| match ref_to_ask_for(&refs, self.branch.as_deref()) {
+            Some(wanted) if wants_objects => {
+                git_fetcher::fetch_ref_objects(&self.url, wanted, proxy_url)
+            }
+            _ => Ok(()),
+        });
+        let repository = repository_for_url(&self.url);
         if let Err(err) = asked {
             log::info!(
                 "skill auto-updater: asked {} again: {err:#}",
-                repository_for_url(&self.url).display_url
+                repository.display_url
             );
         }
         if may_save_state() {
-            let key = repository_for_url(&self.url).key;
             let now = now_ms();
-            change_state(|state| state.wait_again(&key, now));
+            change_state(|state| {
+                let remembered = answered && state.remember_first_answer(&repository, now);
+                let waits_again = state.wait_again(&repository.key, now);
+                remembered || waits_again
+            });
         }
     }
 
@@ -911,6 +932,25 @@ impl RoundState {
         };
         entry.retry_after =
             Some(now.saturating_add(millis(wait_after(entry.consecutive_failures))));
+        true
+    }
+
+    /// Note that `repository`, which has no entry, answered a probe at `now`.
+    /// A probe is planned for one with no entry when a skill of it was found
+    /// unreachable before rounds kept any (in an older build's library, say);
+    /// without the answer on record, every round would ask again. Other reads
+    /// that a repository answers keep no entry for it. Whether anything
+    /// changed.
+    fn remember_first_answer(&mut self, repository: &Repository, now: i64) -> bool {
+        if self.entry(&repository.key).is_some() {
+            return false;
+        }
+        self.repositories.push(RepositoryReachability {
+            key: repository.key.clone(),
+            display_url: repository.display_url.clone(),
+            last_success_at: Some(now),
+            ..RepositoryReachability::default()
+        });
         true
     }
 
