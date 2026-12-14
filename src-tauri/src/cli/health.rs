@@ -1,6 +1,8 @@
 //! `skills-manager-cli health` (sm-2eo.7): the Health view's report, plain or
 //! JSON. The desktop app renders the same `health_report` value.
-use super::health_report::{self, ContactScope, HealthReport, OwnerGroup, RemoteHealth};
+use super::health_report::{
+    self, ContactScope, HealthReport, OwnerGroup, RemoteHealth, RemoteRole, SuggestedSource,
+};
 use super::SkillStore;
 use anyhow::Result;
 use std::fmt::Write;
@@ -12,15 +14,16 @@ pub const EXIT_NEEDS_OWNER: i32 = 3;
 
 /// The command ran and something needs the owner.
 #[derive(Debug)]
-pub struct NeedsOwner {
-    groups: usize,
-    backup: bool,
-}
+pub struct NeedsOwner(String);
 
 impl NeedsOwner {
-    /// `groups` groups of skills, and the backup if `backup`, need the owner.
-    pub fn new(groups: usize, backup: bool) -> Self {
-        Self { groups, backup }
+    /// `summary` says what needs the owner.
+    pub fn new(summary: String) -> Self {
+        Self(summary)
+    }
+
+    pub fn of(report: &HealthReport) -> Self {
+        Self::new(owner_summary(report))
     }
 }
 
@@ -29,7 +32,7 @@ impl std::fmt::Display for NeedsOwner {
         write!(
             f,
             "Owner action required: {}. See the health report.",
-            owner_summary(self.groups, self.backup)
+            self.0
         )
     }
 }
@@ -45,10 +48,7 @@ impl Rendered {
     /// with [`EXIT_NEEDS_OWNER`] after the report is printed.
     pub fn finish(&self) -> Result<()> {
         if self.report.needs_owner {
-            anyhow::bail!(NeedsOwner::new(
-                self.report.updates.groups.len(),
-                self.report.backup.needs_owner,
-            ));
+            anyhow::bail!(NeedsOwner::of(&self.report));
         }
         Ok(())
     }
@@ -80,12 +80,20 @@ pub fn exit_code_for(err: &anyhow::Error) -> i32 {
     }
 }
 
-fn owner_summary(groups: usize, backup: bool) -> String {
+/// What needs the owner, as one phrase.
+fn owner_summary(report: &HealthReport) -> String {
+    let updates = &report.updates;
     let mut parts = Vec::new();
-    if groups > 0 {
-        parts.push(format!("{groups} group(s) of skills"));
+    if !updates.groups.is_empty() {
+        parts.push(format!("{} group(s) of skills", updates.groups.len()));
     }
-    if backup {
+    if !updates.unrecorded_checks.is_empty() {
+        parts.push(format!(
+            "{} check(s) that could not be recorded",
+            updates.unrecorded_checks.len()
+        ));
+    }
+    if report.backup.needs_owner {
         parts.push("the backup".to_string());
     }
     parts.join(" and ")
@@ -94,10 +102,7 @@ fn owner_summary(groups: usize, backup: bool) -> String {
 pub fn render_plain(report: &HealthReport) -> String {
     let mut out = String::new();
     let headline = if report.needs_owner {
-        format!(
-            "Health: needs the owner ({})",
-            owner_summary(report.updates.groups.len(), report.backup.needs_owner)
-        )
+        format!("Health: needs the owner ({})", owner_summary(report))
     } else {
         "Health: nothing needs the owner".to_string()
     };
@@ -136,14 +141,37 @@ fn render_updates(out: &mut String, report: &HealthReport) {
     for group in &updates.groups {
         render_group(out, group);
     }
+    if !updates.unrecorded_checks.is_empty() {
+        let _ = writeln!(
+            out,
+            "  ! {} check(s) could not be recorded; the record still says what an older check found",
+            updates.unrecorded_checks.len()
+        );
+        for check in &updates.unrecorded_checks {
+            let _ = writeln!(out, "    - {} ({}): {}", check.name, check.id, check.error);
+        }
+    }
     for pinned in &updates.pinned_in_source_state {
         let _ = writeln!(
             out,
-            "  Pinned beside {}: {}",
+            "  Pinned beside {}: {}{}",
             pinned.source_state.as_str(),
-            pinned.name
+            pinned.name,
+            switch_hints(&pinned.suggested_sources)
         );
     }
+}
+
+/// `; could switch to <address> [<subpath>]` for each suggestion.
+fn switch_hints(suggestions: &[SuggestedSource]) -> String {
+    let mut hints = String::new();
+    for suggestion in suggestions {
+        let _ = write!(hints, "; could switch to {}", suggestion.git_url);
+        if let Some(subpath) = &suggestion.subpath {
+            let _ = write!(hints, " {subpath}");
+        }
+    }
+    hints
 }
 
 fn render_group(out: &mut String, group: &OwnerGroup) {
@@ -159,6 +187,8 @@ fn render_group(out: &mut String, group: &OwnerGroup) {
     );
     if let Some(since) = &group.since {
         let _ = write!(out, ", since {since}");
+    } else if let Some(checked) = &group.last_checked_at {
+        let _ = write!(out, ", last checked {checked}");
     }
     out.push('\n');
     if let Some(error) = &group.error {
@@ -179,15 +209,7 @@ fn render_group(out: &mut String, group: &OwnerGroup) {
                 let _ = write!(line, " at {}", &revision[..revision.len().min(12)]);
             }
         }
-        if let Some(error) = &skill.error {
-            let _ = write!(line, "; error: {error}");
-        }
-        for suggestion in &skill.suggested_sources {
-            let _ = write!(line, "; could switch to {}", suggestion.git_url);
-            if let Some(subpath) = &suggestion.subpath {
-                let _ = write!(line, " {subpath}");
-            }
-        }
+        line.push_str(&switch_hints(&skill.suggested_sources));
         let _ = writeln!(out, "{line}");
     }
     let actions: Vec<&str> = group.actions.iter().map(|action| action.as_str()).collect();
@@ -215,6 +237,9 @@ fn render_backup(out: &mut String, report: &HealthReport) {
         };
         format!("{}{outcome}", source.as_str())
     });
+    let order = backup
+        .prefer_stored_token
+        .then(|| "stored token first, then the credential helpers".to_string());
     for (label, value) in [
         ("Remote", backup.remote_url.clone()),
         ("Branch", backup.branch.clone()),
@@ -222,7 +247,9 @@ fn render_backup(out: &mut String, report: &HealthReport) {
         ("Last failed push", backup.last_failed_push.clone()),
         ("Commits waiting", backup.configured.then_some(waiting)),
         ("Last contact credential", credential),
+        ("Credential order", order.filter(|_| backup.configured)),
         ("Error", backup.last_error.clone()),
+        ("Check could not fetch", backup.fetch_error.clone()),
     ] {
         if let Some(value) = value {
             let _ = writeln!(out, "  {label}: {value}");
@@ -236,9 +263,11 @@ fn render_remotes(out: &mut String, remotes: &[RemoteHealth]) {
     }
     out.push_str("\nRemotes:\n");
     for remote in remotes {
-        let role = match remote.scope {
-            ContactScope::Backup => "backup".to_string(),
-            ContactScope::Source => format!("source, {} skill(s)", remote.skill_count),
+        let role = match (remote.scope, remote.role) {
+            (ContactScope::Backup, RemoteRole::Fetch) => "backup, fetch".to_string(),
+            (ContactScope::Backup, RemoteRole::Push) => "backup, push".to_string(),
+            (ContactScope::Backup, RemoteRole::FetchAndPush) => "backup".to_string(),
+            (ContactScope::Source, _) => format!("source, {} skill(s)", remote.skill_count),
         };
         let contact = remote
             .last_successful_contact

@@ -1,0 +1,198 @@
+//! When the backup needs the owner: not when none is set up, but whenever
+//! one is set up and its pushes cannot be trusted to land, its state cannot
+//! be read, or a check could not reach it.
+
+use super::*;
+
+/// A library whose backup pushes to a bare repository, `remote.git` in the
+/// scratch folder, and has pushed once. Returns the remote.
+fn pushed_backup(lib: &Library) -> PathBuf {
+    let dir = central_repo::skills_dir();
+    let remote = lib.tmp.path().join("remote.git");
+    git(
+        lib.tmp.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    git_backup::init_repo_unlocked(&dir, "Test Device").unwrap();
+    git_backup::set_remote_unlocked(&dir, &file_url(&remote)).unwrap();
+    git_backup::push(&dir).unwrap();
+    remote
+}
+
+fn backup_verdict(json: &Value) -> (&Value, &Value, &Value) {
+    let backup = &json["backup"];
+    (
+        &backup["status"],
+        &backup["configured"],
+        &backup["needs_owner"],
+    )
+}
+
+#[test]
+fn a_backup_that_is_not_set_up_needs_nothing() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let dir = central_repo::skills_dir();
+    git_backup::init_repo_unlocked(&dir, "Test Device").unwrap();
+
+    let (_, json, exit_code) = health(&lib.store, false);
+    assert_eq!(exit_code, 0);
+    assert_eq!(
+        backup_verdict(&json),
+        (&json!("no_remote"), &json!(false), &json!(false))
+    );
+    // The policy sm-2eo.6 fixed: a stored token is offered first.
+    assert_eq!(json["backup"]["prefer_stored_token"], true);
+}
+
+#[test]
+fn a_backup_whose_pushes_have_nowhere_to_land_needs_the_owner() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let store = &lib.store;
+    let dir = central_repo::skills_dir();
+
+    // No upstream yet: nothing was ever pushed.
+    git(
+        lib.tmp.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    git_backup::init_repo_unlocked(&dir, "Test Device").unwrap();
+    git_backup::set_remote_unlocked(&dir, &file_url(&lib.tmp.path().join("remote.git"))).unwrap();
+    let (_, json, exit_code) = health(store, false);
+    assert_eq!(
+        backup_verdict(&json),
+        (&json!("no_upstream"), &json!(true), &json!(true))
+    );
+    assert_eq!(exit_code, 3);
+
+    git_backup::push(&dir).unwrap();
+    let (_, json, exit_code) = health(store, false);
+    assert_eq!(
+        backup_verdict(&json),
+        (&json!("healthy"), &json!(true), &json!(false))
+    );
+    assert_eq!(exit_code, 0);
+
+    // A detached HEAD pushes no branch.
+    git(&dir, &["checkout", "-q", "--detach"]);
+    let (_, json, exit_code) = health(store, false);
+    assert_eq!(
+        backup_verdict(&json),
+        (&json!("detached"), &json!(true), &json!(true))
+    );
+    assert_eq!(exit_code, 3);
+    git(&dir, &["checkout", "-q", "main"]);
+
+    // The remote's branch shares no history with the library's.
+    let other = lib.tmp.path().join("other");
+    write(&other, "elsewhere.md", "another library\n");
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-qm", "elsewhere"]);
+    let remote = file_url(&lib.tmp.path().join("remote.git"));
+    git(&other, &["push", "-q", "--force", &remote, "main"]);
+    git(&dir, &["fetch", "-q", "origin"]);
+    let (_, json, exit_code) = health(store, false);
+    assert_eq!(
+        backup_verdict(&json),
+        (&json!("unrelated_histories"), &json!(true), &json!(true))
+    );
+    assert_eq!(exit_code, 3);
+}
+
+#[test]
+fn a_backup_status_that_cannot_be_read_needs_the_owner_and_says_why() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let store = &lib.store;
+    pushed_backup(&lib);
+    store
+        .set_setting("backup_push_health", "{ not the push history")
+        .unwrap();
+
+    let (_, json, exit_code) = health(store, false);
+    assert_eq!(exit_code, 3);
+    assert_eq!(
+        backup_verdict(&json),
+        (&json!("unknown"), &json!(true), &json!(true))
+    );
+    let error = json["backup"]["last_error"].as_str().unwrap();
+    assert!(
+        error.starts_with("Could not read the backup status"),
+        "{error}"
+    );
+    let text = plain(store);
+    assert!(
+        text.contains("\nBackup: unknown — needs the owner\n"),
+        "{text}"
+    );
+    assert!(!text.contains("not configured"), "{text}");
+}
+
+#[test]
+fn a_check_that_cannot_reach_the_backup_remote_needs_the_owner() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let store = &lib.store;
+    let remote = pushed_backup(&lib);
+
+    let (_, json, exit_code) = health(store, true);
+    assert_eq!(exit_code, 0, "{json}");
+    assert!(json["backup"]["fetch_error"].is_null());
+
+    fs::rename(&remote, lib.tmp.path().join("moved.git")).unwrap();
+    let (_, json, exit_code) = health(store, true);
+    assert_eq!(exit_code, 3);
+    assert_eq!(json["backup"]["needs_owner"], true);
+    assert!(json["backup"]["fetch_error"].as_str().is_some(), "{json}");
+    assert!(
+        plain(store).contains("\nBackup: healthy\n"),
+        "a report from the record does not repeat a check's failure"
+    );
+}
+
+/// With a push URL of its own, origin is two remotes: each is listed with
+/// the contacts its own address made.
+#[test]
+fn a_backup_with_a_push_url_lists_the_fetch_and_push_remotes_apart() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let dir = central_repo::skills_dir();
+    let fetch_url = "https://fetch.test/team/backup.git";
+    let push_url = "https://push.test/team/backup.git";
+    git_backup::init_repo_unlocked(&dir, "Test Device").unwrap();
+    git(&dir, &["remote", "add", "origin", fetch_url]);
+    git(&dir, &["remote", "set-url", "--push", "origin", push_url]);
+    remote_contacts::note_backup_success(&dir, push_url, CredentialSource::CredentialHelper);
+
+    let (_, json, _) = health(&lib.store, false);
+    let rows: Vec<(&Value, &Value, bool)> = json["remotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|remote| remote["scope"] == "backup")
+        .map(|remote| {
+            (
+                &remote["role"],
+                &remote["url"],
+                remote["last_successful_contact"].is_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                &json!("fetch"),
+                &json!("https://fetch.test/team/backup"),
+                false
+            ),
+            (
+                &json!("push"),
+                &json!("https://push.test/team/backup"),
+                true
+            ),
+        ]
+    );
+}

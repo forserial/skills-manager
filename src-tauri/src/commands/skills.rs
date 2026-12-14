@@ -1861,6 +1861,40 @@ pub fn prefetch_skill_remote(
 /// Upper bound on concurrent `ls-remote` queries during a batch check. Collapses
 /// the wall-clock cost of a large library from "sum of every remote" to "slowest
 /// single remote" without opening an unbounded number of git subprocesses.
+/// [`prefetch_skill_remote`] for each of `skills`, reading each distinct
+/// remote once, as a check of every skill does: by skill id (sm-2eo.7).
+pub fn prefetch_skill_remotes(
+    store: &SkillStore,
+    skills: &[SkillRecord],
+    force: bool,
+    proxy_url: Option<&str>,
+) -> HashMap<String, PrefetchedRemote> {
+    let mut remotes: HashMap<RemoteKey, HashSet<(String, String)>> = HashMap::new();
+    let mut remote_of: Vec<(String, RemoteKey)> = Vec::new();
+    for skill in skills {
+        if !matches!(skill.source_type.as_str(), "git" | "skillssh")
+            || should_skip_update_check(store, skill, force).unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(source) = git_source_from_skill(skill) else {
+            continue;
+        };
+        let installed = installed_subtree(skill, &source);
+        let key = RemoteKey::from(source);
+        remotes.entry(key.clone()).or_default().extend(installed);
+        remote_of.push((skill.id.clone(), key));
+    }
+    if remotes.is_empty() {
+        return HashMap::new();
+    }
+    let resolved = resolve_remotes_concurrent(remotes, proxy_url.map(str::to_string));
+    remote_of
+        .into_iter()
+        .filter_map(|(skill_id, key)| Some((skill_id, resolved.get(&key)?.clone())))
+        .collect()
+}
+
 const MAX_CHECK_CONCURRENCY: usize = 8;
 
 /// Resolve each remote's head revision concurrently, without the central-repo
@@ -2907,6 +2941,7 @@ fn apply_git_skill_update(
                 )
                 .map_err(AppError::db)?;
             crate::core::auto_round_state::remember_hold_unlocked(skill, remote_revision, &pending); // sm-2eo.3: what this staged
+            crate::core::auto_round_state::remember_manual_hold_unlocked(skill, remote_revision, &pending); // sm-2eo.7
             return Ok(UpdateOutcome::Held { pending, approval, overwrites });
         }
 

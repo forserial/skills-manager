@@ -313,6 +313,30 @@ pub fn remote_contacts(skills_dir: &Path) -> Result<Vec<RemoteContact>> {
     }
 }
 
+/// The contact these records keep with `url` in `scope`, if it succeeded:
+/// libgit2's contacts were kept here before `remote_contacts` kept successes
+/// apart (sm-2eo.7). Only the newest contact per endpoint is kept, so a
+/// failure since hides it. A record that cannot be read has none.
+pub(crate) fn last_success(
+    skills_dir: &Path,
+    scope: super::remote_contacts::ContactScope,
+    url: &str,
+) -> Option<RemoteContact> {
+    let conn = backup_health::connection(skills_dir, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()??;
+    let scope = match scope {
+        super::remote_contacts::ContactScope::Backup => Scope::Backup,
+        super::remote_contacts::ContactScope::Source => Scope::Source,
+    };
+    let endpoint = backup_health::endpoint_key(url);
+    let remote = backup_health::sanitize(url.trim());
+    stored(&conn)
+        .ok()?
+        .into_iter()
+        .find(|kept| kept.is_for(scope, &endpoint, &remote))
+        .map(|kept| kept.contact)
+        .filter(|contact| contact.succeeded)
+}
+
 /// Fill in the last contact with origin, through its fetch or any push URL.
 pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
     let Some(fetch_url) = git_backup::raw_remote_url(dir) else {
@@ -440,6 +464,9 @@ struct Attempt<T> {
     used: Vec<CredentialSource>,
     /// Secret values offered, kept out of the error.
     secrets: Vec<String>,
+    /// The source a check before a push got in with: a successful contact
+    /// even if the push itself is then refused (sm-2eo.7).
+    checked_in: Option<CredentialSource>,
 }
 
 impl<T> Attempt<T> {
@@ -449,7 +476,14 @@ impl<T> Attempt<T> {
             result,
             used: vec![source],
             secrets: Vec::new(),
+            checked_in: None,
         }
+    }
+
+    /// This push, made after `check` got in, if it did.
+    fn checked_by(mut self, check: &Attempt<()>) -> Self {
+        self.checked_in = check.result.is_ok().then_some(check.source);
+        self
     }
 
     /// The host refused the stored token before any ref could change.
@@ -486,6 +520,7 @@ impl Attempt<()> {
                 .and_then(|()| Err(anyhow::anyhow!("the remote check passed"))),
             used: self.used,
             secrets: self.secrets,
+            checked_in: None,
         }
     }
 }
@@ -518,11 +553,11 @@ fn checked_push<T>(
     }
     let stored_check = check(true);
     if !stored_check.stored_token_turned_away() {
-        return run(true);
+        return run(true).checked_by(&stored_check);
     }
     let helper_check = check(false);
     if helper_check.result.is_ok() {
-        return run(false).after(stored_check);
+        return run(false).checked_by(&helper_check).after(stored_check);
     }
     // Nothing got in, so nothing is sent: the checks' failure is the push's.
     if helper_check.helper_answered() {
@@ -548,6 +583,7 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
         result,
         used,
         mut secrets,
+        checked_in,
     } = attempt;
     if let Some((cred, _)) = git_credentials::split_credentials_from_url(url) {
         secrets.extend(git_credentials::credential_secrets(&cred.username, &cred.password));
@@ -565,8 +601,14 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
                 backup_health::sanitize(&format!("{error:#}"))
             );
         }
-        if result.is_ok() && scope.is_backup() {
-            super::remote_contacts::note_backup_success(dir, url, source); // sm-2eo.7
+        // sm-2eo.7: the last successful contact, a push's check included.
+        let answered = if result.is_ok() {
+            Some(source)
+        } else {
+            checked_in
+        };
+        if let Some(answered) = answered.filter(|_| scope.is_backup()) {
+            super::remote_contacts::note_backup_success(dir, url, answered);
         }
     }
     result

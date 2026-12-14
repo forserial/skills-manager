@@ -13,27 +13,33 @@
 //! `fork-remote-contacts.json`, not in the synced library. No migration. It
 //! names each remote as it may be shown (no credentials, user, query or
 //! fragment) and tells them apart by the hash `auto_round_state` uses for
-//! repositories. It also keeps the credential source last seen answering a
-//! successful contact, when the contact could tell; a contact that could not
-//! (system git reading a skill source) leaves the one on record.
+//! repositories. With the time it keeps the credential source seen answering
+//! that very contact, when the contact could tell (system git reading a
+//! skill source cannot): a time and a credential are one contact's, never
+//! two. A contact that ends before the one on record changes nothing.
+//!
+//! The record keeps [`MAX_REMOTES`] remotes. Past that, the oldest contacts
+//! with sources no installed skill comes from make room; the backup remote's
+//! and an installed skill's source stay.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use super::auto_round_state::repository_for_url;
+use super::auto_round_state::{repository_for_url, repository_of};
 use super::backup_identity::CredentialSource;
-use super::central_repo;
+use super::{central_repo, skill_store};
 
 const CONTACTS_FILE: &str = "fork-remote-contacts.json";
 /// Locked while the desktop app or the CLI changes [`CONTACTS_FILE`].
 const CONTACTS_LOCK_FILE: &str = "fork-remote-contacts.lock";
-/// The most remotes kept, the most recently contacted first.
+/// The most remotes kept, unless installed skills come from more.
 const MAX_REMOTES: usize = 256;
 
 /// What the remote is to the library.
@@ -54,8 +60,8 @@ pub struct SuccessfulContact {
     pub url: String,
     /// When the contact ended (RFC 3339).
     pub at: String,
-    /// The credential source last seen answering a successful contact.
-    /// `None` when no contact could tell.
+    /// The credential source seen answering this contact. `None` when it
+    /// could not tell.
     #[serde(default)]
     pub credential_source: Option<CredentialSource>,
 }
@@ -134,30 +140,91 @@ fn note_success(
     url: &str,
     credential_source: Option<CredentialSource>,
 ) {
+    record_success(base, scope, url, credential_source, Utc::now());
+}
+
+/// Keep the contact with `url` that ended `at` as its last successful one,
+/// unless a later one is on record already.
+fn record_success(
+    base: &Path,
+    scope: ContactScope,
+    url: &str,
+    credential_source: Option<CredentialSource>,
+    at: DateTime<Utc>,
+) {
     let repository = repository_for_url(url);
-    let at = Utc::now().to_rfc3339();
     let changed = change(base, |file| {
-        let kept_source = file
+        let kept = file
             .remotes
             .iter()
-            .find(|contact| contact.scope == scope && contact.key == repository.key)
-            .and_then(|contact| contact.credential_source);
-        file.remotes
-            .retain(|contact| !(contact.scope == scope && contact.key == repository.key));
+            .position(|contact| contact.scope == scope && contact.key == repository.key);
+        if let Some(index) = kept {
+            if ended(&file.remotes[index]).is_some_and(|kept_at| kept_at > at) {
+                return false;
+            }
+            file.remotes.remove(index);
+        }
         file.remotes.insert(
             0,
             SuccessfulContact {
                 scope,
                 key: repository.key,
                 url: repository.display_url,
-                at,
-                credential_source: credential_source.or(kept_source),
+                at: at.to_rfc3339(),
+                credential_source,
             },
         );
-        file.remotes.truncate(MAX_REMOTES);
+        make_room(base, &mut file.remotes);
+        true
     });
     if let Err(err) = changed {
         log::warn!("could not record a successful remote contact: {err:#}");
+    }
+}
+
+fn ended(contact: &SuccessfulContact) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(&contact.at)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+/// Cut `remotes` to [`MAX_REMOTES`]: the oldest contacts with sources no
+/// skill of the library in `base` comes from go. When the library cannot be
+/// read, any source may go, the oldest first.
+fn make_room(base: &Path, remotes: &mut Vec<SuccessfulContact>) {
+    let excess = remotes.len().saturating_sub(MAX_REMOTES);
+    if excess == 0 {
+        return;
+    }
+    let installed = installed_sources(base);
+    let mut removable: Vec<(Option<DateTime<Utc>>, String)> = remotes
+        .iter()
+        .filter(|contact| {
+            contact.scope == ContactScope::Source && !installed.contains(&contact.key)
+        })
+        .map(|contact| (ended(contact), contact.key.clone()))
+        .collect();
+    removable.sort();
+    let gone: HashSet<String> = removable
+        .into_iter()
+        .take(excess)
+        .map(|(_, key)| key)
+        .collect();
+    remotes.retain(|contact| contact.scope != ContactScope::Source || !gone.contains(&contact.key));
+}
+
+/// The repositories skills of the library in `base` are installed from.
+fn installed_sources(base: &Path) -> HashSet<String> {
+    match skill_store::skills_in(&base.join(central_repo::DB_FILE_NAME)) {
+        Ok(skills) => skills
+            .iter()
+            .filter_map(repository_of)
+            .map(|repository| repository.key)
+            .collect(),
+        Err(err) => {
+            log::warn!("could not read which sources skills come from: {err:#}");
+            HashSet::new()
+        }
     }
 }
 
@@ -165,13 +232,15 @@ fn note_success(
 /// serializes them with the other process's.
 static CONTACTS_LOCK: Mutex<()> = Mutex::new(());
 
-/// Load the record in `base`, let `apply` change it, and save it. Nothing
-/// slow may run in `apply`: both locks are held.
-fn change(base: &Path, apply: impl FnOnce(&mut ContactsFile)) -> anyhow::Result<()> {
+/// Load the record in `base`, let `apply` change it, and save it if `apply`
+/// says it changed. Nothing slow may run in `apply`: both locks are held.
+fn change(base: &Path, apply: impl FnOnce(&mut ContactsFile) -> bool) -> anyhow::Result<()> {
     let _guard = CONTACTS_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _file_lock = ContactsFileLock::acquire(base)?;
     let mut file = load(base);
-    apply(&mut file);
+    if !apply(&mut file) {
+        return Ok(());
+    }
     save(base, &file)
 }
 
@@ -243,13 +312,12 @@ mod tests {
             url,
             Some(CredentialSource::StoredToken),
         );
-        // A read that could not tell which credential answered keeps the one
-        // on record; the same repository spelled without `.git` is the same.
+        // The same repository spelled without `.git` is the same.
         note_success(
             base,
             ContactScope::Source,
             "https://git.test/team/skills/",
-            None,
+            Some(CredentialSource::StoredToken),
         );
         let backup_url = "https://git.test/team/backup.git?token=abc";
         note_success(
@@ -278,6 +346,44 @@ mod tests {
         assert!(
             !raw.contains("secret") && !raw.contains("token=abc"),
             "{raw}"
+        );
+    }
+
+    /// A contact's time and the credential seen answering it are kept
+    /// together, and a contact that ended earlier never replaces a later one.
+    #[test]
+    fn a_contact_is_kept_whole_and_only_by_a_later_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let url = "https://git.test/team/skills.git";
+        let at = |seconds: i64| DateTime::<Utc>::from_timestamp(seconds, 0).unwrap();
+        let kept = || last_success(base, ContactScope::Source, url).unwrap();
+
+        record_success(
+            base,
+            ContactScope::Source,
+            url,
+            Some(CredentialSource::StoredToken),
+            at(100),
+        );
+        record_success(
+            base,
+            ContactScope::Source,
+            url,
+            Some(CredentialSource::CredentialHelper),
+            at(50),
+        );
+        assert_eq!(
+            (kept().at, kept().credential_source),
+            (at(100).to_rfc3339(), Some(CredentialSource::StoredToken)),
+            "a writer that ran late changes nothing"
+        );
+
+        record_success(base, ContactScope::Source, url, None, at(200));
+        assert_eq!(
+            (kept().at, kept().credential_source),
+            (at(200).to_rfc3339(), None),
+            "an older contact's credential is not this one's"
         );
     }
 

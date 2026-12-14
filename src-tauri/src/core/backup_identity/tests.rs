@@ -1880,6 +1880,42 @@ fn a_ref_libgit2_pushes_and_the_remote_rejects_is_a_failed_contact() {
     });
 }
 
+/// The check before a push reached the remote even when the remote then
+/// refuses the push, so it is the remote's last successful contact, with the
+/// source that got in; a push whose check was refused is none (sm-2eo.7).
+#[test]
+fn a_push_refused_after_its_check_got_in_still_reached_the_remote() {
+    use crate::core::remote_contacts::{self, ContactScope};
+
+    with_library(|dir| {
+        let base = central_repo::base_dir();
+        let url = "https://git.test/team/backup.git";
+        let rejected = |_| {
+            Attempt::<()>::new(
+                Source::StoredToken,
+                Err(anyhow::anyhow!("! [rejected] main -> main (fetch first)")),
+            )
+        };
+        let checked = |_| Attempt::new(Source::StoredToken, Ok(()));
+        let refused = |_| {
+            Attempt::<()>::new(
+                Source::StoredToken,
+                Err(anyhow::anyhow!("remote: Repository not found.")),
+            )
+        };
+
+        let unchecked = checked_push(true, refused, rejected);
+        record(Some(dir), url, Scope::Backup, unchecked).unwrap_err();
+        assert!(remote_contacts::last_success(&base, ContactScope::Backup, url).is_none());
+
+        let pushed = checked_push(true, checked, rejected);
+        record(Some(dir), url, Scope::Backup, pushed).unwrap_err();
+        let contact = remote_contacts::last_success(&base, ContactScope::Backup, url)
+            .expect("the check got in");
+        assert_eq!(contact.credential_source, Some(Source::StoredToken));
+    });
+}
+
 // ── end to end against a local HTTP host ──
 
 const PROBE_ENV: &str = "SKILLS_MANAGER_IDENTITY_PROBE";

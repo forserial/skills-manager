@@ -1780,7 +1780,8 @@ fn held_revision_probe() {
     assert_eq!(auto_hold(&a), Some(hold));
 
     // A manual update that reaches the repository ends a day's wait at
-    // once. The remote moved on, so the next round tries again.
+    // once. Its hold is remembered at the revision it saw, so the next round
+    // skips the skill instead of staging the same update again (sm-2eo.7).
     let third = commit(&up, "skills/a/notes.md", "notes v3\n");
     plant_failures(&url, 6);
     assert!(backing_off(&stored(&repo.store, &a)));
@@ -1791,11 +1792,16 @@ fn held_revision_probe() {
     );
     assert!(!backing_off(&stored(&repo.store, &a)));
     assert_eq!(reachability(&url).unwrap().consecutive_failures, 0);
+    let manual_hold = auto_hold(&a).expect("the manual update's hold is remembered");
+    assert_eq!(
+        (manual_hold.remote_revision.as_str(), manual_hold.manual),
+        (third.as_str(), true)
+    );
     let attempts = update_attempts(&repo.store, &a);
     let round = run_round_blocking(&repo.store).unwrap();
-    assert_eq!((round.held_back, round.skipped_held), (1, 0));
-    assert_eq!(update_attempts(&repo.store, &a), attempts + 1);
-    assert_eq!(auto_hold(&a).unwrap().remote_revision, third);
+    assert_eq!((round.held_back, round.skipped_held), (0, 1));
+    assert_eq!(update_attempts(&repo.store, &a), attempts);
+    assert_eq!(auto_hold(&a), Some(manual_hold));
 
     // Completing a merge forgets the hold. The local edit is kept.
     let merged = cmd::update_git_skill_with(

@@ -558,7 +558,7 @@ pub fn logs_dir() -> PathBuf {
     base_dir().join("logs")
 }
 
-const DB_FILE_NAME: &str = "skills-manager.db";
+pub(crate) const DB_FILE_NAME: &str = "skills-manager.db";
 
 pub fn db_path() -> PathBuf {
     base_dir().join(DB_FILE_NAME)

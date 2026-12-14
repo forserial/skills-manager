@@ -4,14 +4,21 @@
 //! actions use the existing commands (`update_skill`, `keep_skill_as_local`,
 //! `pin_skill`), except pointing a skill at another Git source, which only the
 //! CLI's `skills set-source` offered so far.
+//!
+//! Addresses reach the panel without credentials or queries. A suggested
+//! source is therefore chosen by its watch id, so the address kept with the
+//! watch is the one used, and what the action answers is scrubbed too.
 use std::sync::Arc;
 
+use serde::Serialize;
 use tauri::State;
 
 use crate::commands::skills::{set_git_source_internal, SetSourceResult};
 use crate::core::error::AppError;
+use crate::core::git_fetcher::addresses_shown;
 use crate::core::health_report::{self, HealthReport};
 use crate::core::skill_store::SkillStore;
+use crate::core::watched_upstreams;
 
 /// The report from what is on record. No network.
 #[tauri::command]
@@ -30,37 +37,112 @@ pub async fn check_health(store: State<'_, Arc<SkillStore>>) -> Result<HealthRep
 }
 
 /// Point a skill at another Git source, in place, as `skills set-source`
-/// does. Without `replace_library_copy` it refuses when the new source's
-/// files differ from the library copy, so nothing that may exist nowhere else
-/// is replaced unasked.
+/// does: at the watched upstream `watch_id` when given, else at `git_url`.
+/// Without `replace_library_copy` it refuses when the new source's files
+/// differ from the library copy, so nothing that may exist nowhere else is
+/// replaced unasked.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_skill_git_source(
     skill_id: String,
     git_url: String,
+    watch_id: Option<String>,
     subpath: Option<String>,
     branch: Option<String>,
     replace_library_copy: bool,
     store: State<'_, Arc<SkillStore>>,
-) -> Result<SetSourceResult, AppError> {
+) -> Result<RepointResult, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let proxy_url = store.proxy_url();
-        set_git_source_internal(
+        repoint(
             &store,
             &skill_id,
-            git_url.trim(),
-            subpath
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty()),
-            branch
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty()),
-            proxy_url.as_deref(),
+            &git_url,
+            watch_id.as_deref(),
+            subpath.as_deref(),
+            branch.as_deref(),
             replace_library_copy,
-            false,
         )
     })
     .await?
+}
+
+/// What pointing a skill at another source did, its address scrubbed.
+#[derive(Debug, Clone, Serialize)]
+pub struct RepointResult {
+    pub skill_id: String,
+    pub name: String,
+    pub clone_url: String,
+    pub subpath: Option<String>,
+    pub branch: Option<String>,
+    pub revision: String,
+    pub content_changed: bool,
+}
+
+impl From<SetSourceResult> for RepointResult {
+    fn from(result: SetSourceResult) -> Self {
+        Self {
+            skill_id: result.skill_id,
+            name: result.name,
+            clone_url: addresses_shown(&result.clone_url),
+            subpath: result.subpath,
+            branch: result.branch,
+            revision: result.revision,
+            content_changed: result.content_changed,
+        }
+    }
+}
+
+/// Point `skill_id` at `git_url`, or at the watched upstream `watch_id`.
+pub(crate) fn repoint(
+    store: &SkillStore,
+    skill_id: &str,
+    git_url: &str,
+    watch_id: Option<&str>,
+    subpath: Option<&str>,
+    branch: Option<&str>,
+    replace_library_copy: bool,
+) -> Result<RepointResult, AppError> {
+    let git_url = repoint_address(skill_id, git_url, watch_id)?;
+    let proxy_url = store.proxy_url();
+    let repointed = set_git_source_internal(
+        store,
+        skill_id,
+        git_url.trim(),
+        given(subpath),
+        given(branch),
+        proxy_url.as_deref(),
+        replace_library_copy,
+        false,
+    );
+    repointed.map(RepointResult::from).map_err(|mut err| {
+        err.message = addresses_shown(&err.message);
+        err
+    })
+}
+
+/// `value` trimmed, unless nothing is left of it.
+fn given(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+/// The address to point `skill_id` at: the one kept with its watched
+/// upstream `watch_id`, or `git_url` when no watch is named.
+pub(crate) fn repoint_address(
+    skill_id: &str,
+    git_url: &str,
+    watch_id: Option<&str>,
+) -> Result<String, AppError> {
+    let Some(watch_id) = watch_id else {
+        return Ok(git_url.to_string());
+    };
+    watched_upstreams::list(skill_id)?
+        .into_iter()
+        .find(|watch| watch.id == watch_id)
+        .map(|watch| watch.git_url)
+        .ok_or_else(|| {
+            AppError::not_found(format!(
+                "Skill {skill_id} watches no upstream {watch_id}; reload the Health page"
+            ))
+        })
 }

@@ -11,35 +11,45 @@
 //!   need the owner carry the names of [`UpdateOutcome`]: a held update, a
 //!   source that is gone or unreachable, a failed check or update. Those skills
 //!   are grouped by source repository and cause, so twelve skills from one
-//!   unreachable repository are one group with its error stated once. A pinned
-//!   skill is the owner's act already (owner's decision 2): it counts as
-//!   pinned, as `skills update` reports it, and a source state beside its pin
-//!   is listed apart.
+//!   unreachable repository failing the same way are one group with its
+//!   error stated once. A pinned skill is the owner's act already (owner's
+//!   decision 2): it counts as pinned, as `skills update` reports it, and a
+//!   source state beside its pin is listed apart.
 //! - **Backup.** The backup status as the Backup page and banner read it
-//!   (sm-2eo.5, sm-2eo.6): it needs the owner exactly when the banner shows.
-//! - **Remotes.** The backup remote and each repository skills come from, with
-//!   the last successful contact (`remote_contacts`) and any backoff.
+//!   (sm-2eo.5, sm-2eo.6). It needs the owner when a backup is set up and its
+//!   last push failed, its pushes have nowhere to land, its state cannot be
+//!   read, or a check could not reach it; never when none is set up.
+//! - **Remotes.** The backup remote's fetch and push addresses and each
+//!   repository skills come from, with the last successful contact
+//!   (`remote_contacts`) and any backoff.
 //! - **Automatic rounds.** How rounds are set, the last one's counts, and when
 //!   the next is due (`auto_round_state`).
 //!
 //! Every URL and error in it is cut free of credentials, user parts, queries
-//! and fragments.
+//! and fragments, in URLs and in git's scp-like addresses alike
+//! (`git_fetcher::addresses_shown`). A watched upstream is offered by its id,
+//! so its address as kept is never shown.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+use sha2::{Digest, Sha256};
+
 use super::auto_round_state::{self, AutoHold, RepositoryReachability};
-use super::backup_identity::CredentialSource;
+use super::backup_identity::{self, CredentialSource};
 use super::error::AppError;
+use super::git_fetcher::addresses_shown;
 use super::local_only::LocalOnly;
 use super::remote_contacts;
 pub use super::remote_contacts::ContactScope;
 use super::repo_lock::RepoLock;
 use super::skill_auto_updater::{self, RoundCounts};
 use super::skill_store::{SkillRecord, SkillStore};
-use super::source_state::{self, SourceSuggestion};
+use super::skill_update_merge::pending::PendingMerge;
+use super::source_state;
 use super::update_outcome::UpdateOutcome;
 use super::{audit_policy, backup_health, central_repo, git_backup, pinning, skill_update_merge};
 
@@ -49,7 +59,8 @@ pub struct HealthReport {
     pub generated_at: String,
     /// Whether the sources and the backup remote were checked first.
     pub checked: bool,
-    /// Whether anything needs the owner: a group of skills or the backup.
+    /// Whether anything needs the owner: a group of skills, a check that
+    /// could not be recorded, or the backup.
     pub needs_owner: bool,
     pub updates: UpdatesHealth,
     pub backup: BackupHealth,
@@ -183,23 +194,36 @@ pub struct UpdatesHealth {
     /// Pinned skills whose source is gone or unreachable: the pin is the
     /// owner's answer, and both states are shown.
     pub pinned_in_source_state: Vec<PinnedSkill>,
+    /// Skills `--check` read whose outcome the library could not keep: the
+    /// record still says what an older check found. Empty unless checked.
+    pub unrecorded_checks: Vec<UnrecordedCheck>,
+}
+
+/// A skill whose check could not be kept, with why.
+#[derive(Debug, Clone, Serialize)]
+pub struct UnrecordedCheck {
+    pub id: String,
+    pub name: String,
+    pub error: String,
 }
 
 /// Skills from one repository (or local skills) that need the owner for one
-/// cause, stated once.
+/// cause, with one error, stated once.
 #[derive(Debug, Clone, Serialize)]
 pub struct OwnerGroup {
     /// `<cause>:<repository key>`, or `<cause>:local` for skills that have no
-    /// repository.
+    /// repository, followed by `:<digest of the error>` for a group with one.
     pub id: String,
     pub cause: SkillState,
     /// `None` for skills that are not installed from a Git repository.
     pub repository: Option<GroupRepository>,
-    /// The error of the skill checked last, for the whole group.
+    /// The error every skill of the group last failed with.
     pub error: Option<String>,
-    /// The earliest time a skill of the group was found in this state, where
-    /// it is on record (RFC 3339).
+    /// For a hold: when the first of the group's holds began, where it is on
+    /// record (RFC 3339). When another state began is not on record.
     pub since: Option<String>,
+    /// When a skill of the group was last checked (RFC 3339).
+    pub last_checked_at: Option<String>,
     /// While automatic reads leave the repository alone: when they ask it
     /// again (RFC 3339).
     pub next_retry_at: Option<String>,
@@ -219,19 +243,29 @@ pub struct OwnerSkill {
     pub id: String,
     pub name: String,
     pub source_type: String,
-    /// The skill's own error, only where it is not the group's.
-    pub error: Option<String>,
     /// What the hold is, for a held skill.
     pub hold: Option<HoldDetail>,
     /// Watched upstreams a skill whose source is gone could switch to.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub suggested_sources: Vec<SourceSuggestion>,
+    pub suggested_sources: Vec<SuggestedSource>,
+}
+
+/// A watched upstream a skill whose source is gone could switch to. Its
+/// address is shown cut down; `watch_id` names the address as kept, which
+/// pointing the skill at it uses.
+#[derive(Debug, Clone, Serialize)]
+pub struct SuggestedSource {
+    pub watch_id: String,
+    /// The address as it may be shown.
+    pub git_url: String,
+    pub subpath: Option<String>,
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HoldDetail {
-    /// Whether an automatic round decided it (and passes over the skill
-    /// until the remote moves).
+    /// Whether an automatic round decided it. Rounds pass over a skill held
+    /// at its remote's revision either way, until the remote moves.
     pub automatic: bool,
     /// The remote revision the update was held at, where it is on record.
     pub remote_revision: Option<String>,
@@ -244,18 +278,25 @@ pub struct PinnedSkill {
     pub id: String,
     pub name: String,
     pub source_state: SkillState,
+    /// Watched upstreams it could switch to, when its source is gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggested_sources: Vec<SuggestedSource>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupHealth {
     /// Whether the library is a Git repository with a remote to push to.
     pub configured: bool,
-    /// Exactly when the backup banner shows: the last push failed.
+    /// Whether the backup needs the owner: one is set up, and its last push
+    /// failed, it has nowhere to push to (`no_upstream`, `detached`,
+    /// `unrelated_histories`), its status cannot be read, or a check could
+    /// not fetch from it.
     pub needs_owner: bool,
     /// The Backup page's status: `healthy`, `push_failed`, `no_remote`,
     /// `no_upstream`, `unrelated_histories`, `detached`, or `unknown` when
     /// it could not be read.
     pub status: String,
+    /// The fetch address as it may be shown.
     pub remote_url: Option<String>,
     pub branch: Option<String>,
     pub last_successful_push: Option<String>,
@@ -268,12 +309,20 @@ pub struct BackupHealth {
     pub credential_source: Option<CredentialSource>,
     pub last_contact_at: Option<String>,
     pub last_contact_succeeded: Option<bool>,
+    /// Whether a contact offers the stored token first. Always: sm-2eo.6
+    /// fixed that order, and the credential helper answers only when the
+    /// host turns the token away.
+    pub prefer_stored_token: bool,
+    /// Why the fetch of a `--check` failed, when it did.
+    pub fetch_error: Option<String>,
     pub actions: Vec<OwnerAction>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteHealth {
     pub scope: ContactScope,
+    /// What the library does with the address.
+    pub role: RemoteRole,
     pub key: String,
     /// The URL as it may be shown.
     pub url: String,
@@ -281,12 +330,25 @@ pub struct RemoteHealth {
     pub skill_count: usize,
     /// `None` when no contact succeeded since it is kept (RFC 3339).
     pub last_successful_contact: Option<String>,
-    /// The credential source last seen answering a successful contact.
+    /// The credential source seen answering that contact, when it could
+    /// tell.
     pub credential_source: Option<CredentialSource>,
+    /// Pushes, for the backup remote's one push address; automatic reads,
+    /// for a skill source.
     pub consecutive_failures: u32,
     pub last_failure_at: Option<String>,
     /// While automatic reads leave it alone: until when (RFC 3339).
     pub retry_after: Option<String>,
+}
+
+/// What the library does with a remote's address. Origin with a push URL
+/// of its own is two addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRole {
+    Fetch,
+    Push,
+    FetchAndPush,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -314,34 +376,58 @@ pub struct LastRound {
 /// partial clone would fetch on demand.
 pub fn build(store: &SkillStore) -> Result<HealthReport, AppError> {
     let _local_only = LocalOnly::begin();
-    build_report(store, false)
+    build_report(store, None)
 }
 
-/// Check every skill source that a check reads, and the backup remote, then
-/// report. A check leaves local edits and source states alone, as
-/// `skills check --all --force` does: it only records what it finds.
+/// Check every skill source that a check reads, and fetch from the backup
+/// remote, then report. A check leaves local edits and source states alone,
+/// as `skills check --all --force` does: it only records what it finds.
 pub fn check_and_build(store: &SkillStore) -> Result<HealthReport, AppError> {
-    check_sources(store)?;
-    check_backup(store);
-    build_report(store, true)
+    let checks = Checks {
+        unrecorded: check_sources(store)?,
+        backup_fetch_error: check_backup(store),
+    };
+    build_report(store, Some(checks))
 }
 
-fn build_report(store: &SkillStore, checked: bool) -> Result<HealthReport, AppError> {
+/// What checking first found that the record does not keep.
+struct Checks {
+    unrecorded: Vec<UnrecordedCheck>,
+    backup_fetch_error: Option<String>,
+}
+
+fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthReport, AppError> {
     let skills = store.get_all_skills().map_err(AppError::db)?;
     let now = Utc::now();
     let reachability = auto_round_state::repositories();
     let base = central_repo::base_dir();
+    let skills_dir = central_repo::skills_dir();
+    let checked = checks.is_some();
+    let (unrecorded, backup_fetch_error) = match checks {
+        Some(checks) => (checks.unrecorded, checks.backup_fetch_error),
+        None => (Vec::new(), None),
+    };
 
-    let updates = updates_health(store, &skills, &reachability, now);
-    let backup_status = backup_status();
-    let backup = backup_health(&backup_status);
-    let remotes = remotes_health(&skills, &reachability, &backup_status, &base, now);
+    let updates = updates_health(store, &skills, &reachability, now, unrecorded)?;
+    let backup_status = git_backup::get_status(&skills_dir);
+    let backup = backup_health(&skills_dir, &backup_status, backup_fetch_error);
+    let push_history = backup_status.ok().map(|status| status.push_history);
+    let mut remotes = backup_remotes(&skills_dir, &base, push_history.as_ref());
+    remotes.extend(source_remotes(
+        &skills,
+        &reachability,
+        &skills_dir,
+        &base,
+        now,
+    ));
     let automatic_rounds = automatic_rounds(store, &reachability, now);
 
     Ok(HealthReport {
         generated_at: now.to_rfc3339(),
         checked,
-        needs_owner: !updates.groups.is_empty() || backup.needs_owner,
+        needs_owner: !updates.groups.is_empty()
+            || !updates.unrecorded_checks.is_empty()
+            || backup.needs_owner,
         updates,
         backup,
         remotes,
@@ -363,8 +449,9 @@ fn updates_health(
     skills: &[SkillRecord],
     reachability: &[RepositoryReachability],
     now: DateTime<Utc>,
-) -> UpdatesHealth {
-    let audit_holds = audit_policy::active_holds(store);
+    unrecorded_checks: Vec<UnrecordedCheck>,
+) -> Result<UpdatesHealth, AppError> {
+    let audit_holds = audit_policy::active_holds(store)?;
     let assessed: Vec<Assessed> = skills
         .iter()
         .map(|skill| assess(skill, audit_holds.get(&skill.id).copied()))
@@ -383,6 +470,7 @@ fn updates_health(
                 id: skill.skill.id.clone(),
                 name: skill.skill.name.clone(),
                 source_state: source_state_of(skill.skill)?,
+                suggested_sources: suggested_sources(skill.skill),
             })
         })
         .collect();
@@ -391,42 +479,49 @@ fn updates_health(
         .filter(|skill| skill.state.needs_owner())
         .collect();
 
-    UpdatesHealth {
+    Ok(UpdatesHealth {
         total: skills.len(),
         needs_owner: owner_skills.len(),
         counts,
         groups: owner_groups(&owner_skills, reachability, now),
         pinned_in_source_state,
-    }
+        unrecorded_checks,
+    })
 }
 
 /// The one state `skill` is in. `audit_hold` is the hold an update attempt
-/// left it in, if any, with its outcome where the row is still kept.
+/// left it in, if any, with the held outcome where it is on record.
 ///
 /// A pin comes first: it is the owner's answer to every other state, as
-/// `skills update` reports it. Holds come before source states, as
-/// [`UpdateOutcome::from_git_update`] orders them.
+/// `skills update` reports it. A held merge waits for the owner whatever its
+/// source does. A source found gone or unreachable comes before an update
+/// held from before: an update from it cannot be taken either way. A local
+/// or imported skill whose source folder is missing has failed, as
+/// `skills update` reports it.
 fn assess(skill: &SkillRecord, audit_hold: Option<Option<UpdateOutcome>>) -> Assessed<'_> {
     let assessed = |state, hold| Assessed { skill, state, hold };
     if pinning::holds_for(&skill.id, &skill.source_type) {
         return assessed(SkillState::Pinned, None);
     }
-    if has_pending_merge(&skill.id) {
-        return assessed(SkillState::HeldMergeConflict, None);
+    if let Some(merge) = pending_merge(&skill.id) {
+        return assessed(
+            SkillState::HeldMergeConflict,
+            merge.as_ref().map(merge_hold),
+        );
+    }
+    if let Some(state) = source_state_of(skill) {
+        return assessed(state, None);
     }
     if let Some(hold) = auto_round_state::current_hold(skill) {
-        return assessed(held_state(Some(hold.outcome)), Some(automatic_hold(&hold)));
+        return assessed(held_state(Some(hold.outcome)), Some(remembered_hold(&hold)));
     }
     if let Some(outcome) = audit_hold {
-        let manual = HoldDetail {
+        let logged = HoldDetail {
             automatic: false,
             remote_revision: None,
             held_at: None,
         };
-        return assessed(held_state(outcome), Some(manual));
-    }
-    if let Some(state) = source_state_of(skill) {
-        return assessed(state, None);
+        return assessed(held_state(outcome), Some(logged));
     }
     let checkable = matches!(
         skill.source_type.as_str(),
@@ -434,7 +529,7 @@ fn assess(skill: &SkillRecord, audit_hold: Option<Option<UpdateOutcome>>) -> Ass
     ) && !source_state::has_no_source(skill);
     let state = match skill.update_status.as_str() {
         _ if !checkable => SkillState::Skipped,
-        "error" => SkillState::Failed,
+        "error" | SOURCE_MISSING => SkillState::Failed,
         "update_available" => SkillState::UpdateAvailable,
         "up_to_date" => SkillState::UpToDate,
         _ => SkillState::Unknown,
@@ -442,10 +537,26 @@ fn assess(skill: &SkillRecord, audit_hold: Option<Option<UpdateOutcome>>) -> Ass
     assessed(state, None)
 }
 
-/// A held merge waits for the owner to resolve it. One that cannot be read
-/// counts as held: something is left that only the owner can settle.
-fn has_pending_merge(skill_id: &str) -> bool {
-    skill_update_merge::pending::load(skill_id).map_or(true, |merge| merge.is_some())
+/// The status a check records for a local or imported skill whose source
+/// folder is gone.
+const SOURCE_MISSING: &str = "source_missing";
+
+/// The held merge that waits for the owner to resolve it, if any. One that
+/// cannot be read counts as held, with nothing known of it: something is
+/// left that only the owner can settle.
+fn pending_merge(skill_id: &str) -> Option<Option<PendingMerge>> {
+    match skill_update_merge::pending::load(skill_id) {
+        Ok(merge) => merge.map(Some),
+        Err(_) => Some(None),
+    }
+}
+
+fn merge_hold(merge: &PendingMerge) -> HoldDetail {
+    HoldDetail {
+        automatic: false,
+        remote_revision: Some(merge.target_revision.clone()),
+        held_at: DateTime::<Utc>::from_timestamp(merge.created_at, 0).map(|at| at.to_rfc3339()),
+    }
 }
 
 fn held_state(outcome: Option<UpdateOutcome>) -> SkillState {
@@ -457,9 +568,10 @@ fn held_state(outcome: Option<UpdateOutcome>) -> SkillState {
     }
 }
 
-fn automatic_hold(hold: &AutoHold) -> HoldDetail {
+/// A hold rounds remember: their own, or a manual update's.
+fn remembered_hold(hold: &AutoHold) -> HoldDetail {
     HoldDetail {
-        automatic: true,
+        automatic: !hold.manual,
         remote_revision: Some(hold.remote_revision.clone()),
         held_at: rfc3339_from_millis(hold.held_at),
     }
@@ -473,36 +585,51 @@ fn source_state_of(skill: &SkillRecord) -> Option<SkillState> {
     }
 }
 
-/// The skills that need the owner, one group per repository and cause, in
-/// the order of the causes and then of the repositories.
+/// The watched upstreams a skill whose source is gone could switch to.
+fn suggested_sources(skill: &SkillRecord) -> Vec<SuggestedSource> {
+    source_state::switch_watches(skill)
+        .into_iter()
+        .map(|watch| SuggestedSource {
+            git_url: addresses_shown(&watch.git_url),
+            watch_id: watch.id,
+            subpath: watch.subpath,
+            branch: watch.branch,
+        })
+        .collect()
+}
+
+/// The skills that need the owner, one group per cause, repository and
+/// error, in the order of the causes, the repositories and the errors.
 fn owner_groups(
     skills: &[&Assessed],
     reachability: &[RepositoryReachability],
     now: DateTime<Utc>,
 ) -> Vec<OwnerGroup> {
-    let mut by_cause_and_repository: BTreeMap<(SkillState, String), Vec<&Assessed>> =
-        BTreeMap::new();
+    type GroupKey = (SkillState, String, Option<String>);
+    let mut by_cause: BTreeMap<GroupKey, Vec<&Assessed>> = BTreeMap::new();
     for skill in skills {
         let repository_key = auto_round_state::repository_of(skill.skill)
             .map_or_else(String::new, |repository| repository.key);
-        by_cause_and_repository
-            .entry((skill.state, repository_key))
+        let error = skill_error(skill.skill).filter(|_| !skill.state.is_hold());
+        by_cause
+            .entry((skill.state, repository_key, error))
             .or_default()
             .push(skill);
     }
-    let mut groups: Vec<OwnerGroup> = by_cause_and_repository
+    let mut groups: Vec<OwnerGroup> = by_cause
         .into_iter()
-        .map(|((cause, _), members)| owner_group(cause, &members, reachability, now))
+        .map(|((cause, _, error), members)| owner_group(cause, error, &members, reachability, now))
         .collect();
     groups.sort_by(|a, b| {
         let url = |group: &OwnerGroup| group.repository.as_ref().map(|repo| repo.url.clone());
-        (a.cause, url(a)).cmp(&(b.cause, url(b)))
+        (a.cause, url(a), &a.error).cmp(&(b.cause, url(b), &b.error))
     });
     groups
 }
 
 fn owner_group(
     cause: SkillState,
+    error: Option<String>,
     members: &[&Assessed],
     reachability: &[RepositoryReachability],
     now: DateTime<Utc>,
@@ -512,25 +639,18 @@ fn owner_group(
             key: repository.key,
             url: repository.display_url,
         });
-    // The error of the skill checked last speaks for the group.
-    let error = members
+    // When a hold began is on record; when a check first found another
+    // state is not, so only the last check is told.
+    let since = members
         .iter()
-        .filter_map(|member| Some((member.skill.last_checked_at, skill_error(member.skill)?)))
-        .max_by_key(|(checked_at, _)| *checked_at)
-        .map(|(_, error)| error)
-        .filter(|_| !cause.is_hold());
-    let since = if cause.is_hold() {
-        members
-            .iter()
-            .filter_map(|member| member.hold.as_ref()?.held_at.clone())
-            .min()
-    } else {
-        members
-            .iter()
-            .filter_map(|member| member.skill.last_checked_at)
-            .min()
-            .and_then(rfc3339_from_millis)
-    };
+        .filter(|_| cause.is_hold())
+        .filter_map(|member| member.hold.as_ref()?.held_at.clone())
+        .min();
+    let last_checked_at = members
+        .iter()
+        .filter_map(|member| member.skill.last_checked_at)
+        .max()
+        .and_then(rfc3339_from_millis);
     let next_retry_at = repository
         .as_ref()
         .and_then(|repository| {
@@ -542,16 +662,12 @@ fn owner_group(
 
     let mut skills: Vec<OwnerSkill> = members
         .iter()
-        .map(|member| {
-            let own_error = skill_error(member.skill).filter(|own| Some(own) != error.as_ref());
-            OwnerSkill {
-                id: member.skill.id.clone(),
-                name: member.skill.name.clone(),
-                source_type: member.skill.source_type.clone(),
-                error: own_error.filter(|_| !cause.is_hold()),
-                hold: member.hold.clone(),
-                suggested_sources: source_state::switch_suggestions(member.skill),
-            }
+        .map(|member| OwnerSkill {
+            id: member.skill.id.clone(),
+            name: member.skill.name.clone(),
+            source_type: member.skill.source_type.clone(),
+            hold: member.hold.clone(),
+            suggested_sources: suggested_sources(member.skill),
         })
         .collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
@@ -559,13 +675,19 @@ fn owner_group(
     let repository_key = repository
         .as_ref()
         .map_or("local", |repository| repository.key.as_str());
+    let mut id = format!("{}:{repository_key}", cause.as_str());
+    if let Some(error) = &error {
+        let digest = format!("{:x}", Sha256::digest(error.as_bytes()));
+        id = format!("{id}:{}", &digest[..12]);
+    }
     OwnerGroup {
-        id: format!("{}:{repository_key}", cause.as_str()),
+        id,
         cause,
         actions: group_actions(repository.is_some()),
         repository,
         error,
         since,
+        last_checked_at,
         next_retry_at,
         skills,
     }
@@ -588,98 +710,215 @@ fn skill_error(skill: &SkillRecord) -> Option<String> {
         .as_deref()
         .map(str::trim)
         .filter(|error| !error.is_empty())
-        .map(backup_health::sanitize)
+        .map(addresses_shown)
 }
 
 // ── backup ──
 
-/// The backup status the Backup page reads, or why it could not be read.
-fn backup_status() -> Result<git_backup::GitBackupStatus, String> {
-    git_backup::get_status(&central_repo::skills_dir())
-        .map_err(|err| backup_health::sanitize(&format!("{err:#}")))
-}
+/// Upstream states in which the backup has nowhere to push to.
+const STRANDED: [&str; 3] = ["no_upstream", "detached", "unrelated_histories"];
 
-fn backup_health(status: &Result<git_backup::GitBackupStatus, String>) -> BackupHealth {
+fn backup_health(
+    skills_dir: &Path,
+    status: &anyhow::Result<git_backup::GitBackupStatus>,
+    fetch_error: Option<String>,
+) -> BackupHealth {
     let status = match status {
         Ok(status) => status,
-        Err(error) => {
-            return BackupHealth {
-                configured: false,
-                needs_owner: false,
-                status: "unknown".to_string(),
-                remote_url: None,
-                branch: None,
-                last_successful_push: None,
-                last_failed_push: None,
-                consecutive_push_failures: 0,
-                commits_waiting: None,
-                last_error: Some(format!("Could not read the backup status: {error}")),
-                credential_source: None,
-                last_contact_at: None,
-                last_contact_succeeded: None,
-                actions: vec![OwnerAction::OpenBackup],
-            }
-        }
+        Err(err) => return unreadable_backup(skills_dir, &format!("{err:#}"), fetch_error),
     };
     let history = &status.push_history;
-    // The banner's own test (`BackupHealthBanner`), so the two never differ.
-    let needs_owner = history.last_push_error.is_some() || status.upstream_health == "push_failed";
+    let configured = status.is_repo && status.remote_url.is_some();
+    // The banner's own test (`BackupHealthBanner`), and the states in which
+    // a push has nowhere to land.
+    let needs_owner = history.last_push_error.is_some()
+        || status.upstream_health == "push_failed"
+        || STRANDED.contains(&status.upstream_health.as_str())
+        || fetch_error.is_some();
     let contact = status.last_remote_contact.as_ref();
     BackupHealth {
-        configured: status.is_repo && status.remote_url.is_some(),
-        needs_owner,
+        configured,
+        needs_owner: configured && needs_owner,
         status: status.upstream_health.clone(),
-        remote_url: status.remote_url.clone(),
+        remote_url: status.remote_url.as_deref().map(addresses_shown),
         branch: status.branch.clone(),
         last_successful_push: history.last_push_success_at.clone(),
         last_failed_push: history.last_push_failure_at.clone(),
         consecutive_push_failures: history.consecutive_push_failures,
         commits_waiting: status.commits_waiting,
-        last_error: history
-            .last_push_error
-            .as_deref()
-            .map(backup_health::sanitize),
+        last_error: history.last_push_error.as_deref().map(addresses_shown),
         credential_source: contact.map(|contact| contact.credential_source),
         last_contact_at: contact.map(|contact| contact.at.clone()),
         last_contact_succeeded: contact.map(|contact| contact.succeeded),
+        prefer_stored_token: true,
+        fetch_error,
+        actions: vec![OwnerAction::OpenBackup],
+    }
+}
+
+/// A backup whose status cannot be read needs the owner: nothing says its
+/// pushes land.
+fn unreadable_backup(skills_dir: &Path, error: &str, fetch_error: Option<String>) -> BackupHealth {
+    let remote_url = git_backup::raw_remote_url(skills_dir);
+    BackupHealth {
+        configured: skills_dir.join(".git").exists() && remote_url.is_some(),
+        needs_owner: true,
+        status: "unknown".to_string(),
+        remote_url: remote_url.as_deref().map(addresses_shown),
+        branch: None,
+        last_successful_push: None,
+        last_failed_push: None,
+        consecutive_push_failures: 0,
+        commits_waiting: None,
+        last_error: Some(format!(
+            "Could not read the backup status: {}",
+            addresses_shown(error)
+        )),
+        credential_source: None,
+        last_contact_at: None,
+        last_contact_succeeded: None,
+        prefer_stored_token: true,
+        fetch_error,
         actions: vec![OwnerAction::OpenBackup],
     }
 }
 
 // ── remotes ──
 
-fn remotes_health(
+/// Origin's fetch address, and each push address of its own: an address
+/// that is both is one row. A push's history is kept for the push as a
+/// whole, so it is told on the row of the one address that pushes, if only
+/// one does, and on the backup card always.
+fn backup_remotes(
+    skills_dir: &Path,
+    base: &Path,
+    push_history: Option<&backup_health::PushHistory>,
+) -> Vec<RemoteHealth> {
+    let Some(fetch_url) = git_backup::raw_remote_url(skills_dir) else {
+        return Vec::new();
+    };
+    let push_urls: Vec<String> = git_backup::run_git(
+        skills_dir,
+        &["remote", "get-url", "--push", "--all", "origin"],
+    )
+    .map(|urls| urls.lines().map(str::to_string).collect())
+    .unwrap_or_default();
+    let fetch_key = auto_round_state::repository_for_url(&fetch_url).key;
+    let pushes_to_fetch_url = push_urls.is_empty()
+        || push_urls
+            .iter()
+            .any(|url| auto_round_state::repository_for_url(url).key == fetch_key);
+
+    let mut endpoints = vec![(
+        fetch_url,
+        if pushes_to_fetch_url {
+            RemoteRole::FetchAndPush
+        } else {
+            RemoteRole::Fetch
+        },
+    )];
+    for url in push_urls {
+        let key = auto_round_state::repository_for_url(&url).key;
+        let listed = endpoints
+            .iter()
+            .any(|(listed, _)| auto_round_state::repository_for_url(listed).key == key);
+        if !listed {
+            endpoints.push((url, RemoteRole::Push));
+        }
+    }
+    let pushing = endpoints
+        .iter()
+        .filter(|(_, role)| *role != RemoteRole::Fetch)
+        .count();
+    let history = push_history.filter(|_| pushing == 1);
+
+    endpoints
+        .into_iter()
+        .map(|(url, role)| {
+            let history = history.filter(|_| role != RemoteRole::Fetch);
+            let repository = auto_round_state::repository_for_url(&url);
+            let mut contacts = vec![
+                kept_contact(remote_contacts::last_success(
+                    base,
+                    ContactScope::Backup,
+                    &url,
+                )),
+                credential_record(backup_identity::last_success(
+                    skills_dir,
+                    ContactScope::Backup,
+                    &url,
+                )),
+            ];
+            if let Some(pushed_at) = history.and_then(|h| h.last_push_success_at.clone()) {
+                contacts.push(Some(Contact {
+                    at: pushed_at,
+                    credential_source: None,
+                }));
+            }
+            let contact = latest_contact(contacts);
+            RemoteHealth {
+                scope: ContactScope::Backup,
+                role,
+                key: repository.key,
+                url: repository.display_url,
+                skill_count: 0,
+                last_successful_contact: contact.as_ref().map(|contact| contact.at.clone()),
+                credential_source: contact.and_then(|contact| contact.credential_source),
+                consecutive_failures: history.map_or(0, |h| h.consecutive_push_failures),
+                last_failure_at: history.and_then(|h| h.last_push_failure_at.clone()),
+                retry_after: None,
+            }
+        })
+        .collect()
+}
+
+fn source_remotes(
     skills: &[SkillRecord],
     reachability: &[RepositoryReachability],
-    backup_status: &Result<git_backup::GitBackupStatus, String>,
-    base: &std::path::Path,
+    skills_dir: &Path,
+    base: &Path,
     now: DateTime<Utc>,
 ) -> Vec<RemoteHealth> {
-    let mut remotes: Vec<RemoteHealth> = backup_remote(backup_status, base).into_iter().collect();
-
-    let mut sources: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    for repository in skills.iter().filter_map(auto_round_state::repository_of) {
+    // Each repository, with one of its URLs and how many skills come from it.
+    let mut sources: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
+    for skill in skills {
+        let Some(repository) = auto_round_state::repository_of(skill) else {
+            continue;
+        };
+        let clone_url = source_clone_url(skill);
         sources
             .entry(repository.key)
-            .or_insert((repository.display_url, 0))
-            .1 += 1;
+            .or_insert((repository.display_url, clone_url, 0))
+            .2 += 1;
     }
     let contacts = remote_contacts::successful_contacts(base);
-    let mut source_remotes: Vec<RemoteHealth> = sources
+    let mut remotes: Vec<RemoteHealth> = sources
         .into_iter()
-        .map(|(key, (url, skill_count))| {
-            let contact = contacts
+        .map(|(key, (url, clone_url, skill_count))| {
+            let recorded = contacts
                 .iter()
-                .find(|contact| contact.scope == ContactScope::Source && contact.key == key);
+                .find(|contact| contact.scope == ContactScope::Source && contact.key == key)
+                .cloned();
             let entry = reachability.iter().find(|entry| entry.key == key);
+            let contact = latest_contact(vec![
+                kept_contact(recorded),
+                credential_record(backup_identity::last_success(
+                    skills_dir,
+                    ContactScope::Source,
+                    &clone_url,
+                )),
+                entry
+                    .and_then(|entry| entry.last_success_at)
+                    .and_then(rfc3339_from_millis)
+                    .map(|at| Contact {
+                        at,
+                        credential_source: None,
+                    }),
+            ]);
             RemoteHealth {
                 scope: ContactScope::Source,
-                last_successful_contact: latest(
-                    contact.map(|contact| contact.at.clone()),
-                    entry
-                        .and_then(|entry| entry.last_success_at)
-                        .and_then(rfc3339_from_millis),
-                ),
+                role: RemoteRole::Fetch,
+                last_successful_contact: contact.as_ref().map(|contact| contact.at.clone()),
                 credential_source: contact.and_then(|contact| contact.credential_source),
                 consecutive_failures: entry.map_or(0, |entry| entry.consecutive_failures),
                 last_failure_at: entry
@@ -692,46 +931,44 @@ fn remotes_health(
             }
         })
         .collect();
-    source_remotes.sort_by(|a, b| a.url.cmp(&b.url));
-    remotes.extend(source_remotes);
+    remotes.sort_by(|a, b| a.url.cmp(&b.url));
     remotes
 }
 
-/// The backup remote, when one is configured. A successful push is a
-/// successful contact too, and was kept before contacts were.
-fn backup_remote(
-    backup_status: &Result<git_backup::GitBackupStatus, String>,
-    base: &std::path::Path,
-) -> Option<RemoteHealth> {
-    let status = backup_status.as_ref().ok()?;
-    status.remote_url.as_ref()?;
-    let raw_url = git_backup::raw_remote_url(&central_repo::skills_dir())?;
-    let repository = auto_round_state::repository_for_url(&raw_url);
-    let contact = remote_contacts::last_success(base, ContactScope::Backup, &raw_url);
-    let answered_last = status
-        .last_remote_contact
-        .as_ref()
-        .filter(|contact| contact.succeeded);
-    let history = &status.push_history;
-    Some(RemoteHealth {
-        scope: ContactScope::Backup,
-        key: repository.key,
-        url: repository.display_url,
-        skill_count: 0,
-        last_successful_contact: latest(
-            latest(
-                contact.as_ref().map(|contact| contact.at.clone()),
-                answered_last.map(|contact| contact.at.clone()),
-            ),
-            history.last_push_success_at.clone(),
-        ),
-        credential_source: contact
-            .and_then(|contact| contact.credential_source)
-            .or(answered_last.map(|contact| contact.credential_source)),
-        consecutive_failures: history.consecutive_push_failures,
-        last_failure_at: history.last_push_failure_at.clone(),
-        retry_after: None,
+/// The URL a skill's source is read from, as the credential records name it.
+fn source_clone_url(skill: &SkillRecord) -> String {
+    crate::commands::skills::git_source_from_skill(skill)
+        .map(|source| source.clone_url)
+        .unwrap_or_default()
+}
+
+/// A successful contact: when, and the credential source seen answering
+/// that very contact, if it could tell.
+struct Contact {
+    at: String,
+    credential_source: Option<CredentialSource>,
+}
+
+fn kept_contact(contact: Option<remote_contacts::SuccessfulContact>) -> Option<Contact> {
+    contact.map(|contact| Contact {
+        at: contact.at,
+        credential_source: contact.credential_source,
     })
+}
+
+fn credential_record(contact: Option<backup_identity::RemoteContact>) -> Option<Contact> {
+    contact.map(|contact| Contact {
+        at: contact.at,
+        credential_source: Some(contact.credential_source),
+    })
+}
+
+/// The latest of `contacts`; one whose time does not parse loses.
+fn latest_contact(contacts: Vec<Option<Contact>>) -> Option<Contact> {
+    contacts
+        .into_iter()
+        .flatten()
+        .max_by_key(|contact| DateTime::parse_from_rfc3339(&contact.at).ok())
 }
 
 // ── automatic rounds ──
@@ -780,62 +1017,86 @@ fn automatic_rounds(
 
 // ── checking first ──
 
-/// Check each skill a check reads, as `skills check --all --force` does: off
-/// the repo lock for the remote, under it for the record. A failure is
-/// recorded on the skill and reported from there.
-fn check_sources(store: &SkillStore) -> Result<(), AppError> {
-    use crate::commands::skills::{check_skill_update_internal_with_remote, prefetch_skill_remote};
+/// Check each skill a check reads, as `skills check --all --force` does:
+/// each repository read once, off the repo lock, and each skill's outcome
+/// recorded under it. A failure the check records on a skill is reported
+/// from there; one that could not be recorded is returned. A database that
+/// cannot be read stops the check.
+fn check_sources(store: &SkillStore) -> Result<Vec<UnrecordedCheck>, AppError> {
+    use crate::commands::skills::{
+        check_skill_update_internal_with_remote, prefetch_skill_remotes,
+    };
 
+    let skills: Vec<SkillRecord> = store
+        .get_all_skills()
+        .map_err(AppError::db)?
+        .into_iter()
+        .filter(|skill| {
+            matches!(
+                skill.source_type.as_str(),
+                "git" | "skillssh" | "local" | "import"
+            ) && !source_state::has_no_source(skill)
+                && !source_state::is_source_state(&skill.update_status)
+        })
+        .collect();
     let proxy = store.proxy_url();
-    for skill in store.get_all_skills().map_err(AppError::db)? {
-        let checkable = matches!(
-            skill.source_type.as_str(),
-            "git" | "skillssh" | "local" | "import"
-        ) && !source_state::has_no_source(&skill)
-            && !source_state::is_source_state(&skill.update_status);
-        if !checkable {
-            continue;
-        }
-        let prefetched = prefetch_skill_remote(store, &skill.id, true, proxy.as_deref());
+    let mut prefetched = prefetch_skill_remotes(store, &skills, true, proxy.as_deref());
+
+    let mut unrecorded = Vec::new();
+    for skill in &skills {
         let _lock = RepoLock::acquire_foreground("health check").map_err(AppError::db)?;
-        if let Err(err) =
-            check_skill_update_internal_with_remote(store, &skill.id, true, prefetched)
-        {
-            log::info!(
-                "health check: {} could not be checked: {}",
-                skill.id,
-                err.message
-            );
+        let checked = check_skill_update_internal_with_remote(
+            store,
+            &skill.id,
+            true,
+            prefetched.remove(&skill.id),
+        );
+        let Err(err) = checked else {
+            continue;
+        };
+        let error = addresses_shown(&err.message);
+        let after = store.get_skill_by_id(&skill.id).map_err(AppError::db)?;
+        match after {
+            // Gone since: nothing to check.
+            None => {}
+            Some(after) if check_recorded(skill, &after) => {
+                log::info!("health check: {} could not be checked: {error}", skill.id);
+            }
+            Some(_) => unrecorded.push(UnrecordedCheck {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+                error,
+            }),
         }
     }
-    Ok(())
+    Ok(unrecorded)
+}
+
+/// Whether a check left its mark on the skill's record.
+fn check_recorded(before: &SkillRecord, after: &SkillRecord) -> bool {
+    after.last_checked_at != before.last_checked_at
+        || after.update_status != before.update_status
+        || after.last_check_error != before.last_check_error
 }
 
 /// Fetch from the backup remote, which refreshes what the Backup page shows
-/// and records the contact. Best effort, as the Backup page's own refresh.
-fn check_backup(store: &SkillStore) {
+/// and records the contact. Says why the fetch failed, if it did: the fetch
+/// itself keeps that to itself, as the Backup page's refresh does.
+fn check_backup(store: &SkillStore) -> Option<String> {
     crate::commands::git_backup::sync_engine_pref(store);
-    if let Err(err) = git_backup::fetch_remote(&central_repo::skills_dir()) {
-        log::info!(
-            "health check: backup fetch failed: {}",
-            backup_health::sanitize(&format!("{err:#}"))
-        );
-    }
+    let failure = match git_backup::fetch_remote_reporting(&central_repo::skills_dir()) {
+        Ok(failure) => failure,
+        Err(err) => Some(err),
+    }?;
+    let error = addresses_shown(&format!("{failure:#}"));
+    log::info!("health check: backup fetch failed: {error}");
+    Some(error)
 }
 
 // ── times ──
 
 fn rfc3339_from_millis(millis: i64) -> Option<String> {
     DateTime::<Utc>::from_timestamp_millis(millis).map(|at| at.to_rfc3339())
-}
-
-/// The later of two RFC 3339 times; one that does not parse loses.
-fn latest(a: Option<String>, b: Option<String>) -> Option<String> {
-    let parsed = |at: &String| DateTime::parse_from_rfc3339(at).ok();
-    match (a, b) {
-        (Some(a), Some(b)) => Some(if parsed(&b) > parsed(&a) { b } else { a }),
-        (a, b) => a.or(b),
-    }
 }
 
 /// Until when automatic reads leave a repository alone, if they still do.

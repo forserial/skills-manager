@@ -1826,6 +1826,7 @@ fn list_remote_ref_names(url: &str, proxy_url: Option<&str>) -> Result<RemoteRef
     if !output.status.success() {
         anyhow::bail!("git ls-remote exited with {}", output.status);
     }
+    super::remote_contacts::note_source_success(url, None); // sm-2eo.7
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_remote_ref_names(&stdout))
@@ -2004,6 +2005,51 @@ mod tests {
             assert_eq!(refspec(name, id).as_deref(), Some(id), "{name}");
         }
         assert_eq!(refspec("refs/heads/a:b", "--upload-pack=evil"), None);
+    }
+
+    /// Listing a source's refs is a contact with it: one that answers is kept
+    /// as the source's last successful contact, one that fails is not
+    /// (sm-2eo.7).
+    #[test]
+    fn a_ref_listing_that_answers_is_kept_as_a_contact_with_the_source() {
+        use crate::core::remote_contacts::{self, ContactScope};
+
+        struct ResetBase;
+        impl Drop for ResetBase {
+            fn drop(&mut self) {
+                central_repo::set_test_base_dir_override(None);
+            }
+        }
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempdir().unwrap();
+        central_repo::set_test_base_dir_override(Some(tmp.path().to_path_buf()));
+        let _reset = ResetBase;
+        let source = tmp.path().join("source");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let source_dir = source.to_str().unwrap();
+        git(&["init", "-q", "-b", "main", source_dir]);
+        git(&["-C", source_dir, "commit", "-q", "--allow-empty", "-m", "first"]);
+        let url = |path: &Path| {
+            let path = path.display().to_string().replace('\\', "/");
+            format!("file:///{}", path.trim_start_matches('/'))
+        };
+        let kept = |url: &str| remote_contacts::last_success(tmp.path(), ContactScope::Source, url);
+
+        let missing = url(&tmp.path().join("missing"));
+        assert!(list_remote_ref_names(&missing, None).is_err());
+        assert!(kept(&missing).is_none());
+
+        let listed = list_remote_ref_names(&url(&source), None).unwrap();
+        assert_eq!(listed.heads, ["main"]);
+        assert!(kept(&url(&source)).is_some());
     }
 
     // ── parse_git_source ──

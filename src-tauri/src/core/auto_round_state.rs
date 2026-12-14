@@ -111,6 +111,10 @@ pub struct AutoHold {
     /// a hold from before holds kept it.
     #[serde(default)]
     pub baseline_digest: Option<String>,
+    /// Whether a manual update decided it, not a round. Rounds pass over the
+    /// skill at that revision all the same (sm-2eo.7).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
 }
 
 impl AutoHold {
@@ -130,6 +134,7 @@ impl AutoHold {
             installed_revision: skill.source_revision.clone(),
             local_content_hash: library_copy_hash(skill),
             baseline_digest: baseline_digest(&skill.id),
+            manual: false,
         }
     }
 
@@ -338,6 +343,53 @@ pub(crate) fn remember_hold_unlocked(
     let hold = AutoHold::decided(skill, source_key, remote_revision, outcome);
     if let Err(err) = fork_files::write_unlocked(ForkConcern::AutoHold, skill_id, &hold) {
         log::warn!("could not remember the automatic hold of {skill_id}; the next round tries it again: {err:#}");
+    }
+}
+
+/// Remember that a manual update of `skill` was held at `remote_revision`,
+/// so that rounds pass over it at that revision as over their own holds,
+/// from the first round on (sm-2eo.7). Not for an automatic round's attempt,
+/// which [`remember_hold_unlocked`] answers for, nor while the skill is
+/// pinned, nor over a hold already on record that binds the skill at that
+/// revision: the round's own stays.
+///
+/// The update calls this as it decides, with the repo lock held and `skill`
+/// as the attempt read it, still what the skill is bound to. A pin, an
+/// unpin, or an update taken since all take that lock too, so none comes
+/// between the decision and this record; one that comes after forgets it,
+/// or leaves it bound to an install that is no longer there.
+pub(crate) fn remember_manual_hold_unlocked(
+    skill: &SkillRecord,
+    remote_revision: &str,
+    pending_removals: &[PendingRemoval],
+) {
+    if AUTOMATIC_ATTEMPT.with(|attempt| attempt.borrow().is_some())
+        || pinning::holds_for(&skill.id, &skill.source_type)
+    {
+        return;
+    }
+    let held_there = auto_hold(&skill.id)
+        .is_some_and(|hold| hold.binds(skill) && hold.remote_revision == remote_revision);
+    if held_there {
+        return;
+    }
+    let Some(source_key) = source_key(skill) else {
+        return;
+    };
+    let outcome = if pending_removals.is_empty() {
+        UpdateOutcome::HeldOverwrites
+    } else {
+        UpdateOutcome::HeldRemovals
+    };
+    let hold = AutoHold {
+        manual: true,
+        ..AutoHold::decided(skill, source_key, remote_revision, outcome)
+    };
+    if let Err(err) = fork_files::write_unlocked(ForkConcern::AutoHold, &skill.id, &hold) {
+        log::warn!(
+            "could not remember the manual hold of {}; the next round tries it: {err:#}",
+            skill.id
+        );
     }
 }
 

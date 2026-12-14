@@ -29,7 +29,13 @@ use tempfile::{tempdir, TempDir};
 #[path = "../../cli/health.rs"]
 mod health_cli;
 
+mod backup;
+mod checks;
+mod contacts;
 mod offline;
+mod repoint;
+mod secrets;
+mod states;
 
 const REVISION: &str = "1111111111111111111111111111111111111111";
 const OTHER_REVISION: &str = "2222222222222222222222222222222222222222";
@@ -345,7 +351,8 @@ fn held_skills_need_the_owner_with_the_hold_each_is_in() {
     held_by_a_round(store, "automatic", OTHER_REVISION);
     held_by_hand(store, "removals", &["mine.md"]);
     held_by_hand(store, "pruned", &[]);
-    // The row that said how "pruned" is held is no longer kept.
+    // The row that said how "pruned" is held is no longer kept: the hold
+    // still says it.
     store
         .conn
         .lock()
@@ -371,8 +378,7 @@ fn held_skills_need_the_owner_with_the_hold_each_is_in() {
         groups,
         [
             ("held_removals", vec!["removals"]),
-            ("held_overwrites", vec!["automatic"]),
-            ("held_back", vec!["pruned"]),
+            ("held_overwrites", vec!["automatic", "pruned"]),
         ]
     );
     for group in json["updates"]["groups"].as_array().unwrap() {
@@ -392,11 +398,12 @@ fn held_skills_need_the_owner_with_the_hold_each_is_in() {
     assert_eq!(automatic.since, hold.held_at);
     let manual = report.updates.groups[0].skills[0].hold.as_ref().unwrap();
     assert!(!manual.automatic);
+    assert!(!automatic.skills[1].hold.as_ref().unwrap().automatic);
 
     let text = plain(store);
     for line in [
-        "Health: needs the owner (3 group(s) of skills)\n",
-        "\n  ! held_overwrites: 1 skill(s) from https://git.test/team/skills, since ",
+        "Health: needs the owner (2 group(s) of skills)\n",
+        "\n  ! held_overwrites: 2 skill(s) from https://git.test/team/skills, since ",
         "\n    - automatic (automatic); held by an automatic round at 222222222222\n",
         "\n    Actions: retry, point_at_another_source, keep_local, pin\n",
     ] {
@@ -451,7 +458,13 @@ fn several_skills_from_one_unreachable_repository_are_one_group_with_its_error_o
     let group = &report.updates.groups[1];
     let repository = group.repository.as_ref().unwrap();
     assert_eq!(repository.url, "https://git.test/team/skills");
-    assert_eq!(group.id, format!("source_unreachable:{}", repository.key));
+    assert!(
+        group
+            .id
+            .starts_with(&format!("source_unreachable:{}:", repository.key)),
+        "{}",
+        group.id
+    );
     let names: Vec<&str> = group
         .skills
         .iter()
@@ -464,10 +477,15 @@ fn several_skills_from_one_unreachable_repository_are_one_group_with_its_error_o
         "{stated}"
     );
     assert!(
-        group.skills.iter().all(|skill| skill.error.is_none()),
+        json["updates"]["groups"][1]["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|skill| skill.get("error").is_none()),
         "the error is stated once"
     );
-    assert_eq!(group.since, rfc3339_from_millis(1_000));
+    assert_eq!(group.since, None);
+    assert_eq!(group.last_checked_at, rfc3339_from_millis(3_000));
     assert!(group.next_retry_at.is_some(), "automatic reads wait");
     let pinned = &report.updates.pinned_in_source_state;
     assert_eq!(
@@ -491,7 +509,7 @@ fn several_skills_from_one_unreachable_repository_are_one_group_with_its_error_o
     assert_eq!(text.matches("Could not resolve host").count(), 1, "{text}");
     assert!(
         text.contains(
-            "\n  ! source_unreachable: 3 skill(s) from https://git.test/team/skills, since "
+            "\n  ! source_unreachable: 3 skill(s) from https://git.test/team/skills, last checked "
         ),
         "{text}"
     );
@@ -564,7 +582,8 @@ fn a_failed_backup_push_needs_the_owner_until_a_push_succeeds() {
     for line in [
         "Health: needs the owner (the backup)\n",
         "\nBackup: push_failed — needs the owner\n",
-        "\n  Commits waiting: 1\n  Last contact credential: none, failed\n  Error: ",
+        "\n  Commits waiting: 1\n  Last contact credential: none, failed\n  \
+         Credential order: stored token first, then the credential helpers\n  Error: ",
     ] {
         assert!(text.contains(line), "{line:?} in {text}");
     }
@@ -933,7 +952,8 @@ fn install(store: &SkillStore, url: &str, subpath: &str, revision: &str) -> Stri
 /// The epic's end-to-end invariant (sm-2eo): an update held over a local
 /// edit is a hold everywhere. `skills update --all` reports it held and
 /// exits 3, the audit log keeps it as a hold, the health report needs the
-/// owner, and automatic rounds leave the skill alone at that revision.
+/// owner, and automatic rounds leave the skill alone at that revision, from
+/// the first round on.
 #[test]
 fn a_held_update_is_a_hold_in_the_cli_the_audit_log_the_report_and_the_rounds() {
     run_probe("held_update_probe");
@@ -976,7 +996,7 @@ fn held_update_probe() {
 
     // The audit log keeps a hold, naming the revision it holds at.
     assert_eq!(
-        audit_policy::active_holds(store).get(&a),
+        audit_policy::active_holds(store).unwrap().get(&a),
         Some(&Some(UpdateOutcome::HeldOverwrites))
     );
     let detail: String = store
@@ -1003,36 +1023,29 @@ fn held_update_probe() {
         (group.cause, group.skills[0].id.as_str()),
         (SkillState::HeldOverwrites, a.as_str())
     );
-    assert!(!group.skills[0].hold.as_ref().unwrap().automatic);
+    let hold = group.skills[0].hold.as_ref().unwrap();
+    assert!(!hold.automatic);
+    assert_eq!(hold.remote_revision.as_deref(), Some(second.as_str()));
 
-    // Rounds remember only their own attempts (sm-2eo.3): the first after a
-    // manual hold tries once and is held at the same revision; from then on
-    // rounds skip the skill until its remote moves.
-    let round = run_round_blocking(store).unwrap();
-    assert_eq!(
-        (round.held_back, round.skipped_held, round.updated),
-        (1, 0, 0),
-        "{round:?}"
-    );
-    assert_eq!(
-        auto_round_state::auto_hold(&a).unwrap().remote_revision,
-        second
-    );
-    let round = run_round_blocking(store).unwrap();
-    assert_eq!(
-        (round.held_back, round.skipped_held, round.updated),
-        (0, 1, 0),
-        "{round:?}"
-    );
-    assert_eq!(
-        auto_round_state::auto_hold(&a).unwrap().remote_revision,
-        second
-    );
+    // Rounds pass over the skill a manual update held, from the first round
+    // on, until its remote, its library copy or its baseline moves.
+    let remembered = auto_round_state::auto_hold(&a).unwrap();
+    assert!(remembered.manual);
+    assert_eq!(remembered.remote_revision, second);
+    for _ in 0..2 {
+        let round = run_round_blocking(store).unwrap();
+        assert_eq!(
+            (round.held_back, round.skipped_held, round.updated),
+            (0, 1, 0),
+            "{round:?}"
+        );
+        assert_eq!(auto_round_state::auto_hold(&a), Some(remembered.clone()));
+    }
 
     let (report, json, exit_code) = health(store, false);
     assert_eq!(exit_code, 3);
     let hold = report.updates.groups[0].skills[0].hold.as_ref().unwrap();
-    assert!(hold.automatic);
+    assert!(!hold.automatic);
     assert_eq!(hold.remote_revision.as_deref(), Some(second.as_str()));
     assert_eq!(
         json["automatic_rounds"]["last_round"]["counts"]["skipped_held"],

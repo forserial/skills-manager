@@ -442,6 +442,19 @@ pub struct SourceSuggestion {
 /// however its URL and path are spelled, and neither is a watch that
 /// `set-source` would refuse (a local path or `file://` URL).
 pub fn switch_suggestions(skill: &SkillRecord) -> Vec<SourceSuggestion> {
+    switch_watches(skill)
+        .into_iter()
+        .map(|watch| SourceSuggestion {
+            git_url: watch.git_url,
+            subpath: watch.subpath,
+            branch: watch.branch,
+        })
+        .collect()
+}
+
+/// The watched upstreams behind [`switch_suggestions`], as kept: their
+/// addresses may carry a credential, so they are not for showing.
+pub fn switch_watches(skill: &SkillRecord) -> Vec<watched_upstreams::WatchedUpstream> {
     if skill.update_status != SOURCE_GONE {
         return Vec::new();
     }
@@ -464,11 +477,6 @@ pub fn switch_suggestions(skill: &SkillRecord) -> Vec<SourceSuggestion> {
                 && normalized_subpath(watch.subpath.as_deref()) == gone_subpath
                 && normalized_branch(watch.branch.as_deref()) == gone_branch;
             !is_gone_location
-        })
-        .map(|watch| SourceSuggestion {
-            git_url: watch.git_url,
-            subpath: watch.subpath,
-            branch: watch.branch,
         })
         .collect()
 }

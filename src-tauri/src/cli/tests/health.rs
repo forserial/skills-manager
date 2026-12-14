@@ -91,7 +91,9 @@ fn exit_probe() {
         };
         match case.as_str() {
             "healthy" => Ok(()),
-            "needs_owner" => Err(anyhow::Error::msg(health_cli::NeedsOwner::new(2, true))),
+            "needs_owner" => Err(anyhow::Error::msg(health_cli::NeedsOwner::new(
+                "2 group(s) of skills and the backup".to_string(),
+            ))),
             _ => Err(anyhow::anyhow!("Failed to initialize database")),
         }
     });
