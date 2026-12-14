@@ -1,0 +1,109 @@
+//! The old `~/.agent-skills` folder moves into the library the first time
+//! that library is opened from the user's own home, whichever opens it
+//! first: the app or an ordinary CLI command. A `--skills-root` checkout is
+//! someone else's library and never takes it.
+
+use super::*;
+
+/// A home folder holding the old `~/.agent-skills` library with one skill,
+/// and an app library that does not exist yet.
+struct LegacyHome {
+    _lock: MutexGuard<'static, ()>,
+    tmp: TempDir,
+}
+
+impl Drop for LegacyHome {
+    fn drop(&mut self) {
+        central_repo::set_test_config_path_override(None);
+        central_repo::set_test_home_dir_override(None);
+        central_repo::set_test_base_dir_override(None);
+    }
+}
+
+impl LegacyHome {
+    fn legacy_skill(&self) -> PathBuf {
+        self.tmp
+            .path()
+            .join("home/.agent-skills/skills/foo/SKILL.md")
+    }
+
+    fn library_skill(&self) -> PathBuf {
+        self.tmp.path().join("library/skills/foo/SKILL.md")
+    }
+}
+
+fn legacy_home() -> LegacyHome {
+    let lock = central_repo::test_base_dir_lock();
+    let tmp = tempdir().unwrap();
+    central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+    central_repo::set_test_config_path_override(Some(tmp.path().join("config.json")));
+    central_repo::set_test_base_dir_override(Some(tmp.path().join("library")));
+    write(
+        &tmp.path().join("home/.agent-skills"),
+        "skills/foo/SKILL.md",
+        "---\nname: foo\n---\n",
+    );
+    LegacyHome { _lock: lock, tmp }
+}
+
+/// The desktop's own start.
+fn open_the_app() {
+    central_repo::ensure_central_repo(true).unwrap();
+}
+
+#[test]
+fn a_skills_root_checkout_leaves_the_legacy_folder_alone() {
+    let home = legacy_home();
+
+    let root = home.tmp.path().join("checkout");
+    app_state::initialize_external_cli_store(&root).unwrap();
+
+    assert!(home.legacy_skill().is_file());
+    assert!(!root.join("foo").exists());
+    assert!(!home.library_skill().exists());
+}
+
+#[test]
+fn an_ordinary_cli_command_opened_first_takes_the_legacy_library() {
+    let home = legacy_home();
+
+    app_state::initialize_cli_store().unwrap();
+
+    assert!(
+        home.library_skill().is_file(),
+        "the CLI opened an empty library and left the old one behind"
+    );
+    assert!(!home.legacy_skill().exists());
+
+    open_the_app();
+    assert!(home.library_skill().is_file());
+}
+
+#[test]
+fn the_app_opened_first_takes_the_legacy_library() {
+    let home = legacy_home();
+
+    open_the_app();
+
+    assert!(home.library_skill().is_file());
+    assert!(!home.legacy_skill().exists());
+}
+
+#[test]
+fn a_library_that_already_has_skills_keeps_them_and_the_legacy_folder_stays() {
+    let home = legacy_home();
+    write(
+        &home.tmp.path().join("library"),
+        "skills/foo/SKILL.md",
+        "---\nname: foo\n---\nmine\n",
+    );
+
+    app_state::initialize_cli_store().unwrap();
+    open_the_app();
+
+    assert_eq!(
+        fs::read_to_string(home.library_skill()).unwrap(),
+        "---\nname: foo\n---\nmine\n"
+    );
+    assert!(home.legacy_skill().is_file());
+}
