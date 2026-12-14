@@ -2836,7 +2836,6 @@ fn apply_git_skill_update(
             log::warn!("could not record the failed update of {skill_id}: {}", write_err.message);
         }
     }
-    drop(held_lock);
 
     match update_result {
         Ok(UpdateOutcome::Superseded(err)) => Err(err),
@@ -2849,19 +2848,25 @@ fn apply_git_skill_update(
                     (false, Vec::new(), None, Default::default())
                 }
             };
-            // Off the lock: may probe upstream for the baseline's revision.
-            crate::core::baseline::refine_unknown_reason(&mut overwrites, skill, proxy_url);
-            let result = UpdateSkillResult {
+            let mut result = UpdateSkillResult {
                 skill: managed_skill_by_id(store, skill_id)?,
                 content_changed,
                 pending_removals,
                 removal_approval,
-                pending_overwrites: overwrites.files,
+                pending_overwrites: overwrites.files.clone(),
                 overwrite_reason: overwrites.reason,
                 merge: merge_report,
                 // Checked under the lock to be what the skill was bound to.
                 attempted: AttemptedSource::of(binding, Some(remote_revision), decided),
             };
+            // Journaled while the lock still holds what the attempt decided,
+            // so an app that stops before the attempt's row is logged logs it
+            // on its next start (sm-2eo.2).
+            crate::core::audit_policy::journal_decided(store, "git", &result);
+            drop(held_lock);
+            // Off the lock: may probe upstream for the baseline's revision.
+            crate::core::baseline::refine_unknown_reason(&mut overwrites, skill, proxy_url);
+            result.overwrite_reason = overwrites.reason;
             // A held merge is recorded as the update's hold, and a merge that
             // carried the same local edits again merged nothing (sm-2eo.2).
             let merged = crate::core::update_outcome::UpdateOutcome::from_git_update(&result)
@@ -2872,6 +2877,7 @@ fn apply_git_skill_update(
             Ok(result)
         }
         Err(e) if failed_under_lock => Err(e),
+        // Only a failure under the lock still holds it, so this is recorded off it.
         Err(e) => match record_failed_update(store, skill, binding, Some(remote_revision), &e) {
             Ok(true) => Err(e),
             Ok(false) => Err(binding_changed(skill)),

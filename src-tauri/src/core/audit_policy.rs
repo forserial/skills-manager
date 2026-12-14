@@ -15,22 +15,28 @@
 //! table, so pruning cannot forget it and another process sees it; only a
 //! digest of it is kept there, never the source URL, which can carry a
 //! token. It ends when an update finishes any other way, and when the skill
-//! is pinned or unpinned, its held merge aborted, its source changed, a
-//! library conflict resolved or the library synced, or the skill removed or
-//! installed again, by whoever deletes its row: the next hold after that is
-//! news.
+//! is pinned or unpinned, its held merge aborted, its source changed, its
+//! library conflict resolved, a library sync changed it, or the skill was
+//! removed or installed again, by whoever deletes its row: the next hold
+//! after that is news. A sync that changed nothing ends no hold.
 //!
 //! An attempt decides its outcome under the repo lock but writes its row
 //! later, after work off the lock. So each decision and each owner action
 //! takes the next epoch of its skill, and the hold a skill is in records the
-//! epoch that left it there. A row whose attempt decided before that epoch
-//! is out of date: it is written if it was news when decided, but it changes
-//! the skill's hold no longer, so a slow attempt can neither end a newer
-//! hold nor bring back one an owner ended.
+//! epoch that left it there; meeting the same hold again moves it on to the
+//! newer epoch. A row whose attempt decided before that epoch is out of
+//! date: it is written if it was news when decided, but it changes the
+//! skill's hold no longer, so a slow attempt can neither end a newer hold
+//! nor bring back one an owner ended. The row an attempt decided on is
+//! journaled under the lock, so the app stopping before it is written does
+//! not lose it ([`journal_decided`]).
 //!
-//! Every row's detail is cut free of URL credentials and query strings
-//! before it is written.
+//! Every row's detail is cut free of URL credentials, query strings and
+//! fragments before it is journaled or written.
 
+use std::sync::OnceLock;
+
+use regex::Regex;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -57,9 +63,10 @@ pub const MAX_ROWS: i64 = HIGH_VOLUME_ROWS + RARE_ROWS;
 /// action is a rare event. A "merge" row is written only by an update.
 const HIGH_VOLUME_ACTIONS: &[&str] = &["update", "check", "merge"];
 
-/// Actions that change the library's files outside an update: they end the
-/// hold of the skill they name, or of every skill when they name none.
-const HOLD_ENDING_ACTIONS: &[&str] = &["resolve_conflict", "sync_merge"];
+/// Actions that change a skill's library files outside an update: they end
+/// the hold of the skill they name. A library sync ends the holds of the
+/// skills it changed itself ([`end_holds_for`]).
+const HOLD_ENDING_ACTIONS: &[&str] = &["resolve_conflict"];
 
 /// Prefix of the `settings` key holding the hold a skill is in.
 const ACTIVE_HOLD_KEY_PREFIX: &str = "audit_active_hold:";
@@ -110,7 +117,7 @@ pub(crate) fn write(conn: &Connection, ts: i64, draft: &AuditDraft) -> rusqlite:
             draft.skill_name,
             draft.tool,
             draft.success as i32,
-            draft.detail.as_deref().map(backup_health::sanitize),
+            draft.detail.as_deref().map(sanitize_detail),
         ],
     )?;
     // Best effort: a prune that fails leaves the row written.
@@ -145,6 +152,53 @@ pub fn end_hold_as_decided(store: &SkillStore, skill_id: &str, decided: Option<&
     let _ = store.in_write_transaction(|conn| settle(conn, skill_id, &HoldMark::Ends, decided));
 }
 
+/// End the holds of `skill_ids`, as one owner action taken now: what a
+/// library sync does for the skills it changed. Best effort.
+pub fn end_holds_for<'a>(store: &SkillStore, skill_ids: impl IntoIterator<Item = &'a str>) {
+    let _ = store.in_write_transaction(|conn| {
+        for skill_id in skill_ids {
+            end_active_hold(conn, skill_id)?;
+        }
+        Ok(())
+    });
+}
+
+/// Journal the row a git update's `result` deserves as the attempt decided
+/// it, while the repo lock still holds what it decided: before the reason
+/// of a hold over local edits is refined off the lock. The attempt's
+/// [`crate::commands::skills::log_update_outcome`] then logs its final row
+/// in its place. Should the app stop first, the next store to open the
+/// library, or to read its log, writes this one. Best effort.
+pub fn journal_decided(store: &SkillStore, source_label: &str, result: &UpdateSkillResult) {
+    let Some(decided) = result.attempted.decided.clone() else {
+        return;
+    };
+    let Some(draft) = update_entry(source_label, result) else {
+        return;
+    };
+    if let Err(err) = crate::core::audit_log::defer(store, draft.decided_at(Some(decided))) {
+        log::warn!(
+            "cannot journal the decided audit row of {}: {err:#}",
+            result.skill.id
+        );
+    }
+}
+
+/// `detail` as it may be kept: free of URL credentials, of the query and
+/// fragment of any URL, and of the user, query and fragment of git's
+/// scp-like `user@host:path` form, which [`backup_health::sanitize`] keeps
+/// the path of.
+pub(crate) fn sanitize_detail(detail: &str) -> String {
+    static SCP_QUERY: OnceLock<Regex> = OnceLock::new();
+    let scp_query = SCP_QUERY.get_or_init(|| {
+        Regex::new(
+            r#"(?m)((?:^|[\s'"(\[=,])[A-Za-z0-9._~%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?:[^\s?#'"<>]*)[?#][^\s'"<>]*"#,
+        )
+        .unwrap()
+    });
+    backup_health::sanitize(&scp_query.replace_all(detail, "${1}"))
+}
+
 /// End the hold of `skill_id` inside `conn`'s open transaction, as an action
 /// taken now. A skill no attempt ever decided for has no hold to end.
 pub(crate) fn end_active_hold(conn: &Connection, skill_id: &str) -> rusqlite::Result<()> {
@@ -157,21 +211,23 @@ pub(crate) fn end_active_hold(conn: &Connection, skill_id: &str) -> rusqlite::Re
 
 /// Settle what `draft` says about holds, and say whether its row is news.
 fn settle_holds(conn: &Connection, draft: &AuditDraft) -> rusqlite::Result<bool> {
-    let ends_holds = HOLD_ENDING_ACTIONS.contains(&draft.action.as_str());
-    match (&draft.skill_id, ends_holds) {
-        (Some(skill_id), true) => end_active_hold(conn, skill_id).map(|()| true),
-        (None, true) => end_every_hold(conn).map(|()| true),
-        (Some(skill_id), false) => settle(conn, skill_id, &draft.hold, draft.decided_at.as_ref()),
-        (None, false) => Ok(true),
+    let Some(skill_id) = &draft.skill_id else {
+        return Ok(true);
+    };
+    if HOLD_ENDING_ACTIONS.contains(&draft.action.as_str()) {
+        end_active_hold(conn, skill_id)?;
+        return Ok(true);
     }
+    settle(conn, skill_id, &draft.hold, draft.decided_at.as_ref())
 }
 
 /// Apply `mark` to the hold of `skill_id` for an attempt that decided at
 /// `decided` (now, when `None`), and say whether the row it comes with is
-/// news: a hold the skill is in already is not. An attempt that decided
-/// before the epoch that left the skill's hold changes nothing, and its hold
-/// is news only if it was when the attempt decided. The same goes for a
-/// skill no longer in the library.
+/// news: a hold the skill is in already is not, though meeting it again
+/// moves it on to this attempt's epoch. An attempt that decided before the
+/// epoch that left the skill's hold changes nothing, and its hold is news
+/// only if it was when the attempt decided and is not the one the skill is
+/// in. The same goes for a skill no longer in the library.
 fn settle(
     conn: &Connection,
     skill_id: &str,
@@ -189,36 +245,17 @@ fn settle(
         return Ok(news_when_decided);
     }
     let slot = hold_slot(conn, skill_id)?;
-    if identity.is_some() && slot.hold.as_deref() == identity {
-        return Ok(false);
-    }
+    let met_again = identity.is_some() && slot.hold.as_deref() == identity;
     let epoch = match decided {
         Some(decided) => decided.epoch,
         None => issue_epoch(conn, skill_id)?,
     };
     if epoch < slot.epoch {
-        return Ok(news_when_decided);
+        return Ok(news_when_decided && !met_again);
     }
     let hold = identity.map(str::to_string);
     set_hold_slot(conn, skill_id, &HoldSlot { hold, epoch })?;
-    Ok(true)
-}
-
-/// End the hold of every skill an attempt ever decided for.
-fn end_every_hold(conn: &Connection) -> rusqlite::Result<()> {
-    let skill_ids: Vec<String> = {
-        let mut stmt = conn.prepare("SELECT key FROM settings WHERE key GLOB ?1")?;
-        let keys = stmt.query_map(params![format!("{HOLD_EPOCH_KEY_PREFIX}*")], |row| {
-            row.get::<_, String>(0)
-        })?;
-        keys.filter_map(Result::ok)
-            .filter_map(|key| key.strip_prefix(HOLD_EPOCH_KEY_PREFIX).map(str::to_string))
-            .collect()
-    };
-    for skill_id in skill_ids {
-        end_active_hold(conn, &skill_id)?;
-    }
-    Ok(())
+    Ok(!met_again)
 }
 
 fn skill_exists(conn: &Connection, skill_id: &str) -> rusqlite::Result<bool> {

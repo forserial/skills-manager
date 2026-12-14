@@ -18,6 +18,9 @@ pub struct SkillStore {
     /// The directory holding the database, where the library keeps its other
     /// state files.
     state_dir: PathBuf,
+    /// This store's claim on the audit rows its update attempts journal as
+    /// they decide them (sm-2eo.2).
+    pub(super) journal_owner: super::audit_log::JournalOwner,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,11 +137,18 @@ impl SkillStore {
             .unwrap_or_else(|| PathBuf::from(".secret.key"));
         let secret_key = crypto::load_or_create_key(&key_path)?;
 
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             secret_key,
             state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
-        })
+            journal_owner: Default::default(),
+        };
+        // Audit rows journaled but not written, as when the app stopped
+        // after an update decided (sm-2eo.2).
+        if let Err(err) = super::audit_log::flush(&store) {
+            log::warn!("cannot write the journaled audit rows yet: {err:#}");
+        }
+        Ok(store)
     }
 
     /// The directory holding the database: the library's base directory, or a
@@ -1423,13 +1433,11 @@ impl SkillStore {
     }
 
     /// [`Self::log_audit`] for a caller that acts only once the entry is
-    /// written. Pruning stays best effort.
+    /// recorded: written, or, while a transaction is open on the connection,
+    /// journaled to be written when it ends ([`super::audit_log::record`]).
+    /// An error means it is neither; pruning stays best effort.
     pub fn try_log_audit(&self, draft: AuditDraft) -> Result<()> {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        self.in_write_transaction(|conn| super::audit_policy::write(conn, ts, &draft))
+        super::audit_log::record(self, draft)
     }
 
     /// Run `work` as one write, all or nothing (sm-2eo.2). On its own it is
@@ -1461,9 +1469,13 @@ impl SkillStore {
         }
     }
 
-    /// Read the most recent audit entries (newest first). When `limit` is
-    /// `None`, returns everything.
+    /// Read the most recent audit entries (newest first), with every
+    /// journaled one that can be written by now. When `limit` is `None`,
+    /// returns everything.
     pub fn list_audit(&self, limit: Option<i64>) -> Result<Vec<AuditEntry>> {
+        if let Err(err) = super::audit_log::flush(self) {
+            log::warn!("cannot write the journaled audit rows yet: {err:#}");
+        }
         let conn = self.conn.lock().unwrap();
         let sql = if limit.is_some() {
             "SELECT id, ts, action, skill_id, skill_name, tool, success, detail

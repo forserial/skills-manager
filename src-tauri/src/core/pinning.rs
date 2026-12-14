@@ -130,9 +130,10 @@ fn is_git_source(skill: &SkillRecord) -> bool {
 
 /// Pin a git or skills.sh skill at its current revision. Pinning a skill that
 /// is already pinned keeps its revision and time, and replaces the note when
-/// one is given.
+/// one is given. Pinning ends the skill's audit hold ([`end_audit_hold_if_changed`]).
 pub fn pin(store: &SkillStore, skill_id: &str, note: Option<&str>) -> Result<PinState, AppError> {
     let skill = skill_or_not_found(store, skill_id)?;
+    let was_pinned = holds(skill_id);
     if !is_git_source(&skill) {
         return Err(AppError::invalid_input(
             "Only git and skills.sh skills can be pinned: other skills have no upstream revision",
@@ -156,12 +157,15 @@ pub fn pin(store: &SkillStore, skill_id: &str, note: Option<&str>) -> Result<Pin
     };
     fork_files::write(ForkConcern::Pin, skill_id, &state).map_err(AppError::io)?;
     Ok(state)
+        .inspect(|state| end_audit_hold_if_changed(store, skill_id, was_pinned, state))
 }
 
 /// Unpin a skill. Unpinning one that is not pinned is a no-op that still
-/// reports the (unpinned) state.
+/// reports the (unpinned) state. Unpinning ends the skill's audit hold
+/// ([`end_audit_hold_if_changed`]).
 pub fn unpin(store: &SkillStore, skill_id: &str) -> Result<PinState, AppError> {
     skill_or_not_found(store, skill_id)?;
+    let was_pinned = holds(skill_id);
     let state = PinState {
         pinned: false,
         revision: None,
@@ -175,6 +179,25 @@ pub fn unpin(store: &SkillStore, skill_id: &str) -> Result<PinState, AppError> {
     }
     fork_files::write(ForkConcern::Pin, skill_id, &state).map_err(AppError::io)?;
     Ok(state)
+        .inspect(|state| end_audit_hold_if_changed(store, skill_id, was_pinned, state))
+}
+
+/// End the audit log's hold of `skill_id` once [`pin`] or [`unpin`] changed
+/// whether it is pinned, so the next hold after the pin is lifted is news
+/// (sm-2eo.2). Re-pinning a pinned skill to change its note leaves the hold
+/// as one. Both call it in their tail expression, which runs before their
+/// locals are dropped: when they hold the repo lock for their write
+/// (sm-2eo.3), it runs under that lock, so an update that holds the skill
+/// the moment the lock is free comes after the end, and its hold stands.
+fn end_audit_hold_if_changed(
+    store: &SkillStore,
+    skill_id: &str,
+    was_pinned: bool,
+    state: &PinState,
+) {
+    if state.pinned != was_pinned {
+        super::audit_policy::end_hold(store, skill_id);
+    }
 }
 
 // ── upstream commits since the baseline ──

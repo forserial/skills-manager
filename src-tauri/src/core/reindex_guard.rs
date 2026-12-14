@@ -148,6 +148,8 @@ const SAVEPOINT: &str = "sm_reindex";
 ///
 /// The transaction is on the store's one connection, which other threads share;
 /// keep it short (the reindex reads and hashes every skill before it begins).
+/// Audit rows logged meanwhile wait in their journal, outside it, and are
+/// written once it ends, however it ends (sm-2eo.2).
 pub(crate) struct ReindexTransaction<'a> {
     store: &'a SkillStore,
     open: bool,
@@ -170,7 +172,14 @@ impl<'a> ReindexTransaction<'a> {
             .unwrap()
             .execute_batch(&format!("RELEASE {SAVEPOINT}"))?;
         self.open = false;
+        write_waiting_audit_rows(self.store);
         Ok(())
+    }
+}
+
+fn write_waiting_audit_rows(store: &SkillStore) {
+    if let Err(err) = super::audit_log::flush(store) {
+        log::warn!("reindex: cannot write the audit rows logged meanwhile yet: {err:#}");
     }
 }
 
@@ -185,6 +194,8 @@ impl Drop for ReindexTransaction<'_> {
         {
             log::error!("reindex: rolling back its writes failed: {err}");
         }
+        drop(conn);
+        write_waiting_audit_rows(self.store);
     }
 }
 

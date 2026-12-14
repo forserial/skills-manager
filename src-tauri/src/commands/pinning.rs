@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use tauri::State;
 
-use crate::core::audit_policy;
 use crate::core::error::AppError;
 use crate::core::pinning::{self, PinState, UpstreamCommits};
 use crate::core::skill_store::SkillStore;
@@ -39,33 +38,19 @@ pub async fn unpin_skill(
     tauri::async_runtime::spawn_blocking(move || unpin_skill_internal(&store, &skill_id)).await?
 }
 
-/// Pin `skill_id`, for the app and `skills pin`. A hold the audit log had
-/// for it is over: once the pin is lifted, the next hold is news (sm-2eo.2).
+/// Pin `skill_id`, for the app and `skills pin`. Pinning ends the skill's
+/// audit hold itself (`core::pinning`, sm-2eo.2).
 pub fn pin_skill_internal(
     store: &SkillStore,
     skill_id: &str,
     note: Option<&str>,
 ) -> Result<PinState, AppError> {
-    let was_pinned = pinning::holds(skill_id);
-    let state = pinning::pin(store, skill_id, note)?;
-    end_hold_if_pin_changed(store, skill_id, was_pinned);
-    Ok(state)
+    pinning::pin(store, skill_id, note)
 }
 
 /// Unpin `skill_id`, for the app and `skills unpin`; see [`pin_skill_internal`].
 pub fn unpin_skill_internal(store: &SkillStore, skill_id: &str) -> Result<PinState, AppError> {
-    let was_pinned = pinning::holds(skill_id);
-    let state = pinning::unpin(store, skill_id)?;
-    end_hold_if_pin_changed(store, skill_id, was_pinned);
-    Ok(state)
-}
-
-/// Only pinning or unpinning ends a hold: re-pinning a pinned skill to
-/// change its note, or unpinning one that was not pinned, leaves it as one.
-fn end_hold_if_pin_changed(store: &SkillStore, skill_id: &str, was_pinned: bool) {
-    if pinning::holds(skill_id) != was_pinned {
-        audit_policy::end_hold(store, skill_id);
-    }
+    pinning::unpin(store, skill_id)
 }
 
 /// Upstream commits since the skill's baseline that touch its directory.

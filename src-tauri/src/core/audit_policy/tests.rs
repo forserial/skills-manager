@@ -2,10 +2,13 @@
 //! caller uses: the app's update and batch commands and `skills update`.
 
 use super::*;
+use crate::commands::git_backup::{record_pull, LibraryContents};
 use crate::commands::skills::{self as cmd, AttemptedSource, PendingRemoval};
 use crate::core::audit_log::AuditEntry;
 use crate::core::baseline::{OverwriteReason, PendingOverwrite};
 use crate::core::error::AppError;
+use crate::core::merge::apply::UpdatedSkill;
+use crate::core::merge::MergeSummary;
 use crate::core::skill_store::{SkillRecord, SkillStore};
 use crate::core::skill_update_merge::{ConflictKind, MergeConflict, MergeReport};
 use crate::core::{central_repo, installer, pinning};
@@ -725,24 +728,96 @@ fn a_resolved_library_conflict_ends_the_hold_of_its_skill_only() {
     assert_eq!((written("a"), written("b")), (2, 1), "{rows:?}");
 }
 
+/// What a pull reports that took `updated` from the remote, as the object
+/// merge does.
+fn pulled(updated: &[&str]) -> MergeSummary {
+    MergeSummary {
+        engine: "object".to_string(),
+        updated: updated
+            .iter()
+            .map(|id| UpdatedSkill {
+                skill_id: id.to_string(),
+                path: id.to_string(),
+                from_device: "laptop".to_string(),
+            })
+            .collect(),
+        ..MergeSummary::default()
+    }
+}
+
+/// How many of `rows` are about `id`.
+fn rows_of(rows: &[AuditEntry], id: &str) -> usize {
+    rows.iter()
+        .filter(|row| row.skill_id.as_deref() == Some(id))
+        .count()
+}
+
 #[test]
-fn a_library_sync_ends_the_hold_of_every_skill() {
+fn a_library_sync_that_changed_no_skill_leaves_every_hold_as_one() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    let before = LibraryContents::of(&lib.store);
+    record_pull(&lib.store, &pulled(&[]), &before);
+    hold_over_one_edit(&lib.store, "a");
+
+    assert_eq!(update_rows(&lib.store).len(), 1);
+    assert_eq!(count_rows(&lib.store, "sync_merge"), 1);
+}
+
+#[test]
+fn a_library_sync_ends_the_holds_of_the_skills_it_changed_only() {
     let lib = library();
     add_git_skill(&lib.store, "a");
     add_git_skill(&lib.store, "b");
     hold_over_one_edit(&lib.store, "a");
     hold_over_one_edit(&lib.store, "b");
 
-    lib.store.log_audit(
-        AuditDraft::new("sync_merge")
-            .detail("engine=object updated=2 kept_local=0 conflicts=0 pending=0")
-            .ok(),
-    );
+    let before = LibraryContents::of(&lib.store);
+    record_pull(&lib.store, &pulled(&["b"]), &before);
     hold_over_one_edit(&lib.store, "a");
     hold_over_one_edit(&lib.store, "b");
 
     let rows = update_rows(&lib.store);
-    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(
+        (rows_of(&rows, "a"), rows_of(&rows, "b")),
+        (1, 2),
+        "{rows:?}"
+    );
+}
+
+/// A line-level merge names no skills; the reindex after it shows which
+/// ones it changed.
+#[test]
+fn a_line_level_sync_ends_the_hold_of_a_skill_whose_files_it_changed() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    add_git_skill(&lib.store, "b");
+    hold_over_one_edit(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "b");
+
+    let before = LibraryContents::of(&lib.store);
+    lib.store
+        .upsert_skill(&SkillRecord {
+            content_hash: Some("pulled".to_string()),
+            ..git_record("b")
+        })
+        .unwrap();
+    let line_level = MergeSummary {
+        engine: "system".to_string(),
+        ..MergeSummary::default()
+    };
+    record_pull(&lib.store, &line_level, &before);
+    hold_over_one_edit(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "b");
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(
+        (rows_of(&rows, "a"), rows_of(&rows, "b")),
+        (1, 2),
+        "{rows:?}"
+    );
 }
 
 const SECRET_URL: &str = "https://user:super-secret-token@example.com/repo.git?token=query-secret";
@@ -961,4 +1036,283 @@ fn an_unchanged_attempt_decided_before_a_newer_hold_does_not_end_it() {
 
     let rows = update_rows(&lib.store);
     assert_eq!(rows.len(), 1, "{rows:?}");
+}
+
+// ── round 3 review (sm-2eo.2) ──
+
+/// The epoch that left the hold `id` is in.
+fn hold_epoch(lib: &Library, id: &str) -> u64 {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    hold_slot(&conn, id).unwrap().epoch
+}
+
+#[test]
+fn a_hold_met_again_outranks_a_failure_decided_before_it() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_decided_now(&lib.store, "a");
+
+    // An attempt decides; another meets the same hold again before it fails.
+    let older = decide(&lib.store, "a");
+    let again = decide(&lib.store, "a");
+    hold_decided_at(&lib.store, "a", &["notes.md"], again.clone());
+    assert_eq!(hold_epoch(&lib, "a"), again.unwrap().epoch);
+    let failed = AppError::invalid_input("the network went away");
+    cmd::log_update_outcome(&lib.store, "a", "git", Err(&failed), older.as_ref());
+    assert!(held(&lib, "a").is_some());
+    hold_decided_now(&lib.store, "a");
+
+    let rows = update_rows(&lib.store);
+    let holds = rows.iter().filter(|row| row.success).count();
+    assert_eq!((rows.len(), holds), (2, 1), "{rows:?}");
+}
+
+#[test]
+fn a_hold_met_again_outranks_an_unchanged_attempt_decided_before_it() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_decided_now(&lib.store, "a");
+
+    let older = decide(&lib.store, "a");
+    hold_decided_now(&lib.store, "a");
+    let mut nothing = unchanged(&lib.store, "a");
+    nothing.attempted.decided = older;
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&nothing), None);
+    hold_decided_now(&lib.store, "a");
+
+    assert_eq!(update_rows(&lib.store).len(), 1);
+}
+
+/// Where rows wait that cannot be written yet.
+fn journal_file(lib: &Library) -> PathBuf {
+    lib.db_path.with_file_name("pending-audit-events.json")
+}
+
+/// The reindex keeps a savepoint open on the store's one connection, which
+/// other threads share; a row logged meanwhile is no part of it.
+#[test]
+fn an_audit_row_logged_while_a_reindex_transaction_rolls_back_is_kept() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+
+    let reindex = crate::core::reindex_guard::ReindexTransaction::begin(&lib.store).unwrap();
+    let logged = lib
+        .store
+        .try_log_audit(AuditDraft::new("deploy").skill("a", "a").ok());
+    assert_eq!(count_rows(&lib.store, "deploy"), 0);
+    assert!(journal_file(&lib).exists());
+    drop(reindex);
+
+    assert!(logged.is_ok(), "{logged:?}");
+    assert_eq!(count_rows(&lib.store, "deploy"), 1);
+    assert!(!journal_file(&lib).exists());
+}
+
+#[test]
+fn a_row_waiting_in_the_journal_is_free_of_credentials() {
+    let lib = library();
+
+    let reindex = crate::core::reindex_guard::ReindexTransaction::begin(&lib.store).unwrap();
+    lib.store.log_audit(
+        AuditDraft::new("backup").fail(format!("fatal: unable to access '{SECRET_URL}/': 403")),
+    );
+    let journaled = fs::read_to_string(journal_file(&lib)).unwrap();
+    reindex.commit().unwrap();
+
+    assert!(!journaled.contains("super-secret-token"), "{journaled}");
+    assert!(!journaled.contains("query-secret"), "{journaled}");
+    assert_eq!(count_rows(&lib.store, "backup"), 1);
+}
+
+/// The app committed the row of `stopped`, with its mark, and stopped before
+/// taking the entry out of the journal. A flush that stops at an entry it
+/// cannot write leaves that mark in place, so the row is not written twice.
+#[test]
+fn a_row_committed_before_the_app_stopped_is_written_once() {
+    let lib = library();
+    let conn = Connection::open(&lib.db_path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO audit_log (ts, action, success) VALUES (1, 'stopped', 1);
+         INSERT INTO settings (key, value) VALUES ('audit_event_written:stopped', '1');
+         CREATE TRIGGER refuse_blocked BEFORE INSERT ON audit_log
+         WHEN NEW.action = 'blocked' BEGIN SELECT RAISE(ABORT, 'not now'); END;",
+    )
+    .unwrap();
+    let entry =
+        |id: &str, ts: i64| serde_json::json!({ "id": id, "ts": ts, "draft": { "action": id } });
+    let journal = serde_json::json!({
+        "entries": [entry("first", 2), entry("blocked", 3), entry("stopped", 1)],
+    });
+    fs::write(journal_file(&lib), journal.to_string()).unwrap();
+
+    assert_eq!(count_rows(&lib.store, "first"), 1);
+    conn.execute_batch("DROP TRIGGER refuse_blocked;").unwrap();
+
+    assert_eq!(count_rows(&lib.store, "blocked"), 1);
+    assert_eq!(count_rows(&lib.store, "stopped"), 1);
+    assert!(!journal_file(&lib).exists());
+}
+
+/// What an attempt that holds `id` over one local edit decided under the
+/// repo lock, before it refines the reason off it.
+fn decided_hold(store: &SkillStore, id: &str, reason: OverwriteReason) -> UpdateSkillResult {
+    let mut held = held_over_local_edits(store, id, &["notes.md"]);
+    held.overwrite_reason = Some(reason);
+    held.attempted.decided = decide(store, id);
+    held
+}
+
+#[test]
+fn an_update_decided_before_the_app_stopped_logs_its_row_when_the_library_next_opens() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    {
+        let app = SkillStore::new(&lib.db_path).unwrap();
+        let held = decided_hold(&app, "a", OverwriteReason::LocalChanges);
+        journal_decided(&app, "git", &held);
+        // While the app may still log the attempt, nobody else writes its row.
+        assert!(update_rows(&lib.store).is_empty());
+        // The app stops here, before it logs the attempt's outcome.
+    }
+
+    let reopened = SkillStore::new(&lib.db_path).unwrap();
+    assert_eq!(
+        details(&update_rows(&reopened)),
+        ["git; held_overwrites — would replace 1 locally edited file(s) (local_changes); remote 111111111111"]
+    );
+    drop(reopened);
+    // Written once, and the hold it logged is the skill's.
+    let again = SkillStore::new(&lib.db_path).unwrap();
+    hold_over_one_edit(&again, "a");
+    assert_eq!(update_rows(&again).len(), 1);
+    assert!(!journal_file(&lib).exists());
+}
+
+#[test]
+fn an_update_logs_its_decided_row_once_with_the_reason_refined_off_the_lock() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let mut held = decided_hold(&lib.store, "a", OverwriteReason::BaselineNotBackfilled);
+    journal_decided(&lib.store, "git", &held);
+
+    // The log is written and read meanwhile, here and by another process.
+    lib.store.log_audit(AuditDraft::new("deploy").ok());
+    let other = SkillStore::new(&lib.db_path).unwrap();
+    assert!(update_rows(&other).is_empty());
+    // Off the lock, the attempt finds the baseline's revision gone upstream.
+    held.overwrite_reason = Some(OverwriteReason::BaselineUnrecoverable);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held), None);
+
+    let rows = update_rows(&other);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        details(&rows)[0].contains("(baseline_unrecoverable)"),
+        "{rows:?}"
+    );
+    drop(other);
+    assert_eq!(
+        update_rows(&SkillStore::new(&lib.db_path).unwrap()).len(),
+        1
+    );
+    assert!(!journal_file(&lib).exists());
+}
+
+/// The database refuses rows of `action` until the trigger is dropped.
+fn refuse_rows(lib: &Library, action: &str) -> Connection {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER refuse_rows BEFORE INSERT ON audit_log
+         WHEN NEW.action = '{action}' BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+    ))
+    .unwrap();
+    conn
+}
+
+/// A caller that acts only once its row is recorded, as the startup
+/// conversion does, is told when the row cannot be written, and the row is
+/// not written later behind its back.
+#[test]
+fn a_row_the_database_refuses_is_reported_and_not_written_later() {
+    let lib = library();
+
+    let refusing = refuse_rows(&lib, "deploy");
+    let logged = lib.store.try_log_audit(AuditDraft::new("deploy").ok());
+    refusing.execute_batch("DROP TRIGGER refuse_rows;").unwrap();
+
+    assert!(logged.is_err());
+    assert_eq!(count_rows(&lib.store, "deploy"), 0);
+    assert!(!journal_file(&lib).exists());
+}
+
+/// An update whose final row cannot be written keeps the row it decided
+/// under the repo lock, written once the app that decided it is closed.
+#[test]
+fn an_update_whose_final_row_is_refused_keeps_the_row_it_decided() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    {
+        let app = SkillStore::new(&lib.db_path).unwrap();
+        let held = decided_hold(&app, "a", OverwriteReason::LocalChanges);
+        journal_decided(&app, "git", &held);
+        let refusing = refuse_rows(&lib, "update");
+        cmd::log_update_outcome(&app, "a", "git", Ok(&held), None);
+        refusing.execute_batch("DROP TRIGGER refuse_rows;").unwrap();
+        assert!(update_rows(&lib.store).is_empty());
+    }
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(details(&rows)[0].contains("(local_changes)"), "{rows:?}");
+    assert!(!journal_file(&lib).exists());
+}
+
+/// Pinning and unpinning end the hold themselves, before they return, so
+/// nothing their callers do afterwards can end a hold an update takes once
+/// the pin is lifted.
+#[test]
+fn pinning_and_unpinning_end_the_hold_before_they_return() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    pinning::pin(&lib.store, "a", None).unwrap();
+    assert_eq!(held(&lib, "a"), None);
+    pinning::unpin(&lib.store, "a").unwrap();
+    // An update holds the skill as soon as it is unpinned; the hold stands.
+    hold_over_one_edit(&lib.store, "a");
+    assert!(held(&lib, "a").is_some());
+    hold_over_one_edit(&lib.store, "a");
+
+    assert_eq!(update_rows(&lib.store).len(), 2);
+}
+
+#[test]
+fn an_scp_like_source_keeps_its_query_and_fragment_out_of_the_log() {
+    let lib = library();
+    lib.store.log_audit(AuditDraft::new("backup").fail(
+        "push to git@github.com:owner/repo.git?token=relative-secret failed; \
+         so did git@host.example:/srv/repo.git?token=absolute-secret and \
+         git@host.example:/srv/repo.git#fragment-secret",
+    ));
+
+    let detail = lib.store.list_audit(None).unwrap()[0]
+        .detail
+        .clone()
+        .unwrap();
+    for kept_out in [
+        "relative-secret",
+        "absolute-secret",
+        "fragment-secret",
+        "git@",
+    ] {
+        assert!(!detail.contains(kept_out), "{detail}");
+    }
+    assert!(
+        detail.contains("github.com:owner/repo.git failed"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("host.example:/srv/repo.git and"),
+        "{detail}"
+    );
 }
