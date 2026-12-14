@@ -769,6 +769,22 @@ fn skills_root_reports_that_librarys_skills_holds_rounds_and_contacts() {
     }
 }
 
+/// Opening a checkout's library is no app start: the old `~/.agent-skills`
+/// folder is only ever moved into the app's own library, by the app.
+#[test]
+fn skills_root_leaves_a_legacy_agent_skills_folder_alone() {
+    let lib = library();
+    let legacy = lib.tmp.path().join("home").join(".agent-skills");
+    write(&legacy, "foo/SKILL.md", "---\nname: foo\n---\n");
+
+    // What `skills-manager-cli --skills-root <root> health` opens.
+    let root = lib.tmp.path().join("checkout");
+    app_state::initialize_external_cli_store(&root).unwrap();
+
+    assert!(legacy.join("foo").join("SKILL.md").is_file());
+    assert!(!central_repo::base_dir().join("foo").exists());
+}
+
 // ── the last successful contact ──
 
 /// `payload` as a git pkt-line.

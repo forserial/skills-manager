@@ -100,17 +100,19 @@ fn default_base_dir() -> PathBuf {
 /// stay where another program can find them without being told — the CLI
 /// bridge an agent runs, above all. Those use this rather than [`base_dir`].
 pub fn home_base_dir() -> PathBuf {
-    if let Some(path) = HOME_DIR_OVERRIDE
+    home_dir()
+        .expect("Cannot determine home directory")
+        .join(".skills-manager")
+}
+
+/// The user's home folder, or the folder a test stands in for it.
+fn home_dir() -> Option<PathBuf> {
+    HOME_DIR_OVERRIDE
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap()
         .clone()
-    {
-        return path.join(".skills-manager");
-    }
-    dirs::home_dir()
-        .expect("Cannot determine home directory")
-        .join(".skills-manager")
+        .or_else(dirs::home_dir)
 }
 
 #[cfg(test)]
@@ -1094,8 +1096,11 @@ pub fn ensure_central_repo(allow_migration: bool) -> Result<()> {
     // Legacy `.agent-skills` migration must run before create_dir_all below:
     // it renames entries into `current_base` and skips ones that already
     // exist, so pre-created empty dirs would silently swallow it (the old
-    // ordering made this branch dead code).
-    let legacy_path = dirs::home_dir().map(|home| home.join(".agent-skills"));
+    // ordering made this branch dead code). Only the app's own start moves
+    // it, into the app's own library, never into a `--skills-root` checkout.
+    let legacy_path = home_dir()
+        .map(|home| home.join(".agent-skills"))
+        .filter(|_| allow_migration && !override_active);
     if let Some(old_path) = legacy_path {
         if old_path.exists() && !current_base.join("skills").exists() {
             log::info!("Migrating from old path {:?}", old_path);
