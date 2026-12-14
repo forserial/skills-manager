@@ -733,8 +733,14 @@ fn never_merge_probe() {
     assert_eq!(snapshot(&dest), before);
     repo.store.replace_pending_conflicts(&[]).unwrap();
 
-    // The auto-updater and batch update skip the locally changed skill.
+    // The auto-updater and batch update skip the locally changed skill. The
+    // named update's hold at v2 is remembered, so the next round skips it
+    // without trying (sm-2eo.7); once the remote moves on, a round tries,
+    // and holds it rather than merge.
     repo.store.set_setting("auto_update_apply", "on").unwrap();
+    let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.updated, round.held_back, round.skipped_held), (0, 0, 1));
+    up.commit(&[("notes.md", b"v3\n")], &[]);
     let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
     assert_eq!((round.updated, round.held_back), (0, 1));
     assert_eq!(snapshot(&dest), before);

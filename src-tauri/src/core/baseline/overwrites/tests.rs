@@ -550,7 +550,8 @@ fn unattended_probe() {
     assert_eq!(row.source_revision.as_deref(), Some(rev2.as_str()));
 
     // A pending library sync conflict holds even an unedited skill, as suspect,
-    // for a manual update and for the auto-updater.
+    // for the auto-updater and for a manual update. The round goes first: a
+    // round after a named update's hold skips the skill (sm-2eo.7).
     let rev3 = commit(&up, "SKILL.md", "---\nname: demo\n---\nv3\n", "v3");
     repo.store
         .replace_pending_conflicts(&[PendingConflictRow {
@@ -561,12 +562,12 @@ fn unattended_probe() {
         }])
         .unwrap();
     let before_plain = snapshot(&plain_dest);
-    let suspect = cmd::update_git_skill_internal(&repo.store, &plain, None, None, None).unwrap();
-    assert_eq!(suspect.overwrite_reason, Some(OverwriteReason::BaselineSuspect));
-    assert!(suspect.pending_overwrites.iter().any(|o| o.path == "SKILL.md"));
     let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
     assert_eq!(round.updated, 0);
     assert_eq!(round.held_back, 2);
+    let suspect = cmd::update_git_skill_internal(&repo.store, &plain, None, None, None).unwrap();
+    assert_eq!(suspect.overwrite_reason, Some(OverwriteReason::BaselineSuspect));
+    assert!(suspect.pending_overwrites.iter().any(|o| o.path == "SKILL.md"));
     assert_eq!(snapshot(&plain_dest), before_plain);
     repo.store.replace_pending_conflicts(&[]).unwrap();
 
