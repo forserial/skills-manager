@@ -805,11 +805,13 @@ app's Health page shows the same report.
   record and contacts nothing, so it is cheap to run at any time.
 - **`--check`** first checks every skill that has a source and is not already
   in a source state, pinned skills included, as `skills check --all --force`
-  does: each Git or skills.sh repository is read once for all its skills, and
-  each local or imported skill is compared with its source folder. Then it
-  fetches from the backup remote's fetch address. Skills in `source_gone` or
-  `source_unreachable` are left for a named `skills update`, and watched
-  upstreams are not read. A check records what it finds on each skill and
+  does. A Git or skills.sh repository is read once per branch for all the
+  skills installed from that branch, so skills of one repository on two
+  branches make two reads. Each local or imported skill is compared with its
+  source folder. Then, when a backup remote is set up, it fetches from that
+  remote's fetch address. Skills in `source_gone` or `source_unreachable` are
+  left for a named `skills update`, and watched upstreams are not read. A
+  check records what it finds on each skill and
   each contact. It changes no skill files, pins or local edits, and pushes
   nothing. It needs the network and can take a while.
 - **`--skills-root <path>`** reports on that library. Its skills, holds,
@@ -895,7 +897,9 @@ out.
 - **Holds.** A held skill's `hold` has the `remote_revision` it was held at,
   when known, and `held_at`. Rounds skip it (`skipped_held`) until the remote
   moves past that revision, whether an automatic round (`automatic: true`) or
-  a named update (`automatic: false`) held it.
+  a named update (`automatic: false`) held it. A named update held over a
+  merge conflict is skipped the same way until the merge is applied or
+  aborted.
 - **Actions** map to commands. `retry` is `skills update <skill>`, which
   imports a local or imported skill again from its source folder.
   `point_at_another_source` is `skills set-source <skill> --git-url ...`; use
@@ -930,9 +934,11 @@ out.
   `role: "fetch"`. `last_successful_contact` is kept from any successful
   read or push, or a push's credential check that got in, whether the app,
   the CLI or an automatic round made it; its `credential_source` is that same
-  contact's. Push failures appear on a push row only when exactly one
-  address pushes; the `backup` object always has them. `retry_after` is set
-  while automatic rounds back off the repository.
+  contact's. The backup's rows carry no push failures
+  (`consecutive_failures: 0`, `last_failure_at: null`): the push history is
+  the branch's, not one address's, so only the `backup` object has it. On a
+  source row they count the repository's failed reads, and `retry_after` is
+  set while automatic rounds back off it.
 - **Rounds.** `interval_secs` is `null` when automatic updates are off.
   `last_round.counts` are the counts the last finished round recorded.
 - URLs and errors in the report never carry credentials.
@@ -1001,7 +1007,7 @@ Report each skill's `outcome`, including on exit `3`. Leave pins in place unless
 
 1. Run `"$SM" --json health`. On exit `0`, tell the user nothing needs them.
 2. On exit `3`, report each group from `updates.groups`: its cause, its repository, its error (once) and its skills. Offer the group's `actions`. Report `updates.unrecorded_checks` when there are any, and the backup when `backup.needs_owner` is true.
-3. Run `health --check` only when the user wants fresh answers from the remotes. Tell them first that it contacts every skill source and the backup remote.
+3. Run `health --check` only when the user wants fresh answers from the remotes. Tell them first that it contacts the source of each skill not already in `source_gone` or `source_unreachable` (one read per repository and branch, watched upstreams left out) and the backup remote, if one is set up.
 
 ## Pitfalls
 
