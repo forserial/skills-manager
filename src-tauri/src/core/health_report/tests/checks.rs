@@ -40,6 +40,28 @@ fn skills_from_one_repository_share_one_read_of_it() {
     assert_eq!(connections.load(Ordering::SeqCst), one_skill);
 }
 
+/// What one read of a repository found about its unchanged subtrees is kept
+/// once for all its skills, not once per skill: a check of a monorepo's N
+/// skills holds N pairs, not N².
+#[test]
+fn skills_from_one_repository_share_what_its_read_found() {
+    let lib = library();
+    let store = &lib.store;
+    let (url, _) = counting_advertising_host();
+    let skills: Vec<SkillRecord> = ["a", "b", "c"]
+        .into_iter()
+        .map(|id| git_skill(id, &url))
+        .collect();
+    for skill in &skills {
+        add(store, skill.clone());
+    }
+
+    let prefetched = cmd::prefetch_skill_remotes(store, &skills, true, None);
+    assert_eq!(prefetched.len(), 3);
+    assert!(prefetched["a"].shares_unchanged_with(&prefetched["b"]));
+    assert!(prefetched["a"].shares_unchanged_with(&prefetched["c"]));
+}
+
 /// A check whose outcome the database refused to keep is no all-clear: the
 /// record still says what an older check found.
 #[test]

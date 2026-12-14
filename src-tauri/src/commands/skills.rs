@@ -1799,6 +1799,11 @@ impl PrefetchedRemote {
     pub(crate) fn is_for(&self, skill: &SkillRecord) -> bool {
         git_source_from_skill(skill).is_ok_and(|source| self.key.matches(&source))
     }
+
+    #[cfg(test)]
+    pub(crate) fn shares_unchanged_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.unchanged, &other.unchanged)
+    }
 }
 
 /// The directory a subpath skill was installed from, as `(revision, subpath)`.
