@@ -34,6 +34,7 @@ pub mod health_report; // sm-2eo.7
 pub mod install_cancel;
 pub mod installer;
 pub(crate) mod local_only_files; // sm-tw2
+pub mod local_only; // sm-2eo.7
 pub mod log_sanitize;
 pub mod merge;
 pub mod migrations;

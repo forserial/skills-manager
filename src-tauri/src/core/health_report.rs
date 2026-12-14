@@ -33,6 +33,7 @@ use serde::Serialize;
 use super::auto_round_state::{self, AutoHold, RepositoryReachability};
 use super::backup_identity::CredentialSource;
 use super::error::AppError;
+use super::local_only::LocalOnly;
 use super::remote_contacts;
 pub use super::remote_contacts::ContactScope;
 use super::repo_lock::RepoLock;
@@ -309,8 +310,10 @@ pub struct LastRound {
     pub counts: RoundCounts,
 }
 
-/// The report from what is on record. No network.
+/// The report from what is on record. No network: not even for an object a
+/// partial clone would fetch on demand.
 pub fn build(store: &SkillStore) -> Result<HealthReport, AppError> {
+    let _local_only = LocalOnly::begin();
     build_report(store, false)
 }
 

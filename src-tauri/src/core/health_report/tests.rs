@@ -29,6 +29,8 @@ use tempfile::{tempdir, TempDir};
 #[path = "../../cli/health.rs"]
 mod health_cli;
 
+mod offline;
+
 const REVISION: &str = "1111111111111111111111111111111111111111";
 const OTHER_REVISION: &str = "2222222222222222222222222222222222222222";
 const TEAM_URL: &str = "https://git.test/team/skills.git";

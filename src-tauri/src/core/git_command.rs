@@ -12,6 +12,7 @@ pub(super) fn git_command() -> Command {
     if std::env::var_os("APPDIR").is_some() {
         cmd.env_remove("LD_LIBRARY_PATH");
     }
+    super::local_only::apply(&mut cmd); // sm-2eo.7
     cmd
 }
 
