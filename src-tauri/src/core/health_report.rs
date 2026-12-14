@@ -592,10 +592,19 @@ fn suggested_sources(skill: &SkillRecord) -> Vec<SuggestedSource> {
         .map(|watch| SuggestedSource {
             git_url: addresses_shown(&watch.git_url),
             watch_id: watch.id,
-            subpath: watch.subpath,
-            branch: watch.branch,
+            subpath: location_shown(watch.subpath),
+            branch: location_shown(watch.branch),
         })
         .collect()
+}
+
+/// A watch's branch or subpath as it may be shown. An older version took
+/// both from a tree link together with its query and fragment, which can
+/// carry a token: neither is any part of the location.
+fn location_shown(part: Option<String>) -> Option<String> {
+    let part = part?;
+    let location = part.split(['?', '#']).next().unwrap_or_default();
+    Some(addresses_shown(location)).filter(|shown| !shown.is_empty())
 }
 
 /// The skills that need the owner, one group per cause, repository and

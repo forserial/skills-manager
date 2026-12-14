@@ -1332,12 +1332,9 @@ fn without_credentials(err: anyhow::Error) -> anyhow::Error {
 /// `text` with every remote address in it cut down to what may be kept and
 /// shown: no credentials, user, query or fragment. Errors are cut down so
 /// ([`without_credentials`]), and so is the name automatic rounds show a
-/// repository by. Scp-like addresses are cut down both before and after
-/// `backup_health::sanitize`, so that its own rewrites running first cannot
-/// keep one from being recognized.
+/// repository by.
 pub(crate) fn addresses_shown(text: &str) -> String {
-    let sanitized = backup_health::sanitize(&scp_addresses_shown(text));
-    scp_addresses_shown(&sanitized).into_owned()
+    backup_health::sanitize(text)
 }
 
 /// `text` with every scp-like address in it, `[user@]host:path`, cut down to
@@ -1351,7 +1348,7 @@ pub(crate) fn addresses_shown(text: &str) -> String {
 /// relative or absolute, starts with none of `/`, `:` and `\`, so neither a
 /// URL's `scheme://`, a Rust path (`core::fetch`) nor a Windows path is an
 /// address.
-fn scp_addresses_shown(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn scp_addresses_shown(text: &str) -> std::borrow::Cow<'_, str> {
     static SCP_ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     SCP_ADDRESS
         .get_or_init(|| {
@@ -1681,9 +1678,13 @@ fn parse_github_tree_url(url: &str) -> Option<(String, String, Option<String>)> 
 
 /// Match a GitHub `…/tree/<path>` URL and return `(clone_url, path_after_tree)`.
 /// The path is left unsplit so callers can disambiguate branch-vs-subpath with
-/// knowledge of the actual remote branches.
+/// knowledge of the actual remote branches. A query or fragment is no part of
+/// it: either can carry a token (sm-2eo.7).
 fn parse_github_tree_url_path(url: &str) -> Option<(String, String)> {
-    let re = regex::Regex::new(r"^(https://github\.com/[^/]+/[^/]+?)(?:\.git)?/tree/(.+)$").ok()?;
+    let re = regex::Regex::new(
+        r"^(https://github\.com/[^/]+/[^/]+?)(?:\.git)?/tree/([^?#]+)(?:[?#].*)?$",
+    )
+    .ok()?;
     let caps = re.captures(url)?;
     let clone_url = format!("{}.git", caps.get(1)?.as_str());
     let path = caps.get(2)?.as_str().to_string();

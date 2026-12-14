@@ -3,6 +3,7 @@ use super::{
     auto_backup::SETTING_LAST_ERROR,
     central_repo,
     git_backup::{self, GitBackupStatus},
+    git_fetcher::scp_addresses_shown,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -26,7 +27,17 @@ const SETTING: &str = "backup_push_health";
 /// fragment, any of which can carry a secret or an account name (sm-2eo.6).
 /// The value of an `Authorization` header, or of a `Bearer` or `Basic`
 /// credential a host or helper repeats, goes too.
+///
+/// Git's scp-like addresses, at an IPv6 host too, are cut down both before
+/// and after the URLs, so that a rewrite of a URL cannot keep one from being
+/// recognized.
 pub fn sanitize(text: &str) -> String {
+    let text = scp_addresses_shown(text);
+    let text = urls_shown(&text);
+    scp_addresses_shown(&text).into_owned()
+}
+
+fn urls_shown(text: &str) -> String {
     static USERINFO: OnceLock<Regex> = OnceLock::new();
     static QUERY: OnceLock<Regex> = OnceLock::new();
     static SCP_USER: OnceLock<Regex> = OnceLock::new();

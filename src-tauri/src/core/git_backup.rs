@@ -183,7 +183,10 @@ pub(crate) fn fetch_remote_reporting(skills_dir: &Path) -> Result<Option<anyhow:
         return match git2_engine::fetch(skills_dir, Some(&branch), &url) {
             Ok(()) => backup_health::after_fetch(skills_dir, &branch).map(|()| None),
             Err(e) => {
-                log::warn!("git fetch (git2, best-effort): {e:#}");
+                log::warn!(
+                    "git fetch (git2, best-effort): {}",
+                    backup_health::sanitize(&format!("{e:#}"))
+                );
                 Ok(Some(e))
             }
         };

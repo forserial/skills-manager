@@ -95,3 +95,106 @@ fn marked_addresses_in_watches_errors_and_the_backup_never_reach_the_report() {
     assert_no_marker(&json.to_string());
     assert_no_marker(&plain(store));
 }
+
+/// A GitHub tree link with a token in its query and fragment.
+const TREE_MARKED: &str =
+    "https://github.com/org/repo/tree/main/skills/foo?tok=tree_marker#frag_marker";
+
+fn assert_no_tree_marker(shown: &str) {
+    for marker in ["tree_marker", "frag_marker", "branch_marker", "sub_marker"] {
+        assert!(!shown.contains(marker), "{marker} in {shown}");
+    }
+}
+
+/// A watch saved from a tree link keeps no part of its query or fragment in
+/// its branch or subpath, and one an older version saved with them shows
+/// neither.
+#[test]
+fn a_tree_link_query_reaches_no_suggestion_field() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let store = &lib.store;
+    gone_with_a_marked_watch(store, "gone");
+    watched_upstreams::add(
+        store,
+        "gone",
+        NewWatch {
+            git_url: TREE_MARKED.to_string(),
+            revision: Some(REVISION.to_string()),
+            ..NewWatch::default()
+        },
+        None,
+    )
+    .unwrap();
+    let saved = watched_upstreams::list("gone").unwrap();
+    let from_the_link = saved
+        .iter()
+        .find(|watch| watch.git_url.contains("github.com"))
+        .unwrap();
+    assert_eq!(from_the_link.git_url, "https://github.com/org/repo.git");
+    assert_eq!(from_the_link.branch.as_deref(), Some("main"));
+    assert_eq!(from_the_link.subpath.as_deref(), Some("skills/foo"));
+
+    // What an older version saved from such a link.
+    watched_upstreams::add(
+        store,
+        "gone",
+        NewWatch {
+            git_url: "https://host.test/org/older.git".to_string(),
+            branch: Some("main?tok=branch_marker".to_string()),
+            subpath: Some("skills/foo?tok=sub_marker#frag_marker".to_string()),
+            revision: Some(REVISION.to_string()),
+            ..NewWatch::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    let (report, json, _) = health(store, false);
+    let suggestions: Vec<&SuggestedSource> = report
+        .updates
+        .groups
+        .iter()
+        .flat_map(|group| &group.skills)
+        .flat_map(|skill| &skill.suggested_sources)
+        .collect();
+    assert_eq!(suggestions.len(), 3);
+    let older = suggestions
+        .iter()
+        .find(|suggestion| suggestion.git_url.contains("older"))
+        .unwrap();
+    assert_eq!(older.branch.as_deref(), Some("main"));
+    assert_eq!(older.subpath.as_deref(), Some("skills/foo"));
+    for suggestion in suggestions {
+        assert_no_tree_marker(&format!("{suggestion:?}"));
+    }
+    assert_no_tree_marker(&json.to_string());
+    assert_no_tree_marker(&plain(store));
+}
+
+/// The backup's push history and the remote contacts keep addresses only as
+/// they may be shown, scp-like ones at an IPv6 host with a query included.
+#[test]
+fn marked_addresses_are_never_kept_in_the_settings() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let store = &lib.store;
+    let dir = central_repo::skills_dir();
+    git_backup::init_repo_unlocked(&dir, "Test Device").unwrap();
+    git(&dir, &["remote", "add", "origin", SCP_MARKED]);
+    let _ = backup_health::record_push(
+        &dir,
+        Err(anyhow::anyhow!(
+            "push to {HTTPS_MARKED} failed; {SCP_MARKED} refused"
+        )),
+    );
+    let observer = crate::core::backup_identity::CredentialObserver::default();
+    crate::core::backup_identity::note_source_contact(SCP_MARKED, &observer, true);
+    crate::core::backup_identity::note_source_contact(HTTPS_MARKED, &observer, false);
+
+    for key in ["backup_push_health", "backup_remote_contacts"] {
+        let kept = store.get_setting(key).unwrap().expect(key);
+        assert!(kept.contains("fe80::1"), "{key} keeps no address: {kept}");
+        assert_no_marker(&kept);
+    }
+}
