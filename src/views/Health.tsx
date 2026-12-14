@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, Stethoscope } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
@@ -19,15 +19,30 @@ export function Health() {
   const [report, setReport] = useState<HealthReport | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const latestFetch = useRef(0);
 
-  const load = useCallback(async () => {
+  // Show what `fetchReport` answers, or `onFailure` its error, unless a later
+  // load or check started meanwhile: an older answer never replaces a newer.
+  const showLatest = useCallback(async (
+    fetchReport: () => Promise<HealthReport>,
+    onFailure: (error: unknown) => void
+  ) => {
+    const fetched = ++latestFetch.current;
+    const isLatest = () => fetched === latestFetch.current;
     try {
-      setReport(await getHealthReport());
+      const next = await fetchReport();
+      if (!isLatest()) return;
+      setReport(next);
       setLoadError(null);
     } catch (error) {
-      setLoadError(getErrorMessage(error, ""));
+      if (isLatest()) onFailure(error);
     }
   }, []);
+
+  const load = useCallback(
+    () => showLatest(getHealthReport, (error) => setLoadError(getErrorMessage(error, ""))),
+    [showLatest]
+  );
 
   useEffect(() => {
     void load();
@@ -36,13 +51,12 @@ export function Health() {
   const check = async () => {
     setChecking(true);
     try {
-      setReport(await checkHealth());
-      setLoadError(null);
-    } catch (error) {
-      toast.error(getErrorMessage(error, t("health.checkFailed")));
+      await showLatest(checkHealth, (error) => toast.error(getErrorMessage(error, t("health.checkFailed"))));
     } finally {
       setChecking(false);
     }
+    // The check recorded what it found on each skill.
+    await refreshManagedSkills();
   };
 
   const afterAction = async () => {
@@ -127,6 +141,22 @@ function HealthPage({ report, onChanged, onOpenBackup }: PageProps) {
             {updates.groups.length === 0 && (
               <p className="mt-2 text-[13px] text-muted">{t("health.updates.nothing")}</p>
             )}
+            {updates.unrecorded_checks.length > 0 && (
+              <div className="mt-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px]">
+                <p className="font-medium text-primary">
+                  {t("health.updates.unrecorded", { count: updates.unrecorded_checks.length })}
+                </p>
+                <ul className="mt-1 space-y-0.5 text-secondary">
+                  {updates.unrecorded_checks.map((unrecorded) => (
+                    <li key={unrecorded.id} className="break-words">
+                      <span className="font-medium">{unrecorded.name}</span>
+                      {": "}
+                      <span className="font-mono">{unrecorded.error}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {updates.pinned_in_source_state.length > 0 && (
               <ul className="mt-3 space-y-0.5 text-[12px] text-muted">
                 {updates.pinned_in_source_state.map((skill) => (
@@ -135,6 +165,11 @@ function HealthPage({ report, onChanged, onOpenBackup }: PageProps) {
                       name: skill.name,
                       state: t(`health.state.${skill.source_state}`),
                     })}
+                    {skill.suggested_sources?.map((suggestion) => (
+                      <span key={suggestion.watch_id} className="block">
+                        {t("health.updates.suggestion", { url: suggestion.git_url })}
+                      </span>
+                    ))}
                   </li>
                 ))}
               </ul>
@@ -163,18 +198,24 @@ function Headline({ report }: { report: HealthReport }) {
         <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
         <div>
           <h2 className="text-[14px] font-semibold text-primary">{t("health.allClear")}</h2>
-          <p className="text-[13px] text-muted">{t("health.allClearHint")}</p>
+          <p className="text-[13px] text-muted">
+            {t(report.backup.configured ? "health.allClearHint" : "health.allClearHintNoBackup")}
+          </p>
         </div>
       </section>
     );
   }
   const groups = report.updates.groups.length;
+  const unrecorded = report.updates.unrecorded_checks.length;
   return (
     <section className="app-panel flex items-start gap-3 border border-red-500/40 bg-red-500/10 p-4">
       <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-500" />
       <div>
         <h2 className="text-[14px] font-semibold text-primary">{t("health.needsOwner")}</h2>
         {groups > 0 && <p className="text-[13px] text-muted">{t("health.needsOwnerGroups", { count: groups })}</p>}
+        {unrecorded > 0 && (
+          <p className="text-[13px] text-muted">{t("health.needsOwnerUnrecorded", { count: unrecorded })}</p>
+        )}
         {report.backup.needs_owner && <p className="text-[13px] text-muted">{t("health.needsOwnerBackup")}</p>}
       </div>
     </section>

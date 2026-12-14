@@ -254,11 +254,14 @@
     "fromRecord": "From recorded state, without contacting any remote · {{time}}",
     "fromCheck": "After checking the skill sources and the backup remote · {{time}}",
     "allClear": "Nothing needs you",
-    "allClearHint": "No skill is held, failing or cut off from its source, and the backup is reaching its remote.",
+    "allClearHint": "No skill on record is held, failing or cut off from its source, and no backup push problem is on record.",
+    "allClearHintNoBackup": "No skill on record is held, failing or cut off from its source. No backup remote is set up.",
     "needsOwner": "Something needs you",
     "needsOwnerGroups_one": "{{count}} group of skills needs your decision.",
     "needsOwnerGroups_other": "{{count}} groups of skills need your decision.",
-    "needsOwnerBackup": "The last backup push failed.",
+    "needsOwnerUnrecorded_one": "{{count}} check could not be recorded.",
+    "needsOwnerUnrecorded_other": "{{count}} checks could not be recorded.",
+    "needsOwnerBackup": "The backup needs you; the Backup card says why.",
     "updates": {
       "title": "Updates",
       "skillCount_one": "{{count}} skill",
@@ -266,12 +269,15 @@
       "nothing": "No skill needs you.",
       "from": "From {{url}}",
       "local": "Local skills",
-      "since": "Since {{time}}",
       "retryAt": "Automatic updates leave this repository alone until {{time}}.",
       "heldAutomatic": "held by an automatic update at {{revision}}",
       "held": "held for your approval",
-      "suggestion": "A watched upstream still has it: {{url}}",
-      "pinnedBeside": "{{name}} is pinned; its source is in the state \"{{state}}\"."
+      "suggestion": "Suggested source, from a watched upstream: {{url}}",
+      "pinnedBeside": "{{name}} is pinned; its source is in the state \"{{state}}\".",
+      "heldSince": "Held since {{time}}",
+      "lastChecked": "Last checked {{time}}",
+      "unrecorded_one": "{{count}} check ran but could not be recorded; the record still shows what an older check found.",
+      "unrecorded_other": "{{count}} checks ran but could not be recorded; the record still shows what older checks found."
     },
     "state": {
       "up_to_date": "Up to date",
@@ -294,12 +300,14 @@
       "pin": "Pin",
       "openBackup": "Open Backup",
       "failed": "{{name}}: {{error}}",
-      "retried_one": "Tried {{count}} skill again",
-      "retried_other": "Tried {{count}} skills again",
+      "retried_one": "{{count}} skill went through",
+      "retried_other": "{{count}} skills went through",
       "pinned_one": "Pinned {{count}} skill",
       "pinned_other": "Pinned {{count}} skills",
       "keptLocal_one": "{{count}} skill is now a local skill",
-      "keptLocal_other": "{{count}} skills are now local skills"
+      "keptLocal_other": "{{count}} skills are now local skills",
+      "stillHeld_one": "{{count}} skill is still held for your decision",
+      "stillHeld_other": "{{count}} skills are still held for your decision"
     },
     "keepLocal": {
       "title": "Keep the local copies?",
@@ -324,14 +332,17 @@
       "lastFailure": "Last failed push",
       "waiting": "Commits waiting",
       "status": {
-        "healthy": "Reaching its remote",
+        "healthy": "No push problem on record",
         "push_failed": "Push failed",
         "no_remote": "No remote",
         "no_upstream": "Not pushed yet",
         "unrelated_histories": "Unrelated histories",
         "detached": "Detached",
         "unknown": "Unknown"
-      }
+      },
+      "credentialOrder": "Credential order",
+      "storedTokenFirst": "Stored token first, then the credential helpers",
+      "fetchFailed": "The check could not fetch from the backup remote"
     },
     "remotes": {
       "title": "Remotes",
@@ -343,7 +354,9 @@
       "neverContacted": "No successful contact on record",
       "failures_one": "{{count}} failure in a row",
       "failures_other": "{{count}} failures in a row",
-      "waitUntil": "automatic updates wait until {{time}}"
+      "waitUntil": "automatic updates wait until {{time}}",
+      "backupFetch": "Backup remote, fetch",
+      "backupPush": "Backup remote, push"
     },
     "rounds": {
       "title": "Automatic updates",

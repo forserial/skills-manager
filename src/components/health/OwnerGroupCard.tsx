@@ -5,7 +5,13 @@ import { toast } from "sonner";
 import { cn } from "../../utils";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { getErrorMessage } from "../../lib/error";
-import { keepSkillAsLocal, updateSkill } from "../../lib/tauri";
+import {
+  keepSkillAsLocal,
+  reimportLocalSkill,
+  updateSkill,
+  type ReimportSkillResult,
+  type UpdateSkillResult,
+} from "../../lib/tauri";
 import { pinSkill } from "../../lib/pinningApi";
 import { setSkillGitSource, type OwnerAction, type OwnerGroup, type OwnerSkill } from "../../lib/healthApi";
 import { BUTTON_CLASS, INPUT_CLASS, formatTime, shortRevision } from "./format";
@@ -32,12 +38,32 @@ const ACTION_LABELS: Record<GroupAction, string> = {
   pin: "health.actions.pin",
 };
 
+/** What an action left a skill in: done, or still waiting for the owner. */
+type Outcome = "resolved" | "held";
+
 function isGroupAction(action: OwnerAction): action is GroupAction {
   return action in ACTION_ICONS;
 }
 
+/** Skills whose source is a folder on this machine, which a retry imports again. */
+function isLocal(skill: OwnerSkill): boolean {
+  return skill.source_type === "local" || skill.source_type === "import";
+}
+
+/** Whether an update or a re-import changed nothing and waits for the owner. */
+function waitsForOwner(result: UpdateSkillResult | ReimportSkillResult): boolean {
+  const overwrites = "pending_overwrites" in result ? (result.pending_overwrites ?? []) : [];
+  const conflicts = "merge" in result ? (result.merge?.conflicts.length ?? 0) : 0;
+  return result.pending_removals.length > 0 || overwrites.length > 0 || conflicts > 0;
+}
+
+async function retry(skill: OwnerSkill): Promise<Outcome> {
+  const result = isLocal(skill) ? await reimportLocalSkill(skill.id) : await updateSkill(skill.id);
+  return waitsForOwner(result) ? "held" : "resolved";
+}
+
 /** Skills that need the owner for one cause, from one repository, with the
- *  cause stated once and the actions that fit it. */
+ *  cause stated once and the actions that fit it. One action runs at a time. */
 export function OwnerGroupCard({ group, onChanged }: Props) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState<GroupAction | null>(null);
@@ -47,16 +73,15 @@ export function OwnerGroupCard({ group, onChanged }: Props) {
   // Run `act` on every skill of the group in turn, then say what happened.
   const forEachSkill = async (
     action: GroupAction,
-    act: (skill: OwnerSkill) => Promise<unknown>,
-    doneKey: string
+    act: (skill: OwnerSkill) => Promise<Outcome>,
+    resolvedKey: string
   ) => {
     setBusy(action);
-    let done = 0;
+    const tally: Record<Outcome, number> = { resolved: 0, held: 0 };
     try {
       for (const skill of group.skills) {
         try {
-          await act(skill);
-          done += 1;
+          tally[await act(skill)] += 1;
         } catch (error) {
           toast.error(t("health.actions.failed", {
             name: skill.name,
@@ -64,7 +89,8 @@ export function OwnerGroupCard({ group, onChanged }: Props) {
           }));
         }
       }
-      if (done > 0) toast.success(t(doneKey, { count: done }));
+      if (tally.resolved > 0) toast.success(t(resolvedKey, { count: tally.resolved }));
+      if (tally.held > 0) toast.warning(t("health.actions.stillHeld", { count: tally.held }));
       await onChanged();
     } finally {
       setBusy(null);
@@ -74,9 +100,12 @@ export function OwnerGroupCard({ group, onChanged }: Props) {
   const onAction = (action: GroupAction) => {
     switch (action) {
       case "retry":
-        return forEachSkill(action, (skill) => updateSkill(skill.id), "health.actions.retried");
+        return forEachSkill(action, retry, "health.actions.retried");
       case "pin":
-        return forEachSkill(action, (skill) => pinSkill(skill.id), "health.actions.pinned");
+        return forEachSkill(action, async (skill) => {
+          await pinSkill(skill.id);
+          return "resolved";
+        }, "health.actions.pinned");
       case "keep_local":
         setConfirmingKeepLocal(true);
         return;
@@ -103,7 +132,12 @@ export function OwnerGroupCard({ group, onChanged }: Props) {
           </h3>
           <p className="mt-0.5 truncate font-mono text-[12px] text-secondary" title={from}>{from}</p>
           {group.since && (
-            <p className="text-[12px] text-muted">{t("health.updates.since", { time: formatTime(group.since) })}</p>
+            <p className="text-[12px] text-muted">{t("health.updates.heldSince", { time: formatTime(group.since) })}</p>
+          )}
+          {group.last_checked_at && (
+            <p className="text-[12px] text-muted">
+              {t("health.updates.lastChecked", { time: formatTime(group.last_checked_at) })}
+            </p>
           )}
           {group.error && (
             <p className="mt-2 break-words rounded-md border border-border-subtle bg-surface px-2.5 py-1.5 font-mono text-[12px] text-secondary">
@@ -143,11 +177,10 @@ export function OwnerGroupCard({ group, onChanged }: Props) {
           {repointing && (
             <RepointForm
               skills={group.skills}
+              busy={busy}
+              onSaving={(saving) => setBusy(saving ? "point_at_another_source" : null)}
               onClose={() => setRepointing(false)}
-              onDone={async () => {
-                setRepointing(false);
-                await onChanged();
-              }}
+              onChanged={onChanged}
             />
           )}
         </div>
@@ -162,7 +195,10 @@ export function OwnerGroupCard({ group, onChanged }: Props) {
         tone="warning"
         onClose={() => setConfirmingKeepLocal(false)}
         onConfirm={() =>
-          forEachSkill("keep_local", (skill) => keepSkillAsLocal(skill.id), "health.actions.keptLocal")
+          forEachSkill("keep_local", async (skill) => {
+            await keepSkillAsLocal(skill.id);
+            return "resolved";
+          }, "health.actions.keptLocal")
         }
       />
     </section>
@@ -181,9 +217,9 @@ function SkillLine({ skill }: { skill: OwnerSkill }) {
     <li className="text-[13px] text-secondary">
       <span className="font-medium text-primary">{skill.name}</span>
       {holdText && <span className="text-muted"> · {holdText}</span>}
-      {skill.error && <span className="block break-words font-mono text-[12px] text-muted">{skill.error}</span>}
       {skill.suggested_sources?.map((suggestion) => (
-        <span key={`${suggestion.git_url}#${suggestion.subpath ?? ""}`} className="block text-[12px] text-muted">
+        // One watch per address, folder and branch: its id tells them apart.
+        <span key={suggestion.watch_id} className="block text-[12px] text-muted">
           {t("health.updates.suggestion", { url: suggestion.git_url })}
         </span>
       ))}
@@ -191,45 +227,79 @@ function SkillLine({ skill }: { skill: OwnerSkill }) {
   );
 }
 
+/** What the form holds for one skill. */
+interface RepointFields {
+  skillId: string;
+  url: string;
+  subpath: string;
+  branch: string;
+  replace: boolean;
+  /** The watched upstream whose address `url` shows, until it is edited:
+   *  the backend points the skill at the address kept with the watch. */
+  watchId: string | null;
+  error: string | null;
+}
+
+/** A fresh form for `skill`, filled from its first suggested source if any. */
+function fieldsFor(skill: OwnerSkill | undefined): RepointFields {
+  const suggestion = skill?.suggested_sources?.[0];
+  return {
+    skillId: skill?.id ?? "",
+    url: suggestion?.git_url ?? "",
+    subpath: suggestion?.subpath ?? "",
+    branch: suggestion?.branch ?? "",
+    replace: false,
+    watchId: suggestion?.watch_id ?? null,
+    error: null,
+  };
+}
+
+/** `value` trimmed, or null when nothing is left of it. */
+function given(value: string): string | null {
+  return value.trim() || null;
+}
+
 interface RepointProps {
   skills: OwnerSkill[];
+  /** The group action running, if any: nothing else starts meanwhile. */
+  busy: GroupAction | null;
+  onSaving: (saving: boolean) => void;
   onClose: () => void;
-  onDone: () => Promise<void>;
+  onChanged: () => Promise<void>;
 }
 
 /** Point one skill of the group at another Git source, in place. */
-function RepointForm({ skills, onClose, onDone }: RepointProps) {
+function RepointForm({ skills, busy, onSaving, onClose, onChanged }: RepointProps) {
   const { t } = useTranslation();
-  const suggestionOf = (skill: OwnerSkill | undefined) => skill?.suggested_sources?.[0];
-  const [skillId, setSkillId] = useState(skills[0]?.id ?? "");
-  const [url, setUrl] = useState(suggestionOf(skills[0])?.git_url ?? "");
-  const [subpath, setSubpath] = useState(suggestionOf(skills[0])?.subpath ?? "");
-  const [branch, setBranch] = useState(suggestionOf(skills[0])?.branch ?? "");
-  const [replace, setReplace] = useState(false);
-  const [saving, setSaving] = useState(false);
-
-  const chooseSkill = (id: string) => {
-    setSkillId(id);
-    const suggestion = suggestionOf(skills.find((skill) => skill.id === id));
-    if (suggestion) {
-      setUrl(suggestion.git_url);
-      setSubpath(suggestion.subpath ?? "");
-      setBranch(suggestion.branch ?? "");
-    }
-  };
+  const [kept, setFields] = useState(() => fieldsFor(skills[0]));
+  // A reloaded report may no longer list the skill chosen: start over.
+  const fields = skills.some((skill) => skill.id === kept.skillId) ? kept : fieldsFor(skills[0]);
+  const edit = (change: Partial<RepointFields>) => setFields({ ...fields, ...change });
+  const saving = busy === "point_at_another_source";
+  const locked = busy !== null;
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    setSaving(true);
+    // What the owner submitted, whatever the form shows meanwhile.
+    const target = fields;
+    onSaving(true);
     try {
-      const result = await setSkillGitSource(skillId, url.trim(), subpath.trim() || null, branch.trim() || null, replace);
+      const result = await setSkillGitSource(
+        target.skillId,
+        target.url.trim(),
+        target.watchId,
+        given(target.subpath),
+        given(target.branch),
+        target.replace
+      );
       toast.success(t("health.repoint.done", { name: result.name, url: result.clone_url }));
-      await onDone();
+      onClose();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.requestFailed")));
+      setFields({ ...target, error: getErrorMessage(error, t("common.requestFailed")) });
     } finally {
-      setSaving(false);
+      onSaving(false);
     }
+    await onChanged();
   };
 
   return (
@@ -237,7 +307,12 @@ function RepointForm({ skills, onClose, onDone }: RepointProps) {
       {skills.length > 1 && (
         <label className="block text-[12px] text-muted">
           {t("health.repoint.skill")}
-          <select value={skillId} onChange={(event) => chooseSkill(event.target.value)} className={cn(INPUT_CLASS, "mt-1")}>
+          <select
+            value={fields.skillId}
+            onChange={(event) => setFields(fieldsFor(skills.find((skill) => skill.id === event.target.value)))}
+            disabled={locked}
+            className={cn(INPUT_CLASS, "mt-1")}
+          >
             {skills.map((skill) => (
               <option key={skill.id} value={skill.id}>{skill.name}</option>
             ))}
@@ -246,25 +321,52 @@ function RepointForm({ skills, onClose, onDone }: RepointProps) {
       )}
       <label className="block text-[12px] text-muted">
         {t("health.repoint.url")}
-        <input value={url} onChange={(event) => setUrl(event.target.value)} required className={cn(INPUT_CLASS, "mt-1 font-mono")} />
+        <input
+          value={fields.url}
+          onChange={(event) => edit({ url: event.target.value, watchId: null })}
+          disabled={locked}
+          required
+          className={cn(INPUT_CLASS, "mt-1 font-mono")}
+        />
       </label>
       <div className="grid gap-2 sm:grid-cols-2">
         <label className="block text-[12px] text-muted">
           {t("health.repoint.subpath")}
-          <input value={subpath} onChange={(event) => setSubpath(event.target.value)} className={cn(INPUT_CLASS, "mt-1 font-mono")} />
+          <input
+            value={fields.subpath}
+            onChange={(event) => edit({ subpath: event.target.value })}
+            disabled={locked}
+            className={cn(INPUT_CLASS, "mt-1 font-mono")}
+          />
         </label>
         <label className="block text-[12px] text-muted">
           {t("health.repoint.branch")}
-          <input value={branch} onChange={(event) => setBranch(event.target.value)} className={cn(INPUT_CLASS, "mt-1 font-mono")} />
+          <input
+            value={fields.branch}
+            onChange={(event) => edit({ branch: event.target.value })}
+            disabled={locked}
+            className={cn(INPUT_CLASS, "mt-1 font-mono")}
+          />
         </label>
       </div>
       <label className="flex items-start gap-2 text-[12px] text-secondary">
-        <input type="checkbox" checked={replace} onChange={(event) => setReplace(event.target.checked)} className="mt-0.5" />
+        <input
+          type="checkbox"
+          checked={fields.replace}
+          onChange={(event) => edit({ replace: event.target.checked })}
+          disabled={locked}
+          className="mt-0.5"
+        />
         {t("health.repoint.replace")}
       </label>
+      {fields.error && (
+        <p role="alert" className="break-words rounded-md border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 font-mono text-[12px] text-secondary">
+          {fields.error}
+        </p>
+      )}
       <div className="flex justify-end gap-2">
-        <button type="button" onClick={onClose} className={BUTTON_CLASS}>{t("common.cancel")}</button>
-        <button type="submit" disabled={saving || url.trim() === ""} className={BUTTON_CLASS}>
+        <button type="button" onClick={onClose} disabled={locked} className={BUTTON_CLASS}>{t("common.cancel")}</button>
+        <button type="submit" disabled={locked || fields.url.trim() === ""} className={BUTTON_CLASS}>
           {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           {t("health.repoint.submit")}
         </button>

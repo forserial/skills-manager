@@ -33,6 +33,14 @@ function Fact({ label, value }: { label: string; value: ReactNode }) {
   );
 }
 
+function ErrorText({ children }: { children: ReactNode }) {
+  return (
+    <p className="mt-2 break-words rounded-md border border-border-subtle bg-surface px-2.5 py-1.5 font-mono text-[12px] text-secondary">
+      {children}
+    </p>
+  );
+}
+
 export function BackupCard({ backup, onOpenBackup }: { backup: BackupHealth; onOpenBackup: () => void }) {
   const { t } = useTranslation();
   const credential = backup.credential_source
@@ -49,7 +57,9 @@ export function BackupCard({ backup, onOpenBackup }: { backup: BackupHealth; onO
       <p className="text-[13px] font-medium text-primary">
         {t(`health.backup.status.${backup.status}`, { defaultValue: backup.status })}
       </p>
-      {!backup.configured && <p className="text-[12px] text-muted">{t("health.backup.notConfigured")}</p>}
+      {!backup.configured && backup.status === "no_remote" && (
+        <p className="text-[12px] text-muted">{t("health.backup.notConfigured")}</p>
+      )}
       <dl className="mt-2 grid gap-2 text-[12px] sm:grid-cols-2">
         <Fact label={t("backup.connection.repository")} value={backup.remote_url && <span className="font-mono">{backup.remote_url}</span>} />
         <Fact label={t("backup.connection.branch")} value={backup.branch && <span className="font-mono">{backup.branch}</span>} />
@@ -57,11 +67,17 @@ export function BackupCard({ backup, onOpenBackup }: { backup: BackupHealth; onO
         <Fact label={t("health.backup.lastFailure")} value={backup.last_failed_push && formatTime(backup.last_failed_push)} />
         <Fact label={t("health.backup.waiting")} value={backup.configured ? waiting : null} />
         <Fact label={t("backup.credential.label")} value={credential} />
+        <Fact
+          label={t("health.backup.credentialOrder")}
+          value={backup.configured && backup.prefer_stored_token ? t("health.backup.storedTokenFirst") : null}
+        />
       </dl>
-      {backup.last_error && (
-        <p className="mt-2 break-words rounded-md border border-border-subtle bg-surface px-2.5 py-1.5 font-mono text-[12px] text-secondary">
-          {backup.last_error}
-        </p>
+      {backup.last_error && <ErrorText>{backup.last_error}</ErrorText>}
+      {backup.fetch_error && (
+        <div className="mt-2 text-[12px]">
+          <p className="text-faint">{t("health.backup.fetchFailed")}</p>
+          <ErrorText>{backup.fetch_error}</ErrorText>
+        </div>
       )}
       <button type="button" onClick={onOpenBackup} className={cn(BUTTON_CLASS, "mt-3")}>
         <ExternalLink className="h-3.5 w-3.5" />
@@ -70,6 +86,12 @@ export function BackupCard({ backup, onOpenBackup }: { backup: BackupHealth; onO
     </Card>
   );
 }
+
+const BACKUP_ROLE_LABELS: Record<RemoteHealth["role"], string> = {
+  fetch: "health.remotes.backupFetch",
+  push: "health.remotes.backupPush",
+  fetch_and_push: "health.remotes.backup",
+};
 
 export function RemotesCard({ remotes }: { remotes: RemoteHealth[] }) {
   const { t } = useTranslation();
@@ -84,7 +106,7 @@ export function RemotesCard({ remotes }: { remotes: RemoteHealth[] }) {
               <div className="truncate font-mono text-[13px] text-primary" title={remote.url}>{remote.url}</div>
               <div className="text-muted">
                 {remote.scope === "backup"
-                  ? t("health.remotes.backup")
+                  ? t(BACKUP_ROLE_LABELS[remote.role])
                   : t("health.remotes.source", { count: remote.skill_count })}
               </div>
               <div className="text-secondary">

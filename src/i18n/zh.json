@@ -254,11 +254,14 @@
     "fromRecord": "来自已记录的状态，未连接任何远程仓库 · {{time}}",
     "fromCheck": "已先检查技能来源和备份远程仓库 · {{time}}",
     "allClear": "没有需要你处理的事项",
-    "allClearHint": "没有被暂缓、失败或与来源断开的技能，备份也在正常送达远程仓库。",
+    "allClearHint": "记录中没有被暂缓、失败或与来源断开的技能，也没有备份推送问题的记录。",
+    "allClearHintNoBackup": "记录中没有被暂缓、失败或与来源断开的技能。尚未设置备份远程仓库。",
     "needsOwner": "有事项需要你处理",
     "needsOwnerGroups_one": "{{count}} 组技能需要你决定。",
     "needsOwnerGroups_other": "{{count}} 组技能需要你决定。",
-    "needsOwnerBackup": "上一次备份推送失败。",
+    "needsOwnerUnrecorded_one": "{{count}} 次检查的结果未能记录。",
+    "needsOwnerUnrecorded_other": "{{count}} 次检查的结果未能记录。",
+    "needsOwnerBackup": "备份需要你处理，原因见“备份”卡片。",
     "updates": {
       "title": "更新",
       "skillCount_one": "{{count}} 个技能",
@@ -266,12 +269,15 @@
       "nothing": "没有需要你处理的技能。",
       "from": "来自 {{url}}",
       "local": "本地技能",
-      "since": "始于 {{time}}",
       "retryAt": "在 {{time}} 之前，自动更新不会访问这个仓库。",
       "heldAutomatic": "自动更新在 {{revision}} 处暂缓",
       "held": "等待你批准",
-      "suggestion": "关注的上游仍有这个技能：{{url}}",
-      "pinnedBeside": "{{name}} 已固定；其来源处于“{{state}}”状态。"
+      "suggestion": "建议来源（来自关注的上游）：{{url}}",
+      "pinnedBeside": "{{name}} 已固定；其来源处于“{{state}}”状态。",
+      "heldSince": "暂缓始于 {{time}}",
+      "lastChecked": "上次检查于 {{time}}",
+      "unrecorded_one": "{{count}} 次检查已运行但结果未能记录；记录中仍是较早检查的结果。",
+      "unrecorded_other": "{{count}} 次检查已运行但结果未能记录；记录中仍是较早检查的结果。"
     },
     "state": {
       "up_to_date": "已是最新",
@@ -294,12 +300,14 @@
       "pin": "固定",
       "openBackup": "打开备份",
       "failed": "{{name}}：{{error}}",
-      "retried_one": "已重试 {{count}} 个技能",
-      "retried_other": "已重试 {{count}} 个技能",
+      "retried_one": "{{count}} 个技能已成功处理",
+      "retried_other": "{{count}} 个技能已成功处理",
       "pinned_one": "已固定 {{count}} 个技能",
       "pinned_other": "已固定 {{count}} 个技能",
       "keptLocal_one": "{{count}} 个技能已转为本地技能",
-      "keptLocal_other": "{{count}} 个技能已转为本地技能"
+      "keptLocal_other": "{{count}} 个技能已转为本地技能",
+      "stillHeld_one": "{{count}} 个技能仍在等待你决定",
+      "stillHeld_other": "{{count}} 个技能仍在等待你决定"
     },
     "keepLocal": {
       "title": "保留本地副本？",
@@ -324,14 +332,17 @@
       "lastFailure": "上次推送失败",
       "waiting": "等待推送的提交",
       "status": {
-        "healthy": "正常送达远程仓库",
+        "healthy": "没有推送问题的记录",
         "push_failed": "推送失败",
         "no_remote": "没有远程仓库",
         "no_upstream": "尚未推送",
         "unrelated_histories": "历史不相关",
         "detached": "游离状态",
         "unknown": "未知"
-      }
+      },
+      "credentialOrder": "凭据顺序",
+      "storedTokenFirst": "先用已保存的令牌，再用凭据助手",
+      "fetchFailed": "检查时无法从备份远程仓库获取"
     },
     "remotes": {
       "title": "远程仓库",
@@ -343,7 +354,9 @@
       "neverContacted": "没有成功连接的记录",
       "failures_one": "连续失败 {{count}} 次",
       "failures_other": "连续失败 {{count}} 次",
-      "waitUntil": "自动更新等待至 {{time}}"
+      "waitUntil": "自动更新等待至 {{time}}",
+      "backupFetch": "备份远程仓库（获取）",
+      "backupPush": "备份远程仓库（推送）"
     },
     "rounds": {
       "title": "自动更新",
