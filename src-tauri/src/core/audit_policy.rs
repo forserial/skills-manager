@@ -342,9 +342,7 @@ pub fn reserve(
     });
     let met_again = identity.is_some() && slot.hold == identity;
     let mut moved = slot.moved_on(identity, epoch);
-    if !met_again {
-        moved.held_as = row.as_ref().and_then(held_as);
-    }
+    moved.held_as = named_hold(moved.held_as, met_again, row.as_ref().and_then(held_as));
     let reserved = match (row, owner) {
         (Some(_), _) if met_again => {
             // Its row is settled among the episode's by this epoch, later.
@@ -684,11 +682,24 @@ fn settle(
         return Ok(news_when_decided && !met_again);
     }
     let mut moved = slot.moved_on(identity.map(str::to_string), epoch);
-    if !met_again {
-        moved.held_as = held_as;
-    }
+    moved.held_as = named_hold(moved.held_as, met_again, held_as);
     set_hold_slot(conn, skill_id, &moved)?;
     Ok(!met_again)
+}
+
+/// The held outcome a slot names once a row naming `row_held_as` settles
+/// it. A hold met again keeps the outcome its slot names, and a slot kept
+/// before slots named it learns it from the row (sm-2eo.7).
+fn named_hold(
+    slot_held_as: Option<String>,
+    met_again: bool,
+    row_held_as: Option<String>,
+) -> Option<String> {
+    if met_again {
+        slot_held_as.or(row_held_as)
+    } else {
+        row_held_as
+    }
 }
 
 /// Settle `row`, the final row of an attempt in a hold episode, and say
