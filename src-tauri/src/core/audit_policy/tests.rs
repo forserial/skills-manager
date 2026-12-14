@@ -2,12 +2,13 @@
 //! caller uses: the app's update and batch commands and `skills update`.
 
 use super::*;
-use crate::commands::skills::{self as cmd, PendingRemoval};
+use crate::commands::skills::{self as cmd, AttemptedSource, PendingRemoval};
 use crate::core::audit_log::AuditEntry;
 use crate::core::baseline::{OverwriteReason, PendingOverwrite};
 use crate::core::skill_store::{SkillRecord, SkillStore};
 use crate::core::skill_update_merge::{ConflictKind, MergeConflict, MergeReport};
-use crate::core::{central_repo, pinning};
+use crate::core::{central_repo, installer, pinning};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::MutexGuard;
 use tempfile::{tempdir, TempDir};
@@ -51,7 +52,23 @@ fn library() -> Library {
 }
 
 fn add_git_skill(store: &SkillStore, id: &str) -> SkillRecord {
-    let record = SkillRecord {
+    let record = git_record(id);
+    fs::create_dir_all(&record.central_path).unwrap();
+    let skill_md = format!("---\nname: {id}\n---\n");
+    fs::write(
+        PathBuf::from(&record.central_path).join("SKILL.md"),
+        skill_md,
+    )
+    .unwrap();
+    store.upsert_skill(&record).unwrap();
+    record
+}
+
+/// The record of a git skill installed at [`REV1`], with its library folder
+/// under the scratch library.
+fn git_record(id: &str) -> SkillRecord {
+    let folder = central_repo::skills_dir().join(id);
+    SkillRecord {
         id: id.to_string(),
         name: id.to_string(),
         description: None,
@@ -62,10 +79,7 @@ fn add_git_skill(store: &SkillStore, id: &str) -> SkillRecord {
         source_branch: None,
         source_revision: Some(REV1.to_string()),
         remote_revision: Some(REV1.to_string()),
-        central_path: central_repo::skills_dir()
-            .join(id)
-            .to_string_lossy()
-            .to_string(),
+        central_path: folder.to_string_lossy().to_string(),
         content_hash: None,
         enabled: true,
         created_at: 1,
@@ -74,9 +88,7 @@ fn add_git_skill(store: &SkillStore, id: &str) -> SkillRecord {
         update_status: "update_available".to_string(),
         last_checked_at: None,
         last_check_error: None,
-    };
-    store.upsert_skill(&record).unwrap();
-    record
+    }
 }
 
 /// Upstream moved on to `revision`, as an update records before it holds.
@@ -86,16 +98,24 @@ fn upstream_at(store: &SkillStore, id: &str, revision: &str) {
         .unwrap();
 }
 
-/// What an update of `id` returns when it changed nothing and holds nothing.
+/// What an update of `id` returns when it changed nothing and holds nothing,
+/// having decided against the source and remote revision on record.
 fn unchanged(store: &SkillStore, id: &str) -> UpdateSkillResult {
+    let skill = cmd::managed_skill_by_id(store, id).unwrap();
+    let attempted = AttemptedSource {
+        source_ref: skill.source_ref.clone(),
+        revision: skill.remote_revision.clone(),
+        ..AttemptedSource::default()
+    };
     UpdateSkillResult {
-        skill: cmd::managed_skill_by_id(store, id).unwrap(),
+        skill,
         content_changed: false,
         pending_removals: Vec::new(),
         removal_approval: None,
         pending_overwrites: Vec::new(),
         overwrite_reason: None,
         merge: None,
+        attempted,
     }
 }
 
@@ -307,11 +327,16 @@ fn a_reimport_held_twice_over_the_same_removals_leaves_one_row() {
     add_git_skill(&lib.store, "a");
     let held = ReimportSkillResult {
         skill: cmd::managed_skill_by_id(&lib.store, "a").unwrap(),
+        content_changed: false,
         pending_removals: vec![PendingRemoval {
             location: "library".to_string(),
             path: "old.md".to_string(),
         }],
         removal_approval: Some("approval".to_string()),
+        attempted: AttemptedSource {
+            source_ref: Some("/somewhere/a".to_string()),
+            ..AttemptedSource::default()
+        },
     };
 
     cmd::log_reimport_outcome(&lib.store, "a", Ok(&held));
@@ -326,7 +351,7 @@ fn a_reimport_held_twice_over_the_same_removals_leaves_one_row() {
 #[test]
 fn updates_and_checks_are_high_volume_and_every_other_action_is_rare() {
     for action in ["update", "check", "merge"] {
-        assert_eq!(RowKind::of(action), RowKind::HighVolume, "{action}");
+        assert!(HIGH_VOLUME_ACTIONS.contains(&action), "{action}");
     }
     for action in [
         "install",
@@ -348,7 +373,7 @@ fn updates_and_checks_are_high_volume_and_every_other_action_is_rare() {
         "enable_agent",
         "disable_agent",
     ] {
-        assert_eq!(RowKind::of(action), RowKind::Rare, "{action}");
+        assert!(!HIGH_VOLUME_ACTIONS.contains(&action), "{action}");
     }
     assert_eq!(HIGH_VOLUME_ROWS + RARE_ROWS, MAX_ROWS);
     assert_eq!(crate::core::audit_log::MAX_ENTRIES, MAX_ROWS);
@@ -451,4 +476,163 @@ fn the_audit_table_keeps_its_columns() {
             "detail"
         ]
     );
+}
+
+// ── round 1 review (sm-2eo.2) ──
+
+/// Hold `id` over one local edit, as an update reports it.
+fn hold_over_one_edit(store: &SkillStore, id: &str) {
+    let held = held_over_local_edits(store, id, &["notes.md"]);
+    cmd::log_update_outcome(store, id, "git", Ok(&held));
+}
+
+#[test]
+fn a_skill_removed_and_installed_again_under_its_id_logs_its_next_hold() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    cmd::delete_managed_skills_by_ids(&lib.store, &["a".to_string()]).unwrap();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    assert_eq!(
+        update_rows(&lib.store).len(),
+        2,
+        "{:?}",
+        update_rows(&lib.store)
+    );
+}
+
+#[test]
+fn a_hold_after_a_pin_is_lifted_is_logged_again() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    hold_over_one_edit(&lib.store, "a");
+
+    crate::commands::pinning::pin_skill_internal(&lib.store, "a", None).unwrap();
+    crate::commands::pinning::unpin_skill_internal(&lib.store, "a").unwrap();
+    hold_over_one_edit(&lib.store, "a");
+
+    assert_eq!(
+        update_rows(&lib.store).len(),
+        2,
+        "{:?}",
+        update_rows(&lib.store)
+    );
+}
+
+/// The app and the CLI each hold their own connection to one database.
+#[test]
+fn two_connections_writing_the_same_hold_at_once_leave_one_row() {
+    let lib = library();
+    let cli = SkillStore::new(&lib.db_path).unwrap();
+    let ids: Vec<String> = (0..40).map(|n| format!("race-{n}")).collect();
+    for id in &ids {
+        add_git_skill(&lib.store, id);
+    }
+
+    for id in &ids {
+        let held = held_over_local_edits(&lib.store, id, &["notes.md"]);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for store in [&lib.store, &cli] {
+                let (held, start) = (&held, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    cmd::log_update_outcome(store, id, "git", Ok(held));
+                });
+            }
+        });
+    }
+
+    let rows = update_rows(&lib.store);
+    for id in &ids {
+        let written = rows
+            .iter()
+            .filter(|row| row.skill_id.as_deref() == Some(id.as_str()))
+            .count();
+        assert_eq!(written, 1, "{id}");
+    }
+}
+
+#[test]
+fn an_unreachable_source_row_keeps_its_state_beside_the_error() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    lib.store
+        .update_skill_check_state("a", Some(REV1), "source_unreachable", Some("fatal: 403"))
+        .unwrap();
+
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&unchanged(&lib.store, "a")));
+
+    let rows = update_rows(&lib.store);
+    assert_eq!(details(&rows), ["git; source_unreachable; fatal: 403"]);
+    assert!(!rows[0].success);
+}
+
+/// A table written before the two kinds were kept apart may hold nothing
+/// but installs: the first write of any kind brings it within bounds.
+#[test]
+fn a_legacy_table_full_of_installs_is_bounded_by_the_first_update_row() {
+    let lib = library();
+    seed_rows(&lib.db_path, "install", MAX_ROWS);
+
+    lib.store
+        .log_audit(AuditDraft::new("update").skill("busy", "busy").ok());
+
+    assert_eq!(count_rows(&lib.store, "install") as i64, RARE_ROWS);
+    assert!(lib.store.list_audit(None).unwrap().len() as i64 <= MAX_ROWS);
+}
+
+/// A local skill installed from its own source folder, which is returned.
+fn add_local_skill(lib: &Library, id: &str) -> PathBuf {
+    let source = lib._tmp.path().join("sources").join(id);
+    fs::create_dir_all(&source).unwrap();
+    fs::write(
+        source.join("SKILL.md"),
+        format!("---\nname: {id}\n---\nBody\n"),
+    )
+    .unwrap();
+    let folder = central_repo::skills_dir().join(id);
+    let installed =
+        installer::install_from_local_to_destination(&source, Some(id), &folder).unwrap();
+    lib.store
+        .upsert_skill(&SkillRecord {
+            source_type: "local".to_string(),
+            source_ref: Some(source.to_string_lossy().to_string()),
+            source_ref_resolved: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: folder.to_string_lossy().to_string(),
+            content_hash: Some(installed.content_hash),
+            update_status: "local_only".to_string(),
+            ..git_record(id)
+        })
+        .unwrap();
+    source
+}
+
+#[test]
+fn refreshing_an_unchanged_local_skill_reports_unchanged_and_writes_no_row() {
+    let lib = library();
+    let source = add_local_skill(&lib, "mine");
+
+    for _ in 0..2 {
+        let batch =
+            cmd::batch_update_skills_internal(&lib.store, vec!["mine".to_string()]).unwrap();
+        assert_eq!((batch.refreshed, batch.unchanged), (0, 1));
+    }
+    let again = cmd::reimport_local_skill_internal(&lib.store, "mine", None).unwrap();
+    assert_eq!(
+        UpdateOutcome::from_reimport(&again),
+        UpdateOutcome::Unchanged
+    );
+    let rows = update_rows(&lib.store);
+    assert!(rows.is_empty(), "{rows:?}");
+
+    fs::write(source.join("notes.md"), "new\n").unwrap();
+    let batch = cmd::batch_update_skills_internal(&lib.store, vec!["mine".to_string()]).unwrap();
+    assert_eq!((batch.refreshed, batch.unchanged), (1, 0));
+    assert_eq!(details(&update_rows(&lib.store)), ["local; applied"]);
 }

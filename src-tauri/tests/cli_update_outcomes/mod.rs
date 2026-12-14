@@ -115,8 +115,9 @@ fn clean_batch_reports_each_skill_and_preserves_legacy_fields() {
     assert_eq!(rows["clean"]["refreshed"], false);
     assert_eq!(rows["changed"]["outcome"], "applied");
     assert_eq!(rows["changed"]["refreshed"], true);
-    assert_eq!(rows["reimport"]["outcome"], "applied");
-    assert_eq!(rows["reimport"]["refreshed"], true);
+    // Its source folder is what the library already holds (sm-2eo.2).
+    assert_eq!(rows["reimport"]["outcome"], "unchanged");
+    assert_eq!(rows["reimport"]["refreshed"], false);
 }
 
 #[test]
@@ -265,7 +266,7 @@ fn update_audits_what_happened_and_nothing_for_an_unchanged_skill() {
     let clean = update_audit("clean", &["update", "--all"], 0);
     assert_eq!(clean.get("clean"), None, "{clean:?}");
     assert_eq!(clean["changed"], ["update: git; applied"]);
-    assert_eq!(clean["reimport"], ["update: local; applied"]);
+    assert_eq!(clean.get("reimport"), None, "{clean:?}");
 
     let mixed = update_audit("mixed", &["update", "--all"], 3);
     let held = only_row_starting(

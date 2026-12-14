@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1425,31 +1425,24 @@ impl SkillStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        self.in_immediate_transaction(|tx| super::audit_policy::write(tx, ts, &draft))
+    }
 
+    /// Run `work` in one `BEGIN IMMEDIATE` transaction. Another connection,
+    /// in this process or another, waits for it (up to the busy timeout)
+    /// instead of acting on what it is about to change (sm-2eo.2).
+    pub(crate) fn in_immediate_transaction<T>(
+        &self,
+        work: impl FnOnce(&Transaction) -> rusqlite::Result<T>,
+    ) -> Result<T> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
-        if draft.skip_repeat && super::audit_policy::repeats_latest(&conn, &draft) {
-            return Ok(());
-        }
-        conn.execute(
-            "INSERT INTO audit_log (ts, action, skill_id, skill_name, tool, success, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                ts,
-                draft.action,
-                draft.skill_id,
-                draft.skill_name,
-                draft.tool,
-                draft.success as i32,
-                draft.detail,
-            ],
-        )?;
-        // Only the new row's kind is pruned (sm-2eo.2). Cheap when under the
-        // cap (DELETE matches 0 rows).
-        let _ = super::audit_policy::prune_kind_of(&conn, &draft.action);
-        Ok(())
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let value = work(&tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// Read the most recent audit entries (newest first). When `limit` is

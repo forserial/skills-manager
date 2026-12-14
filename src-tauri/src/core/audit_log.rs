@@ -38,9 +38,22 @@ pub struct AuditDraft {
     pub tool: Option<String>,
     pub success: bool,
     pub detail: Option<String>,
-    /// Skip the entry when it repeats the latest one of its action about the
-    /// same skill. See [`AuditDraft::unless_repeat`].
-    pub skip_repeat: bool,
+    /// What the entry says about its skill's hold (sm-2eo.2).
+    pub hold: HoldMark,
+}
+
+/// What an entry says about its skill's hold. A held update is one hold
+/// however often it is attempted, so the log keeps which hold each skill is
+/// in and writes an entry for that same hold only once (sm-2eo.2).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum HoldMark {
+    /// Nothing: whatever holds the skill still does.
+    #[default]
+    Unrelated,
+    /// The skill is held, as this identity says.
+    Holds(String),
+    /// Whatever held the skill is over.
+    Ends,
 }
 
 impl AuditDraft {
@@ -78,11 +91,16 @@ impl AuditDraft {
         self
     }
 
-    /// Written only when the latest entry of this action about this skill
-    /// says something else, so a hold repeated at the same remote revision
-    /// is one entry (sm-2eo.2).
-    pub fn unless_repeat(mut self) -> Self {
-        self.skip_repeat = true;
+    /// The skill is held, as `identity` says: written only when the skill
+    /// is not in that same hold already (sm-2eo.2).
+    pub fn holds(mut self, identity: impl Into<String>) -> Self {
+        self.hold = HoldMark::Holds(identity.into());
+        self
+    }
+
+    /// Whatever held the skill is over, so its next hold is news (sm-2eo.2).
+    pub fn ends_hold(mut self) -> Self {
+        self.hold = HoldMark::Ends;
         self
     }
 }

@@ -54,6 +54,39 @@ pub struct UpdateSkillResult {
     /// in it mean **nothing was changed**: they are kept as a pending merge
     /// for `skills merge resolve` / the merge dialog, not approved by a token.
     pub merge: Option<crate::core::skill_update_merge::MergeReport>,
+    /// What the attempt decided against, for the audit log (sm-2eo.2).
+    #[serde(skip)]
+    pub attempted: AttemptedSource,
+}
+
+/// The source and remote revision an update attempt decided against, kept
+/// from the moment it decided (sm-2eo.2). The skill in a result is read again
+/// afterwards, when another writer may have changed it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttemptedSource {
+    pub source_ref: Option<String>,
+    pub source_branch: Option<String>,
+    pub source_subpath: Option<String>,
+    /// The full remote revision; `None` for a local source.
+    pub revision: Option<String>,
+}
+
+impl AttemptedSource {
+    fn of(binding: &Binding, revision: Option<&str>) -> Self {
+        Self {
+            source_ref: binding.source_ref.clone(),
+            source_branch: binding.source_branch.clone(),
+            source_subpath: binding.source_subpath.clone(),
+            revision: revision.map(str::to_string),
+        }
+    }
+
+    fn local(source_path: &str) -> Self {
+        Self {
+            source_ref: Some(source_path.to_string()),
+            ..Self::default()
+        }
+    }
 }
 
 impl UpdateSkillResult {
@@ -72,10 +105,16 @@ const REIMPORT_APPROVAL_DOMAIN: &str = "reimport";
 #[derive(Debug, Serialize)]
 pub struct ReimportSkillResult {
     pub skill: ManagedSkillDto,
+    /// Whether the library copy or a deployed copy changed. False when the
+    /// source matched the library copy exactly (sm-2eo.2).
+    pub content_changed: bool,
     /// Non-empty means **nothing was changed** — see [`UpdateSkillResult`].
     pub pending_removals: Vec<PendingRemoval>,
     /// Approves exactly `pending_removals` — see [`UpdateSkillResult`].
     pub removal_approval: Option<String>,
+    /// What the attempt decided against, for the audit log (sm-2eo.2).
+    #[serde(skip)]
+    pub attempted: AttemptedSource,
 }
 
 /// Where a path about to be removed lives.
@@ -891,10 +930,12 @@ pub fn delete_managed_skills_by_ids(
             crate::core::fork_files::remove_all_for_unlocked(skill_id)?;
             crate::core::baseline::forget_base_content(skill_id);
             crate::core::skill_update_merge::cleanup::forget(skill_id);
+            // A skill installed again under this id starts afresh (sm-2eo.2).
             store.log_audit(
                 AuditDraft::new("remove")
                     .skill(skill_id.clone(), skill.name.clone())
-                    .ok(),
+                    .ok()
+                    .ends_hold(),
             );
             deleted += 1;
         }
@@ -927,52 +968,54 @@ fn log_install_outcome(
     store.log_audit(draft);
 }
 
-/// Record what an update of `skill_id` did, as [`audit_policy::update_entry`]
-/// decides: nothing for an update that changed and held nothing, or that a
-/// pin refused, and one row for a hold (sm-2eo.2).
-pub fn log_update_outcome(
+/// Record what an update attempt of `skill_id` did, as
+/// [`audit_policy::update_entry`] decides (sm-2eo.2). Every update goes
+/// through [`update_git_skill_with`], which calls this once per attempt.
+pub(crate) fn log_update_outcome(
     store: &SkillStore,
     skill_id: &str,
     source_label: &str,
     outcome: Result<&UpdateSkillResult, &AppError>,
 ) {
-    let draft = match outcome {
-        Ok(result) => audit_policy::update_entry(source_label, result),
-        Err(e) => failed_update_entry(store, skill_id, e),
-    };
-    if let Some(draft) = draft {
-        store.log_audit(draft);
-    }
+    let entry = outcome.map(|result| audit_policy::update_entry(source_label, result));
+    log_attempt(store, skill_id, entry);
 }
 
-/// [`log_update_outcome`] for a local skill's re-import.
-pub fn log_reimport_outcome(
+/// [`log_update_outcome`] for a local skill's re-import, called once per
+/// attempt by [`reimport_local_skill_internal`].
+pub(crate) fn log_reimport_outcome(
     store: &SkillStore,
     skill_id: &str,
     outcome: Result<&ReimportSkillResult, &AppError>,
 ) {
-    let draft = match outcome {
-        Ok(result) => Some(audit_policy::reimport_entry(result)),
-        Err(e) => failed_update_entry(store, skill_id, e),
-    };
-    if let Some(draft) = draft {
-        store.log_audit(draft);
+    log_attempt(store, skill_id, outcome.map(audit_policy::reimport_entry));
+}
+
+/// Write the row an update attempt deserves. One that changed and held
+/// nothing writes none, but its skill's hold is over. A pin's refusal is not
+/// a failure: the update was skipped, as the owner asked (sm-69q.5), and
+/// pinning already ended any hold.
+fn log_attempt(store: &SkillStore, skill_id: &str, entry: Result<Option<AuditDraft>, &AppError>) {
+    match entry {
+        Ok(Some(draft)) => store.log_audit(draft),
+        Ok(None) => audit_policy::end_hold(store, skill_id),
+        Err(e) if e.kind == crate::core::error::ErrorKind::SkillPinned => {}
+        Err(e) => store.log_audit(failed_update_entry(store, skill_id, e)),
     }
 }
 
-/// The row of an update that failed with `e`. A pin's refusal is not a
-/// failure: the update was skipped, as the owner asked (sm-69q.5).
-fn failed_update_entry(store: &SkillStore, skill_id: &str, e: &AppError) -> Option<AuditDraft> {
-    if e.kind == crate::core::error::ErrorKind::SkillPinned {
-        return None;
-    }
+/// The row of an update that failed with `e`, which ends its skill's hold.
+fn failed_update_entry(store: &SkillStore, skill_id: &str, e: &AppError) -> AuditDraft {
     let name = store
         .get_skill_by_id(skill_id)
         .ok()
         .flatten()
         .map(|s| s.name)
         .unwrap_or_default();
-    Some(AuditDraft::new("update").skill(skill_id.to_string(), name).fail(e.to_string()))
+    AuditDraft::new("update")
+        .skill(skill_id.to_string(), name)
+        .fail(e.to_string())
+        .ends_hold()
 }
 
 #[tauri::command]
@@ -1871,17 +1914,14 @@ pub async fn update_skill(
 
     tauri::async_runtime::spawn_blocking(move || {
         // A person asked for this update: merge local changes (sm-69q.6).
-        let outcome =
-            update_git_skill_with(
-                &store,
-                &skill_id,
-                proxy_url.as_deref(),
-                Some(&cancel),
-                approved_removals.as_deref(),
-                crate::core::skill_update_merge::MergeMode::WhenLocallyChanged,
-            );
-        log_update_outcome(&store, &skill_id, "git", outcome.as_ref());
-        outcome
+        update_git_skill_with(
+            &store,
+            &skill_id,
+            proxy_url.as_deref(),
+            Some(&cancel),
+            approved_removals.as_deref(),
+            crate::core::skill_update_merge::MergeMode::WhenLocallyChanged,
+        )
     })
     .await?
 }
@@ -1894,10 +1934,7 @@ pub async fn reimport_local_skill(
 ) -> Result<ReimportSkillResult, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let outcome =
-            reimport_local_skill_internal(&store, &skill_id, approved_removals.as_deref());
-        log_reimport_outcome(&store, &skill_id, outcome.as_ref());
-        outcome
+        reimport_local_skill_internal(&store, &skill_id, approved_removals.as_deref())
     })
     .await?
 }
@@ -1941,16 +1978,9 @@ pub fn batch_update_skills_internal(
 
         match skill.source_type.as_str() {
             "git" | "skillssh" => {
-                let outcome =
-                    update_git_skill_internal(store, &skill_id, proxy_url.as_deref(), None, None);
-                log_update_outcome(store, &skill_id, "git", outcome.as_ref());
-                match outcome {
-                    Ok(result) if result.skill.update_status == source_state::SOURCE_GONE => {
-                        source_gone.push(skill.name.clone());
-                    }
-                    Ok(result) if result.skill.update_status == source_state::SOURCE_UNREACHABLE => {
-                        source_unreachable.push(skill.name.clone());
-                    }
+                match update_git_skill_internal(store, &skill_id, proxy_url.as_deref(), None, None) {
+                    // A hold first: it was decided under the lock, and the
+                    // status beside it was read again after (sm-2eo.2).
                     Ok(result) if result.is_held() => {
                         // Held back rather than applied: it would have taken
                         // away files the new version does not have, or
@@ -1958,6 +1988,12 @@ pub fn batch_update_skills_internal(
                         // nobody to ask.
                         crate::core::baseline::log_held_overwrites(&skill_id, &result);
                         held_back.push(skill.name.clone());
+                    }
+                    Ok(result) if result.skill.update_status == source_state::SOURCE_GONE => {
+                        source_gone.push(skill.name.clone());
+                    }
+                    Ok(result) if result.skill.update_status == source_state::SOURCE_UNREACHABLE => {
+                        source_unreachable.push(skill.name.clone());
                     }
                     Ok(result) => {
                         if result.content_changed {
@@ -1971,17 +2007,14 @@ pub fn batch_update_skills_internal(
             }
             // Nothing to refresh it from: as current as it can be.
             "local" if source_state::has_no_source(&skill) => unchanged += 1,
-            "local" | "import" => {
-                let outcome = reimport_local_skill_internal(store, &skill_id, None);
-                log_reimport_outcome(store, &skill_id, outcome.as_ref());
-                match outcome {
-                    Ok(result) if !result.pending_removals.is_empty() => {
-                        held_back.push(skill.name.clone());
-                    }
-                    Ok(_) => refreshed += 1,
-                    Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
+            "local" | "import" => match reimport_local_skill_internal(store, &skill_id, None) {
+                Ok(result) if !result.pending_removals.is_empty() => {
+                    held_back.push(skill.name.clone());
                 }
-            }
+                Ok(result) if result.content_changed => refreshed += 1,
+                Ok(_) => unchanged += 1,
+                Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
+            },
             _ => failed.push(format!("{}: Source type cannot be refreshed", skill.name)),
         }
     }
@@ -2095,14 +2128,18 @@ fn relink_local_skill_internal(
             .map_err(AppError::db)?;
         resync_copy_targets(store, &skill.id)?;
         sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        // A hold against the old source is over (sm-2eo.2).
+        audit_policy::end_hold(store, &skill.id);
         Ok((Vec::new(), None))
     })();
 
     match result {
         Ok((pending_removals, removal_approval)) => Ok(ReimportSkillResult {
             skill: managed_skill_by_id(store, skill_id)?,
+            content_changed: pending_removals.is_empty(),
             pending_removals,
             removal_approval,
+            attempted: AttemptedSource::local(source_path),
         }),
         Err(e) => {
             let _ = store.update_skill_check_state(skill_id, None, "error", Some(&e.message));
@@ -2148,6 +2185,8 @@ pub async fn detach_local_skill_source(
                 )
                 .map_err(AppError::db)?;
             sync_metadata::write_all_from_db_unlocked(&store).map_err(AppError::db)?;
+            // With no source, nothing holds it (sm-2eo.2).
+            audit_policy::end_hold(&store, &skill.id);
         }
 
         managed_skill_by_id(&store, &skill_id)
@@ -2268,7 +2307,23 @@ pub fn update_git_skill_internal(
 /// [`update_git_skill_internal`], merging local changes onto the new version
 /// when `merge` allows it (sm-69q.6). Only callers acting for a person who
 /// asked for this update pass `MergeMode::WhenLocallyChanged`.
+///
+/// Every update comes through here, the automatic round included, so each
+/// attempt is audited once, here (sm-2eo.2).
 pub fn update_git_skill_with(
+    store: &SkillStore,
+    skill_id: &str,
+    proxy_url: Option<&str>,
+    cancel: Option<&Arc<AtomicBool>>,
+    approved_removals: Option<&str>,
+    merge: crate::core::skill_update_merge::MergeMode,
+) -> Result<UpdateSkillResult, AppError> {
+    let outcome = attempt_git_update(store, skill_id, proxy_url, cancel, approved_removals, merge);
+    log_update_outcome(store, skill_id, "git", outcome.as_ref());
+    outcome
+}
+
+fn attempt_git_update(
     store: &SkillStore,
     skill_id: &str,
     proxy_url: Option<&str>,
@@ -2472,6 +2527,7 @@ fn repository_read_failed(
         pending_overwrites: Vec::new(),
         overwrite_reason: None,
         merge: None,
+        attempted: AttemptedSource::of(binding, remote_revision),
     })
 }
 
@@ -2778,6 +2834,8 @@ fn apply_git_skill_update(
                 pending_overwrites: overwrites.files,
                 overwrite_reason: overwrites.reason,
                 merge: merge_report,
+                // Checked under the lock to be what the skill was bound to.
+                attempted: AttemptedSource::of(binding, Some(remote_revision)),
             };
             // A held merge is recorded as the update's hold, and a merge that
             // carried the same local edits again merged nothing (sm-2eo.2).
@@ -3008,6 +3066,8 @@ pub fn set_git_source_internal(
             )
             .map_err(AppError::db)?;
         source_committed.set(true);
+        // A hold against the old source is over (sm-2eo.2).
+        audit_policy::end_hold(store, &skill.id);
         resync_copy_targets(store, &skill.id)?;
         sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
         crate::core::baseline::on_upstream_accepted_unlocked(&skill.id, &skill.name, &remote_revision, crate::core::baseline::Origin::Install, &skill_dir);
@@ -3143,6 +3203,8 @@ pub fn keep_skill_as_local_internal(
     }
     source_state::forget_source_files_unlocked(&skill.id, &source_files);
     source_state::clear_keeping_local(&skill.id);
+    // With no source, nothing holds it (sm-2eo.2).
+    audit_policy::end_hold(store, &skill.id);
 
     let detail = if !already_local {
         let previous = previous_source_ref.as_deref().unwrap_or("an unrecorded source");
@@ -3198,7 +3260,20 @@ fn save_as_local(store: &SkillStore, skill: &SkillRecord) -> Result<(), AppError
 /// `approved_removals` mirrors the git path: without it — or with one that no
 /// longer matches the recomputed list — a re-import that would take away files
 /// the source does not have stops and reports them.
+///
+/// Every re-import comes through here, so each attempt is audited once, here
+/// (sm-2eo.2).
 pub fn reimport_local_skill_internal(
+    store: &SkillStore,
+    skill_id: &str,
+    approved_removals: Option<&str>,
+) -> Result<ReimportSkillResult, AppError> {
+    let outcome = attempt_reimport(store, skill_id, approved_removals);
+    log_reimport_outcome(store, skill_id, outcome.as_ref());
+    outcome
+}
+
+fn attempt_reimport(
     store: &SkillStore,
     skill_id: &str,
     approved_removals: Option<&str>,
@@ -3242,7 +3317,7 @@ pub fn reimport_local_skill_internal(
         .update_skill_update_status(skill_id, "updating")
         .map_err(AppError::db)?;
 
-    let result = (|| -> Result<(Vec<PendingRemoval>, Option<String>), AppError> {
+    let result = (|| -> Result<(Vec<PendingRemoval>, Option<String>, bool), AppError> {
         let _lock = RepoLock::acquire_foreground("reimport local skill").map_err(AppError::db)?;
         let stage = StagedSkill::new(&skill.central_path)?;
         let staged_path = stage.contents();
@@ -3267,10 +3342,17 @@ pub fn reimport_local_skill_internal(
             store
                 .update_skill_update_status(&skill.id, &skill.update_status)
                 .map_err(AppError::db)?;
-            return Ok((pending, Some(approval)));
+            return Ok((pending, Some(approval), false));
         }
 
-        swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
+        // A source that matches the library copy exactly leaves the copy in
+        // place, and the re-import changed something only if it put a drifted
+        // deployed copy right (sm-2eo.2).
+        let library = Path::new(&skill.central_path);
+        let library_changed = !trees_match(&staged_path, library);
+        if library_changed {
+            swap_skill_directory(&staged_path, library)?;
+        }
         store
             .update_skill_after_install(
                 &skill.id,
@@ -3282,16 +3364,18 @@ pub fn reimport_local_skill_internal(
                 "local_only",
             )
             .map_err(AppError::db)?;
-        resync_copy_targets(store, &skill.id)?;
+        let copies_rewritten = resync_stale_copies(store, &skill.id)?;
         sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
-        Ok((Vec::new(), None))
+        Ok((Vec::new(), None, library_changed || copies_rewritten > 0))
     })();
 
     match result {
-        Ok((pending_removals, removal_approval)) => Ok(ReimportSkillResult {
+        Ok((pending_removals, removal_approval, content_changed)) => Ok(ReimportSkillResult {
             skill: managed_skill_by_id(store, skill_id)?,
+            content_changed,
             pending_removals,
             removal_approval,
+            attempted: AttemptedSource::local(&source_path),
         }),
         Err(e) => {
             let _ = store.update_skill_check_state(skill_id, None, "error", Some(&e.message));
@@ -3313,7 +3397,7 @@ pub fn store_installed_skill_unlocked(
         .get_skill_by_central_path(&central_path)
         .map_err(AppError::db)?
         .is_some();
-    store_installed_skill_inner(store, result, metadata, active_scenario_id).inspect_err(|_| {
+    let skill_id = store_installed_skill_inner(store, result, metadata, active_scenario_id).inspect_err(|_| {
         let inserted = (!had_record)
             .then(|| store.get_skill_by_central_path(&central_path).ok().flatten())
             .flatten();
@@ -3323,7 +3407,10 @@ pub fn store_installed_skill_unlocked(
             &result.central_path,
             result.created_folder,
         );
-    })
+    })?;
+    // Installed afresh: any hold from before is over (sm-2eo.2).
+    audit_policy::end_hold(store, &skill_id);
+    Ok(skill_id)
 }
 
 fn store_installed_skill_inner(
@@ -3971,7 +4058,58 @@ pub fn swap_skill_directory(staged_path: &Path, current_path: &Path) -> Result<(
     Ok(())
 }
 
+/// Whether two skill folders hold exactly the same tree: the same paths,
+/// each the same kind of entry, files with the same bytes and links with the
+/// same target. Anything that cannot be read counts as a difference.
+fn trees_match(left: &Path, right: &Path) -> bool {
+    let (Ok(left_entries), Ok(right_entries)) = (tree_entries(left), tree_entries(right)) else {
+        return false;
+    };
+    left_entries == right_entries
+        && left_entries.iter().all(|(path, entry)| {
+            *entry != TreeEntry::File || same_bytes(&left.join(path), &right.join(path))
+        })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TreeEntry {
+    Dir,
+    File,
+    Link(PathBuf),
+}
+
+/// Every entry under `root`, by its path relative to `root`.
+fn tree_entries(root: &Path) -> std::io::Result<std::collections::BTreeMap<PathBuf, TreeEntry>> {
+    let mut entries = std::collections::BTreeMap::new();
+    for entry in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
+        let entry = entry.map_err(std::io::Error::from)?;
+        let kind = entry.file_type();
+        let tree_entry = if kind.is_symlink() {
+            TreeEntry::Link(std::fs::read_link(entry.path())?)
+        } else if kind.is_dir() {
+            TreeEntry::Dir
+        } else {
+            TreeEntry::File
+        };
+        let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        entries.insert(relative.to_path_buf(), tree_entry);
+    }
+    Ok(entries)
+}
+
+fn same_bytes(left: &Path, right: &Path) -> bool {
+    match (std::fs::read(left), std::fs::read(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
 pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), AppError> {
+    resync_stale_copies(store, skill_id).map(|_| ())
+}
+
+/// [`resync_copy_targets`], returning how many deployed copies it rewrote.
+fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppError> {
     let skill = store
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
@@ -3981,6 +4119,7 @@ pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), App
         .get_targets_for_skill(skill_id)
         .map_err(AppError::db)?;
 
+    let mut rewritten = 0;
     for target in targets {
         if target.mode != "copy" {
             continue;
@@ -4019,9 +4158,10 @@ pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), App
             ..target
         };
         store.insert_target(&updated_target).map_err(AppError::db)?;
+        rewritten += 1;
     }
 
-    Ok(())
+    Ok(rewritten)
 }
 
 #[tauri::command]
