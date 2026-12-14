@@ -38,8 +38,9 @@
 //! one it decided on. Each stay of a skill in one hold is an episode, which
 //! keeps what its rows say: an attempt that met the episode writes a row of
 //! its own only when its final word changes that ([`publish`]). Written
-//! before the row of the attempt that began the episode, it takes that
-//! row's place.
+//! before the row of the attempt that began the episode, it is what the
+//! episode's rows say: that attempt's row follows only if its final word is
+//! another, as what it found.
 //!
 //! A pull ends the holds of the skills whose library folders it changed,
 //! on every route that pulls ([`HeldBeforePull`]).
@@ -276,13 +277,13 @@ pub fn reserve(
 
 /// Write the final row of an attempt that reserved its row when it decided
 /// ([`reserve`]): `row`, refined off the lock since, or the reserved one
-/// itself when its last word is no row, in the place of the intent it kept,
-/// unless a later attempt's row took that place. An attempt that met the
-/// hold episode its skill was in kept none: its row is written only if the
+/// itself when its last word is no row, in the place of the intent it kept.
+/// Once a later attempt's row of its hold episode was written first, only a
+/// final word that differs from that row is. An attempt that met the hold
+/// episode its skill was in kept none: its row is written only if the
 /// episode is still the skill's and the row changes what the episode's rows
-/// say. An attempt that reserved no row writes none.
-/// Best effort: a row kept as an intent and not written now is written once
-/// this store is closed.
+/// say. An attempt that reserved no row writes none. Best effort: a row kept
+/// as an intent and not written now is written once this store is closed.
 pub fn publish(store: &SkillStore, decided: &DecidedAt, row: Option<AuditDraft>) {
     match &decided.reserved {
         Some(Reserved::Intent { key, episode }) => {
@@ -570,11 +571,13 @@ fn settle(
 /// whether it is news. The row of the attempt that `began` the episode is,
 /// in its intent's place. A later attempt's is only while the episode is
 /// its skill's and if it holds the skill as another identity than the
-/// episode's rows do: a reason refined since. Written first, it takes the
-/// place of the intent that began the episode, which then writes no row:
-/// the episode's rows say what this one does already, from a newer
-/// decision. Either is what the episode's rows say from then on, unless a
-/// newer decision's row said something already.
+/// episode's rows do: a reason refined since. Written first, it is noted in
+/// the intent that began the episode, whose row is then written only if it
+/// says something else ([`audit_log::supersede_intent`]). Either is what
+/// the episode's rows say from then on, unless a newer decision's row said
+/// something already: the beginning row that follows a later one is
+/// written as what its attempt found, and the later one stays the
+/// episode's.
 fn settle_episode_row(
     conn: &Connection,
     skill_id: &str,
@@ -588,11 +591,11 @@ fn settle_episode_row(
     if !(news && in_episode) {
         return Ok(news);
     }
-    // The episode's first row is written now: a later attempt's takes the
-    // place of the intent that began it.
+    // The episode's first row is written now: a later attempt's is noted in
+    // the intent that began it.
     if let Some(opened_by) = slot.opened_by.take() {
         if !began {
-            audit_log::delete_intent(conn, &opened_by)?;
+            audit_log::supersede_intent(conn, &opened_by, &row.identity)?;
         }
     }
     if row.epoch >= slot.published_epoch {

@@ -398,7 +398,7 @@ impl<'a> Journal<'a> {
         // Read again: an update about to replace the folder may have
         // witnessed since that it landed.
         if let Some(intent) = read_intent(&tx, key)? {
-            if true_as_read || intent.landed {
+            if (true_as_read || intent.landed) && intent.row_is_news(&intent.draft) {
                 super::audit_policy::write(&tx, intent.ts, &intent.draft)?;
             }
             delete_intent(&tx, key)?;
@@ -594,6 +594,10 @@ struct Intent {
     /// whatever replaced it since ([`note_landed`]).
     #[serde(default)]
     landed: bool,
+    /// The identity a later attempt's row wrote for the hold episode this
+    /// intent began, written before this one ([`supersede_intent`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<String>,
 }
 
 impl Intent {
@@ -606,6 +610,20 @@ impl Intent {
         match &self.applied {
             Some(applied) => self.landed || applied.landed(recorded_hash),
             None => settling == Settling::StoreClosed,
+        }
+    }
+
+    /// Whether `row`, written in this intent's place, is news. Once a later
+    /// attempt's row of its hold episode was written first, only this
+    /// attempt's final word on the hold is, and only if it holds the skill
+    /// as another identity: the reserved row itself says what was known
+    /// before either looked off the lock.
+    fn row_is_news(&self, row: &AuditDraft) -> bool {
+        match &self.superseded_by {
+            None => true,
+            Some(written) => {
+                matches!(&row.hold, HoldMark::Begins(final_row) if final_row.identity != *written)
+            }
         }
     }
 }
@@ -657,6 +675,7 @@ pub(crate) fn insert_intent(
         draft: settled(draft),
         applied,
         landed: false,
+        superseded_by: None,
     };
     let key = format!("{INTENT_KEY_PREFIX}{}", uuid::Uuid::now_v7().simple());
     conn.execute(
@@ -782,16 +801,36 @@ fn settled(mut draft: AuditDraft) -> AuditDraft {
 }
 
 /// Write `draft`'s row in the place of the intent `key`, inside `conn`'s
-/// open transaction, if the intent is still there.
+/// open transaction, if the intent is still there and the row is news
+/// ([`Intent::row_is_news`]).
 fn replace_intent(
     conn: &Connection,
     key: &str,
     ts: i64,
     draft: &AuditDraft,
 ) -> rusqlite::Result<()> {
-    if read_intent(conn, key)?.is_some() {
-        super::audit_policy::write(conn, ts, draft)?;
+    if let Some(intent) = read_intent(conn, key)? {
+        if intent.row_is_news(draft) {
+            super::audit_policy::write(conn, ts, draft)?;
+        }
         delete_intent(conn, key)?;
+    }
+    Ok(())
+}
+
+/// Note in the intent `key`, inside `conn`'s open transaction, that a later
+/// attempt's row of the hold episode it began was written first, holding
+/// the skill as `identity`: the intent's own row is then news only if its
+/// attempt's final word differs. Once the intent is settled, nothing
+/// changes.
+pub(crate) fn supersede_intent(
+    conn: &Connection,
+    key: &str,
+    identity: &str,
+) -> rusqlite::Result<()> {
+    if let Some(mut intent) = read_intent(conn, key)? {
+        intent.superseded_by = Some(identity.to_string());
+        rewrite_intent(conn, key, &intent)?;
     }
     Ok(())
 }
@@ -854,10 +893,7 @@ fn intent_value(intent: &Intent) -> rusqlite::Result<String> {
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
 }
 
-/// Take out the intent `key`, if it is still there, inside `conn`'s open
-/// transaction. Its row is not written: the caller writes it or one that
-/// takes its place.
-pub(crate) fn delete_intent(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+fn delete_intent(conn: &Connection, key: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
     Ok(())
 }

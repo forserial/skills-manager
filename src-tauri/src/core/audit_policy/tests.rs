@@ -2151,6 +2151,60 @@ fn a_hold_a_later_attempt_refined_is_not_logged_again_when_the_library_next_open
     assert_one_unrecoverable_row(&lib);
 }
 
+/// Two attempts decide the same hold for a baseline not backfilled. The
+/// first finds it so off the lock; the second, after upstream dropped the
+/// baseline's revision, finds it unrecoverable and writes its row first.
+fn hold_found_two_ways(store: &SkillStore, id: &str) -> [UpdateSkillResult; 2] {
+    let first = decided_hold(store, id, OverwriteReason::BaselineNotBackfilled);
+    let mut second = decided_hold(store, id, OverwriteReason::BaselineNotBackfilled);
+    second.overwrite_reason = Some(OverwriteReason::BaselineUnrecoverable);
+    [first, second]
+}
+
+fn assert_both_reasons_logged(lib: &Library) {
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        details(&rows)[0].contains("(baseline_unrecoverable)"),
+        "{rows:?}"
+    );
+    assert!(
+        details(&rows)[1].contains("(baseline_not_backfilled)"),
+        "{rows:?}"
+    );
+    assert_eq!(intents(lib), 0);
+}
+
+#[test]
+fn two_attempts_that_find_one_hold_for_different_reasons_log_both_when_the_later_writes_first() {
+    use OverwriteReason::{BaselineNotBackfilled as NotBackfilled, BaselineUnrecoverable};
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let [first, second] = hold_found_two_ways(&lib.store, "a");
+
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+    assert_both_reasons_logged(&lib);
+
+    // The later reason is the hold's: an attempt that finds it again is no
+    // news.
+    hold_refined(&lib.store, "a", NotBackfilled, BaselineUnrecoverable);
+    assert_both_reasons_logged(&lib);
+}
+
+#[test]
+fn an_attempt_that_found_its_hold_for_another_reason_logs_it_after_the_hold_ended() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let [first, second] = hold_found_two_ways(&lib.store, "a");
+
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+    pinning::pin(&lib.store, "a", None).unwrap();
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+
+    assert_both_reasons_logged(&lib);
+}
+
 #[test]
 fn a_windows_path_in_a_detail_is_kept_whole_in_the_log_and_the_journal() {
     let lib = library();
