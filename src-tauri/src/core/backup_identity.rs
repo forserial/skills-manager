@@ -603,7 +603,7 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
         explain(scrub(error, &secrets, from_http), &used, not_found)
     });
     if let Some(dir) = settings {
-        if let Err(error) = persist(dir, url, scope, source, result.is_ok()) {
+        if let Err(error) = persist_at(dir, url, scope, source, result.is_ok(), ended_at) {
             log::warn!(
                 "Could not record which credential reached the backup remote: {}",
                 backup_health::sanitize(&format!("{error:#}"))
@@ -1240,6 +1240,19 @@ fn persist(
     source: CredentialSource,
     succeeded: bool,
 ) -> Result<()> {
+    persist_at(dir, url, scope, source, succeeded, Utc::now())
+}
+
+/// [`persist`] for a contact that ended `at`: the same time the contact
+/// record keeps for it, so one contact is one time (sm-2eo.7).
+fn persist_at(
+    dir: &Path,
+    url: &str,
+    scope: Scope,
+    source: CredentialSource,
+    succeeded: bool,
+    at: DateTime<Utc>,
+) -> Result<()> {
     let Some(mut conn) = backup_health::connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
         return Ok(());
     };
@@ -1254,7 +1267,7 @@ fn persist(
             contact: RemoteContact {
                 remote,
                 credential_source: source,
-                at: Utc::now().to_rfc3339(),
+                at: at.to_rfc3339(),
                 succeeded,
             },
             endpoint: Some(endpoint),
