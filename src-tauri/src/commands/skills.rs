@@ -2385,7 +2385,7 @@ fn attempt_git_update(
         Ok(revision) => revision,
         Err(e) => {
             let previous = skill.remote_revision.as_deref();
-            return repository_read_failed(store, &skill, &binding, previous, AppError::git(e.to_string()));
+            return repository_read_failed(store, &skill, &binding, previous, UpdatingMarker::NotSet, AppError::git(e.to_string()));
         }
     };
 
@@ -2406,7 +2406,14 @@ fn attempt_git_update(
                 restore_cancelled(store, &skill, &binding)?;
                 return Err(err);
             }
-            return repository_read_failed(store, &skill, &binding, Some(&remote_revision), err);
+            return repository_read_failed(
+                store,
+                &skill,
+                &binding,
+                Some(&remote_revision),
+                UpdatingMarker::Set,
+                err,
+            );
         }
     };
     let result = apply_git_skill_update(
@@ -2511,15 +2518,28 @@ fn restore_cancelled(store: &SkillStore, skill: &SkillRecord, binding: &Binding)
     Ok(())
 }
 
-/// Reading the repository of `skill` failed with `err`, before anything was
-/// changed. A repository that did not answer leaves the skill
-/// `source_unreachable` (sm-2eo.4): the update has an answer, not a failure,
-/// so the caller can report the state. Anything else is an error.
+/// Whether an update attempt had marked its skill `updating` when reading
+/// its repository failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdatingMarker {
+    /// Not yet: the remote revision could not be looked up.
+    NotSet,
+    /// Set: the revision could not be fetched.
+    Set,
+}
+
+/// Reading the repository of `skill` failed with `err`, before anything but
+/// the `marker` was changed. A repository that did not answer leaves the
+/// skill `source_unreachable` (sm-2eo.4): the update has an answer, not a
+/// failure, so the caller can report the state, as read back under the lock
+/// it is recorded under. Anything else is an error, and so is a state that
+/// cannot be recorded; the skill is then not left `updating` (sm-2eo.2).
 fn repository_read_failed(
     store: &SkillStore,
     skill: &SkillRecord,
     binding: &Binding,
     remote_revision: Option<&str>,
+    marker: UpdatingMarker,
     err: AppError,
 ) -> Result<UpdateSkillResult, AppError> {
     if source_state::status_for_contact_failure(&err.message) != source_state::SOURCE_UNREACHABLE {
@@ -2528,42 +2548,91 @@ fn repository_read_failed(
         }
         return Err(err);
     }
-    let decided = {
+    let unreachable = {
         let _lock = RepoLock::acquire_foreground("record unreachable source").map_err(AppError::db)?;
         if binding.bound_row(store, &skill.id)?.is_none() {
             return Err(binding_changed(skill));
         }
-        let mut unreachable = decided_result(store, &skill.id, binding, remote_revision)?;
-        unreachable.skill.update_status = source_state::SOURCE_UNREACHABLE.to_string();
-        unreachable.skill.last_check_error = Some(err.message.clone());
-        let decided = reserve_audit_row(store, &unreachable, None)?;
-        let recorded = (|| -> Result<(), AppError> {
-            source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
-            store
-                .update_skill_check_state(
-                    &skill.id,
-                    remote_revision,
-                    source_state::SOURCE_UNREACHABLE,
-                    Some(&err.message),
-                )
-                .map_err(AppError::db)
-        })();
-        if let Err(write_err) = recorded {
-            audit_policy::abandon(store, &skill.id, &decided);
-            return Err(write_err);
+        let recorded = record_unreachable_unlocked(store, skill, binding, remote_revision, &err);
+        if recorded.is_err() && marker == UpdatingMarker::Set {
+            if let Err(restore_err) = unmark_updating_unlocked(store, skill) {
+                log::warn!(
+                    "could not take back the updating marker of {}: {}",
+                    skill.id,
+                    restore_err.message
+                );
+            }
         }
-        Some(decided)
+        recorded?
     };
-    Ok(UpdateSkillResult {
-        skill: managed_skill_by_id(store, &skill.id)?,
-        content_changed: false,
-        pending_removals: Vec::new(),
-        removal_approval: None,
-        pending_overwrites: Vec::new(),
-        overwrite_reason: None,
-        merge: None,
-        attempted: AttemptedSource::of(binding, remote_revision, decided),
-    })
+    #[cfg(test)]
+    if let Some(hook) = AFTER_UNREACHABLE_RECORDED.take() {
+        hook();
+    }
+    Ok(unreachable)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by the next attempt on this thread that records an unreachable
+    /// source, once it has let go of the repo lock and before it returns: a
+    /// test records another answer for the skill there (sm-2eo.2).
+    pub(crate) static AFTER_UNREACHABLE_RECORDED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Record that the repository of `skill` did not answer with `err`: its
+/// audit row reserved first, then the state, read back before the lock is
+/// let go, so the attempt reports its own diagnosis, never a later one's
+/// (sm-2eo.2). Call with the repo lock held, the skill still bound to
+/// `binding`.
+fn record_unreachable_unlocked(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    binding: &Binding,
+    remote_revision: Option<&str>,
+    err: &AppError,
+) -> Result<UpdateSkillResult, AppError> {
+    let mut unreachable = decided_result(store, &skill.id, binding, remote_revision)?;
+    unreachable.skill.update_status = source_state::SOURCE_UNREACHABLE.to_string();
+    unreachable.skill.last_check_error = Some(err.message.clone());
+    let decided = reserve_audit_row(store, &unreachable, None)?;
+    let recorded = (|| -> Result<ManagedSkillDto, AppError> {
+        source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
+        store
+            .update_skill_check_state(
+                &skill.id,
+                remote_revision,
+                source_state::SOURCE_UNREACHABLE,
+                Some(&err.message),
+            )
+            .map_err(AppError::db)?;
+        managed_skill_by_id(store, &skill.id)
+    })();
+    match recorded {
+        Ok(recorded) => Ok(UpdateSkillResult {
+            skill: recorded,
+            attempted: AttemptedSource::of(binding, remote_revision, Some(decided)),
+            ..unreachable
+        }),
+        Err(write_err) => {
+            audit_policy::abandon(store, &skill.id, &decided);
+            Err(write_err)
+        }
+    }
+}
+
+/// Put back the status `skill` had before this attempt marked it updating,
+/// if that marker is still there. Call with the repo lock held, the skill
+/// still bound to what the attempt read.
+fn unmark_updating_unlocked(store: &SkillStore, skill: &SkillRecord) -> Result<(), AppError> {
+    let current = store.get_skill_by_id(&skill.id).map_err(AppError::db)?;
+    if current.is_some_and(|current| current.update_status == "updating") {
+        store
+            .update_skill_update_status(&skill.id, &skill.update_status)
+            .map_err(AppError::db)?;
+    }
+    Ok(())
 }
 
 /// What an attempt at `skill_id` that decided against `binding` and
@@ -2852,6 +2921,10 @@ fn apply_git_skill_update(
             };
             decided = Some(reserve_audit_row(store, &applied, Some(lands))?);
             swap_skill_directory(&stage.contents(), Path::new(&skill.central_path))?;
+            // Its row is true from here, whatever replaces the folder later.
+            if let Some(decided) = &decided {
+                audit_policy::note_landed(store, decided);
+            }
             store
                 .update_skill_source_metadata(
                     &skill.id,
@@ -5782,12 +5855,12 @@ mod tests {
 
         let read = Binding::of(&repo.store, &snapshot).unwrap();
         let unreachable = || AppError::git("fatal: unable to access: Could not resolve host: example.test");
-        let err = repository_read_failed(&repo.store, &snapshot, &read, None, unreachable()).unwrap_err();
+        let err = repository_read_failed(&repo.store, &snapshot, &read, None, UpdatingMarker::NotSet, unreachable()).unwrap_err();
         assert!(err.message.contains("re-pointed"), "{}", err.message);
         assert_eq!(kept(&stored_skill(&repo.store, "a")), kept(&repointed));
 
         repo.store.delete_skill("a").unwrap();
-        assert!(repository_read_failed(&repo.store, &snapshot, &read, None, unreachable()).is_err());
+        assert!(repository_read_failed(&repo.store, &snapshot, &read, None, UpdatingMarker::NotSet, unreachable()).is_err());
         assert!(repo.store.get_skill_by_id("a").unwrap().is_none());
     }
 
@@ -5831,9 +5904,9 @@ mod tests {
         let missing = "0123456789abcdef0123456789abcdef01234567";
         superseded(try_apply_read(&repo.store, &snapshot, &read, &source, &dir, missing), "error");
         let inconclusive = AppError::git("fatal: Remote branch dev not found in upstream origin");
-        superseded(repository_read_failed(&repo.store, &snapshot, &read, None, inconclusive), "read error");
+        superseded(repository_read_failed(&repo.store, &snapshot, &read, None, UpdatingMarker::NotSet, inconclusive), "read error");
         let offline = AppError::git("fatal: unable to access: Could not resolve host: example.test");
-        superseded(repository_read_failed(&repo.store, &snapshot, &read, None, offline), "unreachable");
+        superseded(repository_read_failed(&repo.store, &snapshot, &read, None, UpdatingMarker::NotSet, offline), "unreachable");
         superseded(mark_updating(&repo.store, &snapshot, &read).map(|_| unreachable!()), "start");
         superseded(restore_cancelled(&repo.store, &snapshot, &read).map(|_| unreachable!()), "cancel");
     }
@@ -5938,9 +6011,9 @@ mod tests {
         };
 
         let offline = AppError::git("fatal: unable to access: Could not resolve host: example.test");
-        superseded(repository_read_failed(&repo.store, &older, &older_read, Some(&first), offline), "unreachable");
+        superseded(repository_read_failed(&repo.store, &older, &older_read, Some(&first), UpdatingMarker::Set, offline), "unreachable");
         let inconclusive = AppError::git("fatal: Remote branch dev not found in upstream origin");
-        superseded(repository_read_failed(&repo.store, &older, &older_read, Some(&first), inconclusive), "error");
+        superseded(repository_read_failed(&repo.store, &older, &older_read, Some(&first), UpdatingMarker::Set, inconclusive), "error");
         git_in(&dir, &["rm", "-rq", "skills/a"]);
         let gone = commit_file(&dir, "README.md", "a moved out\n");
         superseded(try_apply_read(&repo.store, &older, &older_read, &source, &dir, &gone), "gone");
@@ -6042,7 +6115,7 @@ mod tests {
 
         let inconclusive = AppError::git("fatal: Remote branch dev not found in upstream origin");
         let read = Binding::of(&repo.store, &snapshot).unwrap();
-        let err = repository_read_failed(&repo.store, &snapshot, &read, Some("other"), inconclusive).unwrap_err();
+        let err = repository_read_failed(&repo.store, &snapshot, &read, Some("other"), UpdatingMarker::Set, inconclusive).unwrap_err();
         assert!(err.message.contains("Remote branch"));
         let after = stored_skill(&repo.store, "a");
         assert_eq!(after.update_status, source_state::SOURCE_UNREACHABLE);

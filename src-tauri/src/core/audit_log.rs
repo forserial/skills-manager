@@ -75,6 +75,25 @@ pub enum HoldMark {
     Holds(String),
     /// Whatever held the skill is over.
     Ends,
+    /// The final row of the attempt that began a hold episode, in the place
+    /// of its intent.
+    Begins(EpisodeRow),
+    /// The final row of an attempt that met the hold episode its skill was
+    /// in: news only if it changes what that episode's rows say.
+    Confirms(EpisodeRow),
+}
+
+/// The final row of an update attempt that met a hold episode as it decided
+/// (sm-2eo.2). Its reason can be refined after the attempt decided, so it
+/// may hold the skill as another identity than the episode began with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeRow {
+    /// The episode, as the epoch of the decision that began it.
+    pub episode: u64,
+    /// The epoch the attempt decided at.
+    pub epoch: u64,
+    /// The identity of the hold, as the attempt finally holds the skill.
+    pub identity: String,
 }
 
 /// Where a skill's hold stood when an update attempt decided its outcome:
@@ -97,10 +116,15 @@ pub struct DecidedAt {
 /// What an update attempt reserved for its row when it decided (sm-2eo.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reserved {
-    /// No row: its outcome repeats the hold its skill is in, or is no news.
+    /// No row: its outcome is no news.
     NoRow,
-    /// The key of the intent its final row replaces.
-    Intent(String),
+    /// An intent its final row replaces, under `key`; `episode` is the hold
+    /// episode it began, if its row is a hold.
+    Intent { key: String, episode: u64 },
+    /// No intent: its outcome met the hold episode `episode` its skill is in.
+    /// Its final row is written only if it changes what that episode's rows
+    /// say.
+    Confirming { episode: u64 },
 }
 
 impl AuditDraft {
@@ -359,10 +383,8 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
-    /// Write the row of the intent `key` in its place if it is true, and
-    /// take the intent out. A row about an update that replaces the skill's
-    /// folder is true once the folder landed; any other is true as it was
-    /// decided, unless the attempt failed: the failure it reports stands.
+    /// Write the row of the intent `key`, read as `intent`, in its place if
+    /// it is true ([`Intent::is_true`]), and take the intent out.
     fn settle(&self, key: &str, intent: &Intent, settling: Settling) -> anyhow::Result<()> {
         let recorded_hash = intent
             .draft
@@ -370,14 +392,13 @@ impl<'a> Journal<'a> {
             .as_deref()
             .and_then(|skill_id| self.store.get_skill_by_id(skill_id).ok().flatten())
             .and_then(|skill| skill.content_hash);
-        let true_now = match &intent.applied {
-            Some(applied) => applied.landed(recorded_hash.as_deref()),
-            None => settling == Settling::StoreClosed,
-        };
+        let true_as_read = intent.is_true(recorded_hash.as_deref(), settling);
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if read_intent(&tx, key)?.is_some() {
-            if true_now {
+        // Read again: an update about to replace the folder may have
+        // witnessed since that it landed.
+        if let Some(intent) = read_intent(&tx, key)? {
+            if true_as_read || intent.landed {
                 super::audit_policy::write(&tx, intent.ts, &intent.draft)?;
             }
             delete_intent(&tx, key)?;
@@ -549,7 +570,8 @@ fn lock_file(path: &Path) -> anyhow::Result<File> {
 // ([`super::audit_policy::reserve`]). Its final row takes the intent's place
 // ([`publish`]). Should the app stop first, the next store to open the
 // library, or to read its log, writes the intent's row, unless it reports an
-// update whose files did not land ([`AppliedUpdate`]).
+// update whose files did not land ([`AppliedUpdate`]). Those that landed are
+// written in the order their attempts decided.
 
 /// Prefix of the `settings` key of an intent.
 const INTENT_KEY_PREFIX: &str = "audit_pending:";
@@ -568,6 +590,24 @@ struct Intent {
     draft: AuditDraft,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied: Option<AppliedUpdate>,
+    /// Whether the folder of its `applied` update is known to have landed,
+    /// whatever replaced it since ([`note_landed`]).
+    #[serde(default)]
+    landed: bool,
+}
+
+impl Intent {
+    /// Whether its row is true. A row about an update that replaces the
+    /// skill's folder is true once the folder landed: witnessed so, still
+    /// there, or recorded by the database as `recorded_hash`. Any other is
+    /// true as it was decided, unless the attempt failed: the failure it
+    /// reports stands.
+    fn is_true(&self, recorded_hash: Option<&str>, settling: Settling) -> bool {
+        match &self.applied {
+            Some(applied) => self.landed || applied.landed(recorded_hash),
+            None => settling == Settling::StoreClosed,
+        }
+    }
 }
 
 /// What an update that replaces a skill's library folder puts there: its
@@ -616,22 +656,22 @@ pub(crate) fn insert_intent(
         ts: now_seconds(),
         draft: settled(draft),
         applied,
+        landed: false,
     };
     let key = format!("{INTENT_KEY_PREFIX}{}", uuid::Uuid::now_v7().simple());
-    let value = serde_json::to_string(&intent)
-        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)",
-        params![key, value],
+        params![key, intent_value(&intent)?],
     )?;
     Ok(key)
 }
 
 /// Write `final_row`, an update attempt's last word, in the place of the
 /// intent `key` it kept when it decided; `None` writes the intent's own row.
-/// Once the intent is settled already, nothing is written. While a
-/// transaction is open on the store's connection, it is journaled to be
-/// written when that ends.
+/// What `final_row` says about its skill's hold is what the policy settles
+/// as it is written ([`super::audit_policy::publish`]). Once the intent is
+/// settled already, nothing is written. While a transaction is open on the
+/// store's connection, it is journaled to be written when that ends.
 pub(crate) fn publish(
     store: &SkillStore,
     key: &str,
@@ -648,7 +688,75 @@ pub(crate) fn publish(
             None => return Ok(()),
         },
     };
-    journal.write_or_journal(JournaledEntry::new(settled(draft), Some(key.to_string())))
+    journal.write_or_journal(JournaledEntry::new(draft, Some(key.to_string())))
+}
+
+/// Witness in the intent `key` that the folder its update puts in place has
+/// landed, so its row stays true whatever replaces that folder later. Once
+/// the intent is settled, nothing changes.
+pub(crate) fn note_landed(store: &SkillStore, key: &str) -> anyhow::Result<()> {
+    let mut conn = store
+        .conn
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+    if !conn.is_autocommit() {
+        anyhow::bail!("a transaction is open on the database");
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(mut intent) = read_intent(&tx, key)? {
+        intent.landed = true;
+        rewrite_intent(&tx, key, &intent)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Witness as landed every intent of an update into `skill_dir` whose folder
+/// is there now, before another update replaces it: once it is gone, nothing
+/// else tells that its row is true. Only the intents of this store,
+/// `own_owner`, and of stores that are closed. Inside `conn`'s open
+/// transaction, under the repo lock, so no attempt is between keeping its
+/// intent and its last write.
+pub(crate) fn latch_landed(
+    conn: &Connection,
+    state_dir: &Path,
+    own_owner: Option<&str>,
+    skill_dir: &str,
+) -> rusqlite::Result<()> {
+    for (key, mut intent) in read_intents(conn)? {
+        let Some(applied) = &intent.applied else {
+            continue;
+        };
+        if intent.landed || applied.skill_dir != skill_dir {
+            continue;
+        }
+        let ours_to_witness =
+            own_owner == Some(intent.owner.as_str()) || owner_is_closed(state_dir, &intent.owner);
+        if !ours_to_witness {
+            continue;
+        }
+        let recorded = recorded_hash(conn, intent.draft.skill_id.as_deref())?;
+        if applied.landed(recorded.as_deref()) {
+            intent.landed = true;
+            rewrite_intent(conn, &key, &intent)?;
+        }
+    }
+    Ok(())
+}
+
+/// The content hash the database records for the folder of `skill_id`.
+fn recorded_hash(conn: &Connection, skill_id: Option<&str>) -> rusqlite::Result<Option<String>> {
+    let Some(skill_id) = skill_id else {
+        return Ok(None);
+    };
+    let hash: Option<Option<String>> = conn
+        .query_row(
+            "SELECT content_hash FROM skills WHERE id = ?1",
+            params![skill_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(hash.flatten())
 }
 
 /// Settle the intent `key` of an update attempt that failed after it kept
@@ -730,6 +838,20 @@ fn read_intent(conn: &Connection, key: &str) -> rusqlite::Result<Option<Intent>>
         )
         .optional()?;
     Ok(value.and_then(|value| serde_json::from_str(&value).ok()))
+}
+
+/// Write `intent` back under `key`, if it is still there.
+fn rewrite_intent(conn: &Connection, key: &str, intent: &Intent) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE settings SET value = ?2 WHERE key = ?1",
+        params![key, intent_value(intent)?],
+    )?;
+    Ok(())
+}
+
+fn intent_value(intent: &Intent) -> rusqlite::Result<String> {
+    serde_json::to_string(intent)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
 }
 
 fn delete_intent(conn: &Connection, key: &str) -> rusqlite::Result<()> {
@@ -821,26 +943,41 @@ fn owner_of_claim_file(file_name: &str) -> Option<&str> {
     is_owner_id(owner).then_some(owner)
 }
 
-/// An id is a UUID's hex digits: anything else names no file of ours.
+/// An id is a UUIDv7 in its simple form, 32 lowercase hex digits, as
+/// [`OwnerClaim::new`] makes it: anything else names no file of ours.
 fn is_owner_id(owner: &str) -> bool {
-    !owner.is_empty() && owner.chars().all(|c| c.is_ascii_hexdigit())
+    owner.len() == 32
+        && owner
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && uuid::Uuid::try_parse(owner).is_ok_and(|id| id.get_version_num() == 7)
 }
 
 /// Whether the store that claimed `owner` is closed: its file is gone, or
-/// nobody holds it locked. A closed store's file is removed.
-fn owner_is_gone(state_dir: &Path, owner: &str) -> bool {
+/// nobody holds it locked.
+fn owner_is_closed(state_dir: &Path, owner: &str) -> bool {
     if !is_owner_id(owner) {
         return true;
     }
-    let path = owner_path(state_dir, owner);
-    let file = match OpenOptions::new().write(true).open(&path) {
-        Ok(file) => file,
-        Err(err) => return err.kind() == io::ErrorKind::NotFound,
-    };
-    if file.try_lock_exclusive().is_err() {
+    match OpenOptions::new()
+        .write(true)
+        .open(owner_path(state_dir, owner))
+    {
+        // Closing the file releases the lock taken to tell.
+        Ok(file) => file.try_lock_exclusive().is_ok(),
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// [`owner_is_closed`], removing a closed store's file. Under the journal
+/// lock only, under which every claim is made, so a claim being made is
+/// never taken for a closed one.
+fn owner_is_gone(state_dir: &Path, owner: &str) -> bool {
+    if !owner_is_closed(state_dir, owner) {
         return false;
     }
-    drop(file);
-    let _ = fs::remove_file(&path);
+    if is_owner_id(owner) {
+        let _ = fs::remove_file(owner_path(state_dir, owner));
+    }
     true
 }

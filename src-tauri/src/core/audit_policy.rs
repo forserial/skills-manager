@@ -34,11 +34,17 @@
 //! but it changes the skill's hold no longer, so a slow attempt can neither
 //! end a newer hold nor bring back one an owner ended.
 //!
+//! Off the lock, an attempt can find a better reason for its hold than the
+//! one it decided on. Each stay of a skill in one hold is an episode, which
+//! keeps what its rows say: an attempt that met the episode writes a row of
+//! its own only when its final word changes that ([`publish`]).
+//!
 //! A pull ends the holds of the skills whose library folders it changed,
 //! on every route that pulls ([`HeldBeforePull`]).
 //!
 //! Every row's detail is cut free of URL credentials, query strings and
-//! fragments before it is journaled or written.
+//! fragments, and of the user of git's scp-like addresses, before it is
+//! journaled or written.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -53,7 +59,9 @@ use sha2::{Digest, Sha256};
 use crate::commands::skills::{
     AttemptedSource, PendingRemoval, ReimportSkillResult, UpdateSkillResult,
 };
-use crate::core::audit_log::{self, AppliedUpdate, AuditDraft, DecidedAt, HoldMark, Reserved};
+use crate::core::audit_log::{
+    self, AppliedUpdate, AuditDraft, DecidedAt, EpisodeRow, HoldMark, Reserved,
+};
 use crate::core::backup_health;
 use crate::core::baseline::{OverwriteReason, PendingOverwrite};
 use crate::core::merge::MergeSummary;
@@ -86,12 +94,52 @@ const ACTIVE_HOLD_KEY_PREFIX: &str = "audit_active_hold:";
 const HOLD_EPOCH_KEY_PREFIX: &str = "audit_hold_epoch:";
 
 /// The hold a skill is in, as the `settings` table keeps it.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 struct HoldSlot {
-    /// The SHA-256 digest of the hold's identity; `None` between holds.
+    /// The SHA-256 digest of the hold's identity as its attempts decide it;
+    /// `None` between holds.
     hold: Option<String>,
     /// The epoch of the decision or owner action that left `hold`.
     epoch: u64,
+    /// The episode `hold` is: the epoch of the decision that began it.
+    episode: u64,
+    /// The identity the episode's rows hold the skill as: `hold` until an
+    /// attempt refines its reason.
+    published: Option<String>,
+    /// The epoch of the decision whose row set `published`.
+    published_epoch: u64,
+}
+
+impl HoldSlot {
+    /// The slot once a decision or owner action at `epoch` leaves its skill
+    /// in `hold` (`None`: in none). The hold it is in already stays the same
+    /// episode; any other begins one, whose rows hold the skill as `hold`
+    /// until an attempt says otherwise.
+    fn moved_on(&self, hold: Option<String>, epoch: u64) -> Self {
+        match hold {
+            Some(identity) if self.hold.as_ref() == Some(&identity) => Self {
+                epoch,
+                ..self.clone()
+            },
+            Some(identity) => Self {
+                hold: Some(identity.clone()),
+                epoch,
+                episode: epoch,
+                published: Some(identity),
+                published_epoch: epoch,
+            },
+            None => Self {
+                epoch,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Whether the skill is still in the hold episode `episode`.
+    fn in_episode(&self, episode: u64) -> bool {
+        self.hold.is_some() && self.episode == episode
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,11 +203,12 @@ pub fn decide(store: &SkillStore, skill_id: &str) -> Option<DecidedAt> {
 /// keep `row`, the row that outcome deserves (`None` for none), as an intent
 /// in the same transaction; `applied` says what an update that replaces the
 /// skill's folder puts there. A hold the skill is in already is not news:
-/// it keeps no row, but the hold moves on to this decision. The attempt's
-/// final row takes the intent's place ([`publish`]); should the app stop
-/// first, the next store to open the library writes it. An error means
-/// nothing was kept or settled, and the attempt must stop before it changes
-/// anything.
+/// it keeps no intent, but the hold moves on to this decision, and the
+/// attempt's final row is written only if it changes what the hold's rows
+/// say ([`Reserved::Confirming`]). The attempt's final row takes the
+/// intent's place ([`publish`]); should the app stop first, the next store
+/// to open the library writes it. An error means nothing was kept or
+/// settled, and the attempt must stop before it changes anything.
 pub fn reserve(
     store: &SkillStore,
     skill_id: &str,
@@ -181,25 +230,28 @@ pub fn reserve(
         anyhow::bail!("a transaction is open on the database: the audit row cannot be kept");
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(applied) = &applied {
+        // This update is to replace the folder an earlier one may have put
+        // there: that one's row is known to be true before it does.
+        audit_log::latch_landed(&tx, store.state_dir(), owner.as_deref(), &applied.skill_dir)?;
+    }
     let epoch = issue_epoch(&tx, skill_id)?;
     let slot = hold_slot(&tx, skill_id)?;
     let identity = row.as_ref().and_then(|row| match &row.hold {
         HoldMark::Holds(identity) => Some(identity.clone()),
-        HoldMark::Unrelated | HoldMark::Ends => None,
+        _ => None,
     });
     let met_again = identity.is_some() && slot.hold == identity;
-    set_hold_slot(
-        &tx,
-        skill_id,
-        &HoldSlot {
-            hold: identity,
-            epoch,
-        },
-    )?;
+    let moved = slot.moved_on(identity, epoch);
+    set_hold_slot(&tx, skill_id, &moved)?;
     let reserved = match (row, owner) {
-        (Some(row), Some(owner)) if !met_again => {
-            Reserved::Intent(audit_log::insert_intent(&tx, &owner, row, applied)?)
-        }
+        (Some(_), _) if met_again => Reserved::Confirming {
+            episode: moved.episode,
+        },
+        (Some(row), Some(owner)) => Reserved::Intent {
+            key: audit_log::insert_intent(&tx, &owner, row, applied)?,
+            episode: moved.episode,
+        },
         _ => Reserved::NoRow,
     };
     tx.commit()?;
@@ -211,16 +263,65 @@ pub fn reserve(
 }
 
 /// Write the final row of an attempt that reserved its row when it decided
-/// ([`reserve`]) in the place of the one it reserved: `row`, refined off the
-/// lock since, or the reserved one itself when its last word is no row. An
-/// attempt that reserved none writes none. Best effort: a row not written
-/// now is written once this store is closed.
+/// ([`reserve`]): `row`, refined off the lock since, or the reserved one
+/// itself when its last word is no row, in the place of the intent it kept.
+/// An attempt that met the hold episode its skill was in kept none: its row
+/// is written only if the episode is still the skill's and the row changes
+/// what the episode's rows say. An attempt that reserved no row writes none.
+/// Best effort: a row kept as an intent and not written now is written once
+/// this store is closed.
 pub fn publish(store: &SkillStore, decided: &DecidedAt, row: Option<AuditDraft>) {
-    let Some(Reserved::Intent(key)) = &decided.reserved else {
-        return;
+    match &decided.reserved {
+        Some(Reserved::Intent { key, episode }) => {
+            let row = row.map(|row| in_episode(row, *episode, decided.epoch, HoldMark::Begins));
+            if let Err(err) = audit_log::publish(store, key, row) {
+                log::warn!("audit row not written yet, kept until this store closes: {err:#}");
+            }
+        }
+        Some(Reserved::Confirming { episode }) => {
+            let Some(row) = row.filter(|row| matches!(row.hold, HoldMark::Holds(_))) else {
+                return;
+            };
+            let row = in_episode(row, *episode, decided.epoch, HoldMark::Confirms);
+            if let Err(err) = audit_log::record(store, row) {
+                log::warn!("audit row of a hold whose reason changed not written: {err:#}");
+            }
+        }
+        Some(Reserved::NoRow) | None => {}
+    }
+}
+
+/// `row`, the final row of an attempt that decided at `epoch` in the hold
+/// episode `episode`: what it holds the skill as, as `mark` says it of that
+/// episode. A row that is no hold settles none.
+fn in_episode(
+    mut row: AuditDraft,
+    episode: u64,
+    epoch: u64,
+    mark: fn(EpisodeRow) -> HoldMark,
+) -> AuditDraft {
+    row.hold = match row.hold {
+        HoldMark::Holds(identity) => mark(EpisodeRow {
+            episode,
+            epoch,
+            identity,
+        }),
+        _ => HoldMark::Unrelated,
     };
-    if let Err(err) = audit_log::publish(store, key, row) {
-        log::warn!("audit row not written yet, kept until this store closes: {err:#}");
+    row.decided_at = None;
+    row
+}
+
+/// Witness that the folder an attempt that reserved its row at `decided`
+/// puts in place has landed: its row is true from now on, whatever replaces
+/// that folder later. Call right after the folder is swapped in. Best
+/// effort: should it fail, the next update into the folder, or the next
+/// store to settle the row, tells from the folder itself.
+pub fn note_landed(store: &SkillStore, decided: &DecidedAt) {
+    if let Some(Reserved::Intent { key, .. }) = &decided.reserved {
+        if let Err(err) = audit_log::note_landed(store, key) {
+            log::warn!("could not note that an update's files landed: {err:#}");
+        }
     }
 }
 
@@ -230,7 +331,7 @@ pub fn publish(store: &SkillStore, decided: &DecidedAt, row: Option<AuditDraft>)
 /// a newer decision or owner action moved it on. The failure the attempt
 /// reports stands for the rest. Best effort.
 pub fn abandon(store: &SkillStore, skill_id: &str, decided: &DecidedAt) {
-    if let Some(Reserved::Intent(key)) = &decided.reserved {
+    if let Some(Reserved::Intent { key, .. }) = &decided.reserved {
         if let Err(err) = audit_log::settle_failed_attempt(store, key) {
             log::warn!("audit row of a failed update kept until this store closes: {err:#}");
         }
@@ -238,14 +339,7 @@ pub fn abandon(store: &SkillStore, skill_id: &str, decided: &DecidedAt) {
     let _ = store.in_write_transaction(|conn| {
         let slot = hold_slot(conn, skill_id)?;
         if slot.epoch == decided.epoch && slot.hold.is_some() {
-            set_hold_slot(
-                conn,
-                skill_id,
-                &HoldSlot {
-                    hold: None,
-                    epoch: slot.epoch,
-                },
-            )?;
+            set_hold_slot(conn, skill_id, &slot.moved_on(None, slot.epoch))?;
         }
         Ok(())
     });
@@ -277,36 +371,40 @@ pub fn end_holds_for<'a>(store: &SkillStore, skill_ids: impl IntoIterator<Item =
 /// `detail` as it may be kept: free of URL credentials, of the query and
 /// fragment of any URL, and of the user, query and fragment of git's
 /// scp-like `[user@]host:path` form, which [`backup_health::sanitize`] keeps
-/// the path of. The query and fragment are cut before and after it, so none
-/// survives whatever it leaves.
+/// the path of. Scp-like addresses are scrubbed before and after it, so
+/// none survives whatever it leaves.
 pub(crate) fn sanitize_detail(detail: &str) -> String {
-    let without_queries = strip_scp_queries(detail);
-    strip_scp_queries(&backup_health::sanitize(&without_queries))
+    let scrubbed = scrub_scp_addresses(detail);
+    scrub_scp_addresses(&backup_health::sanitize(&scrubbed))
 }
 
-/// `text` without the query and fragment of any scp-like `[user@]host:path`
-/// in it. The host is a bracketed IPv6 literal or a name of two characters
-/// or more, so a Windows drive (`C:\`) is none; the path starts right after
-/// the colon and an optional slash, so neither `scheme://` nor `a::b` is one.
-fn strip_scp_queries(text: &str) -> String {
-    static SCP_QUERY: OnceLock<Regex> = OnceLock::new();
-    let scp_query = SCP_QUERY.get_or_init(|| {
+/// `text` with every scp-like `[user@]host:path` in it cut down to its host
+/// and path, without its user, query and fragment. The host is a bracketed
+/// IPv6 literal, interface zone included, or a name; without a user, a name
+/// of two characters or more, so a Windows drive (`C:\`) is none. The path
+/// starts right after the colon and an optional slash, with neither a colon,
+/// a slash nor a backslash, so `scheme://`, `a::b` and `C:\` are none.
+fn scrub_scp_addresses(text: &str) -> String {
+    static SCP_ADDRESS: OnceLock<Regex> = OnceLock::new();
+    let scp_address = SCP_ADDRESS.get_or_init(|| {
         Regex::new(concat!(
-            r#"(?m)("#,
             // Where a word starts.
-            r#"(?:^|[\s'"(\[=,])"#,
-            // The user.
-            r#"(?:[A-Za-z0-9._~%+\-]+@)?"#,
-            // The host.
-            r#"(?:\[[0-9A-Fa-f:%._\-]+\]|[A-Za-z0-9][A-Za-z0-9._\-]+)"#,
+            r#"(?m)(?P<start>^|[\s'"(\[=,])"#,
+            // A user, cut, and the host it is at.
+            r#"(?:[^\s'"<>@:/\\\[\]]+@"#,
+            r#"(?P<host_of_user>\[[0-9A-Za-z:%._\-]+\]|[A-Za-z0-9][A-Za-z0-9._\-]*)"#,
+            // Or a host alone.
+            r#"|(?P<host>\[[0-9A-Za-z:%._\-]+\]|[A-Za-z0-9][A-Za-z0-9._\-]+))"#,
             // The path.
-            r#":/?[^\s/:?#'"<>][^\s?#'"<>]*"#,
+            r#"(?P<path>:/?[^\s'"<>?#:/\\][^\s'"<>?#]*)"#,
             // The query and fragment, cut.
-            r#")[?#][^\s'"<>]*"#,
+            r#"(?:[?#][^\s'"<>]*)?"#,
         ))
         .unwrap()
     });
-    scp_query.replace_all(text, "${1}").into_owned()
+    scp_address
+        .replace_all(text, "${start}${host_of_user}${host}${path}")
+        .into_owned()
 }
 
 // ── what a pull changed ──
@@ -392,7 +490,11 @@ pub(crate) fn end_active_hold(conn: &Connection, skill_id: &str) -> rusqlite::Re
         return Ok(());
     }
     let epoch = issue_epoch(conn, skill_id)?;
-    set_hold_slot(conn, skill_id, &HoldSlot { hold: None, epoch })
+    let slot = HoldSlot {
+        epoch,
+        ..HoldSlot::default()
+    };
+    set_hold_slot(conn, skill_id, &slot)
 }
 
 /// Settle what `draft` says about holds, and say whether its row is news.
@@ -413,7 +515,9 @@ fn settle_holds(conn: &Connection, draft: &AuditDraft) -> rusqlite::Result<bool>
 /// moves it on to this attempt's epoch. An attempt that decided before the
 /// epoch that left the skill's hold changes nothing, and its hold is news
 /// only if it was when the attempt decided and is not the one the skill is
-/// in. The same goes for a skill no longer in the library.
+/// in. The same goes for a skill no longer in the library. The final row of
+/// an attempt that settled its hold as it decided is settled as a row of its
+/// hold episode ([`settle_episode_row`]).
 fn settle(
     conn: &Connection,
     skill_id: &str,
@@ -422,6 +526,8 @@ fn settle(
 ) -> rusqlite::Result<bool> {
     let identity = match mark {
         HoldMark::Unrelated => return Ok(true),
+        HoldMark::Begins(row) => return settle_episode_row(conn, skill_id, row, true),
+        HoldMark::Confirms(row) => return settle_episode_row(conn, skill_id, row, false),
         HoldMark::Holds(identity) => Some(identity.as_str()),
         HoldMark::Ends => None,
     };
@@ -439,9 +545,37 @@ fn settle(
     if epoch < slot.epoch {
         return Ok(news_when_decided && !met_again);
     }
-    let hold = identity.map(str::to_string);
-    set_hold_slot(conn, skill_id, &HoldSlot { hold, epoch })?;
+    set_hold_slot(
+        conn,
+        skill_id,
+        &slot.moved_on(identity.map(str::to_string), epoch),
+    )?;
     Ok(!met_again)
+}
+
+/// Settle `row`, the final row of an attempt in a hold episode, and say
+/// whether it is news. The row of the attempt that `began` the episode is,
+/// in its intent's place. A later attempt's is only while the episode is
+/// its skill's and if it holds the skill as another identity than the
+/// episode's rows do: a reason refined since. Either is what the episode's
+/// rows say from then on, unless a newer decision's row said something
+/// already.
+fn settle_episode_row(
+    conn: &Connection,
+    skill_id: &str,
+    row: &EpisodeRow,
+    began: bool,
+) -> rusqlite::Result<bool> {
+    let mut slot = hold_slot(conn, skill_id)?;
+    let in_episode = slot.in_episode(row.episode);
+    let changes = slot.published.as_deref() != Some(row.identity.as_str());
+    let news = began || (in_episode && changes);
+    if news && in_episode && row.epoch >= slot.published_epoch {
+        slot.published = Some(row.identity.clone());
+        slot.published_epoch = row.epoch;
+        set_hold_slot(conn, skill_id, &slot)?;
+    }
+    Ok(news)
 }
 
 fn skill_exists(conn: &Connection, skill_id: &str) -> rusqlite::Result<bool> {
@@ -487,11 +621,16 @@ fn issue_epoch(conn: &Connection, skill_id: &str) -> rusqlite::Result<u64> {
 }
 
 /// The hold `skill_id` is in. A value that does not read as one is none.
+/// A slot kept before hold episodes has its rows hold the skill as its hold.
 fn hold_slot(conn: &Connection, skill_id: &str) -> rusqlite::Result<HoldSlot> {
     let value = read_setting(conn, &active_hold_key(skill_id))?;
-    Ok(value
+    let mut slot: HoldSlot = value
         .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    if slot.published.is_none() {
+        slot.published = slot.hold.clone();
+    }
+    Ok(slot)
 }
 
 fn set_hold_slot(conn: &Connection, skill_id: &str, slot: &HoldSlot) -> rusqlite::Result<()> {

@@ -1407,21 +1407,31 @@ fn an_update_the_app_stopped_after_its_files_landed_logs_its_row_once_when_the_l
     assert_eq!(intents(&lib), 0);
 }
 
-/// A git skill whose repository does not answer: an update finds it
-/// unreachable.
-fn add_unreachable_skill(lib: &Library, id: &str) {
+/// A repository on a local port nothing listens on, so the connection is
+/// refused.
+fn closed_port_url() -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
-    let url = format!("http://127.0.0.1:{port}/owner/skills.git");
+    format!("http://127.0.0.1:{port}/owner/skills.git")
+}
+
+/// A git skill from the repository at `url`.
+fn add_git_skill_from(lib: &Library, id: &str, url: &str) {
     add_git_skill(&lib.store, id);
     lib.store
         .upsert_skill(&SkillRecord {
-            source_ref: Some(url.clone()),
-            source_ref_resolved: Some(url),
+            source_ref: Some(url.to_string()),
+            source_ref_resolved: Some(url.to_string()),
             ..git_record(id)
         })
         .unwrap();
+}
+
+/// A git skill whose repository does not answer: an update finds it
+/// unreachable.
+fn add_unreachable_skill(lib: &Library, id: &str) {
+    add_git_skill_from(lib, id, &closed_port_url());
 }
 
 fn update_now(store: &SkillStore, id: &str) -> Result<UpdateSkillResult, AppError> {
@@ -1559,36 +1569,71 @@ fn an_unpin_that_waited_for_another_leaves_the_hold_an_update_took_meanwhile() {
     assert_eq!(update_rows(&lib.store).len(), 1);
 }
 
-/// git's scp-like addresses, without a user and with a bracketed IPv6 host,
-/// each with a query or fragment that is kept out.
-const SCP_ADDRESSES: [&str; 4] = [
-    "mirror.test:/srv/r.git?review_marker=sample",
-    "mirror.test:owner/r.git?review_marker=sample#frag",
-    "git@[::1]:/srv/r.git?review_marker=sample",
-    "[::1]:/srv/r.git?review_marker=sample",
+/// git's scp-like addresses, each with a query or fragment and some with a
+/// user, all of which are kept out, and the host and path each is kept as.
+const SCP_ADDRESSES: [(&str, &str); 7] = [
+    (
+        "mirror.test:/srv/r.git?review_marker=sample",
+        "mirror.test:/srv/r.git",
+    ),
+    (
+        "mirror.test:owner/r.git?review_marker=sample#frag",
+        "mirror.test:owner/r.git",
+    ),
+    (
+        "git@[::1]:/srv/r.git?review_marker=sample",
+        "[::1]:/srv/r.git",
+    ),
+    ("[::1]:/srv/r.git?review_marker=sample", "[::1]:/srv/r.git"),
+    // An IPv6 host with its interface zone.
+    (
+        "git@[fe80::1%eth0]:/srv/r.git?review_marker=sample#frag",
+        "[fe80::1%eth0]:/srv/r.git",
+    ),
+    (
+        "secret_user@[::1]:/srv/r.git?review_marker=sample",
+        "[::1]:/srv/r.git",
+    ),
+    // An SSH alias of one letter, which a user tells from a drive.
+    ("git@h:owner/r.git?review_marker=sample", "h:owner/r.git"),
 ];
 
 fn assert_no_marker(text: &str) {
     assert!(!text.contains("review_marker"), "{text}");
     assert!(!text.contains("frag"), "{text}");
+    assert!(!text.contains('@'), "{text}");
+}
+
+/// The detail of a failed push to `address`, which names it twice.
+fn failed_push_detail(address: &str) -> String {
+    format!("push to {address} failed; fatal: '{address}'")
+}
+
+/// Log `detail` as a failure, then again while a reindex's transaction is
+/// open, and return the journal as it was then.
+fn log_now_and_journaled(lib: &Library, details: &[String]) -> String {
+    let failed = |detail: &String| AuditDraft::new("backup").fail(detail.clone());
+    for detail in details {
+        lib.store.log_audit(failed(detail));
+    }
+    let reindex = crate::core::reindex_guard::ReindexTransaction::begin(&lib.store).unwrap();
+    for detail in details {
+        lib.store.log_audit(failed(detail));
+    }
+    let journaled = fs::read_to_string(journal_file(lib)).unwrap();
+    reindex.commit().unwrap();
+    journaled
 }
 
 #[test]
 fn every_scp_like_address_keeps_its_query_and_fragment_out_of_the_log_and_the_journal() {
     let lib = library();
-    let failed = |address: &str| {
-        AuditDraft::new("backup").fail(format!("push to {address} failed; fatal: '{address}'"))
-    };
+    let details: Vec<String> = SCP_ADDRESSES
+        .iter()
+        .map(|(address, _)| failed_push_detail(address))
+        .collect();
 
-    for address in SCP_ADDRESSES {
-        lib.store.log_audit(failed(address));
-    }
-    let reindex = crate::core::reindex_guard::ReindexTransaction::begin(&lib.store).unwrap();
-    for address in SCP_ADDRESSES {
-        lib.store.log_audit(failed(address));
-    }
-    let journaled = fs::read_to_string(journal_file(&lib)).unwrap();
-    reindex.commit().unwrap();
+    let journaled = log_now_and_journaled(&lib, &details);
 
     assert_no_marker(&journaled);
     let rows = lib.store.list_audit(None).unwrap();
@@ -1596,8 +1641,17 @@ fn every_scp_like_address_keeps_its_query_and_fragment_out_of_the_log_and_the_jo
     for row in &rows {
         assert_no_marker(row.detail.as_deref().unwrap());
     }
-    let first = rows.last().unwrap().detail.clone().unwrap();
-    assert!(first.contains("mirror.test:/srv/r.git failed"), "{first}");
+    let mut written: Vec<String> = rows.iter().filter_map(|row| row.detail.clone()).collect();
+    let mut kept: Vec<String> = SCP_ADDRESSES
+        .iter()
+        .flat_map(|(_, kept)| [failed_push_detail(kept), failed_push_detail(kept)])
+        .collect();
+    written.sort();
+    kept.sort();
+    assert_eq!(written, kept);
+    for (_, kept) in SCP_ADDRESSES {
+        assert!(journaled.contains(&failed_push_detail(kept)), "{journaled}");
+    }
 }
 
 // ── a real update the app is killed in (sm-2eo.2 review 4) ──
@@ -1693,15 +1747,20 @@ fn applied_rows(lib: &Library) -> usize {
 
 #[test]
 fn a_real_update_the_app_was_killed_in_after_its_files_landed_is_logged_once() {
+    run_probe("applied_update_probe");
+}
+
+/// Run the ignored test `probe` of this module in a child process, whose git
+/// fetches [`FAKE_HOST`] from repositories in a scratch folder, and fail if
+/// it fails.
+fn run_probe(probe: &str) {
     let root = tempdir().unwrap();
-    let name = concat!(module_path!(), "::applied_update_probe")
-        .split_once("::")
-        .unwrap()
-        .1;
+    let module = module_path!().split_once("::").unwrap().1;
+    let name = format!("{module}::{probe}");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            name,
+            &name,
             "--ignored",
             "--nocapture",
             "--test-threads=1",
@@ -1790,4 +1849,315 @@ fn applied_update_probe() {
     drop(reopened);
     drop(SkillStore::new(&lib.db_path).unwrap());
     assert_eq!(applied_rows(&lib), 1);
+}
+
+// ── round 5 review (sm-2eo.2) ──
+
+/// The decision times kept by the intents waiting, oldest first.
+fn intent_times(lib: &Library) -> Vec<i64> {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT value FROM settings WHERE key LIKE 'audit_pending:%' ORDER BY key")
+        .unwrap();
+    let values = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    values
+        .map(|value| {
+            let intent: serde_json::Value = serde_json::from_str(&value.unwrap()).unwrap();
+            intent["ts"].as_i64().unwrap()
+        })
+        .collect()
+}
+
+/// The times of the rows of updates that applied, in the order written.
+fn applied_row_times(lib: &Library) -> Vec<i64> {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT ts FROM audit_log WHERE action = 'update' AND detail = 'git; applied'
+             ORDER BY id",
+        )
+        .unwrap();
+    let times = stmt.query_map([], |row| row.get::<_, i64>(0)).unwrap();
+    times.map(Result::unwrap).collect()
+}
+
+#[test]
+fn two_updates_applied_before_either_row_was_written_are_both_logged_when_the_library_next_opens() {
+    run_probe("sequential_updates_probe");
+}
+
+#[test]
+#[ignore = "run by two_updates_applied_before_either_row_was_written_are_both_logged_when_the_library_next_opens in a child process"]
+fn sequential_updates_probe() {
+    let Some(root) = std::env::var_os(PROBE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let lib = library();
+    let up = root.join("up");
+    write_at(&up, "skills/app/SKILL.md", "---\nname: app\n---\nv1\n");
+    write_at(&up, ".gitattributes", "* -text\n");
+    git_in(&up, &["init", "-q", "-b", "main"]);
+    let v1 = commit_all(&up, "v1");
+    let id = install(&lib.store, &format!("{FAKE_HOST}up"), "skills/app", &v1);
+
+    // An app applies v2 and then v3, and closes while the database refuses
+    // the final rows of both.
+    let decided = {
+        let app = SkillStore::new(&lib.db_path).unwrap();
+        let refusing = refuse_rows(&lib, "update");
+        for version in ["v2", "v3"] {
+            let skill_md = format!("---\nname: app\n---\n{version}\n");
+            write_at(&up, "skills/app/SKILL.md", &skill_md);
+            commit_all(&up, version);
+            let updated = update_now(&app, &id).unwrap();
+            assert!(updated.content_changed, "{updated:?}");
+        }
+        refusing.execute_batch("DROP TRIGGER refuse_rows;").unwrap();
+        assert_eq!((applied_rows(&lib), intents(&lib)), (0, 2));
+        intent_times(&lib)
+    };
+
+    drop(SkillStore::new(&lib.db_path).unwrap());
+    assert_eq!(applied_row_times(&lib), decided);
+    assert_eq!(intents(&lib), 0);
+}
+
+/// A local HTTP host of one repository, whose `main` is at [`REV2`]: it
+/// shows its refs, and turns every fetch of objects away as not found.
+fn host_that_hides_its_objects() -> String {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/owner/skills.git", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let request = read_request(&mut stream);
+            let reply = if request.starts_with(b"POST ") {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .as_bytes()
+                    .to_vec()
+            } else {
+                ref_advertisement(REV2)
+            };
+            let _ = stream.write_all(&reply);
+        }
+    });
+    url
+}
+
+/// A request, read to its end: closing a connection with part of a request
+/// unread resets it, and the client then sees no answer.
+fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let body_starts = |request: &[u8]| {
+        request
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|end| end + 4)
+    };
+    while body_starts(&request).is_none() {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return request,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    let start = body_starts(&request).unwrap();
+    let headers = String::from_utf8_lossy(&request[..start]).to_ascii_lowercase();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while request.len() < start + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => request.extend_from_slice(&chunk[..read]),
+        }
+    }
+    request
+}
+
+/// A smart HTTP ref advertisement of a repository whose `main`, its default
+/// branch, is at `head`.
+fn ref_advertisement(head: &str) -> Vec<u8> {
+    let pkt = |payload: &str| format!("{:04x}{payload}", payload.len() + 4);
+    let capabilities = "multi_ack_detailed no-done side-band-64k shallow filter \
+                        allow-tip-sha1-in-want allow-reachable-sha1-in-want";
+    let body = format!(
+        "{}0000{}{}0000",
+        pkt("# service=git-upload-pack\n"),
+        pkt(&format!("{head} HEAD\0{capabilities}\n")),
+        pkt(&format!("{head} refs/heads/main\n")),
+    );
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-git-upload-pack-advertisement\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// An update marks its skill updating before it fetches the revision it
+/// found. One whose fetch fails and whose row cannot be kept stops there,
+/// and takes the marker back.
+#[test]
+fn an_update_whose_fetch_fails_while_its_row_cannot_be_kept_is_not_left_updating() {
+    let lib = library();
+    add_git_skill_from(&lib, "a", &host_that_hides_its_objects());
+
+    let refusing = refuse_intents(&lib);
+    let refused = cmd::update_git_skill_internal(&lib.store, "a", None, None, None);
+    refusing
+        .execute_batch("DROP TRIGGER refuse_intents;")
+        .unwrap();
+
+    assert!(refused.is_err(), "{refused:?}");
+    let skill = lib.store.get_skill_by_id("a").unwrap().unwrap();
+    assert_eq!(
+        (skill.update_status.as_str(), skill.last_check_error),
+        ("update_available", None)
+    );
+    assert_eq!(intents(&lib), 0);
+    // The fetch failed as a repository that does not answer: once the row
+    // can be kept, the next attempt records that.
+    let recorded = update_now(&lib.store, "a").unwrap();
+    assert_eq!(recorded.skill.update_status, "source_unreachable");
+}
+
+/// An attempt at `id` that holds it over one local edit, decided for the
+/// reason `decided` under the repo lock and refined to `refined` off it.
+fn hold_refined(store: &SkillStore, id: &str, decided: OverwriteReason, refined: OverwriteReason) {
+    let mut held = decided_hold(store, id, decided);
+    held.overwrite_reason = Some(refined);
+    cmd::log_update_outcome(store, id, "git", Ok(&held), None);
+}
+
+#[test]
+fn a_reason_a_later_attempt_refines_at_the_same_hold_is_logged_once() {
+    use OverwriteReason::{BaselineNotBackfilled as NotBackfilled, BaselineUnrecoverable};
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+
+    hold_refined(&lib.store, "a", NotBackfilled, NotBackfilled);
+    assert_eq!(update_rows(&lib.store).len(), 1);
+    // The next attempt decides the same hold, and finds the baseline's
+    // revision gone upstream off the lock.
+    hold_refined(&lib.store, "a", NotBackfilled, BaselineUnrecoverable);
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        details(&rows)[1].contains("(baseline_unrecoverable)"),
+        "{rows:?}"
+    );
+    // The one after that finds the same.
+    hold_refined(&lib.store, "a", NotBackfilled, BaselineUnrecoverable);
+
+    assert_eq!(update_rows(&lib.store).len(), 2);
+    assert_eq!(intents(&lib), 0);
+}
+
+#[test]
+fn a_reason_refined_after_its_hold_was_ended_writes_no_row() {
+    let reason = OverwriteReason::BaselineNotBackfilled;
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let first = decided_hold(&lib.store, "a", reason);
+    let mut second = decided_hold(&lib.store, "a", reason);
+
+    pinning::pin(&lib.store, "a", None).unwrap();
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+    second.overwrite_reason = Some(OverwriteReason::BaselineUnrecoverable);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+
+    assert_eq!(update_rows(&lib.store).len(), 1);
+}
+
+#[test]
+fn two_attempts_that_decided_one_hold_leave_one_row_when_the_later_writes_first() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let first = decided_hold(&lib.store, "a", OverwriteReason::LocalChanges);
+    let second = decided_hold(&lib.store, "a", OverwriteReason::LocalChanges);
+
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&second), None);
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&first), None);
+
+    assert_eq!(update_rows(&lib.store).len(), 1);
+    assert_eq!(intents(&lib), 0);
+}
+
+#[test]
+fn a_windows_path_in_a_detail_is_kept_whole_in_the_log_and_the_journal() {
+    let lib = library();
+    let detail = r"could not read C:\Users\alice\skill\SKILL.md: access denied";
+
+    let journaled = log_now_and_journaled(&lib, &[detail.to_string()]);
+
+    let journaled_detail = serde_json::to_string(detail).unwrap();
+    assert!(journaled.contains(&journaled_detail), "{journaled}");
+    let rows = lib.store.list_audit(None).unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.detail.as_deref(), Some(detail));
+    }
+}
+
+#[test]
+fn opening_the_library_removes_a_stale_claim_and_leaves_names_a_claim_is_never_made_under() {
+    let lib = library();
+    leave_claim_behind(&lib, &uuid::Uuid::now_v7().simple().to_string());
+    // Hex digits, but not the simple form of a UUIDv7 a claim is made under.
+    let not_claims = [
+        "cafe".to_string(),
+        uuid::Uuid::new_v4().simple().to_string(),
+    ];
+    for name in &not_claims {
+        leave_claim_behind(&lib, name);
+    }
+
+    drop(SkillStore::new(&lib.db_path).unwrap());
+
+    let mut kept: Vec<String> = not_claims.iter().map(|name| claim_file(name)).collect();
+    kept.sort();
+    assert_eq!(claim_files(&lib), kept);
+}
+
+/// An attempt finds the repository of a skill unreachable. Right after it
+/// lets go of the repo lock, another finds the skill, re-pointed meanwhile,
+/// unreachable too, for another reason. Each reports and logs its own
+/// diagnosis.
+#[test]
+fn an_unreachable_attempt_reports_its_own_diagnosis_when_another_answers_right_after_it() {
+    let lib = library();
+    add_unreachable_skill(&lib, "a");
+    let db_path = lib.db_path.clone();
+    cmd::AFTER_UNREACHABLE_RECORDED.set(Some(Box::new(move || {
+        let other = SkillStore::new(&db_path).unwrap();
+        let repointed = host_that_hides_its_objects();
+        other
+            .upsert_skill(&SkillRecord {
+                source_ref: Some(repointed.clone()),
+                source_ref_resolved: Some(repointed),
+                ..git_record("a")
+            })
+            .unwrap();
+        let second = update_now(&other, "a").unwrap();
+        let error = second.skill.last_check_error.unwrap_or_default();
+        assert!(error.contains("404"), "{error}");
+    })));
+
+    let first = update_now(&lib.store, "a").unwrap();
+
+    let error = first.skill.last_check_error.clone().unwrap();
+    assert!(!error.contains("404"), "{error}");
+    let rows = update_rows(&lib.store);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let [second_row, first_row] = details(&rows)[..] else {
+        unreachable!()
+    };
+    assert!(second_row.contains("404"), "{rows:?}");
+    assert!(first_row.contains(error.trim()), "{rows:?}");
+    assert!(!first_row.contains("404"), "{rows:?}");
 }
