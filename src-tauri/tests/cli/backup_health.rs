@@ -851,6 +851,162 @@ fn destination_reset_after_a_locked_delivery_counts_from_the_reset_tip() {
 }
 
 #[test]
+fn returning_to_a_reset_remote_does_not_revive_a_pending_count() {
+    with_library(|dir, _old, _store| {
+        let parent = dir.parent().unwrap();
+        let away = parent.join("away.git");
+        let away_url = away.to_str().unwrap();
+        git_backup::set_remote(dir, away_url).unwrap(); // Offline: evidence forgotten.
+        let first = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["init", "--bare", "--initial-branch=main", away_url]);
+        git(dir, &["push", away_url, "main"]);
+        git(dir, &["commit", "--allow-empty", "-m", "delivered away"]);
+        let lock = dir.join(".git/config.lock");
+        fs::write(&lock, "").unwrap();
+        git_backup::push(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+        fs::remove_file(&lock).unwrap();
+
+        let other = parent.join("other.git");
+        git_backup::set_remote(dir, other.to_str().unwrap()).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        // The first remote is reset, then unreachable while origin returns.
+        git(&away, &["update-ref", "refs/heads/main", &first]);
+        let offline = parent.join("away-offline.git");
+        fs::rename(&away, &offline).unwrap();
+        git_backup::set_remote(dir, away_url).unwrap();
+        fs::rename(&offline, &away).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
+    });
+}
+
+#[test]
+fn tracking_ref_moving_while_the_remote_answers_leaves_the_count_unknown() {
+    with_library(|dir, remote, _store| {
+        let first = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["commit", "--allow-empty", "-m", "reset while read"]);
+        // Once armed, the next read of origin answers with the delivered tip.
+        // Before the read ends, origin is reset to the first commit and a
+        // concurrent fetch moves the tracking ref there.
+        let slash = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let armed = dir.parent().unwrap().join("reset-after-read");
+        let script = dir.parent().unwrap().join("upload-pack.sh");
+        fs::write(
+            &script,
+            format!(
+                "if [ -e '{armed}' ]; then\n\
+                 rm '{armed}'\n\
+                 git upload-pack \"$@\"\n\
+                 status=$?\n\
+                 git -C '{remote}' update-ref refs/heads/main {first}\n\
+                 git -C '{dir}' update-ref refs/remotes/origin/main {first}\n\
+                 exit $status\n\
+                 fi\n\
+                 exec git upload-pack \"$@\"\n",
+                armed = slash(&armed),
+                remote = slash(remote),
+                dir = slash(dir),
+            ),
+        )
+        .unwrap();
+        let upload_pack = format!("sh '{}'", slash(&script));
+        git(dir, &["config", "remote.origin.uploadpack", &upload_pack]);
+        fs::write(&armed, "").unwrap();
+        git_backup::push(dir).unwrap();
+        assert!(!armed.exists(), "the post-push read did not run");
+        assert_eq!(git(remote, &["rev-parse", "main"]), first);
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 1);
+    });
+}
+
+#[test]
+fn pushes_outside_the_app_after_a_promoted_delivery_leave_the_count_unknown() {
+    with_library(|dir, _remote, _store| {
+        let first = git(dir, &["rev-parse", "HEAD"]);
+        git(
+            dir,
+            &["commit", "--allow-empty", "-m", "delivered under a lock"],
+        );
+        let lock = dir.join(".git/config.lock");
+        fs::write(&lock, "").unwrap();
+        git_backup::push(dir).unwrap();
+        fs::remove_file(&lock).unwrap();
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+
+        git(
+            dir,
+            &["commit", "--allow-empty", "-m", "pushed outside the app"],
+        );
+        git(dir, &["push", "origin", "main"]);
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+
+        let reset = format!("{first}:refs/heads/main");
+        git(dir, &["push", "--force", "origin", &reset]);
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 2);
+    });
+}
+
+#[test]
+fn malformed_pending_evidence_leaves_the_count_unknown_without_writes() {
+    with_library(|dir, _remote, store| {
+        assert_eq!(status(dir)["commits_waiting"], 0);
+        store
+            .set_setting(super::PENDING_EVIDENCE, "{not json")
+            .unwrap();
+        let settings = all_settings(store);
+        let config = fs::read(dir.join(".git/config")).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        assert_eq!(git_backup::get_status(dir).unwrap().commits_waiting, None);
+        assert_eq!(
+            all_settings(store),
+            settings,
+            "status polling wrote settings"
+        );
+        assert_eq!(fs::read(dir.join(".git/config")).unwrap(), config);
+    });
+}
+
+#[test]
+fn config_lock_and_settings_writer_during_delivery_leave_the_count_unknown() {
+    with_library(|dir, remote, store| {
+        git(
+            dir,
+            &["commit", "--allow-empty", "-m", "delivered under two locks"],
+        );
+        assert_eq!(status(dir)["commits_waiting"], 1);
+        let lock = dir.join(".git/config.lock");
+        fs::write(&lock, "").unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        let writer = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        // The branch arrives; neither the file nor the settings take a record.
+        let pushed = git_backup::push(dir);
+        assert_eq!(
+            git(remote, &["rev-parse", "main"]),
+            git(dir, &["rev-parse", "HEAD"])
+        );
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        writer.rollback().unwrap();
+        drop(conn);
+        assert!(pushed.is_err(), "push history could not be saved");
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], Value::Null);
+        git_backup::fetch_remote(dir).unwrap();
+        assert_eq!(status(dir)["commits_waiting"], 0);
+    });
+}
+
+#[test]
 fn branch_success_does_not_clear_rejected_snapshot_on_a_separate_push_url() {
     with_library(|dir, fetch_remote, _store| {
         let destination = dir.parent().unwrap().join("push.git");
