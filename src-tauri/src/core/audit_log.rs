@@ -630,15 +630,26 @@ impl Intent {
         row
     }
 
-    /// Whether `row`, written in this intent's place, is news. Once a later
-    /// attempt's row of its hold episode was written first, only a row that
-    /// holds the skill as another identity is.
-    fn row_is_news(&self, row: &AuditDraft) -> bool {
-        match &self.superseded_by {
-            None => true,
-            Some(written) => {
-                matches!(&row.hold, HoldMark::Begins(final_row) if final_row.identity != *written)
+    /// Whether `row`, written in this intent's place, is news, as far as
+    /// `conn` tells. Once a later attempt's row of its hold episode was
+    /// written first, only a row of that episode can be: while its skill is
+    /// still in it, the episode's rows decide ([`super::audit_policy::write`]);
+    /// after, only one that holds the skill as another identity is.
+    fn row_is_news(&self, conn: &Connection, row: &AuditDraft) -> rusqlite::Result<bool> {
+        let Some(written) = &self.superseded_by else {
+            return Ok(true);
+        };
+        let HoldMark::Begins(final_row) = &row.hold else {
+            return Ok(false);
+        };
+        if final_row.identity != *written {
+            return Ok(true);
+        }
+        match &row.skill_id {
+            Some(skill_id) => {
+                super::audit_policy::in_hold_episode(conn, skill_id, final_row.episode)
             }
+            None => Ok(false),
         }
     }
 }
@@ -828,7 +839,7 @@ fn replace_intent(
     draft: &AuditDraft,
 ) -> rusqlite::Result<()> {
     if let Some(intent) = read_intent(conn, key)? {
-        if intent.row_is_news(draft) {
+        if intent.row_is_news(conn, draft)? {
             super::audit_policy::write(conn, ts, draft)?;
         }
         delete_intent(conn, key)?;
@@ -838,9 +849,9 @@ fn replace_intent(
 
 /// Note in the intent `key`, inside `conn`'s open transaction, that a later
 /// attempt's row of the hold episode it began was written first, holding
-/// the skill as `identity`: the intent's own row is then news only if its
-/// attempt's final word differs. Once the intent is settled, nothing
-/// changes.
+/// the skill as `identity`: once the episode is over, the intent's own row
+/// is then news only if its attempt's final word differs. Once the intent
+/// is settled, nothing changes.
 pub(crate) fn supersede_intent(
     conn: &Connection,
     key: &str,

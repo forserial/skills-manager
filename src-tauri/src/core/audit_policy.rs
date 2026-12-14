@@ -36,11 +36,13 @@
 //!
 //! Off the lock, an attempt can find a better reason for its hold than the
 //! one it decided on. Each stay of a skill in one hold is an episode, which
-//! keeps what its rows say: an attempt that met the episode writes a row of
-//! its own only when its final word changes that ([`publish`]). Written
-//! before the row of the attempt that began the episode, it is what the
-//! episode's rows say: that attempt's row follows only if its final word is
-//! another, as what it found.
+//! keeps what its rows say in the order its attempts decided: an attempt's
+//! final row is news only if no row written of the decision just before or
+//! just after its own says the same ([`publish`]). Whatever order they are
+//! written in, the rows tell each reason found where it changes, and an
+//! attempt that finds the newest decision's reason again writes none. Once
+//! the episode is over, only the attempt that began it still writes its
+//! row, unless a later attempt's row written before it said the same.
 //!
 //! A pull ends the holds of the skills whose library folders it changed,
 //! on every route that pulls ([`HeldBeforePull`]).
@@ -107,21 +109,52 @@ struct HoldSlot {
     epoch: u64,
     /// The episode `hold` is: the epoch of the decision that began it.
     episode: u64,
-    /// The identity the episode's rows hold the skill as; `None` until one
-    /// of them is written.
-    published: Option<String>,
-    /// The epoch of the decision whose row set `published`.
-    published_epoch: u64,
+    /// What the episode's rows written so far hold the skill as, by the
+    /// epochs of their decisions, oldest first ([`HoldSlot::settle_row`]).
+    /// Empty until one of them is written.
+    runs: Vec<PublishedRun>,
+    /// The epochs of the attempts that met the episode and have not written
+    /// their rows yet ([`reserve`]). One that never does stays until the
+    /// episode ends: it only keeps the runs on either side of it apart.
+    awaited: Vec<u64>,
     /// The intent of the attempt that began the episode, until a row of the
     /// episode is written.
     opened_by: Option<String>,
+    /// The identity the episode's rows hold the skill as, in a slot kept
+    /// before `runs`: read only to give it its runs ([`hold_slot`]).
+    #[serde(skip_serializing)]
+    published: Option<String>,
+    /// The epoch of the decision whose row set `published`.
+    #[serde(skip_serializing)]
+    published_epoch: u64,
+}
+
+/// Decisions of a hold episode whose rows, written, hold its skill as
+/// `identity`: from the one at `start_epoch` to the one at `end_epoch`, with
+/// no row of another identity between them, written or still awaited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PublishedRun {
+    start_epoch: u64,
+    end_epoch: u64,
+    identity: String,
+}
+
+impl PublishedRun {
+    /// The run of the one row of the decision at `epoch`.
+    fn at(epoch: u64, identity: &str) -> Self {
+        Self {
+            start_epoch: epoch,
+            end_epoch: epoch,
+            identity: identity.to_string(),
+        }
+    }
 }
 
 impl HoldSlot {
     /// The slot once a decision or owner action at `epoch` leaves its skill
     /// in `hold` (`None`: in none). The hold it is in already stays the same
-    /// episode; any other begins one, whose rows hold the skill as `hold`,
-    /// as the row written with the decision does.
+    /// episode; any other begins one, whose rows hold the skill as `hold`
+    /// from `epoch` on, as the row written with the decision does.
     fn moved_on(&self, hold: Option<String>, epoch: u64) -> Self {
         match hold {
             Some(identity) if self.hold.as_ref() == Some(&identity) => Self {
@@ -129,12 +162,11 @@ impl HoldSlot {
                 ..self.clone()
             },
             Some(identity) => Self {
-                hold: Some(identity.clone()),
+                runs: vec![PublishedRun::at(epoch, &identity)],
+                hold: Some(identity),
                 epoch,
                 episode: epoch,
-                published: Some(identity),
-                published_epoch: epoch,
-                opened_by: None,
+                ..Self::default()
             },
             None => Self {
                 epoch,
@@ -147,8 +179,7 @@ impl HoldSlot {
     /// row as the intent `key`: none of the episode's rows is written yet,
     /// so they say nothing until one is ([`settle_episode_row`]).
     fn opened_by_intent(mut self, key: &str) -> Self {
-        self.published = None;
-        self.published_epoch = 0;
+        self.runs.clear();
         self.opened_by = Some(key.to_string());
         self
     }
@@ -156,6 +187,51 @@ impl HoldSlot {
     /// Whether the skill is still in the hold episode `episode`.
     fn in_episode(&self, episode: u64) -> bool {
         self.hold.is_some() && self.episode == episode
+    }
+
+    /// Settle the row of the decision at `epoch`, holding the skill as
+    /// `identity`, among the episode's rows written, and say whether it is
+    /// news: it is unless the row written of the decision just before or
+    /// just after its own holds the skill as `identity` too. A decision
+    /// whose row was settled already changes nothing.
+    fn settle_row(&mut self, epoch: u64, identity: &str) -> bool {
+        self.awaited.retain(|&awaited| awaited != epoch);
+        let at = self.runs.partition_point(|run| run.end_epoch < epoch);
+        let settled_already = self
+            .runs
+            .get(at)
+            .is_some_and(|run| run.start_epoch <= epoch);
+        if settled_already {
+            return false;
+        }
+        let before = at.checked_sub(1).and_then(|before| self.runs.get(before));
+        let news = ![before, self.runs.get(at)]
+            .into_iter()
+            .flatten()
+            .any(|run| run.identity == identity);
+        self.runs.insert(at, PublishedRun::at(epoch, identity));
+        self.join_next(at);
+        if let Some(before) = at.checked_sub(1) {
+            self.join_next(before);
+        }
+        news
+    }
+
+    /// Join the run at `at` with the next one when both hold the skill as
+    /// one identity and no row still awaited lies between them.
+    fn join_next(&mut self, at: usize) {
+        let (Some(run), Some(next)) = (self.runs.get(at), self.runs.get(at + 1)) else {
+            return;
+        };
+        let joins = run.identity == next.identity
+            && !self
+                .awaited
+                .iter()
+                .any(|&epoch| run.end_epoch < epoch && epoch < next.start_epoch);
+        if joins {
+            let next = self.runs.remove(at + 1);
+            self.runs[at].end_epoch = next.end_epoch;
+        }
     }
 }
 
@@ -261,9 +337,13 @@ pub fn reserve(
     let met_again = identity.is_some() && slot.hold == identity;
     let mut moved = slot.moved_on(identity, epoch);
     let reserved = match (row, owner) {
-        (Some(_), _) if met_again => Reserved::Confirming {
-            episode: moved.episode,
-        },
+        (Some(_), _) if met_again => {
+            // Its row is settled among the episode's by this epoch, later.
+            moved.awaited.push(epoch);
+            Reserved::Confirming {
+                episode: moved.episode,
+            }
+        }
         (Some(row), Some(owner)) => {
             // A hold not met again begins an episode, with this row first.
             let opens = moved.hold.clone().map(|identity| EpisodeRow {
@@ -295,12 +375,13 @@ pub fn reserve(
 /// Write the final row of an attempt that reserved its row when it decided
 /// ([`reserve`]): `row`, refined off the lock since, or the reserved one
 /// itself when its last word is no row, in the place of the intent it kept.
-/// Once a later attempt's row of its hold episode was written first, only a
-/// final word that differs from that row is. An attempt that met the hold
-/// episode its skill was in kept none: its row is written only if the
-/// episode is still the skill's and the row changes what the episode's rows
-/// say. An attempt that reserved no row writes none. Best effort: a row kept
-/// as an intent and not written now is written once this store is closed.
+/// An attempt that met the hold episode its skill was in kept none. While
+/// the episode is the skill's, either row is written only if it is news
+/// among the episode's rows ([`settle_episode_row`]). After, the row of the
+/// attempt that began the episode is written unless a later attempt's row,
+/// written first, said the same, and an attempt that met it writes none. An
+/// attempt that reserved no row writes none. Best effort: a row kept as an
+/// intent and not written now is written once this store is closed.
 pub fn publish(store: &SkillStore, decided: &DecidedAt, row: Option<AuditDraft>) {
     match &decided.reserved {
         Some(Reserved::Intent { key, episode }) => {
@@ -585,16 +666,12 @@ fn settle(
 }
 
 /// Settle `row`, the final row of an attempt in a hold episode, and say
-/// whether it is news. The row of the attempt that `began` the episode is,
-/// in its intent's place. A later attempt's is only while the episode is
-/// its skill's and if it holds the skill as another identity than the
-/// episode's rows do, or none of them is written yet. Written first, it is
-/// noted in the intent that began the episode, whose row is then written
-/// only if it says something else ([`audit_log::supersede_intent`]). Either
-/// is what the episode's rows say from then on, unless a newer decision's
-/// row said something already: the beginning row that follows a later one
-/// is written as what its attempt found, and the later one stays the
-/// episode's.
+/// whether it is news. While the episode is its skill's, the episode's rows
+/// decide, in the order their attempts decided ([`HoldSlot::settle_row`]).
+/// The first of them written, if a later attempt's, is noted in the intent
+/// of the attempt that began the episode ([`audit_log::supersede_intent`]).
+/// Once the episode is over, the row of the attempt that `began` it is
+/// news, in its intent's place, and a later attempt's is not.
 fn settle_episode_row(
     conn: &Connection,
     skill_id: &str,
@@ -602,12 +679,10 @@ fn settle_episode_row(
     began: bool,
 ) -> rusqlite::Result<bool> {
     let mut slot = hold_slot(conn, skill_id)?;
-    let in_episode = slot.in_episode(row.episode);
-    let changes = slot.published.as_deref() != Some(row.identity.as_str());
-    let news = began || (in_episode && changes);
-    if !(news && in_episode) {
-        return Ok(news);
+    if !slot.in_episode(row.episode) {
+        return Ok(began);
     }
+    let news = slot.settle_row(row.epoch, &row.identity);
     // The episode's first row is written now: a later attempt's is noted in
     // the intent that began it.
     if let Some(opened_by) = slot.opened_by.take() {
@@ -615,12 +690,17 @@ fn settle_episode_row(
             audit_log::supersede_intent(conn, &opened_by, &row.identity)?;
         }
     }
-    if slot.published.is_none() || row.epoch >= slot.published_epoch {
-        slot.published = Some(row.identity.clone());
-        slot.published_epoch = row.epoch;
-    }
     set_hold_slot(conn, skill_id, &slot)?;
     Ok(news)
+}
+
+/// Whether `skill_id` is still in the hold episode `episode`.
+pub(crate) fn in_hold_episode(
+    conn: &Connection,
+    skill_id: &str,
+    episode: u64,
+) -> rusqlite::Result<bool> {
+    Ok(hold_slot(conn, skill_id)?.in_episode(episode))
 }
 
 fn skill_exists(conn: &Connection, skill_id: &str) -> rusqlite::Result<bool> {
@@ -666,15 +746,22 @@ fn issue_epoch(conn: &Connection, skill_id: &str) -> rusqlite::Result<u64> {
 }
 
 /// The hold `skill_id` is in. A value that does not read as one is none.
-/// A slot kept before hold episodes, all of episode 0, has its rows hold
+/// A slot kept before runs has its episode's rows hold the skill as it says
+/// they do. One kept before hold episodes, all of episode 0, has them hold
 /// the skill as its hold: each was written as its attempt decided.
 fn hold_slot(conn: &Connection, skill_id: &str) -> rusqlite::Result<HoldSlot> {
     let value = read_setting(conn, &active_hold_key(skill_id))?;
     let mut slot: HoldSlot = value
         .and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default();
-    if slot.episode == 0 && slot.published.is_none() {
-        slot.published = slot.hold.clone();
+    if slot.runs.is_empty() {
+        let published = match slot.published.take() {
+            Some(identity) => Some((slot.published_epoch, identity)),
+            None if slot.episode == 0 => slot.hold.clone().map(|hold| (slot.epoch, hold)),
+            None => None,
+        };
+        slot.runs
+            .extend(published.map(|(epoch, identity)| PublishedRun::at(epoch, &identity)));
     }
     Ok(slot)
 }

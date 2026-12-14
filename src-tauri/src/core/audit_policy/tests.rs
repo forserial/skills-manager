@@ -2113,13 +2113,35 @@ fn hold_refined_twice(store: &SkillStore, id: &str) -> [UpdateSkillResult; 2] {
 /// The update rows of `lib` hold its skill for `reasons`, oldest first, and
 /// no intent is left.
 fn assert_reasons_logged(lib: &Library, reasons: &[OverwriteReason], case: &str) {
-    let rows = update_rows(&lib.store);
-    assert_eq!(rows.len(), reasons.len(), "{case}: {rows:?}");
-    for (detail, reason) in details(&rows).into_iter().zip(reasons) {
-        let named = format!("({})", wire_name(reason));
-        assert!(detail.contains(&named), "{case}: {rows:?}");
-    }
+    assert_eq!(logged_reasons(lib), reasons, "{case}");
     assert_eq!(intents(lib), 0, "{case}");
+}
+
+/// The reason each update row of `lib` holds its skill for, oldest first.
+fn logged_reasons(lib: &Library) -> Vec<OverwriteReason> {
+    use OverwriteReason::*;
+    let rows = update_rows(&lib.store);
+    details(&rows)
+        .into_iter()
+        .map(|detail| {
+            [
+                LocalChanges,
+                BaselineNotBackfilled,
+                BaselineUnrecoverable,
+                BaselineSuspect,
+            ]
+            .into_iter()
+            .find(|reason| detail.contains(&format!("({})", wire_name(reason))))
+            .unwrap_or_else(|| panic!("no reason in {detail:?}"))
+        })
+        .collect()
+}
+
+/// Log the outcomes of `attempts` in the `order` of their indexes.
+fn log_in_order(lib: &Library, attempts: &[UpdateSkillResult], order: &[usize]) {
+    for &index in order {
+        cmd::log_update_outcome(&lib.store, "a", "git", Ok(&attempts[index]), None);
+    }
 }
 
 fn assert_one_unrecoverable_row(lib: &Library) {
@@ -2223,28 +2245,213 @@ fn an_attempt_that_found_its_hold_for_another_reason_logs_it_after_the_hold_ende
     }
 }
 
-/// Three attempts decide the same hold before any logs its outcome. The
-/// newest decision's reason stays the hold's, though an older attempt that
-/// found another is logged after it.
+/// Three attempts decide the same hold before any logs its outcome. An
+/// older attempt logged after a newer one, which finds what the decision
+/// before it found, is no news, and the newest decision's reason stays the
+/// hold's.
 #[test]
 fn an_older_attempt_logged_after_a_newer_one_leaves_the_newer_reason_the_holds() {
     use OverwriteReason::{BaselineNotBackfilled as NotBackfilled, BaselineUnrecoverable};
     let lib = library();
     add_git_skill(&lib.store, "a");
-    let [first, second, third] = hold_found_as(
+    let attempts = hold_found_as(
         &lib.store,
         "a",
         [NotBackfilled, NotBackfilled, BaselineUnrecoverable],
     );
 
-    for held in [&first, &third, &second] {
-        cmd::log_update_outcome(&lib.store, "a", "git", Ok(held), None);
-    }
-    let logged = [NotBackfilled, BaselineUnrecoverable, NotBackfilled];
+    log_in_order(&lib, &attempts, &[0, 2, 1]);
+    let logged = [NotBackfilled, BaselineUnrecoverable];
     assert_reasons_logged(&lib, &logged, "logged out of order");
 
     hold_refined(&lib.store, "a", NotBackfilled, BaselineUnrecoverable);
     assert_reasons_logged(&lib, &logged, "the newest reason again");
+}
+
+/// The hold is logged for one reason. Of two attempts that meet it, the
+/// older finds the other reason and the newer finds the logged one again,
+/// and the newer is logged first. The older's reason is logged once, and
+/// the newer's stays the hold's (Codex R9 #1).
+#[test]
+fn an_older_attempt_that_finds_another_reason_leaves_the_newer_confirmed_one_the_holds() {
+    use OverwriteReason::BaselineNotBackfilled as NotBackfilled;
+    for [logged, other] in REASON_CHANGES {
+        let case = format!("held as {logged:?}, then {other:?}");
+        let lib = library();
+        add_git_skill(&lib.store, "a");
+        let attempts = hold_found_as(&lib.store, "a", [logged, other, logged]);
+
+        log_in_order(&lib, &attempts, &[0, 2, 1]);
+        assert_reasons_logged(&lib, &[logged, other], &case);
+
+        hold_refined(&lib.store, "a", NotBackfilled, logged);
+        assert_reasons_logged(
+            &lib,
+            &[logged, other],
+            &format!("{case}, then {logged:?} again"),
+        );
+    }
+}
+
+/// Two older attempts that find the same other reason are both logged after
+/// the newest one: that reason is logged once, whichever of them comes
+/// first.
+#[test]
+fn two_older_attempts_that_find_one_other_reason_log_it_once_in_either_order() {
+    use OverwriteReason::BaselineNotBackfilled as NotBackfilled;
+    for [logged, other] in REASON_CHANGES {
+        for order in [[0, 3, 1, 2], [0, 3, 2, 1]] {
+            let case = format!("held as {logged:?}, then {other:?}, in the order {order:?}");
+            let lib = library();
+            add_git_skill(&lib.store, "a");
+            let attempts = hold_found_as(&lib.store, "a", [logged, other, other, logged]);
+
+            log_in_order(&lib, &attempts, &order);
+            assert_reasons_logged(&lib, &[logged, other], &case);
+
+            hold_refined(&lib.store, "a", NotBackfilled, logged);
+            let case = format!("{case}, then {logged:?} again");
+            assert_reasons_logged(&lib, &[logged, other], &case);
+        }
+    }
+}
+
+/// The attempt that began a hold is logged after two later ones that found
+/// different reasons, in either order. While the hold lasts, its row is
+/// news only if its reason differs from the one the decision after it
+/// found (Codex R9 #1: B, C, then A).
+#[test]
+fn the_attempt_that_began_a_hold_logged_last_is_news_beside_the_decision_after_it() {
+    use OverwriteReason::BaselineNotBackfilled as NotBackfilled;
+    for [later, newest] in REASON_CHANGES {
+        for opener in [later, newest] {
+            for later_ones in [[1, 2], [2, 1]] {
+                let found = [opener, later, newest];
+                let case = format!("{found:?} logged in the order {later_ones:?}, then 0");
+                let lib = library();
+                add_git_skill(&lib.store, "a");
+                let attempts = hold_found_as(&lib.store, "a", found);
+
+                log_in_order(&lib, &attempts, &[later_ones[0], later_ones[1], 0]);
+                let mut logged: Vec<_> = later_ones.iter().map(|&index| found[index]).collect();
+                if opener != later {
+                    logged.push(opener);
+                }
+                assert_reasons_logged(&lib, &logged, &case);
+
+                hold_refined(&lib.store, "a", NotBackfilled, newest);
+                let case = format!("{case}, then {newest:?} again");
+                assert_reasons_logged(&lib, &logged, &case);
+            }
+        }
+    }
+}
+
+/// Every order three or four attempts that decide the same hold, each
+/// finding it for either reason, can be logged in: each row is news unless
+/// the decision just before or just after its own, of those logged already,
+/// found the same reason. No intent is left, and an attempt that finds the
+/// newest decision's reason again is no news.
+#[test]
+fn attempts_at_one_hold_log_a_reason_where_it_changes_in_every_order() {
+    check_every_order::<3>();
+    check_every_order::<4>();
+}
+
+fn check_every_order<const N: usize>() {
+    use OverwriteReason::{BaselineNotBackfilled as NotBackfilled, BaselineUnrecoverable};
+    let reasons = [NotBackfilled, BaselineUnrecoverable];
+    for choice in 0..1usize << N {
+        let found: [OverwriteReason; N] =
+            std::array::from_fn(|index| reasons[(choice >> index) & 1]);
+        for order in every_order(N) {
+            let case = format!("{found:?} logged in the order {order:?}");
+            let lib = library();
+            add_git_skill(&lib.store, "a");
+            let attempts = hold_found_as(&lib.store, "a", found);
+
+            log_in_order(&lib, &attempts, &order);
+            let expected = reasons_where_they_change(&found, &order);
+            assert_reasons_logged(&lib, &expected, &case);
+
+            hold_refined(&lib.store, "a", NotBackfilled, found[N - 1]);
+            assert_reasons_logged(&lib, &expected, &format!("{case}, then the newest again"));
+        }
+    }
+}
+
+/// Every order the indexes `0..n` can come in.
+fn every_order(n: usize) -> Vec<Vec<usize>> {
+    let Some(last) = n.checked_sub(1) else {
+        return vec![Vec::new()];
+    };
+    every_order(last)
+        .into_iter()
+        .flat_map(|order| {
+            (0..n).map(move |at| {
+                let mut order = order.clone();
+                order.insert(at, last);
+                order
+            })
+        })
+        .collect()
+}
+
+/// The reasons logged when attempts that decided in index order and found
+/// `found` are logged in `order`: each is news unless the decision just
+/// before or just after its own, of those logged already, found the same.
+fn reasons_where_they_change(found: &[OverwriteReason], order: &[usize]) -> Vec<OverwriteReason> {
+    let mut logged: Vec<usize> = Vec::new();
+    let mut reasons = Vec::new();
+    for &index in order {
+        let at = logged.partition_point(|&other| other < index);
+        let before = at.checked_sub(1).map(|before| logged[before]);
+        let after = logged.get(at).copied();
+        if ![before, after]
+            .into_iter()
+            .flatten()
+            .any(|neighbour| found[neighbour] == found[index])
+        {
+            reasons.push(found[index]);
+        }
+        logged.insert(at, index);
+    }
+    reasons
+}
+
+/// A slot kept before runs reads as the run of the row it says its episode
+/// wrote, at that row's epoch, and is written again without saying it the
+/// old way. One kept before hold episodes reads as its hold; one whose
+/// episode has no row written yet, or that is in no hold, as none.
+#[test]
+fn a_slot_kept_before_runs_reads_as_the_row_it_says_was_written() {
+    let lib = library();
+    let conn = Connection::open(&lib.db_path).unwrap();
+    let kept_slots = [
+        (
+            r#"{"hold":"h","epoch":7,"episode":5,"published":"p","published_epoch":6}"#,
+            Some(PublishedRun::at(6, "p")),
+        ),
+        (
+            r#"{"hold":"h","epoch":7,"episode":5,"published":null,"opened_by":"k"}"#,
+            None,
+        ),
+        (r#"{"hold":"h","epoch":7}"#, Some(PublishedRun::at(7, "h"))),
+        (r#"{"hold":null,"epoch":7}"#, None),
+    ];
+    for (kept, run) in kept_slots {
+        write_setting(&conn, &active_hold_key("a"), kept).unwrap();
+        let mut slot = hold_slot(&conn, "a").unwrap();
+        assert_eq!(slot.runs, Vec::from_iter(run.clone()), "{kept}");
+
+        set_hold_slot(&conn, "a", &slot).unwrap();
+        let written = read_setting(&conn, &active_hold_key("a")).unwrap().unwrap();
+        assert!(!written.contains("published"), "{written}");
+        if let Some(run) = run {
+            assert!(!slot.settle_row(run.end_epoch + 2, &run.identity), "{kept}");
+            assert!(slot.settle_row(run.end_epoch + 4, "another"), "{kept}");
+        }
+    }
 }
 
 /// The app stops before it logs an attempt that began a hold. The next
