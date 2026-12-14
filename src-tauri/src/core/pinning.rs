@@ -155,6 +155,7 @@ pub fn pin(store: &SkillStore, skill_id: &str, note: Option<&str>) -> Result<Pin
         },
     };
     fork_files::write(ForkConcern::Pin, skill_id, &state).map_err(AppError::io)?;
+    super::auto_round_state::forget_hold(skill_id); // sm-2eo.3
     Ok(state)
 }
 

@@ -39,15 +39,18 @@ pub enum ForkConcern {
     Watch,
     Notes,
     Override,
+    /// The remote revision an automatic round was held at (sm-2eo.3).
+    AutoHold,
 }
 
 impl ForkConcern {
-    pub const ALL: [ForkConcern; 5] = [
+    pub const ALL: [ForkConcern; 6] = [
         ForkConcern::Baseline,
         ForkConcern::Pin,
         ForkConcern::Watch,
         ForkConcern::Notes,
         ForkConcern::Override,
+        ForkConcern::AutoHold,
     ];
 
     /// Fixed file stem. Never rename one: it is the on-disk and synced name.
@@ -58,6 +61,7 @@ impl ForkConcern {
             ForkConcern::Watch => "fork-watch",
             ForkConcern::Notes => "fork-notes",
             ForkConcern::Override => "fork-override",
+            ForkConcern::AutoHold => "fork-auto-hold",
         }
     }
 

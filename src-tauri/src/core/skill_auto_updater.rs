@@ -2,14 +2,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::commands::skills::{
     check_skill_update_internal_with_remote, prefetch_skill_remote, update_git_skill_internal,
 };
+use crate::core::auto_round_state::{self, RoundMemory};
 use crate::core::repo_lock::RepoLock;
-use crate::core::skill_store::SkillStore;
+use crate::core::skill_store::{SkillRecord, SkillStore};
 
 const SETTING_INTERVAL: &str = "auto_update_check_interval";
 const SETTING_LAST_RUN: &str = "auto_update_last_run_at";
@@ -146,13 +147,13 @@ fn apply_enabled(store: &SkillStore) -> bool {
 pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, String> {
     let proxy = store.proxy_url();
     let apply = apply_enabled(store);
-    let ids: Vec<String> = store
+    let skills: Vec<SkillRecord> = store
         .get_all_skills()
         .map_err(|err| format!("get_all_skills failed: {err}"))?
         .into_iter()
         .filter(|skill| !crate::core::source_state::skipped_by_rounds(skill)) // sm-2eo.4
-        .map(|s| s.id)
         .collect();
+    let mut memory = RoundMemory::load(); // sm-2eo.3
 
     // Take and release the central-repo lock around each individual skill
     // check. This bounds the worst-case wait for any user-initiated manual
@@ -162,8 +163,14 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
     let (mut checked, mut available, mut updated, mut held_back, mut failed) =
         (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut pinned = 0usize; // sm-69q.5
+    let (mut skipped_held, mut skipped_backoff) = (0usize, 0usize); // sm-2eo.3
     let mut source_states = SourceStateCounts::default(); // sm-2eo.4
-    for skill_id in ids {
+    for skill in skills {
+        let skill_id = skill.id.as_str();
+        if memory.backing_off(&skill) {
+            skipped_backoff += 1; // sm-2eo.3: its repository failed lately
+            continue;
+        }
         // Yield the lock to any waiting user-initiated operation before taking
         // it again for the next skill (see FOREGROUND_YIELD).
         std::thread::sleep(FOREGROUND_YIELD);
@@ -173,6 +180,7 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
         // held across a network round-trip, or a slow remote fails every
         // concurrent user-initiated operation with a 20s "busy" (#315).
         let prefetched = prefetch_skill_remote(store, &skill_id, true, proxy.as_deref());
+        let contacted = prefetched.is_some(); // sm-2eo.3
 
         // The check holds the repo lock; it must be released before applying,
         // because update_git_skill_internal acquires the lock itself.
@@ -200,6 +208,9 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
                 }
             }
         };
+        if contacted {
+            memory.note_contact(&skill, &status); // sm-2eo.3
+        }
 
         if source_states.count(&status) {
             continue;
@@ -213,6 +224,11 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
             pinned += 1; // sm-69q.5: checked, never applied
             continue;
         }
+        if apply && auto_round_state::held_at_checked_remote(store, &skill_id) {
+            skipped_held += 1; // sm-2eo.3: held at this revision last time
+            log::debug!("skill auto-updater: {skill_id} was held at this remote revision; not tried again");
+            continue;
+        }
         if apply {
             match update_git_skill_internal(store, &skill_id, proxy.as_deref(), None, None) {
                 Ok(result) if result.is_held() => {
@@ -223,8 +239,10 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
                         result.pending_removals.len()
                     );
                     crate::core::baseline::log_held_overwrites(&skill_id, &result); // sm-69q.4
+                    auto_round_state::remember_hold(&skill_id, &result); // sm-2eo.3
                 }
                 Ok(result) => {
+                    memory.note_contact(&skill, &result.skill.update_status); // sm-2eo.3
                     // Finding the source gone or unreachable updates nothing.
                     if !source_states.count(&result.skill.update_status) {
                         updated += 1;
@@ -244,9 +262,22 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
     crate::core::watched_upstreams::batch::check_library(store, false, proxy.as_deref());
     let SourceStateCounts { source_gone, source_unreachable } = source_states;
     log::info!(
-        "skill auto-updater: round done — checked={checked} available={available} updated={updated} held_back={held_back} pinned={pinned} source_gone={source_gone} source_unreachable={source_unreachable} failed={failed}"
+        "skill auto-updater: round done — checked={checked} available={available} updated={updated} held_back={held_back} pinned={pinned} skipped_held={skipped_held} skipped_backoff={skipped_backoff} source_gone={source_gone} source_unreachable={source_unreachable} failed={failed}"
     );
-    Ok(RoundCounts { updated, pinned, held_back, source_gone, source_unreachable })
+    let counts = RoundCounts {
+        checked,
+        available,
+        updated,
+        held_back,
+        pinned,
+        skipped_held,
+        skipped_backoff,
+        source_gone,
+        source_unreachable,
+        failed,
+    };
+    memory.finish(counts, read_interval(store)); // sm-2eo.3
+    Ok(counts)
 }
 
 fn stored_status(store: &SkillStore, skill_id: &str) -> String {
@@ -278,16 +309,27 @@ impl SourceStateCounts {
     }
 }
 
-/// What a round did, for tests (sm-69q.5). The log line has the rest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RoundCounts {
+/// What a round did (sm-69q.5), as its log line reports it and
+/// `auto_round_state::last_round` keeps it (sm-2eo.3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoundCounts {
+    pub checked: usize,
+    /// Checked and found to have an update.
+    pub available: usize,
     pub updated: usize,
-    pub pinned: usize,
     /// Held for approval: removals or overwrites (sm-69q.4).
     pub held_back: usize,
+    pub pinned: usize,
+    /// Not updated again: held at the same remote revision last time
+    /// (sm-2eo.3).
+    pub skipped_held: usize,
+    /// Not checked: their repository could not be reached lately (sm-2eo.3).
+    pub skipped_backoff: usize,
     /// Found this round with their source gone or unreachable (sm-2eo.4).
     pub source_gone: usize,
     pub source_unreachable: usize,
+    pub failed: usize,
 }
 
 #[cfg(test)]

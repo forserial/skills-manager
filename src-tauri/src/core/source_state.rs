@@ -45,8 +45,8 @@ pub fn is_source_state(update_status: &str) -> bool {
 }
 
 /// Whether automatic update rounds pass over `skill` without contacting its
-/// source. The backoff schedule for unreachable repositories (sm-2eo.3) is
-/// meant to be decided here as well.
+/// source. The other skills of a repository a round found unreachable wait
+/// out a backoff; see `auto_round_state` (sm-2eo.3).
 pub fn skipped_by_rounds(skill: &SkillRecord) -> bool {
     is_source_state(&skill.update_status)
 }
@@ -185,15 +185,17 @@ pub(crate) fn drop_held_merge_unlocked(
 }
 
 /// What only means something against a skill's source, as kept on disk:
-/// its held merge (also one set aside for dropping), baseline and pin. The
-/// ones present for `skill_id`. One that cannot be looked at is an error, so
-/// a change can stop before it saves anything.
+/// its held merge (also one set aside for dropping), baseline, pin, and the
+/// revision an automatic round was held at (sm-2eo.3). The ones present for
+/// `skill_id`. One that cannot be looked at is an error, so a change can
+/// stop before it saves anything.
 pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
     let paths = [
         pending::dir_for(skill_id),
         pending::dropping_dir_for(skill_id),
         fork_files::path_for(ForkConcern::Baseline, skill_id),
         fork_files::path_for(ForkConcern::Pin, skill_id),
+        fork_files::path_for(ForkConcern::AutoHold, skill_id),
     ];
     let mut present = Vec::new();
     for path in paths {
