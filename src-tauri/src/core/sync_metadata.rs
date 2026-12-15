@@ -112,10 +112,18 @@ where
 }
 
 pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
+    // sm-2eo.7 R8: while a reindex is put off, a record may hold what the
+    // database has not read yet, an edit included: none is rewritten.
+    let rewrite = match super::reindex_guard::is_reindex_deferred() {
+        true => Rewrite::KeepExisting,
+        false => Rewrite::Allowed,
+    };
     ensure_metadata_dirs()?;
-    write_schema()?;
-    write_skill_records_from_db(store)?;
-    write_scenario_records_from_db(store)?;
+    if rewrite.may_write(&metadata_dir().join("schema.json")) {
+        write_schema()?;
+    }
+    write_skill_records_from_db(store, rewrite)?;
+    write_scenario_records_from_db(store, rewrite)?;
     // sm-69q.18: after a failed reindex the database is behind the disk, and
     // what it does not know is not stale (see reindex_guard).
     if super::reindex_guard::deletions_allowed() {
@@ -416,10 +424,29 @@ fn metadata_has_complete_scenario_snapshot() -> bool {
     metadata_dir().join("schema.json").is_file() && metadata_dir().join("scenarios").is_dir()
 }
 
-fn write_skill_records_from_db(store: &SkillStore) -> Result<()> {
+/// Whether a metadata write replaces a record already there.
+#[derive(Clone, Copy, PartialEq)]
+enum Rewrite {
+    Allowed,
+    KeepExisting,
+}
+
+impl Rewrite {
+    fn may_write(self, record: &Path) -> bool {
+        self == Rewrite::Allowed || !record.exists()
+    }
+}
+
+fn skill_record_path(id: &str) -> PathBuf {
+    metadata_dir().join("skills").join(format!("{id}.json"))
+}
+
+fn write_skill_records_from_db(store: &SkillStore, rewrite: Rewrite) -> Result<()> {
     let mut tags = store.get_tags_map()?;
     for skill in store.get_all_skills()? {
-        if is_outside_skills_root(&skill.central_path) {
+        if is_outside_skills_root(&skill.central_path)
+            || !rewrite.may_write(&skill_record_path(&skill.id))
+        {
             continue;
         }
         write_skill_file(&skill, &tags.remove(&skill.id).unwrap_or_default())?;
@@ -427,38 +454,93 @@ fn write_skill_records_from_db(store: &SkillStore) -> Result<()> {
     Ok(())
 }
 
-/// Write the record of each skill of `ids` that has none: one the database
-/// gained without a record, taken in from the old library (sm-2eo.7), which
-/// the next reindex would otherwise take as deleted on another device. A
-/// record already there is the sync's and stays as it is. Nothing while the
-/// library has no metadata, nor for a skill still outside the skills folder.
-pub(crate) fn write_missing_skill_records(store: &SkillStore, ids: &[String]) -> Result<()> {
-    if ids.is_empty() || !metadata_exists() {
-        return Ok(());
+/// Write the record of each skill of `ids` that has none: one taken in from
+/// the old library (sm-2eo.7), which the next reindex would otherwise take
+/// as deleted on another device. Returns the ids settled: written, or
+/// needing none, as a skill gone, one with a record already (the sync's,
+/// kept as it is), or any while the skills snapshot is incomplete, which no
+/// reindex reads (a record written then would complete it). A skill still
+/// outside the skills folder waits to move in. So does one whose folder
+/// another record claims, or every one while a record cannot be read: the
+/// owner settles which is whose, and a startup error says so (sm-2eo.7 R8).
+pub(crate) fn write_missing_skill_records(
+    store: &SkillStore,
+    ids: &[String],
+) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
     }
     let _lock = RepoLock::acquire_foreground("write sync metadata")?;
-    let mut tags = store.get_tags_map()?;
-    for id in ids {
-        let Some(skill) = store.get_skill_by_id(id)? else {
-            continue;
-        };
-        let record = metadata_dir().join("skills").join(format!("{id}.json"));
-        if is_outside_skills_root(&skill.central_path) || record.exists() {
-            continue;
-        }
-        // Not the other folders: an empty scenarios folder reads as a
-        // snapshot of no presets.
-        fs::create_dir_all(metadata_dir().join("skills"))?;
-        write_skill_file(&skill, &tags.remove(id).unwrap_or_default())?;
+    if !has_complete_skill_snapshot() {
+        return Ok(ids.to_vec());
     }
-    Ok(())
+    let mut settled = Vec::new();
+    let mut unrecorded = Vec::new();
+    for id in ids {
+        match store.get_skill_by_id(id)? {
+            Some(_) if skill_record_path(id).exists() => settled.push(id.clone()),
+            Some(skill) if !is_outside_skills_root(&skill.central_path) => unrecorded.push(skill),
+            Some(_) => {}
+            None => settled.push(id.clone()),
+        }
+    }
+    if unrecorded.is_empty() {
+        return Ok(settled);
+    }
+    let mut claims: HashMap<String, String> = match read_skill_files() {
+        Ok(records) => records
+            .into_iter()
+            .map(|record| (path_key(&record.path), record.skill_id))
+            .collect(),
+        Err(err) => {
+            central_repo::record_startup_error(format!(
+                "sync metadata: the records of the skills taken in from the old library are not \
+                 written while another record cannot be read ({err:#})"
+            ));
+            return Ok(settled);
+        }
+    };
+    let mut tags = store.get_tags_map()?;
+    for skill in unrecorded {
+        let path = match relative_skill_path(&skill.central_path) {
+            Ok(path) => path,
+            Err(err) => {
+                central_repo::record_startup_error(format!(
+                    "sync metadata: the record of {} is not written ({err:#})",
+                    skill.id
+                ));
+                continue;
+            }
+        };
+        let key = path_key(&path);
+        match claims.get(&key) {
+            // Its record, kept under another name: it needs no other.
+            Some(owner) if *owner == skill.id => settled.push(skill.id),
+            Some(owner) => central_repo::record_startup_error(format!(
+                "sync metadata: the record of {}, taken in from the old library, is not \
+                 written: the record of {owner} names its folder {path}; settle whose it is",
+                skill.id
+            )),
+            None => {
+                write_skill_file(&skill, &tags.remove(&skill.id).unwrap_or_default())?;
+                claims.insert(key, skill.id.clone());
+                settled.push(skill.id);
+            }
+        }
+    }
+    Ok(settled)
 }
 
-fn write_scenario_records_from_db(store: &SkillStore) -> Result<()> {
+fn write_scenario_records_from_db(store: &SkillStore, rewrite: Rewrite) -> Result<()> {
     for scenario in store.get_all_scenarios()? {
-        write_scenario_file(&scenario)?;
+        if rewrite.may_write(&scenario_record_path(&scenario.id)) {
+            write_scenario_file(&scenario)?;
+        }
         let skill_ids = store.get_skill_ids_for_scenario(&scenario.id)?;
         for (index, skill_id) in skill_ids.iter().enumerate() {
+            if !rewrite.may_write(&membership_record_path(&scenario.id, skill_id)) {
+                continue;
+            }
             let tools = store
                 .get_scenario_skill_tool_toggles(&scenario.id, skill_id)?
                 .into_iter()
@@ -619,12 +701,18 @@ fn write_skill_file(skill: &SkillRecord, tags: &[String]) -> Result<()> {
             branch: skill.source_branch.clone(),
         },
     };
-    atomic_write_json(
-        &metadata_dir()
-            .join("skills")
-            .join(format!("{}.json", skill.id)),
-        &meta,
-    )
+    atomic_write_json(&skill_record_path(&skill.id), &meta)
+}
+
+fn scenario_record_path(id: &str) -> PathBuf {
+    metadata_dir().join("scenarios").join(format!("{id}.json"))
+}
+
+fn membership_record_path(scenario_id: &str, skill_id: &str) -> PathBuf {
+    metadata_dir()
+        .join("scenario-skills")
+        .join(scenario_id)
+        .join(format!("{skill_id}.json"))
 }
 
 fn write_scenario_file(scenario: &ScenarioRecord) -> Result<()> {
@@ -636,22 +724,11 @@ fn write_scenario_file(scenario: &ScenarioRecord) -> Result<()> {
         icon: scenario.icon.clone(),
         sort_order: scenario.sort_order,
     };
-    atomic_write_json(
-        &metadata_dir()
-            .join("scenarios")
-            .join(format!("{}.json", scenario.id)),
-        &meta,
-    )
+    atomic_write_json(&scenario_record_path(&scenario.id), &meta)
 }
 
 fn write_membership_file(member: &ScenarioSkillMetaFile) -> Result<()> {
-    atomic_write_json(
-        &metadata_dir()
-            .join("scenario-skills")
-            .join(&member.scenario_id)
-            .join(format!("{}.json", member.skill_id)),
-        member,
-    )
+    atomic_write_json(&membership_record_path(&member.scenario_id, &member.skill_id), member)
 }
 
 fn read_skill_files() -> Result<Vec<SkillMetaFile>> {
@@ -767,7 +844,7 @@ fn is_outside_skills_root(central_path: &str) -> bool {
 /// name, a parent reached through a link). A path that is inside by name
 /// stays inside even when it is itself a link to elsewhere.
 fn is_within(path: &Path, root: &Path) -> bool {
-    named_within(path, root) || resolved_within(path, root).unwrap_or(false)
+    named_within(path, root) || resolved_parts_below(path, root).is_some()
 }
 
 fn named_within(path: &Path, root: &Path) -> bool {
@@ -789,9 +866,39 @@ fn comparable_parts(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// [`named_within`], for where `path`'s nearest existing folder and `root`
+/// `central_path`'s parts below the skills folder, `/`-separated, however
+/// each is spelled: as [`is_within`] finds it inside (sm-2eo.7 R8).
+fn relative_skill_path(central_path: &str) -> Result<String> {
+    let root = central_repo::skills_dir();
+    let path = PathBuf::from(central_path);
+    let parts = parts_below(&path, &root)
+        .or_else(|| resolved_parts_below(&path, &root))
+        .with_context(|| format!("skill path is outside skills root: {}", path.display()))?;
+    let value = parts.join("/");
+    if value.is_empty() || value.starts_with("../") {
+        bail!("invalid relative skill path: {value}");
+    }
+    Ok(value)
+}
+
+/// `path`'s parts below `root`, as `path` spells them, when it is inside by
+/// name ([`named_within`]).
+fn parts_below(path: &Path, root: &Path) -> Option<Vec<String>> {
+    if !named_within(path, root) {
+        return None;
+    }
+    let parts = path
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .skip(comparable_parts(root).len())
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts)
+}
+
+/// [`parts_below`], for where `path`'s nearest existing folder and `root`
 /// are on disk. `None` when either cannot be found.
-fn resolved_within(path: &Path, root: &Path) -> Option<bool> {
+fn resolved_parts_below(path: &Path, root: &Path) -> Option<Vec<String>> {
     let root = dunce::canonicalize(root).ok()?;
     let mut existing = path;
     let mut below = Vec::new();
@@ -801,24 +908,7 @@ fn resolved_within(path: &Path, root: &Path) -> Option<bool> {
     }
     let mut resolved = dunce::canonicalize(existing).ok()?;
     resolved.extend(below.iter().rev());
-    Some(named_within(&resolved, &root))
-}
-
-fn relative_skill_path(central_path: &str) -> Result<String> {
-    let root = central_repo::skills_dir();
-    let path = PathBuf::from(central_path);
-    let relative = path
-        .strip_prefix(&root)
-        .with_context(|| format!("skill path is outside skills root: {}", path.display()))?;
-    let value = relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().to_string())
-        .collect::<Vec<_>>()
-        .join("/");
-    if value.is_empty() || value.starts_with("../") {
-        bail!("invalid relative skill path: {value}");
-    }
-    Ok(value)
+    parts_below(&resolved, &root)
 }
 
 /// Case/Unicode-folded key of a relative skill path. Shared with the merge

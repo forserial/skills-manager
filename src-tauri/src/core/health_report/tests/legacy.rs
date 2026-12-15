@@ -1503,3 +1503,161 @@ fn an_earlier_versions_unfinished_move_keeps_what_had_already_moved() {
     assert!(library.join("notes.txt").is_file());
     assert!(!library.join(".legacy-repoint-from").exists());
 }
+
+// ── a skill taken in is in once it has its sync record (sm-2eo.7 R8) ──
+
+/// A library whose sync metadata holds `schema.json` alone, and an old skill
+/// already in it, `bar`, recorded by the old database.
+#[test]
+fn a_record_written_for_a_skill_taken_in_never_completes_a_partial_snapshot() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let library = home.tmp.path().join("library");
+    write(&library, "skills/bar/SKILL.md", "---\nname: bar\n---\n");
+    let mut bar = git_skill("bar", "https://example.invalid/bar.git");
+    bar.central_path = library.join("skills/bar").display().to_string();
+    SkillStore::new(&database_file(&old, "")).unwrap().insert_skill(&bar).unwrap();
+    let schema = json!({ "schema_version": 1, "app_min_version": "2.0.0", "created_by": "x" });
+    write(&library, "skills/.skills-manager/schema.json", &schema.to_string());
+    adoption_begun_by_an_older_version(&library);
+
+    let _ = app_state::initialize_cli_store();
+
+    let store = SkillStore::new(&library.join(central_repo::DB_FILE_NAME)).unwrap();
+    assert!(
+        store.get_skill_by_id("bar").unwrap().is_some(),
+        "a snapshot completed by one record deleted a skill it does not list"
+    );
+    assert!(!library.join("skills/.skills-manager/skills").exists());
+}
+
+#[test]
+fn a_sync_record_that_could_not_be_written_is_written_at_the_next_start() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    incoming_sync_record(&home);
+    adoption_begun_by_an_older_version(&library);
+    // The repository lock cannot be taken, so no sync record can be written.
+    let lock = library.join(".skills-manager.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let _ = app_state::initialize_cli_store();
+    fs::remove_dir(&lock).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert!(
+        store.get_skill_by_id("foo").unwrap().is_some(),
+        "a skill whose sync record could not be written was deleted at the next start"
+    );
+    assert!(library.join("skills/.skills-manager/skills/foo.json").is_file());
+}
+
+/// Another device's sync record names the folder `foo` for another skill,
+/// whose folder there the owner kept under another name: which is whose is
+/// the owner's to settle.
+#[test]
+fn a_skill_whose_folder_another_sync_record_claims_waits_for_the_owner() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let claim = incoming_sync_record(&home);
+    adoption_begun_by_an_older_version(&library);
+    let mut record: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+    record["path"] = json!("foo");
+    record["path_key"] = json!("foo");
+    fs::write(&claim, serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert!(
+        !library.join("skills/.skills-manager/skills/foo.json").exists(),
+        "a second sync record claims the folder"
+    );
+    let (report, _, exit_code) = health(&store, false);
+    let legacy = report
+        .legacy_adoption
+        .expect("a skill still to have its sync record was not reported");
+    assert_eq!(legacy.skills_left, vec!["foo".to_string()]);
+    assert_eq!(exit_code, 3);
+}
+
+/// The tags of the sync record at `record`.
+fn tags_in(record: &Path) -> Value {
+    serde_json::from_slice::<Value>(&fs::read(record).unwrap()).unwrap()["tags"].clone()
+}
+
+/// Two old skills, `foo` disabled, and `bar` whose folder another skill's
+/// is in the way of; and another device's sync record of `foo` with a tag
+/// this database has not read.
+#[test]
+fn a_reindex_put_off_keeps_the_unread_edits_of_a_skill_it_knows() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    write(&old, "skills/bar/SKILL.md", "---\nname: bar\n---\n");
+    let old_db = SkillStore::new(&database_file(&old, "")).unwrap();
+    let mut bar = git_skill("bar", "https://example.invalid/bar.git");
+    bar.central_path = old.join("skills/bar").display().to_string();
+    old_db.insert_skill(&bar).unwrap();
+    old_db.update_skill_enabled("foo", false).unwrap();
+    drop(old_db);
+    let library = home.tmp.path().join("library");
+    write(&library, "skills/bar/SKILL.md", "---\nname: other-owner\n---\n");
+    adoption_begun_by_an_older_version(&library);
+    let elsewhere = home.tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let device = SkillStore::new(&elsewhere.join(central_repo::DB_FILE_NAME)).unwrap();
+    let mut foo = git_skill("foo", "https://example.invalid/skills.git");
+    foo.central_path = library.join("skills/foo").display().to_string();
+    device.insert_skill(&foo).unwrap();
+    device.set_tags_for_skill("foo", &["incoming-edit".to_string()]).unwrap();
+    crate::core::sync_metadata::write_all_from_db(&device).unwrap();
+    drop(device);
+    let record = library.join("skills/.skills-manager/skills/foo.json");
+
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(tags_in(&record), json!(["incoming-edit"]), "the start rewrote an unread edit");
+    crate::core::sync_metadata::write_all_from_db(&store).unwrap();
+    assert_eq!(tags_in(&record), json!(["incoming-edit"]), "a write replaced an unread edit");
+    drop(store);
+    fs::rename(library.join("skills/bar"), home.tmp.path().join("bar-kept")).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_tags_map().unwrap().get("foo"),
+        Some(&vec!["incoming-edit".to_string()]),
+        "the edit was not read once the old library was in"
+    );
+}
+
+/// The same row, spelled with another case than the library's, as Windows
+/// allows: both writers of sync records write its record.
+#[cfg(windows)]
+#[test]
+fn a_skill_spelled_with_another_case_has_its_sync_record_written() {
+    let lib = library();
+    let skills = central_repo::skills_dir();
+    write(&skills, "case/SKILL.md", "---\nname: case\n---\n");
+    let mut case = git_skill("case", TEAM_URL);
+    case.central_path = skills.parent().unwrap().join("Skills/case").display().to_string();
+    lib.store.insert_skill(&case).unwrap();
+    let record = crate::core::sync_metadata::metadata_dir().join("skills/case.json");
+
+    let written = crate::core::sync_metadata::write_all_from_db(&lib.store);
+    let all_wrote = record.is_file();
+    let _ = fs::remove_file(&record);
+    let ids = ["case".to_string()];
+    let missing = crate::core::sync_metadata::write_missing_skill_records(&lib.store, &ids);
+    let missing_wrote = record.is_file();
+    let reindexed = crate::core::sync_metadata::reindex_from_metadata(&lib.store);
+
+    assert!(written.is_ok() && all_wrote, "{written:?}");
+    assert!(missing.is_ok() && missing_wrote, "{missing:?}");
+    assert!(reindexed.is_ok(), "{reindexed:?}");
+    assert_eq!(tags_in(&record), json!([]));
+    let record: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(record["path"], json!("case"));
+}

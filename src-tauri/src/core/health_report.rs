@@ -461,12 +461,17 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
 }
 
 /// The old library, while taking it in is unfinished: its record is still
-/// kept, or a skill's folder is still in it.
+/// kept, a skill's folder is still in it, or a skill taken in still has no
+/// sync record (sm-2eo.7 R8).
 fn legacy_adoption(skills: &[SkillRecord]) -> Option<LegacyAdoptionHealth> {
     let root = central_repo::legacy_root()?;
+    let awaiting_records = central_repo::skills_awaiting_sync_records();
     let skills_left: Vec<String> = skills
         .iter()
-        .filter(|skill| Path::new(&skill.central_path).starts_with(&root))
+        .filter(|skill| {
+            let in_old_library = Path::new(&skill.central_path).starts_with(&root);
+            in_old_library || awaiting_records.contains(&skill.id)
+        })
         .map(|skill| skill.name.clone())
         .collect();
     if skills_left.is_empty() && !central_repo::legacy_adoption_unfinished() {

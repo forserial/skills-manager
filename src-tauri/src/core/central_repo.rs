@@ -348,6 +348,10 @@ struct LegacyRepointRecord {
     /// old library is here is taken for moved in only once proven its own,
     /// at the next start that can ([`LegacyRepoint::has_moves_to_prove`]).
     historical_unlisted_reconcile: bool,
+    /// The skills of the old library whose sync record is still to be
+    /// written, kept before any of them leaves it: until each has one, or
+    /// needs none, the old library is not all in (sm-2eo.7 R8).
+    pending_sync_ids: BTreeSet<String>,
 }
 
 impl LegacyRepointRecord {
@@ -955,6 +959,8 @@ pub(crate) struct LegacyRepoint {
     adopted_paths: BTreeSet<String>,
     /// See [`LegacyRepointRecord::historical_unlisted_reconcile`].
     moves_unproven: bool,
+    /// See [`LegacyRepointRecord::pending_sync_ids`].
+    pending_sync_ids: BTreeSet<String>,
 }
 
 impl LegacyRepoint {
@@ -985,12 +991,58 @@ impl LegacyRepoint {
     /// now on only that, and what this version moves in, counts as moved.
     pub(crate) fn finish_proving(&mut self) -> Result<()> {
         self.moves_unproven = false;
-        let _lock = lock_legacy_adoption(&self.to)?;
-        let Some(mut record) = LegacyRepointRecord::read(&self.to)? else {
+        let proven = &self.adopted_paths;
+        self.update_record(|record| {
+            record.adopted_paths.extend(proven.iter().cloned());
+            record.historical_unlisted_reconcile = false;
+        })
+    }
+
+    /// The skills whose sync record is still to be written.
+    pub(crate) fn pending_sync_ids(&self) -> &BTreeSet<String> {
+        &self.pending_sync_ids
+    }
+
+    /// Keep `ids` as skills whose sync record is still to be written, before
+    /// any of them leaves the old library: a start that stops before writing
+    /// one writes it at the next.
+    pub(crate) fn await_sync_records(
+        &mut self,
+        ids: impl IntoIterator<Item = String>,
+    ) -> Result<()> {
+        let new: BTreeSet<String> =
+            ids.into_iter().filter(|id| !self.pending_sync_ids.contains(id)).collect();
+        if new.is_empty() {
             return Ok(());
-        };
-        record.adopted_paths.extend(self.adopted_paths.iter().cloned());
-        record.historical_unlisted_reconcile = false;
+        }
+        self.update_record(|record| record.pending_sync_ids.extend(new.iter().cloned()))?;
+        self.pending_sync_ids.extend(new);
+        Ok(())
+    }
+
+    /// Forget `ids`, whose sync record is written or needs none.
+    pub(crate) fn sync_records_settled(&mut self, ids: &[String]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            self.pending_sync_ids.remove(id);
+        }
+        self.update_record(|record| {
+            for id in ids {
+                record.pending_sync_ids.remove(id);
+            }
+        })
+    }
+
+    /// Change the record in this library as `change` does, under the lock
+    /// taking in the old library takes: nothing it keeps meanwhile is lost.
+    fn update_record(&self, change: impl FnOnce(&mut LegacyRepointRecord)) -> Result<()> {
+        let _lock = lock_legacy_adoption(&self.to)?;
+        let path = self.to.join(LEGACY_REPOINT_FROM);
+        let mut record = LegacyRepointRecord::read(&self.to)?
+            .with_context(|| format!("{} is gone", path.display()))?;
+        change(&mut record);
         record.save(&self.to)
     }
 }
@@ -1011,21 +1063,32 @@ pub(crate) fn take_legacy_repoint_from() -> Option<LegacyRepoint> {
         to: base,
         adopted_paths,
         moves_unproven: record.historical_unlisted_reconcile,
+        pending_sync_ids: record.pending_sync_ids,
     })
 }
 
 /// Forget the old library once its paths are rewritten, unless some of it
-/// is still to move in: the next start rewrites the paths of that too.
+/// is still to move in, or a skill of it still to have its sync record: the
+/// next start finishes that too.
 pub(crate) fn clear_legacy_repoint_from() -> Result<()> {
     let base = base_dir();
     let _lock = lock_legacy_adoption(&base)?;
-    if is_taken(&base.join(LEGACY_ADOPTION_PENDING)) {
+    let awaiting_records =
+        LegacyRepointRecord::read(&base)?.is_some_and(|record| !record.pending_sync_ids.is_empty());
+    if awaiting_records || is_taken(&base.join(LEGACY_ADOPTION_PENDING)) {
         return Ok(());
     }
     match fs::remove_file(base.join(LEGACY_REPOINT_FROM)) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
     }
+}
+
+/// The skills of the old library whose sync record is still to be written
+/// ([`LegacyRepointRecord::pending_sync_ids`]).
+pub(crate) fn skills_awaiting_sync_records() -> BTreeSet<String> {
+    let record = LegacyRepointRecord::read(&base_dir()).ok().flatten();
+    record.map(|record| record.pending_sync_ids).unwrap_or_default()
 }
 
 /// The old library, while taking it in, or rewriting what names it, is

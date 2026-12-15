@@ -331,9 +331,11 @@ impl StartupTimings {
 /// The old `~/.agent-skills` library moved in whichever opened it first, the
 /// app or an ordinary CLI command, so whichever opens the store points what
 /// still names it at the library: the paths its database recorded and the
-/// links deployed from it, each once what it names has moved in. Never
-/// fatal; the marker stays until nothing failed and all of the old library
-/// is in.
+/// links deployed from it, each once what it names has moved in. A skill
+/// that moves in gets the sync record it lacks, without which the next
+/// reindex would take it as deleted on another device. Never fatal; the
+/// marker stays until nothing failed, every such record is written, and all
+/// of the old library is in.
 fn repoint_after_legacy_adoption(store: &SkillStore) {
     let Some(mut repoint) = central_repo::take_legacy_repoint_from() else {
         return;
@@ -346,28 +348,44 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
             .collect(),
         Err(_) => Vec::new(),
     };
+    // Before any of them leaves the old library: a start that stops before
+    // writing a record writes it at the next (sm-2eo.7 R8).
+    if let Err(err) = repoint.await_sync_records(waiting) {
+        central_repo::record_startup_error(format!(
+            "central repo: what names the old library {} is not rewritten, because the \
+             skills still to have a sync record cannot be kept ({err:#})",
+            repoint.from.display()
+        ));
+        return;
+    }
     if repoint.has_moves_to_prove() {
         prove_what_moved(store, &mut repoint);
     }
     let rebase = Rebase::WhatMoved(&repoint);
-    let repointed = repoint_paths(store, &repoint.from, &repoint.to, rebase).and_then(
-        |failures| match failures {
-            0 => central_repo::clear_legacy_repoint_from(),
-            _ => Ok(()),
-        },
-    );
-    if let Err(err) = repointed {
+    let failures = repoint_paths(store, &repoint.from, &repoint.to, rebase).unwrap_or_else(|err| {
         central_repo::record_startup_error(format!(
             "central repo: repointing what names the old library {} failed ({err:#})",
             repoint.from.display()
         ));
-    }
-    // What moved in now has no sync record: without one, the next reindex
-    // would take it as deleted on another device (sm-2eo.7 R7).
-    if let Err(err) = sync_metadata::write_missing_skill_records(store, &waiting) {
+        1
+    });
+    let pending: Vec<String> = repoint.pending_sync_ids().iter().cloned().collect();
+    let settled = sync_metadata::write_missing_skill_records(store, &pending)
+        .and_then(|settled| repoint.sync_records_settled(&settled));
+    if let Err(err) = settled {
         central_repo::record_startup_error(format!(
             "sync metadata: the records of the skills taken in from the old library cannot \
-             be written ({err:#})"
+             be written ({err:#}); the next start writes them"
+        ));
+    }
+    if failures > 0 || !repoint.pending_sync_ids().is_empty() {
+        return;
+    }
+    if let Err(err) = central_repo::clear_legacy_repoint_from() {
+        central_repo::record_startup_error(format!(
+            "central repo: what names the old library {} is rewritten, but its record cannot \
+             be cleared ({err:#}); the next start clears it",
+            repoint.from.display()
         ));
     }
 }

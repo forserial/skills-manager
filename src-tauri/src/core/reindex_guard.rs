@@ -19,7 +19,9 @@
 //!   marker is there the metadata rewrite writes records but deletes none
 //!   ([`deletions_allowed`]). The next reindex that succeeds removes it. A
 //!   start that puts its reindex off while the old library is being taken in
-//!   leaves the same marker ([`record_reindex_deferred`]) (sm-2eo.7). A
+//!   leaves a marker of its own ([`record_reindex_deferred`]) (sm-2eo.7), and
+//!   while the reindex is put off the rewrite replaces no record either: one
+//!   may hold an edit not read yet ([`is_reindex_deferred`]) (sm-2eo.7 R8). A
 //!   deliberate delete is therefore only deferred, never lost: its record file
 //!   goes on the first rewrite after a good reindex, and on other devices the
 //!   reindex drops a record whose folder is gone.
@@ -89,8 +91,16 @@ pub fn clone_and_reindex(store: &SkillStore, skills_dir: &Path, url: &str, stric
 /// database, so it must not be backed up or synced.
 const MARKER: &str = ".skills-manager.reindex-failed";
 
+/// Beside the database too: a start put its reindex off, and no reindex has
+/// read the metadata since.
+const DEFERRED_MARKER: &str = ".skills-manager.reindex-deferred";
+
 fn marker_path() -> PathBuf {
     central_repo::base_dir().join(MARKER)
+}
+
+fn deferred_marker_path() -> PathBuf {
+    central_repo::base_dir().join(DEFERRED_MARKER)
 }
 
 /// Called with every reindex result.
@@ -98,9 +108,11 @@ pub(crate) fn record_reindex_outcome(result: &Result<()>) {
     let path = marker_path();
     match result {
         Ok(()) => {
-            if path.exists() {
-                if let Err(err) = std::fs::remove_file(&path) {
-                    log::warn!("reindex succeeded but {} stays: {err}", path.display());
+            for path in [path, deferred_marker_path()] {
+                if path.exists() {
+                    if let Err(err) = std::fs::remove_file(&path) {
+                        log::warn!("reindex succeeded but {} stays: {err}", path.display());
+                    }
                 }
             }
         }
@@ -125,7 +137,7 @@ pub(crate) fn record_reindex_outcome(result: &Result<()>) {
 /// Called when a start puts off its reindex: until a reindex succeeds, what
 /// the database does not know may be what it has not read yet.
 pub(crate) fn record_reindex_deferred(reason: &str) {
-    let path = marker_path();
+    let path = deferred_marker_path();
     let note = format!(
         "The reindex was put off, so the database may not match the library on disk.\n\
          Metadata rewrites keep record files until a reindex succeeds.\n\
@@ -141,14 +153,21 @@ pub(crate) fn record_reindex_deferred(reason: &str) {
     }
 }
 
+/// Whether the reindex is put off: while the old library is still being
+/// taken in, when a start puts it off (sm-2eo.7), and until a reindex has
+/// read the metadata since one did. What a record holds then may be what the
+/// database has not read yet.
+pub(crate) fn is_reindex_deferred() -> bool {
+    central_repo::legacy_adoption_unfinished() || deferred_marker_path().exists()
+}
+
 /// Whether the metadata rewrite may delete record files the database does not
-/// know: not while the last reindex failed or was put off, nor while the old
-/// library is still being taken in, when a start puts it off (sm-2eo.7).
+/// know: not while the last reindex failed or was put off.
 pub(crate) fn deletions_allowed() -> bool {
-    if central_repo::legacy_adoption_unfinished() {
+    if is_reindex_deferred() {
         log::warn!(
             "metadata rewrite: keeping record files the database does not know, because the \
-             old library is still being taken in"
+             reindex is put off while the old library is taken in"
         );
         return false;
     }

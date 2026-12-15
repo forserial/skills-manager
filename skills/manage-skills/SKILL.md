@@ -965,8 +965,10 @@ out.
   has one of the same name, or while another program holds a file in it.
   Each start of the app or the CLI moves in what it can. Until all of it is
   in, the skills are not reindexed from the sync metadata, no metadata write
-  deletes a sync record the database has not read yet, and a skill whose
-  folder is still in the old library keeps that folder. A folder counts as
+  deletes or replaces a sync record the database has not read yet, and a
+  skill whose folder is still in the old library keeps that folder. A skill
+  that moves in is in only once it has a sync record: while another record
+  names its folder, it stays in `skills_left`. A folder counts as
   moved in only if it is what moved: one made later at the same path, at
   any depth, is not. A skill moved in by an earlier version keeps the old
   path until its folder here matches its content hash, or, without one,
