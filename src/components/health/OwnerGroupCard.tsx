@@ -255,8 +255,8 @@ interface RepointFields {
   subpath: string;
   branch: string;
   replace: boolean;
-  /** The watched upstream whose address `url` shows, until it is edited:
-   *  the backend points the skill at the address kept with the watch. */
+  /** The watched upstream the address, folder and branch show, until any
+   *  of them is edited: the backend points the skill at the watch as kept. */
   watchId: string | null;
   error: string | null;
 }
@@ -363,7 +363,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
           {t("health.repoint.subpath")}
           <input
             value={fields.subpath}
-            onChange={(event) => edit({ subpath: event.target.value })}
+            onChange={(event) => edit({ subpath: event.target.value, watchId: null })}
             disabled={locked}
             className={cn(INPUT_CLASS, "mt-1 font-mono")}
           />
@@ -372,7 +372,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
           {t("health.repoint.branch")}
           <input
             value={fields.branch}
-            onChange={(event) => edit({ branch: event.target.value })}
+            onChange={(event) => edit({ branch: event.target.value, watchId: null })}
             disabled={locked}
             className={cn(INPUT_CLASS, "mt-1 font-mono")}
           />

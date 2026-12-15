@@ -103,14 +103,14 @@ pub(crate) fn repoint(
     branch: Option<&str>,
     replace_library_copy: bool,
 ) -> Result<RepointResult, AppError> {
-    let git_url = repoint_address(skill_id, git_url, watch_id)?;
+    let target = repoint_target(skill_id, git_url, watch_id, subpath, branch)?;
     let proxy_url = store.proxy_url();
     let repointed = set_git_source_internal(
         store,
         skill_id,
-        git_url.trim(),
-        given(subpath),
-        given(branch),
+        target.git_url.trim(),
+        given(target.subpath.as_deref()),
+        given(target.branch.as_deref()),
         proxy_url.as_deref(),
         replace_library_copy,
         false,
@@ -126,20 +126,43 @@ fn given(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// The address to point `skill_id` at: the one kept with its watched
-/// upstream `watch_id`, or `git_url` when no watch is named.
-pub(crate) fn repoint_address(
+/// Where a repoint points a skill: an address, with the folder and branch
+/// that go with it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RepointTarget {
+    pub git_url: String,
+    pub subpath: Option<String>,
+    pub branch: Option<String>,
+}
+
+/// Where to point `skill_id`: at its watched upstream `watch_id`, its
+/// address, folder and branch all as kept with the watch, whatever came
+/// with it; or at `git_url`, `subpath` and `branch` as given when no watch
+/// is named. The panel shows the watch's address cut down, so only its id
+/// says which one was chosen (sm-2eo.7).
+pub(crate) fn repoint_target(
     skill_id: &str,
     git_url: &str,
     watch_id: Option<&str>,
-) -> Result<String, AppError> {
+    subpath: Option<&str>,
+    branch: Option<&str>,
+) -> Result<RepointTarget, AppError> {
+    let given_target = || RepointTarget {
+        git_url: git_url.to_string(),
+        subpath: subpath.map(str::to_string),
+        branch: branch.map(str::to_string),
+    };
     let Some(watch_id) = watch_id else {
-        return Ok(git_url.to_string());
+        return Ok(given_target());
     };
     watched_upstreams::list(skill_id)?
         .into_iter()
         .find(|watch| watch.id == watch_id)
-        .map(|watch| watch.git_url)
+        .map(|watch| RepointTarget {
+            git_url: watch.git_url,
+            subpath: health_report::watch_location(watch.subpath.as_deref()),
+            branch: health_report::watch_location(watch.branch.as_deref()),
+        })
         .ok_or_else(|| {
             AppError::not_found(format!(
                 "Skill {skill_id} watches no upstream {watch_id}; reload the Health page"

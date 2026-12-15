@@ -497,6 +497,42 @@ it("points a skill at an address typed instead of the suggestion, and never show
   for (const marker of MARKERS) expect(shown).not.toContain(marker);
 });
 
+/** `troubled`, with skill two's suggestion on branch `release#2`, folder `skills/theme#2`. */
+function troubledWithAHashInTheWatch(): HealthReport {
+  const skills = unreachable.skills.map((skill) =>
+    skill.id === "two-id"
+      ? {
+          ...skill,
+          suggested_sources: [{
+            watch_id: "watch-hash", git_url: "https://git.test/fork/skills.git",
+            subpath: "skills/theme#2", branch: "release#2",
+          }],
+        }
+      : skill
+  );
+  return { ...troubled, updates: { ...troubled.updates, groups: [held, { ...unreachable, skills }] } };
+}
+
+it("points at a watch as a whole until its folder or branch is edited", async () => {
+  await render(troubledWithAHashInTheWatch(), {
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
+  });
+  const card = group("source_unreachable:team");
+  const submitted = async (edit: (fields: ReturnType<typeof repointFields>) => Promise<void>) => {
+    await click(button(card, "health.actions.pointAtAnotherSource"));
+    const form = card.querySelector("form")!;
+    await choose(form.querySelector("select")!, "two-id");
+    await edit(repointFields(form));
+    await click(button(form, "health.repoint.submit"));
+    const [call] = calls("set_skill_git_source").slice(-1) as { watchId: string | null; subpath: string; branch: string }[];
+    return [call.watchId, call.subpath, call.branch];
+  };
+
+  expect(await submitted(async () => {})).toEqual(["watch-hash", "skills/theme#2", "release#2"]);
+  expect(await submitted((fields) => type(fields.subpath, "skills/theme"))).toEqual([null, "skills/theme", "release#2"]);
+  expect(await submitted((fields) => type(fields.branch, "release"))).toEqual([null, "skills/theme#2", "release"]);
+});
+
 it("starts the form over for each skill chosen", async () => {
   await render(troubled, { set_skill_git_source: new Error("the new source's files differ") });
   const card = group("source_unreachable:team");

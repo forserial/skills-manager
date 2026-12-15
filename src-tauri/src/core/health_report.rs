@@ -594,19 +594,31 @@ fn suggested_sources(skill: &SkillRecord) -> Vec<SuggestedSource> {
         .map(|watch| SuggestedSource {
             git_url: addresses_shown(&watch.git_url),
             watch_id: watch.id,
-            subpath: location_shown(watch.subpath),
-            branch: location_shown(watch.branch),
+            subpath: location_shown(watch.subpath.as_deref()),
+            branch: location_shown(watch.branch.as_deref()),
         })
         .collect()
 }
 
-/// A watch's branch or subpath as it may be shown. An older version took
-/// both from a tree link together with its query and fragment, which can
-/// carry a token: neither is any part of the location.
-fn location_shown(part: Option<String>) -> Option<String> {
-    let part = part?;
-    let location = part.split(['?', '#']).next().unwrap_or_default();
-    Some(addresses_shown(location)).filter(|shown| !shown.is_empty())
+/// A watch's branch or subpath as it may be shown.
+fn location_shown(part: Option<&str>) -> Option<String> {
+    watch_location(part)
+        .map(|location| addresses_shown(&location))
+        .filter(|shown| !shown.is_empty())
+}
+
+/// A watch's branch or subpath, without what an older version took with it
+/// from a tree link: a query, which can carry a token, and a fragment that
+/// reads as one (`key=value`, or an address). Neither is any part of the
+/// location. Git forbids `?` in a branch name and Windows in a folder name,
+/// but a `#` alone is part of the name: `release#2`, `skills/theme#2`.
+pub(crate) fn watch_location(part: Option<&str>) -> Option<String> {
+    let location = part?.split('?').next().unwrap_or_default();
+    let location = match location.split_once('#') {
+        Some((name, fragment)) if fragment.contains('=') || fragment.contains("://") => name,
+        _ => location,
+    };
+    Some(location.to_string()).filter(|location| !location.is_empty())
 }
 
 /// The skills that need the owner, one group per cause, repository and
