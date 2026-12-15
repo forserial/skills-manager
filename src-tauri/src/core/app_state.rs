@@ -342,7 +342,7 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
     let repointed = repoint_paths(store, &repoint.from, &repoint.to, rebase).and_then(
         |failures| match failures {
             0 => central_repo::clear_legacy_repoint_from(),
-            _ => Ok(()),
+            _ => repoint.keep_only_what_was_found(),
         },
     );
     if let Err(err) = repointed {

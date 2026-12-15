@@ -953,3 +953,137 @@ fn a_key_left_behind_by_an_older_version_moves_in_before_the_database_opens() {
     );
     assert!(!old.join(central_repo::SECRET_KEY_FILE_NAME).exists());
 }
+
+// ── only what was there when it moved counts as moved in (sm-2eo.7 R7) ──
+
+#[test]
+fn a_folder_that_moved_whole_never_vouches_for_a_skill_made_in_it_later() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old_skills = old_library(&home).join("skills");
+    // The old skill's copy kept under another name.
+    fs::rename(old_skills.join("foo"), old_skills.join("foo-retained")).unwrap();
+    let library = home.tmp.path().join("library");
+    drop(app_state::initialize_cli_store().unwrap());
+    assert!(library.join("skills/foo-retained/SKILL.md").is_file());
+    write(
+        &library,
+        "skills/foo/SKILL.md",
+        "---\nname: other-owner\n---\n",
+    );
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        old_skills.join("foo"),
+        "the old skill's row took a folder made after its library moved"
+    );
+    assert!(library.join(".legacy-repoint-from").exists());
+}
+
+/// Moves the old library's database and key into the library, as a start
+/// that handed them off did.
+fn database_moved_in(home: &LegacyHome) -> PathBuf {
+    let library = home.tmp.path().join("library");
+    let old = old_library(home);
+    fs::create_dir_all(&library).unwrap();
+    for name in [central_repo::DB_FILE_NAME, central_repo::SECRET_KEY_FILE_NAME] {
+        fs::rename(old.join(name), library.join(name)).unwrap();
+    }
+    library
+}
+
+#[test]
+fn a_folder_that_moved_before_the_record_did_is_taken_as_moved() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = database_moved_in(&home);
+    let old = old_library(&home);
+    let handed_off = [central_repo::DB_FILE_NAME, central_repo::SECRET_KEY_FILE_NAME];
+    fs::write(
+        library.join(".legacy-adoption-pending"),
+        serde_json::to_string(&json!({
+            "legacy_root": old.display().to_string(),
+            "db_handoff_started": true,
+            "db_handoff_complete": true,
+            "key_handoff_complete": true,
+            "expected_db_files": handed_off,
+            "moved_db_files": handed_off,
+            "in_flight_move": { "rel": "skills", "paths": ["skills/", "skills/foo"] },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        library.join(".legacy-repoint-from"),
+        serde_json::to_string(&json!({ "legacy_root": old.display().to_string() })).unwrap(),
+    )
+    .unwrap();
+    // Stopped after the move, before the record of it was kept.
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo")
+    );
+    assert!(!library.join(".legacy-repoint-from").exists());
+}
+
+/// All of the old library moved in by the version before this one, which
+/// kept the old library's path alone and forgot its adoption once all had
+/// moved, before the paths naming it were rewritten.
+#[test]
+fn a_move_an_earlier_version_finished_repoints_what_it_moved() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = database_moved_in(&home);
+    let old = old_library(&home);
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo")
+    );
+    assert!(!library.join(".legacy-repoint-from").exists());
+}
+
+#[test]
+fn a_move_an_earlier_version_finished_never_vouches_for_a_skill_made_since() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let mut bar = git_skill("bar", "https://example.invalid/bar.git");
+    bar.central_path = old.join("skills/bar").display().to_string();
+    SkillStore::new(&database_file(&old, ""))
+        .unwrap()
+        .insert_skill(&bar)
+        .unwrap();
+    let library = database_moved_in(&home);
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+    drop(app_state::initialize_cli_store().unwrap());
+    write(
+        &library,
+        "skills/bar/SKILL.md",
+        "---\nname: other-owner\n---\n",
+    );
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo")
+    );
+    assert_eq!(
+        PathBuf::from(stored(&store, "bar").central_path),
+        old.join("skills/bar"),
+        "the old skill's row took a folder made after its library moved"
+    );
+    assert!(library.join(".legacy-repoint-from").exists());
+}
