@@ -2298,6 +2298,120 @@ fn review10_empty_legacy_journal_keeps_a_missing_sources_wal() {
 }
 
 #[test]
+fn review10_an_older_listed_folder_requires_identity_after_upgrade() {
+    let home = legacy_home();
+    let library = moved_by_an_earlier_version_beside_another(&home, "other-owner");
+    let old = old_library(&home);
+    let record = json!({
+        "receipt_version":2, "legacy_root": old.display().to_string(),
+        "adopted_paths":["skills/", "skills/foo/", "skills/foo/SKILL.md"]
+    });
+    fs::write(library.join(".legacy-repoint-from"), record.to_string()).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(PathBuf::from(stored(&store,"foo").central_path), old.join("skills/foo"));
+}
+
+#[test]
+fn review10_prior_tip_directory_digest_recovers_a_genuine_rename() {
+    use sha2::{Digest, Sha256};
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let library = database_moved_in(&home);
+    let document = fs::read(home.legacy_skill()).unwrap();
+    let mut digest = Sha256::new();
+    digest.update(b"dir\0foo\0dir\0SKILL.md\0file\0");
+    digest.update((document.len() as u64).to_le_bytes());
+    digest.update(document);
+    digest.update(b"end\0end\0");
+    adoption_moving(&home, json!({
+        "rel":"skills", "paths":["skills/", "skills/foo/", "skills/foo/SKILL.md"],
+        "digest":format!("{:x}", digest.finalize())
+    }));
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+    drop(app_state::initialize_cli_store().unwrap());
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), library.join("skills/foo"));
+}
+
+#[cfg(windows)]
+#[test]
+fn review10_nested_link_requires_the_recorded_pointee() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let original = home.tmp.path().join("original");
+    let different = home.tmp.path().join("different");
+    fs::rename(old.join("skills/foo"), &original).unwrap();
+    write(&different, "SKILL.md", "---\nname: other-owner\n---\n");
+    link_folder(&original, &old.join("skills/foo"));
+    open_the_app();
+    let link = home.library_skill().parent().unwrap().to_owned();
+    fs::rename(&link, home.tmp.path().join("retained-junction")).unwrap();
+    link_folder(&different, &link);
+
+    let store = app_state::initialize_cli_store().unwrap();
+    let bound = PathBuf::from(stored(&store,"foo").central_path);
+    junction::delete(&link).unwrap();
+    assert_eq!(bound, old.join("skills/foo"));
+}
+
+#[cfg(windows)]
+#[test]
+fn review10_row_and_deployed_link_use_same_content_proof() {
+    use crate::core::skill_store::SkillTargetRecord;
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let store = SkillStore::new(&database_file(&old, "")).unwrap();
+    let skill_dir = old.join("skills/foo");
+    let mut foo = stored(&store, "foo");
+    foo.content_hash = Some(crate::core::content_hash::hash_directory(&skill_dir).unwrap());
+    store.upsert_skill(&foo).unwrap();
+    let deployed = home.tmp.path().join("deployed");
+    link_folder(&skill_dir, &deployed);
+    store.insert_target(&SkillTargetRecord {
+        id: "deployment".into(), skill_id: "foo".into(), tool: "cursor".into(),
+        target_path: deployed.display().to_string(), mode: "symlink".into(), status: "ok".into(),
+        synced_at: None, last_error: None, source_hash: foo.content_hash.clone()
+    }).unwrap();
+    drop(store);
+    open_the_app();
+    let library_skill = home.library_skill().parent().unwrap().to_owned();
+    write(&library_skill, ".gitignore", "output\n");
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), library_skill);
+    let resolved = dunce::canonicalize(&deployed).ok();
+    // Repointed, it may be a symbolic link rather than a junction.
+    fs::remove_dir(&deployed).unwrap();
+    assert_eq!(resolved, Some(dunce::canonicalize(&library_skill).unwrap()));
+}
+
+#[cfg(windows)]
+#[test]
+fn review10_an_existing_owner_through_an_alias_prevents_historical_name_proof() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let library = database_moved_in(&home);
+    let skills = library.join("skills");
+    fs::rename(old.join("skills"), &skills).unwrap();
+    let alias = home.tmp.path().join("skills-alias");
+    link_folder(&skills, &alias);
+    let mut other = git_skill("other", TEAM_URL);
+    other.central_path = alias.join("foo").display().to_string();
+    let original = SkillStore::new(&database_file(&library, "")).unwrap();
+    original.insert_skill(&other).unwrap();
+    drop(original);
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    let got = PathBuf::from(stored(&store, "foo").central_path);
+    assert!(stored(&store, "other").central_path.ends_with("foo"));
+    junction::delete(&alias).unwrap();
+    assert_eq!(got, old.join("skills/foo"));
+}
+
+#[test]
 fn review10_current_digest_mismatch_is_retryable_for_the_right_wal() {
     let home = legacy_home();
     let library = database_split_from_its_wal(&home);
@@ -2316,4 +2430,36 @@ fn review10_current_digest_mismatch_is_retryable_for_the_right_wal() {
     fs::write(&dest, correct).unwrap();
     let store = app_state::initialize_cli_store().unwrap();
     assert_eq!(store.get_setting("legacy_setting").unwrap().as_deref(), Some("kept"));
+}
+
+#[test]
+fn review10_historical_lowercase_marker_qualifies_for_name_proof() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let library = database_moved_in(&home);
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+    let foo = library.join("skills/foo");
+    fs::rename(foo.join("SKILL.md"), foo.join("rename-stage")).unwrap();
+    fs::rename(foo.join("rename-stage"), foo.join("skill.md")).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), foo);
+}
+
+#[test]
+fn review10_a_replaced_source_does_not_inherit_an_interrupted_folders_identity() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let library = database_moved_in(&home);
+    let digest = central_repo::entry_digest(&old.join("skills")).unwrap();
+    adoption_moving(&home, json!({
+        "rel":"skills", "paths":["skills/", "skills/foo/", "skills/foo/SKILL.md"],
+        "digest":digest
+    }));
+    fs::rename(old.join("skills"), home.tmp.path().join("retained")).unwrap();
+    write(&old, "skills/foo/SKILL.md","---\nname: new occupant\n---\n");
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_ne!(PathBuf::from(stored(&store,"foo").central_path), library.join("skills/foo"));
 }

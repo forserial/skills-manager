@@ -158,8 +158,14 @@ pub(crate) const SECRET_KEY_FILE_NAME: &str = ".secret.key";
 
 /// The version of [`LegacyAdoption`] and [`LegacyRepointRecord`] this
 /// version keeps. A record without it is an earlier version's, whose paths
-/// say less than they seem to (sm-2eo.7 R8).
-const RECEIPT_VERSION: u32 = 2;
+/// say less than they seem to (sm-2eo.7 R8). One of
+/// [`LISTING_RECEIPT_VERSION`] digested what was moving as one stream
+/// ([`streamed_digest`]), and kept no digest of some of what moved
+/// (sm-2eo.7 R10).
+const RECEIPT_VERSION: u32 = 3;
+
+/// The first version of the records that lists exactly what moved.
+const LISTING_RECEIPT_VERSION: u32 = 2;
 
 /// How far taking in the old library got, as [`LEGACY_ADOPTION_PENDING`]
 /// keeps it.
@@ -227,6 +233,23 @@ struct InFlightMove {
     paths: BTreeSet<String>,
     digest: String,
     digests: BTreeMap<String, String>,
+    /// A record of [`LISTING_RECEIPT_VERSION`] kept `digest`, which may be
+    /// a [`streamed_digest`]: either way of digesting proves what it held.
+    streamed: bool,
+}
+
+impl InFlightMove {
+    /// Whether `path`, whose [`entry_digest`] is `digest`, holds what the
+    /// entry held before it moved: never when that was not kept.
+    fn holds(&self, path: &Path, digest: &str) -> Result<bool> {
+        if self.digest.is_empty() {
+            return Ok(false);
+        }
+        if digest == self.digest {
+            return Ok(true);
+        }
+        Ok(self.streamed && streamed_digest(path)? == self.digest)
+    }
 }
 
 /// A file of the database on its way in, and what it held before it moved
@@ -307,11 +330,20 @@ impl LegacyAdoption {
         if self.receipt_version >= RECEIPT_VERSION {
             return self;
         }
-        if !self.db_handoff_started && !self.db_handoff_complete {
-            self.begun_unrecorded = true;
+        let mut paths = std::mem::take(&mut self.adopted_paths);
+        if self.receipt_version < LISTING_RECEIPT_VERSION {
+            if !self.db_handoff_started && !self.db_handoff_complete {
+                self.begun_unrecorded = true;
+            }
+            paths = only_themselves(paths);
+            self.older_receipt = true;
         }
-        self.adopted_paths = only_themselves(std::mem::take(&mut self.adopted_paths));
-        self.older_receipt = true;
+        let (digested, undigested) = only_digested(paths, &self.adopted_digests);
+        self.adopted_paths = digested;
+        self.older_receipt |= undigested;
+        if let Some(moving) = &mut self.in_flight_move {
+            moving.streamed = true;
+        }
         self.receipt_version = RECEIPT_VERSION;
         self
     }
@@ -351,29 +383,51 @@ impl LegacyAdoption {
 
     /// Settle the entry that was moving from `from`, which is there, when
     /// the record was last kept in `into`: what moved with it is in if it is
-    /// no longer there and what is here holds what it held. It did not move
-    /// if it is still there or nothing is here, and what is here holding
-    /// anything else may be another's (sm-2eo.7 R8). What is here that
-    /// cannot be read yet is an error, and the record keeps the entry as
-    /// moving for the next start (sm-2eo.7 R9).
+    /// no longer there and what is here holds what it held. Nothing is here
+    /// and it did not move if neither is; and what is here holding anything
+    /// else may be another's (sm-2eo.7 R8). Still there, it moves on only
+    /// while it holds what it held: anything else there keeps the entry as
+    /// moving, and nothing more of the old library moves in until it is
+    /// settled (sm-2eo.7 R10). What cannot be read yet is an error, and the
+    /// record keeps the entry as moving for the next start (sm-2eo.7 R9).
     fn settle_in_flight_move(&mut self, from: &Path, into: &Path) -> Result<()> {
         let Some(in_flight) = &self.in_flight_move else {
             return Ok(());
         };
-        let here = into.join(&in_flight.rel);
-        let left_there = !is_taken(&from.join(&in_flight.rel)) && is_taken(&here);
-        let arrived = match left_there {
+        let (source, here) = (from.join(&in_flight.rel), into.join(&in_flight.rel));
+        if is_taken(&source) {
+            // An earlier version kept nothing it held to check.
+            if !in_flight.digest.is_empty() {
+                let held = entry_digest(&source).with_context(|| {
+                    format!("Cannot read {} to tell whether it is still to move", source.display())
+                })?;
+                if !in_flight.holds(&source, &held)? {
+                    record_startup_error(format!(
+                        "central repo: {} is not what was moving into the library when a \
+                         start stopped, and nothing more of the old library moves in while it \
+                         is there; put back what was there, or move it out of the old library, \
+                         and start again",
+                        source.display()
+                    ));
+                    return Ok(());
+                }
+            }
+            self.in_flight_move = None;
+            return self.save(into);
+        }
+        let arrived = match is_taken(&here) {
             true => {
                 let survey = survey_entry(&here, &in_flight.rel).with_context(|| {
                     format!("Cannot read {} to tell whether it moved in", here.display())
                 })?;
-                (survey.digest == in_flight.digest).then_some(survey.digests)
+                in_flight.holds(&here, &survey.digest)?.then_some(survey.digests)
             }
             false => None,
         };
         let in_flight = self.in_flight_move.take().unwrap_or_default();
         if let Some(digests) = arrived {
-            // What is here holds what moved, folder by folder too.
+            // What is here holds what moved, folder by folder and link by
+            // link too.
             self.take_in(InFlightMove { digests, ..in_flight });
         }
         self.save(into)
@@ -479,11 +533,21 @@ impl LegacyRepointRecord {
         };
         let record = match serde_json::from_str::<Self>(&kept) {
             Ok(record) if record.receipt_version >= RECEIPT_VERSION => record,
-            Ok(record) => Self {
-                adopted_paths: only_themselves(record.adopted_paths),
-                historical_unlisted_reconcile: true,
-                ..record
-            },
+            Ok(record) => {
+                let listed = record.receipt_version >= LISTING_RECEIPT_VERSION;
+                let paths = match listed {
+                    true => record.adopted_paths,
+                    false => only_themselves(record.adopted_paths),
+                };
+                let (adopted_paths, undigested) = only_digested(paths, &record.adopted_digests);
+                Self {
+                    adopted_paths,
+                    historical_unlisted_reconcile: record.historical_unlisted_reconcile
+                        || !listed
+                        || undigested,
+                    ..record
+                }
+            }
             // The version before the last kept the old library's path alone.
             Err(_) => Self {
                 legacy_root: kept,
@@ -506,6 +570,24 @@ impl LegacyRepointRecord {
 fn only_themselves(paths: BTreeSet<String>) -> BTreeSet<String> {
     let exact = |path: String| format!("{}/", path.trim_end_matches('/'));
     paths.into_iter().map(exact).collect()
+}
+
+/// Of `paths`, as a record from before this version keeps what moved in,
+/// those it kept a digest of, and whether it kept none of some: only what
+/// holds what moved is taken for it (sm-2eo.7 R10). The rest is proven its
+/// own as what an earlier version left unlisted is
+/// ([`LegacyRepointRecord::historical_unlisted_reconcile`]).
+fn only_digested(
+    paths: BTreeSet<String>,
+    digests: &BTreeMap<String, String>,
+) -> (BTreeSet<String>, bool) {
+    let key = |path: &str| comparable_name(path.trim_end_matches('/'));
+    let digested: BTreeSet<String> = digests.keys().map(|rel| key(rel)).collect();
+    let listed = paths.len();
+    let kept: BTreeSet<String> =
+        paths.into_iter().filter(|path| digested.contains(&key(path))).collect();
+    let undigested = kept.len() < listed;
+    (kept, undigested)
 }
 
 /// Keep the old library's path, and what of it moved in, for the repoint,
@@ -612,7 +694,12 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
         return Ok(());
     }
     save_legacy_repoint_from(into, &from, &adoption)?;
-    let all_moved = adopt_legacy_entries(&from, into, "", into, &mut adoption)?;
+    // An entry still kept as moving holds what it did not: nothing else
+    // moves, so the record never stops keeping it (sm-2eo.7 R10).
+    let all_moved = match adoption.in_flight_move.is_some() {
+        true => false,
+        false => adopt_legacy_entries(&from, into, "", into, &mut adoption)?,
+    };
     save_legacy_repoint_from(into, &from, &adoption)?;
     if all_moved {
         let _ = fs::remove_file(into.join(LEGACY_ADOPTION_PENDING));
@@ -1051,6 +1138,7 @@ fn adopt_legacy_entries(
                     paths: survey.paths,
                     digest: survey.digest,
                     digests: survey.digests,
+                    streamed: false,
                 });
                 adoption.save(library)?;
                 let moved = fs::rename(&path, &dest);
@@ -1090,8 +1178,9 @@ struct Survey {
     /// any depth; a link, or anything else, itself. A folder never vouches
     /// for one made in it after it moved (sm-2eo.7 R8).
     paths: BTreeSet<String>,
-    /// What the entry, and each folder in it, holds ([`entry_digest`]), by
-    /// its path under the old library, without a trailing `/`.
+    /// What the entry, and each folder and link in it, holds
+    /// ([`entry_digest`]), by its path under the old library, without a
+    /// trailing `/`.
     digests: BTreeMap<String, String>,
     /// What the entry holds.
     digest: String,
@@ -1116,7 +1205,13 @@ fn survey_entry(path: &Path, rel: &str) -> Result<Survey> {
                 let meta = fs::symlink_metadata(&path)
                     .with_context(|| format!("Cannot inspect {}", path.display()))?;
                 if !is_plain_dir(&meta) {
-                    done.push(leaf_digest(&path, &meta)?);
+                    let digest = leaf_digest(&path, &meta)?;
+                    // A link moves as itself: what is at its path is what
+                    // moved only while it points where it did (sm-2eo.7 R10).
+                    if meta.file_type().is_symlink() {
+                        survey.digests.insert(rel.clone(), digest.clone());
+                    }
+                    done.push(digest);
                     survey.paths.insert(rel);
                     continue;
                 }
@@ -1161,17 +1256,73 @@ fn survey_entry(path: &Path, rel: &str) -> Result<Survey> {
 fn leaf_digest(path: &Path, meta: &fs::Metadata) -> Result<String> {
     let mut hasher = Sha256::new();
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(path)
-            .with_context(|| format!("Cannot read the link {}", path.display()))?;
         hasher.update(b"link\0");
-        hasher.update(target.to_string_lossy().as_bytes());
+        hasher.update(read_link_bytes(path)?);
     } else {
-        let bytes = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
-        hasher.update(b"file\0");
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+        hasher.update(file_stream(path)?);
     }
     Ok(hex(hasher))
+}
+
+/// What `path` holds as a record of [`LISTING_RECEIPT_VERSION`] digested
+/// it, as one stream: each folder's names, in their order, each with what it
+/// holds; each file's length and bytes; each link's target, never what it
+/// leads to (sm-2eo.7 R10).
+fn streamed_digest(path: &Path) -> Result<String> {
+    enum Step {
+        Entry(PathBuf),
+        Bytes(Vec<u8>),
+    }
+    let mut hasher = Sha256::new();
+    let mut work = vec![Step::Entry(path.to_path_buf())];
+    while let Some(step) = work.pop() {
+        let path = match step {
+            Step::Bytes(bytes) => {
+                hasher.update(&bytes);
+                continue;
+            }
+            Step::Entry(path) => path,
+        };
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("Cannot inspect {}", path.display()))?;
+        if !is_plain_dir(&meta) {
+            let leaf = match meta.file_type().is_symlink() {
+                true => [b"link\0".as_slice(), read_link_bytes(&path)?.as_slice()].concat(),
+                false => file_stream(&path)?,
+            };
+            hasher.update(&leaf);
+            continue;
+        }
+        let listed: std::io::Result<Vec<_>> = fs::read_dir(&path).and_then(|entries| {
+            entries.map(|entry| entry.map(|entry| entry.file_name())).collect()
+        });
+        let mut names = listed.with_context(|| format!("Cannot list {}", path.display()))?;
+        names.sort();
+        hasher.update(b"dir\0");
+        work.push(Step::Bytes(b"end\0".to_vec()));
+        // Last pushed is first taken: each name, then what it holds, in order.
+        for name in names.into_iter().rev() {
+            let mut named = name.to_string_lossy().into_owned().into_bytes();
+            named.push(0);
+            work.push(Step::Entry(path.join(&name)));
+            work.push(Step::Bytes(named));
+        }
+    }
+    Ok(hex(hasher))
+}
+
+/// Which way the link at `path` points, as digests take it.
+fn read_link_bytes(path: &Path) -> Result<Vec<u8>> {
+    let target = fs::read_link(path)
+        .with_context(|| format!("Cannot read the link {}", path.display()))?;
+    Ok(target.to_string_lossy().into_owned().into_bytes())
+}
+
+/// A file as digests take it: its length, then its bytes.
+fn file_stream(path: &Path) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
+    let length = (bytes.len() as u64).to_le_bytes();
+    Ok([b"file\0".as_slice(), &length, &bytes].concat())
 }
 
 fn hex(hasher: Sha256) -> String {

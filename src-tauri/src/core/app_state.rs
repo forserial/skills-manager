@@ -402,13 +402,15 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
 /// keeps, at any start (sm-2eo.7 R9), or without one by its name, while an
 /// earlier version's record leaves what moved in to be proven (sm-2eo.7 R8).
 /// A name proves it only while no other folder that no row names has that
-/// name too, or may have: one that cannot be read may.
+/// name too, or may have: one that cannot be read may. A row names a folder
+/// through whichever path leads there, and a name proves nothing where that
+/// cannot be told (sm-2eo.7 R10).
 fn prove_what_moved(store: &SkillStore, repoint: &mut central_repo::LegacyRepoint) {
     // A row that cannot be read leaves the proof to a start that can.
     let Ok(skills) = store.get_all_skills_strict() else {
         return;
     };
-    let claimed: Vec<&Path> = skills.iter().flat_map(recorded_paths).map(Path::new).collect();
+    let claims = Claims::of(skills.iter().flat_map(recorded_paths).map(Path::new));
     let skills_dir = repoint.to.join("skills");
     let mut unclaimed: HashMap<PathBuf, UnclaimedFolders> = HashMap::new();
     let mut proven = Vec::new();
@@ -426,19 +428,20 @@ fn prove_what_moved(store: &SkillStore, repoint: &mut central_repo::LegacyRepoin
         }
         let own: Vec<PathBuf> = rels.iter().map(|(rel, _)| repoint.to.join(rel)).collect();
         for ((rel, root), here) in rels.iter().zip(&own) {
+            let claim = claims.on(here);
             let may_have_moved = !repoint.moved_in(rel)
                 && !central_repo::is_taken(&repoint.from.join(rel))
                 && skill_metadata::is_valid_skill_dir(here)
-                && !claimed.iter().any(|path| same_place(path, here));
+                && claim != Claim::Named;
             if !may_have_moved {
                 continue;
             }
             let proves = match skill.content_hash.as_deref().filter(|hash| !hash.is_empty()) {
                 Some(hash) => content_hash::hash_directory(here).is_ok_and(|actual| actual == hash),
-                None if repoint.proves_by_name() => {
+                None if repoint.proves_by_name() && claim == Claim::Unnamed => {
                     let others = unclaimed
                         .entry(root.to_path_buf())
-                        .or_insert_with(|| unclaimed_folders(root, &claimed));
+                        .or_insert_with(|| unclaimed_folders(root, &claims));
                     strict_skill_name(here).is_ok_and(|name| name.as_ref() == Some(&skill.name))
                         && !others.another_named(&skill.name, &own)
                 }
@@ -469,6 +472,55 @@ fn recorded_paths(skill: &SkillRecord) -> impl Iterator<Item = &str> {
         .chain(skill.source_ref_resolved.as_deref())
 }
 
+/// Where the paths the rows record lead, on disk (sm-2eo.7 R10).
+struct Claims {
+    places: Vec<PathBuf>,
+    /// One of them could not be followed: it may lead anywhere.
+    unresolved: bool,
+}
+
+/// Whether a row names a folder ([`Claims::on`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    Named,
+    Unnamed,
+    /// Where it, or a path a row records, leads cannot be told.
+    Unknown,
+}
+
+impl Claims {
+    /// Where each of `paths` leads. A relative one, as a URL is, leads to
+    /// nothing here, and neither does one that names nothing on disk.
+    fn of<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
+        let mut claims = Claims {
+            places: Vec::new(),
+            unresolved: false,
+        };
+        for path in paths.filter(|path| path.is_absolute()) {
+            match dunce::canonicalize(path) {
+                Ok(place) => claims.places.push(place),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => claims.unresolved = true,
+            }
+        }
+        claims
+    }
+
+    /// Whether a row names `folder`, through whichever path leads there.
+    fn on(&self, folder: &Path) -> Claim {
+        let Ok(place) = dunce::canonicalize(folder) else {
+            return Claim::Unknown;
+        };
+        if self.places.iter().any(|claimed| same_place(claimed, &place)) {
+            return Claim::Named;
+        }
+        match self.unresolved {
+            true => Claim::Unknown,
+            false => Claim::Unnamed,
+        }
+    }
+}
+
 /// The skill folders in part of the library that no row names, by the name
 /// their SKILL.md gives ([`unclaimed_folders`]).
 #[derive(Default)]
@@ -489,8 +541,8 @@ impl UnclaimedFolders {
 
 /// Look through `root` at any depth, never following a link and passing
 /// over `.git` and `.skills-manager`, for the skill folders no row in
-/// `claimed` names (sm-2eo.7 R9).
-fn unclaimed_folders(root: &Path, claimed: &[&Path]) -> UnclaimedFolders {
+/// `claims` names, or may not (sm-2eo.7 R9, R10).
+fn unclaimed_folders(root: &Path, claims: &Claims) -> UnclaimedFolders {
     let mut found = UnclaimedFolders::default();
     let mut work = vec![root.to_path_buf()];
     while let Some(folder) = work.pop() {
@@ -514,7 +566,7 @@ fn unclaimed_folders(root: &Path, claimed: &[&Path]) -> UnclaimedFolders {
             }
             let path = entry.path();
             work.push(path.clone());
-            if claimed.iter().any(|it| same_place(it, &path)) {
+            if claims.on(&path) == Claim::Named {
                 continue;
             }
             match strict_skill_name(&path) {
@@ -640,14 +692,16 @@ fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase<'_>)
         .map(|target| PathBuf::from(&target.target_path))
         .collect();
     let mut readers: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
+    // The skills each recorded link deploys: one alone proves, by its content
+    // hash, what is where the link would go, as it does for its row
+    // (sm-2eo.7 R10).
+    let mut deploys: HashMap<PathBuf, BTreeSet<&str>> = HashMap::new();
     for target in &targets {
-        readers
-            .entry(scenario_service::ownership_key(
-                Path::new(&target.target_path),
-                &mut memo,
-            ))
-            .or_default()
-            .insert(target.tool.clone());
+        let key = scenario_service::ownership_key(Path::new(&target.target_path), &mut memo);
+        if target.mode == "symlink" {
+            deploys.entry(key.clone()).or_default().insert(&target.skill_id);
+        }
+        readers.entry(key).or_default().insert(target.tool.clone());
     }
     let adapters = tool_adapters::all_tool_adapters(store);
     let mut roots: Vec<(PathBuf, Option<&str>)> = adapters
@@ -727,6 +781,14 @@ fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase<'_>)
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => Err(err),
         };
+        let key = scenario_service::ownership_key(&link, &mut memo);
+        let deployed_hash = match deploys.get(&key).map(|ids| ids.iter().collect::<Vec<_>>()) {
+            Some(ids) if ids.len() == 1 => {
+                let skill = store.get_skill_by_id(ids[0]).ok().flatten();
+                skill.and_then(|skill| skill.content_hash)
+            }
+            _ => None,
+        };
         let moved = pointee.map_err(anyhow::Error::from).and_then(|pointee| {
             let Some(rel) = central_repo::relative_below_old(&pointee, from, to) else {
                 return Ok(LinkMove::Elsewhere);
@@ -741,7 +803,7 @@ fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase<'_>)
             if !moved.try_exists()? {
                 return Ok(LinkMove::Elsewhere);
             }
-            Ok(match rebase.holds_what_moved(&rel, &moved, None)? {
+            Ok(match rebase.holds_what_moved(&rel, &moved, deployed_hash.as_deref())? {
                 true => LinkMove::To(moved),
                 false => LinkMove::Waiting,
             })
@@ -762,7 +824,6 @@ fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase<'_>)
                 continue;
             }
         };
-        let key = scenario_service::ownership_key(&link, &mut memo);
         let link_readers = readers.get(&key).into_iter().flatten().map(String::as_str);
         match sync_engine::deploy_skill_with_fallback(
             &moved,
