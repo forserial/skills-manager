@@ -286,8 +286,9 @@ pub(crate) fn repoint_target(
         });
     };
     let watch = watch_of(skill_id, &watches, watch_id)?;
-    // A suggestion named as the origin is checked here too (sm-2eo.7 R9).
-    if let Some(origin_id) = request.origin_watch_id.filter(|id| !id.is_empty()) {
+    // A suggestion named as the origin is checked here too, an empty name
+    // included, as a typed address's is (sm-2eo.7 R9, R10-15).
+    if let Some(origin_id) = request.origin_watch_id {
         origin_of(skill_id, &watches, origin_id)?;
     }
     let sent = request.git_url.trim();

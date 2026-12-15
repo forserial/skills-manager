@@ -534,3 +534,19 @@ fn a_chosen_suggestion_never_waives_checking_the_origin_named() {
     let err = repoint_target("gone", request).expect_err("accepted a stale explicit origin");
     assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput, "{}", err.message);
 }
+
+// ── Round 10 reviewer assertion (sm-2eo.7 R10-15) ──
+
+#[test]
+fn review10_explicit_empty_origin_is_consistent_across_repoint_routes() {
+    let lib = library();
+    let (watch, _) = gone_with_a_whole_and_a_cut_watch(&lib.store);
+    let request = RepointRequest {
+        git_url: "", origin_watch_id: Some(""), location_confirmed: true,
+        ..RepointRequest::default()
+    };
+    let typed = repoint_target("gone", request).unwrap_err();
+    assert_eq!(typed.kind, crate::core::error::ErrorKind::InvalidInput);
+    let chosen = RepointRequest { watch_id: Some(&watch.id), ..request };
+    assert_eq!(repoint_target("gone", chosen).unwrap_err().kind, typed.kind);
+}
