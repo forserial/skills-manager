@@ -2516,3 +2516,46 @@ fn temporary_repository_probe() {
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
 }
+
+/// A repository whose refs only system git can read (libgit2 is not told
+/// where the made-up host is) answers without the branch a skill asks for:
+/// the branch is missing, the repository is not unreachable, and its wait
+/// ends. A transfer that failed since objects last came stays outstanding.
+#[test]
+fn missing_branch_does_not_leave_the_repository_in_backoff() {
+    run_probe("missing_branch_probe");
+}
+
+#[test]
+#[ignore = "run by missing_branch_does_not_leave_the_repository_in_backoff in a child process"]
+fn missing_branch_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let _repo = test_repo();
+    for name in ["up", "transfer"] {
+        let up = root.join(name);
+        write(&up, "SKILL.md", "---\nname: a\n---\nv1\n");
+        init_upstream(&up);
+        commit(&up, "notes.md", "notes\n");
+    }
+    let url = format!("{FAKE_HOST}up");
+    plant_failures(&url, 1);
+
+    let err = git_fetcher::resolve_remote_revision(&url, Some("missing"), None).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("Unable to resolve remote revision"),
+        "{err:#}"
+    );
+    let entry = reachability(&url).unwrap();
+    assert_eq!((entry.consecutive_failures, entry.retry_after), (0, None));
+
+    let transfer = format!("{FAKE_HOST}transfer");
+    plant_transfer_failures(&transfer, 1);
+    git_fetcher::resolve_remote_revision(&transfer, Some("missing"), None).unwrap_err();
+    let entry = reachability(&transfer).unwrap();
+    assert_eq!(entry.consecutive_failures, 1);
+    assert!(entry.failed_in_transfer && entry.retry_after.is_some());
+}

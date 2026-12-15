@@ -1223,9 +1223,12 @@ fn read_remote_revision(
     branch: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<String> {
-    if let Ok(revision) = resolve_remote_revision_with_git(url, branch, proxy_url) {
+    // The refs advertised answer for the repository whatever they hold: one
+    // without the ref asked for is the skill's missing branch, not a
+    // transport failure for libgit2 to try again (sm-2eo.7).
+    if let Ok(advertised) = resolve_remote_revision_with_git(url, branch, proxy_url) {
         auto_round_state::note_remote_reachable(url);
-        return Ok(revision);
+        return advertised.ok_or_else(|| unresolved(url));
     }
 
     let refs = list_refs_with_git2(url, proxy_url)?;
@@ -1235,7 +1238,12 @@ fn read_remote_revision(
         }
     }
 
-    anyhow::bail!("Unable to resolve remote revision for {}", url)
+    Err(unresolved(url))
+}
+
+/// The error for a repository that answered without the ref asked for.
+fn unresolved(url: &str) -> anyhow::Error {
+    anyhow::anyhow!("Unable to resolve remote revision for {}", url)
 }
 
 /// A ref a repository advertises: its name (`HEAD`, `refs/heads/main`) and
@@ -1900,11 +1908,14 @@ fn select_remote_revision(stdout: &str, candidates: &[String]) -> Option<String>
     })
 }
 
+/// The revision of `branch` (or the default branch) that system git's
+/// `ls-remote` finds advertised, `Ok(None)` when the advertisement has no
+/// such ref; an error when git could not read the refs at all.
 fn resolve_remote_revision_with_git(
     url: &str,
     branch: Option<&str>,
     proxy_url: Option<&str>,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let candidates = candidate_ref_names(branch);
     let mut cmd = git_command();
     if let Some(proxy) = proxy_url.filter(|s| !s.is_empty()) {
@@ -1924,8 +1935,7 @@ fn resolve_remote_revision_with_git(
     super::remote_contacts::note_source_success(url, None); // sm-2eo.7
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    select_remote_revision(&stdout, &candidates)
-        .ok_or_else(|| anyhow::anyhow!("No remote revision found"))
+    Ok(select_remote_revision(&stdout, &candidates))
 }
 
 #[cfg(test)]
