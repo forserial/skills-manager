@@ -464,11 +464,14 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
 /// kept, a skill's folder or the local folder it was taken from is still in
 /// it, however either is spelled (sm-2eo.7 R9), or a skill taken in still
 /// has no sync record (sm-2eo.7 R8). Not one whose record waits for a sync
-/// snapshot no sync has brought: nothing is for the owner to do (R12).
+/// snapshot no sync has brought: nothing is for the owner to do (R12). One
+/// a snapshot here, or on its way, has yet to give its record is (R13).
 fn legacy_adoption(skills: &[SkillRecord]) -> Option<LegacyAdoptionHealth> {
     let root = central_repo::legacy_root()?;
     let library = central_repo::base_dir();
-    let awaiting_records = match central_repo::legacy_adoption_unfinished() {
+    let records_due = central_repo::legacy_adoption_unfinished()
+        || crate::core::sync_metadata::snapshot_here_or_arriving();
+    let awaiting_records = match records_due {
         true => central_repo::skills_awaiting_sync_records(),
         false => BTreeSet::new(),
     };

@@ -881,8 +881,13 @@ impl LegacyRepointRecord {
     }
 
     fn save(&mut self, base: &Path) -> Result<()> {
+        self.save_at(&base.join(LEGACY_REPOINT_FROM))
+    }
+
+    /// Keep the record at `path`, as this version keeps it.
+    fn save_at(&mut self, path: &Path) -> Result<()> {
         self.receipt_version = REPOINT_RECEIPT_VERSION;
-        write_whole(&base.join(LEGACY_REPOINT_FROM), &serde_json::to_vec(self)?)
+        write_whole(path, &serde_json::to_vec(self)?)
     }
 }
 
@@ -2178,6 +2183,28 @@ pub(crate) fn resume_awaited_sync_records() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Forget `ids` of the skills whose sync records waited for a snapshot
+/// ([`LEGACY_SYNC_RECORDS_AWAITED`]), each written now one is here, or
+/// needing none: the record kept aside goes with the last (sm-2eo.7 R13).
+pub(crate) fn awaited_sync_records_settled(ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let base = base_dir();
+    let _lock = lock_legacy_adoption(&base)?;
+    let aside = base.join(LEGACY_SYNC_RECORDS_AWAITED);
+    let Some(mut awaited) = LegacyRepointRecord::read_at(&aside)? else {
+        return Ok(());
+    };
+    for id in ids {
+        awaited.pending_sync_ids.remove(id);
+    }
+    if !awaited.pending_sync_ids.is_empty() {
+        return awaited.save_at(&aside);
+    }
+    fs::remove_file(&aside).with_context(|| format!("Cannot remove {}", aside.display()))
 }
 
 /// The old library, while taking it in, or rewriting what names it, is

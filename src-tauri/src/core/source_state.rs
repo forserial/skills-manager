@@ -333,19 +333,13 @@ fn finish_keeping_local_unlocked(store: &SkillStore, skill_id: &str) {
         }
     };
     if let Some(skill) = skill.filter(has_no_source) {
-        // This skill's record only: before the reindex the database can lag
-        // behind records synced from another device, and a full rewrite
-        // would overwrite them. While the reindex is put off, the record is
-        // not written whole, and the change is kept (sm-2eo.7 R10): kept
-        // whatever the record on disk says, which may be on its way and
-        // still name the source (R11). Only then do the source files go.
-        let edit = sync_metadata::SkillEdit::Source;
-        let written = match synced_record_names_source(skill_id) {
-            true => sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)
-                .and_then(|()| sync_metadata::note_skill_edit_unlocked(store, skill_id, edit)),
-            false => sync_metadata::note_skill_edit_unlocked(store, skill_id, edit),
-        };
-        if let Err(err) = written {
+        // This skill's source only: before the reindex the database can lag
+        // behind records synced from another device, and a whole record
+        // would overwrite them (sm-2eo.7 R13). While the reindex is put off,
+        // or the record is away, the change is kept too (R10, R11), for the
+        // reindex to lay over the record it reads. Only then do the source
+        // files go.
+        if let Err(err) = sync_metadata::write_source_edit_unlocked(store, skill_id) {
             log::warn!("startup: left keeping {} as local for the next start: {err:#}", skill.name);
             return;
         }
