@@ -160,6 +160,21 @@ impl Kept {
             None => scope == Scope::Backup && self.contact.remote == remote,
         }
     }
+
+    /// When the contact ended; `None`, which sorts first, when that cannot
+    /// be read.
+    fn ended(&self) -> Option<DateTime<Utc>> {
+        DateTime::parse_from_rfc3339(&self.contact.at)
+            .ok()
+            .map(|at| at.with_timezone(&Utc))
+    }
+}
+
+/// Of `kept`, newest kept first, the contact that ended last; on a tie, the
+/// one kept last. A record arriving late from a delayed writer never stands
+/// for a contact that ended after it.
+fn latest(kept: impl DoubleEndedIterator<Item = Kept>) -> Option<Kept> {
+    kept.rev().max_by_key(Kept::ended)
 }
 
 /// What a libgit2 credentials callback offered, read after the operation.
@@ -329,10 +344,8 @@ pub(crate) fn last_success(
     };
     let endpoint = backup_health::endpoint_key(url);
     let remote = backup_health::sanitize(url.trim());
-    stored(&conn)
-        .ok()?
-        .into_iter()
-        .find(|kept| kept.is_for(scope, &endpoint, &remote))
+    let kept = stored(&conn).ok()?.into_iter();
+    latest(kept.filter(|kept| kept.is_for(scope, &endpoint, &remote)))
         .map(|kept| kept.contact)
         .filter(|contact| contact.succeeded)
 }
@@ -355,14 +368,12 @@ pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
         .iter()
         .map(|url| (backup_health::endpoint_key(url), backup_health::sanitize(url.trim())))
         .collect();
-    status.last_remote_contact = stored(&conn)?
-        .into_iter()
-        .find(|kept| {
-            endpoints
-                .iter()
-                .any(|(endpoint, remote)| kept.is_for(Scope::Backup, endpoint, remote))
-        })
-        .map(|kept| kept.contact);
+    let kept = stored(&conn)?.into_iter().filter(|kept| {
+        endpoints
+            .iter()
+            .any(|(endpoint, remote)| kept.is_for(Scope::Backup, endpoint, remote))
+    });
+    status.last_remote_contact = latest(kept).map(|kept| kept.contact);
     Ok(())
 }
 
@@ -621,6 +632,23 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
         }
     }
     result
+}
+
+/// A successful backup contact through `source` that ended `at`, recorded as
+/// every attempt is: for tests that deliver attempts in another order than
+/// they ended, as a delayed writer can.
+#[cfg(test)]
+pub(crate) fn record_backup_contact_at(
+    skills_dir: &Path,
+    url: &str,
+    source: CredentialSource,
+    at: DateTime<Utc>,
+) {
+    let attempt = Attempt {
+        ended_at: at,
+        ..Attempt::new(source, Ok(()))
+    };
+    let _ = record(Some(skills_dir), url, Scope::Backup, attempt);
 }
 
 /// `error` without any offered secret, URL user part, query or header value,
@@ -1260,6 +1288,14 @@ fn persist_at(
     let remote = backup_health::sanitize(url.trim());
     let endpoint = backup_health::endpoint_key(url);
     let mut kept = stored(&tx)?;
+    // A delayed writer's contact that ended before the one on record is no
+    // news about the endpoint.
+    let later_on_record = kept.iter().any(|record| {
+        record.is_for(scope, &endpoint, &remote) && record.ended().is_some_and(|ended| ended > at)
+    });
+    if later_on_record {
+        return Ok(());
+    }
     kept.retain(|record| !record.is_for(scope, &endpoint, &remote));
     kept.insert(
         0,

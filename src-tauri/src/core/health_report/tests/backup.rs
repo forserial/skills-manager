@@ -283,3 +283,39 @@ fn a_push_address_set_since_the_last_push_inherits_no_contact() {
     assert_eq!(push_row.consecutive_failures, 0);
     assert!(report.backup.last_successful_push.is_some(), "{json}");
 }
+
+/// The Backup card and the backup's rows name the credential of the contact
+/// that ended last, even when an earlier contact's record arrives after it.
+#[test]
+fn a_late_record_of_an_earlier_backup_contact_changes_no_credential_shown() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let url = file_url(&pushed_backup(&lib));
+    let dir = central_repo::skills_dir();
+    let earlier = Utc::now() + chrono::TimeDelta::seconds(1);
+    let later = earlier + chrono::TimeDelta::seconds(1);
+
+    backup_identity::record_backup_contact_at(
+        &dir,
+        &url,
+        CredentialSource::CredentialHelper,
+        later,
+    );
+    backup_identity::record_backup_contact_at(&dir, &url, CredentialSource::StoredToken, earlier);
+
+    let (_, json, _) = health(&lib.store, false);
+    assert_eq!(
+        json["backup"]["credential_source"], "credential_helper",
+        "{json}"
+    );
+    let backup_rows: Vec<&Value> = json["remotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|remote| remote["scope"] == "backup")
+        .collect();
+    assert!(!backup_rows.is_empty(), "{json}");
+    for row in backup_rows {
+        assert_eq!(row["credential_source"], "credential_helper", "{row}");
+    }
+}
