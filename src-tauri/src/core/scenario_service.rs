@@ -2357,7 +2357,7 @@ pub fn set_active_preset_tool_toggles(
             for tool in tool_keys {
                 store.set_scenario_skill_tool_enabled(&active_id, skill_id, tool, enabled)?;
             }
-            sync_metadata::write_scenario_skill_unlocked(store, &active_id, skill_id)?;
+            sync_metadata::write_scenario_skill_unlocked(store, &active_id, skill_id, tool_keys)?;
         }
         Ok(())
     })

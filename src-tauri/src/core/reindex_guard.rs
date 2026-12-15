@@ -153,6 +153,21 @@ pub(crate) fn record_reindex_deferred(reason: &str) {
     }
 }
 
+/// An error, with the reindex put off, while the old library is still being
+/// taken in: until it is all in, a folder of the skills folder may be
+/// another's than a record of the same id says, and a skill taken in may
+/// still wait for its record (sm-2eo.7). Every reconciliation of the
+/// database with the disk enters through it: the start's reindex, and a
+/// backup's pull, restore and clone (sm-2eo.7 R9).
+pub(crate) fn ensure_old_library_in() -> Result<()> {
+    if !central_repo::legacy_adoption_unfinished() {
+        return Ok(());
+    }
+    let reason = "not reindexed while the old library is still being taken in";
+    record_reindex_deferred(reason);
+    anyhow::bail!("sync metadata: {reason}")
+}
+
 /// Whether the reindex is put off: while the old library is still being
 /// taken in, when a start puts it off (sm-2eo.7), and until a reindex has
 /// read the metadata since one did. What a record holds then may be what the

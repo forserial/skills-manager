@@ -8,7 +8,7 @@ use crate::core::{
     error::AppError,
     scenario_service::{self, BatchApplyMode},
     skill_store::{ScenarioRecord, SkillStore},
-    sync_metadata,
+    sync_metadata::{self, PresetEdit},
     timing::should_log_first_or_slow,
     tool_adapters,
 };
@@ -147,7 +147,7 @@ pub fn create_preset_internal(
 
     sync_metadata::with_repo_lock("create preset", || {
         store.insert_scenario(&record)?;
-        sync_metadata::write_all_from_db_unlocked(store)
+        sync_metadata::write_preset_edit_unlocked(store, PresetEdit::Preset(&record.id))
     })
     .map_err(AppError::db)?;
     Ok(record)
@@ -189,7 +189,7 @@ pub fn update_preset_internal(
     let icon = icon.map(str::trim).filter(|value| !value.is_empty());
     sync_metadata::with_repo_lock("update preset", || {
         store.update_scenario(id, name, description, icon)?;
-        sync_metadata::write_all_from_db_unlocked(store)
+        sync_metadata::write_preset_edit_unlocked(store, PresetEdit::Preset(id))
     })
     .map_err(AppError::db)
 }
@@ -222,7 +222,7 @@ pub fn delete_preset_internal(store: &SkillStore, id: &str) -> Result<(), AppErr
             store.clear_active_scenario()?;
         }
         store.delete_scenario(id)?;
-        sync_metadata::write_all_from_db_unlocked(store)
+        sync_metadata::write_preset_edit_unlocked(store, PresetEdit::Deleted(id))
     })
     .map_err(AppError::db)
 }
@@ -346,7 +346,8 @@ pub fn set_preset_skills_internal(
                     store.remove_skill_from_scenario(preset_id, skill_id)?;
                 }
             }
-            sync_metadata::write_all_from_db_unlocked(store)
+            let edit = PresetEdit::Members(preset_id, skill_ids);
+            sync_metadata::write_preset_edit_unlocked(store, edit)
         },
     )
     .map_err(AppError::db)
@@ -362,7 +363,7 @@ pub async fn reorder_presets(
     let result = tauri::async_runtime::spawn_blocking(move || {
         sync_metadata::with_repo_lock("reorder scenarios", || {
             store.reorder_scenarios(&ids)?;
-            sync_metadata::write_all_from_db_unlocked(&store)
+            sync_metadata::write_preset_edit_unlocked(&store, PresetEdit::Order)
         })
         .map_err(AppError::db)
     })
@@ -397,7 +398,8 @@ pub async fn reorder_preset_skills(
     tauri::async_runtime::spawn_blocking(move || {
         sync_metadata::with_repo_lock("reorder scenario skills", || {
             store.reorder_scenario_skills(&preset_id, &skill_ids)?;
-            sync_metadata::write_all_from_db_unlocked(&store)
+            let edit = PresetEdit::MemberOrder(&preset_id);
+            sync_metadata::write_preset_edit_unlocked(&store, edit)
         })
         .map_err(AppError::db)
     })

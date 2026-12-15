@@ -1108,6 +1108,9 @@ mod tests {
 }
 
 pub(crate) fn reconcile_skills_index_unlocked(store: &SkillStore) -> anyhow::Result<()> {
+    // Neither way below is safe while the old library is being taken in
+    // (sm-2eo.7 R9).
+    crate::core::reindex_guard::ensure_old_library_in()?;
     sync_metadata::cleanup_temporary_files()?;
     if sync_metadata::has_complete_skill_snapshot() {
         sync_metadata::reindex_from_metadata_unlocked(store)?;

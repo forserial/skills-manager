@@ -199,13 +199,14 @@ fn initialize_store_inner(
 
     super::swap_leftovers::recover_at_startup(&store); // sm-69q.23: before the reindex looks for folders
     if sync_metadata::metadata_exists() {
-        if central_repo::legacy_adoption_unfinished() {
-            // A folder of the skills folder may be another's than a record
-            // of the same id says until the old library is all in (sm-2eo.7).
-            // Until a reindex reads them, no metadata write deletes records.
-            let reason = "not reindexed while the old library is still being taken in";
-            super::reindex_guard::record_reindex_deferred(reason);
-            central_repo::record_startup_error(format!("sync metadata: {reason}"));
+        // Until a reindex reads the metadata, no write replaces or deletes a
+        // record (sm-2eo.7).
+        if let Err(put_off) = super::reindex_guard::ensure_old_library_in() {
+            central_repo::record_startup_error(format!("{put_off:#}"));
+            // As the reindex would: a snapshot part synced opens nothing, and
+            // nothing a skill taken in waits for is settled on it (R9).
+            sync_metadata::ensure_complete_skill_snapshot()
+                .context("Failed to reindex from sync metadata")?;
         } else {
             let step = Instant::now();
             reindex_or_rebuild_metadata(&store)?;

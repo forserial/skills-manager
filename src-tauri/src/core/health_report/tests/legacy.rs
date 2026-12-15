@@ -1142,8 +1142,9 @@ fn a_reindex_put_off_keeps_the_sync_records_it_has_not_read() {
         "skills/foo/SKILL.md",
         "---\nname: other-owner\n---\n",
     );
-    adoption_begun_by_an_older_version(&library);
+    // Another device writes its record without this library's adoption record.
     let record = incoming_sync_record(&home);
+    adoption_begun_by_an_older_version(&library);
 
     let store = app_state::initialize_cli_store().unwrap();
     assert!(record.is_file(), "the start deleted a sync record it had not read");
@@ -1629,7 +1630,7 @@ fn a_reindex_put_off_keeps_the_unread_edits_of_a_skill_it_knows() {
     drop(old_db);
     let library = home.tmp.path().join("library");
     write(&library, "skills/bar/SKILL.md", "---\nname: other-owner\n---\n");
-    adoption_begun_by_an_older_version(&library);
+    // Another device writes its record without this library's adoption record.
     let elsewhere = home.tmp.path().join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     let device = SkillStore::new(&elsewhere.join(central_repo::DB_FILE_NAME)).unwrap();
@@ -1640,6 +1641,7 @@ fn a_reindex_put_off_keeps_the_unread_edits_of_a_skill_it_knows() {
     crate::core::sync_metadata::write_all_from_db(&device).unwrap();
     drop(device);
     let record = library.join("skills/.skills-manager/skills/foo.json");
+    adoption_begun_by_an_older_version(&library);
 
     let store = app_state::initialize_cli_store().unwrap();
     assert_eq!(tags_in(&record), json!(["incoming-edit"]), "the start rewrote an unread edit");
@@ -1778,4 +1780,214 @@ fn a_file_of_the_database_moving_in_is_in_only_if_it_holds_what_it_held() {
             store.get_setting("other_database_only").unwrap()
         );
     }
+}
+
+// ── a skill taken in keeps its row until its record is its own (sm-2eo.7 R9) ──
+
+/// The synced records of another device missing at the first start, as a
+/// sync half done leaves them, and back by the next: the skill taken in
+/// meanwhile keeps its row.
+#[test]
+fn a_skill_taken_in_while_the_snapshot_is_partial_keeps_its_row_once_it_is_whole() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let incoming = incoming_sync_record(&home);
+    let records = incoming.parent().unwrap();
+    let saved = home.tmp.path().join("incoming-records");
+    fs::rename(records, &saved).unwrap();
+    adoption_begun_by_an_older_version(&library);
+
+    let first = app_state::initialize_cli_store();
+    assert!(first.is_err());
+    assert!(home.library_skill().is_file());
+    assert!(!records.exists());
+    fs::rename(&saved, records).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert!(store.get_skill_by_id("other").unwrap().is_some());
+    assert!(
+        store.get_skill_by_id("foo").unwrap().is_some(),
+        "restoring the missing metadata folder deleted the adopted row, doc={}",
+        home.library_skill().is_file()
+    );
+}
+
+/// Another skill's sync record kept in the file named for the skill taken
+/// in: the file's name says neither whose it is nor that the skill has one.
+#[test]
+fn a_record_named_for_a_skill_but_holding_another_never_settles_it() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let incoming = incoming_sync_record(&home);
+    fs::rename(&incoming, incoming.with_file_name("foo.json")).unwrap();
+    adoption_begun_by_an_older_version(&library);
+
+    let store = app_state::initialize_cli_store().unwrap();
+    assert!(
+        store.get_skill_by_id("foo").unwrap().is_some(),
+        "foo.json belonged to other; document={}, other={}, receipt={}",
+        home.library_skill().is_file(),
+        store.get_skill_by_id("other").unwrap().is_some(),
+        library.join(".legacy-repoint-from").exists()
+    );
+}
+
+/// [`a_skill_whose_folder_another_sync_record_claims_waits_for_the_owner`],
+/// with the skill disabled in the old database: the start that enables it
+/// writes no record of it either.
+#[test]
+fn a_start_that_enables_old_skills_never_writes_a_record_another_claims() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let old_db = SkillStore::new(&database_file(&old, "")).unwrap();
+    old_db.update_skill_enabled("foo", false).unwrap();
+    drop(old_db);
+    let library = home.tmp.path().join("library");
+    let claim = incoming_sync_record(&home);
+    let mut record: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+    record["path"] = json!("foo");
+    record["path_key"] = json!("foo");
+    fs::write(&claim, record.to_string()).unwrap();
+    adoption_begun_by_an_older_version(&library);
+
+    drop(app_state::initialize_cli_store().unwrap());
+    let duplicate = claim.with_file_name("foo.json").exists();
+    let second = app_state::initialize_cli_store().err();
+    assert!(!duplicate, "startup published a duplicate claim; next startup={second:#?}");
+}
+
+/// A skill waiting for the owner to settle whose its folder is, and a
+/// backup pull, restore or clone reindexing meanwhile: the reindex waits
+/// too.
+#[test]
+fn a_backup_reindex_waits_while_the_old_library_is_being_taken_in() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let claim = incoming_sync_record(&home);
+    let mut record: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+    record["path"] = json!("foo");
+    record["path_key"] = json!("foo");
+    fs::write(claim, record.to_string()).unwrap();
+    adoption_begun_by_an_older_version(&library);
+    let store = app_state::initialize_cli_store().unwrap();
+    assert!(store.get_skill_by_id("foo").unwrap().is_some());
+    assert!(central_repo::skills_awaiting_sync_records().contains("foo"));
+
+    let result = crate::core::sync_metadata::with_repo_lock("backup reconcile", || {
+        crate::commands::git_backup::reconcile_skills_index_unlocked(&store)
+    });
+    let other = store.get_skill_by_id("other").unwrap().map(|row| row.central_path);
+    assert!(
+        store.get_skill_by_id("foo").unwrap().is_some(),
+        "backup reconcile={result:?}, another row now points to {other:?}"
+    );
+}
+
+/// The owner renames a preset while the reindex is put off: the new name is
+/// the one the reindex reads once the old library is in.
+#[test]
+fn a_preset_renamed_while_the_reindex_is_put_off_keeps_its_new_name() {
+    use crate::commands::presets::{create_preset_internal, update_preset_internal};
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let _ = incoming_sync_record(&home);
+    write(&library, "skills/foo/SKILL.md", "---\nname: other-owner\n---\n");
+    adoption_begun_by_an_older_version(&library);
+    let store = app_state::initialize_cli_store().unwrap();
+    let preset = create_preset_internal(&store, "Original", None, None).unwrap();
+    update_preset_internal(&store, &preset.id, "Revised", None, None).unwrap();
+    let presets = store.get_all_scenarios().unwrap();
+    assert!(presets.iter().any(|item| item.id == preset.id && item.name == "Revised"));
+    drop(store);
+    fs::rename(library.join("skills/foo"), home.tmp.path().join("owner-kept")).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+    let saved = store.get_all_scenarios().unwrap().into_iter().find(|item| item.id == preset.id);
+    assert_eq!(saved.unwrap().name, "Revised", "the acknowledged change was lost after reindex");
+}
+
+/// A library whose sync metadata holds `schema.json` alone, an old skill
+/// disabled, and another whose folder is in the way: a write while the
+/// reindex is put off neither completes the skills snapshot nor makes a
+/// presets one.
+#[test]
+fn a_write_while_the_reindex_is_put_off_never_completes_a_partial_snapshot() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    write(&old, "skills/bar/SKILL.md", "---\nname: bar\n---\n");
+    let old_db = SkillStore::new(&database_file(&old, "")).unwrap();
+    let mut bar = git_skill("bar", "https://example.invalid/bar.git");
+    bar.central_path = old.join("skills/bar").display().to_string();
+    old_db.insert_skill(&bar).unwrap();
+    old_db.update_skill_enabled("foo", false).unwrap();
+    drop(old_db);
+    let library = home.tmp.path().join("library");
+    write(&library, "skills/bar/SKILL.md", "---\nname: other-owner\n---\n");
+    let schema = json!({ "schema_version": 1, "app_min_version": "2.0.0", "created_by": "x" });
+    write(&library, "skills/.skills-manager/schema.json", &schema.to_string());
+    adoption_begun_by_an_older_version(&library);
+    let _ = app_state::initialize_cli_store();
+    let store = SkillStore::new(&library.join(central_repo::DB_FILE_NAME)).unwrap();
+    let metadata = library.join("skills/.skills-manager");
+
+    let written = crate::core::sync_metadata::write_all_from_db(&store);
+    assert!(!metadata.join("skills").exists(), "write={written:?} completed the snapshot");
+    assert!(!metadata.join("scenarios").exists(), "write={written:?} made a presets snapshot");
+    let tagged = crate::core::sync_metadata::ensure_skill_metadata(&store, "foo");
+    assert!(!metadata.join("skills").exists(), "one record={tagged:?} completed the snapshot");
+}
+
+/// A skill waiting for the owner to settle whose its folder is, and another
+/// device's toggle of it in a preset, not read yet: neither its record nor
+/// its toggles, written for an edit, take what the database has not read.
+#[test]
+fn a_single_record_written_while_the_reindex_is_put_off_keeps_what_is_unread() {
+    use crate::core::skill_store::ScenarioRecord;
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let claim = incoming_sync_record(&home);
+    let mut record: Value = serde_json::from_slice(&fs::read(&claim).unwrap()).unwrap();
+    record["path"] = json!("foo");
+    record["path_key"] = json!("foo");
+    fs::write(&claim, record.to_string()).unwrap();
+    adoption_begun_by_an_older_version(&library);
+    let store = app_state::initialize_cli_store().unwrap();
+    let preset = ScenarioRecord {
+        id: "p".to_string(),
+        name: "P".to_string(),
+        description: None,
+        icon: None,
+        sort_order: 0,
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.insert_scenario(&preset).unwrap();
+    store.add_skill_to_scenario("p", "foo").unwrap();
+    store.set_active_scenario("p").unwrap();
+    let member = library.join("skills/.skills-manager/scenario-skills/p/foo.json");
+    let unread = json!({
+        "schema_version": 1, "scenario_id": "p", "skill_id": "foo", "sort_order": 0,
+        "tools": { "cursor": true },
+    });
+    write(member.parent().unwrap(), "foo.json", &unread.to_string());
+
+    let tagged = crate::core::sync_metadata::ensure_skill_metadata(&store, "foo");
+    let ids = ["foo".to_string()];
+    let tools = ["claude_code".to_string()];
+    crate::core::scenario_service::set_active_preset_tool_toggles(&store, &ids, &tools, true)
+        .unwrap();
+
+    assert!(
+        !claim.with_file_name("foo.json").exists(),
+        "a record of a skill whose folder another record claims was written: {tagged:?}"
+    );
+    let toggles = serde_json::from_slice::<Value>(&fs::read(&member).unwrap()).unwrap();
+    assert_eq!(toggles["tools"]["cursor"], json!(true), "an unread toggle was lost: {toggles}");
+    assert_eq!(toggles["tools"]["claude_code"], json!(true), "the toggle made was not written");
 }
