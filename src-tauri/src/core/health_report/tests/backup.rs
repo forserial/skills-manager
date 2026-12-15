@@ -319,3 +319,32 @@ fn a_late_record_of_an_earlier_backup_contact_changes_no_credential_shown() {
         assert_eq!(row["credential_source"], "credential_helper", "{row}");
     }
 }
+
+/// An origin the repository's configuration takes from an `[include]` is the
+/// backup's remote like any other: a check fetches from it, and finds it gone.
+#[test]
+fn an_origin_set_in_an_included_config_is_checked() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let remote = pushed_backup(&lib);
+    let dir = central_repo::skills_dir();
+    let url = git(&dir, &["config", "--get", "remote.origin.url"]);
+    git(&dir, &["config", "--remove-section", "remote.origin"]);
+    write(
+        &dir,
+        ".git/origin.inc",
+        &format!(
+            "[remote \"origin\"]\n\turl = {url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+        ),
+    );
+    git(&dir, &["config", "include.path", "origin.inc"]);
+    assert_eq!(git(&dir, &["remote", "get-url", "origin"]), url);
+    fs::rename(&remote, lib.tmp.path().join("remote.aside")).unwrap();
+
+    let (_, json, exit_code) = health(&lib.store, true);
+
+    assert_eq!(exit_code, 3, "{json}");
+    assert_eq!(json["backup"]["configured"], true, "{json}");
+    assert_eq!(json["backup"]["needs_owner"], true, "{json}");
+    assert!(json["backup"]["fetch_error"].is_string(), "{json}");
+}

@@ -212,8 +212,9 @@ pub(crate) fn raw_remote_url(skills_dir: &Path) -> Option<String> {
 ///
 /// The repository is named by `--git-dir`, which git checks (its HEAD,
 /// objects and refs) and never searches upward from: a broken one cannot
-/// pass for a parent folder's repository, or for none. Only its local
-/// configuration is asked, where `git config` exits 1 when no origin is set.
+/// pass for a parent folder's repository, or for none. Its local
+/// configuration is asked, with the files it includes, as status reads the
+/// origin; `git config` exits 1 when no origin is set there.
 pub(crate) fn origin_url(skills_dir: &Path) -> Result<Option<String>> {
     if !skills_dir.join(".git").exists() {
         return Ok(None);
@@ -221,7 +222,7 @@ pub(crate) fn origin_url(skills_dir: &Path) -> Result<Option<String>> {
     let output = git_command()
         .arg("-C")
         .arg(skills_dir)
-        .args(["--git-dir", ".git", "config", "--local", "--get"])
+        .args(["--git-dir", ".git", "config", "--local", "--includes", "--get"])
         .arg("remote.origin.url")
         .output()
         .context("Failed to run git command")?;
