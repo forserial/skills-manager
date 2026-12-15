@@ -107,3 +107,67 @@ fn a_library_that_already_has_skills_keeps_them_and_the_legacy_folder_stays() {
     );
     assert!(home.legacy_skill().is_file());
 }
+
+/// Refuses to let `dir` be moved for as long as it lives: on Windows a
+/// handle on it that shares reading and writing but not deleting, as another
+/// program may hold; elsewhere a parent folder that cannot be written.
+struct MoveRefused {
+    #[cfg(windows)]
+    _handle: fs::File,
+    #[cfg(not(windows))]
+    parent: PathBuf,
+}
+
+fn refuse_moving(dir: &Path) -> MoveRefused {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap();
+        MoveRefused { _handle: handle }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = dir.parent().unwrap().to_path_buf();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        MoveRefused { parent }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for MoveRefused {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.parent, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn a_legacy_library_whose_first_move_was_refused_is_taken_on_the_next_start() {
+    let home = legacy_home();
+    let refused = refuse_moving(&home.tmp.path().join("home/.agent-skills/skills"));
+
+    app_state::initialize_cli_store().unwrap();
+    assert!(home.legacy_skill().is_file());
+    drop(refused);
+    open_the_app();
+
+    assert!(
+        home.library_skill().is_file(),
+        "the next start left the old library behind"
+    );
+    assert!(!home.legacy_skill().exists());
+    // Taken in full: no later start looks for it again.
+    assert!(!home
+        .tmp
+        .path()
+        .join("library/.legacy-adoption-pending")
+        .exists());
+}

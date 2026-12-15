@@ -134,6 +134,38 @@ fn legacy_library(base: &Path) -> Option<PathBuf> {
     home_dir().map(|home| home.join(".agent-skills"))
 }
 
+/// Left in the library while the old `~/.agent-skills` library is being taken
+/// in, and removed once all of it is in: a start that finds it finishes what
+/// an earlier one left behind, even though the skills folder now exists.
+const LEGACY_ADOPTION_PENDING: &str = ".legacy-adoption-pending";
+
+/// Moves what `from` holds into `into`, never over anything already there,
+/// and says whether every move it tried went through. With `merge_folders`,
+/// a folder on both sides is merged one level down, so each skill folder
+/// moves whole.
+fn adopt_legacy_entries(from: &Path, into: &Path, merge_folders: bool) -> bool {
+    let Ok(entries) = fs::read_dir(from) else {
+        return false;
+    };
+    let mut all_moved = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            all_moved = false;
+            continue;
+        };
+        let (path, dest) = (entry.path(), into.join(entry.file_name()));
+        if !dest.exists() {
+            if let Err(err) = fs::rename(&path, &dest) {
+                log::warn!("Could not move {path:?} out of the old library: {err}");
+                all_moved = false;
+            }
+        } else if merge_folders && dest.is_dir() && path.is_dir() {
+            all_moved &= adopt_legacy_entries(&path, &dest, false);
+        }
+    }
+    all_moved
+}
+
 #[cfg(test)]
 pub(crate) fn set_test_home_dir_override(path: Option<PathBuf>) {
     *HOME_DIR_OVERRIDE
@@ -1117,18 +1149,18 @@ pub fn ensure_central_repo(allow_migration: bool) -> Result<()> {
     // exist, so pre-created empty dirs would silently swallow it (the old
     // ordering made this branch dead code). Whichever opens the home library
     // first takes it, the app or an ordinary CLI command; a `--skills-root`
-    // checkout never does.
+    // checkout never does. A move refused part way (another program holding
+    // a folder open) leaves the pending marker, and the next start finishes
+    // the move into the folders this one created.
     if let Some(old_path) = legacy_library(&current_base) {
-        if old_path.exists() && !current_base.join("skills").exists() {
+        let pending = current_base.join(LEGACY_ADOPTION_PENDING);
+        let unfinished = !current_base.join("skills").exists() || pending.exists();
+        if old_path.exists() && unfinished {
             log::info!("Migrating from old path {:?}", old_path);
             fs::create_dir_all(&current_base)?;
-            if let Ok(entries) = fs::read_dir(&old_path) {
-                for entry in entries.flatten() {
-                    let dest = current_base.join(entry.file_name());
-                    if !dest.exists() {
-                        let _ = fs::rename(entry.path(), &dest);
-                    }
-                }
+            fs::write(&pending, b"")?;
+            if adopt_legacy_entries(&old_path, &current_base, true) {
+                let _ = fs::remove_file(&pending);
             }
         }
     }
