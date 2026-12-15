@@ -1091,17 +1091,25 @@ fn check_one(
     mut remote: Option<crate::commands::skills::PrefetchedRemote>,
     proxy: Option<&str>,
 ) -> Result<Checked, AppError> {
-    use crate::commands::skills::{check_skill_update_internal_with_remote, prefetch_skill_remote};
+    use crate::commands::skills::{
+        check_skill_update_internal_with_remote, git_source_from_skill, prefetch_skill_remote,
+    };
 
     for _ in 0..REMOTE_READS {
         let lock = RepoLock::acquire_foreground("health check").map_err(AppError::db)?;
         let Some(current) = store.get_skill_by_id(skill_id).map_err(AppError::db)? else {
             return Ok(Checked::Gone);
         };
-        if reads_a_remote(&current) && !remote.as_ref().is_some_and(|read| read.is_for(&current)) {
-            drop(lock);
-            remote = prefetch_skill_remote(store, skill_id, true, proxy);
-            continue;
+        if reads_a_remote(&current) {
+            // No read finds a source that cannot be parsed: that is the cause.
+            if let Err(err) = git_source_from_skill(&current) {
+                return Ok(Checked::Unrecorded(addresses_shown(&err.message)));
+            }
+            if !remote.as_ref().is_some_and(|read| read.is_for(&current)) {
+                drop(lock);
+                remote = prefetch_skill_remote(store, skill_id, true, proxy);
+                continue;
+            }
         }
         let Err(err) = check_skill_update_internal_with_remote(store, skill_id, true, remote)
         else {

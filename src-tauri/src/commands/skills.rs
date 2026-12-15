@@ -1784,6 +1784,9 @@ impl RemoteKey {
 pub struct PrefetchedRemote {
     key: RemoteKey,
     result: Result<String, String>,
+    /// The `(source_revision, subpath)` pairs this read compared: what it
+    /// found answers for no other directory or revision.
+    compared: Arc<HashSet<(String, String)>>,
     /// The `(source_revision, subpath)` pairs whose directory is the same tree
     /// at the resolved revision — see [`git_fetcher::unchanged_subtrees`].
     /// Shared by every skill of the remote (sm-2eo.7).
@@ -1797,7 +1800,16 @@ impl PrefetchedRemote {
     /// Whether this was resolved for the remote `skill` reads now: a repoint
     /// since leaves it behind (sm-2eo.7).
     pub(crate) fn is_for(&self, skill: &SkillRecord) -> bool {
-        git_source_from_skill(skill).is_ok_and(|source| self.key.matches(&source))
+        git_source_from_skill(skill).is_ok_and(|source| self.applies_to(skill, &source))
+    }
+
+    /// Whether this read answers for `skill` at `source`: the same remote and,
+    /// for a skill installed from a directory, a directory and revision it
+    /// compared. A repoint to another folder of the branch is compared again.
+    fn applies_to(&self, skill: &SkillRecord, source: &GitSkillSource) -> bool {
+        self.key.matches(source)
+            && installed_subtree(skill, source)
+                .is_none_or(|installed| self.compared.contains(&installed))
     }
 
     #[cfg(test)]
@@ -1837,6 +1849,7 @@ fn resolve_remote(
     PrefetchedRemote {
         key,
         result,
+        compared: Arc::new(installed.clone()),
         unchanged: Arc::new(unchanged),
         comparison_error,
     }
@@ -3826,7 +3839,7 @@ pub fn check_skill_update_internal_with_remote(
                 unchanged,
                 comparison_error,
                 ..
-            }) = prefetched.filter(|prefetched| prefetched.key.matches(&git_source))
+            }) = prefetched.filter(|prefetched| prefetched.applies_to(&skill, &git_source))
             else {
                 log::debug!(
                     "check update: no usable prefetched remote for {}, skipping this round",
@@ -5245,6 +5258,7 @@ mod tests {
         Some(PrefetchedRemote {
             key: remote(url, None),
             result: Ok(revision.to_string()),
+            compared: Default::default(),
             unchanged: Default::default(),
             comparison_error: None,
         })
@@ -5410,6 +5424,7 @@ mod tests {
             Some(PrefetchedRemote {
                 key: remote("https://example.test/a.git", None),
                 result: Err("could not read from remote".to_string()),
+                compared: Default::default(),
                 unchanged: Default::default(),
                 comparison_error: None,
             }),
@@ -5425,9 +5440,20 @@ mod tests {
         );
     }
 
-    /// A head that resolved, followed by a failed subtree comparison (#582).
-    fn prefetch_comparison_error(url: &str, revision: &str, reason: &str) -> Option<PrefetchedRemote> {
+    /// A head that resolved, followed by a failed comparison of the
+    /// `(revision, subpath)` pairs in `compared` (#582).
+    fn prefetch_comparison_error(
+        url: &str,
+        revision: &str,
+        reason: &str,
+        compared: &[(&str, &str)],
+    ) -> Option<PrefetchedRemote> {
+        let compared = compared
+            .iter()
+            .map(|(revision, subpath)| (revision.to_string(), subpath.to_string()))
+            .collect();
         Some(PrefetchedRemote {
+            compared: Arc::new(compared),
             comparison_error: Some(reason.to_string()),
             ..prefetch(url, revision).unwrap()
         })
@@ -5449,7 +5475,7 @@ mod tests {
             &repo.store,
             "a",
             false,
-            prefetch_comparison_error(url, "new-rev", reason),
+            prefetch_comparison_error(url, "new-rev", reason, &[("old-rev", "skills/a")]),
         )
         .unwrap_err();
 
@@ -5476,7 +5502,12 @@ mod tests {
                 &repo.store,
                 id,
                 false,
-                prefetch_comparison_error(url, "new-rev", "remote unreachable"),
+                prefetch_comparison_error(
+                    url,
+                    "new-rev",
+                    "remote unreachable",
+                    &[("new-rev", "skills/b")],
+                ),
             )
             .unwrap()
         };

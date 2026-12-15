@@ -187,3 +187,66 @@ fn a_skill_repointed_during_the_read_is_checked_at_its_new_source() {
     assert_eq!(report.updates.counts[&SkillState::UpToDate], 1, "{json}");
     assert_eq!(exit_code, 0);
 }
+
+/// What a read of the remote found answers only for the folder and revision
+/// it compared: a skill moved since to another folder of the same branch is
+/// compared again, never judged by the folder it left.
+#[test]
+fn a_skill_moved_to_another_folder_of_its_branch_is_compared_again() {
+    let lib = library();
+    let store = &lib.store;
+    let upstream = lib.tmp.path().join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    write(&upstream, "skills/a/SKILL.md", "---\nname: a\n---\na\n");
+    let first = commit(&upstream, "skills/b/SKILL.md", "---\nname: b\n---\nb\n");
+    commit(&upstream, "README.md", "only the readme\n");
+    let url = file_url(&upstream);
+    add(
+        store,
+        SkillRecord {
+            source_revision: Some(first.clone()),
+            remote_revision: Some(first.clone()),
+            update_status: "unknown".to_string(),
+            ..git_skill("a", &url)
+        },
+    );
+
+    let read_for_folder_a = cmd::prefetch_skill_remote(store, "a", true, None);
+    store
+        .update_skill_source_metadata("a", Some(&url), Some("skills/b"), None, Some(&first))
+        .unwrap();
+    let checked = check_one(store, "a", read_for_folder_a, None).unwrap();
+
+    assert!(matches!(checked, Checked::Recorded));
+    assert_eq!(stored(store, "a").update_status, "up_to_date");
+}
+
+/// A source that cannot be read as one is reported as such, not as a
+/// source that moved on every read.
+#[test]
+fn a_source_that_cannot_be_parsed_is_reported_for_what_it_is() {
+    let lib = library();
+    let store = &lib.store;
+    add(
+        store,
+        SkillRecord {
+            source_type: "skillssh".to_string(),
+            source_ref: Some("no-separator".to_string()),
+            source_ref_resolved: None,
+            source_subpath: None,
+            ..git_skill("odd", TEAM_URL)
+        },
+    );
+
+    let (_, json, exit_code) = health(store, true);
+
+    assert_eq!(exit_code, 3, "{json}");
+    let error = json["updates"]["unrecorded_checks"][0]["error"]
+        .as_str()
+        .unwrap();
+    assert!(
+        error.contains("Invalid skills.sh source reference"),
+        "{error}"
+    );
+}
