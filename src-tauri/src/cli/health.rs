@@ -96,6 +96,9 @@ fn owner_summary(report: &HealthReport) -> String {
     if report.backup.needs_owner {
         parts.push("the backup".to_string());
     }
+    if report.legacy_adoption.is_some() {
+        parts.push("the old library".to_string());
+    }
     parts.join(" and ")
 }
 
@@ -113,11 +116,31 @@ pub fn render_plain(report: &HealthReport) -> String {
     };
     let _ = writeln!(out, "{headline}\nFrom: {source}, {}", report.generated_at);
 
+    render_legacy_adoption(&mut out, report);
     render_updates(&mut out, report);
     render_backup(&mut out, report);
     render_remotes(&mut out, &report.remotes);
     render_rounds(&mut out, report);
     out.trim_end().to_string()
+}
+
+fn render_legacy_adoption(out: &mut String, report: &HealthReport) {
+    let Some(legacy) = &report.legacy_adoption else {
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "\nThe old library {} is still being taken in; sync metadata is not reindexed until \
+         it is all in.",
+        legacy.legacy_root
+    );
+    if !legacy.skills_left.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Skills still in it: {}",
+            legacy.skills_left.join(", ")
+        );
+    }
 }
 
 fn render_updates(out: &mut String, report: &HealthReport) {

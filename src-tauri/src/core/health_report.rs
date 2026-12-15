@@ -61,12 +61,25 @@ pub struct HealthReport {
     /// Whether the sources and the backup remote were checked first.
     pub checked: bool,
     /// Whether anything needs the owner: a group of skills, a check that
-    /// could not be recorded, or the backup.
+    /// could not be recorded, the backup, or the old library.
     pub needs_owner: bool,
     pub updates: UpdatesHealth,
     pub backup: BackupHealth,
     pub remotes: Vec<RemoteHealth>,
     pub automatic_rounds: AutomaticRounds,
+    /// The old `~/.agent-skills` library, while taking it in is unfinished.
+    pub legacy_adoption: Option<LegacyAdoptionHealth>,
+}
+
+/// The old `~/.agent-skills` library is still being taken in (sm-2eo.7):
+/// some of it is still there, or what names it is still to be rewritten.
+/// Until it is all in, the startup reindex is not run.
+#[derive(Debug, Clone, Serialize)]
+pub struct LegacyAdoptionHealth {
+    /// Where the old library is.
+    pub legacy_root: String,
+    /// The skills whose folder is still in it, by name.
+    pub skills_left: Vec<String>,
 }
 
 /// The state a skill is in, as recorded. The states that need the owner
@@ -430,17 +443,38 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
         now,
     ));
     let automatic_rounds = automatic_rounds(store, &reachability, now);
+    let legacy_adoption = legacy_adoption(&skills);
 
     Ok(HealthReport {
         generated_at: now.to_rfc3339(),
         checked,
         needs_owner: !updates.groups.is_empty()
             || !updates.unrecorded_checks.is_empty()
-            || backup.needs_owner,
+            || backup.needs_owner
+            || legacy_adoption.is_some(),
         updates,
         backup,
         remotes,
         automatic_rounds,
+        legacy_adoption,
+    })
+}
+
+/// The old library, while taking it in is unfinished: its record is still
+/// kept, or a skill's folder is still in it.
+fn legacy_adoption(skills: &[SkillRecord]) -> Option<LegacyAdoptionHealth> {
+    let root = central_repo::legacy_root()?;
+    let skills_left: Vec<String> = skills
+        .iter()
+        .filter(|skill| Path::new(&skill.central_path).starts_with(&root))
+        .map(|skill| skill.name.clone())
+        .collect();
+    if skills_left.is_empty() && !central_repo::legacy_adoption_unfinished() {
+        return None;
+    }
+    Some(LegacyAdoptionHealth {
+        legacy_root: root.to_string_lossy().into_owned(),
+        skills_left,
     })
 }
 

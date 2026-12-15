@@ -161,6 +161,15 @@ export interface AutomaticRounds {
   repositories_backing_off: number;
 }
 
+/** The old `~/.agent-skills` library is still being taken in: some of it is
+ *  still there, or what names it is still to be rewritten. Until it is all
+ *  in, the startup reindex is not run. */
+export interface LegacyAdoptionHealth {
+  legacy_root: string;
+  /** The skills whose folder is still in it, by name. */
+  skills_left: string[];
+}
+
 export interface HealthReport {
   generated_at: string;
   /** Whether the sources and the backup remote were checked first. */
@@ -170,6 +179,8 @@ export interface HealthReport {
   backup: BackupHealth;
   remotes: RemoteHealth[];
   automatic_rounds: AutomaticRounds;
+  /** Null once the old library is all in, or there is none. */
+  legacy_adoption: LegacyAdoptionHealth | null;
 }
 
 export interface RepointResult {

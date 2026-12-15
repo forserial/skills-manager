@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -137,7 +138,7 @@ fn legacy_library(base: &Path) -> Option<PathBuf> {
 /// Left in the library while the old `~/.agent-skills` library is being taken
 /// in, and removed once all of it is in: a start that finds it finishes what
 /// an earlier one left behind, even though the skills folder now exists. It
-/// holds how far the old database got ([`LegacyAdoption`]).
+/// holds how far the adoption got ([`LegacyAdoption`]).
 const LEGACY_ADOPTION_PENDING: &str = ".legacy-adoption-pending";
 
 /// Locked by the process taking in the old library, for as long as it does:
@@ -145,40 +146,119 @@ const LEGACY_ADOPTION_PENDING: &str = ".legacy-adoption-pending";
 /// database that is still moving in.
 const LEGACY_ADOPTION_LOCK: &str = ".legacy-adoption.lock";
 
-/// Left in the library, holding the old library's path, from the start of
-/// taking it in until what still names it has been rewritten: the paths in
-/// the database and the links deployed from it ([`take_legacy_repoint_from`]).
+/// Left in the library from the start of taking in the old library until
+/// what still names it has been rewritten: the paths in the database and
+/// the links deployed from it ([`take_legacy_repoint_from`]). It holds the
+/// old library's path and what of it moved in ([`LegacyRepointRecord`]).
 const LEGACY_REPOINT_FROM: &str = ".legacy-repoint-from";
 
+/// The key the database's settings are encrypted with, beside it. The store
+/// makes one when it opens without it.
+pub(crate) const SECRET_KEY_FILE_NAME: &str = ".secret.key";
+
 /// How far taking in the old library got, as [`LEGACY_ADOPTION_PENDING`]
-/// keeps it. A marker an earlier build left empty reads as nothing begun.
+/// keeps it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct LegacyAdoption {
-    /// The old library's path, for whoever reads the record.
+    /// The old library's path. A start that finds the record goes on from
+    /// there, wherever the old home is meanwhile.
     legacy_root: String,
     /// The old database's files began to move in. From then on they are
     /// the library's, however few have arrived.
     db_handoff_started: bool,
-    /// All of them are in, or there were none: the database may open.
+    /// All of them are in, or there were none.
     db_handoff_complete: bool,
+    /// The key its settings are encrypted with is in too, or stays out with
+    /// no database to go with: the database may open. A record from before
+    /// the key moved with the database says false, and the key is looked for
+    /// where it was.
+    key_handoff_complete: bool,
+    /// What moved in, as `/`-separated paths under the old library, each
+    /// kept as soon as it moved: only what one names, or holds, has moved.
+    adopted_paths: BTreeSet<String>,
+    /// The record was the empty one an earlier version wrote before its
+    /// first move: the move began, and how far it got is unknown. Not kept.
+    #[serde(skip)]
+    begun_unrecorded: bool,
 }
 
 impl LegacyAdoption {
-    /// The record in `base`, if an adoption is unfinished there.
-    fn read(base: &Path) -> Option<Self> {
-        let kept = fs::read(base.join(LEGACY_ADOPTION_PENDING)).ok()?;
-        Some(serde_json::from_slice(&kept).unwrap_or_default())
+    /// The record in `base`, if an adoption is unfinished there. One that
+    /// cannot be read is an error: it may stand for a database part moved.
+    fn read(base: &Path) -> Result<Option<Self>> {
+        let path = base.join(LEGACY_ADOPTION_PENDING);
+        let kept = match fs::read(&path) {
+            Ok(kept) => kept,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| format!("Cannot read {}", path.display()));
+            }
+        };
+        if kept.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Some(Self {
+                begun_unrecorded: true,
+                ..Self::default()
+            }));
+        }
+        serde_json::from_slice(&kept).map(Some).with_context(|| {
+            format!(
+                "The record of taking in the old library, {}, cannot be read; the library is \
+                 not opened while its database may be part moved",
+                path.display()
+            )
+        })
     }
 
     /// Keep the record in `base`, replacing the last one whole: a crash
     /// while writing it never leaves a record of less than happened.
     fn save(&self, base: &Path) -> Result<()> {
-        let staged = base.join(format!("{LEGACY_ADOPTION_PENDING}.tmp"));
-        fs::write(&staged, serde_json::to_vec(self)?)?;
-        fs::rename(&staged, base.join(LEGACY_ADOPTION_PENDING))?;
-        Ok(())
+        write_whole(&base.join(LEGACY_ADOPTION_PENDING), &serde_json::to_vec(self)?)
     }
+
+    /// Where the old library is: where the record says, else `default`.
+    fn source(&self, default: &Path) -> PathBuf {
+        match self.legacy_root.as_str() {
+            "" => default.to_path_buf(),
+            kept => PathBuf::from(kept),
+        }
+    }
+
+    /// Whether the database, with its key, may be split between the old
+    /// library and this one: the library cannot open without the rest.
+    fn database_may_be_split(&self) -> bool {
+        let moving = self.db_handoff_started || self.db_handoff_complete;
+        self.begun_unrecorded
+            || (moving && !(self.db_handoff_complete && self.key_handoff_complete))
+    }
+}
+
+/// Replace `path` with `bytes` whole, through a file beside it.
+fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".tmp");
+    let staged = PathBuf::from(staged);
+    fs::write(&staged, bytes)?;
+    fs::rename(&staged, path)?;
+    Ok(())
+}
+
+/// The old library's path and what of it moved in, as
+/// [`LEGACY_REPOINT_FROM`] keeps them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct LegacyRepointRecord {
+    legacy_root: String,
+    adopted_paths: BTreeSet<String>,
+}
+
+/// Keep the old library's path, and what of it moved in, for the repoint.
+fn save_legacy_repoint_from(base: &Path, from: &Path, adoption: &LegacyAdoption) -> Result<()> {
+    let record = LegacyRepointRecord {
+        legacy_root: from.to_string_lossy().into_owned(),
+        adopted_paths: adoption.adopted_paths.clone(),
+    };
+    write_whole(&base.join(LEGACY_REPOINT_FROM), &serde_json::to_vec(&record)?)
 }
 
 /// The library's database and the files SQLite keeps beside it.
@@ -202,44 +282,66 @@ fn is_plain_dir_at(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| is_plain_dir(&meta))
 }
 
-/// Take in the old library at `from`, into `into`, or finish taking it in.
-/// Its database moves first and as one; until all of it is in, the library
-/// is not opened (an error). A library that already has a database of its
-/// own keeps it, and the old database keeps its skills with it: nothing more
-/// moves until the owner settles which is whose. An old library, or a
-/// library, that is a link or a junction is left as it is.
-fn adopt_legacy_library(from: &Path, into: &Path) -> Result<()> {
-    let not_a_folder = |path: &Path| is_taken(path) && !is_plain_dir_at(path);
-    if not_a_folder(from) || not_a_folder(into) {
+/// Take in the old library, where an unfinished adoption's record says it
+/// is or else at `default_from`, into `into`; or finish taking it in. Its
+/// database and key move first and as one; until all of them are in, the
+/// library is not opened (an error), and neither is it while they may be
+/// split and the old library is away. A library that already has a
+/// database of its own keeps it, and the old database keeps its skills
+/// with it: nothing more moves until the owner settles which is whose. An
+/// old library, or a library, that is a link or a junction is left as it
+/// is, unless its database began to move.
+fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
+    if is_taken(into) && !is_plain_dir_at(into) {
         record_startup_error(format!(
-            "central repo: the old library {} was not taken in, because it or {} is not a \
-             folder of its own (a link or a junction, say)",
-            from.display(),
+            "central repo: the old library was not taken in, because {} is not a folder of \
+             its own (a link or a junction, say)",
             into.display()
         ));
         return Ok(());
     }
     fs::create_dir_all(into)?;
     let _lock = lock_legacy_adoption(into)?;
-    let mut adoption = match LegacyAdoption::read(into) {
+    let mut adoption = match LegacyAdoption::read(into)? {
         Some(adoption) => adoption,
         // Another process took it all in while this one waited.
         None if into.join("skills").exists() => return Ok(()),
-        None => LegacyAdoption {
-            legacy_root: from.to_string_lossy().into_owned(),
-            ..LegacyAdoption::default()
-        },
+        None => LegacyAdoption::default(),
     };
-    log::info!("Migrating from old path {:?}", from);
-    adoption.save(into)?;
-    if !adopt_legacy_database(from, into, &mut adoption)? {
+    let from = adoption.source(default_from);
+    if !is_taken(&from) {
+        anyhow::ensure!(
+            !adoption.database_may_be_split(),
+            "The old library {} is not there, and its database may still be part in it; \
+             put it back, so the rest of the database moves in, and try again",
+            from.display()
+        );
         return Ok(());
     }
-    fs::write(
-        into.join(LEGACY_REPOINT_FROM),
-        from.to_string_lossy().as_bytes(),
-    )?;
-    if adopt_legacy_entries(from, into, true) {
+    if !is_plain_dir_at(&from) {
+        anyhow::ensure!(
+            !adoption.database_may_be_split(),
+            "The old library {} is no longer a folder of its own (a link or a junction, \
+             say), and its database may still be part in it; put the folder back and try again",
+            from.display()
+        );
+        record_startup_error(format!(
+            "central repo: the old library {} was not taken in, because it is not a folder of \
+             its own (a link or a junction, say)",
+            from.display()
+        ));
+        return Ok(());
+    }
+    log::info!("Migrating from old path {:?}", from);
+    adoption.legacy_root = from.to_string_lossy().into_owned();
+    adoption.save(into)?;
+    if !adopt_legacy_database(&from, into, &mut adoption)? {
+        return Ok(());
+    }
+    save_legacy_repoint_from(into, &from, &adoption)?;
+    let all_moved = adopt_legacy_entries(&from, into, "", into, &mut adoption)?;
+    save_legacy_repoint_from(into, &from, &adoption)?;
+    if all_moved {
         let _ = fs::remove_file(into.join(LEGACY_ADOPTION_PENDING));
     }
     Ok(())
@@ -259,69 +361,132 @@ fn lock_legacy_adoption(base: &Path) -> Result<fs::File> {
     Ok(file)
 }
 
-/// Moves the old library's database in as one, and says whether it is in
-/// (or there was none). A database already in the library when the move
-/// would begin is never replaced: both stay, and so do the old library's
-/// skills, with the database that records them. Once begun, the move only
-/// goes forward, a file at a time, from wherever an earlier start stopped;
-/// a file that cannot move yet (another program holding it open) refuses
-/// the opening, which would otherwise open the database without it.
+/// Where the old database's files are before any of them moves.
+enum OldDatabase {
+    /// None in the old library.
+    Absent,
+    /// Its database file is there, and the library has one of its own: two
+    /// databases, each with its own skills.
+    BesideAnother,
+    /// In the old library, or partly: an earlier start moved the database
+    /// file and left the files SQLite keeps beside it. Those alone are never
+    /// a database of their own.
+    ToMove,
+    /// A WAL with no database file on either side, which no database can
+    /// open safely.
+    WalAlone,
+}
+
+fn old_database(from: &Path, into: &Path) -> OldDatabase {
+    let [database, wal, _] = database_files();
+    if !database_files().iter().any(|name| is_taken(&from.join(name))) {
+        return OldDatabase::Absent;
+    }
+    match (is_taken(&from.join(&database)), is_taken(&into.join(&database))) {
+        (true, true) => OldDatabase::BesideAnother,
+        (false, false) if is_taken(&from.join(&wal)) => OldDatabase::WalAlone,
+        _ => OldDatabase::ToMove,
+    }
+}
+
+/// Moves the old library's database in as one, with the key its settings
+/// are encrypted with, and says whether they are in (or there was no
+/// database). A database already in the library when the move would begin
+/// is never replaced: both stay, and so do the old library's skills, with
+/// the database that records them. Once begun, the move only goes forward,
+/// a file at a time, from wherever an earlier start stopped; a file that
+/// cannot move yet (another program holding it open), or that would land on
+/// one already there, refuses the opening, which would otherwise open the
+/// database without it, or make a new key in place of its own.
 fn adopt_legacy_database(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> Result<bool> {
-    if adoption.db_handoff_complete {
-        return Ok(true);
+    if !adoption.db_handoff_started && !adoption.db_handoff_complete {
+        match old_database(from, into) {
+            OldDatabase::Absent => {
+                // The key encrypts nothing here: it stays where it is.
+                adoption.db_handoff_complete = true;
+                adoption.key_handoff_complete = true;
+                adoption.save(into)?;
+                return Ok(true);
+            }
+            OldDatabase::BesideAnother => {
+                record_startup_error(format!(
+                    "central repo: the old library {} was not taken in, because {} is already \
+                     there; both databases are kept, each with its own skills",
+                    from.display(),
+                    into.join(DB_FILE_NAME).display()
+                ));
+                return Ok(false);
+            }
+            OldDatabase::ToMove => {
+                // Nothing moves while any of it would land on a file here.
+                let files = database_files();
+                let names = files.iter().map(String::as_str).chain([SECRET_KEY_FILE_NAME]);
+                for name in names {
+                    ensure_room_for(from, into, name)?;
+                }
+                adoption.db_handoff_started = true;
+                adoption.save(into)?;
+            }
+            OldDatabase::WalAlone => anyhow::bail!(
+                "The old library {} holds its database's WAL but not the database itself; \
+                 put the database back beside it and try again",
+                from.display()
+            ),
+        }
     }
-    let files = database_files();
-    let present_in = |dir: &Path| files.iter().find(|name| is_taken(&dir.join(name)));
-    if !adoption.db_handoff_started {
-        if present_in(from).is_none() {
-            adoption.db_handoff_complete = true;
-            adoption.save(into)?;
-            return Ok(true);
+    if !adoption.db_handoff_complete {
+        let files = database_files();
+        for name in &files {
+            move_in_whole(from, into, name)?;
         }
-        if let Some(taken) = present_in(into) {
-            record_startup_error(format!(
-                "central repo: the old library {} was not taken in, because {} is already \
-                 there; both databases are kept, each with its own skills",
-                from.display(),
-                into.join(taken).display()
-            ));
-            return Ok(false);
-        }
-        adoption.db_handoff_started = true;
-        adoption.save(into)?;
-    }
-    for name in &files {
-        let (source, dest) = (from.join(name), into.join(name));
-        if !is_taken(&source) {
-            continue;
-        }
-        if is_taken(&dest) {
+        if let Some(left) = files.iter().find(|name| is_taken(&from.join(name))) {
             anyhow::bail!(
-                "The old library's database file {} is still to move into the library, \
-                 where {} is already; move one of them aside and try again",
-                source.display(),
-                dest.display()
+                "The old library's database file {} did not move into {}",
+                from.join(left).display(),
+                into.display()
             );
         }
-        fs::rename(&source, &dest).with_context(|| {
-            format!(
-                "Cannot move the old library's database file {} into {}; close any program \
-                 using it and try again",
-                source.display(),
-                into.display()
-            )
-        })?;
+        adoption.db_handoff_complete = true;
+        adoption.save(into)?;
     }
-    if let Some(left) = present_in(from) {
-        anyhow::bail!(
-            "The old library's database file {} did not move into {}",
-            from.join(left).display(),
-            into.display()
-        );
+    if !adoption.key_handoff_complete {
+        move_in_whole(from, into, SECRET_KEY_FILE_NAME)?;
+        adoption.key_handoff_complete = true;
+        adoption.save(into)?;
     }
-    adoption.db_handoff_complete = true;
-    adoption.save(into)?;
     Ok(true)
+}
+
+/// An error when `from`'s `name` is still to move into `into`, where
+/// something is already.
+fn ensure_room_for(from: &Path, into: &Path, name: &str) -> Result<()> {
+    let (source, dest) = (from.join(name), into.join(name));
+    anyhow::ensure!(
+        !is_taken(&source) || !is_taken(&dest),
+        "The old library's {} is still to move into the library, where {} is already; \
+         move one of them aside and try again",
+        source.display(),
+        dest.display()
+    );
+    Ok(())
+}
+
+/// Move `from`'s `name` into `into`, if it is there, never over anything:
+/// an error when it cannot move, or something is already where it would go.
+fn move_in_whole(from: &Path, into: &Path, name: &str) -> Result<()> {
+    ensure_room_for(from, into, name)?;
+    let (source, dest) = (from.join(name), into.join(name));
+    if !is_taken(&source) {
+        return Ok(());
+    }
+    fs::rename(&source, &dest).with_context(|| {
+        format!(
+            "Cannot move the old library's {} into {}; close any program using it and try \
+             again",
+            source.display(),
+            into.display()
+        )
+    })
 }
 
 /// A folder itself, not a link, junction or other reparse point standing in
@@ -339,35 +504,53 @@ fn is_plain_dir(meta: &fs::Metadata) -> bool {
 }
 
 /// Moves what `from` holds into `into`, never over anything already there,
-/// and says whether all of it is in. At the library root, a folder on both
-/// sides (neither of them a link) is merged one level down, so each skill
-/// folder moves whole, and the database's file names are passed over: the
-/// database is [`adopt_legacy_database`]'s. Anything else already there
-/// keeps both and leaves the adoption unfinished.
-fn adopt_legacy_entries(from: &Path, into: &Path, at_library_root: bool) -> bool {
+/// and says whether all of it is in. `rel` is where `from` is in the old
+/// library, empty at its root. At the root, a folder on both sides (neither
+/// of them a link) is merged one level down, so each skill folder moves
+/// whole, and the database's files and key are passed over: they are
+/// [`adopt_legacy_database`]'s. Anything else already there keeps both and
+/// leaves the adoption unfinished. Each path that moves is kept in
+/// `adoption`, saved in `library` before the next one moves.
+fn adopt_legacy_entries(
+    from: &Path,
+    into: &Path,
+    rel: &str,
+    library: &Path,
+    adoption: &mut LegacyAdoption,
+) -> Result<bool> {
     let Ok(entries) = fs::read_dir(from) else {
-        return false;
+        return Ok(false);
     };
-    let database = database_files();
+    let at_library_root = rel.is_empty();
+    let reserved = database_files();
     let mut all_moved = true;
     for entry in entries {
         let Ok(entry) = entry else {
             all_moved = false;
             continue;
         };
-        if at_library_root
-            && database
-                .iter()
-                .any(|name| entry.file_name() == name.as_str())
-        {
+        let name = entry.file_name();
+        let is_reserved = name == SECRET_KEY_FILE_NAME
+            || reserved.iter().any(|reserved| name == reserved.as_str());
+        if at_library_root && is_reserved {
             continue;
         }
-        let (path, dest) = (entry.path(), into.join(entry.file_name()));
+        let entry_rel = match rel {
+            "" => name.to_string_lossy().into_owned(),
+            _ => format!("{rel}/{}", name.to_string_lossy()),
+        };
+        let (path, dest) = (entry.path(), into.join(&name));
         let dest_meta = match fs::symlink_metadata(&dest) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let Err(err) = fs::rename(&path, &dest) {
-                    log::warn!("Could not move {path:?} out of the old library: {err}");
-                    all_moved = false;
+                match fs::rename(&path, &dest) {
+                    Ok(()) => {
+                        adoption.adopted_paths.insert(entry_rel);
+                        adoption.save(library)?;
+                    }
+                    Err(err) => {
+                        log::warn!("Could not move {path:?} out of the old library: {err}");
+                        all_moved = false;
+                    }
                 }
                 continue;
             }
@@ -379,22 +562,60 @@ fn adopt_legacy_entries(from: &Path, into: &Path, at_library_root: bool) -> bool
         };
         let both_folders = at_library_root && is_plain_dir(&dest_meta) && is_plain_dir_at(&path);
         if both_folders {
-            all_moved &= adopt_legacy_entries(&path, &dest, false);
+            all_moved &= adopt_legacy_entries(&path, &dest, &entry_rel, library, adoption)?;
         } else {
             log::warn!("{path:?} stays in the old library: {dest:?} is already there");
             all_moved = false;
         }
     }
-    all_moved
+    Ok(all_moved)
+}
+
+/// What names the old library and is still to be rewritten: its path, this
+/// library's, and what of the old one moved in.
+pub(crate) struct LegacyRepoint {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    adopted_paths: BTreeSet<String>,
+}
+
+impl LegacyRepoint {
+    /// Whether `rel`, a path under the old library, moved in: itself, or in
+    /// a folder that moved whole. Only that is proof it is what is now at
+    /// the same path here; anything else there may be another's.
+    pub(crate) fn moved_in(&self, rel: &Path) -> bool {
+        let parts: Vec<String> = rel
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        self.adopted_paths.iter().any(|adopted| {
+            let adopted: Vec<&str> = adopted.split('/').collect();
+            parts.len() >= adopted.len() && parts.iter().zip(&adopted).all(|(a, b)| a == b)
+        })
+    }
 }
 
 /// The old library whose paths still need rewriting to this one, while
-/// [`LEGACY_REPOINT_FROM`] holds it. Call [`clear_legacy_repoint_from`] once
-/// that is done, so a crash in between retries at the next start.
-pub(crate) fn take_legacy_repoint_from() -> Option<(PathBuf, PathBuf)> {
+/// [`LEGACY_REPOINT_FROM`] holds it, with what of it moved in so far. Call
+/// [`clear_legacy_repoint_from`] once that is done, so a crash in between
+/// retries at the next start. A record an earlier version kept as a bare
+/// path says nothing moved in.
+pub(crate) fn take_legacy_repoint_from() -> Option<LegacyRepoint> {
     let base = base_dir();
-    let from = fs::read_to_string(base.join(LEGACY_REPOINT_FROM)).ok()?;
-    Some((PathBuf::from(from), base))
+    let kept = fs::read_to_string(base.join(LEGACY_REPOINT_FROM)).ok()?;
+    let mut record =
+        serde_json::from_str::<LegacyRepointRecord>(&kept).unwrap_or_else(|_| LegacyRepointRecord {
+            legacy_root: kept.clone(),
+            ..LegacyRepointRecord::default()
+        });
+    if let Ok(Some(adoption)) = LegacyAdoption::read(&base) {
+        record.adopted_paths.extend(adoption.adopted_paths);
+    }
+    Some(LegacyRepoint {
+        from: PathBuf::from(record.legacy_root),
+        to: base,
+        adopted_paths: record.adopted_paths,
+    })
 }
 
 /// Forget the old library once its paths are rewritten, unless some of it
@@ -408,6 +629,28 @@ pub(crate) fn clear_legacy_repoint_from() -> Result<()> {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
     }
+}
+
+/// The old library, while taking it in, or rewriting what names it, is
+/// unfinished: until then, nothing may decide from the skills folder alone
+/// which skill a folder there is (sm-2eo.7).
+pub(crate) fn legacy_adoption_unfinished() -> bool {
+    let base = base_dir();
+    is_taken(&base.join(LEGACY_ADOPTION_PENDING)) || is_taken(&base.join(LEGACY_REPOINT_FROM))
+}
+
+/// Where the old library is, or was: as an unfinished adoption keeps it,
+/// else where this library would take it from. `None` for a library that
+/// takes none (a `--skills-root` checkout).
+pub(crate) fn legacy_root() -> Option<PathBuf> {
+    let base = base_dir();
+    let kept = take_legacy_repoint_from()
+        .map(|repoint| repoint.from)
+        .or_else(|| {
+            let adoption = LegacyAdoption::read(&base).ok().flatten()?;
+            Some(PathBuf::from(adoption.legacy_root)).filter(|root| !root.as_os_str().is_empty())
+        });
+    kept.or_else(|| legacy_library(&base))
 }
 
 #[cfg(test)]
@@ -1400,9 +1643,11 @@ pub fn ensure_central_repo(allow_migration: bool) -> Result<()> {
     // fails; the store's opening then rewrites the paths that name the old
     // library, each once what it names has moved in (sm-2eo.7).
     if let Some(old_path) = legacy_library(&current_base) {
-        let unfinished = !current_base.join("skills").exists()
-            || current_base.join(LEGACY_ADOPTION_PENDING).exists();
-        if old_path.exists() && unfinished {
+        let pending = is_taken(&current_base.join(LEGACY_ADOPTION_PENDING));
+        let unfinished = !current_base.join("skills").exists() || pending;
+        // A record is followed even with the old library away: its database
+        // may be part moved, and then nothing opens (sm-2eo.7 R6).
+        if (old_path.exists() && unfinished) || pending {
             adopt_legacy_library(&old_path, &current_base)?;
         }
     }

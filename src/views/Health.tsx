@@ -5,7 +5,13 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { useApp } from "../context/AppContext";
 import { getErrorMessage } from "../lib/error";
-import { checkHealth, getHealthReport, type HealthReport, type SkillState } from "../lib/healthApi";
+import {
+  checkHealth,
+  getHealthReport,
+  type HealthReport,
+  type LegacyAdoptionHealth,
+  type SkillState,
+} from "../lib/healthApi";
 import { OwnerGroupCard } from "../components/health/OwnerGroupCard";
 import { BackupCard, RemotesCard, RoundsCard } from "../components/health/HealthCards";
 import { BUTTON_CLASS, formatTime } from "../components/health/format";
@@ -140,6 +146,7 @@ function HealthPage({ report, onChanged, locked, onActing, onOpenBackup }: PageP
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
         <div className="space-y-4">
+          {report.legacy_adoption && <LegacyAdoptionNotice legacy={report.legacy_adoption} />}
           <section className="app-panel border border-border p-4">
             <h2 className="text-[14px] font-semibold text-secondary">
               {t("health.updates.title")} · {t("health.updates.skillCount", { count: updates.total })}
@@ -235,7 +242,27 @@ function Headline({ report }: { report: HealthReport }) {
           <p className="text-[13px] text-muted">{t("health.needsOwnerUnrecorded", { count: unrecorded })}</p>
         )}
         {report.backup.needs_owner && <p className="text-[13px] text-muted">{t("health.needsOwnerBackup")}</p>}
+        {report.legacy_adoption && <p className="text-[13px] text-muted">{t("health.needsOwnerLegacy")}</p>}
       </div>
+    </section>
+  );
+}
+
+/** The old library, while taking it in is unfinished (sm-2eo.7). */
+function LegacyAdoptionNotice({ legacy }: { legacy: LegacyAdoptionHealth }) {
+  const { t } = useTranslation();
+  return (
+    <section className="app-panel border border-amber-500/40 bg-amber-500/10 p-4 text-[13px]">
+      <h2 className="font-semibold text-primary break-words">
+        {t("health.legacy.title", { path: legacy.legacy_root })}
+      </h2>
+      <p className="mt-1 text-muted">{t("health.legacy.hint")}</p>
+      {legacy.skills_left.length > 0 && (
+        <p className="mt-2 text-secondary break-words">
+          {t("health.legacy.skillsLeft", { count: legacy.skills_left.length })}{" "}
+          <span className="font-medium">{legacy.skills_left.join(", ")}</span>
+        </p>
+      )}
     </section>
   );
 }

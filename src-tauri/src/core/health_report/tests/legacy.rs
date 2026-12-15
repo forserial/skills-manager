@@ -535,3 +535,262 @@ fn a_skill_folder_named_like_the_database_is_taken_in() {
     assert!(!old_library(&home).join(&named).exists());
     assert!(!library.join(".legacy-adoption-pending").exists());
 }
+
+// ── nothing opens a database still moving in, nor rewrites what has not (sm-2eo.7 R6) ──
+
+/// The library's database file holds what `database_with_a_commit_in_its_wal`
+/// copied, and its WAL is still in the old library: an adoption stopped
+/// between the two.
+fn database_split_from_its_wal(home: &LegacyHome) -> PathBuf {
+    let (db, wal) = database_with_a_commit_in_its_wal(home);
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(database_file(&library, ""), db).unwrap();
+    fs::write(database_file(&old_library(home), "-wal"), wal).unwrap();
+    library
+}
+
+/// The adoption record an earlier version left: empty, written before its
+/// first move.
+fn adoption_begun_by_an_older_version(library: &Path) {
+    fs::write(library.join(".legacy-adoption-pending"), b"").unwrap();
+}
+
+#[test]
+fn a_record_an_older_version_left_empty_finishes_the_database_before_it_opens() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    adoption_begun_by_an_older_version(&library);
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept"),
+        "the database opened without the commit in its WAL"
+    );
+    assert!(!database_file(&old_library(&home), "-wal").exists());
+}
+
+/// The old library away, the opening is refused, and nothing opens the
+/// database that moved: it opens once the old library is back.
+fn assert_refused_while_the_old_library_is_away(home: &LegacyHome, library: &Path) {
+    let old = old_library(home);
+    let away = home.tmp.path().join("away");
+    fs::rename(&old, &away).unwrap();
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the library opened while its database's WAL was away"
+    );
+    assert!(
+        !database_file(library, "-wal").exists(),
+        "the database was opened without its WAL"
+    );
+    fs::rename(&away, &old).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+}
+
+#[test]
+fn a_record_left_empty_refuses_the_opening_while_the_old_library_is_away() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    adoption_begun_by_an_older_version(&library);
+
+    assert_refused_while_the_old_library_is_away(&home, &library);
+}
+
+#[test]
+fn a_handoff_under_way_refuses_the_opening_while_the_old_library_is_away() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    adoption_stopped_in_the_database_handoff(&home);
+
+    assert_refused_while_the_old_library_is_away(&home, &library);
+}
+
+#[test]
+fn an_adoption_record_that_cannot_be_read_refuses_the_opening() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(library.join("skills")).unwrap();
+    fs::write(
+        library.join(".legacy-adoption-pending"),
+        br#"{"db_handoff_started": tr"#,
+    )
+    .unwrap();
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "a record that cannot be read was taken for an adoption not begun"
+    );
+    assert!(!database_file(&library, "").exists());
+}
+
+/// The old database's key held where it is, the opening is refused, and no
+/// key is made in its place: once it moves, the settings it encrypted read.
+#[cfg(windows)]
+#[test]
+fn a_legacy_database_keeps_the_key_its_settings_were_written_with() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    SkillStore::new(&database_file(&old, ""))
+        .unwrap()
+        .set_setting("proxy_url", "http://proxy.invalid:3128")
+        .unwrap();
+    let refused = refuse_moving(&old.join(".secret.key"));
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the library opened without its database's key"
+    );
+    assert!(
+        !home.tmp.path().join("library/.secret.key").exists(),
+        "a key was made in place of the database's own"
+    );
+    drop(refused);
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("proxy_url").unwrap().as_deref(),
+        Some("http://proxy.invalid:3128")
+    );
+    assert!(!old.join(".secret.key").exists());
+}
+
+/// The old library's sync snapshot, as its own app wrote it.
+fn legacy_sync_snapshot(home: &LegacyHome) {
+    let old = old_library(home);
+    central_repo::set_test_base_dir_override(Some(old.clone()));
+    let store = SkillStore::new(&database_file(&old, "")).unwrap();
+    crate::core::sync_metadata::write_all_from_db(&store).unwrap();
+    drop(store);
+    central_repo::set_test_base_dir_override(Some(home.tmp.path().join("library")));
+}
+
+#[test]
+fn the_startup_reindex_never_gives_an_old_skill_another_skills_folder() {
+    let home = legacy_home();
+    legacy_database(&home);
+    legacy_sync_snapshot(&home);
+    let library = home.tmp.path().join("library");
+    write(
+        &library,
+        "skills/foo/SKILL.md",
+        "---\nname: other-owner\n---\n",
+    );
+    adoption_begun_by_an_older_version(&library);
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    let foo = PathBuf::from(stored(&store, "foo").central_path);
+    let skill_md = fs::read_to_string(foo.join("SKILL.md")).unwrap();
+    assert!(skill_md.contains("name: foo"), "{foo:?}: {skill_md}");
+    assert!(home.legacy_skill().is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn the_startup_reindex_keeps_a_row_whose_folder_could_not_move_yet() {
+    let home = legacy_home();
+    legacy_database(&home);
+    legacy_sync_snapshot(&home);
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(library.join("skills")).unwrap();
+    adoption_begun_by_an_older_version(&library);
+    let old_foo = old_library(&home).join("skills/foo");
+    let refused = refuse_moving(&old_foo);
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    let foo = store
+        .get_skill_by_id("foo")
+        .unwrap()
+        .expect("the row of a skill still to move in was deleted");
+    assert_eq!(PathBuf::from(foo.central_path), old_foo);
+    drop(store);
+    drop(refused);
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo")
+    );
+}
+
+#[test]
+fn clearing_a_collision_never_gives_the_old_skill_the_other_folder() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    write(
+        &library,
+        "skills/foo/SKILL.md",
+        "---\nname: other-owner\n---\n",
+    );
+    adoption_begun_by_an_older_version(&library);
+    drop(app_state::initialize_cli_store().unwrap());
+    // The owner keeps both copies, renaming the old one.
+    let old_skills = old_library(&home).join("skills");
+    fs::rename(old_skills.join("foo"), old_skills.join("foo-retained")).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert!(library.join("skills/foo-retained/SKILL.md").is_file());
+    let foo = PathBuf::from(stored(&store, "foo").central_path);
+    assert_ne!(
+        foo,
+        library.join("skills/foo"),
+        "the old skill's row took the other skill's folder"
+    );
+    assert_eq!(foo, old_skills.join("foo"));
+    assert!(library.join(".legacy-repoint-from").exists());
+}
+
+#[test]
+fn health_tells_the_owner_of_an_old_skill_still_to_move_in() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    write(
+        &library,
+        "skills/foo/SKILL.md",
+        "---\nname: other-owner\n---\n",
+    );
+    adoption_begun_by_an_older_version(&library);
+    drop(app_state::initialize_cli_store().unwrap());
+    let old_skills = old_library(&home).join("skills");
+    fs::rename(old_skills.join("foo"), old_skills.join("foo-retained")).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert!(!library.join(".legacy-adoption-pending").exists());
+
+    let (report, json, exit_code) = health(&store, false);
+
+    let legacy = report
+        .legacy_adoption
+        .expect("an old skill still to move in was not reported");
+    assert_eq!(PathBuf::from(&legacy.legacy_root), old_library(&home));
+    assert_eq!(legacy.skills_left, vec!["foo".to_string()]);
+    assert!(report.needs_owner);
+    assert_eq!(exit_code, 3);
+    assert_eq!(json["legacy_adoption"]["skills_left"][0], "foo");
+    let plain = health_cli::render_plain(&health_report::build(&store).unwrap());
+    assert!(plain.contains("old library"), "{plain}");
+}
+
+#[test]
+fn health_says_nothing_of_an_old_library_all_taken_in() {
+    let home = legacy_home();
+    legacy_database(&home);
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    let (report, json, _) = health(&store, false);
+    assert!(report.legacy_adoption.is_none());
+    assert!(json["legacy_adoption"].is_null());
+}

@@ -212,6 +212,11 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
         .into_iter()
         .map(|skill| (skill.id.clone(), skill))
         .collect();
+    let outside: HashSet<String> = existing_by_id
+        .values()
+        .filter(|skill| is_outside_skills_root(&skill.central_path))
+        .map(|skill| skill.id.clone())
+        .collect();
 
     // Hashing reads every file of every skill, and this runs at each launch and
     // each CLI command: a library holding one 13k-file skill took 90 s on
@@ -226,6 +231,9 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
     // Per metadata record: its row, tags and content stamp, or None to drop it.
     let mut rows = Vec::new();
     for meta in skills {
+        if outside.contains(&meta.skill_id) {
+            continue;
+        }
         // sm-69q.22: a dangling link or a case-only difference is not a
         // missing folder.
         let skill_dir = match super::reindex_guard::locate_skill_dir(&skills_root, &meta.path) {
@@ -300,7 +308,7 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
 
     let transaction = super::reindex_guard::ReindexTransaction::begin(store)?;
     for existing in store.get_all_skills()? {
-        if !metadata_ids.contains(&existing.id) {
+        if !metadata_ids.contains(&existing.id) && !outside.contains(&existing.id) {
             store.delete_skill(&existing.id)?;
         }
     }
@@ -308,7 +316,7 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
     // Every surviving row gets its central_path rewritten below; park them
     // on placeholders first so path reassignments between skills (renames or
     // merge collision reshuffles) cannot trip the UNIQUE constraint mid-loop.
-    store.park_central_paths_for_reindex()?;
+    store.park_central_paths_for_reindex(&outside)?;
 
     for (skill_id, row) in rows {
         let Some((record, tags, stamp)) = row else {
@@ -411,6 +419,9 @@ fn metadata_has_complete_scenario_snapshot() -> bool {
 fn write_skill_records_from_db(store: &SkillStore) -> Result<()> {
     let mut tags = store.get_tags_map()?;
     for skill in store.get_all_skills()? {
+        if is_outside_skills_root(&skill.central_path) {
+            continue;
+        }
         write_skill_file(&skill, &tags.remove(&skill.id).unwrap_or_default())?;
     }
     Ok(())
@@ -714,6 +725,14 @@ fn ensure_unique_path_keys(skills: &[SkillMetaFile]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether a row's folder is outside the skills folder: one of the old
+/// library's, still to move in (sm-2eo.7). The metadata holds no record of
+/// it, and a reindex neither gives it a folder here nor deletes it, whatever
+/// a record of the same id says: only taking in the old library settles it.
+fn is_outside_skills_root(central_path: &str) -> bool {
+    !Path::new(central_path).starts_with(central_repo::skills_dir())
 }
 
 fn relative_skill_path(central_path: &str) -> Result<String> {

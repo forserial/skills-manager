@@ -74,6 +74,7 @@ const healthy: HealthReport = {
     last_round: { finished_at: "2026-12-14T08:00:00Z", counts: ROUND_COUNTS },
     next_due_at: "2026-12-14T14:00:00Z", repositories_backing_off: 0,
   },
+  legacy_adoption: null,
 };
 
 const unreachable: OwnerGroup = {
@@ -280,6 +281,24 @@ it("dates a failure by its last check and a hold by when it began", async () => 
   const holding = group("held_overwrites:team").textContent!;
   expect(holding).toContain("health.updates.heldSince(");
   expect(node.textContent).not.toContain("health.updates.since(");
+});
+
+it("tells the owner the old library is still being taken in, and which skills are still in it", async () => {
+  await render({
+    ...healthy,
+    needs_owner: true,
+    legacy_adoption: { legacy_root: "C:\\Users\\me\\.agent-skills", skills_left: ["foo", "bar"] },
+  });
+  const text = node.textContent!;
+  expect(text).toContain("health.needsOwnerLegacy");
+  expect(text).toContain("health.legacy.title(C:\\Users\\me\\.agent-skills)");
+  expect(text).toContain("health.legacy.skillsLeft(2)");
+  expect(text).toContain("foo, bar");
+});
+
+it("says nothing of the old library once it is all in", async () => {
+  await render(healthy);
+  expect(node.textContent).not.toContain("health.legacy.");
 });
 
 it("shows where a pinned skill could switch to, and the checks that could not be recorded", async () => {

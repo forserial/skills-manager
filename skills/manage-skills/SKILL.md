@@ -792,8 +792,9 @@ A project must be registered before any project command touches it. `<project>` 
 
 `health` gives one report on whether anything needs the owner. It covers
 skills that are held or stuck in a source state, the backup, the last
-successful contact with each remote, and the automatic update rounds. The
-app's Health page shows the same report.
+successful contact with each remote, the automatic update rounds, and an old
+`~/.agent-skills` library still being taken in. The app's Health page shows
+the same report.
 
 ```bash
 "$SM" --json health                 # what is on record; contacts no remote
@@ -826,7 +827,7 @@ app's Health page shows the same report.
 | `0` | Nothing needs the owner. |
 | `1` | The report could not be made, for example because the library database could not be opened. |
 | `2` | The CLI rejected an argument or flag. |
-| `3` | Something needs the owner. The whole report is already on stdout. stderr says how many groups of skills need the owner, how many checks could not be recorded, and whether the backup does. |
+| `3` | Something needs the owner. The whole report is already on stdout. stderr says how many groups of skills need the owner, how many checks could not be recorded, and whether the backup or the old library does. |
 
 With `--json`, stdout holds one object. On exit `3`, stderr also carries
 `{"ok": false, "code": "COMMAND_FAILED", "message": "Owner action required: ..."}`.
@@ -877,7 +878,8 @@ out.
     "enabled": true, "interval_secs": 21600, "applies_updates": true, "last_run_at": "...",
     "last_round": { "finished_at": "...", "counts": { "checked": 5, "skipped_held": 1, ... } },
     "next_due_at": "...", "repositories_backing_off": 1
-  }
+  },
+  "legacy_adoption": null              // or { "legacy_root": "...", "skills_left": ["foo"] }
 }
 ```
 
@@ -952,6 +954,15 @@ out.
   set while automatic rounds back off it.
 - **Rounds.** `interval_secs` is `null` when automatic updates are off.
   `last_round.counts` are the counts the last finished round recorded.
+- **Old library.** `legacy_adoption` is set, and needs the owner, while the
+  old `~/.agent-skills` library (`legacy_root`) is still being taken in:
+  some of it could not move yet, or skills still have their folder in it
+  (`skills_left`, by name). A folder stays there while the library already
+  has one of the same name, or while another program holds a file in it.
+  Each start of the app or the CLI moves in what it can. Until all of it is
+  in, the skills are not reindexed from the sync metadata, and a skill whose
+  folder is still in the old library keeps that folder. Ask the owner how to
+  settle a name clash; never move or delete either folder for them.
 - URLs and errors in the report never carry credentials.
 
 ## Health check

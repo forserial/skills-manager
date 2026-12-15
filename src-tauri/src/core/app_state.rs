@@ -199,9 +199,18 @@ fn initialize_store_inner(
 
     super::swap_leftovers::recover_at_startup(&store); // sm-69q.23: before the reindex looks for folders
     if sync_metadata::metadata_exists() {
-        let step = Instant::now();
-        reindex_or_rebuild_metadata(&store)?;
-        timings.reindex_from_metadata_ms = Some(step.elapsed().as_millis());
+        if central_repo::legacy_adoption_unfinished() {
+            // A folder of the skills folder may be another's than a record
+            // of the same id says until the old library is all in (sm-2eo.7).
+            central_repo::record_startup_error(
+                "sync metadata: not reindexed while the old library is still being taken in"
+                    .to_string(),
+            );
+        } else {
+            let step = Instant::now();
+            reindex_or_rebuild_metadata(&store)?;
+            timings.reindex_from_metadata_ms = Some(step.elapsed().as_millis());
+        }
     }
 
     let step = Instant::now();
@@ -326,32 +335,46 @@ impl StartupTimings {
 /// fatal; the marker stays until nothing failed and all of the old library
 /// is in.
 fn repoint_after_legacy_adoption(store: &SkillStore) {
-    let Some((from, to)) = central_repo::take_legacy_repoint_from() else {
+    let Some(repoint) = central_repo::take_legacy_repoint_from() else {
         return;
     };
-    let repointed =
-        repoint_paths(store, &from, &to, Rebase::WhatMoved).and_then(|failures| match failures {
+    let rebase = Rebase::WhatMoved(&repoint);
+    let repointed = repoint_paths(store, &repoint.from, &repoint.to, rebase).and_then(
+        |failures| match failures {
             0 => central_repo::clear_legacy_repoint_from(),
             _ => Ok(()),
-        });
+        },
+    );
     if let Err(err) = repointed {
         central_repo::record_startup_error(format!(
             "central repo: repointing what names the old library {} failed ({err:#})",
-            from.display()
+            repoint.from.display()
         ));
     }
 }
 
 /// Which paths under the old location a repoint rewrites.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rebase {
+#[derive(Clone, Copy)]
+enum Rebase<'a> {
     /// The whole library moved: every one.
     Everything,
-    /// Some of the old library moved in: only those whose folder is no
-    /// longer there and is here now. One that stayed behind (another skill
-    /// already where it would go) waits, and counts as a failure until it
-    /// moves in.
-    WhatMoved,
+    /// Some of the old library moved in: only what the adoption moved, and
+    /// only once it is here. Whatever else is at the same path here may be
+    /// another skill's (sm-2eo.7 R6). A skill folder that has not moved in
+    /// (another skill already where it would go) keeps its path, and counts
+    /// as a failure until it does.
+    WhatMoved(&'a central_repo::LegacyRepoint),
+}
+
+impl Rebase<'_> {
+    /// Whether `rel`, a path under the old location, is what is at the same
+    /// path under the new one.
+    fn has_moved(&self, rel: &Path, moved: &Path) -> bool {
+        match self {
+            Rebase::Everything => true,
+            Rebase::WhatMoved(repoint) => repoint.moved_in(rel) && central_repo::is_taken(moved),
+        }
+    }
 }
 
 /// After the library moved, point what still names the old location at the new
@@ -371,7 +394,7 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
 
 /// [`repoint_after_move`], rewriting what `rebase` says. Rows that could not
 /// be read, and paths still waiting to move in, count as failures too.
-fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase) -> Result<usize> {
+fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase<'_>) -> Result<usize> {
     let mut failures = rebase_recorded_paths(store, from, to, rebase)?;
 
     // A link that became a copy last time, whose rows could not be updated,
@@ -487,10 +510,13 @@ fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase) -> 
             let Ok(rel) = pointee.strip_prefix(from) else {
                 return Ok(LinkMove::Elsewhere);
             };
-            if rebase == Rebase::WhatMoved && central_repo::is_taken(&pointee) {
-                return Ok(LinkMove::Waiting);
-            }
             let moved = to.join(rel);
+            if !rebase.has_moved(rel, &moved) {
+                return Ok(match central_repo::is_taken(&pointee) {
+                    true => LinkMove::Waiting,
+                    false => LinkMove::Elsewhere,
+                });
+            }
             Ok(match moved.try_exists()? {
                 true => LinkMove::To(moved),
                 false => LinkMove::Elsewhere,
@@ -557,7 +583,7 @@ fn rebase_recorded_paths(
     store: &SkillStore,
     from: &Path,
     to: &Path,
-    rebase: Rebase,
+    rebase: Rebase<'_>,
 ) -> Result<usize> {
     let (skills, mut unfinished) = match store.get_all_skills_strict() {
         Ok(skills) => (skills, 0),
@@ -572,22 +598,24 @@ fn rebase_recorded_paths(
     };
     for mut skill in skills {
         let mut changed = false;
-        let paths = std::iter::once(&mut skill.central_path)
-            .chain(skill.source_ref.iter_mut())
-            .chain(skill.source_ref_resolved.iter_mut());
-        for path in paths {
+        let source_refs = skill
+            .source_ref
+            .iter_mut()
+            .chain(skill.source_ref_resolved.iter_mut())
+            .map(|path| (path, false));
+        let paths = std::iter::once((&mut skill.central_path, true)).chain(source_refs);
+        for (path, is_skill_folder) in paths {
             let Ok(rel) = Path::new(path.as_str()).strip_prefix(from) else {
                 continue;
             };
             let moved = to.join(rel);
-            if rebase == Rebase::WhatMoved {
-                if central_repo::is_taken(Path::new(path.as_str())) {
+            if !rebase.has_moved(rel, &moved) {
+                // A skill's own folder waits to move in; a source it was
+                // taken from waits only while it is still there.
+                if is_skill_folder || central_repo::is_taken(Path::new(path.as_str())) {
                     unfinished += 1;
-                    continue;
                 }
-                if !central_repo::is_taken(&moved) {
-                    continue;
-                }
+                continue;
             }
             *path = moved.to_string_lossy().to_string();
             changed = true;

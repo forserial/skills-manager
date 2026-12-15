@@ -262,6 +262,13 @@
     "needsOwnerUnrecorded_one": "{{count}} 次检查的结果未能记录。",
     "needsOwnerUnrecorded_other": "{{count}} 次检查的结果未能记录。",
     "needsOwnerBackup": "备份需要你处理，原因见“备份”卡片。",
+    "needsOwnerLegacy": "旧技能库仍在迁入中，下方提示说明还剩什么。",
+    "legacy": {
+      "title": "旧技能库 {{path}} 仍在迁入中",
+      "hint": "Skills Manager 每次启动时都会在没有阻碍后完成迁入：阻碍可能是技能库中已有同名文件夹，或某个文件被其他程序占用。在此之前，不会根据同步元数据重建技能文件夹的索引。",
+      "skillsLeft_one": "仍有 {{count}} 个技能在其中：",
+      "skillsLeft_other": "仍有 {{count}} 个技能在其中："
+    },
     "updates": {
       "title": "更新",
       "skillCount_one": "{{count}} 个技能",

@@ -499,17 +499,26 @@ impl SkillStore {
         Ok(())
     }
 
-    /// Park every skill's `central_path` on a unique placeholder before a
-    /// reindex rewrites them. Path reassignments between existing skills
-    /// (renames, collision reshuffles after a merge) would otherwise collide
-    /// with the UNIQUE constraint mid-loop — e.g. skill A moving onto the
-    /// path skill B is about to vacate.
-    pub fn park_central_paths_for_reindex(&self) -> Result<()> {
+    /// Park every skill's `central_path`, but those of `kept`, on a unique
+    /// placeholder before a reindex rewrites them. Path reassignments between
+    /// existing skills (renames, collision reshuffles after a merge) would
+    /// otherwise collide with the UNIQUE constraint mid-loop — e.g. skill A
+    /// moving onto the path skill B is about to vacate.
+    pub fn park_central_paths_for_reindex(
+        &self,
+        kept: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE skills SET central_path = 'sm-reindex-parked://' || id",
-            [],
-        )?;
+        let ids = conn
+            .prepare("SELECT id FROM skills")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for id in ids.iter().filter(|id| !kept.contains(*id)) {
+            conn.execute(
+                "UPDATE skills SET central_path = 'sm-reindex-parked://' || id WHERE id = ?1",
+                params![id],
+            )?;
+        }
         Ok(())
     }
 

@@ -262,6 +262,13 @@
     "needsOwnerUnrecorded_one": "{{count}} check could not be recorded.",
     "needsOwnerUnrecorded_other": "{{count}} checks could not be recorded.",
     "needsOwnerBackup": "The backup needs you; the Backup card says why.",
+    "needsOwnerLegacy": "The old library is still being taken in; the notice below says what is left.",
+    "legacy": {
+      "title": "The old library {{path}} is still being taken in",
+      "hint": "Skills Manager finishes taking it in at each start, once nothing is in the way: a folder that is already in the library, or a file another program holds open. Until then, the skills folder is not reindexed from its sync metadata.",
+      "skillsLeft_one": "{{count}} skill is still in it:",
+      "skillsLeft_other": "{{count}} skills are still in it:"
+    },
     "updates": {
       "title": "Updates",
       "skillCount_one": "{{count}} skill",
