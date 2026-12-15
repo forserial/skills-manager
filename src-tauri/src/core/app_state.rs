@@ -348,8 +348,16 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
             ));
         }
     }
-    let Some(mut repoint) = central_repo::take_legacy_repoint_from() else {
-        return;
+    let mut repoint = match central_repo::take_legacy_repoint_from() {
+        Ok(Some(repoint)) => repoint,
+        Ok(None) => return,
+        Err(err) => {
+            central_repo::record_startup_error(format!(
+                "central repo: what names the old library is not rewritten, because the record \
+                 of taking it in cannot be read as this version keeps it ({err:#})"
+            ));
+            return;
+        }
     };
     let in_old_library = |path: &str| {
         central_repo::relative_below_old(Path::new(path), &repoint.from, &repoint.to).is_some()
@@ -421,57 +429,40 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
 /// Prove which of what an old skill's row names in the old library moved
 /// in without a record of it: the skill's folder, and a local folder it was
 /// taken from. One is taken for moved in where nothing is left at its old
-/// path, no other row names the same path here, and the folder there is a
-/// skill folder that proves it is the skill's: by the content hash its row
-/// keeps, at any start (sm-2eo.7 R9), or without one by its name, while an
-/// earlier version's record leaves what moved in to be proven (sm-2eo.7 R8).
-/// A name proves it only while no other folder that no row names has that
-/// name too, or may have: one that cannot be read may. A row names a folder
-/// through whichever path leads there, and a name proves nothing where that
-/// cannot be told (sm-2eo.7 R10).
+/// path, no row names the same path here, and the folder there is a skill
+/// folder holding what the content hash its row keeps says (sm-2eo.7 R9).
+/// A name proves nothing: another folder may have it (sm-2eo.7 R14). A row
+/// names a folder through whichever path leads there (sm-2eo.7 R10).
 fn prove_what_moved(store: &SkillStore, repoint: &mut central_repo::LegacyRepoint) {
     // A row that cannot be read leaves the proof to a start that can.
     let Ok(skills) = store.get_all_skills_strict() else {
         return;
     };
     let claims = Claims::of(skills.iter().flat_map(recorded_paths).map(Path::new));
-    let skills_dir = repoint.to.join("skills");
-    let mut unclaimed: HashMap<PathBuf, UnclaimedFolders> = HashMap::new();
     let mut proven = Vec::new();
     for skill in &skills {
-        // Each path the row records in the old library, with where another
-        // folder may be its: a skill's folder in the skills folder, a source
-        // anywhere in the library.
-        let mut rels: Vec<(PathBuf, &PathBuf)> = Vec::new();
-        for (index, path) in recorded_paths(skill).enumerate() {
+        let Some(hash) = skill.content_hash.as_deref().filter(|hash| !hash.is_empty()) else {
+            continue;
+        };
+        // Each path the row records in the old library.
+        let mut rels: Vec<PathBuf> = Vec::new();
+        for path in recorded_paths(skill) {
             let rel = central_repo::relative_below_old(Path::new(path), &repoint.from, &repoint.to);
-            let Some(rel) = rel.filter(|rel| !rels.iter().any(|(seen, _)| seen == rel)) else {
-                continue;
-            };
-            rels.push((rel, if index == 0 { &skills_dir } else { &repoint.to }));
+            if let Some(rel) = rel.filter(|rel| !rels.contains(rel)) {
+                rels.push(rel);
+            }
         }
-        let own: Vec<PathBuf> = rels.iter().map(|(rel, _)| repoint.to.join(rel)).collect();
-        for ((rel, root), here) in rels.iter().zip(&own) {
-            let claim = claims.on(here);
+        for rel in &rels {
+            let here = repoint.to.join(rel);
             let may_have_moved = !repoint.moved_in(rel)
                 && !central_repo::is_taken(&repoint.from.join(rel))
-                && skill_metadata::is_valid_skill_dir(here)
-                && claim != Claim::Named;
+                && skill_metadata::is_valid_skill_dir(&here)
+                && !claims.names(&here);
             if !may_have_moved {
                 continue;
             }
-            let proves = match skill.content_hash.as_deref().filter(|hash| !hash.is_empty()) {
-                Some(hash) => content_hash::hash_directory(here).is_ok_and(|actual| actual == hash),
-                None if repoint.proves_by_name(rel) && claim == Claim::Unnamed => {
-                    let others = unclaimed
-                        .entry(root.to_path_buf())
-                        .or_insert_with(|| unclaimed_folders(root, &claims));
-                    strict_skill_name(here).is_ok_and(|name| name.as_ref() == Some(&skill.name))
-                        && !others.another_named(&skill.name, &own)
-                }
-                None => false,
-            };
-            if let (true, Ok(digest)) = (proves, central_repo::entry_digest(here)) {
+            let proves = content_hash::hash_directory(&here).is_ok_and(|actual| actual == hash);
+            if let (true, Ok(digest)) = (proves, central_repo::entry_digest(&here)) {
                 proven.push((rel.clone(), digest));
             }
         }
@@ -499,126 +490,26 @@ fn recorded_paths(skill: &SkillRecord) -> impl Iterator<Item = &str> {
 /// Where the paths the rows record lead, on disk (sm-2eo.7 R10).
 struct Claims {
     places: Vec<PathBuf>,
-    /// One of them could not be followed: it may lead anywhere.
-    unresolved: bool,
-}
-
-/// Whether a row names a folder ([`Claims::on`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Claim {
-    Named,
-    Unnamed,
-    /// Where it, or a path a row records, leads cannot be told.
-    Unknown,
 }
 
 impl Claims {
     /// Where each of `paths` leads. A relative one, as a URL is, leads to
-    /// nothing here, and neither does one that names nothing on disk.
+    /// nothing here, and neither does one that cannot be followed.
     fn of<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
-        let mut claims = Claims {
-            places: Vec::new(),
-            unresolved: false,
-        };
-        for path in paths.filter(|path| path.is_absolute()) {
-            match dunce::canonicalize(path) {
-                Ok(place) => claims.places.push(place),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => claims.unresolved = true,
-            }
-        }
-        claims
+        let places = paths
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| dunce::canonicalize(path).ok())
+            .collect();
+        Claims { places }
     }
 
     /// Whether a row names `folder`, through whichever path leads there.
-    fn on(&self, folder: &Path) -> Claim {
+    fn names(&self, folder: &Path) -> bool {
         let Ok(place) = dunce::canonicalize(folder) else {
-            return Claim::Unknown;
+            return false;
         };
-        if self.places.iter().any(|claimed| same_place(claimed, &place)) {
-            return Claim::Named;
-        }
-        match self.unresolved {
-            true => Claim::Unknown,
-            false => Claim::Unnamed,
-        }
+        self.places.iter().any(|claimed| same_place(claimed, &place))
     }
-}
-
-/// The skill folders in part of the library that no row names, by the name
-/// their SKILL.md gives ([`unclaimed_folders`]).
-#[derive(Default)]
-struct UnclaimedFolders {
-    by_name: HashMap<String, Vec<PathBuf>>,
-    /// Something in it could not be looked at: it may be any of them.
-    unreadable: bool,
-}
-
-impl UnclaimedFolders {
-    /// Whether a folder not in `own` says it is `name`, or may.
-    fn another_named(&self, name: &str, own: &[PathBuf]) -> bool {
-        let is_own = |folder: &PathBuf| own.iter().any(|it| same_place(it, folder));
-        let mut named = self.by_name.get(name).into_iter().flatten();
-        self.unreadable || named.any(|folder| !is_own(folder))
-    }
-}
-
-/// Look through `root` at any depth, never following a link and passing
-/// over `.git` and `.skills-manager`, for the skill folders no row in
-/// `claims` names, or may not (sm-2eo.7 R9, R10).
-fn unclaimed_folders(root: &Path, claims: &Claims) -> UnclaimedFolders {
-    let mut found = UnclaimedFolders::default();
-    let mut work = vec![root.to_path_buf()];
-    while let Some(folder) = work.pop() {
-        let Ok(entries) = std::fs::read_dir(&folder) else {
-            found.unreadable = true;
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                found.unreadable = true;
-                continue;
-            };
-            let Ok(meta) = entry.metadata() else {
-                found.unreadable = true;
-                continue;
-            };
-            let name = entry.file_name();
-            let passed_over = matches!(name.to_str(), Some(".git" | ".skills-manager"));
-            if passed_over || !central_repo::is_plain_dir(&meta) {
-                continue;
-            }
-            let path = entry.path();
-            work.push(path.clone());
-            if claims.on(&path) == Claim::Named {
-                continue;
-            }
-            match strict_skill_name(&path) {
-                Ok(Some(name)) => found.by_name.entry(name).or_default().push(path),
-                Ok(None) => {}
-                Err(_) => found.unreadable = true,
-            }
-        }
-    }
-    found
-}
-
-/// The name `folder`'s SKILL.md, else its skill.md, gives: `None` without
-/// either, an error when it cannot be read (sm-2eo.7 R9).
-fn strict_skill_name(folder: &Path) -> std::io::Result<Option<String>> {
-    let mut markers = Vec::new();
-    for entry in std::fs::read_dir(folder)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if (name == "SKILL.md" || name == "skill.md") && entry.file_type()?.is_file() {
-            markers.push((name != "SKILL.md", entry.path()));
-        }
-    }
-    let Some((_, marker)) = markers.into_iter().min() else {
-        return Ok(None);
-    };
-    let content = std::fs::read_to_string(marker)?;
-    Ok(skill_metadata::parse_frontmatter(&content).name)
 }
 
 /// Whether `a` and `b` name the same place, as this platform compares names:

@@ -15,8 +15,11 @@
 //! (sm-2eo.7 R11). The edits of the skills go once a reindex has read the
 //! skill records, those of the presets once one has read the preset records,
 //! and the file with the last of them, before the reindex markers go.
+//!
+//! Only this version's file is read: one another version kept, or one that
+//! cannot be read, is an error, and stays as it is (sm-2eo.7 R14).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
@@ -32,11 +35,16 @@ pub(crate) fn path() -> PathBuf {
     central_repo::base_dir().join(FILE)
 }
 
+/// The version of the file this version keeps, and the only one it reads.
+const SCHEMA_VERSION: u32 = 1;
+
 /// The edits kept, by what each changes. An edit of a field replaces the
 /// one kept before it.
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct DeferredEdits {
+    /// [`SCHEMA_VERSION`].
+    schema_version: u32,
     /// A skill's source the owner chose, by skill id.
     pub skill_sources: BTreeMap<String, SourceMeta>,
     /// A skill's source an update moved on, by skill id.
@@ -46,11 +54,12 @@ pub(super) struct DeferredEdits {
     pub tag_edits: Vec<KeptTagEdit>,
     /// The number of the last tag edit kept; the first is 1.
     pub last_tag_seq: u64,
-    /// The skill records whose tags hold the tag edits up to a number, as
-    /// they were written: by the file's path below the metadata folder,
-    /// lowercase. None of those is laid over such a record again while it
-    /// holds the tags written (sm-2eo.7 R12, R13).
-    pub tag_watermarks: BTreeMap<String, TagWatermark>,
+    /// What each skill's record holds of the tag edits, by skill id, in
+    /// whatever file it is kept: each time one was written, the number of
+    /// the last edit kept then, with the tags written. None of those is laid
+    /// over a record of the skill again while it holds those tags (sm-2eo.7
+    /// R12, R13); a write that failed leaves the one before it held (R14).
+    pub tag_watermarks: BTreeMap<String, Vec<TagCheckpoint>>,
     /// The skills deleted.
     pub deleted_skills: BTreeSet<String>,
     /// A preset made, or its name, description or icon changed, by id.
@@ -69,26 +78,12 @@ pub(super) struct DeferredEdits {
     /// The agent toggles changed of a preset's member: by preset id, then
     /// skill id, then agent.
     pub membership_toggles: BTreeMap<String, BTreeMap<String, BTreeMap<String, bool>>>,
-    /// Each preset's members, by skill id, as an earlier version kept them
-    /// whole: no other member's record is the preset's, as no other was
-    /// when it kept them (sm-2eo.7 R13).
-    pub legacy_whole_members: BTreeMap<String, BTreeSet<String>>,
-    /// Each skill's tags, whole, as an earlier version kept them, read only
-    /// (sm-2eo.7 R10).
-    #[serde(skip_serializing)]
-    skill_tags: BTreeMap<String, Vec<String>>,
-    /// Each preset's members, whole, as an earlier version kept them, read
-    /// only (sm-2eo.7 R10).
-    #[serde(skip_serializing)]
-    preset_members: BTreeMap<String, Vec<ScenarioSkillMetaFile>>,
 }
 
 /// A tag edit, with its number: those after the one a record holds are
-/// laid over it ([`DeferredEdits::tag_watermarks`]). An earlier version's
-/// has none, and is numbered as it is read.
+/// laid over it ([`DeferredEdits::tag_watermarks`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct KeptTagEdit {
-    #[serde(default)]
     pub seq: u64,
     #[serde(flatten)]
     pub edit: TagEdit,
@@ -97,12 +92,11 @@ pub(super) struct KeptTagEdit {
 /// The tag edits a skill record holds: those up to `seq`, while its tags
 /// are `applied_tags`, as written with them. Any other change of the record,
 /// another device's of its source included, leaves them held (sm-2eo.7 R13).
-/// One kept without the tags written holds none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct TagWatermark {
+#[serde(deny_unknown_fields)]
+pub(super) struct TagCheckpoint {
     pub seq: u64,
-    #[serde(default)]
-    pub applied_tags: Option<Vec<String>>,
+    pub applied_tags: Vec<String>,
 }
 
 /// Updates that moved a skill's source on, each from where the one before
@@ -112,27 +106,10 @@ pub(super) struct TagWatermark {
 /// Each is kept, so a record still naming the first, or one an earlier
 /// update was laid over, moves on to `to` alike (R12).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "KeptFetchedUpdate")]
+#[serde(deny_unknown_fields)]
 pub(super) struct FetchedUpdate {
     pub accepted_from: Vec<SourceMeta>,
     pub to: SourceMeta,
-}
-
-/// A [`FetchedUpdate`] as kept, by this version or as an earlier one kept
-/// it: one source it moved on from.
-#[derive(Deserialize)]
-struct KeptFetchedUpdate {
-    #[serde(default)]
-    accepted_from: Vec<SourceMeta>,
-    from: Option<SourceMeta>,
-    to: SourceMeta,
-}
-
-impl From<KeptFetchedUpdate> for FetchedUpdate {
-    fn from(kept: KeptFetchedUpdate) -> Self {
-        let accepted_from = kept.from.into_iter().chain(kept.accepted_from);
-        Self { accepted_from: each_once(accepted_from), to: kept.to }
-    }
 }
 
 /// `sources`, in order, each once.
@@ -181,50 +158,28 @@ impl TagEdit {
 }
 
 impl DeferredEdits {
-    /// The edits kept, none when there are none, an earlier version's taken
-    /// in. Edits that cannot be read are an error, never taken for none.
+    /// The edits kept, none when there are none. Edits that cannot be read,
+    /// or that another version kept, an earlier one's included, are an
+    /// error, never taken for none nor for what they may mean: the file
+    /// stays as it is (sm-2eo.7 R14).
     pub(super) fn read() -> Result<Self> {
-        let mut edits: Self = super::read_record(&path())?.unwrap_or_default();
-        edits.take_in_earlier_versions_edits();
+        let path = path();
+        let unreadable = || {
+            format!(
+                "the edits kept while the reindex was put off, {}, cannot be read as this \
+                 version keeps them; they are left as they are",
+                path.display()
+            )
+        };
+        let Some(edits) = super::read_record::<Self>(&path).with_context(unreadable)? else {
+            return Ok(Self::default());
+        };
+        anyhow::ensure!(
+            edits.schema_version == SCHEMA_VERSION,
+            "{}: it was kept by another version of Skills Manager",
+            unreadable()
+        );
         Ok(edits)
-    }
-
-    /// Keep what an earlier version kept as this version keeps it: each
-    /// skill's whole tags as setting them, ahead of the tag edits kept
-    /// since, all numbered in that order, and each preset's whole members
-    /// as added, unless an edit of the member kept since says otherwise
-    /// (sm-2eo.7 R12), and as all its members: one it took out is no longer
-    /// in the list, and goes too (R13).
-    fn take_in_earlier_versions_edits(&mut self) {
-        let whole_tags = std::mem::take(&mut self.skill_tags);
-        let unnumbered = self.tag_edits.iter().any(|kept| kept.seq == 0);
-        if !whole_tags.is_empty() || unnumbered {
-            let whole = whole_tags.into_iter();
-            let set = whole.map(|(skill_id, tags)| TagEdit::Set { skill_id, tags });
-            let since = std::mem::take(&mut self.tag_edits).into_iter().map(|kept| kept.edit);
-            self.tag_watermarks.clear();
-            self.last_tag_seq = 0;
-            for edit in set.chain(since) {
-                self.push_tag_edit(edit);
-            }
-        }
-        for (preset, members) in std::mem::take(&mut self.preset_members) {
-            if self.deleted_presets.contains(&preset) {
-                continue;
-            }
-            let whole = members.iter().map(|member| member.skill_id.clone()).collect();
-            self.legacy_whole_members.insert(preset.clone(), whole);
-            for member in members {
-                let skill = member.skill_id.clone();
-                let removed = self.members_removed.get(&preset);
-                let added = self.members_added.get(&preset);
-                let edited_since = removed.is_some_and(|removed| removed.contains(&skill))
-                    || added.is_some_and(|added| added.contains_key(&skill));
-                if !edited_since {
-                    self.members_added.entry(preset.clone()).or_default().insert(skill, member);
-                }
-            }
-        }
     }
 
     /// Whether any edit is kept: the file is there.
@@ -236,27 +191,36 @@ impl DeferredEdits {
     pub(super) fn keep(note: impl FnOnce(&mut Self)) -> Result<Self> {
         let mut edits = Self::read()?;
         note(&mut edits);
-        super::atomic_write_json(&path(), &edits)?;
+        edits.save()?;
         Ok(edits)
     }
 
-    /// Settle the edits a reindex has read: those of the skills, but the
-    /// source chosen of each skill of `awaiting_records`, kept for its
-    /// record, which it did not read (sm-2eo.7 R13), and those of the
-    /// presets when it read `presets_read`, their records and their
-    /// members': but the agent toggles of a member of a preset read whose
-    /// record it did not read, which may still be on its way (R13). The
-    /// file goes with the last of them. An error leaves them all kept, for
-    /// the next reindex to read again.
+    /// Replace the file with these edits, as this version keeps them.
+    fn save(&mut self) -> Result<()> {
+        self.schema_version = SCHEMA_VERSION;
+        super::atomic_write_json(&path(), self)
+    }
+
+    /// Settle the edits a reindex has read: those of the skills, but while
+    /// it kept the row of a skill of `unread` without reading its record,
+    /// the source chosen of it and an update of it, kept for its record, and
+    /// every tag edit, which that record may be without (sm-2eo.7 R13, R14);
+    /// and those of the presets when it read `presets_read`, their records
+    /// and their members': but the agent toggles of a member of a preset
+    /// read whose record it did not read, which may still be on its way
+    /// (R13). The file goes with the last of them. An error leaves them all
+    /// kept, for the next reindex to read again.
     pub(super) fn settle(
         mut self,
-        awaiting_records: &HashSet<String>,
+        unread: &HashSet<String>,
         presets_read: Option<(&[ScenarioMetaFile], &[ScenarioSkillMetaFile])>,
     ) -> Result<()> {
-        self.skill_sources.retain(|id, _| awaiting_records.contains(id));
-        self.fetched_updates.clear();
-        self.tag_edits.clear();
-        self.tag_watermarks.clear();
+        self.skill_sources.retain(|id, _| unread.contains(id));
+        self.fetched_updates.retain(|id, _| unread.contains(id));
+        if unread.is_empty() {
+            self.tag_edits.clear();
+            self.tag_watermarks.clear();
+        }
         self.deleted_skills.clear();
         if let Some((presets, members)) = presets_read {
             let unread = self.toggles_of_members_unread(presets, members);
@@ -264,9 +228,17 @@ impl DeferredEdits {
             self.membership_toggles = unread;
         }
         if self.has_skill_edits() || self.has_preset_edits() {
-            return super::atomic_write_json(&path(), &self);
+            return self.save();
         }
         super::remove_if_there(&path())
+    }
+
+    /// Whether an edit of skill `skill_id` alone is kept: its source, an
+    /// update of it, or its tags set.
+    pub(super) fn edits_skill(&self, skill_id: &str) -> bool {
+        self.skill_sources.contains_key(skill_id)
+            || self.fetched_updates.contains_key(skill_id)
+            || self.tag_edits.iter().any(|kept| kept.edit.sets_tags_of(skill_id))
     }
 
     /// Note the owner's choice of skill `skill_id`'s source: an update kept
@@ -312,23 +284,27 @@ impl DeferredEdits {
         self.tag_edits.push(KeptTagEdit { seq: self.last_tag_seq, edit });
     }
 
-    /// Note that the skill record at `key` holds every tag edit kept, while
-    /// its tags are `applied_tags`.
-    pub(super) fn note_tags_held(&mut self, key: String, applied_tags: Vec<String>) {
-        let applied_tags = Some(super::sorted_tags(&applied_tags));
-        let watermark = TagWatermark { seq: self.last_tag_seq, applied_tags };
-        self.tag_watermarks.insert(key, watermark);
+    /// Note that a record of skill `skill_id` is written holding every tag
+    /// edit kept, with its tags `applied_tags`; those noted before stay, for
+    /// a record whose write fails (sm-2eo.7 R14).
+    pub(super) fn note_tags_held(&mut self, skill_id: String, applied_tags: Vec<String>) {
+        let applied_tags = super::sorted_tags(&applied_tags);
+        let checkpoint = TagCheckpoint { seq: self.last_tag_seq, applied_tags };
+        let held = self.tag_watermarks.entry(skill_id).or_default();
+        if !held.contains(&checkpoint) {
+            held.push(checkpoint);
+        }
     }
 
-    /// The number of the last tag edit the skill record at `key`, whose
-    /// tags are `tags`, holds: its watermark's, while those are the tags
-    /// written with it, else none.
-    pub(super) fn tags_held_by(&self, key: &str, tags: &[String]) -> u64 {
+    /// The number of the last tag edit a record of skill `skill_id`, whose
+    /// tags are `tags`, holds: the latest noted with those tags, else none.
+    pub(super) fn tags_held_by(&self, skill_id: &str, tags: &[String]) -> u64 {
         let tags = super::sorted_tags(tags);
-        match self.tag_watermarks.get(key) {
-            Some(watermark) if watermark.applied_tags.as_ref() == Some(&tags) => watermark.seq,
-            _ => 0,
-        }
+        let held = self.tag_watermarks.get(skill_id).into_iter().flatten();
+        held.filter(|checkpoint| checkpoint.applied_tags == tags)
+            .map(|checkpoint| checkpoint.seq)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Note skill `skill_id` deleted: an edit of it kept before is moot.
@@ -347,7 +323,6 @@ impl DeferredEdits {
         self.members_removed.remove(preset_id);
         self.member_order.remove(preset_id);
         self.membership_toggles.remove(preset_id);
-        self.legacy_whole_members.remove(preset_id);
         self.deleted_presets.insert(preset_id.to_string());
     }
 
@@ -415,8 +390,7 @@ impl DeferredEdits {
             && self.members_added.is_empty()
             && self.members_removed.is_empty()
             && self.member_order.is_empty()
-            && self.membership_toggles.is_empty()
-            && self.legacy_whole_members.is_empty())
+            && self.membership_toggles.is_empty())
     }
 
     fn clear_preset_edits(&mut self) {
@@ -427,7 +401,6 @@ impl DeferredEdits {
         self.members_removed.clear();
         self.member_order.clear();
         self.membership_toggles.clear();
-        self.legacy_whole_members.clear();
     }
 
     /// The agent toggles kept of a member of one of `presets` that is not
@@ -457,9 +430,8 @@ impl DeferredEdits {
     /// Lay the edits of the presets over the records of `presets` and of
     /// their `members`. A preset changed keeps its place unless the presets
     /// were put in another order. A member the owner neither added nor took
-    /// out stays as it is, but where an earlier version kept the preset's
-    /// members whole, and a member kept keeps its agent toggles but those
-    /// changed.
+    /// out stays as it is, and a member kept keeps its agent toggles but
+    /// those changed.
     pub(super) fn lay_on_presets(
         &self,
         presets: &mut Vec<ScenarioMetaFile>,
@@ -484,10 +456,8 @@ impl DeferredEdits {
         }
 
         members.retain(|member| {
-            let whole = self.legacy_whole_members.get(&member.scenario_id);
             let removed = self.members_removed.get(&member.scenario_id);
-            whole.is_none_or(|whole| whole.contains(&member.skill_id))
-                && !removed.is_some_and(|removed| removed.contains(&member.skill_id))
+            !removed.is_some_and(|removed| removed.contains(&member.skill_id))
         });
         for added in self.members_added.values().flat_map(BTreeMap::values) {
             let is_there = members.iter().any(|member| {

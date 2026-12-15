@@ -465,15 +465,19 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
 /// it, however either is spelled (sm-2eo.7 R9), or a skill taken in still
 /// has no sync record (sm-2eo.7 R8). Not one whose record waits for a sync
 /// snapshot no sync has brought: nothing is for the owner to do (R12). One
-/// a snapshot here, or on its way, has yet to give its record is (R13).
+/// a snapshot here, or on its way, has yet to give its record is (R13), and
+/// so is any while which skills wait cannot be read (R14).
 fn legacy_adoption(skills: &[SkillRecord]) -> Option<LegacyAdoptionHealth> {
     let root = central_repo::legacy_root()?;
     let library = central_repo::base_dir();
     let records_due = central_repo::legacy_adoption_unfinished()
         || crate::core::sync_metadata::snapshot_here_or_arriving();
-    let awaiting_records = match records_due {
-        true => central_repo::skills_awaiting_sync_records(),
-        false => BTreeSet::new(),
+    let (awaiting_records, awaiting_unknown) = match records_due {
+        true => match central_repo::try_skills_awaiting_sync_records() {
+            Ok(awaiting) => (awaiting, false),
+            Err(_) => (BTreeSet::new(), true),
+        },
+        false => (BTreeSet::new(), false),
     };
     let in_old_library = |path: Option<&str>| {
         path.is_some_and(|path| {
@@ -492,7 +496,7 @@ fn legacy_adoption(skills: &[SkillRecord]) -> Option<LegacyAdoptionHealth> {
         })
         .map(|skill| skill.name.clone())
         .collect();
-    if skills_left.is_empty() && !central_repo::legacy_adoption_unfinished() {
+    if skills_left.is_empty() && !awaiting_unknown && !central_repo::legacy_adoption_unfinished() {
         return None;
     }
     Some(LegacyAdoptionHealth {

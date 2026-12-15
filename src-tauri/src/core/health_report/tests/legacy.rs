@@ -245,7 +245,6 @@ fn anything_already_in_the_library_keeps_both_and_the_adoption_unfinished() {
         .unwrap();
     write(&old_library(&home), "notes.txt", "old");
     write(&library, "notes.txt", "new");
-    fs::write(library.join(".legacy-adoption-pending"), b"").unwrap();
 
     open_the_app();
 
@@ -342,26 +341,52 @@ fn database_with_a_commit_in_its_wal(home: &LegacyHome) -> (Vec<u8>, Vec<u8>) {
     copies
 }
 
-/// The adoption's record, as a start that moved the database files up to
-/// some point wrote it before stopping.
-fn adoption_stopped_in_the_database_handoff(home: &LegacyHome) {
+/// The adoption's record, as this version keeps it, of a handoff of the old
+/// database stopped part way: each of the database's files and its key, in
+/// the library or still in the old library, was to move, and what it holds
+/// now is what it held when the handoff began. Those in the library moved.
+fn handoff_under_way(home: &LegacyHome) -> Value {
     let library = home.tmp.path().join("library");
     let old = old_library(home);
-    fs::write(
-        library.join(".legacy-adoption-pending"),
-        serde_json::to_string(&json!({
-            "legacy_root": old.display().to_string(),
-            "db_handoff_started": true,
-            "db_handoff_complete": false,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        library.join(".legacy-repoint-from"),
-        old.display().to_string(),
-    )
-    .unwrap();
+    let database_files =
+        ["", "-wal", "-shm"].map(|suffix| format!("{}{suffix}", central_repo::DB_FILE_NAME));
+    let key = [central_repo::SECRET_KEY_FILE_NAME];
+    let handoff_files = database_files.iter().map(String::as_str).chain(key);
+    let (mut expected, mut moved, mut digests) = (Vec::new(), Vec::new(), serde_json::Map::new());
+    for name in handoff_files {
+        let Some(dir) = [&library, &old].into_iter().find(|dir| dir.join(name).exists()) else {
+            continue;
+        };
+        expected.push(name.to_string());
+        if *dir == library {
+            moved.push(name.to_string());
+        }
+        let digest = central_repo::entry_digest(&dir.join(name)).unwrap();
+        digests.insert(name.to_string(), json!(digest));
+    }
+    json!({
+        "receipt_version": 3,
+        "legacy_root": old.display().to_string(),
+        "db_handoff_started": true,
+        "expected_db_files": expected,
+        "moved_db_files": moved,
+        "expected_db_digests": digests,
+    })
+}
+
+/// The record of what moved in from the old library, as this version keeps
+/// it before anything but the database moved.
+fn repoint_from(old: &Path) -> String {
+    json!({ "receipt_version": 4, "legacy_root": old.display().to_string() }).to_string()
+}
+
+/// The adoption's records, as a start that moved the database files up to
+/// some point kept them before stopping.
+fn adoption_stopped_in_the_database_handoff(home: &LegacyHome) {
+    let library = home.tmp.path().join("library");
+    let record = handoff_under_way(home);
+    fs::write(library.join(".legacy-adoption-pending"), record.to_string()).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), repoint_from(&old_library(home))).unwrap();
 }
 
 #[test]
@@ -556,12 +581,24 @@ fn adoption_begun_by_an_older_version(library: &Path) {
     fs::write(library.join(".legacy-adoption-pending"), b"").unwrap();
 }
 
+/// An empty record says nothing of what each file held before it moved: the
+/// database here cannot be told from another's, and opens only once the
+/// owner has put it back beside its WAL, from where it moves in whole
+/// (sm-2eo.7 R14).
 #[test]
-fn a_record_an_older_version_left_empty_finishes_the_database_before_it_opens() {
+fn a_record_an_older_version_left_empty_refuses_a_database_already_here() {
     let home = legacy_home();
     let library = database_split_from_its_wal(&home);
     adoption_begun_by_an_older_version(&library);
 
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "a database an empty record cannot account for was opened"
+    );
+    assert!(!database_file(&library, "-wal").exists());
+    assert_eq!(fs::read(library.join(".legacy-adoption-pending")).unwrap(), b"");
+    let old = old_library(&home);
+    fs::rename(database_file(&library, ""), database_file(&old, "")).unwrap();
     let store = app_state::initialize_cli_store().unwrap();
 
     assert_eq!(
@@ -569,7 +606,7 @@ fn a_record_an_older_version_left_empty_finishes_the_database_before_it_opens() 
         Some("kept"),
         "the database opened without the commit in its WAL"
     );
-    assert!(!database_file(&old_library(&home), "-wal").exists());
+    assert!(!database_file(&old, "-wal").exists());
 }
 
 /// The old library away, the opening is refused, and nothing opens the
@@ -600,8 +637,14 @@ fn a_record_left_empty_refuses_the_opening_while_the_old_library_is_away() {
     let home = legacy_home();
     let library = database_split_from_its_wal(&home);
     adoption_begun_by_an_older_version(&library);
+    fs::rename(old_library(&home), home.tmp.path().join("away")).unwrap();
 
-    assert_refused_while_the_old_library_is_away(&home, &library);
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the library opened while its database's WAL was away"
+    );
+    assert!(!database_file(&library, "-wal").exists());
+    assert!(library.join(".legacy-adoption-pending").exists());
 }
 
 #[test]
@@ -834,7 +877,18 @@ fn a_record_left_empty_stays_uncertain_after_a_refused_start() {
     );
     fs::remove_file(&library_key).unwrap();
 
-    assert_refused_while_the_old_library_is_away(&home, &library);
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "a database an empty record cannot account for was opened"
+    );
+    assert_eq!(fs::read(library.join(".legacy-adoption-pending")).unwrap(), b"");
+    let old = old_library(&home);
+    fs::rename(database_file(&library, ""), database_file(&old, "")).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
 }
 
 /// An adoption stopped as the database moved, before this version: its
@@ -865,19 +919,11 @@ fn an_empty_folder_where_the_old_library_was_is_not_taken_for_it() {
 }
 
 /// The adoption's record, as this version keeps it, of a handoff stopped
-/// after the database file moved and before its WAL did.
+/// after the database file moved and before its WAL did, with `extra` laid
+/// over it.
 fn handoff_stopped_after_the_database_file(home: &LegacyHome, extra: Value) {
     let library = home.tmp.path().join("library");
-    let mut record = json!({
-        "legacy_root": old_library(home).display().to_string(),
-        "db_handoff_started": true,
-        "expected_db_files": [
-            central_repo::DB_FILE_NAME,
-            format!("{}-wal", central_repo::DB_FILE_NAME),
-            central_repo::SECRET_KEY_FILE_NAME,
-        ],
-        "moved_db_files": [central_repo::DB_FILE_NAME],
-    });
+    let mut record = handoff_under_way(home);
     record.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     fs::write(
         library.join(".legacy-adoption-pending"),
@@ -919,8 +965,7 @@ fn a_handoff_stopped_as_a_file_moved_takes_it_as_moved() {
     let old_wal = database_file(&old_library(&home), "-wal");
     let digest = central_repo::entry_digest(&old_wal).unwrap();
     let in_flight = json!({ "name": wal, "digest": digest });
-    let record = json!({ "receipt_version": 2, "in_flight_db_file": in_flight });
-    handoff_stopped_after_the_database_file(&home, record);
+    handoff_stopped_after_the_database_file(&home, json!({ "in_flight_db_file": in_flight }));
     fs::rename(&old_wal, database_file(&library, "-wal")).unwrap();
 
     let store = app_state::initialize_cli_store().unwrap();
@@ -931,15 +976,17 @@ fn a_handoff_stopped_as_a_file_moved_takes_it_as_moved() {
     );
 }
 
-/// An earlier version's record of the WAL on its way, by name alone: what is
-/// here under that name is not taken for it, and the record keeps it as
-/// moving (sm-2eo.7 R9).
+/// A record of the WAL on its way by name alone, as an earlier version kept
+/// it: this version cannot read it, takes nothing here for the WAL, and
+/// leaves the record as it is (sm-2eo.7 R9, R14).
 #[test]
 fn an_earlier_versions_record_of_a_file_moving_never_takes_what_is_here_for_it() {
     let home = legacy_home();
     let library = database_split_from_its_wal(&home);
     let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
     handoff_stopped_after_the_database_file(&home, json!({ "in_flight_db_file": wal }));
+    let pending = library.join(".legacy-adoption-pending");
+    let kept = fs::read(&pending).unwrap();
     fs::rename(
         database_file(&old_library(&home), "-wal"),
         database_file(&library, "-wal"),
@@ -947,9 +994,7 @@ fn an_earlier_versions_record_of_a_file_moving_never_takes_what_is_here_for_it()
     .unwrap();
 
     assert!(app_state::initialize_cli_store().is_err());
-    let pending = fs::read(library.join(".legacy-adoption-pending")).unwrap();
-    let record: Value = serde_json::from_slice(&pending).unwrap();
-    assert_eq!(record["in_flight_db_file"]["name"], json!(wal));
+    assert_eq!(fs::read(&pending).unwrap(), kept);
 }
 
 /// An older version moved the database files, then stopped before moving
@@ -966,7 +1011,6 @@ fn a_key_left_behind_by_an_older_version_moves_in_before_the_database_opens() {
     let library = home.tmp.path().join("library");
     fs::create_dir_all(&library).unwrap();
     fs::rename(database_file(&old, ""), database_file(&library, "")).unwrap();
-    adoption_begun_by_an_older_version(&library);
 
     let store = app_state::initialize_cli_store().unwrap();
 
@@ -1017,15 +1061,20 @@ fn database_moved_in(home: &LegacyHome) -> PathBuf {
     library
 }
 
+/// Records an earlier version kept of a folder on its way in, with no
+/// version of their own and nothing of what the folder held: this version
+/// cannot tell from them what moved, and the library is not opened with
+/// them (sm-2eo.7 R14).
 #[test]
-fn a_folder_that_moved_before_the_record_did_is_taken_as_moved() {
+fn an_earlier_versions_record_of_a_folder_moving_refuses_the_opening() {
     let home = legacy_home();
     legacy_database(&home);
     let library = database_moved_in(&home);
     let old = old_library(&home);
     let handed_off = [central_repo::DB_FILE_NAME, central_repo::SECRET_KEY_FILE_NAME];
+    let pending = library.join(".legacy-adoption-pending");
     fs::write(
-        library.join(".legacy-adoption-pending"),
+        &pending,
         serde_json::to_string(&json!({
             "legacy_root": old.display().to_string(),
             "db_handoff_started": true,
@@ -1038,6 +1087,7 @@ fn a_folder_that_moved_before_the_record_did_is_taken_as_moved() {
         .unwrap(),
     )
     .unwrap();
+    let kept = fs::read(&pending).unwrap();
     fs::write(
         library.join(".legacy-repoint-from"),
         serde_json::to_string(&json!({ "legacy_root": old.display().to_string() })).unwrap(),
@@ -1046,36 +1096,38 @@ fn a_folder_that_moved_before_the_record_did_is_taken_as_moved() {
     // Stopped after the move, before the record of it was kept.
     fs::rename(old.join("skills"), library.join("skills")).unwrap();
 
-    let store = app_state::initialize_cli_store().unwrap();
+    assert!(app_state::initialize_cli_store().is_err());
 
-    assert_eq!(
-        PathBuf::from(stored(&store, "foo").central_path),
-        library.join("skills/foo")
-    );
-    assert!(!library.join(".legacy-repoint-from").exists());
+    assert_eq!(fs::read(&pending).unwrap(), kept);
+    assert!(library.join(".legacy-repoint-from").exists());
 }
 
-/// All of the old library moved in by the version before this one, which
-/// kept the old library's path alone and forgot its adoption once all had
-/// moved, before the paths naming it were rewritten.
+/// All of the old library moved in by an earlier version, which kept the
+/// old library's path alone, as plain text, before the paths naming it were
+/// rewritten: this version cannot read that record, and rebinds nothing on
+/// it (sm-2eo.7 R14).
 #[test]
-fn a_move_an_earlier_version_finished_repoints_what_it_moved() {
+fn an_earlier_versions_bare_record_of_a_finished_move_rebinds_nothing() {
     let home = legacy_home();
     legacy_database(&home);
     let library = database_moved_in(&home);
     let old = old_library(&home);
     fs::rename(old.join("skills"), library.join("skills")).unwrap();
-    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+    let repoint = library.join(".legacy-repoint-from");
+    fs::write(&repoint, old.display().to_string()).unwrap();
 
     let store = app_state::initialize_cli_store().unwrap();
 
     assert_eq!(
         PathBuf::from(stored(&store, "foo").central_path),
-        library.join("skills/foo")
+        old.join("skills/foo")
     );
-    assert!(!library.join(".legacy-repoint-from").exists());
+    assert_eq!(fs::read_to_string(&repoint).unwrap(), old.display().to_string());
 }
 
+/// The bare record of an earlier version's finished move, and since then a
+/// skill made where an old skill's folder would be: neither old skill is
+/// rebound, the newcomer's folder least of all.
 #[test]
 fn a_move_an_earlier_version_finished_never_vouches_for_a_skill_made_since() {
     let home = legacy_home();
@@ -1101,7 +1153,7 @@ fn a_move_an_earlier_version_finished_never_vouches_for_a_skill_made_since() {
 
     assert_eq!(
         PathBuf::from(stored(&store, "foo").central_path),
-        library.join("skills/foo")
+        old.join("skills/foo")
     );
     assert_eq!(
         PathBuf::from(stored(&store, "bar").central_path),
@@ -1248,14 +1300,16 @@ fn a_database_that_cannot_move_keeps_its_key_beside_it() {
     );
 }
 
-/// The record the version before this one wrote of an empty one it found:
-/// nothing said begun, though the database file had already moved.
+/// The record an earlier version wrote of an empty one it found: nothing
+/// said begun, though the database file had already moved. This version
+/// cannot read it, and opens nothing (sm-2eo.7 R14).
 #[test]
 fn an_older_record_saying_nothing_began_never_opens_the_database_without_its_wal() {
     let home = legacy_home();
     let library = database_split_from_its_wal(&home);
+    let pending = library.join(".legacy-adoption-pending");
     fs::write(
-        library.join(".legacy-adoption-pending"),
+        &pending,
         serde_json::to_string(&json!({
             "legacy_root": old_library(&home).display().to_string(),
             "db_handoff_started": false,
@@ -1266,15 +1320,15 @@ fn an_older_record_saying_nothing_began_never_opens_the_database_without_its_wal
         .unwrap(),
     )
     .unwrap();
+    let kept = fs::read(&pending).unwrap();
 
-    let store = app_state::initialize_cli_store().unwrap();
-
-    assert_eq!(
-        store.get_setting("legacy_setting").unwrap().as_deref(),
-        Some("kept"),
-        "the database opened without the commit in its WAL"
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the database opened on a record this version cannot read"
     );
-    assert!(!database_file(&old_library(&home), "-wal").exists());
+    assert!(database_file(&old_library(&home), "-wal").is_file());
+    assert!(!database_file(&library, "-wal").exists());
+    assert_eq!(fs::read(&pending).unwrap(), kept);
 }
 
 /// A record from before the files to move were kept, and in the old
@@ -1315,7 +1369,7 @@ fn adoption_moving(home: &LegacyHome, in_flight_move: Value) {
     let old = old_library(home).display().to_string();
     let handed_off = [central_repo::DB_FILE_NAME, central_repo::SECRET_KEY_FILE_NAME];
     let pending = json!({
-        "receipt_version": 2,
+        "receipt_version": 3,
         "legacy_root": old,
         "db_handoff_started": true,
         "db_handoff_complete": true,
@@ -1325,8 +1379,7 @@ fn adoption_moving(home: &LegacyHome, in_flight_move: Value) {
         "in_flight_move": in_flight_move,
     });
     fs::write(library.join(".legacy-adoption-pending"), pending.to_string()).unwrap();
-    let repoint = json!({ "receipt_version": 2, "legacy_root": old });
-    fs::write(library.join(".legacy-repoint-from"), repoint.to_string()).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), repoint_from(&old_library(home))).unwrap();
 }
 
 /// Stopped before the move began, with the old library away and another
@@ -1471,10 +1524,11 @@ fn an_earlier_versions_bare_record_takes_no_folder_another_skill_may_own() {
     assert!(library.join(".legacy-repoint-from").exists());
 }
 
-/// Two folders here say they are `foo`; the old row's content hash tells
+/// A record of the old library alone, nothing of what moved in kept, and two
+/// folders here that say they are `foo`: the old row's content hash tells
 /// which is its own.
 #[test]
-fn an_earlier_versions_bare_record_takes_the_folder_its_content_proves() {
+fn a_record_of_the_old_library_alone_takes_the_folder_its_content_proves() {
     let home = legacy_home();
     legacy_database(&home);
     let old = old_library(&home);
@@ -1487,7 +1541,7 @@ fn an_earlier_versions_bare_record_takes_the_folder_its_content_proves() {
     let library = database_moved_in(&home);
     fs::rename(old.join("skills"), library.join("skills")).unwrap();
     write(&library, "skills/foo-copy/SKILL.md", "---\nname: foo\n---\nanother copy\n");
-    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), repoint_from(&old)).unwrap();
 
     let store = app_state::initialize_cli_store().unwrap();
 
@@ -1499,9 +1553,11 @@ fn an_earlier_versions_bare_record_takes_the_folder_its_content_proves() {
 }
 
 /// An earlier version moved the database and the skills, kept the old
-/// library's path alone, and stopped before the last entry moved.
+/// library's path alone, and stopped before the last entry moved: this
+/// version cannot read its records, and moves nothing more on them
+/// (sm-2eo.7 R14).
 #[test]
-fn an_earlier_versions_unfinished_move_keeps_what_had_already_moved() {
+fn an_earlier_versions_unfinished_move_refuses_the_opening() {
     let home = legacy_home();
     legacy_database(&home);
     let library = database_moved_in(&home);
@@ -1517,15 +1573,12 @@ fn an_earlier_versions_unfinished_move_keeps_what_had_already_moved() {
     fs::write(library.join(".legacy-adoption-pending"), pending.to_string()).unwrap();
     fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
 
-    let store = app_state::initialize_cli_store().unwrap();
+    assert!(app_state::initialize_cli_store().is_err());
 
-    assert_eq!(
-        PathBuf::from(stored(&store, "foo").central_path),
-        library.join("skills/foo"),
-        "a skill an earlier version moved in kept the old library's path"
-    );
-    assert!(library.join("notes.txt").is_file());
-    assert!(!library.join(".legacy-repoint-from").exists());
+    assert!(old.join("notes.txt").is_file());
+    assert!(!library.join("notes.txt").exists());
+    let kept = fs::read_to_string(library.join(".legacy-adoption-pending")).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&kept).unwrap(), pending);
 }
 
 // ── a skill taken in is in once it has its sync record (sm-2eo.7 R8) ──
@@ -1761,14 +1814,10 @@ fn a_file_of_the_database_moving_in_is_in_only_if_it_holds_what_it_held() {
     assert!(!wal.is_empty());
     drop(second);
     drop(reader);
-    let db = central_repo::DB_FILE_NAME;
-    let wal_name = format!("{db}-wal");
-    let record = json!({
-        "receipt_version": 2, "legacy_root": old.display().to_string(),
-        "db_handoff_started": true, "expected_db_files": [db, wal_name, ".secret.key"],
-        "moved_db_files": [db], "in_flight_db_file": wal_name,
-    });
-    fs::write(library.join(".legacy-adoption-pending"), record.to_string()).unwrap();
+    let wal_name = format!("{}-wal", central_repo::DB_FILE_NAME);
+    let digest = central_repo::entry_digest(&database_file(&old, "-wal")).unwrap();
+    let in_flight = json!({ "name": wal_name, "digest": digest });
+    handoff_stopped_after_the_database_file(&home, json!({ "in_flight_db_file": in_flight }));
     let retained = home.tmp.path().join("owner-retained.wal");
     fs::rename(database_file(&old, "-wal"), retained).unwrap();
     fs::write(database_file(&library, "-wal"), wal).unwrap();
@@ -2062,7 +2111,7 @@ fn a_skill_holding_folders_at_any_depth_moves_in_whole() {
     );
 }
 
-// ── an earlier version's record proves what it can, when it can (sm-2eo.7 R9) ──
+// ── an earlier version's record proves nothing; content proves (sm-2eo.7 R9, R14) ──
 
 /// [`an_earlier_versions_bare_record_takes_no_folder_another_skill_may_own`],
 /// with the folder the owner kept deep in another.
@@ -2122,7 +2171,7 @@ fn a_folder_not_proven_yet_is_proven_once_its_content_is_back() {
     fs::rename(old.join("skills"), library.join("skills")).unwrap();
     fs::rename(library.join("skills/foo"), library.join("skills/retained")).unwrap();
     write(&library, "skills/foo/SKILL.md", "---\nname: unrelated\n---\n");
-    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), repoint_from(&old)).unwrap();
     let first = app_state::initialize_cli_store().unwrap();
     assert_eq!(PathBuf::from(stored(&first, "foo").central_path), old.join("skills/foo"));
     drop(first);
@@ -2139,9 +2188,11 @@ fn a_folder_not_proven_yet_is_proven_once_its_content_is_back() {
 }
 
 /// A local skill whose source folder was in the old library too, both
-/// moved by an earlier version that kept the old library's path alone.
+/// moved by an earlier version that kept the old library's path alone, as
+/// plain text: neither path is rewritten on a record this version cannot
+/// read (sm-2eo.7 R14).
 #[test]
-fn an_earlier_versions_bare_record_repoints_a_local_source_that_moved() {
+fn an_earlier_versions_bare_record_leaves_a_local_source_as_it_was() {
     let home = legacy_home();
     legacy_database(&home);
     let old = old_library(&home);
@@ -2161,13 +2212,12 @@ fn an_earlier_versions_bare_record_repoints_a_local_source_that_moved() {
 
     let store = app_state::initialize_cli_store().unwrap();
     let adopted = stored(&store, "foo");
-    assert_eq!(PathBuf::from(adopted.central_path), library.join("skills/foo"));
+    assert_eq!(PathBuf::from(adopted.central_path), old.join("skills/foo"));
     assert_eq!(
         adopted.source_ref.as_deref(),
-        Some(library.join("local-source").to_str().unwrap()),
-        "source remains missing; receipt={}",
-        library.join(".legacy-repoint-from").exists()
+        Some(old.join("local-source").to_str().unwrap())
     );
+    assert!(library.join(".legacy-repoint-from").exists());
 }
 
 // ── the old library, however it is spelled (sm-2eo.7 R9) ──
@@ -2242,7 +2292,7 @@ fn review10_source_side_intent_checks_the_wal_it_resumes() {
     let digest = central_repo::entry_digest(&source).unwrap();
     let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
     handoff_stopped_after_the_database_file(&home, json!({
-        "receipt_version": 2, "in_flight_db_file": {"name": wal, "digest": digest}
+        "in_flight_db_file": {"name": wal, "digest": digest}
     }));
     fs::rename(&source, home.tmp.path().join("original.wal")).unwrap();
     fs::write(&source, review10_other_wal(&home)).unwrap();
@@ -2256,9 +2306,8 @@ fn review10_source_side_intent_checks_the_wal_it_resumes() {
 /// Windows only: elsewhere, a key that cannot move is a folder that cannot
 /// be written, and the WAL beside it cannot move either. See
 /// [`review11_portable_settled_wal_stays_identified_until_the_database_opens`].
-/// The record keeps what the WAL and key held, as a plan of that version
-/// did: a WAL a listing record kept nothing of no longer moves at all
-/// (sm-2eo.7 R12-01).
+/// The record keeps what each file held, as this version's plan does: a WAL
+/// a record kept nothing of no longer moves at all (sm-2eo.7 R12-01, R14).
 #[cfg(windows)]
 #[test]
 fn review10_settled_wal_stays_identified_until_the_database_opens() {
@@ -2266,15 +2315,8 @@ fn review10_settled_wal_stays_identified_until_the_database_opens() {
     let library = database_split_from_its_wal(&home);
     let old = old_library(&home);
     let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
-    let key = old.join(".secret.key");
-    let digest = |path: &Path| central_repo::entry_digest(path).unwrap();
-    let digests = json!({
-        wal.as_str(): digest(&old.join(&wal)),
-        central_repo::SECRET_KEY_FILE_NAME: digest(&key),
-    });
-    let held = refuse_moving(&key);
-    let record = json!({"receipt_version": 2, "expected_db_digests": digests});
-    handoff_stopped_after_the_database_file(&home, record);
+    let held = refuse_moving(&old.join(".secret.key"));
+    handoff_stopped_after_the_database_file(&home, json!({}));
     assert!(app_state::initialize_cli_store().is_err());
     let pending = library.join(".legacy-adoption-pending");
     let receipt: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
@@ -2324,8 +2366,12 @@ fn review10_an_older_listed_folder_requires_identity_after_upgrade() {
     assert_eq!(PathBuf::from(stored(&store,"foo").central_path), old.join("skills/foo"));
 }
 
+/// The prior tip's record of a folder moving, with a directory digest of its
+/// own making and the record version it kept: this version cannot read that
+/// record, and takes nothing on it, the folder that moved least of all
+/// (sm-2eo.7 R14).
 #[test]
-fn review10_prior_tip_directory_digest_recovers_a_genuine_rename() {
+fn review10_prior_tip_directory_digest_no_longer_recovers_a_rename() {
     use sha2::{Digest, Sha256};
     let home = legacy_home();
     legacy_database(&home);
@@ -2341,10 +2387,14 @@ fn review10_prior_tip_directory_digest_recovers_a_genuine_rename() {
         "rel":"skills", "paths":["skills/", "skills/foo/", "skills/foo/SKILL.md"],
         "digest":format!("{:x}", digest.finalize())
     }));
+    let pending = library.join(".legacy-adoption-pending");
+    let mut prior_tip = serde_json::from_slice::<Value>(&fs::read(&pending).unwrap()).unwrap();
+    prior_tip["receipt_version"] = json!(2);
+    fs::write(&pending, prior_tip.to_string()).unwrap();
     fs::rename(old.join("skills"), library.join("skills")).unwrap();
-    drop(app_state::initialize_cli_store().unwrap());
-    let store = app_state::initialize_cli_store().unwrap();
-    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), library.join("skills/foo"));
+
+    assert!(app_state::initialize_cli_store().is_err(), "the prior tip's record was read");
+    assert_eq!(fs::read_to_string(&pending).unwrap(), prior_tip.to_string());
 }
 
 #[cfg(windows)]
@@ -2514,7 +2564,7 @@ fn review10_current_digest_mismatch_is_retryable_for_the_right_wal() {
     let digest = central_repo::entry_digest(&source).unwrap();
     let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
     let pending = json!({"name": wal, "digest":digest});
-    handoff_stopped_after_the_database_file(&home, json!({"receipt_version":2, "in_flight_db_file":pending}));
+    handoff_stopped_after_the_database_file(&home, json!({"in_flight_db_file":pending}));
     let dest = library.join(&wal);
     fs::rename(&source, &dest).unwrap();
     fs::write(&dest, review10_other_wal(&home)).unwrap();
@@ -2635,8 +2685,11 @@ fn review10_deferred_tag_edit_survives_an_incoming_record_for_the_pending_skill(
     assert_eq!(store.get_tags_map().unwrap().remove("foo").unwrap_or_default(), vec!["owner-edit"]);
 }
 
+/// Proof by name alone is gone with the records that relied on it: an
+/// earlier version's bare record rebinds nothing, whatever the folder's
+/// marker is spelled (sm-2eo.7 R14).
 #[test]
-fn review10_historical_lowercase_marker_qualifies_for_name_proof() {
+fn review10_historical_lowercase_marker_no_longer_qualifies_for_name_proof() {
     let home = legacy_home();
     legacy_database(&home);
     let old = old_library(&home);
@@ -2647,7 +2700,8 @@ fn review10_historical_lowercase_marker_qualifies_for_name_proof() {
     fs::rename(foo.join("rename-stage"), foo.join("skill.md")).unwrap();
     fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
     let store = app_state::initialize_cli_store().unwrap();
-    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), foo);
+    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), old.join("skills/foo"));
+    assert!(library.join(".legacy-repoint-from").exists());
 }
 
 #[test]
@@ -2749,7 +2803,7 @@ fn review11_previous_version_settled_wal() {
     let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
     fs::rename(old.join(&wal), library.join(&wal)).unwrap();
     handoff_stopped_after_the_database_file(&home, json!({
-        "receipt_version": 2, "moved_db_files": [central_repo::DB_FILE_NAME, wal]
+        "moved_db_files": [central_repo::DB_FILE_NAME, wal]
     }));
     fs::rename(library.join(&wal), home.tmp.path().join("original.wal")).unwrap();
     fs::write(library.join(wal), review10_other_wal(&home)).unwrap();
@@ -3082,12 +3136,12 @@ fn review11_key_matches_but_wal_is_still_away() {
     fs::create_dir_all(&old).unwrap();
     fs::copy(away.join(".secret.key"), old.join(".secret.key")).unwrap();
     adoption_begun_by_an_older_version(&library);
-    if let Ok(store) = app_state::initialize_cli_store() {
-        let actual = store.get_setting("legacy_setting").unwrap();
-        let proxy = store.get_setting("proxy_url").unwrap();
-        assert_eq!(actual.as_deref(), Some("latest-in-wal"), "WAL still away={} proxy readable={}",
-            database_file(&away, "-wal").is_file(), proxy.is_some());
-    }
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "an empty record accounted for the database here; WAL still away={}",
+        database_file(&away, "-wal").is_file()
+    );
+    assert!(!database_file(&library, "-wal").exists());
 }
 
 /// [`review10_settled_wal_stays_identified_until_the_database_opens`] on any
@@ -3235,11 +3289,11 @@ fn review12_key_and_an_ordinary_file_do_not_account_for_the_wal() {
     write(&old, "notes.txt", "restoring this folder");
     adoption_begun_by_an_older_version(&library);
 
-    if let Ok(store) = app_state::initialize_cli_store() {
-        let actual = store.get_setting("legacy_setting").unwrap();
-        assert_eq!(actual.as_deref(), Some("latest-in-wal"),
-            "opened an older revision while the committed WAL remained in the saved library");
-    }
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "opened a revision an empty record cannot account for"
+    );
+    assert!(!database_file(&library, "-wal").exists());
 }
 
 #[test]
@@ -3262,7 +3316,7 @@ fn review12_v3_unbound_members_refuse_without_consuming_the_family() {
     for _ in 0..2 {
         let failure = app_state::initialize_cli_store().err().expect("unverified WAL was opened");
         let message = format!("{failure:#}");
-        assert!(message.contains("kept nothing"), "{message}");
+        assert!(message.contains("does not say what each"), "{message}");
         assert_eq!(fs::read(&main_path).unwrap(), main);
         assert_eq!(fs::read(&wal_path).unwrap(), wal);
         assert_eq!(fs::read(old.join(".secret.key")).unwrap(), key);
@@ -3333,7 +3387,7 @@ fn review12_journal_write_failure_keeps_recovery_baseline() {
     ).unwrap();
     assert!(baseline::load("known").unwrap().is_some());
     let path = crate::core::sync_metadata::deferred_edits_path();
-    fs::write(&path, "{}").unwrap();
+    fs::write(&path, r#"{"schema_version":1}"#).unwrap();
     let held = refuse_moving(&path);
 
     crate::core::source_state::recover_at_startup(&lib.store);
@@ -3359,6 +3413,10 @@ fn review12_reused_tag_name_survives_eager_write_and_replay() {
     assert_eq!(tags, vec!["a", "b", "remote"]);
 }
 
+/// A journal an earlier version kept, whole tags and members with no
+/// version of its own: this version cannot tell from it what the owner did,
+/// refuses the reindex, and leaves the journal as it is for the owner
+/// (sm-2eo.7 R14).
 #[test]
 fn review12_previous_journal_survives_rewrite_and_replay() {
     use crate::commands::presets::create_preset_internal;
@@ -3375,11 +3433,11 @@ fn review12_previous_journal_survives_rewrite_and_replay() {
         }]}
     });
     fs::write(&path, journal.to_string()).unwrap();
-    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
-    let tags = lib.store.get_tags_map().unwrap().remove("known").unwrap_or_default();
-    let members = lib.store.get_skill_ids_for_scenario(&preset.id).unwrap();
-    assert_eq!((tags, members), (vec!["saved".to_owned()], vec!["known".to_owned()]),
-        "journal present={}", path.exists());
+
+    let reindexed = crate::core::sync_metadata::reindex_from_metadata(&lib.store);
+
+    assert!(reindexed.is_err(), "an earlier version's journal was read");
+    assert_eq!(fs::read_to_string(&path).unwrap(), journal.to_string());
 }
 
 #[test]
@@ -3548,46 +3606,32 @@ fn review12_previously_converted_listing_does_not_expand_name_proof() {
 }
 
 /// A handoff a listing record stopped after the database file moved, whose
-/// WAL it kept nothing of, refuses; the database file put back beside its
-/// WAL and key in the old library moves in with them as one, as the refusal
-/// says. A v3 record's digest of the database file still binds it: another
-/// file put back in its place is refused (sm-2eo.7 R12-14).
+/// WAL and key it kept nothing of, refuses, and so it does with the database
+/// file put back beside them in the old library: the record cannot tell them
+/// from another database's. Once the owner has also removed the record, as
+/// the refusal says, the database moves in as one (sm-2eo.7 R12-14, R14).
 #[test]
 fn review12_reuniting_unbound_family_at_source_recovers_cleanly() {
-    for version in [2, 3] {
-        let home = legacy_home();
-        let library = database_split_from_its_wal(&home);
-        let old = old_library(&home);
-        let moved = database_file(&library, "");
-        let digest = central_repo::entry_digest(&moved).unwrap();
-        let record = match version {
-            2 => json!({"receipt_version": 2}),
-            _ => json!({
-                "receipt_version": 3,
-                "expected_db_digests": {central_repo::DB_FILE_NAME: digest},
-            }),
-        };
-        handoff_stopped_after_the_database_file(&home, record);
-        let refused = app_state::initialize_cli_store().err().expect("an unbound WAL opened");
-        let message = format!("{refused:#}");
-        assert!(message.contains("kept nothing"), "v{version}: {message}");
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let old = old_library(&home);
+    let moved = database_file(&library, "");
+    let digest = central_repo::entry_digest(&moved).unwrap();
+    let digests = json!({ central_repo::DB_FILE_NAME: digest });
+    handoff_stopped_after_the_database_file(&home, json!({ "expected_db_digests": digests }));
+    let pending = library.join(".legacy-adoption-pending");
+    let refused = app_state::initialize_cli_store().err().expect("an unbound WAL opened");
+    assert!(format!("{refused:#}").contains("does not say what each"), "{refused:#}");
 
-        let saved = home.tmp.path().join("moved.db");
-        fs::rename(&moved, &saved).unwrap();
-        let put_back = database_file(&old, "");
-        if version == 3 {
-            fs::write(&put_back, b"not the database that moved").unwrap();
-            let refused = app_state::initialize_cli_store();
-            assert!(refused.is_err(), "another file was taken for the database that moved");
-            assert!(library.join(".legacy-adoption-pending").is_file());
-            fs::remove_file(&put_back).unwrap();
-        }
-        fs::rename(&saved, &put_back).unwrap();
-        let store = app_state::initialize_cli_store().unwrap();
-        let kept = store.get_setting("legacy_setting").unwrap();
-        assert_eq!(kept.as_deref(), Some("kept"), "v{version}");
-        assert!(!library.join(".legacy-adoption-pending").exists(), "v{version}");
-    }
+    fs::rename(&moved, database_file(&old, "")).unwrap();
+    let refused = app_state::initialize_cli_store().err().expect("an unbound record was taken");
+    assert!(format!("{refused:#}").contains("does not say what each"), "{refused:#}");
+    assert!(pending.is_file());
+
+    fs::remove_file(&pending).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(store.get_setting("legacy_setting").unwrap().as_deref(), Some("kept"));
+    assert!(!pending.exists());
 }
 
 /// Two updates fetched one after the other while the reindex is put off: the
@@ -3706,11 +3750,11 @@ fn review13_file_at_recorded_folder_is_not_wal_evidence() {
     write(&old, "skills/foo", "restore inventory placeholder");
     adoption_begun_by_an_older_version(&library);
 
-    if let Ok(store) = app_state::initialize_cli_store() {
-        let actual = store.get_setting("legacy_setting").unwrap();
-        assert_eq!(actual.as_deref(), Some("latest-in-wal"),
-            "opened an older revision while the committed WAL remained in the saved library");
-    }
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "opened a revision an empty record cannot account for"
+    );
+    assert!(!database_file(&library, "-wal").exists());
 }
 
 #[test]
@@ -3722,7 +3766,6 @@ fn review13_listed_plan_before_first_rename_needs_independent_wal_evidence() {
     fs::rename(database_file(&library, ""), database_file(&old, "")).unwrap();
     let main_digest = central_repo::entry_digest(&old.join(db)).unwrap();
     handoff_stopped_after_the_database_file(&home, json!({
-        "receipt_version": 2,
         "moved_db_files": [],
         "in_flight_db_file": {"name": db, "digest": main_digest}
     }));
@@ -3813,13 +3856,14 @@ fn review13_older_membership_removal_survives_upgrade() {
     assert_eq!(lib.store.get_skill_ids_for_scenario(&preset.id).unwrap(), vec!["known"]);
 
     // The prior binary saved the whole post-removal list while the older file was in transit.
+    // This version cannot read that journal: the reindex refuses and leaves it as it is (R14).
     lib.store.remove_skill_from_scenario(&preset.id, "known").unwrap();
     let journal = crate::core::sync_metadata::deferred_edits_path();
-    fs::write(&journal, json!({"preset_members": {preset.id.as_str(): []}}).to_string()).unwrap();
+    let older = json!({"preset_members": {preset.id.as_str(): []}}).to_string();
+    fs::write(&journal, &older).unwrap();
     let result = crate::core::sync_metadata::reindex_from_metadata(&lib.store);
-    let members = lib.store.get_skill_ids_for_scenario(&preset.id).unwrap();
-    assert!(members.is_empty() || (result.is_err() && journal.exists()),
-        "after upgrade members={members:?}, result={result:?}, journal={}", journal.exists());
+    assert!(result.is_err(), "an earlier version's journal was read");
+    assert_eq!(fs::read_to_string(&journal).unwrap(), older);
 }
 
 #[test]
@@ -4004,4 +4048,516 @@ fn review13_folder_without_its_skill_file_is_not_wal_evidence() {
     let refused = app_state::initialize_cli_store();
 
     assert!(refused.is_err(), "a folder without its skill file was taken for the old library");
+}
+
+// ── Round 14 reviewer assertions (sm-2eo.7 R14) ──
+
+#[cfg(test)]
+mod round14 {
+    use super::*;
+    use crate::commands::presets::{create_preset_internal, set_preset_skills_internal};
+    use crate::commands::skills::{rename_tag_internal, set_skill_tags_internal};
+    use crate::commands::sync::record_skill_tool_toggle;
+    use crate::core::sync_metadata::{
+        deferred_edits_path, metadata_dir, reindex_from_metadata, write_all_from_db,
+    };
+
+    fn json_at(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn save(path: &Path, record: &Value) {
+        fs::write(path, record.to_string()).unwrap();
+    }
+
+    fn actual_tags(lib: &Library, id: &str) -> Vec<String> {
+        lib.store.get_tags_map().unwrap().remove(id).unwrap_or_default()
+    }
+
+    fn with_second_skill(lib: &Library) {
+        add(&lib.store, git_skill("other", TEAM_URL));
+        write_all_from_db(&lib.store).unwrap();
+    }
+
+    fn convert_known(lib: &Library) {
+        crate::core::source_state::note_keeping_local("known").unwrap();
+        lib.store.update_skill_after_reinstall(
+            "known", "known", None, "local", None, None, None, None, None, None, None, "local_only",
+        ).unwrap();
+        crate::core::source_state::recover_at_startup(&lib.store);
+    }
+
+    /// An empty record and a database here: no copy of a skill in the old
+    /// library's place vouches for the WAL, and nothing opens.
+    #[test]
+    fn review14_original_skill_copy_is_not_evidence_for_the_latest_wal() {
+        let home = legacy_home();
+        let old = checkpoint_whose_wal_was_saved_aside(&home);
+        let original = home.tmp.path().join("original/skills/foo/SKILL.md");
+        let folder = old.join("skills/foo");
+        fs::create_dir_all(&folder).unwrap();
+        fs::copy(original, folder.join("SKILL.md")).unwrap();
+
+        assert!(
+            app_state::initialize_cli_store().is_err(),
+            "a skill's copy was taken for evidence of the latest WAL"
+        );
+    }
+
+    #[test]
+    fn review14_reunited_bound_family_rejects_an_unlisted_wal() {
+        let home = legacy_home();
+        legacy_database(&home);
+        let old = old_library(&home);
+        let library = home.tmp.path().join("library");
+        fs::create_dir_all(&library).unwrap();
+        let db = central_repo::DB_FILE_NAME;
+        let key = central_repo::SECRET_KEY_FILE_NAME;
+        let store = SkillStore::new(&database_file(&old, "")).unwrap();
+        store.set_setting("proxy_url", "http://proxy.invalid").unwrap();
+        drop(store);
+        assert!(!database_file(&old, "-wal").exists());
+        let main_digest = central_repo::entry_digest(&old.join(db)).unwrap();
+        let key_digest = central_repo::entry_digest(&old.join(key)).unwrap();
+        fs::rename(old.join(db), library.join(db)).unwrap();
+        handoff_stopped_after_the_database_file(&home, json!({
+            "receipt_version":3, "expected_db_files":[db,key],
+            "expected_db_digests":{(db):main_digest,(key):key_digest}
+        }));
+        fs::rename(library.join(db), old.join(db)).unwrap();
+        fs::write(database_file(&old, "-wal"), review10_other_wal(&home)).unwrap();
+
+        assert!(
+            app_state::initialize_cli_store().is_err(),
+            "a WAL the plan never listed joined the reunited database"
+        );
+        assert!(!database_file(&library, "").exists());
+        assert!(database_file(&old, "-wal").is_file());
+    }
+
+    fn awaiting_store(home: &LegacyHome) -> (Arc<SkillStore>, PathBuf) {
+        legacy_database(home);
+        let _incoming = incoming_sync_record(home);
+        let library = home.tmp.path().join("library");
+        let metadata = library.join("skills/.skills-manager");
+        let saved = home.tmp.path().join("incoming");
+        fs::rename(&metadata, &saved).unwrap();
+        write(&metadata, "fork-example.json", "{}");
+        adoption_begun_by_an_older_version(&library);
+        let store = app_state::initialize_cli_store().unwrap();
+        assert!(central_repo::skills_awaiting_sync_records().contains("foo"));
+        for name in ["schema.json", "skills", "scenarios"] {
+            let dst = metadata.join(name);
+            let src = saved.join(name);
+            if !dst.exists() {
+                fs::rename(src, dst).unwrap();
+            } else if src.is_dir() {
+                for entry in fs::read_dir(src).unwrap() {
+                    let entry = entry.unwrap();
+                    fs::copy(entry.path(), dst.join(entry.file_name())).unwrap();
+                }
+            } else {
+                fs::copy(src, dst).unwrap();
+            }
+        }
+        (store, metadata)
+    }
+
+    #[test]
+    fn review14_live_reindex_preserves_awaited_id_when_its_record_names_another_folder() {
+        let home = legacy_home();
+        let (store, metadata) = awaiting_store(&home);
+        let original = stored(&store, "foo").central_path;
+        let incoming = metadata.join("skills/other.json");
+        let mut data = json_at(&incoming);
+        data["skill_id"] = json!("foo");
+        save(&incoming, &data);
+
+        let result = reindex_from_metadata(&store);
+        let actual = stored(&store, "foo").central_path;
+        assert_eq!(actual, original, "conflicting incoming record, reindex={result:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review14_unreadable_awaited_receipt_keeps_the_row() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = legacy_home();
+        let (store, _) = awaiting_store(&home);
+        let receipt = home.tmp.path().join("library/.legacy-sync-records-awaited");
+        let original = stored(&store, "foo").central_path;
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&receipt).unwrap();
+        let result = reindex_from_metadata(&store);
+        drop(held);
+        assert_eq!(store.get_skill_by_id("foo").unwrap().map(|s| s.central_path),
+            Some(original), "unreadable receipt, reindex={result:?}");
+    }
+
+    /// The record of skills awaiting their sync record, kept by another
+    /// version: the reindex refuses, the row stays, and so does the record.
+    #[test]
+    fn review14_an_awaited_receipt_of_another_version_keeps_the_row() {
+        let home = legacy_home();
+        let (store, _) = awaiting_store(&home);
+        let receipt = home.tmp.path().join("library/.legacy-sync-records-awaited");
+        let original = stored(&store, "foo").central_path;
+        let mut older = json_at(&receipt);
+        older["receipt_version"] = json!(3);
+        save(&receipt, &older);
+
+        let result = reindex_from_metadata(&store);
+
+        assert!(result.is_err(), "a record of another version was read");
+        assert_eq!(store.get_skill_by_id("foo").unwrap().map(|s| s.central_path), Some(original));
+        assert_eq!(json_at(&receipt), older);
+    }
+
+    /// The old library moved in whole, `foo`'s row proving its folder by
+    /// content, and `record` kept as the record of what moved in.
+    fn moved_in_with_repoint_record(home: &LegacyHome, record: &str) -> PathBuf {
+        legacy_database(home);
+        let old = old_library(home);
+        let old_db = SkillStore::new(&database_file(&old, "")).unwrap();
+        let mut foo = stored(&old_db, "foo");
+        let hash = crate::core::content_hash::hash_directory(&old.join("skills/foo")).unwrap();
+        foo.content_hash = Some(hash);
+        old_db.upsert_skill(&foo).unwrap();
+        drop(old_db);
+        let library = database_moved_in(home);
+        fs::rename(old.join("skills"), library.join("skills")).unwrap();
+        fs::write(library.join(".legacy-repoint-from"), record).unwrap();
+        library
+    }
+
+    /// A record of what moved in that this version did not keep, of any
+    /// shape: `foo` stays where its row says, and the record stays as it is,
+    /// though this version's own record would rebind it by content.
+    #[test]
+    fn review14_a_repoint_record_of_another_version_rebinds_nothing() {
+        for shape in ["plain text", "unversioned", "3", "5", "unparseable"] {
+            let home = legacy_home();
+            let old = old_library(&home);
+            let root = old.display().to_string();
+            let record = match shape {
+                "plain text" => root,
+                "unversioned" => json!({ "legacy_root": root }).to_string(),
+                "unparseable" => "{".to_string(),
+                version => {
+                    let version: u32 = version.parse().unwrap();
+                    json!({ "receipt_version": version, "legacy_root": root }).to_string()
+                }
+            };
+            let library = moved_in_with_repoint_record(&home, &record);
+
+            let store = app_state::initialize_cli_store().unwrap();
+
+            let foo = PathBuf::from(stored(&store, "foo").central_path);
+            assert_eq!(foo, old.join("skills/foo"), "{shape}");
+            let left = fs::read_to_string(library.join(".legacy-repoint-from")).unwrap();
+            assert_eq!(left, record, "{shape}");
+        }
+        let home = legacy_home();
+        let library = moved_in_with_repoint_record(&home, &repoint_from(&old_library(&home)));
+        let store = app_state::initialize_cli_store().unwrap();
+        assert_eq!(PathBuf::from(stored(&store, "foo").central_path), library.join("skills/foo"));
+    }
+
+    #[test]
+    fn review14_late_source_after_locally_generated_record_stays_local() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        let file = metadata_dir().join("skills/known.json");
+        let original = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        convert_known(&lib);
+        assert!(deferred_edits_path().is_file());
+        assert!(baseline::load("known").unwrap().is_none());
+
+        create_preset_internal(&lib.store, "other change", None, None).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        fs::write(file, original).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(stored(&lib.store, "known").source_type, "local");
+    }
+
+    #[test]
+    fn review14_keep_local_survives_both_folder_and_record_in_transit() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        let file = metadata_dir().join("skills/known.json");
+        let folder = central_repo::skills_dir().join("known");
+        let saved = lib.tmp.path();
+        fs::rename(&file, saved.join("record")).unwrap();
+        convert_known(&lib);
+        fs::rename(&folder, saved.join("folder")).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        fs::rename(saved.join("folder"), folder).unwrap();
+        fs::rename(saved.join("record"), file).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(stored(&lib.store, "known").source_type, "local");
+    }
+
+    #[test]
+    fn review14_keep_local_and_set_tags_reach_the_same_late_record() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        let file = metadata_dir().join("skills/known.json");
+        let original = fs::read(&file).unwrap();
+        crate::core::reindex_guard::record_reindex_deferred("incoming metadata");
+        set_skill_tags_internal(&lib.store, "known", &["mine".into()]).unwrap();
+        fs::remove_file(&file).unwrap();
+        convert_known(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        fs::write(file, original).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(stored(&lib.store, "known").source_type, "local");
+        assert_eq!(actual_tags(&lib, "known"), vec!["mine"]);
+    }
+
+    #[test]
+    fn review14_tag_command_after_empty_reindex_keeps_unread_branch() {
+        let lib = review10_deferred_library();
+        set_skill_tags_internal(&lib.store, "known", &["first".into()]).unwrap();
+        let metadata = metadata_dir();
+        let away = lib.tmp.path().join("metadata-away");
+        fs::rename(&metadata, &away).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        fs::rename(away, &metadata).unwrap();
+        let record = metadata.join("skills/known.json");
+        let mut updated = json_at(&record);
+        updated["source"]["branch"] = json!("remote-change");
+        save(&record, &updated);
+
+        set_skill_tags_internal(&lib.store, "known", &["second".into()]).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(stored(&lib.store, "known").source_branch.as_deref(), Some("remote-change"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review14_record_write_failure_preserves_previous_tag_checkpoint() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lib = review10_deferred_library();
+        let (file, mut data) = change_tags_in_both_records(&lib);
+        data["tags"] = json!(["x", "y", "z"]);
+        save(&file, &data);
+        lib.store.set_tags_for_skill("known", &["x".into(), "y".into(), "z".into()]).unwrap();
+        reuse_deleted_tag(&lib);
+        assert_eq!(json_at(&file)["tags"], json!(["x", "z"]));
+
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        let failed = rename_tag_internal(&lib.store, "z", "w");
+        drop(held);
+        assert!(failed.is_err());
+        assert_eq!(json_at(&file)["tags"], json!(["x", "z"]));
+
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), vec!["w", "x"]);
+    }
+
+    /// The prior tip kept each tag watermark as the digest of the file it
+    /// read: this version cannot read that journal, refuses the reindex, and
+    /// leaves the journal as it is.
+    #[test]
+    fn review14_prior_tip_watermark_preserves_an_applied_rename() {
+        use sha2::{Digest, Sha256};
+        let lib = review10_deferred_library();
+        let (file, _) = change_tags_in_both_records(&lib);
+        reuse_deleted_tag(&lib);
+        let journal = deferred_edits_path();
+        let mut kept = json_at(&journal);
+        let hash = format!("{:x}", Sha256::digest(fs::read(&file).unwrap()));
+        kept["tag_watermarks"] = json!({ "skills/known.json": { "seq": 1, "file_sha256": hash } });
+        save(&journal, &kept);
+
+        assert!(reindex_from_metadata(&lib.store).is_err(), "the prior tip's journal was read");
+        assert_eq!(json_at(&journal), kept);
+    }
+
+    #[test]
+    fn review14_file_renamed_after_tag_replay_keeps_its_result() {
+        let lib = review10_deferred_library();
+        let (file, _) = change_tags_in_both_records(&lib);
+        reuse_deleted_tag(&lib);
+        fs::rename(&file, file.with_file_name("incoming.JSON")).unwrap();
+
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), vec!["x"]);
+    }
+
+    #[test]
+    fn review14_new_id_at_watermarked_path_gets_global_tag_edit() {
+        let lib = review10_deferred_library();
+        let (file, mut data) = change_tags_in_both_records(&lib);
+        crate::commands::skills::delete_tag_internal(&lib.store, "x").unwrap();
+        set_skill_tags_internal(&lib.store, "known", &["x".into()]).unwrap();
+        assert_eq!(json_at(&file)["tags"], json!(["x"]));
+        write(&central_repo::skills_dir(), "other/SKILL.md", "---\nname: other\n---");
+        data["skill_id"] = json!("other");
+        data["path"] = json!("other");
+        data["path_key"] = json!("other");
+        data["tags"] = json!(["x"]);
+        save(&file, &data);
+
+        reindex_from_metadata(&lib.store).unwrap();
+        assert!(actual_tags(&lib, "other").is_empty(), "new occupant kept the deleted tag");
+    }
+
+    #[test]
+    fn review14_locally_generated_member_record_does_not_acknowledge_delivery() {
+        let lib = review10_deferred_library();
+        let preset = create_preset_internal(&lib.store, "team", None, None).unwrap();
+        set_preset_skills_internal(&lib.store, &preset.id, &["known".into()], true).unwrap();
+        record_skill_tool_toggle(&lib.store, &preset.id, "known", "cursor", true).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        let member = metadata_dir().join("scenario-skills").join(&preset.id).join("known.json");
+        let before = fs::read(&member).unwrap();
+        fs::remove_file(&member).unwrap();
+        crate::core::reindex_guard::record_reindex_deferred("member file in transit");
+        record_skill_tool_toggle(&lib.store, &preset.id, "known", "cursor", false).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        fs::write(member, before).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        let tools = lib.store.get_scenario_skill_tool_toggles(&preset.id, "known").unwrap();
+        assert!(tools.iter().any(|t| t.tool == "cursor" && !t.enabled), "{tools:?}");
+    }
+
+    /// The whole membership an earlier version journaled: this version
+    /// cannot read that journal, refuses the reindex, and leaves the journal
+    /// as it is.
+    #[test]
+    fn review14_older_whole_membership_preserves_reordered_rows() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        let preset = create_preset_internal(&lib.store, "team", None, None).unwrap();
+        set_preset_skills_internal(&lib.store, &preset.id, &["known".into(), "other".into()], true)
+            .unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        let dir = metadata_dir().join("scenario-skills").join(&preset.id);
+        let mut known = json_at(&dir.join("known.json"));
+        let mut other = json_at(&dir.join("other.json"));
+        known["sort_order"] = json!(1);
+        other["sort_order"] = json!(0);
+        let old = json!({"preset_members":{(preset.id.as_str()):[other, known]}});
+        save(&deferred_edits_path(), &old);
+
+        let reindexed = reindex_from_metadata(&lib.store);
+
+        assert!(reindexed.is_err(), "an earlier version's journal was read");
+        assert_eq!(json_at(&deferred_edits_path()), old);
+        let members = lib.store.get_skill_ids_for_scenario(&preset.id).unwrap();
+        assert_eq!(members, vec!["known", "other"]);
+    }
+
+    #[test]
+    fn review14_path_of_deleted_row_is_available_to_earlier_upsert() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        let skills = metadata_dir().join("skills");
+        let files = fs::read_dir(&skills).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(files.len(), 2);
+        let recipient = json_at(&files[0]);
+        let previous = json_at(&files[1]);
+        let new_folder = previous["path"].as_str().unwrap();
+        let mut updated = recipient.clone();
+        updated["path"] = json!(new_folder);
+        updated["path_key"] = json!(new_folder);
+        save(&files[0], &updated);
+        let mut gone = previous.clone();
+        gone["path"] = json!("removed-on-other-device");
+        gone["path_key"] = gone["path"].clone();
+        save(&files[1], &gone);
+
+        reindex_from_metadata(&lib.store).unwrap();
+        let id = recipient["skill_id"].as_str().unwrap();
+        assert_eq!(PathBuf::from(stored(&lib.store, id).central_path), central_repo::skills_dir().join(new_folder));
+    }
+
+    #[test]
+    fn review14_v4_receipt_saved_before_proof_keeps_v3_restriction() {
+        let home = legacy_home();
+        let library = moved_by_an_earlier_version_beside_another(&home, "foo");
+        let old = old_library(&home);
+        fs::rename(library.join("skills/foo-retained"), home.tmp.path().join("original")).unwrap();
+        // aaeb2f0 saved this translated v3 record while marking foo as awaiting sync,
+        // before prove_what_moved had an opportunity to narrow the evidence.
+        let receipt = json!({
+            "receipt_version":4, "legacy_root":old.display().to_string(),
+            "historical_unlisted_reconcile":true, "pending_sync_ids":["foo"],
+            "adopted_paths":[], "adopted_digests":{}
+        });
+        save(&library.join(".legacy-repoint-from"), &receipt);
+        let store = app_state::initialize_cli_store().unwrap();
+        assert_eq!(PathBuf::from(stored(&store, "foo").central_path), old.join("skills/foo"));
+    }
+
+    #[test]
+    fn review14_distinct_opaque_fallback_names_remain_intact() {
+        let lib = review10_deferred_library();
+        reindex_from_metadata(&lib.store).unwrap();
+        let skills = metadata_dir().join("skills");
+        let canonical = skills.join("known.json");
+        let mut other = json_at(&canonical);
+        other["skill_id"] = json!("other");
+        other["path"] = json!("other");
+        other["path_key"] = json!("other");
+        save(&canonical, &other);
+        fs::write(skills.join("KNOWN-1.JSON"), b"{").unwrap();
+        fs::create_dir(skills.join("known-2.json")).unwrap();
+        assert!(reindex_from_metadata(&lib.store).is_err());
+        write_all_from_db(&lib.store).unwrap();
+        assert_eq!(fs::read(skills.join("KNOWN-1.JSON")).unwrap(), b"{");
+        assert!(skills.join("known-2.json").is_dir());
+        assert_eq!(json_at(&skills.join("known-3.json"))["skill_id"], json!("known"));
+        assert_eq!(json_at(&canonical)["skill_id"], json!("other"));
+    }
+
+    #[test]
+    fn review14_full_write_before_first_reindex_keeps_opaque_incoming_record() {
+        let lib = review10_deferred_library();
+        reindex_from_metadata(&lib.store).unwrap();
+        let skills = metadata_dir().join("skills");
+        let file = skills.join("known.json");
+        let mut other = json_at(&file);
+        other["skill_id"] = json!("other");
+        other["path"] = json!("other");
+        other["path_key"] = json!("other");
+        save(&file, &other);
+        let incoming = skills.join("known-1.json");
+        fs::write(&incoming, b"{").unwrap();
+
+        let result = create_preset_internal(&lib.store, "unrelated", None, None);
+        assert_eq!(fs::read(&incoming).ok(), Some(vec![b'{']), "preset result={result:?}");
+    }
+
+    #[test]
+    fn review14_awaited_row_survives_when_its_directory_is_in_transit() {
+        let home = legacy_home();
+        let (store, _) = awaiting_store(&home);
+        let original = stored(&store, "foo").central_path;
+        let away = home.tmp.path().join("folder-in-transit");
+        fs::rename(&original, &away).unwrap();
+        let result = reindex_from_metadata(&store);
+        fs::rename(away, &original).unwrap();
+        assert_eq!(store.get_skill_by_id("foo").unwrap().map(|s| s.central_path),
+            Some(original), "reindex={result:?}, awaiting={:?}", central_repo::skills_awaiting_sync_records());
+    }
+
+    #[test]
+    fn review14_live_delivery_settles_genuine_adoption() {
+        let home = legacy_home();
+        let (store, metadata) = awaiting_store(&home);
+        let original = stored(&store, "foo").central_path;
+        crate::core::sync_metadata::with_repo_lock("backup reconciliation", || {
+            crate::commands::git_backup::reconcile_skills_index_unlocked(&store)
+        }).unwrap();
+        assert_eq!(stored(&store, "foo").central_path, original);
+        assert_eq!(json_at(&metadata.join("skills/foo.json"))["skill_id"], json!("foo"));
+        assert!(!central_repo::skills_awaiting_sync_records().contains("foo"));
+        assert!(store.get_skill_by_id("other").unwrap().is_some());
+    }
 }

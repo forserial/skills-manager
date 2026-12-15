@@ -164,23 +164,13 @@ const LEGACY_SYNC_RECORDS_AWAITED: &str = ".legacy-sync-records-awaited";
 /// makes one when it opens without it.
 pub(crate) const SECRET_KEY_FILE_NAME: &str = ".secret.key";
 
-/// The version of [`LegacyAdoption`] and [`LegacyRepointRecord`] this
-/// version keeps. A record without it is an earlier version's, whose paths
-/// say less than they seem to (sm-2eo.7 R8). One of
-/// [`LISTING_RECEIPT_VERSION`] digested what was moving as one stream
-/// ([`streamed_digest`]), and kept no digest of some of what moved
-/// (sm-2eo.7 R10).
+/// The version of [`LegacyAdoption`] this version keeps, and the only one it
+/// reads: a record of any other says less than this version needs to tell
+/// what moved, and the library is not opened with it (sm-2eo.7 R14).
 const RECEIPT_VERSION: u32 = 3;
 
-/// The first version of the records that lists exactly what moved.
-const LISTING_RECEIPT_VERSION: u32 = 2;
-
-/// The version of [`LegacyRepointRecord`] this version keeps. One of
-/// [`RECEIPT_VERSION`] may be an earlier version's of a listing record, which
-/// kept, of a list that missed a digest, only that it was not whole
-/// ([`LegacyRepointRecord::historical_unlisted_reconcile`]): what it listed
-/// is gone, and no path of it is proven moved in by its name (sm-2eo.7 R12),
-/// even when nothing of the list is left (R13).
+/// The version of [`LegacyRepointRecord`] this version keeps, and the only
+/// one it reads (sm-2eo.7 R14).
 const REPOINT_RECEIPT_VERSION: u32 = 4;
 
 /// How far taking in the old library got, as [`LEGACY_ADOPTION_PENDING`]
@@ -199,13 +189,12 @@ struct LegacyAdoption {
     /// All of them are in, or there were none.
     db_handoff_complete: bool,
     /// The key its settings are encrypted with is in too: the database may
-    /// open. A record from before the key moved with the database says
-    /// false, and the key is looked for where it was.
+    /// open.
     key_handoff_complete: bool,
-    /// Which of the database's files and its key were in the old library
-    /// when the handoff began, by name, kept before the first of them moved:
-    /// each is waited for until it is here. `None` in a record from before
-    /// these were kept, or before the handoff began.
+    /// Which of the database's files and its key are to be in the library
+    /// once the handoff is done, by name, kept before the first of them
+    /// moved: each is waited for until it is here. `None` before the handoff
+    /// began.
     expected_db_files: Option<BTreeSet<String>>,
     /// Those of them that are in.
     moved_db_files: BTreeSet<String>,
@@ -214,22 +203,6 @@ struct LegacyAdoption {
     /// database opens, each is moved, or taken for in, only while it still
     /// holds that (sm-2eo.7 R10, R11).
     expected_db_digests: BTreeMap<String, String>,
-    /// Of those, the ones an earlier version's record says were moving or
-    /// moved without keeping what they held. Each is bound to what it holds
-    /// the first time a start finds it in the old library
-    /// ([`Self::bind_unbound_db_files`]); a WAL or SHM only as
-    /// [`Self::sidecars_bind_at_first_sight`] says. One already here cannot
-    /// be told from another database's: the database file and key are taken
-    /// as they are, and a WAL or SHM is never opened (sm-2eo.7 R11).
-    unbound_db_files: BTreeSet<String>,
-    /// The record is an earlier version's that never listed what moved: a
-    /// WAL or SHM of [`Self::unbound_db_files`] is bound to what the old
-    /// library holds, as the database file and key are. A listing record's
-    /// never is, nor one kept before this was: another database's WAL in its
-    /// place would open as the old one's. The handoff waits until the whole
-    /// database is in the old library again ([`Self::begin_again_if_reunited`])
-    /// (sm-2eo.7 R12).
-    sidecars_bind_at_first_sight: bool,
     /// The one that was moving when the record was last kept: in, if it is
     /// no longer in the old library and what is here holds what it held.
     in_flight_db_file: Option<InFlightDbFile>,
@@ -244,31 +217,20 @@ struct LegacyAdoption {
     /// The entry that was moving when the record was last kept, kept before
     /// it moved: in, if it is here and no longer in the old library.
     in_flight_move: Option<InFlightMove>,
-    /// A folder that was moving whose place here was taken before it moved,
-    /// as it was then: it moves in entry by entry, each only while it holds
-    /// what it held then, and stays kept until none of it is left in the old
-    /// library (sm-2eo.7 R13).
-    in_flight_merge: Option<InFlightMove>,
-    /// The record was the empty one an earlier version wrote before its
-    /// first move: the move began, and how far it got is unknown. Kept until
-    /// the database and its key are all in.
+    /// Each folder that was moving whose place here was taken before it
+    /// moved, by its path in the old library, as it was then: it moves in
+    /// entry by entry, each only while it holds what it held then, and stays
+    /// kept until none of it is left in the old library (sm-2eo.7 R13). One
+    /// is kept for each such folder, however many are unfinished (R14).
+    in_flight_merges: BTreeMap<String, InFlightMove>,
+    /// The record was empty: an adoption began, and how far it got is
+    /// unknown. Kept until the database and its key are all in.
     begun_unrecorded: bool,
-    /// The record was an earlier version's that did not list what moved:
-    /// what it says moved in vouches for itself alone, and what else of the
-    /// old library is here is to be proven its own
-    /// ([`LegacyRepointRecord::historical_unlisted_reconcile`]).
-    #[serde(skip)]
-    older_receipt: bool,
-    /// What an earlier version's list of what moved names without a digest
-    /// of it ([`LegacyRepointRecord::historical_undigested_paths`]).
-    #[serde(skip)]
-    undigested_paths: BTreeSet<String>,
 }
 
 /// An entry of the old library on its way in: where it is in the old
 /// library, what moves with it, and what it held before it moved
-/// ([`entry_digest`]; empty in a record from before that was kept), with
-/// what each folder in it held (none in a record from before that was).
+/// ([`entry_digest`]), with what each folder in it held.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct InFlightMove {
@@ -276,26 +238,17 @@ struct InFlightMove {
     paths: BTreeSet<String>,
     digest: String,
     digests: BTreeMap<String, String>,
-    /// A record of [`LISTING_RECEIPT_VERSION`] kept `digest`, which may be
-    /// a [`streamed_digest`]: either way of digesting proves what it held.
-    streamed: bool,
 }
 
 impl InFlightMove {
-    /// Whether `path`, whose [`entry_digest`] is `digest`, holds what the
-    /// entry held before it moved: never when that was not kept.
-    fn holds(&self, path: &Path, digest: &str) -> Result<bool> {
-        if self.digest.is_empty() {
-            return Ok(false);
-        }
-        if digest == self.digest {
-            return Ok(true);
-        }
-        Ok(self.streamed && streamed_digest(path)? == self.digest)
+    /// Whether an entry whose [`entry_digest`] is `digest` holds what this
+    /// one held before it moved.
+    fn holds(&self, digest: &str) -> bool {
+        !self.digest.is_empty() && digest == self.digest
     }
 
     /// Whether what is left of the folder at `path`, being merged into the
-    /// library ([`LegacyAdoption::in_flight_merge`]), holds what it held:
+    /// library ([`LegacyAdoption::in_flight_merges`]), holds what it held:
     /// each entry still in it as it was, and nothing made in it since.
     fn holds_what_is_left(&self, path: &Path) -> Result<bool> {
         if !is_plain_dir_at(path) {
@@ -316,38 +269,11 @@ impl InFlightMove {
 }
 
 /// A file of the database on its way in, and what it held before it moved
-/// ([`entry_digest`]). An earlier version kept its name alone: what is here
-/// under that name is then never taken for it (sm-2eo.7 R9).
+/// ([`entry_digest`]).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(from = "KeptInFlightDbFile")]
 struct InFlightDbFile {
     name: String,
     digest: String,
-}
-
-/// [`InFlightDbFile`] as a record keeps it.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum KeptInFlightDbFile {
-    /// An earlier version's: the name alone.
-    Name(String),
-    Digested {
-        name: String,
-        #[serde(default)]
-        digest: String,
-    },
-}
-
-impl From<KeptInFlightDbFile> for InFlightDbFile {
-    fn from(kept: KeptInFlightDbFile) -> Self {
-        match kept {
-            KeptInFlightDbFile::Name(name) => Self {
-                name,
-                digest: String::new(),
-            },
-            KeptInFlightDbFile::Digested { name, digest } => Self { name, digest },
-        }
-    }
 }
 
 impl LegacyAdoption {
@@ -359,9 +285,13 @@ impl LegacyAdoption {
         }
     }
 
-    /// The record in `base`, if an adoption is unfinished there, as this
-    /// version keeps it. One that cannot be read is an error: it may stand
-    /// for a database part moved.
+    /// The record in `base`, if an adoption is unfinished there. An empty
+    /// one says an adoption began and nothing of how far it got
+    /// ([`Self::begun_unrecorded`]). One that cannot be read, that another
+    /// version kept, or that does not say what each of the database's files
+    /// held before it moved is an error: it may stand for a database part
+    /// moved, and what it says of that is not this version's to tell
+    /// (sm-2eo.7 R14).
     fn read(base: &Path) -> Result<Option<Self>> {
         let path = base.join(LEGACY_ADOPTION_PENDING);
         let kept = match fs::read(&path) {
@@ -371,56 +301,87 @@ impl LegacyAdoption {
                 return Err(err).with_context(|| format!("Cannot read {}", path.display()));
             }
         };
-        let record: Self = match kept.iter().all(u8::is_ascii_whitespace) {
-            true => Self::default(),
-            false => serde_json::from_slice(&kept).with_context(|| {
-                format!(
-                    "The record of taking in the old library, {}, cannot be read; the library \
-                     is not opened while its database may be part moved",
-                    path.display()
-                )
-            })?,
-        };
-        Ok(Some(record.as_this_version_keeps_it()))
+        if kept.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Some(Self {
+                begun_unrecorded: true,
+                ..Self::begun()
+            }));
+        }
+        let record: Self = serde_json::from_slice(&kept).with_context(|| {
+            format!(
+                "The record of taking in the old library, {}, cannot be read; the library is \
+                 not opened while its database may be part moved",
+                path.display()
+            )
+        })?;
+        anyhow::ensure!(
+            record.receipt_version == RECEIPT_VERSION,
+            "The record of taking in the old library, {}, was kept by another version of \
+             Skills Manager, and this one cannot tell from it what of the old database moved; \
+             the library is not opened while its database may be part moved. Put each of the \
+             database's files and its key that moved into {} back into the old library beside \
+             the rest, remove {}, and try again",
+            path.display(),
+            base.display(),
+            path.display()
+        );
+        anyhow::ensure!(
+            record.says_what_each_file_held(),
+            "The record of taking in the old library, {}, does not say what each of the old \
+             database's files held before it moved, and this version cannot tell them from \
+             another database's; the library is not opened while its database may be part \
+             moved. Put each of the database's files and its key that moved into {} back into \
+             the old library beside the rest, remove {}, and try again",
+            path.display(),
+            base.display(),
+            path.display()
+        );
+        Ok(Some(record))
     }
 
-    /// An earlier version's record, as this version keeps it. One that says
-    /// the database did not begin to move may be the empty record an
-    /// earlier version wrote before its first move, rewritten without
-    /// saying so: how far the move got is unknown. What it says moved in
-    /// may hold what was made in it since ([`only_themselves`]). The
-    /// database's files it names kept nothing of what they held
-    /// ([`Self::unbound_db_files`]).
-    fn as_this_version_keeps_it(mut self) -> Self {
-        if self.receipt_version >= RECEIPT_VERSION {
-            return self;
+    /// Whether the record says, of each of the database's files and its key
+    /// it was to move and of each that moved, what it held before it moved,
+    /// as this version keeps it from the plan on (sm-2eo.7 R14). There is
+    /// nothing to say before the handoff began, nor once all are in.
+    fn says_what_each_file_held(&self) -> bool {
+        if self.database_is_in() {
+            return true;
         }
-        let mut paths = std::mem::take(&mut self.adopted_paths);
-        let listed = self.receipt_version >= LISTING_RECEIPT_VERSION;
-        if !listed {
-            if !self.db_handoff_started && !self.db_handoff_complete {
-                self.begun_unrecorded = true;
-            }
-            paths = only_themselves(paths);
-            self.older_receipt = true;
-            self.sidecars_bind_at_first_sight = true;
+        let Some(expected) = &self.expected_db_files else {
+            let began = self.db_handoff_started || self.db_handoff_complete;
+            return !began && self.moved_db_files.is_empty();
+        };
+        expected
+            .iter()
+            .chain(&self.moved_db_files)
+            .all(|name| self.expected_db_digests.contains_key(name))
+    }
+
+    /// An error when the record was left empty, and no plan was kept since,
+    /// and the library `into` already holds any of the database's files or
+    /// its key: the record says nothing of what each held before it moved,
+    /// so they cannot be told from another database's, and nothing opens
+    /// them (sm-2eo.7 R14). Put back with the rest of the database, they
+    /// move in as one. A record that kept a plan says what each held.
+    fn ensure_accounts_for_the_database_here(&self, into: &Path) -> Result<()> {
+        if !self.begun_unrecorded || self.expected_db_files.is_some() {
+            return Ok(());
         }
-        let (digested, undigested) = only_digested(paths, &self.adopted_digests);
-        self.adopted_paths = digested;
-        if listed {
-            self.undigested_paths = undigested;
-        }
-        let named = self.expected_db_files.iter().flatten().chain(&self.moved_db_files);
-        let unbound: BTreeSet<String> = named
-            .filter(|name| !self.expected_db_digests.contains_key(*name))
-            .cloned()
-            .collect();
-        self.unbound_db_files.extend(unbound);
-        if let Some(moving) = &mut self.in_flight_move {
-            moving.streamed = true;
-        }
-        self.receipt_version = RECEIPT_VERSION;
-        self
+        let here: Vec<String> =
+            handoff_files().into_iter().filter(|name| is_taken(&into.join(name))).collect();
+        anyhow::ensure!(
+            here.is_empty(),
+            "The record of taking in the old library, {}, is empty and does not say what each \
+             of the old database's files held before it moved, and {} already holds {}: whether \
+             they are the old database's cannot be told, and the library is not opened with \
+             them. Move each of them back into the old library beside the rest of its database \
+             and its key, so none is in {}, and try again: the database then moves in as one",
+            into.join(LEGACY_ADOPTION_PENDING).display(),
+            into.display(),
+            here.join(", "),
+            into.display()
+        );
+        Ok(())
     }
 
     /// Keep the record in `base`, replacing the last one whole: a crash
@@ -474,17 +435,10 @@ impl LegacyAdoption {
         };
         let (source, here) = (from.join(&in_flight.rel), into.join(&in_flight.rel));
         if is_taken(&source) {
-            // An earlier version kept nothing it held to check: what is
-            // there moves as this version finds it.
-            if in_flight.digest.is_empty() {
-                self.in_flight_move = None;
-                self.save(into)?;
-                return Ok(false);
-            }
             let held = entry_digest(&source).with_context(|| {
                 format!("Cannot read {} to tell whether it is still to move", source.display())
             })?;
-            if !in_flight.holds(&source, &held)? {
+            if !in_flight.holds(&held) {
                 record_startup_error(format!(
                     "central repo: {} is not what was moving into the library when a start \
                      stopped, and nothing more of the old library moves in while it is there; \
@@ -500,7 +454,7 @@ impl LegacyAdoption {
                 let survey = survey_entry(&here, &in_flight.rel).with_context(|| {
                     format!("Cannot read {} to tell whether it moved in", here.display())
                 })?;
-                in_flight.holds(&here, &survey.digest)?.then_some(survey.digests)
+                in_flight.holds(&survey.digest).then_some(survey.digests)
             }
             false => None,
         };
@@ -529,7 +483,7 @@ impl LegacyAdoption {
         let survey = survey_entry(&source, &in_flight.rel).with_context(|| {
             format!("Cannot read {} to tell whether it is still to move", source.display())
         })?;
-        if !in_flight.holds(&source, &survey.digest)? {
+        if !in_flight.holds(&survey.digest) {
             record_startup_error(format!(
                 "central repo: {} changed while it was to move into the library; put back what \
                  was there, or move it out of the old library, and start again",
@@ -554,17 +508,19 @@ impl LegacyAdoption {
     /// (`survey`), whose place in `into` was taken before it moved. A folder
     /// of the old library's root, whose place is a folder too, moves in
     /// entry by entry ([`adopt_legacy_entries`]), kept as it is now in
-    /// [`Self::in_flight_merge`] until none of it is left: a start that stops
-    /// first never takes another put there for it (sm-2eo.7 R13). One in such
-    /// a folder is kept by that folder's record, and stays. Anything else
-    /// stays kept as moving, and nothing more of the old library moves in
-    /// until one of them is moved aside. Says whether the rest may move.
+    /// [`Self::in_flight_merges`] until none of it is left: a start that stops
+    /// first never takes another put there for it (sm-2eo.7 R13), nor does
+    /// one that finds another such folder later (R14). One in such a folder
+    /// is kept by that folder's record, and stays. Anything else stays kept
+    /// as moving, and nothing more of the old library moves in until one of
+    /// them is moved aside. Says whether the rest may move.
     fn merge_in_flight_move(&mut self, from: &Path, into: &Path, survey: Survey) -> Result<bool> {
         let in_flight = self.in_flight_move.take().unwrap_or_default();
         let (source, dest) = (from.join(&in_flight.rel), into.join(&in_flight.rel));
-        let merging = self.in_flight_merge.as_ref();
-        let kept_by_its_folder =
-            merging.is_some_and(|merge| in_flight.rel.starts_with(&format!("{}/", merge.rel)));
+        let kept_by_its_folder = self
+            .in_flight_merges
+            .keys()
+            .any(|merging| in_flight.rel.starts_with(&format!("{merging}/")));
         let mergeable =
             !in_flight.rel.contains('/') && is_plain_dir_at(&source) && is_plain_dir_at(&dest);
         if !kept_by_its_folder && !mergeable {
@@ -579,55 +535,62 @@ impl LegacyAdoption {
             return Ok(false);
         }
         if !kept_by_its_folder {
-            self.in_flight_merge = Some(InFlightMove {
+            let merge = InFlightMove {
                 paths: survey.paths,
                 digests: survey.digests,
                 digest: survey.digest,
-                streamed: false,
                 ..in_flight
-            });
+            };
+            self.in_flight_merges.entry(merge.rel.clone()).or_insert(merge);
         }
         self.save(into)?;
         Ok(true)
     }
 
-    /// Settle the folder that was merging into the library from `from` when
-    /// the record was last kept in `into` ([`Self::in_flight_merge`]): done
-    /// once none of it is left in the old library. Says whether its merge may
-    /// go on: only while what is left of it holds what it held. Anything else
-    /// there may be another's, and nothing more of the old library moves in
-    /// while it is (sm-2eo.7 R13).
-    fn settle_in_flight_merge(&mut self, from: &Path, into: &Path) -> Result<bool> {
-        let Some(merge) = &self.in_flight_merge else {
-            return Ok(true);
-        };
-        let source = from.join(&merge.rel);
-        if !is_taken(&source) {
-            self.in_flight_merge = None;
+    /// Settle each folder that was merging into the library from `from` when
+    /// the record was last kept in `into` ([`Self::in_flight_merges`]): done
+    /// once none of it is left in the old library. Says whether the merges
+    /// may go on: only while what is left of each holds what it held.
+    /// Anything else there may be another's, and nothing more of the old
+    /// library moves in while it is (sm-2eo.7 R13).
+    fn settle_in_flight_merges(&mut self, from: &Path, into: &Path) -> Result<bool> {
+        let drained: Vec<String> = self
+            .in_flight_merges
+            .keys()
+            .filter(|rel| !is_taken(&from.join(rel.as_str())))
+            .cloned()
+            .collect();
+        if !drained.is_empty() {
+            for rel in drained {
+                self.in_flight_merges.remove(&rel);
+            }
             self.save(into)?;
-            return Ok(true);
         }
-        if merge.holds_what_is_left(&source)? {
-            return Ok(true);
+        for merge in self.in_flight_merges.values() {
+            let source = from.join(&merge.rel);
+            if !merge.holds_what_is_left(&source)? {
+                record_startup_error(format!(
+                    "central repo: {} is not what was moving into the library entry by entry \
+                     when a start stopped, and nothing more of the old library moves in while \
+                     it is there; put back what was there, or move it out of the old library, \
+                     and start again",
+                    source.display()
+                ));
+                return Ok(false);
+            }
         }
-        record_startup_error(format!(
-            "central repo: {} is not what was moving into the library entry by entry when a \
-             start stopped, and nothing more of the old library moves in while it is there; put \
-             back what was there, or move it out of the old library, and start again",
-            source.display()
-        ));
-        Ok(false)
+        Ok(true)
     }
 
     /// Settle the folder `source`, at `rel` in the old library, once merged
-    /// into the library entry by entry: when it was [`Self::in_flight_merge`]
-    /// and none of it is left, it is removed, and no longer kept as moving.
+    /// into the library entry by entry: when it is one of
+    /// [`Self::in_flight_merges`] and none of it is left, it is removed, and
+    /// no longer kept as moving.
     fn finish_merge(&mut self, source: &Path, rel: &str, library: &Path) -> Result<()> {
-        let is_merging = self.in_flight_merge.as_ref().is_some_and(|merge| merge.rel == rel);
-        if !is_merging || fs::remove_dir(source).is_err() {
+        if !self.in_flight_merges.contains_key(rel) || fs::remove_dir(source).is_err() {
             return Ok(());
         }
-        self.in_flight_merge = None;
+        self.in_flight_merges.remove(rel);
         self.save(library)
     }
 
@@ -641,9 +604,6 @@ impl LegacyAdoption {
         let Some(InFlightDbFile { name, digest }) = self.in_flight_db_file.clone() else {
             return Ok(());
         };
-        if !digest.is_empty() {
-            self.expected_db_digests.entry(name.clone()).or_insert(digest.clone());
-        }
         let (source, dest) = (from.join(&name), into.join(&name));
         match (is_taken(&source), is_taken(&dest)) {
             (true, false) => {}
@@ -651,14 +611,6 @@ impl LegacyAdoption {
                 let held = entry_digest(&dest).with_context(|| {
                     format!("Cannot read {} to tell whether it moved in", dest.display())
                 })?;
-                anyhow::ensure!(
-                    !digest.is_empty(),
-                    "The old library's {name} was moving into the library when a start stopped, \
-                     and whether {} is that file cannot be told; put it back into {} if it is, \
-                     or move it aside, and try again",
-                    dest.display(),
-                    from.display()
-                );
                 anyhow::ensure!(
                     held == digest,
                     "{} is not the old library's {name}, which was moving into the library when \
@@ -677,79 +629,56 @@ impl LegacyAdoption {
         Ok(())
     }
 
-    /// Bind each of [`Self::unbound_db_files`] that this start finds in the
-    /// old library `from` to what it holds now, and keep that in `into`
-    /// before any of them moves. One the record says moved, and that is
-    /// back in the old library and not here, was put back to move in again
-    /// as this version moves it: the owner's word that it is the old
-    /// library's (sm-2eo.7 R11). A WAL or SHM is bound so only while
-    /// [`Self::sidecars_bind_at_first_sight`] (R12).
-    fn bind_unbound_db_files(&mut self, from: &Path, into: &Path) -> Result<()> {
-        let unbound: Vec<String> = self.unbound_db_files.iter().cloned().collect();
-        let mut bound_any = false;
-        for name in unbound {
-            let (source, dest) = (from.join(&name), into.join(&name));
-            let here = self.moved_db_files.contains(&name) && is_taken(&dest);
-            let waits_for_its_family = is_sidecar(&name) && !self.sidecars_bind_at_first_sight;
-            let settled = here || self.expected_db_digests.contains_key(&name);
-            if settled || waits_for_its_family || !is_taken(&source) {
-                continue;
-            }
-            let digest = entry_digest(&source)
-                .with_context(|| format!("Cannot read the old library's {}", source.display()))?;
-            self.moved_db_files.remove(&name);
-            self.expected_db_digests.insert(name.clone(), digest);
-            self.unbound_db_files.remove(&name);
-            bound_any = true;
-        }
-        match bound_any {
-            true => self.save(into),
-            false => Ok(()),
-        }
-    }
-
-    /// Begin the database's handoff again, from the old library `from`, once
-    /// the whole database is back there and none of it is in `into`: as a
-    /// refusal of a file kept nothing of tells the owner to put it
-    /// (sm-2eo.7 R12). Only a handoff some file of which moved can have been
-    /// put back: one that stopped before any moved is still the plan it was,
-    /// and goes on as it is (R13). Each of its files must be there again, and
-    /// hold what it held when the handoff began wherever that was kept: else
-    /// an error, and the record stays as it is. The next plan keeps what each
-    /// was proven to hold, binds the rest to what they hold, and replaces
-    /// this one in a single save: a start that stops between the two never
-    /// leaves a record that forgot them (R13).
-    fn begin_again_if_reunited(&mut self, from: &Path, into: &Path) -> Result<()> {
-        let Some(expected) = &self.expected_db_files else {
+    /// Go on with the database's handoff from the old library `from` once
+    /// the owner has put back there each of its files that had moved, so
+    /// none of the database or its key is in `into`, as a refusal tells them
+    /// to (sm-2eo.7 R12). Only a handoff some file of which moved can have
+    /// been put back: one that stopped before any moved goes on as it is
+    /// (R13). The plan stays the one the handoff began with, and so does what
+    /// each of its files held then: each must be there again holding that,
+    /// and no WAL or SHM it did not list may be beside them, which could be
+    /// another database's and would change what this one holds once it opens
+    /// (R14). Else an error, and the record stays as it is. A listed SHM that
+    /// is gone no longer moves: it holds none of the database, and SQLite
+    /// makes it again. What had moved is forgotten in a single save.
+    fn resume_if_reunited(&mut self, from: &Path, into: &Path) -> Result<()> {
+        let Some(mut expected) = self.expected_db_files.clone() else {
             return Ok(());
         };
         if self.moved_db_files.is_empty() {
             return Ok(());
         }
-        let family = handoff_files();
-        let none_here = !family.iter().any(|name| is_taken(&into.join(name)));
+        let none_here = !handoff_files().iter().any(|name| is_taken(&into.join(name)));
         if self.database_is_in() || !none_here || !is_taken(&from.join(DB_FILE_NAME)) {
             return Ok(());
         }
-        // The SHM holds none of the database: SQLite makes it again.
-        let named = expected.iter().chain(&self.moved_db_files);
-        if let Some(away) = named.filter(|name| !is_sidecar_index(name)).find(|name| {
-            !is_taken(&from.join(name))
-        }) {
+        let unlisted = database_files().into_iter().find(|name| {
+            is_sidecar(name) && !expected.contains(name) && is_taken(&from.join(name))
+        });
+        if let Some(unlisted) = unlisted {
             anyhow::bail!(
-                "The old library's {away} is not in {} with the rest of its database; put it \
+                "{} is beside the old library's database, and was not there when the database \
+                 began to move into the library: it may be another database's, and would change \
+                 what this one holds once it opens. Move it aside and try again",
+                from.join(unlisted).display()
+            );
+        }
+        for name in expected.clone() {
+            let source = from.join(&name);
+            if !is_taken(&source) && is_sidecar_index(&name) {
+                expected.remove(&name);
+                self.expected_db_digests.remove(&name);
+                continue;
+            }
+            anyhow::ensure!(
+                is_taken(&source),
+                "The old library's {name} is not in {} with the rest of its database; put it \
                  back beside them and try again",
                 from.display()
             );
-        }
-        let in_flight = self.in_flight_db_file.iter().filter(|file| !file.digest.is_empty());
-        let in_flight = in_flight.map(|file| (&file.name, &file.digest));
-        let mut proven = BTreeMap::new();
-        for (name, held) in self.expected_db_digests.iter().chain(in_flight) {
-            let source = from.join(name);
-            if !is_taken(&source) {
-                continue;
-            }
+            let held = self.expected_db_digests.get(&name).with_context(|| {
+                format!("The record of the old database's move kept nothing of what {name} held")
+            })?;
             let digest = entry_digest(&source)
                 .with_context(|| format!("Cannot read the old library's {}", source.display()))?;
             anyhow::ensure!(
@@ -758,16 +687,11 @@ impl LegacyAdoption {
                  move began; put that one back and try again",
                 source.display()
             );
-            proven.insert(name.clone(), digest);
         }
-        self.db_handoff_started = false;
-        self.expected_db_files = None;
+        self.expected_db_files = Some(expected);
         self.moved_db_files.clear();
-        self.expected_db_digests = proven;
-        self.unbound_db_files.clear();
         self.in_flight_db_file = None;
-        self.sidecars_bind_at_first_sight = false;
-        plan_database_handoff(from, into, self).map(|_| ())
+        self.save(into)
     }
 }
 
@@ -812,16 +736,6 @@ struct LegacyRepointRecord {
     /// What each of them held, as [`LegacyAdoption::adopted_digests`] keeps
     /// it, and each folder proven moved in when it was.
     adopted_digests: BTreeMap<String, String>,
-    /// The record was an earlier version's, which kept the old library's
-    /// path alone, or what moved without what was in it then: what of the
-    /// old library is here is taken for moved in only once proven its own,
-    /// at the next start that can ([`LegacyRepoint::has_moves_to_prove`]).
-    historical_unlisted_reconcile: bool,
-    /// What an earlier version's list of what moved in names without a
-    /// digest of what it held: not taken for moved in, and proven its own
-    /// by its name too, at the next start that can. Nothing else of the old
-    /// library is, the list being whole (sm-2eo.7 R11).
-    historical_undigested_paths: BTreeSet<String>,
     /// The skills of the old library whose sync record is still to be
     /// written, kept before any of them leaves it: until each has one, or
     /// needs none, the old library is not all in (sm-2eo.7 R8).
@@ -829,54 +743,36 @@ struct LegacyRepointRecord {
 }
 
 impl LegacyRepointRecord {
-    /// The record in `base`, if one is, as this version keeps it.
+    /// The record in `base`, if one is.
     fn read(base: &Path) -> Result<Option<Self>> {
         Self::read_at(&base.join(LEGACY_REPOINT_FROM))
     }
 
-    /// The record kept at `path`, if one is, as this version keeps it.
+    /// The record kept at `path`, if one is. One that cannot be read, or
+    /// that another version kept, is an error: what it says moved in, and
+    /// which skills still wait for their record, is not this version's to
+    /// guess, and nothing is rebound or deleted on it (sm-2eo.7 R14).
     fn read_at(path: &Path) -> Result<Option<Self>> {
-        let kept = match fs::read_to_string(path) {
+        let kept = match fs::read(path) {
             Ok(kept) => kept,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
                 return Err(err).with_context(|| format!("Cannot read {}", path.display()));
             }
         };
-        let record = match serde_json::from_str::<Self>(&kept) {
-            Ok(record) if record.receipt_version >= REPOINT_RECEIPT_VERSION => record,
-            // Whether it kept the old library's path alone, or a list none of
-            // which kept a digest, cannot be told: either left the list empty
-            // (sm-2eo.7 R12, R13). What it names is proven by what it held.
-            Ok(record) if record.receipt_version >= RECEIPT_VERSION => Self {
-                historical_unlisted_reconcile: false,
-                ..record
-            },
-            Ok(record) => {
-                let listed = record.receipt_version >= LISTING_RECEIPT_VERSION;
-                let paths = match listed {
-                    true => record.adopted_paths,
-                    false => only_themselves(record.adopted_paths),
-                };
-                let (adopted_paths, undigested) = only_digested(paths, &record.adopted_digests);
-                let mut historical_undigested_paths = record.historical_undigested_paths;
-                if listed {
-                    historical_undigested_paths.extend(undigested);
-                }
-                Self {
-                    adopted_paths,
-                    historical_unlisted_reconcile: record.historical_unlisted_reconcile || !listed,
-                    historical_undigested_paths,
-                    ..record
-                }
-            }
-            // The version before the last kept the old library's path alone.
-            Err(_) => Self {
-                legacy_root: kept,
-                historical_unlisted_reconcile: true,
-                ..Self::default()
-            },
-        };
+        let record: Self = serde_json::from_slice(&kept).with_context(|| {
+            format!(
+                "The record of what moved in from the old library, {}, cannot be read",
+                path.display()
+            )
+        })?;
+        anyhow::ensure!(
+            record.receipt_version == REPOINT_RECEIPT_VERSION,
+            "The record of what moved in from the old library, {}, was kept by another version \
+             of Skills Manager, and this one cannot tell from it what moved in; nothing it names \
+             is repointed while it is there",
+            path.display()
+        );
         Ok(Some(record))
     }
 
@@ -891,27 +787,6 @@ impl LegacyRepointRecord {
     }
 }
 
-/// An earlier version's paths of what moved in, each vouching for itself
-/// alone ([`vouches_for`]): it kept a folder as moving with what it held
-/// without listing that, and what is in it now may have been made since.
-fn only_themselves(paths: BTreeSet<String>) -> BTreeSet<String> {
-    let exact = |path: String| format!("{}/", path.trim_end_matches('/'));
-    paths.into_iter().map(exact).collect()
-}
-
-/// Of `paths`, as a record from before this version keeps what moved in,
-/// those it kept a digest of, and those it did not: only what holds what
-/// moved is taken for it (sm-2eo.7 R10). The rest is proven its own, each
-/// by itself ([`LegacyRepointRecord::historical_undigested_paths`]).
-fn only_digested(
-    paths: BTreeSet<String>,
-    digests: &BTreeMap<String, String>,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let key = |path: &str| comparable_name(path.trim_end_matches('/'));
-    let digested: BTreeSet<String> = digests.keys().map(|rel| key(rel)).collect();
-    paths.into_iter().partition(|path| digested.contains(&key(path)))
-}
-
 /// Keep the old library's path, and what of it moved in, for the repoint,
 /// with all the record there already keeps: never less (sm-2eo.7 R8).
 fn save_legacy_repoint_from(base: &Path, from: &Path, adoption: &LegacyAdoption) -> Result<()> {
@@ -919,8 +794,6 @@ fn save_legacy_repoint_from(base: &Path, from: &Path, adoption: &LegacyAdoption)
     record.legacy_root = from.to_string_lossy().into_owned();
     record.adopted_paths.extend(adoption.adopted_paths.iter().cloned());
     record.adopted_digests.extend(adoption.adopted_digests.clone());
-    record.historical_unlisted_reconcile |= adoption.older_receipt;
-    record.historical_undigested_paths.extend(adoption.undigested_paths.iter().cloned());
     record.save(base)
 }
 
@@ -981,11 +854,8 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
         None if into.join("skills").exists() => return Ok(()),
         None => LegacyAdoption::begun(),
     };
+    adoption.ensure_accounts_for_the_database_here(into)?;
     let from = adoption.source(default_from);
-    if adoption.older_receipt || !adoption.undigested_paths.is_empty() {
-        // Before this version's record replaces it.
-        save_legacy_repoint_from(into, &from, &adoption)?;
-    }
     if !is_taken(&from) {
         anyhow::ensure!(
             !adoption.database_may_be_split(),
@@ -1011,7 +881,7 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
     }
     log::info!("Migrating from old path {:?}", from);
     let still_to_move = adoption.settle_in_flight_move(&from, into)?;
-    let merge_goes_on = adoption.settle_in_flight_merge(&from, into)?;
+    let merge_goes_on = adoption.settle_in_flight_merges(&from, into)?;
     adoption.legacy_root = from.to_string_lossy().into_owned();
     adoption.save(into)?;
     if !adopt_legacy_database(&from, into, &mut adoption)? {
@@ -1064,7 +934,7 @@ fn adopt_legacy_database(from: &Path, into: &Path, adoption: &mut LegacyAdoption
     if adoption.database_is_in() {
         return Ok(true);
     }
-    adoption.begin_again_if_reunited(from, into)?;
+    adoption.resume_if_reunited(from, into)?;
     if adoption.expected_db_files.is_none() && !plan_database_handoff(from, into, adoption)? {
         return Ok(false);
     }
@@ -1073,41 +943,37 @@ fn adopt_legacy_database(from: &Path, into: &Path, adoption: &mut LegacyAdoption
 }
 
 /// Settle, before any of it moves, which of the old database's files and
-/// key are to move in, and keep that in the record: from then on each is
-/// waited for until it is here. Says whether they move: not when the
-/// library has a database of its own, which keeps it. An earlier version's
-/// handoff, stopped before it kept which files it moved, takes those here
-/// as moved, and is only resumed from an old library that still holds some
-/// of the database. Refuses the opening when one of them would land on a
-/// file already here, or the files here are not those of the database
-/// still to come.
+/// key are to move in, and what each holds, and keep that in the record:
+/// from then on each is waited for until it is here, and taken for in only
+/// while it holds that. Says whether they move: not when the library has a
+/// database of its own, which keeps it. One case only takes files already
+/// here as moved: a database the old library's move stopped after, before
+/// its key moved, as a version before these records left it; the key moves
+/// in once it is shown to open that database. Refuses the opening when one
+/// of the files would land on one already here, or the files here are not
+/// those of the database still to come.
 fn plan_database_handoff(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> Result<bool> {
     let in_from = |name: &String| is_taken(&from.join(name));
     let in_into = |name: &String| is_taken(&into.join(name));
     let family = handoff_files();
     let [database, wal, _, key] = &family;
-    let not_started = !adoption.db_handoff_started && !adoption.db_handoff_complete;
-    let fresh = not_started && !adoption.begun_unrecorded;
-    let old_files: Vec<&String> = family.iter().filter(|name| in_from(name)).collect();
+    let fresh = !adoption.db_handoff_started
+        && !adoption.db_handoff_complete
+        && !adoption.begun_unrecorded;
+    let moving: BTreeSet<String> = family.iter().filter(|name| in_from(name)).cloned().collect();
+    let key_left_behind = fresh && in_into(database) && moving.iter().eq([key]);
 
-    // Two databases; or, before anything moved, files of a database the old
-    // library no longer holds. An earlier version moved the database file
-    // first: one still in the old library never moved.
-    let keeps_its_own =
-        not_started && in_into(database) && (in_from(database) || (fresh && !old_files.is_empty()));
-    if keeps_its_own {
+    if fresh && in_into(database) && !moving.is_empty() && !key_left_behind {
         record_startup_error(format!(
             "central repo: the old library {} was not taken in, because {} is already there; \
              both libraries keep their own database files, each with its own skills",
             from.display(),
             into.join(database).display()
         ));
-        // None of the old database is on its way: the library's own opens.
-        adoption.begun_unrecorded = false;
         adoption.save(into)?;
         return Ok(false);
     }
-    if !adoption.db_handoff_complete && !in_into(database) {
+    if !in_into(database) {
         anyhow::ensure!(
             in_from(database) || !in_from(wal),
             "The old library {} holds its database's WAL but not the database itself; put the \
@@ -1116,16 +982,14 @@ fn plan_database_handoff(from: &Path, into: &Path, adoption: &mut LegacyAdoption
         );
     }
     if !fresh {
-        ensure_still_the_old_library(from, into, adoption)?;
+        ensure_old_library_holds_anything(from)?;
+    }
+    if key_left_behind {
+        ensure_key_opens_the_database(from, into)?;
     }
 
-    let carried = |name: &&String| *name == key || !adoption.db_handoff_complete;
-    let moving: BTreeSet<String> = old_files.into_iter().filter(carried).cloned().collect();
-    // What an earlier version moved before keeping which files it moved. It
-    // moved the database file first: before that one is here, none of the
-    // files here is the old database's (sm-2eo.7 R9).
-    let arrived: BTreeSet<String> = match !fresh && in_into(database) {
-        true => family.iter().filter(|name| in_into(name) && !in_from(name)).cloned().collect(),
+    let arrived: BTreeSet<String> = match key_left_behind {
+        true => family.iter().filter(|name| in_into(name)).cloned().collect(),
         false => BTreeSet::new(),
     };
     for name in &moving {
@@ -1133,21 +997,21 @@ fn plan_database_handoff(from: &Path, into: &Path, adoption: &mut LegacyAdoption
     }
     let expected: BTreeSet<String> = moving.union(&arrived).cloned().collect();
     ensure_only_the_handoffs_files_are_here(into, &expected, &arrived)?;
-    // What each file to move holds, kept with the plan before the first of
-    // them moves: another file put in one's place is never taken for it
-    // (sm-2eo.7 R11). What arrived kept nothing of it.
+    // What each file holds, kept with the plan before the first of them
+    // moves: another file put in one's place is never taken for it
+    // (sm-2eo.7 R11).
     let mut digests = BTreeMap::new();
-    for name in &moving {
-        let source = from.join(name);
-        let digest = entry_digest(&source)
-            .with_context(|| format!("Cannot read the old library's {}", source.display()))?;
+    let located = moving
+        .iter()
+        .map(|name| (name, from))
+        .chain(arrived.iter().map(|name| (name, into)));
+    for (name, dir) in located {
+        let path = dir.join(name);
+        let digest =
+            entry_digest(&path).with_context(|| format!("Cannot read {}", path.display()))?;
         digests.insert(name.clone(), digest);
     }
-    for (name, digest) in digests {
-        adoption.expected_db_digests.entry(name).or_insert(digest);
-    }
-    let unbound = arrived.iter().filter(|name| !adoption.expected_db_digests.contains_key(*name));
-    adoption.unbound_db_files.extend(unbound.cloned());
+    adoption.expected_db_digests = digests;
     adoption.expected_db_files = Some(expected);
     adoption.moved_db_files = arrived;
     adoption.db_handoff_started = true;
@@ -1155,14 +1019,11 @@ fn plan_database_handoff(from: &Path, into: &Path, adoption: &mut LegacyAdoption
     Ok(true)
 }
 
-/// An error unless `from` can be the old library an earlier version's
-/// handoff stopped in: not an empty folder in its place, nor, when the
-/// database had begun to move and not all of it had, a folder that holds
-/// none of its files, whatever else it holds. A handoff its record says
-/// began, without which files it was to move, needs one of the database's
-/// own: a key alone, as any library has one, is not the old library's
-/// (sm-2eo.7 R9). One the record left empty may have moved all but the key.
-fn ensure_still_the_old_library(from: &Path, into: &Path, adoption: &LegacyAdoption) -> Result<()> {
+/// An error when `from`, where an adoption that began and kept nothing of
+/// how far it got takes the database from, is empty: it may be another
+/// folder put in the old library's place, while the old library, and the
+/// database still part in it, are elsewhere.
+fn ensure_old_library_holds_anything(from: &Path) -> Result<()> {
     let unreadable = || format!("Cannot read the old library {}", from.display());
     let first = fs::read_dir(from).with_context(unreadable)?.next();
     let is_empty = first.transpose().with_context(unreadable)?.is_none();
@@ -1172,127 +1033,7 @@ fn ensure_still_the_old_library(from: &Path, into: &Path, adoption: &LegacyAdopt
          before; put it back, so the rest of the database moves in, and try again",
         from.display()
     );
-    let holds_any = |names: &[String]| names.iter().any(|name| is_taken(&from.join(name)));
-    let begun_unlisted = adoption.db_handoff_started
-        && !adoption.db_handoff_complete
-        && adoption.expected_db_files.is_none();
-    let holds_enough = if begun_unlisted {
-        holds_any(&database_files())
-    } else if adoption.begun_unrecorded && is_taken(&into.join(DB_FILE_NAME)) {
-        holds_any(&handoff_files())
-    } else {
-        true
-    };
-    anyhow::ensure!(
-        holds_enough,
-        "The old library {} holds none of its database's files, and an earlier version stopped \
-         moving them before keeping which had moved: whether all are in cannot be told. Put \
-         the old library back and try again; or, if every file of its database is in {}, \
-         remove {} and try again",
-        from.display(),
-        into.display(),
-        into.join(LEGACY_ADOPTION_PENDING).display()
-    );
-    if adoption.begun_unrecorded && holds_only_a_key(from, into) {
-        ensure_key_opens_the_database(from, into)?;
-        ensure_no_wal_is_elsewhere(from, into)?;
-    }
     Ok(())
-}
-
-/// Whether, of the database's files and key, `from` holds the key alone
-/// and `into` the database file, whatever else of it: what any library
-/// holds, the old one or another, after its database moved; so the key is
-/// not the old library's for being there (sm-2eo.7 R10, R11).
-fn holds_only_a_key(from: &Path, into: &Path) -> bool {
-    let [database, wal, shm] = database_files();
-    let in_from = |name: &str| is_taken(&from.join(name));
-    in_from(SECRET_KEY_FILE_NAME)
-        && ![&database, &wal, &shm].into_iter().any(|name| in_from(name))
-        && is_taken(&into.join(&database))
-}
-
-/// An error when the database in `into` has no WAL beside it, and `from`,
-/// holding its key alone of it, holds none of the skill folders that
-/// database records there either. An earlier version moved the database
-/// before the rest of the old library: a WAL with its latest changes that
-/// was in the old library when it stopped would be beside the skills that
-/// did not move. A folder holding none of them may be another in its place,
-/// the key copied into it, while the old library and its WAL are elsewhere:
-/// whatever else it holds, however rightly the key opens the database
-/// (sm-2eo.7 R11, R12). A skill folder is one only as a folder of its own
-/// holding its skill file: a file in its place, or a path that cannot be
-/// inspected, is none (R13). The database's own header cannot tell whether
-/// a WAL with later changes was left behind: SQLite keeps it the same while
-/// a WAL is in use and after its last connection closed cleanly.
-fn ensure_no_wal_is_elsewhere(from: &Path, into: &Path) -> Result<()> {
-    let [database, wal, _] = database_files();
-    if is_taken(&into.join(&wal)) {
-        return Ok(());
-    }
-    let db_path = into.join(&database);
-    let folders = skill_folders_recorded(&db_path).with_context(|| {
-        format!("Cannot read which skills {} records in the old library", db_path.display())
-    })?;
-    let still_there = holds_a_skill_folder(from, &folders)?;
-    anyhow::ensure!(
-        still_there,
-        "The old library {} holds its database's key and none of the skills its database records \
-         there, and {} is in the library without a WAL: whether the WAL with its latest changes \
-         is elsewhere, with the rest of the old library, cannot be told. Put the old library \
-         back where it was, move {} back into it beside its WAL and key, and try again; or, if \
-         {} is the whole of the old database, move {} into {}, remove {}, and try again",
-        from.display(),
-        db_path.display(),
-        db_path.display(),
-        db_path.display(),
-        from.join(SECRET_KEY_FILE_NAME).display(),
-        into.display(),
-        into.join(LEGACY_ADOPTION_PENDING).display()
-    );
-    Ok(())
-}
-
-/// Whether `from` still holds one of `folders` below it as a skill folder.
-fn holds_a_skill_folder(from: &Path, folders: &[PathBuf]) -> Result<bool> {
-    for folder in folders {
-        let rel = relative_below(folder, from).filter(|rel| !rel.as_os_str().is_empty());
-        if let Some(rel) = rel {
-            if is_skill_folder(&from.join(rel))? {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Whether `path` is a skill folder: a folder itself, not a link or anything
-/// standing in for one, holding a skill file. An error when either cannot be
-/// inspected: what cannot be told is never taken for one.
-fn is_skill_folder(path: &Path) -> Result<bool> {
-    let inspect = |path: &Path| match fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some(meta)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("Cannot inspect {}", path.display())),
-    };
-    if !inspect(path)?.is_some_and(|meta| is_plain_dir(&meta)) {
-        return Ok(false);
-    }
-    for marker in crate::core::merge::snapshot::SKILL_DIR_MARKERS {
-        if inspect(&path.join(marker))?.is_some_and(|meta| meta.is_file()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The folders of the skills the database at `db_path` records, read as it
-/// is on disk ([`open_as_it_is`]).
-fn skill_folders_recorded(db_path: &Path) -> Result<Vec<PathBuf>> {
-    let conn = open_as_it_is(db_path)?;
-    let mut statement = conn.prepare("SELECT central_path FROM skills")?;
-    let paths = statement.query_map([], |row| row.get::<_, String>(0))?;
-    paths.map(|path| Ok(PathBuf::from(path?))).collect()
 }
 
 /// The database at `db_path`, opened read-only as immutable: nothing is
@@ -1405,7 +1146,6 @@ fn ensure_only_the_handoffs_files_are_here(
 /// holds what it held when it was first to move (sm-2eo.7 R10).
 fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> Result<()> {
     adoption.settle_in_flight_db_file(from, into)?;
-    adoption.bind_unbound_db_files(from, into)?;
     let expected = adoption.expected_db_files.clone().unwrap_or_default();
     ensure_only_the_handoffs_files_are_here(into, &expected, &adoption.moved_db_files)?;
     for name in handoff_files().iter().filter(|name| expected.contains(*name)) {
@@ -1476,33 +1216,24 @@ fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> 
     adoption.begun_unrecorded = false;
     // The database opens next, and its files change as it does.
     adoption.expected_db_digests.clear();
-    adoption.unbound_db_files.clear();
     adoption.save(into)
 }
 
 /// An error unless the database's `name`, moved in and at `dest`, still
 /// holds what it held before it moved: another database's file in its
-/// place is never opened as the old one's (sm-2eo.7 R10). Of what an
-/// earlier version moved without keeping that, the database file and key
-/// are taken as they are; a WAL or SHM, which another database's could
-/// change, is not (sm-2eo.7 R11): it moves in again with the whole of its
-/// database (R12).
+/// place is never opened as the old one's (sm-2eo.7 R10), and neither is
+/// one the record kept nothing of (R14).
 fn ensure_holds_what_moved(adoption: &LegacyAdoption, name: &str, dest: &Path) -> Result<()> {
     let Some(held) = adoption.expected_db_digests.get(name) else {
-        let unbound = adoption.unbound_db_files.contains(name);
-        anyhow::ensure!(
-            unbound && !is_sidecar(name),
-            "{} moved into the library before what each of the old database's files held was \
-             kept, and whether it is the old library's {name} cannot be told; the database is \
+        anyhow::bail!(
+            "The record of the old database's move into the library kept nothing of what {} \
+             held, and whether it is the old library's {name} cannot be told; the database is \
              not opened with it. If it is, move it back into {}, with each of the old \
              database's files that moved into the library, so the whole database is together \
-             there again, and try again: it moves in as one. If it is not, move it aside, put \
-             the old library's own into {}, and try again",
+             there again, and try again",
             dest.display(),
-            adoption.legacy_root,
             adoption.legacy_root
         );
-        return Ok(());
     };
     let here = entry_digest(dest)
         .with_context(|| format!("Cannot read {} to tell whether it moved in", dest.display()))?;
@@ -1551,7 +1282,7 @@ pub(crate) fn is_plain_dir(meta: &fs::Metadata) -> bool {
 /// [`adopt_legacy_database`]'s. Anything else already there keeps both and
 /// leaves the adoption unfinished. What moves with each entry is kept in
 /// `adoption`, saved in `library` before it moves (as on its way) and once
-/// it has. An entry of the folder merging in ([`LegacyAdoption::in_flight_merge`])
+/// it has. An entry of a folder merging in ([`LegacyAdoption::in_flight_merges`])
 /// moves only while it holds what it held when the merge began; anything
 /// else there stays (sm-2eo.7 R13).
 fn adopt_legacy_entries(
@@ -1593,7 +1324,7 @@ fn adopt_legacy_entries(
                         continue;
                     }
                 };
-                let merging = adoption.in_flight_merge.as_ref().filter(|merge| merge.rel == rel);
+                let merging = adoption.in_flight_merges.get(rel);
                 let held_when_moving = merging.map(|merge| merge.digests.get(&entry_rel));
                 if held_when_moving.is_some_and(|digest| digest != Some(&survey.digest)) {
                     record_startup_error(format!(
@@ -1609,7 +1340,6 @@ fn adopt_legacy_entries(
                     paths: survey.paths,
                     digest: survey.digest,
                     digests: survey.digests,
-                    streamed: false,
                 });
                 adoption.save(library)?;
                 if let Err(err) = fs::rename(&path, &dest) {
@@ -1734,55 +1464,6 @@ fn leaf_digest(path: &Path, meta: &fs::Metadata) -> Result<String> {
         hasher.update(read_link_bytes(path)?);
     } else {
         hash_file(&mut hasher, path)?;
-    }
-    Ok(hex(hasher))
-}
-
-/// What `path` holds as a record of [`LISTING_RECEIPT_VERSION`] digested
-/// it, as one stream: each folder's names, in their order, each with what it
-/// holds; each file's length and bytes; each link's target, never what it
-/// leads to (sm-2eo.7 R10).
-fn streamed_digest(path: &Path) -> Result<String> {
-    enum Step {
-        Entry(PathBuf),
-        Bytes(Vec<u8>),
-    }
-    let mut hasher = Sha256::new();
-    let mut work = vec![Step::Entry(path.to_path_buf())];
-    while let Some(step) = work.pop() {
-        let path = match step {
-            Step::Bytes(bytes) => {
-                hasher.update(&bytes);
-                continue;
-            }
-            Step::Entry(path) => path,
-        };
-        let meta = fs::symlink_metadata(&path)
-            .with_context(|| format!("Cannot inspect {}", path.display()))?;
-        if !is_plain_dir(&meta) {
-            match meta.file_type().is_symlink() {
-                true => {
-                    hasher.update(b"link\0");
-                    hasher.update(read_link_bytes(&path)?);
-                }
-                false => hash_file(&mut hasher, &path)?,
-            }
-            continue;
-        }
-        let listed: std::io::Result<Vec<_>> = fs::read_dir(&path).and_then(|entries| {
-            entries.map(|entry| entry.map(|entry| entry.file_name())).collect()
-        });
-        let mut names = listed.with_context(|| format!("Cannot list {}", path.display()))?;
-        names.sort();
-        hasher.update(b"dir\0");
-        work.push(Step::Bytes(b"end\0".to_vec()));
-        // Last pushed is first taken: each name, then what it holds, in order.
-        for name in names.into_iter().rev() {
-            let mut named = name.to_string_lossy().into_owned().into_bytes();
-            named.push(0);
-            work.push(Step::Entry(path.join(&name)));
-            work.push(Step::Bytes(named));
-        }
     }
     Ok(hex(hasher))
 }
@@ -1942,11 +1623,6 @@ pub(crate) struct LegacyRepoint {
     adopted_paths: BTreeSet<String>,
     /// See [`LegacyRepointRecord::adopted_digests`], by [`comparable_name`].
     adopted_digests: BTreeMap<String, String>,
-    /// See [`LegacyRepointRecord::historical_unlisted_reconcile`].
-    moves_unproven: bool,
-    /// See [`LegacyRepointRecord::historical_undigested_paths`], by
-    /// [`comparable_name`], without a trailing `/`.
-    undigested: BTreeSet<String>,
     /// The folders proven moved in at this start, with what each held.
     proven: BTreeMap<String, String>,
     /// See [`LegacyRepointRecord::pending_sync_ids`].
@@ -1967,9 +1643,8 @@ impl LegacyRepoint {
     /// file), only while that is still what it was: a link pointed
     /// elsewhere leads to another's folder, and no file holds a folder
     /// (sm-2eo.7 R11). With nothing kept of what `rel` held, only below a
-    /// link that is, or where an earlier version's record leaves it to be
-    /// proven by its name ([`Self::proves_by_name`]). An error when what is
-    /// here cannot be read (sm-2eo.7 R9).
+    /// link that is: a name proves nothing (sm-2eo.7 R14). An error when what
+    /// is here cannot be read (sm-2eo.7 R9).
     pub(crate) fn holds_what_moved(&self, rel: &Path, here: &Path) -> Result<bool> {
         let rel = slash_separated(rel);
         let mut below_what_moved = false;
@@ -1988,7 +1663,7 @@ impl LegacyRepoint {
         }
         match self.adopted_digests.get(&comparable_name(&rel)) {
             Some(kept) => Ok(entry_digest(here)? == *kept),
-            None => Ok(below_what_moved || self.proves_by_name(Path::new(&rel))),
+            None => Ok(below_what_moved),
         }
     }
 
@@ -1999,15 +1674,6 @@ impl LegacyRepoint {
         is_plain_dir_at(&self.from) || !is_taken(&self.to.join(LEGACY_ADOPTION_PENDING))
     }
 
-    /// Whether an earlier version's record leaves `rel`, a path under the
-    /// old library, to be proven moved in by its name too, where no content
-    /// hash says: anything, where the record did not list what moved; else
-    /// only what its list names without a digest (sm-2eo.7 R11). Once that
-    /// is done, only a content hash proves more (sm-2eo.7 R9).
-    pub(crate) fn proves_by_name(&self, rel: &Path) -> bool {
-        let rel = comparable_name(&slash_separated(rel));
-        self.moves_unproven || self.undigested.contains(&rel)
-    }
 
     /// Take `rel`, a folder under the old library, as moved in, holding
     /// `digest`: what is at the same path here was proven what was there.
@@ -2018,23 +1684,18 @@ impl LegacyRepoint {
         self.proven.insert(rel, digest);
     }
 
-    /// Keep what was proven moved in, and that nothing more is to be proven
-    /// by name: from now on only that, what a content hash proves, and what
-    /// this version moves in, counts as moved.
+    /// Keep what was proven moved in: from now on only that, what a content
+    /// hash proves, and what this version moves in, counts as moved.
     pub(crate) fn finish_proving(&mut self) -> Result<()> {
-        if !self.moves_unproven && self.undigested.is_empty() && self.proven.is_empty() {
+        if self.proven.is_empty() {
             return Ok(());
         }
-        self.moves_unproven = false;
-        self.undigested.clear();
         let proven = std::mem::take(&mut self.proven);
         self.update_record(|record| {
             for (rel, digest) in proven {
                 record.adopted_paths.insert(format!("{rel}/"));
                 record.adopted_digests.insert(rel, digest);
             }
-            record.historical_unlisted_reconcile = false;
-            record.historical_undigested_paths.clear();
         })
     }
 
@@ -2090,12 +1751,16 @@ impl LegacyRepoint {
 /// The old library whose paths still need rewriting to this one, while
 /// [`LEGACY_REPOINT_FROM`] holds it, with what of it moved in so far. Call
 /// [`clear_legacy_repoint_from`] once that is done, so a crash in between
-/// retries at the next start.
-pub(crate) fn take_legacy_repoint_from() -> Option<LegacyRepoint> {
+/// retries at the next start. An error when its record, or the adoption's,
+/// cannot be read as this version keeps it: nothing is rewritten by what it
+/// may say (sm-2eo.7 R14).
+pub(crate) fn take_legacy_repoint_from() -> Result<Option<LegacyRepoint>> {
     let base = base_dir();
-    let record = LegacyRepointRecord::read(&base).ok().flatten()?;
+    let Some(record) = LegacyRepointRecord::read(&base)? else {
+        return Ok(None);
+    };
     let (mut adopted_paths, mut adopted_digests) = (record.adopted_paths, record.adopted_digests);
-    if let Ok(Some(adoption)) = LegacyAdoption::read(&base) {
+    if let Some(adoption) = LegacyAdoption::read(&base)? {
         adopted_paths.extend(adoption.adopted_paths);
         adopted_digests.extend(adoption.adopted_digests);
     }
@@ -2103,18 +1768,14 @@ pub(crate) fn take_legacy_repoint_from() -> Option<LegacyRepoint> {
         .into_iter()
         .map(|(rel, digest)| (comparable_name(&rel), digest))
         .collect();
-    let undigested = record.historical_undigested_paths.iter();
-    let undigested = undigested.map(|rel| comparable_name(rel.trim_end_matches('/'))).collect();
-    Some(LegacyRepoint {
+    Ok(Some(LegacyRepoint {
         from: PathBuf::from(record.legacy_root),
         to: base,
         adopted_paths,
         adopted_digests,
-        moves_unproven: record.historical_unlisted_reconcile,
-        undigested,
         proven: BTreeMap::new(),
         pending_sync_ids: record.pending_sync_ids,
-    })
+    }))
 }
 
 /// Forget the old library once its paths are rewritten, unless some of it
@@ -2136,14 +1797,26 @@ pub(crate) fn clear_legacy_repoint_from() -> Result<()> {
 
 /// The skills of the old library whose sync record is still to be written
 /// ([`LegacyRepointRecord::pending_sync_ids`]), those waiting for a sync
-/// snapshot ([`LEGACY_SYNC_RECORDS_AWAITED`]) included.
-pub(crate) fn skills_awaiting_sync_records() -> BTreeSet<String> {
+/// snapshot ([`LEGACY_SYNC_RECORDS_AWAITED`]) included. An error when
+/// either record cannot be read as this version keeps it: which skills wait
+/// cannot be told then, and none may be taken for one that does not
+/// (sm-2eo.7 R14).
+pub(crate) fn try_skills_awaiting_sync_records() -> Result<BTreeSet<String>> {
     let base = base_dir();
-    [LEGACY_REPOINT_FROM, LEGACY_SYNC_RECORDS_AWAITED]
-        .into_iter()
-        .filter_map(|name| LegacyRepointRecord::read_at(&base.join(name)).ok().flatten())
-        .flat_map(|record| record.pending_sync_ids)
-        .collect()
+    let mut awaiting = BTreeSet::new();
+    for name in [LEGACY_REPOINT_FROM, LEGACY_SYNC_RECORDS_AWAITED] {
+        if let Some(record) = LegacyRepointRecord::read_at(&base.join(name))? {
+            awaiting.extend(record.pending_sync_ids);
+        }
+    }
+    Ok(awaiting)
+}
+
+/// [`try_skills_awaiting_sync_records`], for tests that keep only readable
+/// records.
+#[cfg(test)]
+pub(crate) fn skills_awaiting_sync_records() -> BTreeSet<String> {
+    try_skills_awaiting_sync_records().expect("the records of skills awaiting sync records")
 }
 
 /// Keep the old library's record aside ([`LEGACY_SYNC_RECORDS_AWAITED`]),
@@ -2221,6 +1894,8 @@ pub(crate) fn legacy_adoption_unfinished() -> bool {
 pub(crate) fn legacy_root() -> Option<PathBuf> {
     let base = base_dir();
     let kept = take_legacy_repoint_from()
+        .ok()
+        .flatten()
         .map(|repoint| repoint.from)
         .or_else(|| {
             let adoption = LegacyAdoption::read(&base).ok().flatten()?;
@@ -3927,7 +3602,7 @@ mod tests {
         receipt.key_handoff_complete = true;
         receipt.in_flight_move = Some(InFlightMove {
             rel: "drafts".into(), paths: survey.paths, digests: survey.digests,
-            digest: survey.digest, streamed: false,
+            digest: survey.digest,
         });
         receipt.save(&library).unwrap();
 
@@ -3959,7 +3634,7 @@ mod tests {
         assert!(receipt.expected_db_digests.contains_key(DB_FILE_NAME));
 
         // Simulate a stop after the retry accepts the family at the source.
-        receipt.begin_again_if_reunited(&old, &library).unwrap();
+        receipt.resume_if_reunited(&old, &library).unwrap();
         drop(receipt);
         fs::rename(&db, scratch.path().join("saved-checkpoint")).unwrap();
         fs::write(&db, b"replacement checkpoint bytes").unwrap();
@@ -3984,7 +3659,7 @@ mod tests {
         receipt.key_handoff_complete = true;
         receipt.in_flight_move = Some(InFlightMove {
             rel: "drafts".into(), paths: survey.paths, digests: survey.digests,
-            digest: survey.digest, streamed: false,
+            digest: survey.digest,
         });
         receipt.save(&library).unwrap();
         assert!(receipt.settle_in_flight_move(&old, &library).unwrap());
@@ -3998,5 +3673,171 @@ mod tests {
         adopt_legacy_library(&old, &library).unwrap();
         assert!(original.join("notes.txt").exists(),
             "restart moved the replacement into the existing destination");
+    }
+
+    fn reviewed_move(from: &Path, rel: &str) -> InFlightMove {
+        let survey = survey_entry(&from.join(rel), rel).unwrap();
+        InFlightMove {
+            rel: rel.into(),
+            paths: survey.paths,
+            digests: survey.digests,
+            digest: survey.digest,
+        }
+    }
+
+    #[test]
+    fn review14_second_parent_collision_keeps_the_first_parents_identity() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        for parent in ["alpha", "beta"] {
+            fs::create_dir_all(old.join(parent)).unwrap();
+            fs::write(old.join(parent).join("note"), parent).unwrap();
+        }
+        fs::create_dir_all(library.join("alpha")).unwrap();
+        fs::write(library.join("alpha/note"), "occupied").unwrap();
+
+        let mut receipt = LegacyAdoption::begun();
+        receipt.legacy_root = old.display().to_string();
+        receipt.db_handoff_complete = true;
+        receipt.key_handoff_complete = true;
+        receipt.in_flight_move = Some(reviewed_move(&old, "alpha"));
+        receipt.save(&library).unwrap();
+        assert!(receipt.resume_in_flight_move(&old, &library).unwrap());
+        assert!(receipt.in_flight_merges.contains_key("alpha"));
+
+        // The alpha child collision leaves it outstanding. The outer enumeration
+        // can save a second top-level intent before attempting its rename.
+        receipt.in_flight_move = Some(reviewed_move(&old, "beta"));
+        receipt.save(&library).unwrap();
+        fs::create_dir_all(library.join("beta")).unwrap();
+        adopt_legacy_library(&old, &library).unwrap();
+        assert!(library.join("beta/note").is_file());
+        assert!(old.join("alpha/note").is_file());
+        fs::rename(old.join("alpha"), scratch.path().join("saved-alpha")).unwrap();
+        fs::create_dir(old.join("alpha")).unwrap();
+        fs::write(old.join("alpha/note"), b"replacement").unwrap();
+        fs::rename(library.join("alpha/note"), scratch.path().join("occupied")).unwrap();
+
+        adopt_legacy_library(&old, &library).unwrap();
+        assert!(old.join("alpha/note").is_file(), "the replacement moved into the library");
+    }
+
+    #[test]
+    fn review14_genuine_parent_collision_finishes_without_touching_destination_sibling() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        fs::create_dir_all(old.join("drafts/nested")).unwrap();
+        fs::write(old.join("drafts/nested/note"), b"original").unwrap();
+        fs::create_dir_all(library.join("drafts")).unwrap();
+        fs::write(library.join("drafts/local"), b"local").unwrap();
+        let mut receipt = LegacyAdoption::begun();
+        receipt.legacy_root = old.display().to_string();
+        receipt.db_handoff_complete = true;
+        receipt.key_handoff_complete = true;
+        receipt.in_flight_move = Some(reviewed_move(&old, "drafts"));
+        receipt.save(&library).unwrap();
+        assert!(receipt.resume_in_flight_move(&old, &library).unwrap());
+        drop(receipt);
+
+        adopt_legacy_library(&old, &library).unwrap();
+        assert_eq!(fs::read(library.join("drafts/nested/note")).unwrap(), b"original");
+        assert_eq!(fs::read(library.join("drafts/local")).unwrap(), b"local");
+        assert!(!old.join("drafts").exists());
+        assert!(!library.join(LEGACY_ADOPTION_PENDING).exists());
+    }
+
+    #[test]
+    fn review14_a_record_of_another_version_refuses_the_opening_and_stays() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        fs::write(old.join(DB_FILE_NAME), b"old database").unwrap();
+        fs::write(library.join(DB_FILE_NAME), b"moved database").unwrap();
+        let older = r#"{"receipt_version":2,"db_handoff_started":true}"#;
+        for kept in [older, "{", "not a record"] {
+            fs::write(library.join(LEGACY_ADOPTION_PENDING), kept).unwrap();
+
+            let result = adopt_legacy_library(&old, &library);
+
+            assert!(result.is_err(), "{kept} was taken for this version's record");
+            let left = fs::read_to_string(library.join(LEGACY_ADOPTION_PENDING)).unwrap();
+            assert_eq!(left, kept);
+            assert_eq!(fs::read(library.join(DB_FILE_NAME)).unwrap(), b"moved database");
+            assert_eq!(fs::read(old.join(DB_FILE_NAME)).unwrap(), b"old database");
+        }
+    }
+
+    #[test]
+    fn review14_a_record_left_empty_refuses_a_database_already_here() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        fs::write(old.join(SECRET_KEY_FILE_NAME), b"key").unwrap();
+        fs::write(library.join(DB_FILE_NAME), b"moved database").unwrap();
+        fs::write(library.join(LEGACY_ADOPTION_PENDING), b"").unwrap();
+
+        assert!(adopt_legacy_library(&old, &library).is_err());
+        assert!(old.join(SECRET_KEY_FILE_NAME).is_file());
+        assert!(!library.join(SECRET_KEY_FILE_NAME).exists());
+        assert!(fs::read(library.join(LEGACY_ADOPTION_PENDING)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn review14_a_record_left_empty_moves_the_whole_database_in_when_none_is_here() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        fs::write(old.join(DB_FILE_NAME), b"old database").unwrap();
+        fs::write(old.join(SECRET_KEY_FILE_NAME), b"key").unwrap();
+        fs::write(library.join(LEGACY_ADOPTION_PENDING), b"").unwrap();
+
+        adopt_legacy_library(&old, &library).unwrap();
+
+        assert_eq!(fs::read(library.join(DB_FILE_NAME)).unwrap(), b"old database");
+        assert_eq!(fs::read(library.join(SECRET_KEY_FILE_NAME)).unwrap(), b"key");
+        assert!(!old.join(DB_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn review14_reunited_family_refuses_an_unlisted_wal_and_keeps_its_plan() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        fs::write(old.join(DB_FILE_NAME), b"old database").unwrap();
+        fs::write(old.join(SECRET_KEY_FILE_NAME), b"key").unwrap();
+        let mut receipt = LegacyAdoption::begun();
+        receipt.legacy_root = old.display().to_string();
+        assert!(plan_database_handoff(&old, &library, &mut receipt).unwrap());
+        fs::rename(old.join(DB_FILE_NAME), library.join(DB_FILE_NAME)).unwrap();
+        receipt.moved_db_files.insert(DB_FILE_NAME.to_string());
+        receipt.save(&library).unwrap();
+        // The owner puts the database back, and a WAL it never had is beside it.
+        fs::rename(library.join(DB_FILE_NAME), old.join(DB_FILE_NAME)).unwrap();
+        let wal = old.join(format!("{DB_FILE_NAME}-wal"));
+        fs::write(&wal, b"another database's changes").unwrap();
+
+        assert!(adopt_legacy_library(&old, &library).is_err());
+        let kept = LegacyAdoption::read(&library).unwrap().unwrap();
+        let expected: BTreeSet<String> =
+            [DB_FILE_NAME.to_string(), SECRET_KEY_FILE_NAME.to_string()].into();
+        assert_eq!(kept.expected_db_files, Some(expected));
+        assert!(kept.expected_db_digests.contains_key(DB_FILE_NAME));
+        assert!(kept.moved_db_files.contains(DB_FILE_NAME));
+        assert!(!library.join(DB_FILE_NAME).exists());
+
+        fs::remove_file(&wal).unwrap();
+        adopt_legacy_library(&old, &library).unwrap();
+        assert_eq!(fs::read(library.join(DB_FILE_NAME)).unwrap(), b"old database");
+        assert_eq!(fs::read(library.join(SECRET_KEY_FILE_NAME)).unwrap(), b"key");
     }
 }
