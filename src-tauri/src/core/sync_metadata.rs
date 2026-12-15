@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::hash::Hash;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
@@ -133,17 +134,41 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
     if let Some(deferral) = Deferral::now() {
         return write_while_deferred(store, deferral);
     }
-    ensure_metadata_dirs()?;
+    // Before a folder is made, which would complete part of a snapshot.
+    let presets_rewrite = full_write_of_presets()?;
+    fs::create_dir_all(metadata_dir().join("skills"))?;
     write_schema()?;
-    write_skill_records_from_db(store)?;
-    write_scenario_records_from_db(store, Rewrite::Allowed)?;
+    let skill_files = write_skill_records_from_db(store)?;
+    let preset_files = match presets_rewrite {
+        Some(rewrite) => {
+            fs::create_dir_all(metadata_dir().join("scenarios"))?;
+            fs::create_dir_all(metadata_dir().join("scenario-skills"))?;
+            let written = write_scenario_records_from_db(store, rewrite)?;
+            // Only a whole write leaves records of the presets to go.
+            (rewrite == Rewrite::Allowed).then_some(written)
+        }
+        None => None,
+    };
     // sm-69q.18: after a failed reindex the database is behind the disk, and
     // what it does not know is not stale (see reindex_guard).
     if super::reindex_guard::deletions_allowed() {
-        remove_stale_metadata_files(store)?;
+        remove_stale_records(&skill_files, preset_files.as_ref())?;
         super::fork_files::sweep_orphans_unlocked(store)?;
     }
     Ok(())
+}
+
+/// How a full metadata write writes the preset records: whole, unless the
+/// owner's preset edits are kept, which a reindex has yet to read with the
+/// preset records. Until then a record may hold what the database has not
+/// read, as while a reindex is put off: only a record of none is added,
+/// into a whole presets snapshot alone, and none is deleted (sm-2eo.7
+/// R12). `None` writes none.
+fn full_write_of_presets() -> Result<Option<Rewrite>> {
+    if !DeferredEdits::read()?.has_preset_edits() {
+        return Ok(Some(Rewrite::Allowed));
+    }
+    Ok(metadata_has_complete_scenario_snapshot().then_some(Rewrite::KeepExisting))
 }
 
 /// Rewrite one preset member's file, which holds its per-agent toggles, for
@@ -151,19 +176,19 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
 /// `write_all_from_db_unlocked` fsyncs every metadata file, too slow for
 /// commands that run once per (skill, agent) pair. Without a complete
 /// scenario snapshot the reindex leaves memberships to the database, so
-/// there is nothing to keep in step. While a reindex is put off, the file
-/// may hold another device's toggles not read yet: only those changed here
-/// are written over it (sm-2eo.7 R9), in the file it is kept in (R11), and
-/// they are kept with the deferred edits, for a snapshot that arrives later
-/// too (R10).
+/// there is nothing to keep in step. While a reindex is put off, or has yet
+/// to read the edits kept (R12), the file may hold another device's toggles
+/// not read yet: only those changed here are written over it (sm-2eo.7 R9),
+/// in the file it is kept in (R11), never another member's (R12), and they
+/// are kept with the deferred edits, for a snapshot that arrives later too
+/// (R10).
 pub(crate) fn write_scenario_skill_unlocked(
     store: &SkillStore,
     scenario_id: &str,
     skill_id: &str,
     tools_changed: &[String],
 ) -> Result<()> {
-    let deferred = super::reindex_guard::is_reindex_deferred();
-    let keeps_edits = deferred || DeferredEdits::are_kept();
+    let keeps_edits = super::reindex_guard::is_reindex_deferred() || DeferredEdits::are_kept();
     if !keeps_edits && !metadata_has_complete_scenario_snapshot() {
         return Ok(());
     }
@@ -191,7 +216,7 @@ pub(crate) fn write_scenario_skill_unlocked(
         return Ok(());
     }
     let path = membership_file(scenario_id, skill_id);
-    let unread = match deferred {
+    let unread = match keeps_edits {
         true => read_record::<ScenarioSkillMetaFile>(&path)?,
         false => None,
     };
@@ -233,14 +258,15 @@ pub(crate) enum PresetEdit<'a> {
 /// change (sm-2eo.7 R9, R11). The change is kept with the deferred edits
 /// too, even while the presets snapshot is only part there: the reindex lays
 /// it over the snapshot once it is whole (R10), and until it has, a later
-/// change is kept too (R11).
+/// change is kept too, and written as one made while the reindex is put off
+/// (R11, R12): the full write before it keeps the records there.
 pub(crate) fn write_preset_edit_unlocked(store: &SkillStore, edit: PresetEdit<'_>) -> Result<()> {
     write_all_from_db_unlocked(store)?;
-    let deferred = super::reindex_guard::is_reindex_deferred();
-    if deferred || DeferredEdits::are_kept() {
-        keep_preset_edit(store, &edit)?;
+    if !super::reindex_guard::is_reindex_deferred() && !DeferredEdits::are_kept() {
+        return Ok(());
     }
-    if !deferred || !metadata_has_complete_scenario_snapshot() {
+    keep_preset_edit(store, &edit)?;
+    if !metadata_has_complete_scenario_snapshot() {
         return Ok(());
     }
     match edit {
@@ -337,7 +363,8 @@ fn keep_preset_edit(store: &SkillStore, edit: &PresetEdit<'_>) -> Result<()> {
 }
 
 /// Remove each record of preset `id` and of its members, in whatever file
-/// it is kept (sm-2eo.7 R11).
+/// it is kept (sm-2eo.7 R11), and its members' folder, if that is left
+/// empty.
 fn remove_records_of_preset(id: &str) -> Result<()> {
     let scenarios = metadata_dir().join("scenarios");
     let presets = records_where::<ScenarioMetaFile>(&scenarios, 1, |preset| {
@@ -348,10 +375,10 @@ fn remove_records_of_preset(id: &str) -> Result<()> {
     for path in paths.chain(members.into_iter().map(|(path, _)| path)) {
         remove_if_there(&path)?;
     }
-    match fs::remove_dir_all(metadata_dir().join("scenario-skills").join(id)) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
-        _ => Ok(()),
-    }
+    // Only once empty: a file there may hold another preset's member
+    // (sm-2eo.7 R12).
+    let _ = fs::remove_dir(metadata_dir().join("scenario-skills").join(id));
+    Ok(())
 }
 
 /// Each record of the JSON files `depth` below `dir` that `is_it` picks,
@@ -382,44 +409,114 @@ fn membership_records_where(
     records_where(&metadata_dir().join("scenario-skills"), 2, is_it)
 }
 
-/// The file the record `is_it` picks is kept in: `named`, the file named
-/// for it, when that holds it, else the first file `depth` below `dir`
-/// that does, and `named` when none does. A change is written there, never
-/// to a second file beside it (sm-2eo.7 R11).
-fn record_file<T: for<'de> Deserialize<'de>>(
+/// The file the record of `key` is kept in: `named`, the file named for
+/// it, when that holds it, else as [`RecordFiles::file_for`] finds it
+/// `depth` below `dir`. A change is written there, never to a second file
+/// beside it (sm-2eo.7 R11), nor over another's record (R12).
+fn record_file<T: for<'de> Deserialize<'de>, K: Eq + Hash>(
     named: PathBuf,
     dir: &Path,
     depth: usize,
-    is_it: impl Fn(&T) -> bool,
+    key: K,
+    key_of: impl Fn(T) -> K,
 ) -> PathBuf {
-    if read_record::<T>(&named).ok().flatten().is_some_and(|record| is_it(&record)) {
+    if read_record::<T>(&named).ok().flatten().is_some_and(|record| key_of(record) == key) {
         return named;
     }
-    let found = records_where(dir, depth, is_it).into_iter().next();
-    found.map_or(named, |(path, _)| path)
+    RecordFiles::read(dir, depth, key_of).file_for(key, named)
 }
 
 /// The file skill `id`'s record is kept in, as [`record_file`] finds it.
 fn skill_file(id: &str) -> PathBuf {
     let dir = metadata_dir().join("skills");
-    record_file(skill_record_path(id), &dir, 1, |meta: &SkillMetaFile| meta.skill_id == id)
+    let key_of = |meta: SkillMetaFile| meta.skill_id;
+    record_file(skill_record_path(id), &dir, 1, id.to_string(), key_of)
 }
 
 /// The file preset `id`'s record is kept in, as [`record_file`] finds it.
 fn scenario_file(id: &str) -> PathBuf {
     let dir = metadata_dir().join("scenarios");
-    let is_it = |meta: &ScenarioMetaFile| meta.scenario_id == id;
-    record_file(scenario_record_path(id), &dir, 1, is_it)
+    let key_of = |meta: ScenarioMetaFile| meta.scenario_id;
+    record_file(scenario_record_path(id), &dir, 1, id.to_string(), key_of)
 }
 
 /// The file the record of skill `skill_id`'s membership of preset
 /// `scenario_id` is kept in, as [`record_file`] finds it.
 fn membership_file(scenario_id: &str, skill_id: &str) -> PathBuf {
     let dir = metadata_dir().join("scenario-skills");
-    let is_it = |member: &ScenarioSkillMetaFile| {
-        member.scenario_id == scenario_id && member.skill_id == skill_id
-    };
-    record_file(membership_record_path(scenario_id, skill_id), &dir, 2, is_it)
+    let named = membership_record_path(scenario_id, skill_id);
+    let key = (scenario_id.to_string(), skill_id.to_string());
+    record_file(named, &dir, 2, key, member_key)
+}
+
+/// What a membership record is the record of: its preset and its skill.
+fn member_key(member: ScenarioSkillMetaFile) -> (String, String) {
+    (member.scenario_id, member.skill_id)
+}
+
+/// The files records are kept in, `depth` below a folder, by the key of the
+/// record each holds, with the names of those files.
+struct RecordFiles<K> {
+    kept_in: HashMap<K, PathBuf>,
+    /// The names of the files holding a record, lowercase: a name that
+    /// differs in case alone is the same file on some volumes.
+    taken: HashSet<String>,
+}
+
+impl<K: Eq + Hash> RecordFiles<K> {
+    /// The records `depth` below `dir`, each by `key_of`; a file whose
+    /// record cannot be read holds none here. Of two files holding records
+    /// of one key, the first is the one it is kept in.
+    fn read<T: for<'de> Deserialize<'de>>(
+        dir: &Path,
+        depth: usize,
+        key_of: impl Fn(T) -> K,
+    ) -> Self {
+        let mut files = Self { kept_in: HashMap::new(), taken: HashSet::new() };
+        for (path, record) in records_where(dir, depth, |_: &T| true) {
+            files.taken.insert(name_key(&path));
+            files.kept_in.entry(key_of(record)).or_insert(path);
+        }
+        files
+    }
+
+    /// Whether a record of `key` is kept in a file there.
+    fn holds(&self, key: &K) -> bool {
+        self.kept_in.contains_key(key)
+    }
+
+    /// The file the record of `key` is kept in. One kept in none goes to
+    /// `named`, the file named for it, unless another record is kept there,
+    /// as another device may have synced it: then to the first name beside
+    /// it no record is kept in, `<id>-1.json` on (sm-2eo.7 R12).
+    fn file_for(&mut self, key: K, named: PathBuf) -> PathBuf {
+        if let Some(path) = self.kept_in.get(&key) {
+            return path.clone();
+        }
+        let path = free_file(named, &self.taken);
+        self.taken.insert(name_key(&path));
+        self.kept_in.insert(key, path.clone());
+        path
+    }
+}
+
+/// `named`, or, with its name in `taken`, the first `<stem>-<n>.json` beside
+/// it whose name is not.
+fn free_file(named: PathBuf, taken: &HashSet<String>) -> PathBuf {
+    let stem = named.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut path = named.clone();
+    let mut n = 0;
+    while taken.contains(&name_key(&path)) {
+        n += 1;
+        path = named.with_file_name(format!("{stem}-{n}.json"));
+    }
+    path
+}
+
+/// `path`, lowercase, to compare file names as a volume that ignores case
+/// does.
+fn name_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 /// Whether `path` names a JSON file, as the volume names it: `FOO.JSON` is
@@ -679,7 +776,9 @@ pub(crate) fn ensure_skill_metadata_unlocked(store: &SkillStore, skill_id: &str)
         Some(_) => {}
     }
     let tags = store.get_tags_map()?.remove(skill_id).unwrap_or_default();
-    atomic_write_json(&skill_file(skill_id), &skill_meta(&skill, &tags)?)
+    let path = skill_file(skill_id);
+    atomic_write_json(&path, &skill_meta(&skill, &tags)?)?;
+    note_tags_written([&path])
 }
 
 /// What the owner changed of one skill, as [`note_skill_edit_unlocked`]
@@ -804,6 +903,7 @@ fn lay_edits_on_records_of(skill_id: &str, edits: &DeferredEdits) -> Result<()> 
     let Ok(entries) = fs::read_dir(metadata_dir().join("skills")) else {
         return Ok(());
     };
+    let mut laid = Vec::new();
     for path in entries.flatten().map(|entry| entry.path()) {
         if !is_json(&path) {
             continue;
@@ -811,6 +911,7 @@ fn lay_edits_on_records_of(skill_id: &str, edits: &DeferredEdits) -> Result<()> 
         match read_record::<SkillMetaFile>(&path) {
             Ok(Some(meta)) if meta.skill_id == skill_id => {
                 write_with_edits(&path, meta, edits)?;
+                laid.push(path);
             }
             Ok(_) => {}
             Err(err) => log::warn!(
@@ -818,7 +919,7 @@ fn lay_edits_on_records_of(skill_id: &str, edits: &DeferredEdits) -> Result<()> 
             ),
         }
     }
-    Ok(())
+    note_tags_written(&laid)
 }
 
 /// Whether the record of `skill_id` may be on its way: a sync snapshot is
@@ -891,10 +992,10 @@ enum Rewrite {
 }
 
 impl Rewrite {
-    /// Whether a record may be written to `named`, the file named for it:
-    /// `held` says whether another file holds it already (sm-2eo.7 R11).
-    fn may_write(self, named: &Path, held: bool) -> bool {
-        self == Rewrite::Allowed || !(held || named.exists())
+    /// Whether a record may be written to `file`, the one it is kept in or,
+    /// kept in none, would be: `held` says whether one is (sm-2eo.7 R11).
+    fn may_write(self, file: &Path, held: bool) -> bool {
+        self == Rewrite::Allowed || !(held || file.exists())
     }
 }
 
@@ -902,15 +1003,28 @@ pub(crate) fn skill_record_path(id: &str) -> PathBuf {
     metadata_dir().join("skills").join(format!("{id}.json"))
 }
 
-fn write_skill_records_from_db(store: &SkillStore) -> Result<()> {
+/// Write the record of each skill the database has, from it, each in the
+/// file it is kept in (sm-2eo.7 R12). Returns the file of each skill's
+/// record, that of a skill still outside the skills folder as it is.
+fn write_skill_records_from_db(store: &SkillStore) -> Result<HashMap<String, PathBuf>> {
+    let key_of = |meta: SkillMetaFile| meta.skill_id;
+    let mut files = RecordFiles::read(&metadata_dir().join("skills"), 1, key_of);
     let mut tags = store.get_tags_map()?;
+    let mut kept = HashMap::new();
     for skill in store.get_all_skills()? {
         if is_outside_skills_root(&skill.central_path) {
+            if let Some(path) = files.kept_in.get(&skill.id) {
+                kept.insert(skill.id.clone(), path.clone());
+            }
             continue;
         }
-        write_skill_file(&skill, &tags.remove(&skill.id).unwrap_or_default())?;
+        let path = files.file_for(skill.id.clone(), skill_record_path(&skill.id));
+        let meta = skill_meta(&skill, &tags.remove(&skill.id).unwrap_or_default())?;
+        atomic_write_json(&path, &meta)?;
+        kept.insert(skill.id, path);
     }
-    Ok(())
+    note_tags_written(kept.values())?;
+    Ok(kept)
 }
 
 /// What a metadata write may add while a reindex is put off. A record may
@@ -1003,6 +1117,7 @@ fn write_while_deferred(store: &SkillStore, mut deferral: Deferral) -> Result<()
     }
     if let Some(mut records) = deferral.skill_records.take() {
         let mut tags = store.get_tags_map()?;
+        let mut written = Vec::new();
         for skill in store.get_all_skills()? {
             let Some(key) = deferral.key_of(&skill) else {
                 continue;
@@ -1011,9 +1126,12 @@ fn write_while_deferred(store: &SkillStore, mut deferral: Deferral) -> Result<()
                 continue;
             }
             let meta = skill_meta(&skill, &tags.remove(&skill.id).unwrap_or_default())?;
-            atomic_write_json(&skill_record_path(&skill.id), &meta)?;
+            let path = skill_record_path(&skill.id);
+            atomic_write_json(&path, &meta)?;
             records.add(meta);
+            written.push(path);
         }
+        note_tags_written(&written)?;
     }
     if deferral.presets_open {
         write_scenario_records_from_db(store, Rewrite::KeepExisting)?;
@@ -1136,6 +1254,7 @@ pub(crate) fn write_missing_skill_records(
     };
     let mut tags = store.get_tags_map()?;
     let mut settled = Vec::new();
+    let mut written = Vec::new();
     for id in ids {
         let Some(skill) = store.get_skill_by_id(id)? else {
             settled.push(id.clone());
@@ -1157,13 +1276,16 @@ pub(crate) fn write_missing_skill_records(
             RecordStanding::RecordedAt(file) => {
                 if let Some(meta) = read_record::<SkillMetaFile>(&file)? {
                     write_with_edits(&file, meta, &edits)?;
+                    written.push(file);
                 }
                 settled.push(id.clone());
             }
             RecordStanding::Unrecorded => {
                 let meta = skill_meta(&skill, &tags.remove(id).unwrap_or_default())?;
-                atomic_write_json(&skill_record_path(id), &meta)?;
+                let path = skill_record_path(id);
+                atomic_write_json(&path, &meta)?;
                 records.add(meta);
+                written.push(path);
                 settled.push(id.clone());
             }
             RecordStanding::Claimed { by } => central_repo::record_startup_error(format!(
@@ -1179,6 +1301,7 @@ pub(crate) fn write_missing_skill_records(
             }
         }
     }
+    note_tags_written(&written)?;
     Ok(settled)
 }
 
@@ -1211,37 +1334,42 @@ fn snapshot_arriving() -> bool {
     names.is_empty() || !names.iter().all(is_own)
 }
 
-fn write_scenario_records_from_db(store: &SkillStore, rewrite: Rewrite) -> Result<()> {
-    let (held_presets, held_members) = match rewrite {
-        Rewrite::Allowed => (HashSet::new(), HashSet::new()),
-        Rewrite::KeepExisting => held_preset_records(),
-    };
+/// The files a full write wrote the preset records to: by preset id, and
+/// by preset and skill id for the members.
+struct PresetFiles {
+    presets: HashMap<String, PathBuf>,
+    members: HashMap<(String, String), PathBuf>,
+}
+
+/// Write the record of each preset the database has, and of each of its
+/// members, from it, each in the file it is kept in, as `rewrite` allows
+/// (sm-2eo.7 R11, R12). Returns the files written.
+fn write_scenario_records_from_db(store: &SkillStore, rewrite: Rewrite) -> Result<PresetFiles> {
+    let preset_key = |meta: ScenarioMetaFile| meta.scenario_id;
+    let mut preset_files = RecordFiles::read(&metadata_dir().join("scenarios"), 1, preset_key);
+    let members_root = metadata_dir().join("scenario-skills");
+    let mut member_files = RecordFiles::read(&members_root, 2, member_key);
+    let mut written = PresetFiles { presets: HashMap::new(), members: HashMap::new() };
     for scenario in store.get_all_scenarios()? {
-        let held = held_presets.contains(&scenario.id);
-        if rewrite.may_write(&scenario_record_path(&scenario.id), held) {
-            write_scenario_file(&scenario)?;
+        let held = preset_files.holds(&scenario.id);
+        let named = scenario_record_path(&scenario.id);
+        let path = preset_files.file_for(scenario.id.clone(), named);
+        if rewrite.may_write(&path, held) {
+            atomic_write_json(&path, &scenario_meta(&scenario))?;
+            written.presets.insert(scenario.id.clone(), path);
         }
         for member in member_records(store, &scenario.id)? {
-            let named = membership_record_path(&member.scenario_id, &member.skill_id);
             let key = (member.scenario_id.clone(), member.skill_id.clone());
-            if rewrite.may_write(&named, held_members.contains(&key)) {
-                write_membership_file(&member)?;
+            let held = member_files.holds(&key);
+            let named = membership_record_path(&member.scenario_id, &member.skill_id);
+            let path = member_files.file_for(key.clone(), named);
+            if rewrite.may_write(&path, held) {
+                atomic_write_json(&path, &member)?;
+                written.members.insert(key, path);
             }
         }
     }
-    Ok(())
-}
-
-/// The presets and the memberships a record is kept of, in whatever file,
-/// by what each holds.
-fn held_preset_records() -> (HashSet<String>, HashSet<(String, String)>) {
-    let scenarios = metadata_dir().join("scenarios");
-    let presets = records_where::<ScenarioMetaFile>(&scenarios, 1, |_| true);
-    let members = membership_records_where(|_| true);
-    (
-        presets.into_iter().map(|(_, preset)| preset.scenario_id).collect(),
-        members.into_iter().map(|(_, member)| (member.scenario_id, member.skill_id)).collect(),
-    )
+    Ok(written)
 }
 
 /// The records of the members of preset `scenario_id`, in their order, as
@@ -1266,90 +1394,75 @@ fn member_records(store: &SkillStore, scenario_id: &str) -> Result<Vec<ScenarioS
     Ok(members)
 }
 
-fn remove_stale_metadata_files(store: &SkillStore) -> Result<()> {
-    let skill_ids: HashSet<String> = store
-        .get_all_skills()?
-        .into_iter()
-        .map(|skill| skill.id)
-        .collect();
-    remove_stale_json_files(&metadata_dir().join("skills"), &skill_ids)?;
-
-    let scenario_ids: HashSet<String> = store
-        .get_all_scenarios()?
-        .into_iter()
-        .map(|scenario| scenario.id)
-        .collect();
-    remove_stale_json_files(&metadata_dir().join("scenarios"), &scenario_ids)?;
-
-    let membership_root = metadata_dir().join("scenario-skills");
-    if membership_root.exists() {
-        let mut expected_memberships = HashSet::new();
-        for scenario_id in &scenario_ids {
-            for skill_id in store.get_skill_ids_for_scenario(scenario_id)? {
-                expected_memberships.insert((scenario_id.clone(), skill_id));
-            }
-        }
-
-        for entry in fs::read_dir(&membership_root)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let scenario_id = entry.file_name().to_string_lossy().to_string();
-            if !scenario_ids.contains(&scenario_id) {
-                fs::remove_dir_all(entry.path())?;
-                continue;
-            }
-
-            let mut has_files = false;
-            for member in fs::read_dir(entry.path())? {
-                let member = member?;
-                if !member.file_type()?.is_file() {
-                    continue;
-                }
-                let path = member.path();
-                if path.extension().map(|ext| ext == "json").unwrap_or(false) {
-                    let skill_id = path
-                        .file_stem()
-                        .map(|stem| stem.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    if !expected_memberships.contains(&(scenario_id.clone(), skill_id)) {
-                        fs::remove_file(&path)?;
-                    } else {
-                        has_files = true;
-                    }
-                }
-            }
-            if !has_files && fs::read_dir(entry.path())?.next().is_none() {
-                fs::remove_dir(entry.path())?;
-            }
-        }
+/// Remove each record file a full write left alone, by the record it
+/// holds, however its name is spelled: one of a skill, preset or member the
+/// database no longer has, or a second file of one kept in another, as
+/// `skills` and `presets` give them (sm-2eo.7 R12). With no `presets`, the
+/// preset records stay. A file whose record cannot be read goes by its
+/// name, as it always did, and a members' folder left empty goes.
+fn remove_stale_records(
+    skills: &HashMap<String, PathBuf>,
+    presets: Option<&PresetFiles>,
+) -> Result<()> {
+    let skill_key = |meta: SkillMetaFile| meta.skill_id;
+    remove_unkept_records(&metadata_dir().join("skills"), 1, skills, skill_key, file_stem)?;
+    let Some(presets) = presets else {
+        return Ok(());
+    };
+    let scenarios = metadata_dir().join("scenarios");
+    let preset_key = |meta: ScenarioMetaFile| meta.scenario_id;
+    remove_unkept_records(&scenarios, 1, &presets.presets, preset_key, file_stem)?;
+    let members_root = metadata_dir().join("scenario-skills");
+    let named_member = |path: &Path| {
+        let preset = path.parent().map(file_name_of).unwrap_or_default();
+        (preset, file_stem(path))
+    };
+    remove_unkept_records(&members_root, 2, &presets.members, member_key, named_member)?;
+    let Ok(folders) = fs::read_dir(&members_root) else {
+        return Ok(());
+    };
+    for folder in folders.flatten().filter(|entry| entry.path().is_dir()) {
+        let _ = fs::remove_dir(folder.path());
     }
-
     Ok(())
 }
 
-fn remove_stale_json_files(dir: &Path, expected_stems: &HashSet<String>) -> Result<()> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
+/// Remove each JSON file `depth` below `dir` but the one `kept` keeps the
+/// record it holds in, by `key_of`; one whose record cannot be read, by the
+/// key `named_key` gives its name.
+fn remove_unkept_records<T: for<'de> Deserialize<'de>, K: Eq + Hash>(
+    dir: &Path,
+    depth: usize,
+    kept: &HashMap<K, PathBuf>,
+    key_of: impl Fn(T) -> K,
+    named_key: impl Fn(&Path) -> K,
+) -> Result<()> {
+    for entry in WalkDir::new(dir).min_depth(depth).max_depth(depth) {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
+        let path = entry.path();
+        if !entry.file_type().is_file() || !is_json(path) {
             continue;
         }
-        let path = entry.path();
-        if path.extension().map(|ext| ext == "json").unwrap_or(false) {
-            let stem = path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if !expected_stems.contains(&stem) {
-                fs::remove_file(&path)?;
-            }
+        let key = match read_record::<T>(path) {
+            Ok(Some(record)) => key_of(record),
+            _ => named_key(path),
+        };
+        let is_kept = kept.get(&key).is_some_and(|file| name_key(file) == name_key(path));
+        if !is_kept {
+            remove_if_there(path)?;
         }
     }
     Ok(())
+}
+
+/// The name of the file at `path` without its extension.
+fn file_stem(path: &Path) -> String {
+    path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The last part of `path`.
+fn file_name_of(path: &Path) -> String {
+    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// `record`, as `meta` describes it, with the source facts only this device
@@ -1387,10 +1500,6 @@ pub(crate) fn with_device_source(
         last_check_error: kept.and_then(|s| s.last_check_error.clone()),
         ..record
     }
-}
-
-fn write_skill_file(skill: &SkillRecord, tags: &[String]) -> Result<()> {
-    atomic_write_json(&skill_record_path(&skill.id), &skill_meta(skill, tags)?)
 }
 
 /// The record of `skill`, with `tags`.
@@ -1434,10 +1543,6 @@ fn membership_record_path(scenario_id: &str, skill_id: &str) -> PathBuf {
         .join(format!("{skill_id}.json"))
 }
 
-fn write_scenario_file(scenario: &ScenarioRecord) -> Result<()> {
-    atomic_write_json(&scenario_record_path(&scenario.id), &scenario_meta(scenario))
-}
-
 /// The record of preset `scenario`.
 fn scenario_meta(scenario: &ScenarioRecord) -> ScenarioMetaFile {
     ScenarioMetaFile {
@@ -1448,10 +1553,6 @@ fn scenario_meta(scenario: &ScenarioRecord) -> ScenarioMetaFile {
         icon: scenario.icon.clone(),
         sort_order: scenario.sort_order,
     }
-}
-
-fn write_membership_file(member: &ScenarioSkillMetaFile) -> Result<()> {
-    atomic_write_json(&membership_record_path(&member.scenario_id, &member.skill_id), member)
 }
 
 /// The skill records, with the owner's deferred `edits` laid over them and
@@ -1470,18 +1571,54 @@ fn read_skill_files_with_edits(edits: &DeferredEdits) -> Result<Vec<SkillMetaFil
 }
 
 /// `meta`, the skill record at `path`, with `edits` laid over it, written
-/// back when they change it.
+/// back when they change it: of the tag edits, those it does not hold yet
+/// (sm-2eo.7 R12).
 fn write_with_edits(
     path: &Path,
     mut meta: SkillMetaFile,
     edits: &DeferredEdits,
 ) -> Result<SkillMetaFile> {
     let read = meta.clone();
-    edits.lay_on_skill(&mut meta);
+    let tags_held = edits.tags_held_by(&record_key(path), || file_sha256(path));
+    edits.lay_on_skill(&mut meta, tags_held);
     if meta != read {
         atomic_write_json(path, &meta)?;
     }
     Ok(meta)
+}
+
+/// Note, while the owner's tag edits are kept, that the skill records just
+/// written at `paths` hold each of them: the database's tags, or the record
+/// with each laid over it. No reindex lays one over them again while they
+/// hold what was written, as one made twice may undo another, a tag deleted
+/// before another is renamed to its name (sm-2eo.7 R12).
+fn note_tags_written<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
+    if !DeferredEdits::are_kept() || DeferredEdits::read()?.tag_edits.is_empty() {
+        return Ok(());
+    }
+    let held: Vec<(String, String)> =
+        paths.into_iter().map(|path| (record_key(path), file_sha256(path))).collect();
+    DeferredEdits::keep(|edits| {
+        for (key, file_sha256) in held {
+            edits.note_tags_held(key, file_sha256);
+        }
+    })?;
+    Ok(())
+}
+
+/// The path of the record file at `path` below the metadata folder, with
+/// `/` between its parts, lowercase.
+fn record_key(path: &Path) -> String {
+    let below = path.strip_prefix(metadata_dir()).unwrap_or(path);
+    let parts: Vec<_> = below.components().map(|part| part.as_os_str().to_string_lossy()).collect();
+    parts.join("/").to_lowercase()
+}
+
+/// The SHA-256 of what the file at `path` holds; empty when it cannot be
+/// read, which no file's matches.
+fn file_sha256(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    fs::read(path).map_or_else(|_| String::new(), |bytes| format!("{:x}", Sha256::digest(bytes)))
 }
 
 /// The preset records and their members', with the owner's deferred `edits`
@@ -1514,20 +1651,26 @@ fn read_presets_with_edits(
 
 /// Write each record of `now` that `read` does not hold as it is: to the
 /// file the record of the same key, as `key_of` gives it, was read from,
-/// else to the file `named_file` names for it. Remove the file of each of
-/// `read` whose key `now` no longer holds: the one it was read from, which
-/// need not be named for it (sm-2eo.7 R11).
+/// else to the file `named_file` names for it, or, with another record
+/// there, a free one beside it ([`free_file`], sm-2eo.7 R12). Remove the
+/// file of each of `read` whose key `now` no longer holds: the one it was
+/// read from, which need not be named for it (sm-2eo.7 R11).
 fn write_changes<T: Serialize + PartialEq, K: PartialEq>(
     read: &[(PathBuf, T)],
     now: &[T],
     key_of: impl Fn(&T) -> K,
     named_file: impl Fn(&T) -> PathBuf,
 ) -> Result<()> {
+    let mut taken: HashSet<String> = read.iter().map(|(path, _)| name_key(path)).collect();
     for record in now {
         match read.iter().find(|(_, it)| key_of(it) == key_of(record)) {
             Some((_, it)) if it == record => {}
             Some((path, _)) => atomic_write_json(path, record)?,
-            None => atomic_write_json(&named_file(record), record)?,
+            None => {
+                let path = free_file(named_file(record), &taken);
+                taken.insert(name_key(&path));
+                atomic_write_json(&path, record)?;
+            }
         }
     }
     for (path, record) in read {

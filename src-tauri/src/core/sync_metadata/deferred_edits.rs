@@ -41,8 +41,16 @@ pub(super) struct DeferredEdits {
     pub skill_sources: BTreeMap<String, SourceMeta>,
     /// A skill's source an update moved on, by skill id.
     pub fetched_updates: BTreeMap<String, FetchedUpdate>,
-    /// What the owner did to the tags, in the order they did it.
-    pub tag_edits: Vec<TagEdit>,
+    /// What the owner did to the tags, in the order they did it, each
+    /// numbered (sm-2eo.7 R12).
+    pub tag_edits: Vec<KeptTagEdit>,
+    /// The number of the last tag edit kept; the first is 1.
+    pub last_tag_seq: u64,
+    /// The skill records whose tags hold the tag edits up to a number, as
+    /// they were written: by the file's path below the metadata folder,
+    /// lowercase. None of those is laid over such a record again while its
+    /// file holds what was written (sm-2eo.7 R12).
+    pub tag_watermarks: BTreeMap<String, TagWatermark>,
     /// The skills deleted.
     pub deleted_skills: BTreeSet<String>,
     /// A preset made, or its name, description or icon changed, by id.
@@ -61,6 +69,33 @@ pub(super) struct DeferredEdits {
     /// The agent toggles changed of a preset's member: by preset id, then
     /// skill id, then agent.
     pub membership_toggles: BTreeMap<String, BTreeMap<String, BTreeMap<String, bool>>>,
+    /// Each skill's tags, whole, as an earlier version kept them, read only
+    /// (sm-2eo.7 R10).
+    #[serde(skip_serializing)]
+    skill_tags: BTreeMap<String, Vec<String>>,
+    /// Each preset's members, whole, as an earlier version kept them, read
+    /// only (sm-2eo.7 R10).
+    #[serde(skip_serializing)]
+    preset_members: BTreeMap<String, Vec<ScenarioSkillMetaFile>>,
+}
+
+/// A tag edit, with its number: those after the one a record holds are
+/// laid over it ([`DeferredEdits::tag_watermarks`]). An earlier version's
+/// has none, and is numbered as it is read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct KeptTagEdit {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(flatten)]
+    pub edit: TagEdit,
+}
+
+/// The tag edits a skill record holds: those up to `seq`, while its file
+/// holds the bytes whose SHA-256 is `file_sha256`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct TagWatermark {
+    pub seq: u64,
+    pub file_sha256: String,
 }
 
 /// Updates that moved a skill's source on, each from where the one before
@@ -117,6 +152,11 @@ pub(super) enum TagEdit {
 }
 
 impl TagEdit {
+    /// Whether this edit sets skill `skill_id`'s tags whole.
+    fn sets_tags_of(&self, skill_id: &str) -> bool {
+        matches!(self, TagEdit::Set { skill_id: id, .. } if id == skill_id)
+    }
+
     /// The tags `tags`, of skill `skill_id`, with this edit made to them.
     fn apply(&self, skill_id: &str, tags: &mut Vec<String>) {
         match self {
@@ -134,10 +174,47 @@ impl TagEdit {
 }
 
 impl DeferredEdits {
-    /// The edits kept, none when there are none. Edits that cannot be read
-    /// are an error, never taken for none.
+    /// The edits kept, none when there are none, an earlier version's taken
+    /// in. Edits that cannot be read are an error, never taken for none.
     pub(super) fn read() -> Result<Self> {
-        Ok(super::read_record(&path())?.unwrap_or_default())
+        let mut edits: Self = super::read_record(&path())?.unwrap_or_default();
+        edits.take_in_earlier_versions_edits();
+        Ok(edits)
+    }
+
+    /// Keep what an earlier version kept as this version keeps it: each
+    /// skill's whole tags as setting them, ahead of the tag edits kept
+    /// since, all numbered in that order, and each preset's whole members
+    /// as added, unless an edit of the member kept since says otherwise
+    /// (sm-2eo.7 R12).
+    fn take_in_earlier_versions_edits(&mut self) {
+        let whole_tags = std::mem::take(&mut self.skill_tags);
+        let unnumbered = self.tag_edits.iter().any(|kept| kept.seq == 0);
+        if !whole_tags.is_empty() || unnumbered {
+            let whole = whole_tags.into_iter();
+            let set = whole.map(|(skill_id, tags)| TagEdit::Set { skill_id, tags });
+            let since = std::mem::take(&mut self.tag_edits).into_iter().map(|kept| kept.edit);
+            self.tag_watermarks.clear();
+            self.last_tag_seq = 0;
+            for edit in set.chain(since) {
+                self.push_tag_edit(edit);
+            }
+        }
+        for (preset, members) in std::mem::take(&mut self.preset_members) {
+            if self.deleted_presets.contains(&preset) {
+                continue;
+            }
+            for member in members {
+                let skill = member.skill_id.clone();
+                let removed = self.members_removed.get(&preset);
+                let added = self.members_added.get(&preset);
+                let edited_since = removed.is_some_and(|removed| removed.contains(&skill))
+                    || added.is_some_and(|added| added.contains_key(&skill));
+                if !edited_since {
+                    self.members_added.entry(preset.clone()).or_default().insert(skill, member);
+                }
+            }
+        }
     }
 
     /// Whether any edit is kept: the file is there.
@@ -161,6 +238,7 @@ impl DeferredEdits {
         self.skill_sources.clear();
         self.fetched_updates.clear();
         self.tag_edits.clear();
+        self.tag_watermarks.clear();
         self.deleted_skills.clear();
         if presets_read {
             self.clear_preset_edits();
@@ -201,12 +279,32 @@ impl DeferredEdits {
     /// skill it changed, is kept once.
     pub(super) fn note_tag_edit(&mut self, edit: TagEdit) {
         if let TagEdit::Set { skill_id, .. } = &edit {
-            self.tag_edits.retain(|kept| {
-                !matches!(kept, TagEdit::Set { skill_id: id, .. } if id == skill_id)
-            });
+            self.tag_edits.retain(|kept| !kept.edit.sets_tags_of(skill_id));
         }
-        if self.tag_edits.last() != Some(&edit) {
-            self.tag_edits.push(edit);
+        if self.tag_edits.last().map(|kept| &kept.edit) != Some(&edit) {
+            self.push_tag_edit(edit);
+        }
+    }
+
+    /// Keep `edit` after those kept, with the next number.
+    fn push_tag_edit(&mut self, edit: TagEdit) {
+        self.last_tag_seq += 1;
+        self.tag_edits.push(KeptTagEdit { seq: self.last_tag_seq, edit });
+    }
+
+    /// Note that the skill record at `key` holds every tag edit kept, while
+    /// its file holds the bytes whose SHA-256 is `file_sha256`.
+    pub(super) fn note_tags_held(&mut self, key: String, file_sha256: String) {
+        let watermark = TagWatermark { seq: self.last_tag_seq, file_sha256 };
+        self.tag_watermarks.insert(key, watermark);
+    }
+
+    /// The number of the last tag edit the skill record at `key` holds: its
+    /// watermark's, while `file_sha256` gives what its file holds, else none.
+    pub(super) fn tags_held_by(&self, key: &str, file_sha256: impl FnOnce() -> String) -> u64 {
+        match self.tag_watermarks.get(key) {
+            Some(watermark) if watermark.file_sha256 == file_sha256() => watermark.seq,
+            _ => 0,
         }
     }
 
@@ -214,8 +312,7 @@ impl DeferredEdits {
     pub(super) fn note_skill_deleted(&mut self, skill_id: &str) {
         self.skill_sources.remove(skill_id);
         self.fetched_updates.remove(skill_id);
-        self.tag_edits
-            .retain(|kept| !matches!(kept, TagEdit::Set { skill_id: id, .. } if id == skill_id));
+        self.tag_edits.retain(|kept| !kept.edit.sets_tags_of(skill_id));
         self.deleted_skills.insert(skill_id.to_string());
     }
 
@@ -256,8 +353,9 @@ impl DeferredEdits {
         removed.insert(skill_id.to_string());
     }
 
-    /// Lay the edits of the skill `record` is of over it.
-    pub(super) fn lay_on_skill(&self, record: &mut SkillMetaFile) {
+    /// Lay the edits of the skill `record` is of over it: of the tag edits,
+    /// those after the `tags_held` one.
+    pub(super) fn lay_on_skill(&self, record: &mut SkillMetaFile, tags_held: u64) {
         let id = record.skill_id.as_str();
         if let Some(source) = self.skill_sources.get(id) {
             record.source = source.clone();
@@ -271,8 +369,8 @@ impl DeferredEdits {
             return;
         }
         let mut tags = record.tags.clone();
-        for edit in &self.tag_edits {
-            edit.apply(id, &mut tags);
+        for kept in self.tag_edits.iter().filter(|kept| kept.seq > tags_held) {
+            kept.edit.apply(id, &mut tags);
         }
         record.tags = super::sorted_tags(&tags);
     }
