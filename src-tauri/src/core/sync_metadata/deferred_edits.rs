@@ -142,7 +142,7 @@ impl TagEdit {
     }
 
     /// The tags `tags`, of skill `skill_id`, with this edit made to them.
-    fn apply(&self, skill_id: &str, tags: &mut Vec<String>) {
+    pub(super) fn apply(&self, skill_id: &str, tags: &mut Vec<String>) {
         match self {
             TagEdit::Set { skill_id: id, tags: set } if id == skill_id => *tags = set.clone(),
             TagEdit::Set { .. } => {}
@@ -239,6 +239,16 @@ impl DeferredEdits {
         self.skill_sources.contains_key(skill_id)
             || self.fetched_updates.contains_key(skill_id)
             || self.tag_edits.iter().any(|kept| kept.edit.sets_tags_of(skill_id))
+    }
+
+    /// Whether agent toggles of skill `skill_id`'s membership of preset
+    /// `preset_id` are kept, of a member the owner did not add: its record,
+    /// with another device's toggles, may be on its way (sm-2eo.7 R14, R15).
+    pub(super) fn awaits_member_record(&self, preset_id: &str, skill_id: &str) -> bool {
+        let toggled = self.membership_toggles.get(preset_id);
+        let added = self.members_added.get(preset_id);
+        toggled.is_some_and(|toggled| toggled.contains_key(skill_id))
+            && !added.is_some_and(|added| added.contains_key(skill_id))
     }
 
     /// Note the owner's choice of skill `skill_id`'s source: an update kept

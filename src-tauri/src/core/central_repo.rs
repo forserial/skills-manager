@@ -176,7 +176,7 @@ const REPOINT_RECEIPT_VERSION: u32 = 4;
 /// How far taking in the old library got, as [`LEGACY_ADOPTION_PENDING`]
 /// keeps it.
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct LegacyAdoption {
     /// [`RECEIPT_VERSION`] once this version keeps the record.
     receipt_version: u32,
@@ -232,7 +232,7 @@ struct LegacyAdoption {
 /// library, what moves with it, and what it held before it moved
 /// ([`entry_digest`]), with what each folder in it held.
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct InFlightMove {
     rel: String,
     paths: BTreeSet<String>,
@@ -271,6 +271,7 @@ impl InFlightMove {
 /// A file of the database on its way in, and what it held before it moved
 /// ([`entry_digest`]).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InFlightDbFile {
     name: String,
     digest: String,
@@ -291,7 +292,8 @@ impl LegacyAdoption {
     /// version kept, or that does not say what each of the database's files
     /// held before it moved is an error: it may stand for a database part
     /// moved, and what it says of that is not this version's to tell
-    /// (sm-2eo.7 R14).
+    /// (sm-2eo.7 R14). So is one holding a field this version does not keep,
+    /// whatever version it names (R15).
     fn read(base: &Path) -> Result<Option<Self>> {
         let path = base.join(LEGACY_ADOPTION_PENDING);
         let kept = match fs::read(&path) {
@@ -725,7 +727,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
 /// The old library's path and what of it moved in, as
 /// [`LEGACY_REPOINT_FROM`] keeps them.
 #[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct LegacyRepointRecord {
     /// [`REPOINT_RECEIPT_VERSION`] once this version keeps the record.
     receipt_version: u32,
@@ -751,7 +753,9 @@ impl LegacyRepointRecord {
     /// The record kept at `path`, if one is. One that cannot be read, or
     /// that another version kept, is an error: what it says moved in, and
     /// which skills still wait for their record, is not this version's to
-    /// guess, and nothing is rebound or deleted on it (sm-2eo.7 R14).
+    /// guess, and nothing is rebound or deleted on it (sm-2eo.7 R14). So is
+    /// one holding a field this version does not keep, though it names this
+    /// version's number, as one an unreleased build kept may (R15).
     fn read_at(path: &Path) -> Result<Option<Self>> {
         let kept = match fs::read(path) {
             Ok(kept) => kept,
@@ -3839,5 +3843,67 @@ mod tests {
         adopt_legacy_library(&old, &library).unwrap();
         assert_eq!(fs::read(library.join(DB_FILE_NAME)).unwrap(), b"old database");
         assert_eq!(fs::read(library.join(SECRET_KEY_FILE_NAME)).unwrap(), b"key");
+    }
+
+    // ── Round 15 reviewer assertions (sm-2eo.7 R15) ──
+
+    #[test]
+    fn review15_two_genuine_parent_collisions_finish_independently() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        for name in ["alpha", "beta"] {
+            fs::create_dir_all(old.join(name)).unwrap();
+            fs::create_dir_all(library.join(name)).unwrap();
+            fs::write(old.join(name).join("note"), format!("old {name}")).unwrap();
+            fs::write(library.join(name).join("note"), format!("new {name}")).unwrap();
+        }
+        let mut plan = LegacyAdoption::begun();
+        plan.legacy_root = old.display().to_string();
+        plan.db_handoff_complete = true;
+        plan.key_handoff_complete = true;
+        for name in ["alpha", "beta"] {
+            plan.in_flight_move = Some(reviewed_move(&old, name));
+            plan.save(&library).unwrap();
+            assert!(plan.resume_in_flight_move(&old, &library).unwrap());
+        }
+        for name in ["beta", "alpha"] {
+            let note = library.join(name).join("note");
+            let kept = scratch.path().join(format!("keep-{name}"));
+            fs::rename(&note, &kept).unwrap();
+            adopt_legacy_library(&old, &library).unwrap();
+            assert_eq!(fs::read_to_string(&note).unwrap(), format!("old {name}"));
+            assert_eq!(fs::read_to_string(&kept).unwrap(), format!("new {name}"));
+        }
+        assert!(!library.join(LEGACY_ADOPTION_PENDING).exists());
+    }
+
+    #[test]
+    fn review15_reunion_retains_expected_wal_digest_until_return() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir(&library).unwrap();
+        let wal = format!("{DB_FILE_NAME}-wal");
+        fs::write(old.join(DB_FILE_NAME), b"main").unwrap();
+        fs::write(old.join(&wal), b"original wal").unwrap();
+        let mut plan = LegacyAdoption::begun();
+        plan.legacy_root = old.display().to_string();
+        assert!(plan_database_handoff(&old, &library, &mut plan).unwrap());
+        fs::rename(old.join(DB_FILE_NAME), library.join(DB_FILE_NAME)).unwrap();
+        plan.moved_db_files.insert(DB_FILE_NAME.into());
+        plan.save(&library).unwrap();
+        fs::rename(library.join(DB_FILE_NAME), old.join(DB_FILE_NAME)).unwrap();
+        fs::write(old.join(&wal), b"unexpected wal").unwrap();
+        assert!(adopt_legacy_library(&old, &library).is_err());
+        assert_eq!(fs::read(old.join(DB_FILE_NAME)).unwrap(), b"main");
+        let kept = LegacyAdoption::read(&library).unwrap().unwrap();
+        assert_eq!(kept.expected_db_digests, plan.expected_db_digests);
+
+        fs::write(old.join(&wal), b"original wal").unwrap();
+        adopt_legacy_library(&old, &library).unwrap();
+        assert_eq!(fs::read(library.join(&wal)).unwrap(), b"original wal");
+        assert_eq!(fs::read(library.join(DB_FILE_NAME)).unwrap(), b"main");
     }
 }

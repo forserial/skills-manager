@@ -4560,4 +4560,266 @@ mod round14 {
         assert!(!central_repo::skills_awaiting_sync_records().contains("foo"));
         assert!(store.get_skill_by_id("other").unwrap().is_some());
     }
+
+    // ── Round 15 reviewer assertions (sm-2eo.7 R15) ──
+
+    #[test]
+    fn review15_keep_local_after_full_write_while_deferred() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        let file = metadata_dir().join("skills/known.json");
+        let incoming = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        let folder = central_repo::skills_dir().join("known");
+        baseline::record("known", REVISION, baseline::Origin::Install, &folder).unwrap();
+        assert!(baseline::load("known").unwrap().is_some());
+        convert_known(&lib);
+        assert!(deferred_edits_path().is_file());
+        assert!(baseline::load("known").unwrap().is_none());
+
+        create_preset_internal(&lib.store, "another preset", None, None).unwrap();
+        let generated = file.exists();
+        reindex_from_metadata(&lib.store).unwrap();
+        fs::write(file, incoming).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(stored(&lib.store, "known").source_type, "local", "generated={generated}");
+    }
+
+    #[test]
+    fn review15_toggle_after_unrelated_full_write() {
+        let lib = review10_deferred_library();
+        let preset = create_preset_internal(&lib.store, "team", None, None).unwrap();
+        set_preset_skills_internal(&lib.store, &preset.id, &["known".into()], true).unwrap();
+        record_skill_tool_toggle(&lib.store, &preset.id, "known", "cursor", true).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        let member = metadata_dir().join("scenario-skills").join(&preset.id).join("known.json");
+        let incoming = fs::read(&member).unwrap();
+        fs::remove_file(&member).unwrap();
+        crate::core::reindex_guard::record_reindex_deferred("member in transit");
+        record_skill_tool_toggle(&lib.store, &preset.id, "known", "cursor", false).unwrap();
+        assert!(!member.exists());
+
+        create_preset_internal(&lib.store, "unrelated", None, None).unwrap();
+        let generated = member.is_file();
+        reindex_from_metadata(&lib.store).unwrap();
+        fs::write(member, incoming).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        let tools = lib.store.get_scenario_skill_tool_toggles(&preset.id, "known").unwrap();
+        assert_eq!(tools.iter().find(|t| t.tool == "cursor").map(|t| t.enabled), Some(false), "generated={generated}");
+    }
+
+    #[test]
+    fn review15_tag_only_edit_waits_for_its_record() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        let file = metadata_dir().join("skills/known.json");
+        let incoming = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        set_skill_tags_internal(&lib.store, "known", &["mine".into()]).unwrap();
+        assert!(deferred_edits_path().is_file());
+
+        reindex_from_metadata(&lib.store).unwrap();
+        let pending = deferred_edits_path().exists();
+        fs::write(file, incoming).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), vec!["mine"], "journal retained={pending}");
+    }
+
+    #[test]
+    fn review15_partial_settlement_preserves_new_tag_checkpoint() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        let (file, mut original) = change_tags_in_both_records(&lib);
+        reuse_deleted_tag(&lib);
+        let other = metadata_dir().join("skills/other.json");
+        fs::remove_file(other).unwrap();
+        crate::core::sync_metadata::with_repo_lock("save source choice", || {
+            crate::core::sync_metadata::write_source_edit_unlocked(&lib.store, "other")
+        }).unwrap();
+        original["tags"] = json!(["x", "y", "remote"]);
+        save(&file, &original);
+
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), vec!["remote", "x"]);
+        assert!(deferred_edits_path().is_file());
+        fs::rename(&file, file.with_file_name("new-name.JSON")).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), vec!["remote", "x"]);
+    }
+
+    #[test]
+    fn review15_rename_keeps_unread_tags_and_branch() {
+        let lib = review10_deferred_library();
+        let (file, mut original) = change_tags_in_both_records(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        original["tags"] = json!(["x", "y", "remote"]);
+        original["source"]["branch"] = json!("incoming");
+        save(&file, &original);
+
+        rename_tag_internal(&lib.store, "y", "renamed").unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(stored(&lib.store, "known").source_branch.as_deref(), Some("incoming"));
+        assert_eq!(actual_tags(&lib, "known"), vec!["remote", "renamed", "x"]);
+    }
+
+    #[test]
+    fn review15_current_awaited_receipt_retries_after_read_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = legacy_home();
+        let (store, metadata) = awaiting_store(&home);
+        let receipt = central_repo::base_dir().join(".legacy-sync-records-awaited");
+        let before = fs::read(&receipt).unwrap();
+        let original = stored(&store, "foo").central_path;
+        let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&receipt).unwrap();
+        let result = reindex_from_metadata(&store);
+        drop(locked);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&receipt).unwrap(), before);
+        assert_eq!(stored(&store, "foo").central_path, original);
+        reindex_from_metadata(&store).unwrap();
+        assert_eq!(json_at(&metadata.join("skills/foo.json"))["skill_id"], "foo");
+        assert!(!receipt.exists());
+    }
+
+    #[test]
+    fn review15_offline_incoming_folder_preserves_awaited_path() {
+        let home = legacy_home();
+        let (store, metadata) = awaiting_store(&home);
+        let original = stored(&store, "foo").central_path;
+        let file = metadata.join("skills/other.json");
+        let mut incoming = json_at(&file);
+        incoming["skill_id"] = json!("foo");
+        incoming["path"] = json!("offline-copy");
+        incoming["path_key"] = json!("offline-copy");
+        save(&file, &incoming);
+        let target = home.tmp.path().join("disconnected-drive");
+        fs::create_dir(&target).unwrap();
+        let link = central_repo::skills_dir().join("offline-copy");
+        std::os::windows::fs::symlink_dir(&target, &link).unwrap();
+        fs::remove_dir(&target).unwrap();
+
+        let result = reindex_from_metadata(&store);
+        fs::remove_dir(&link).unwrap();
+        assert_eq!(stored(&store, "foo").central_path, original, "reindex={result:?}");
+        assert!(central_repo::skills_awaiting_sync_records().contains("foo"));
+    }
+
+    #[test]
+    fn review15_empty_marker_refuses_each_destination_family_member() {
+        for suffix in ["main", "-wal", "-shm", "key"] {
+            let home = legacy_home();
+            legacy_database(&home);
+            let library = central_repo::base_dir();
+            fs::create_dir_all(&library).unwrap();
+            let file = match suffix {
+                "main" => database_file(&library, ""),
+                "key" => library.join(central_repo::SECRET_KEY_FILE_NAME),
+                part => database_file(&library, part),
+            };
+            fs::write(&file, b"retained").unwrap();
+            let marker = library.join(".legacy-adoption-pending");
+            fs::write(&marker, b" \n").unwrap();
+            assert!(app_state::initialize_cli_store().is_err(), "{suffix}");
+            assert_eq!(fs::read(&file).unwrap(), b"retained");
+            assert_eq!(fs::read(marker).unwrap(), b" \n");
+            assert!(home.legacy_skill().is_file());
+        }
+    }
+
+    #[test]
+    fn review15_refused_journals_keep_current_data_byte_for_byte() {
+        let lib = review10_deferred_library();
+        let file = metadata_dir().join("skills/known.json");
+        let original = fs::read(&file).unwrap();
+        let before = stored(&lib.store, "known").central_path;
+        let journal = deferred_edits_path();
+        for bytes in [
+            r#"{"schema_version":8,"tag_edits":[]}"#,
+            r#"{"schema_version":1,"skill_tags":{}}"#,
+            r#"{"schema_version":1,"preset_members":{}}"#,
+            r#"{"schema_version":1,"tag_watermarks":{"known":[{"seq":1,"file_sha256":"old"}]}}"#,
+        ] {
+            fs::write(&journal, bytes).unwrap();
+            assert!(reindex_from_metadata(&lib.store).is_err());
+            assert_eq!(fs::read(&journal).unwrap(), bytes.as_bytes());
+            assert_eq!(fs::read(&file).unwrap(), original);
+            assert_eq!(stored(&lib.store, "known").central_path, before);
+        }
+    }
+
+    #[test]
+    fn review15_opaque_preset_and_member_survive_stale_sweep() {
+        let lib = review10_deferred_library();
+        reindex_from_metadata(&lib.store).unwrap();
+        let root = metadata_dir();
+        let preset = root.join("scenarios/arriving.JSON");
+        let member = root.join("scenario-skills/arriving/known.json");
+        fs::create_dir_all(member.parent().unwrap()).unwrap();
+        for file in [&preset, &member] {
+            fs::write(file, b"{unfinished").unwrap();
+        }
+        create_preset_internal(&lib.store, "local preset", None, None).unwrap();
+        for file in [&preset, &member] {
+            assert_eq!(fs::read(file).unwrap(), b"{unfinished");
+        }
+    }
+
+    #[test]
+    fn review15_current_repoint_requires_more_than_equal_names() {
+        let home = legacy_home();
+        let library = moved_by_an_earlier_version_beside_another(&home, "foo");
+        let old = old_library(&home);
+        let record = repoint_from(&old);
+        fs::write(library.join(".legacy-repoint-from"), record).unwrap();
+        let store = app_state::initialize_cli_store().unwrap();
+        assert_eq!(PathBuf::from(stored(&store, "foo").central_path), old.join("skills/foo"));
+        assert!(library.join("skills/foo-retained/SKILL.md").is_file());
+        assert!(library.join("skills/foo/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn review15_path_transfer_commits_record_tags_and_deletion_together() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        let dir = metadata_dir().join("skills");
+        let mut known = json_at(&dir.join("known.json"));
+        known["path"] = json!("other");
+        known["path_key"] = json!("other");
+        known["tags"] = json!(["after-transfer"]);
+        save(&dir.join("known.json"), &known);
+        let mut retired = json_at(&dir.join("other.json"));
+        retired["path"] = json!("away");
+        retired["path_key"] = json!("away");
+        save(&dir.join("other.json"), &retired);
+
+        for _ in 0..2 {
+            reindex_from_metadata(&lib.store).unwrap();
+            assert!(lib.store.get_skill_by_id("other").unwrap().is_none());
+            let row = stored(&lib.store, "known");
+            assert_eq!(PathBuf::from(row.central_path), central_repo::skills_dir().join("other"));
+            assert_eq!(actual_tags(&lib, "known"), vec!["after-transfer"]);
+        }
+    }
+
+    #[test]
+    fn review15_unrecognized_repoint_payload_is_left_for_the_owner() {
+        let home = legacy_home();
+        let old = old_library(&home);
+        let previous = json!({
+            "receipt_version": 4,
+            "legacy_root": old.display().to_string(),
+            "historical_unlisted_reconcile": true,
+            "pending_sync_ids": ["foo"],
+            "adopted_paths": [],
+            "adopted_digests": {}
+        }).to_string();
+        let library = moved_in_with_repoint_record(&home, &previous);
+        let read_refused = central_repo::take_legacy_repoint_from().is_err();
+        let store = app_state::initialize_cli_store().unwrap();
+        let row = PathBuf::from(stored(&store, "foo").central_path);
+        let bytes = fs::read(library.join(".legacy-repoint-from")).ok();
+        let unchanged = bytes.as_deref() == Some(previous.as_bytes());
+        assert_eq!((read_refused, unchanged, row), (true, true, old.join("skills/foo")));
+    }
 }
