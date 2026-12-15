@@ -206,35 +206,57 @@ pub(crate) fn raw_remote_url(skills_dir: &Path) -> Option<String> {
     run_git(skills_dir, &["remote", "get-url", "origin"]).ok()
 }
 
-/// The origin URL in the library repository's own configuration, telling a
+/// The origin URL of the library repository, as status reads it, telling a
 /// library with no origin, `Ok(None)`, from one whose repository or
 /// configuration git cannot read, an error (sm-2eo.7).
 ///
 /// The repository is named by `--git-dir`, which git checks (its HEAD,
-/// objects and refs) and never searches upward from: a broken one cannot
-/// pass for a parent folder's repository, or for none. Its local
-/// configuration is asked, with the files it includes, as status reads the
-/// origin; `git config` exits 1 when no origin is set there.
+/// objects and refs, and the configuration it reads on the way) and never
+/// searches upward from: a broken one cannot pass for a parent folder's
+/// repository, or for none. The origin is then asked as status asks it,
+/// `remote get-url origin`, so every file git takes it from counts: the
+/// local configuration, the files it includes and the worktree's own
+/// (`extensions.worktreeConfig`). Git exits 2 when there is no origin; the
+/// local configuration is read whole then, so a malformed file is never
+/// taken for an origin left unset.
 pub(crate) fn origin_url(skills_dir: &Path) -> Result<Option<String>> {
     if !skills_dir.join(".git").exists() {
         return Ok(None);
     }
-    let output = git_command()
-        .arg("-C")
-        .arg(skills_dir)
-        .args(["--git-dir", ".git", "config"])
-        .args(["--local", "--includes", "--get", "remote.origin.url"])
-        .output()
-        .context("Failed to run git command")?;
+    let git = |args: &[&str]| {
+        git_command()
+            .arg("-C")
+            .arg(skills_dir)
+            .args(["--git-dir", ".git"])
+            .args(args)
+            .output()
+            .context("Failed to run git command")
+    };
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
-    match output.status.code() {
-        Some(0) => Ok(Some(text(&output.stdout))),
-        Some(1) => Ok(None),
-        _ => Err(anyhow::anyhow!(
+    let unreadable = |output: &std::process::Output| {
+        Err(anyhow::anyhow!(
             "{}",
             backup_health::sanitize(&text(&output.stderr))
         ))
-        .context("The backup's Git repository or configuration cannot be read"),
+        .context("The backup's Git repository or configuration cannot be read")
+    };
+
+    let repository = git(&["rev-parse", "--git-dir"])?;
+    if !repository.status.success() {
+        return unreadable(&repository);
+    }
+    let origin = git(&["remote", "get-url", "origin"])?;
+    match origin.status.code() {
+        Some(0) => Ok(Some(text(&origin.stdout))),
+        Some(2) => {
+            let config = git(&["config", "--local", "--includes", "--list"])?;
+            if config.status.success() {
+                Ok(None)
+            } else {
+                unreadable(&config)
+            }
+        }
+        _ => unreadable(&origin),
     }
 }
 

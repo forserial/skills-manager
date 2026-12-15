@@ -348,3 +348,28 @@ fn an_origin_set_in_an_included_config_is_checked() {
     assert_eq!(json["backup"]["needs_owner"], true, "{json}");
     assert!(json["backup"]["fetch_error"].is_string(), "{json}");
 }
+
+/// An origin set only in the worktree's own configuration
+/// (`extensions.worktreeConfig`) is the backup's remote as status reads it:
+/// a check fetches from it, and finds it gone.
+#[test]
+fn an_origin_set_in_the_worktree_config_is_checked() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let remote = pushed_backup(&lib);
+    let dir = central_repo::skills_dir();
+    let url = git(&dir, &["config", "--get", "remote.origin.url"]);
+    git(&dir, &["config", "core.repositoryformatversion", "1"]);
+    git(&dir, &["config", "extensions.worktreeConfig", "true"]);
+    git(&dir, &["config", "--worktree", "remote.origin.url", &url]);
+    git(&dir, &["config", "--local", "--unset", "remote.origin.url"]);
+    assert_eq!(git(&dir, &["remote", "get-url", "origin"]), url);
+    fs::rename(&remote, lib.tmp.path().join("remote.aside")).unwrap();
+
+    let (_, json, exit_code) = health(&lib.store, true);
+
+    assert_eq!(exit_code, 3, "{json}");
+    assert_eq!(json["backup"]["configured"], true, "{json}");
+    assert_eq!(json["backup"]["needs_owner"], true, "{json}");
+    assert!(json["backup"]["fetch_error"].is_string(), "{json}");
+}
