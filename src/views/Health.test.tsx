@@ -485,6 +485,7 @@ it("points a skill at its watched upstream by the watch, and shows only the scru
     skillId: "two-id",
     gitUrl: "https://git.test/fork/skills.git",
     watchId: "watch-two",
+    originWatchId: "watch-two",
     subpath: "skills/two",
     branch: "main",
     subpathGiven: false,
@@ -513,6 +514,7 @@ it("points a skill at an address typed instead of the suggestion, and never show
     skillId: "two-id",
     gitUrl: MARKED_URL,
     watchId: null,
+    originWatchId: "watch-two",
     subpath: "skills/two",
     branch: "main",
     subpathGiven: false,
@@ -602,6 +604,7 @@ it("asks the owner to confirm an older watch's folder and branch before pointing
     skillId: "two-id",
     gitUrl: "https://git.test/fork/skills.git",
     watchId: "watch-old",
+    originWatchId: "watch-old",
     subpath: "skills/theme",
     branch: "release",
     subpathGiven: false,
@@ -659,7 +662,10 @@ it("asks about an older watch's folder until it is confirmed or edited, whatever
   expect(confirmation(form)).toBeNull();
   await click(button(form, "health.repoint.submit"));
 
-  const sent = { skillId: "two-id", gitUrl: "https://git.test/fork/skills.git", watchId: "watch-old", replaceLibraryCopy: false };
+  const sent = {
+    skillId: "two-id", gitUrl: "https://git.test/fork/skills.git", watchId: "watch-old", originWatchId: "watch-old",
+    replaceLibraryCopy: false,
+  };
   expect(calls("set_skill_git_source")).toEqual([
     { ...sent, subpath: "skills/theme", branch: "newbranch", subpathGiven: false, branchGiven: true, locationConfirmed: true },
     { ...sent, subpath: "skills/theme-2", branch: "newbranch", subpathGiven: true, branchGiven: true, locationConfirmed: false },
@@ -693,7 +699,7 @@ it("keeps an older watch's folder unsure when only the address is edited, and th
   await addressed("https://git.test/other/skills.git");
 
   const sent = {
-    skillId: "two-id", subpath: "skills/theme", branch: "release",
+    skillId: "two-id", subpath: "skills/theme", branch: "release", originWatchId: "watch-old",
     subpathGiven: false, branchGiven: false, locationConfirmed: true, replaceLibraryCopy: false,
   };
   expect(calls("set_skill_git_source")).toEqual([
@@ -725,6 +731,7 @@ it("starts the form over for each skill chosen", async () => {
     skillId: "three-id",
     gitUrl: "https://git.test/other/skills.git",
     watchId: null,
+    originWatchId: null,
     subpath: null,
     branch: null,
     subpathGiven: false,
@@ -765,6 +772,7 @@ it("says why a source could not be changed, keeps the form open, and reloads the
     skillId: "one-id",
     gitUrl: "https://git.test/other/skills.git",
     watchId: null,
+    originWatchId: null,
     subpath: null,
     branch: null,
     subpathGiven: false,

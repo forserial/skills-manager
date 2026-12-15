@@ -258,7 +258,8 @@ interface RepointFields {
   subpath: string;
   branch: string;
   replace: boolean;
-  /** The suggestion the form was filled from, by address and watch. */
+  /** The suggestion the form was filled from, by address and watch: its
+   *  watch is sent as the folder's and branch's origin, whatever the address. */
   suggestedUrl: string | null;
   suggestedWatchId: string | null;
   /** The watched upstream the address shows, while it is the suggestion's:
@@ -347,6 +348,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
           {
             gitUrl: target.url.trim(),
             watchId: target.watchId,
+            originWatchId: target.suggestedWatchId,
             subpath: given(target.subpath),
             branch: given(target.branch),
             subpathGiven: target.subpathEdited,

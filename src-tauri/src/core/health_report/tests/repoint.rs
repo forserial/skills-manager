@@ -10,6 +10,7 @@ use crate::commands::health::{
     repoint, repoint_target, RepointRequest, RepointResult, RepointTarget,
 };
 use crate::commands::skills::SetSourceResult;
+use crate::core::fork_files::{self, ForkConcern};
 use crate::core::watched_upstreams::{self, NewWatch};
 
 #[test]
@@ -401,4 +402,101 @@ fn a_watch_chosen_with_another_address_is_refused() {
             .git_url,
         "https://github.com/fork/skills.git"
     );
+}
+
+// ── consent is asked of the suggestion the fields came from (sm-2eo.7 R7) ──
+
+/// `gone` in the library, watching `skills/foo` on `main` whole, and, at
+/// another address, an older version's `skills/foo#readme`: shown as
+/// `skills/foo` too, and unsure.
+fn gone_with_a_whole_and_a_cut_watch(
+    store: &SkillStore,
+) -> (watched_upstreams::WatchedUpstream, watched_upstreams::WatchedUpstream) {
+    let whole = gone_watching(store, "main", "skills/foo");
+    let cut = watched_upstreams::add(
+        store,
+        "gone",
+        NewWatch {
+            git_url: "https://github.com/older/skills.git".to_string(),
+            branch: Some("main".to_string()),
+            subpath: Some("skills/foo#readme".to_string()),
+            revision: Some(REVISION.to_string()),
+            ..NewWatch::default()
+        },
+        None,
+    )
+    .unwrap();
+    saved_by_an_older_version("gone", &cut.id);
+    (whole, cut)
+}
+
+/// An address typed over a suggestion of `skills/foo` on `main`, from the
+/// watch `origin_watch_id` when the form says.
+fn typed_over<'a>(origin_watch_id: Option<&'a str>) -> RepointRequest<'a> {
+    RepointRequest {
+        git_url: "https://github.com/other/skills.git",
+        origin_watch_id,
+        subpath: Some("skills/foo"),
+        branch: Some("main"),
+        ..RepointRequest::default()
+    }
+}
+
+#[test]
+fn a_whole_suggestion_under_a_new_address_never_takes_another_watchs_doubt() {
+    let lib = library();
+    let (whole, _) = gone_with_a_whole_and_a_cut_watch(&lib.store);
+
+    for origin in [Some(whole.id.as_str()), None] {
+        let target = repoint_target("gone", typed_over(origin))
+            .unwrap_or_else(|err| panic!("from {origin:?}: {}", err.message));
+        assert_eq!(target.subpath.as_deref(), Some("skills/foo"));
+    }
+}
+
+#[test]
+fn an_unsure_suggestion_chosen_under_a_new_address_is_confirmed_first() {
+    let lib = library();
+    let (_, cut) = gone_with_a_whole_and_a_cut_watch(&lib.store);
+    let request = typed_over(Some(&cut.id));
+
+    repoint_target("gone", request).expect_err("the folder is unconfirmed");
+    let confirmed = RepointRequest {
+        location_confirmed: true,
+        ..request
+    };
+    assert!(repoint_target("gone", confirmed).is_ok());
+    let edited = RepointRequest {
+        subpath_given: true,
+        ..request
+    };
+    assert!(repoint_target("gone", edited).is_ok());
+}
+
+/// An older version's watch of a folder whose whole name was cut, as one
+/// taken from a link ending in `#readme`: shown as no folder, and unsure.
+#[test]
+fn a_folder_shown_as_none_under_a_new_address_is_confirmed_first() {
+    let lib = library();
+    let watch = gone_watching(&lib.store, "main", "skills/foo");
+    let path = fork_files::path_for(ForkConcern::Watch, "gone").unwrap();
+    let mut file: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    file["upstreams"][0]["subpath"] = json!("#readme");
+    fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+    saved_by_an_older_version("gone", &watch.id);
+    let shown = health_report::watch_location(&watched_upstreams::list("gone").unwrap()[0]);
+    assert_eq!((shown.subpath, shown.subpath_unverified), (None, true));
+
+    for origin in [Some(watch.id.as_str()), None] {
+        let request = RepointRequest {
+            subpath: None,
+            ..typed_over(origin)
+        };
+        repoint_target("gone", request).expect_err("the folder shown as none is unconfirmed");
+        let confirmed = RepointRequest {
+            location_confirmed: true,
+            ..request
+        };
+        assert_eq!(repoint_target("gone", confirmed).unwrap().subpath, None);
+    }
 }

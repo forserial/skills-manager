@@ -208,6 +208,9 @@ export const checkHealth = () => invoke<HealthReport>("check_health");
 export interface RepointTarget {
   gitUrl: string;
   watchId: string | null;
+  /** The watch whose suggestion filled the folder and branch, kept when
+   *  another address replaces its own: the backend asks its consent. */
+  originWatchId: string | null;
   subpath: string | null;
   branch: string | null;
   subpathGiven: boolean;

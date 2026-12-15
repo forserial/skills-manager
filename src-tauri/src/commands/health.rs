@@ -49,6 +49,7 @@ pub async fn set_skill_git_source(
     skill_id: String,
     git_url: String,
     watch_id: Option<String>,
+    origin_watch_id: Option<String>,
     subpath: Option<String>,
     branch: Option<String>,
     subpath_given: bool,
@@ -65,6 +66,7 @@ pub async fn set_skill_git_source(
             RepointRequest {
                 git_url: &git_url,
                 watch_id: watch_id.as_deref(),
+                origin_watch_id: origin_watch_id.as_deref(),
                 subpath: subpath.as_deref(),
                 branch: branch.as_deref(),
                 subpath_given,
@@ -133,34 +135,74 @@ fn given(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// Refuse a folder or branch sent without a watch that is one a watch of
-/// the skill shows cut, unless the owner edited or confirmed it: an address
-/// typed over a suggestion leaves its folder and branch as unsure as they
-/// were. A folder or branch shown whole needs nothing.
+/// Refuse a folder or branch sent under an address of the owner's own that
+/// is a suggestion's as shown, where the suggestion's may have lost part of
+/// its name, unless the owner edited or confirmed it: an address typed over
+/// a suggestion leaves its folder and branch as unsure as they were. Whose
+/// they are is the suggestion's the form was filled from, when it says
+/// (`origin_watch_id`); else any watch of the skill that shows the same, an
+/// empty one included, unless one that shows it whole does too.
 fn refuse_a_location_unconfirmed(
+    skill_id: &str,
     watches: &[WatchedUpstream],
     request: RepointRequest,
 ) -> Result<(), AppError> {
     if request.location_confirmed {
         return Ok(());
     }
-    let as_shown = |sent: Option<&str>, kept: Option<&str>| {
-        given(sent).is_some_and(|sent| health_report::location_shown(kept).as_deref() == Some(sent))
+    let (subpath_unsure, branch_unsure) = match request.origin_watch_id {
+        Some(origin) => {
+            let location = health_report::watch_location(watch_of(skill_id, watches, origin)?);
+            (location.subpath_unverified, location.branch_unverified)
+        }
+        None => {
+            let locations: Vec<_> = watches.iter().map(health_report::watch_location).collect();
+            let subpath = shown_only_unsure(&locations, request.subpath, |location| {
+                (location.subpath.as_deref(), location.subpath_unverified)
+            });
+            let branch = shown_only_unsure(&locations, request.branch, |location| {
+                (location.branch.as_deref(), location.branch_unverified)
+            });
+            (subpath, branch)
+        }
     };
-    let unconfirmed = watches.iter().any(|watch| {
-        let location = health_report::watch_location(watch);
-        let subpath = location.subpath_unverified
-            && !request.subpath_given
-            && as_shown(request.subpath, location.subpath.as_deref());
-        let branch = location.branch_unverified
-            && !request.branch_given
-            && as_shown(request.branch, location.branch.as_deref());
-        subpath || branch
-    });
+    let unconfirmed =
+        (subpath_unsure && !request.subpath_given) || (branch_unsure && !request.branch_given);
     match unconfirmed {
         true => Err(AppError::invalid_input(UNCONFIRMED_LOCATION)),
         false => Ok(()),
     }
+}
+
+/// Whether `sent` is a part of a watch's location as some show it unsure
+/// and none shows it whole: `part` gives a location's part, and whether it
+/// is unsure.
+fn shown_only_unsure(
+    locations: &[health_report::WatchLocation],
+    sent: Option<&str>,
+    part: impl Fn(&health_report::WatchLocation) -> (Option<&str>, bool),
+) -> bool {
+    let sent = given(sent);
+    let unsure: Vec<bool> = locations
+        .iter()
+        .map(part)
+        .filter(|(kept, _)| health_report::location_shown(*kept).as_deref() == sent)
+        .map(|(_, unsure)| unsure)
+        .collect();
+    unsure.contains(&true) && !unsure.contains(&false)
+}
+
+/// The watch `watch_id` of `skill_id`'s `watches`.
+fn watch_of<'a>(
+    skill_id: &str,
+    watches: &'a [WatchedUpstream],
+    watch_id: &str,
+) -> Result<&'a WatchedUpstream, AppError> {
+    watches.iter().find(|watch| watch.id == watch_id).ok_or_else(|| {
+        AppError::not_found(format!(
+            "Skill {skill_id} watches no upstream {watch_id}; reload the Health page"
+        ))
+    })
 }
 
 /// Where a repoint points a skill: an address, with the folder and branch
@@ -179,6 +221,9 @@ pub(crate) struct RepointRequest<'a> {
     pub git_url: &'a str,
     /// The watched upstream chosen, if any.
     pub watch_id: Option<&'a str>,
+    /// The watched upstream whose suggestion the folder and branch were
+    /// filled from, kept when another address replaces its own.
+    pub origin_watch_id: Option<&'a str>,
     pub subpath: Option<&'a str>,
     pub branch: Option<&'a str>,
     /// Whether `subpath`, and `branch`, are the owner's own edit: with a
@@ -210,21 +255,14 @@ pub(crate) fn repoint_target(
 ) -> Result<RepointTarget, AppError> {
     let watches = watched_upstreams::list(skill_id)?;
     let Some(watch_id) = request.watch_id else {
-        refuse_a_location_unconfirmed(&watches, request)?;
+        refuse_a_location_unconfirmed(skill_id, &watches, request)?;
         return Ok(RepointTarget {
             git_url: request.git_url.to_string(),
             subpath: request.subpath.map(str::to_string),
             branch: request.branch.map(str::to_string),
         });
     };
-    let watch = watches
-        .into_iter()
-        .find(|watch| watch.id == watch_id)
-        .ok_or_else(|| {
-            AppError::not_found(format!(
-                "Skill {skill_id} watches no upstream {watch_id}; reload the Health page"
-            ))
-        })?;
+    let watch = watch_of(skill_id, &watches, watch_id)?;
     let sent = request.git_url.trim();
     if !sent.is_empty() && sent != addresses_shown(&watch.git_url).trim() {
         return Err(AppError::invalid_input(
@@ -232,7 +270,7 @@ pub(crate) fn repoint_target(
              and choose again",
         ));
     }
-    let location = health_report::watch_location(&watch);
+    let location = health_report::watch_location(watch);
     let unconfirmed =
         |unverified: bool, edited: bool| unverified && !edited && !request.location_confirmed;
     if unconfirmed(location.subpath_unverified, request.subpath_given)
@@ -248,7 +286,7 @@ pub(crate) fn repoint_target(
         }
     };
     Ok(RepointTarget {
-        git_url: watch.git_url,
+        git_url: watch.git_url.clone(),
         subpath: chosen(request.subpath_given, request.subpath, location.subpath),
         branch: chosen(request.branch_given, request.branch, location.branch),
     })

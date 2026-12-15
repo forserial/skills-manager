@@ -918,7 +918,9 @@ out.
   `location_unverified: true` and `subpath_unverified` or
   `branch_unverified` saying which. The owner confirms each one shown cut,
   or replaces it, first: replacing one confirms nothing about the other,
-  and neither does typing another address over the suggestion's.
+  and neither does typing another address over the suggestion's. The app
+  asks about the suggestion the form was filled from, a folder shown empty
+  included, and never about another watch that happens to show the same.
   The plain output names the folder and the branch it asks about. A fork of
   a skill whose recorded folder or branch has a `?` or `#` watches it the
   same way. `keep_local` is `skills set-source <skill> --local`. `pin` is `skills pin <skill>`. `open_backup` is
@@ -961,9 +963,14 @@ out.
   (`skills_left`, by name). A folder stays there while the library already
   has one of the same name, or while another program holds a file in it.
   Each start of the app or the CLI moves in what it can. Until all of it is
-  in, the skills are not reindexed from the sync metadata, and a skill whose
+  in, the skills are not reindexed from the sync metadata, no metadata write
+  deletes a sync record the database has not read yet, and a skill whose
   folder is still in the old library keeps that folder. Ask the owner how to
-  settle a name clash; never move or delete either folder for them.
+  settle a name clash; never move or delete either folder for them. The old
+  database, its WAL and SHM files and its `.secret.key` move in together
+  before the library opens: a start that finds one of them missing from
+  both libraries, or about to land on a file already there, refuses to open
+  and names the file. Ask the owner to put it back or move the other aside.
 - URLs and errors in the report never carry credentials.
 
 ## Health check
