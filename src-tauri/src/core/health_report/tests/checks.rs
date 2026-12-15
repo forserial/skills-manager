@@ -286,3 +286,76 @@ fn a_root_skill_updated_while_its_read_is_in_flight_stays_up_to_date() {
     assert_eq!(after.update_status, "up_to_date");
     assert_eq!(after.remote_revision.as_deref(), Some(second.as_str()));
 }
+
+/// A root skill of `url`, `id`, installed at `revision` and up to date then.
+fn root_skill_at(store: &SkillStore, id: &str, url: &str, revision: &str) -> SkillRecord {
+    let skill = SkillRecord {
+        source_subpath: None,
+        source_revision: Some(revision.to_string()),
+        remote_revision: Some(revision.to_string()),
+        ..git_skill(id, url)
+    };
+    add(store, skill.clone());
+    skill
+}
+
+/// A read a check of every skill shares across the root skills of one
+/// repository answers for each skill at its own revision only: a peer's
+/// revision never vouches for a skill that has moved to it since.
+#[test]
+fn batched_read_is_bound_to_each_root_skills_own_revision() {
+    let lib = library();
+    let store = &lib.store;
+    let upstream = lib.tmp.path().join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    let first = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv1\n");
+    let second = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv2\n");
+    git(&upstream, &["reset", "-q", "--hard", &first]);
+    let url = file_url(&upstream);
+    let target = root_skill_at(store, "target", &url, &first);
+    let peer = root_skill_at(store, "peer", &url, &second);
+
+    let mut reads = cmd::prefetch_skill_remotes(store, &[target, peer], true, None);
+    store
+        .update_skill_source_revision("target", &second)
+        .unwrap();
+    store
+        .update_skill_check_state("target", Some(&second), "up_to_date", None)
+        .unwrap();
+    git(&upstream, &["reset", "-q", "--hard", &second]);
+    let checked = check_one(store, "target", reads.remove("target"), None).unwrap();
+
+    assert!(matches!(checked, Checked::Recorded));
+    let after = stored(store, "target");
+    assert_eq!(after.source_revision.as_deref(), Some(second.as_str()));
+    assert_eq!(after.update_status, "up_to_date");
+    assert_eq!(after.remote_revision.as_deref(), Some(second.as_str()));
+}
+
+/// Of two checks of one root skill, the one read first and recorded last
+/// never turns back what the later read found.
+#[test]
+fn earlier_check_cannot_clear_a_newer_root_update() {
+    let lib = library();
+    let store = &lib.store;
+    let upstream = lib.tmp.path().join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    let first = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv1\n");
+    let url = file_url(&upstream);
+    root_skill_at(store, "root", &url, &first);
+
+    let earlier = cmd::prefetch_skill_remote(store, "root", true, None);
+    let second = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv2\n");
+    let later = cmd::prefetch_skill_remote(store, "root", true, None);
+    check_one(store, "root", later, None).unwrap();
+    assert_eq!(stored(store, "root").update_status, "update_available");
+    let checked = check_one(store, "root", earlier, None).unwrap();
+
+    assert!(matches!(checked, Checked::Recorded));
+    let after = stored(store, "root");
+    assert_eq!(after.source_revision.as_deref(), Some(first.as_str()));
+    assert_eq!(after.update_status, "update_available");
+    assert_eq!(after.remote_revision.as_deref(), Some(second.as_str()));
+}
