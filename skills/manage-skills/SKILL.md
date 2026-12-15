@@ -805,9 +805,12 @@ app's Health page shows the same report.
   record and contacts nothing, so it is cheap to run at any time.
 - **`--check`** first checks every skill that has a source and is not already
   in a source state, pinned skills included, as `skills check --all --force`
-  does. A Git or skills.sh repository is read once per branch for all the
-  skills installed from that branch, so skills of one repository on two
-  branches make two reads. Each local or imported skill is compared with its
+  does. Each branch of a Git or skills.sh repository is read once for all
+  the skills installed from it: one lookup of its head (`ls-remote`), then,
+  only when the head moved and skills installed from its folders must be
+  compared with it, one fetch of the objects that comparison needs. Skills
+  of one repository on two branches make two such reads. Each local or
+  imported skill is compared with its
   source folder. Then, when a backup remote is set up, it fetches from that
   remote's fetch address. Skills in `source_gone` or `source_unreachable` are
   left for a named `skills update`, and watched upstreams are not read. A
@@ -1007,7 +1010,7 @@ Report each skill's `outcome`, including on exit `3`. Leave pins in place unless
 
 1. Run `"$SM" --json health`. On exit `0`, tell the user nothing needs them.
 2. On exit `3`, report each group from `updates.groups`: its cause, its repository, its error (once) and its skills. Offer the group's `actions`. Report `updates.unrecorded_checks` when there are any, and the backup when `backup.needs_owner` is true.
-3. Run `health --check` only when the user wants fresh answers from the remotes. Tell them first that it contacts the source of each skill not already in `source_gone` or `source_unreachable` (one read per repository and branch, watched upstreams left out) and the backup remote, if one is set up.
+3. Run `health --check` only when the user wants fresh answers from the remotes. Tell them first that it contacts the source of each skill not already in `source_gone` or `source_unreachable` (per repository and branch, one head lookup, plus one fetch of objects when the head moved and installed folders must be compared; watched upstreams left out) and the backup remote, if one is set up.
 
 ## Pitfalls
 
