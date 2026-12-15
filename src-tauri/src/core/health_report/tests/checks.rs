@@ -453,3 +453,89 @@ fn a_check_waiting_to_write_never_overwrites_a_newer_one() {
     assert_eq!(after.remote_revision.as_deref(), Some(third.as_str()));
     assert_eq!(after.update_status, "update_available");
 }
+
+/// The same for the check of every skill the app runs as it starts, with
+/// no force: a read already made is never thrown away because an older one
+/// renewed the skill's check first.
+#[test]
+fn a_newer_read_of_a_default_check_of_all_survives_an_older_one_written_first() {
+    let lib = library();
+    let store = &lib.store;
+    let (upstream, url, first) = root_upstream(&lib);
+    // Last checked long ago: its check is due.
+    let skill = root_skill_at(store, "root", &url, &first);
+
+    let mut older = cmd::prefetch_skill_remotes(store, std::slice::from_ref(&skill), false, None);
+    let second = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv2\n");
+    let mut newer = cmd::prefetch_skill_remotes(store, &[skill], false, None);
+    assert!(newer.contains_key("root"), "the second check made no read");
+    cmd::check_prefetched_skill(store, "root", false, None, older.remove("root")).unwrap();
+    let checked = cmd::check_prefetched_skill(store, "root", false, None, newer.remove("root"));
+
+    assert!(checked.is_ok(), "{:?}", checked.err());
+    let after = stored(store, "root");
+    assert_eq!(after.remote_revision.as_deref(), Some(second.as_str()));
+    assert_eq!(after.update_status, "update_available");
+}
+
+/// A read of `root`'s remote, after which another check records first.
+fn read_then_lose_the_race(
+    store: &SkillStore,
+    reads: &AtomicUsize,
+) -> Option<cmd::PrefetchedRemote> {
+    reads.fetch_add(1, Ordering::SeqCst);
+    let read = cmd::prefetch_skill_remote(store, "root", true, None);
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE skills SET last_checked_at = last_checked_at + 1 WHERE id = 'root'",
+            [],
+        )
+        .unwrap();
+    read
+}
+
+/// A check that loses to another after every read reads the remote only as
+/// often as it can write what it read: never once more, only to throw the
+/// read away.
+#[test]
+fn a_check_that_keeps_losing_reads_no_more_than_it_can_write() {
+    let lib = library();
+    let store = &lib.store;
+    let (_, url, first) = root_upstream(&lib);
+    root_skill_at(store, "root", &url, &first);
+    let reads = AtomicUsize::new(0);
+    let first_read = read_then_lose_the_race(store, &reads);
+
+    let checked = cmd::check_with_reads(
+        store,
+        "root",
+        true,
+        first_read,
+        || RepoLock::acquire_foreground("check skill update").map_err(AppError::db),
+        || read_then_lose_the_race(store, &reads),
+    );
+
+    assert!(checked.is_err());
+    assert_eq!(reads.load(Ordering::SeqCst), cmd::CHECK_READS);
+}
+
+#[test]
+fn a_health_check_that_keeps_losing_reads_no_more_than_it_can_write() {
+    let lib = library();
+    let store = &lib.store;
+    let (_, url, first) = root_upstream(&lib);
+    root_skill_at(store, "root", &url, &first);
+    let reads = AtomicUsize::new(0);
+    let first_read = read_then_lose_the_race(store, &reads);
+
+    let checked = check_one_with_reads(store, "root", first_read, || {
+        read_then_lose_the_race(store, &reads)
+    })
+    .unwrap();
+
+    assert!(matches!(checked, Checked::Unrecorded(_)));
+    assert_eq!(reads.load(Ordering::SeqCst), REMOTE_READS);
+}

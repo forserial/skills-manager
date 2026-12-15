@@ -1173,51 +1173,71 @@ const REMOTE_READS: usize = 3;
 fn check_one(
     store: &SkillStore,
     skill_id: &str,
-    mut remote: Option<crate::commands::skills::PrefetchedRemote>,
+    remote: Option<crate::commands::skills::PrefetchedRemote>,
     proxy: Option<&str>,
 ) -> Result<Checked, AppError> {
+    use crate::commands::skills::prefetch_skill_remote;
+    let read_again = || prefetch_skill_remote(store, skill_id, true, proxy);
+    check_one_with_reads(store, skill_id, remote, read_again)
+}
+
+/// [`check_one`], reading the remote again with `read_again`.
+fn check_one_with_reads(
+    store: &SkillStore,
+    skill_id: &str,
+    mut remote: Option<crate::commands::skills::PrefetchedRemote>,
+    mut read_again: impl FnMut() -> Option<crate::commands::skills::PrefetchedRemote>,
+) -> Result<Checked, AppError> {
     use crate::commands::skills::{
-        check_skill_update_internal_with_remote, git_source_from_skill, prefetch_skill_remote,
-        ApplyPrefetchedOutcome,
+        check_skill_update_internal_with_remote, git_source_from_skill, ApplyPrefetchedOutcome,
     };
 
-    for _ in 0..REMOTE_READS {
+    for attempt in 1..=REMOTE_READS {
         let lock = RepoLock::acquire_foreground("health check").map_err(AppError::db)?;
         let Some(current) = store.get_skill_by_id(skill_id).map_err(AppError::db)? else {
             return Ok(Checked::Gone);
         };
+        // No read finds a source that cannot be parsed: that is the cause.
         if reads_a_remote(&current) {
-            // No read finds a source that cannot be parsed: that is the cause.
             if let Err(err) = git_source_from_skill(&current) {
                 return Ok(Checked::Unrecorded(addresses_shown(&err.message)));
             }
-            if !remote.as_ref().is_some_and(|read| read.is_for(&current)) {
-                drop(lock);
-                remote = prefetch_skill_remote(store, skill_id, true, proxy);
-                continue;
+        }
+        let read_is_current =
+            !reads_a_remote(&current) || remote.as_ref().is_some_and(|read| read.is_for(&current));
+        if read_is_current {
+            match check_skill_update_internal_with_remote(store, skill_id, true, remote.take()) {
+                Ok(ApplyPrefetchedOutcome::Applied(_)) => return Ok(Checked::Recorded),
+                Ok(ApplyPrefetchedOutcome::StaleStamp) => {}
+                Err(err) => return failure_kept_or_not(store, skill_id, &err),
             }
         }
-        let err = match check_skill_update_internal_with_remote(store, skill_id, true, remote) {
-            Ok(ApplyPrefetchedOutcome::Applied(_)) => return Ok(Checked::Recorded),
-            // The row moved on since the read: read again, off the lock.
-            Ok(ApplyPrefetchedOutcome::StaleStamp) => {
-                drop(lock);
-                remote = prefetch_skill_remote(store, skill_id, true, proxy);
-                continue;
-            }
-            Err(err) => err,
-        };
-        let error = addresses_shown(&err.message);
-        let after = store.get_skill_by_id(skill_id).map_err(AppError::db)?;
-        return Ok(match after {
-            None => Checked::Gone,
-            Some(after) if failure_recorded(&err, &after) => Checked::FailureRecorded(error),
-            Some(_) => Checked::Unrecorded(error),
-        });
+        // The row moved on since the read: read again, off the lock, while
+        // there is a write left to try.
+        drop(lock);
+        if attempt < REMOTE_READS {
+            remote = read_again();
+        }
     }
     Ok(Checked::Unrecorded(
         "The skill's source changed each time it was read; check again.".to_string(),
     ))
+}
+
+/// What a check that failed with `err` came to, read back under the lock
+/// it was written under.
+fn failure_kept_or_not(
+    store: &SkillStore,
+    skill_id: &str,
+    err: &AppError,
+) -> Result<Checked, AppError> {
+    let error = addresses_shown(&err.message);
+    let after = store.get_skill_by_id(skill_id).map_err(AppError::db)?;
+    Ok(match after {
+        None => Checked::Gone,
+        Some(after) if failure_recorded(err, &after) => Checked::FailureRecorded(error),
+        Some(_) => Checked::Unrecorded(error),
+    })
 }
 
 /// Whether checking `skill` reads its remote, which happens off the lock.

@@ -1733,7 +1733,7 @@ pub(crate) fn check_prefetched_skill(
 
 /// How many times a check reads a skill's remote in all, when its row keeps
 /// changing between a read and the write of what it found (sm-2eo.7 R6).
-const CHECK_READS: usize = 3;
+pub(crate) const CHECK_READS: usize = 3;
 
 /// Write one skill's status from `prefetched`, holding the lock `lock` takes
 /// for each write only. A read the skill's row moved past since (or none) is
@@ -1744,17 +1744,36 @@ pub(crate) fn check_with_fresh_reads(
     skill_id: &str,
     force: bool,
     proxy_url: Option<&str>,
-    mut prefetched: Option<PrefetchedRemote>,
+    prefetched: Option<PrefetchedRemote>,
     lock: impl Fn() -> Result<RepoLock, AppError>,
 ) -> Result<ManagedSkillDto, AppError> {
-    for _ in 0..CHECK_READS {
+    // Whatever the skill's last check's age: a check written since this
+    // read was made may be of an older head.
+    let read_again = || prefetch_skill_remote(store, skill_id, true, proxy_url);
+    check_with_reads(store, skill_id, force, prefetched, lock, read_again)
+}
+
+/// [`check_with_fresh_reads`], reading the remote again with `read_again`,
+/// never after the last write it may try.
+pub(crate) fn check_with_reads(
+    store: &SkillStore,
+    skill_id: &str,
+    force: bool,
+    mut prefetched: Option<PrefetchedRemote>,
+    lock: impl Fn() -> Result<RepoLock, AppError>,
+    mut read_again: impl FnMut() -> Option<PrefetchedRemote>,
+) -> Result<ManagedSkillDto, AppError> {
+    for attempt in 1..=CHECK_READS {
         let held = lock()?;
         let applied = check_skill_update_internal_with_remote(store, skill_id, force, prefetched)?;
         if let ApplyPrefetchedOutcome::Applied(dto) = applied {
             return Ok(dto);
         }
         drop(held);
-        prefetched = prefetch_skill_remote(store, skill_id, force, proxy_url);
+        prefetched = match attempt < CHECK_READS {
+            true => read_again(),
+            false => None,
+        };
     }
     Err(AppError::internal(format!(
         "The skill {skill_id} changed each time its source was read; check it again."
@@ -3861,7 +3880,11 @@ pub fn check_skill_update_internal_with_remote(
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
     let applied = || managed_skill_by_id(store, skill_id).map(ApplyPrefetchedOutcome::Applied);
 
-    if should_skip_update_check(store, &skill, force)? {
+    // A check not yet made waits out the skill's last one; a read already
+    // made is never thrown away for it: what it read is written, or read
+    // again, as the skill's row says (sm-2eo.7 R7).
+    let skip_force = force || prefetched.is_some();
+    if should_skip_update_check(store, &skill, skip_force)? {
         return applied();
     }
 
