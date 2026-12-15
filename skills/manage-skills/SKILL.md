@@ -961,7 +961,8 @@ out.
   `last_round.counts` are the counts the last finished round recorded.
 - **Old library.** `legacy_adoption` is set, and needs the owner, while the
   old `~/.agent-skills` library (`legacy_root`) is still being taken in:
-  some of it could not move yet, or skills still have their folder in it
+  some of it could not move yet, or skills still name it, by their folder
+  or by the local folder they were taken from, however the path is spelled
   (`skills_left`, by name). A folder stays there while the library already
   has one of the same name, or while another program holds a file in it.
   Each start of the app or the CLI moves in what it can. Until all of it is
@@ -970,13 +971,14 @@ out.
   record the database has not read yet or makes a partial set of records
   look whole, and a skill whose folder is still in the old library keeps
   that folder. Preset edits and the owner's own skill edits are still
-  written. A skill
-  that moves in is in only once it has a sync record: while another record
-  names its folder, it stays in `skills_left`. A folder counts as
-  moved in only if it is what moved: one made later at the same path, at
-  any depth, is not. A skill moved in by an earlier version keeps the old
-  path until its folder here matches its content hash, or, without one,
-  its name, and no other unclaimed folder has that name. Ask the owner how to
+  written. A skill that moves in is in only once it has a sync record:
+  while another record names its folder, it stays in `skills_left`. A
+  folder counts as moved in only while it holds what moved, or what its
+  skill's content hash says: one made later at the same path, at any depth,
+  or put in the place of the one that moved, is not. A skill moved in by an
+  earlier version keeps the old path until its folder here matches its
+  content hash, at any later start, or, without one, its name, and no other
+  unclaimed folder has that name or cannot be read. Ask the owner how to
   settle a name clash; never move or delete either folder for them. The old
   database, its WAL and SHM files and its `.secret.key` move in together
   before the library opens, the database first and the key last: a start

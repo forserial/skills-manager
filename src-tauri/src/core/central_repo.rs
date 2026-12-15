@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -191,9 +191,13 @@ struct LegacyAdoption {
     /// no longer in the old library and what is here holds what it held.
     in_flight_db_file: Option<InFlightDbFile>,
     /// What moved in, as `/`-separated paths under the old library, as they
-    /// were when they moved ([`paths_moving_with`]): only what one vouches
-    /// for ([`vouches_for`]) has moved.
+    /// were when they moved ([`Survey::paths`]): only what one vouches for
+    /// ([`vouches_for`]) has moved.
     adopted_paths: BTreeSet<String>,
+    /// What each entry that moved in, and each folder in it, held before it
+    /// moved ([`Survey::digests`]): what is at its path here is what moved
+    /// only while it holds that (sm-2eo.7 R9).
+    adopted_digests: BTreeMap<String, String>,
     /// The entry that was moving when the record was last kept, kept before
     /// it moved: in, if it is here and no longer in the old library.
     in_flight_move: Option<InFlightMove>,
@@ -210,13 +214,15 @@ struct LegacyAdoption {
 
 /// An entry of the old library on its way in: where it is in the old
 /// library, what moves with it, and what it held before it moved
-/// ([`entry_digest`]; empty in a record from before that was kept).
+/// ([`entry_digest`]; empty in a record from before that was kept), with
+/// what each folder in it held (none in a record from before that was).
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct InFlightMove {
     rel: String,
     paths: BTreeSet<String>,
     digest: String,
+    digests: BTreeMap<String, String>,
 }
 
 /// A file of the database on its way in, and what it held before it moved
@@ -333,20 +339,38 @@ impl LegacyAdoption {
         self.db_handoff_complete && self.key_handoff_complete && !self.begun_unrecorded
     }
 
+    /// Take in what moved with an entry, as it was before it moved.
+    fn take_in(&mut self, moved: InFlightMove) {
+        self.adopted_paths.extend(moved.paths);
+        self.adopted_digests.extend(moved.digests);
+    }
+
     /// Settle the entry that was moving from `from`, which is there, when
     /// the record was last kept in `into`: what moved with it is in if it is
-    /// no longer there and what is here holds what it held. Otherwise it did
-    /// not move, and what is here may be another's (sm-2eo.7 R8).
+    /// no longer there and what is here holds what it held. It did not move
+    /// if it is still there or nothing is here, and what is here holding
+    /// anything else may be another's (sm-2eo.7 R8). What is here that
+    /// cannot be read yet is an error, and the record keeps the entry as
+    /// moving for the next start (sm-2eo.7 R9).
     fn settle_in_flight_move(&mut self, from: &Path, into: &Path) -> Result<()> {
-        let Some(in_flight) = self.in_flight_move.take() else {
+        let Some(in_flight) = &self.in_flight_move else {
             return Ok(());
         };
         let here = into.join(&in_flight.rel);
-        let arrived = !is_taken(&from.join(&in_flight.rel))
-            && is_taken(&here)
-            && entry_digest(&here).is_ok_and(|digest| digest == in_flight.digest);
-        if arrived {
-            self.adopted_paths.extend(in_flight.paths);
+        let left_there = !is_taken(&from.join(&in_flight.rel)) && is_taken(&here);
+        let arrived = match left_there {
+            true => {
+                let survey = survey_entry(&here, &in_flight.rel).with_context(|| {
+                    format!("Cannot read {} to tell whether it moved in", here.display())
+                })?;
+                (survey.digest == in_flight.digest).then_some(survey.digests)
+            }
+            false => None,
+        };
+        let in_flight = self.in_flight_move.take().unwrap_or_default();
+        if let Some(digests) = arrived {
+            // What is here holds what moved, folder by folder too.
+            self.take_in(InFlightMove { digests, ..in_flight });
         }
         self.save(into)
     }
@@ -422,6 +446,9 @@ struct LegacyRepointRecord {
     /// What moved in, as [`LegacyAdoption::adopted_paths`] keeps it, and
     /// what was proven moved in since ([`LegacyRepoint::prove_moved`]).
     adopted_paths: BTreeSet<String>,
+    /// What each of them held, as [`LegacyAdoption::adopted_digests`] keeps
+    /// it, and each folder proven moved in when it was.
+    adopted_digests: BTreeMap<String, String>,
     /// The record was an earlier version's, which kept the old library's
     /// path alone, or what moved without what was in it then: what of the
     /// old library is here is taken for moved in only once proven its own,
@@ -481,6 +508,7 @@ fn save_legacy_repoint_from(base: &Path, from: &Path, adoption: &LegacyAdoption)
     let mut record = LegacyRepointRecord::read(base)?.unwrap_or_default();
     record.legacy_root = from.to_string_lossy().into_owned();
     record.adopted_paths.extend(adoption.adopted_paths.iter().cloned());
+    record.adopted_digests.extend(adoption.adopted_digests.clone());
     record.historical_unlisted_reconcile |= adoption.older_receipt;
     record.save(base)
 }
@@ -839,7 +867,7 @@ fn ensure_room_for(from: &Path, into: &Path, name: &str) -> Result<()> {
 
 /// A folder itself, not a link, junction or other reparse point standing in
 /// for one: merging into it stays inside the library.
-fn is_plain_dir(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_plain_dir(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -891,8 +919,8 @@ fn adopt_legacy_entries(
         let (path, dest) = (entry.path(), into.join(&name));
         let dest_meta = match fs::symlink_metadata(&dest) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let digest = match entry_digest(&path) {
-                    Ok(digest) => digest,
+                let survey = match survey_entry(&path, &entry_rel) {
+                    Ok(survey) => survey,
                     Err(err) => {
                         log::warn!("{path:?} stays in the old library: unreadable ({err:#})");
                         all_moved = false;
@@ -900,15 +928,16 @@ fn adopt_legacy_entries(
                     }
                 };
                 adoption.in_flight_move = Some(InFlightMove {
-                    paths: paths_moving_with(&path, &entry_rel),
                     rel: entry_rel,
-                    digest,
+                    paths: survey.paths,
+                    digest: survey.digest,
+                    digests: survey.digests,
                 });
                 adoption.save(library)?;
                 let moved = fs::rename(&path, &dest);
                 let in_flight = adoption.in_flight_move.take().unwrap_or_default();
                 match moved {
-                    Ok(()) => adoption.adopted_paths.extend(in_flight.paths),
+                    Ok(()) => adoption.take_in(in_flight),
                     Err(err) => {
                         log::warn!("Could not move {path:?} out of the old library: {err}");
                         all_moved = false;
@@ -934,79 +963,108 @@ fn adopt_legacy_entries(
     Ok(all_moved)
 }
 
-/// How many folders deep an entry moving in has what it holds listed, and
-/// read for its digest: far deeper than any skill keeps its files.
-const LISTED_DEPTH: usize = 32;
-
-/// What moves with `path`, at `rel` in the old library, as it is now: each
-/// folder, kept with a trailing `/`, and each thing it holds, at any depth;
-/// a link, or anything else, itself. A folder never vouches for one made in
-/// it after it moved (sm-2eo.7 R8).
-fn paths_moving_with(path: &Path, rel: &str) -> BTreeSet<String> {
-    let mut paths = BTreeSet::new();
-    list_moving(path, rel, 0, &mut paths);
-    paths
+/// What an entry of the old library holds, as it is before it moves.
+#[derive(Default)]
+struct Survey {
+    /// What moves with it, as `/`-separated paths under the old library:
+    /// each folder, kept with a trailing `/`, and each thing it holds, at
+    /// any depth; a link, or anything else, itself. A folder never vouches
+    /// for one made in it after it moved (sm-2eo.7 R8).
+    paths: BTreeSet<String>,
+    /// What the entry, and each folder in it, holds ([`entry_digest`]), by
+    /// its path under the old library, without a trailing `/`.
+    digests: BTreeMap<String, String>,
+    /// What the entry holds.
+    digest: String,
 }
 
-fn list_moving(path: &Path, rel: &str, depth: usize, paths: &mut BTreeSet<String>) {
-    if !is_plain_dir_at(path) {
-        paths.insert(rel.to_string());
-        return;
+/// Survey `path`, at `rel` in the old library, without following a link,
+/// however deep it goes: an error when anything in it cannot be read.
+fn survey_entry(path: &Path, rel: &str) -> Result<Survey> {
+    /// A folder is entered to list what it holds, and left once all of
+    /// that is digested: its digest is theirs, in the order of their names.
+    enum Visit {
+        Enter(PathBuf, String),
+        Leave(String, Vec<std::ffi::OsString>),
     }
-    paths.insert(format!("{rel}/"));
-    // What cannot be listed, or lies deeper than that, is not vouched for.
-    if depth >= LISTED_DEPTH {
-        return;
+    let mut survey = Survey::default();
+    // The digests of what is done and not yet taken into its folder's.
+    let mut done: Vec<String> = Vec::new();
+    let mut work = vec![Visit::Enter(path.to_path_buf(), rel.to_string())];
+    while let Some(visit) = work.pop() {
+        match visit {
+            Visit::Enter(path, rel) => {
+                let meta = fs::symlink_metadata(&path)
+                    .with_context(|| format!("Cannot inspect {}", path.display()))?;
+                if !is_plain_dir(&meta) {
+                    done.push(leaf_digest(&path, &meta)?);
+                    survey.paths.insert(rel);
+                    continue;
+                }
+                let listed: std::io::Result<Vec<_>> = fs::read_dir(&path).and_then(|entries| {
+                    entries.map(|entry| entry.map(|entry| entry.file_name())).collect()
+                });
+                let mut names = listed.with_context(|| format!("Cannot list {}", path.display()))?;
+                names.sort();
+                survey.paths.insert(format!("{rel}/"));
+                let children: Vec<_> = names
+                    .iter()
+                    .map(|name| (path.join(name), format!("{rel}/{}", name.to_string_lossy())))
+                    .collect();
+                work.push(Visit::Leave(rel, names));
+                // Last pushed is first entered: in the order of their names.
+                for (child, child_rel) in children.into_iter().rev() {
+                    work.push(Visit::Enter(child, child_rel));
+                }
+            }
+            Visit::Leave(rel, names) => {
+                let held = done.split_off(done.len() - names.len());
+                let mut hasher = Sha256::new();
+                hasher.update(b"dir\0");
+                for (name, digest) in names.iter().zip(&held) {
+                    hasher.update(name.to_string_lossy().as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(digest.as_bytes());
+                }
+                hasher.update(b"end\0");
+                let digest = hex(hasher);
+                survey.digests.insert(rel, digest.clone());
+                done.push(digest);
+            }
+        }
     }
-    let Ok(entries) = fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let child = format!("{rel}/{}", entry.file_name().to_string_lossy());
-        list_moving(&entry.path(), &child, depth + 1, paths);
+    survey.digest = done.pop().unwrap_or_default();
+    survey.digests.entry(rel.to_string()).or_insert_with(|| survey.digest.clone());
+    Ok(survey)
+}
+
+/// What a file holds, or which way a link points, never what it leads to.
+fn leaf_digest(path: &Path, meta: &fs::Metadata) -> Result<String> {
+    let mut hasher = Sha256::new();
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(path)
+            .with_context(|| format!("Cannot read the link {}", path.display()))?;
+        hasher.update(b"link\0");
+        hasher.update(target.to_string_lossy().as_bytes());
+    } else {
+        let bytes = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
+        hasher.update(b"file\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
     }
+    Ok(hex(hasher))
+}
+
+fn hex(hasher: Sha256) -> String {
+    hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// What `path` holds, down to the last byte, as a SHA-256 in hex: its
 /// files' names and contents and its links' targets, never what a link
-/// leads to. The same wherever it is: an entry that moved keeps it.
+/// leads to, however deep it goes. The same wherever it is: an entry that
+/// moved keeps it.
 pub(crate) fn entry_digest(path: &Path) -> Result<String> {
-    let mut hasher = Sha256::new();
-    digest_entry(path, &mut hasher, 0)?;
-    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn digest_entry(path: &Path, hasher: &mut Sha256, depth: usize) -> Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        hasher.update(b"link\0");
-        hasher.update(fs::read_link(path)?.to_string_lossy().as_bytes());
-        return Ok(());
-    }
-    if !is_plain_dir(&meta) {
-        let bytes = fs::read(path)?;
-        hasher.update(b"file\0");
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
-        return Ok(());
-    }
-    anyhow::ensure!(
-        depth < LISTED_DEPTH,
-        "{} is nested deeper than {LISTED_DEPTH} folders",
-        path.display()
-    );
-    let mut names = fs::read_dir(path)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    names.sort();
-    hasher.update(b"dir\0");
-    for name in names {
-        hasher.update(name.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
-        digest_entry(&path.join(&name), hasher, depth + 1)?;
-    }
-    hasher.update(b"end\0");
-    Ok(())
+    Ok(survey_entry(path, "")?.digest)
 }
 
 /// Whether `adopted`, as an adoption keeps what moved, vouches that `rel`
@@ -1031,7 +1089,7 @@ fn comparable_name(name: &str) -> String {
 }
 
 /// `rel`'s parts, joined by `/`.
-fn slash_separated(rel: &Path) -> String {
+pub(crate) fn slash_separated(rel: &Path) -> String {
     let parts: Vec<_> = rel
         .components()
         .filter(|part| !matches!(part, Component::CurDir))
@@ -1040,14 +1098,89 @@ fn slash_separated(rel: &Path) -> String {
     parts.join("/")
 }
 
+/// `path` below `root`, as `path` spells it, however each is spelled: by
+/// name, as this platform compares names (without regard to case on
+/// Windows, `.` parts left out), or else by where `path`'s nearest existing
+/// folder and `root` are on disk (a short name, a parent reached through a
+/// link). Empty for `root` itself; `None` when `path` is not inside.
+pub(crate) fn relative_below(path: &Path, root: &Path) -> Option<PathBuf> {
+    let parts = parts_below(path, root).or_else(|| resolved_parts_below(path, root))?;
+    Some(parts.iter().collect())
+}
+
+/// [`relative_below`] the old location `from`, for an absolute path not in
+/// the new location `to` already: what is there stays, even when the old
+/// location leads there (a link left in its place). A relative path, as a
+/// link may hold, is never read from where this process runs.
+pub(crate) fn relative_below_old(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || named_within(path, to) {
+        return None;
+    }
+    if let Some(parts) = parts_below(path, from) {
+        return Some(parts.iter().collect());
+    }
+    let parts = resolved_parts_below(path, from)?;
+    match resolved_parts_below(path, to) {
+        Some(_) => None,
+        None => Some(parts.iter().collect()),
+    }
+}
+
+fn named_within(path: &Path, root: &Path) -> bool {
+    let (path, root) = (comparable_parts(path), comparable_parts(root));
+    path.len() >= root.len() && path.iter().zip(&root).all(|(part, root_part)| part == root_part)
+}
+
+/// `path`'s parts, without `.`, and without regard to case on Windows.
+fn comparable_parts(path: &Path) -> Vec<String> {
+    path.components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .map(|part| comparable_name(&part.as_os_str().to_string_lossy()))
+        .collect()
+}
+
+/// `path`'s parts below `root`, as `path` spells them, when it is inside by
+/// name ([`named_within`]).
+fn parts_below(path: &Path, root: &Path) -> Option<Vec<String>> {
+    if !named_within(path, root) {
+        return None;
+    }
+    let parts = path
+        .components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .skip(comparable_parts(root).len())
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts)
+}
+
+/// [`parts_below`], for where `path`'s nearest existing folder and `root`
+/// are on disk. `None` when either cannot be found.
+fn resolved_parts_below(path: &Path, root: &Path) -> Option<Vec<String>> {
+    let root = dunce::canonicalize(root).ok()?;
+    let mut existing = path;
+    let mut below = Vec::new();
+    while !existing.exists() {
+        below.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+    let mut resolved = dunce::canonicalize(existing).ok()?;
+    resolved.extend(below.iter().rev());
+    parts_below(&resolved, &root)
+}
+
 /// What names the old library and is still to be rewritten: its path, this
 /// library's, and what of the old one moved in.
 pub(crate) struct LegacyRepoint {
     pub from: PathBuf,
     pub to: PathBuf,
     adopted_paths: BTreeSet<String>,
+    /// See [`LegacyRepointRecord::adopted_digests`], by [`comparable_name`].
+    adopted_digests: BTreeMap<String, String>,
     /// See [`LegacyRepointRecord::historical_unlisted_reconcile`].
     moves_unproven: bool,
+    /// The folders proven moved in at this start, with what each held.
+    proven: BTreeMap<String, String>,
     /// See [`LegacyRepointRecord::pending_sync_ids`].
     pending_sync_ids: BTreeSet<String>,
 }
@@ -1061,28 +1194,53 @@ impl LegacyRepoint {
         self.adopted_paths.iter().any(|adopted| vouches_for(adopted, &rel))
     }
 
+    /// Whether `here` holds what was at `rel` under the old library when it
+    /// moved in, as was kept then. What moved in with nothing kept of what
+    /// it held does. An error when `here` cannot be read (sm-2eo.7 R9).
+    pub(crate) fn holds_what_moved(&self, rel: &Path, here: &Path) -> Result<bool> {
+        let Some(kept) = self.adopted_digests.get(&comparable_name(&slash_separated(rel))) else {
+            return Ok(true);
+        };
+        Ok(entry_digest(here)? == *kept)
+    }
+
+    /// Whether what of the old library moved in can be proven now
+    /// ([`Self::prove_moved`]): the old library says what is no longer in
+    /// it, unless it is away while some of it is still to move in.
+    pub(crate) fn can_prove_moves(&self) -> bool {
+        is_plain_dir_at(&self.from) || !is_taken(&self.to.join(LEGACY_ADOPTION_PENDING))
+    }
+
     /// Whether an earlier version's record leaves what of the old library
-    /// moved in to be proven ([`Self::prove_moved`]), and it can be now: the
-    /// old library says what is no longer in it, unless it is away while
-    /// some of it is still to move in.
-    pub(crate) fn has_moves_to_prove(&self) -> bool {
+    /// moved in to be proven by its name too, where no content hash says.
+    /// Once that is done, only a content hash proves more (sm-2eo.7 R9).
+    pub(crate) fn proves_by_name(&self) -> bool {
         self.moves_unproven
-            && (is_plain_dir_at(&self.from) || !is_taken(&self.to.join(LEGACY_ADOPTION_PENDING)))
     }
 
-    /// Take `rel`, a folder under the old library, as moved in: what is at
-    /// the same path here was proven what was there.
-    pub(crate) fn prove_moved(&mut self, rel: &Path) {
-        self.adopted_paths.insert(format!("{}/", slash_separated(rel)));
+    /// Take `rel`, a folder under the old library, as moved in, holding
+    /// `digest`: what is at the same path here was proven what was there.
+    pub(crate) fn prove_moved(&mut self, rel: &Path, digest: String) {
+        let rel = slash_separated(rel);
+        self.adopted_paths.insert(format!("{rel}/"));
+        self.adopted_digests.insert(comparable_name(&rel), digest.clone());
+        self.proven.insert(rel, digest);
     }
 
-    /// Keep what was proven moved in, and that nothing more is to be: from
-    /// now on only that, and what this version moves in, counts as moved.
+    /// Keep what was proven moved in, and that nothing more is to be proven
+    /// by name: from now on only that, what a content hash proves, and what
+    /// this version moves in, counts as moved.
     pub(crate) fn finish_proving(&mut self) -> Result<()> {
+        if !self.moves_unproven && self.proven.is_empty() {
+            return Ok(());
+        }
         self.moves_unproven = false;
-        let proven = &self.adopted_paths;
+        let proven = std::mem::take(&mut self.proven);
         self.update_record(|record| {
-            record.adopted_paths.extend(proven.iter().cloned());
+            for (rel, digest) in proven {
+                record.adopted_paths.insert(format!("{rel}/"));
+                record.adopted_digests.insert(rel, digest);
+            }
             record.historical_unlisted_reconcile = false;
         })
     }
@@ -1143,15 +1301,22 @@ impl LegacyRepoint {
 pub(crate) fn take_legacy_repoint_from() -> Option<LegacyRepoint> {
     let base = base_dir();
     let record = LegacyRepointRecord::read(&base).ok().flatten()?;
-    let mut adopted_paths = record.adopted_paths;
+    let (mut adopted_paths, mut adopted_digests) = (record.adopted_paths, record.adopted_digests);
     if let Ok(Some(adoption)) = LegacyAdoption::read(&base) {
         adopted_paths.extend(adoption.adopted_paths);
+        adopted_digests.extend(adoption.adopted_digests);
     }
+    let adopted_digests = adopted_digests
+        .into_iter()
+        .map(|(rel, digest)| (comparable_name(&rel), digest))
+        .collect();
     Some(LegacyRepoint {
         from: PathBuf::from(record.legacy_root),
         to: base,
         adopted_paths,
+        adopted_digests,
         moves_unproven: record.historical_unlisted_reconcile,
+        proven: BTreeMap::new(),
         pending_sync_ids: record.pending_sync_ids,
     })
 }
@@ -2812,5 +2977,43 @@ mod tests {
         assert!(vouches_for("skills/foo/sub", "skills/foo/sub/file"));
         assert!(!vouches_for("skills/foo", "skills/foobar"));
         assert_eq!(vouches_for("Skills/Foo/", "skills/foo"), cfg!(windows));
+    }
+
+    #[test]
+    fn what_is_here_is_never_the_old_librarys_even_through_a_link_in_its_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (from, to) = (tmp.path().join("old"), tmp.path().join("library"));
+        fs::create_dir_all(to.join("skills/foo")).unwrap();
+        #[cfg(windows)]
+        junction::create(&to, &from).unwrap();
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(&to, &from).unwrap();
+
+        assert_eq!(relative_below_old(&to.join("skills/foo"), &from, &to), None);
+        assert_eq!(
+            relative_below_old(&from.join("skills/foo"), &from, &to),
+            Some(Path::new("skills").join("foo"))
+        );
+        assert_eq!(relative_below_old(Path::new("skills/foo"), &from, &to), None);
+    }
+
+    #[test]
+    fn a_survey_digests_each_folder_at_any_depth_wherever_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deep = format!("foo/{}data.txt", "d/".repeat(40));
+        let file = tmp.path().join("old").join(&deep);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "kept").unwrap();
+
+        let survey = survey_entry(&tmp.path().join("old/foo"), "skills/foo").unwrap();
+        assert!(survey.paths.contains(&format!("skills/{deep}")));
+        assert_eq!(survey.digests["skills/foo"], survey.digest);
+        let moved = tmp.path().join("library/foo");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(tmp.path().join("old/foo"), &moved).unwrap();
+        assert_eq!(entry_digest(&moved).unwrap(), survey.digest);
+        assert_eq!(entry_digest(&moved.join("d")).unwrap(), survey.digests["skills/foo/d"]);
+        fs::write(moved.join("d/added.txt"), "made later").unwrap();
+        assert_ne!(entry_digest(&moved).unwrap(), survey.digest);
     }
 }

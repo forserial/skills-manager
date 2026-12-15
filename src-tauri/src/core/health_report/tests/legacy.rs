@@ -1991,3 +1991,231 @@ fn a_single_record_written_while_the_reindex_is_put_off_keeps_what_is_unread() {
     assert_eq!(toggles["tools"]["cursor"], json!(true), "an unread toggle was lost: {toggles}");
     assert_eq!(toggles["tools"]["claude_code"], json!(true), "the toggle made was not written");
 }
+
+// ── what moved is what is here, by its bytes (sm-2eo.7 R9) ──
+
+/// Stopped after taking in the old library, before the first start that
+/// opens the database: the owner kept the folder that moved under another
+/// name and put another in its place.
+#[test]
+fn a_folder_that_moved_never_vouches_for_another_put_in_its_place() {
+    let home = legacy_home();
+    legacy_database(&home);
+    open_the_app();
+    let library = home.tmp.path().join("library");
+    assert!(library.join(".legacy-repoint-from").is_file());
+    fs::rename(library.join("skills/foo"), library.join("skills/retained")).unwrap();
+    let unrelated = "---\nname: unrelated\n---\nanother owner's folder\n";
+    write(&library, "skills/foo/SKILL.md", unrelated);
+
+    let store = app_state::initialize_cli_store().unwrap();
+    let path = PathBuf::from(stored(&store, "foo").central_path);
+    assert_ne!(
+        path,
+        library.join("skills/foo"),
+        "row took the new occupant: {:?}",
+        fs::read_to_string(path.join("SKILL.md")).unwrap()
+    );
+}
+
+/// The folder that moved cannot be read as the start settles its move, as
+/// when another program holds a file of it: the next start settles it.
+#[cfg(windows)]
+#[test]
+fn a_move_whose_folder_cannot_be_read_yet_is_settled_at_the_next_start() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = database_moved_in(&home);
+    let old = old_library(&home);
+    let digest = central_repo::entry_digest(&old.join("skills")).unwrap();
+    let paths = json!(["skills/", "skills/foo/", "skills/foo/SKILL.md"]);
+    adoption_moving(&home, json!({ "rel": "skills", "paths": paths, "digest": digest }));
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+    let document = library.join("skills/foo/SKILL.md");
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&document).unwrap();
+    let _ = app_state::initialize_cli_store();
+    drop(held);
+
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo"),
+        "a single sharing violation consumed the intent for a genuine rename"
+    );
+}
+
+/// A skill holding a file far deeper than any skill keeps one: the whole of
+/// it moves in.
+#[test]
+fn a_skill_holding_folders_at_any_depth_moves_in_whole() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let nested = format!("skills/foo/{}data.txt", "d/".repeat(34));
+    write(&old_library(&home), &nested, "owned support file");
+    drop(app_state::initialize_cli_store().unwrap());
+    let store = app_state::initialize_cli_store().unwrap();
+    assert!(
+        home.library_skill().is_file(),
+        "two starts left the whole skill behind, row={}",
+        stored(&store, "foo").central_path
+    );
+}
+
+// ── an earlier version's record proves what it can, when it can (sm-2eo.7 R9) ──
+
+/// [`an_earlier_versions_bare_record_takes_no_folder_another_skill_may_own`],
+/// with the folder the owner kept deep in another.
+#[test]
+fn an_earlier_versions_bare_record_looks_for_another_owner_at_any_depth() {
+    let home = legacy_home();
+    let library = moved_by_an_earlier_version_beside_another(&home, "foo");
+    let old = old_library(&home);
+    let deep = library.join("skills/a/b/c/d/e/f/retained");
+    fs::create_dir_all(deep.parent().unwrap()).unwrap();
+    fs::rename(library.join("skills/foo-retained"), deep).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        old.join("skills/foo"),
+        "two unclaimed folders with the same frontmatter name"
+    );
+}
+
+/// [`an_earlier_versions_bare_record_takes_no_folder_another_skill_may_own`],
+/// with the folder the owner kept unreadable while the start looks.
+#[cfg(windows)]
+#[test]
+fn a_folder_that_cannot_be_read_may_be_another_owner() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let home = legacy_home();
+    let library = moved_by_an_earlier_version_beside_another(&home, "foo");
+    let old = old_library(&home);
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+    let retained = library.join("skills/foo-retained/SKILL.md");
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&retained).unwrap();
+    let opened = app_state::initialize_cli_store().unwrap();
+    drop(held);
+    assert_eq!(
+        PathBuf::from(stored(&opened, "foo").central_path),
+        old.join("skills/foo"),
+        "the unreadable original was excluded as a competing owner"
+    );
+}
+
+/// A skill whose content hash proves no folder here at the first start,
+/// and the owner putting its own back before the next: that one proves it.
+#[test]
+fn a_folder_not_proven_yet_is_proven_once_its_content_is_back() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let old_db = SkillStore::new(&database_file(&old, "")).unwrap();
+    let mut foo = stored(&old_db, "foo");
+    let hash = crate::core::content_hash::hash_directory(&old.join("skills/foo")).unwrap();
+    foo.content_hash = Some(hash);
+    old_db.upsert_skill(&foo).unwrap();
+    drop(old_db);
+    let library = database_moved_in(&home);
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+    fs::rename(library.join("skills/foo"), library.join("skills/retained")).unwrap();
+    write(&library, "skills/foo/SKILL.md", "---\nname: unrelated\n---\n");
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+    let first = app_state::initialize_cli_store().unwrap();
+    assert_eq!(PathBuf::from(stored(&first, "foo").central_path), old.join("skills/foo"));
+    drop(first);
+    fs::rename(library.join("skills/foo"), library.join("skills/owner-kept")).unwrap();
+    fs::rename(library.join("skills/retained"), library.join("skills/foo")).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo"),
+        "hash matches the original again; receipt={}",
+        library.join(".legacy-repoint-from").exists()
+    );
+}
+
+/// A local skill whose source folder was in the old library too, both
+/// moved by an earlier version that kept the old library's path alone.
+#[test]
+fn an_earlier_versions_bare_record_repoints_a_local_source_that_moved() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    write(&old, "local-source/SKILL.md", "---\nname: foo\n---\n");
+    let original = SkillStore::new(&database_file(&old, "")).unwrap();
+    let mut foo = stored(&original, "foo");
+    foo.source_type = "local".to_string();
+    foo.source_ref = Some(old.join("local-source").display().to_string());
+    foo.source_ref_resolved = foo.source_ref.clone();
+    original.upsert_skill(&foo).unwrap();
+    drop(original);
+    let library = database_moved_in(&home);
+    for entry in ["skills", "local-source"] {
+        fs::rename(old.join(entry), library.join(entry)).unwrap();
+    }
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+    let adopted = stored(&store, "foo");
+    assert_eq!(PathBuf::from(adopted.central_path), library.join("skills/foo"));
+    assert_eq!(
+        adopted.source_ref.as_deref(),
+        Some(library.join("local-source").to_str().unwrap()),
+        "source remains missing; receipt={}",
+        library.join(".legacy-repoint-from").exists()
+    );
+}
+
+// ── the old library, however it is spelled (sm-2eo.7 R9) ──
+
+/// An old skill whose row spells the old library with another case, as
+/// Windows allows.
+#[cfg(windows)]
+#[test]
+fn an_old_skill_spelled_with_another_case_is_repointed() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let original = SkillStore::new(&database_file(&old, "")).unwrap();
+    let mut foo = stored(&original, "foo");
+    let alias = old.parent().unwrap().join(".AGENT-SKILLS/skills/foo");
+    assert!(alias.join("SKILL.md").is_file());
+    foo.central_path = alias.display().to_string();
+    original.upsert_skill(&foo).unwrap();
+    drop(original);
+
+    let opened = app_state::initialize_cli_store().unwrap();
+    let path = PathBuf::from(stored(&opened, "foo").central_path);
+    assert!(
+        path.join("SKILL.md").is_file(),
+        "row={path:?}, moved_doc={}, pending={}",
+        home.library_skill().is_file(),
+        central_repo::legacy_adoption_unfinished()
+    );
+}
+
+/// A skill whose row reaches the library through a link to it: both writers
+/// of sync records and the reindex take it as the skill in the library.
+#[cfg(windows)]
+#[test]
+fn a_skill_reached_through_a_link_to_the_library_takes_part_in_the_sync() {
+    let lib = library();
+    let skills = central_repo::skills_dir();
+    write(&skills, "case/SKILL.md", "---\nname: case\n---\n");
+    let alias = lib.tmp.path().join("library-alias");
+    link_folder(skills.parent().unwrap(), &alias);
+    let mut skill = git_skill("case", TEAM_URL);
+    skill.central_path = alias.join("skills/case").display().to_string();
+    lib.store.insert_skill(&skill).unwrap();
+    crate::core::sync_metadata::write_all_from_db(&lib.store).unwrap();
+    let file = skills.join(".skills-manager/skills/case.json");
+    let record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(record["path"], json!("case"));
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    junction::delete(&alias).unwrap();
+    assert_eq!(PathBuf::from(stored(&lib.store, "case").central_path), skills.join("case"));
+}

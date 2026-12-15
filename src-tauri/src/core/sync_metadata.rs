@@ -1151,38 +1151,16 @@ fn is_outside_skills_root(central_path: &str) -> bool {
     !is_within(Path::new(central_path), &central_repo::skills_dir())
 }
 
-/// Whether `path` is `root` or inside it, however each is spelled: by name,
-/// as this platform compares names, or by where each is on disk (a short
-/// name, a parent reached through a link). A path that is inside by name
-/// stays inside even when it is itself a link to elsewhere.
+/// Whether `path` is `root` or inside it, however each is spelled
+/// ([`central_repo::relative_below`]). A path that is inside by name stays
+/// inside even when it is itself a link to elsewhere.
 fn is_within(path: &Path, root: &Path) -> bool {
-    named_within(path, root) || resolved_parts_below(path, root).is_some()
+    central_repo::relative_below(path, root).is_some()
 }
 
 /// Whether `a` and `b` are the same folder, however each is spelled.
 fn is_same_folder(a: &Path, b: &Path) -> bool {
-    parts_below(a, b)
-        .or_else(|| resolved_parts_below(a, b))
-        .is_some_and(|parts| parts.is_empty())
-}
-
-fn named_within(path: &Path, root: &Path) -> bool {
-    let (path, root) = (comparable_parts(path), comparable_parts(root));
-    path.len() >= root.len() && path.iter().zip(&root).all(|(part, root_part)| part == root_part)
-}
-
-/// `path`'s parts, without `.`, and without regard to case on Windows.
-fn comparable_parts(path: &Path) -> Vec<String> {
-    path.components()
-        .filter(|part| !matches!(part, std::path::Component::CurDir))
-        .map(|part| {
-            let part = part.as_os_str().to_string_lossy();
-            match cfg!(windows) {
-                true => part.to_lowercase(),
-                false => part.into_owned(),
-            }
-        })
-        .collect()
+    central_repo::relative_below(a, b).is_some_and(|rel| rel.as_os_str().is_empty())
 }
 
 /// `central_path`'s parts below the skills folder, `/`-separated, however
@@ -1190,44 +1168,13 @@ fn comparable_parts(path: &Path) -> Vec<String> {
 fn relative_skill_path(central_path: &str) -> Result<String> {
     let root = central_repo::skills_dir();
     let path = PathBuf::from(central_path);
-    let parts = parts_below(&path, &root)
-        .or_else(|| resolved_parts_below(&path, &root))
+    let rel = central_repo::relative_below(&path, &root)
         .with_context(|| format!("skill path is outside skills root: {}", path.display()))?;
-    let value = parts.join("/");
+    let value = central_repo::slash_separated(&rel);
     if value.is_empty() || value.starts_with("../") {
         bail!("invalid relative skill path: {value}");
     }
     Ok(value)
-}
-
-/// `path`'s parts below `root`, as `path` spells them, when it is inside by
-/// name ([`named_within`]).
-fn parts_below(path: &Path, root: &Path) -> Option<Vec<String>> {
-    if !named_within(path, root) {
-        return None;
-    }
-    let parts = path
-        .components()
-        .filter(|part| !matches!(part, std::path::Component::CurDir))
-        .skip(comparable_parts(root).len())
-        .map(|part| part.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    Some(parts)
-}
-
-/// [`parts_below`], for where `path`'s nearest existing folder and `root`
-/// are on disk. `None` when either cannot be found.
-fn resolved_parts_below(path: &Path, root: &Path) -> Option<Vec<String>> {
-    let root = dunce::canonicalize(root).ok()?;
-    let mut existing = path;
-    let mut below = Vec::new();
-    while !existing.exists() {
-        below.push(existing.file_name()?);
-        existing = existing.parent()?;
-    }
-    let mut resolved = dunce::canonicalize(existing).ok()?;
-    resolved.extend(below.iter().rev());
-    parts_below(&resolved, &root)
 }
 
 /// Case/Unicode-folded key of a relative skill path. Shared with the merge

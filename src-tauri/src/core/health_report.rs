@@ -461,16 +461,27 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
 }
 
 /// The old library, while taking it in is unfinished: its record is still
-/// kept, a skill's folder is still in it, or a skill taken in still has no
-/// sync record (sm-2eo.7 R8).
+/// kept, a skill's folder or the local folder it was taken from is still in
+/// it, however either is spelled (sm-2eo.7 R9), or a skill taken in still
+/// has no sync record (sm-2eo.7 R8).
 fn legacy_adoption(skills: &[SkillRecord]) -> Option<LegacyAdoptionHealth> {
     let root = central_repo::legacy_root()?;
+    let library = central_repo::base_dir();
     let awaiting_records = central_repo::skills_awaiting_sync_records();
+    let in_old_library = |path: Option<&str>| {
+        path.is_some_and(|path| {
+            central_repo::relative_below_old(Path::new(path), &root, &library).is_some()
+        })
+    };
     let skills_left: Vec<String> = skills
         .iter()
         .filter(|skill| {
-            let in_old_library = Path::new(&skill.central_path).starts_with(&root);
-            in_old_library || awaiting_records.contains(&skill.id)
+            let paths = [
+                Some(skill.central_path.as_str()),
+                skill.source_ref.as_deref(),
+                skill.source_ref_resolved.as_deref(),
+            ];
+            paths.into_iter().any(in_old_library) || awaiting_records.contains(&skill.id)
         })
         .map(|skill| skill.name.clone())
         .collect();
