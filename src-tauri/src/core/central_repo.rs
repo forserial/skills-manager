@@ -193,6 +193,10 @@ struct LegacyAdoption {
     /// What moved in, as `/`-separated paths under the old library, as they
     /// were when they moved ([`Survey::paths`]): only what one vouches for
     /// ([`vouches_for`]) has moved.
+    /// What each of them held before it moved ([`entry_digest`]), by name,
+    /// kept before it moves: until the database opens, each is moved, or
+    /// taken for in, only while it still holds that (sm-2eo.7 R10).
+    expected_db_digests: BTreeMap<String, String>,
     adopted_paths: BTreeSet<String>,
     /// What each entry that moved in, and each folder in it, held before it
     /// moved ([`Survey::digests`]): what is at its path here is what moved
@@ -228,7 +232,7 @@ struct InFlightMove {
 /// A file of the database on its way in, and what it held before it moved
 /// ([`entry_digest`]). An earlier version kept its name alone: what is here
 /// under that name is then never taken for it (sm-2eo.7 R9).
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(from = "KeptInFlightDbFile")]
 struct InFlightDbFile {
     name: String,
@@ -378,13 +382,17 @@ impl LegacyAdoption {
     /// Settle the file of the database that was moving from `from` when the
     /// record was last kept in `into`: in, if it is no longer there and what
     /// is here holds what it held; still to move, if it is there and nothing
-    /// is here. What is here otherwise may be another database's: an error,
-    /// and the record keeps the file as moving (sm-2eo.7 R9).
+    /// is here, and then moved only while it holds what it held. What is
+    /// here otherwise may be another database's: an error, and the record
+    /// keeps the file as moving (sm-2eo.7 R9, R10).
     fn settle_in_flight_db_file(&mut self, from: &Path, into: &Path) -> Result<()> {
-        let Some(in_flight) = &self.in_flight_db_file else {
+        let Some(InFlightDbFile { name, digest }) = self.in_flight_db_file.clone() else {
             return Ok(());
         };
-        let (source, dest) = (from.join(&in_flight.name), into.join(&in_flight.name));
+        if !digest.is_empty() {
+            self.expected_db_digests.entry(name.clone()).or_insert(digest.clone());
+        }
+        let (source, dest) = (from.join(&name), into.join(&name));
         match (is_taken(&source), is_taken(&dest)) {
             (true, false) => {}
             (false, true) => {
@@ -392,24 +400,22 @@ impl LegacyAdoption {
                     format!("Cannot read {} to tell whether it moved in", dest.display())
                 })?;
                 anyhow::ensure!(
-                    !in_flight.digest.is_empty(),
-                    "The old library's {} was moving into the library when a start stopped, \
+                    !digest.is_empty(),
+                    "The old library's {name} was moving into the library when a start stopped, \
                      and whether {} is that file cannot be told; put it back into {} if it is, \
                      or move it aside, and try again",
-                    in_flight.name,
                     dest.display(),
                     from.display()
                 );
                 anyhow::ensure!(
-                    held == in_flight.digest,
-                    "{} is not the old library's {}, which was moving into the library when a \
-                     start stopped; move it aside, put the one that was moving back into {}, \
+                    held == digest,
+                    "{} is not the old library's {name}, which was moving into the library when \
+                     a start stopped; move it aside, put the one that was moving back into {}, \
                      and try again",
                     dest.display(),
-                    in_flight.name,
                     from.display()
                 );
-                self.moved_db_files.insert(in_flight.name.clone());
+                self.moved_db_files.insert(name);
             }
             // A file still to move where one is already, or in neither
             // place: the checks that follow refuse it.
@@ -796,7 +802,8 @@ fn ensure_only_the_handoffs_files_are_here(
 /// database's files and key the handoff began with, from wherever an
 /// earlier start stopped, and keep that all are in once none is left in the
 /// old library. Each start first checks again that nothing else of a
-/// database is here.
+/// database is here, and that each file that moved in, or is still to,
+/// holds what it held when it was first to move (sm-2eo.7 R10).
 fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> Result<()> {
     adoption.settle_in_flight_db_file(from, into)?;
     let expected = adoption.expected_db_files.clone().unwrap_or_default();
@@ -843,9 +850,90 @@ fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> 
             "The old library's {} did not move into {}; move one of them aside and try again",
             from.join(left).display(),
             into.display()
+    if adoption.begun_unrecorded && holds_only_a_key(from, into) {
+        ensure_key_opens_the_database(from, into)?;
+    }
+    Ok(())
+}
+
+/// Whether, of the database's files and key, `from` holds the key alone
+/// and `into` the database file alone: what any library holds, the old one
+/// or another, after its database moved; so the key is not the old
+/// library's for being there (sm-2eo.7 R10).
+fn holds_only_a_key(from: &Path, into: &Path) -> bool {
+    let [database, wal, shm] = database_files();
+    let in_from = |name: &str| is_taken(&from.join(name));
+    let in_into = |name: &str| is_taken(&into.join(name));
+    in_from(SECRET_KEY_FILE_NAME)
+        && ![&database, &wal, &shm].into_iter().any(|name| in_from(name))
+        && in_into(&database)
+        && !in_into(&wal)
+        && !in_into(&shm)
+}
+
+/// An error unless the key in `from` opens one of the encrypted settings of
+/// the database in `into`, read as it is on disk, read-only and with no file
+/// made beside it: a key that opens none of them may be another library's,
+/// and the database would open with it in place of its own (sm-2eo.7 R10).
+fn ensure_key_opens_the_database(from: &Path, into: &Path) -> Result<()> {
+    let key_path = from.join(SECRET_KEY_FILE_NAME);
+    let db_path = into.join(DB_FILE_NAME);
+    let opens = key_opens_a_setting(&key_path, &db_path).with_context(|| {
+        format!("Cannot tell whether {} is the key of {}", key_path.display(), db_path.display())
+    })?;
+    anyhow::ensure!(
+        opens,
+        "The old library {} holds a key and none of its database's files, and the key opens \
+         nothing in {}: it may be another library's. Put the old library's key there in its \
+         place and try again; or, if {} is no database of the old library's, move it aside \
+         and try again",
+        from.display(),
+        db_path.display(),
+        db_path.display()
+    );
         );
     }
     adoption.db_handoff_complete = true;
+/// Whether the 32-byte key at `key_path` decrypts one of the encrypted
+/// settings of the database at `db_path`, opened read-only as immutable:
+/// nothing is written to it, nor beside it.
+fn key_opens_a_setting(key_path: &Path, db_path: &Path) -> Result<bool> {
+    use rusqlite::OpenFlags;
+    let Ok(key) = <[u8; 32]>::try_from(fs::read(key_path)?.as_slice()) else {
+        return Ok(false);
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let uri = format!("{}?immutable=1", sqlite_file_uri(db_path));
+    let conn = rusqlite::Connection::open_with_flags(uri, flags)?;
+    let mut statement = conn.prepare("SELECT value FROM settings WHERE value LIKE ?1")?;
+    let pattern = format!("{}%", crate::core::crypto::ENC_PREFIX);
+    let values = statement.query_map([pattern], |row| row.get::<_, String>(0))?;
+    for value in values {
+        if crate::core::crypto::decrypt(&key, &value?).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `path` as an SQLite `file:` URI, every byte that is not plainly part of a
+/// path percent-encoded.
+fn sqlite_file_uri(path: &Path) -> String {
+    let path = dunce::simplified(path).to_string_lossy().replace('\\', "/");
+    let mut uri = String::from(if path.starts_with('/') { "file://" } else { "file:///" });
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' | b':' => {
+                uri.push(char::from(byte));
+            }
+            other => uri.push_str(&format!("%{other:02X}")),
+        }
+    }
+    uri
+}
+
     adoption.key_handoff_complete = true;
     adoption.begun_unrecorded = false;
     adoption.save(into)
@@ -897,6 +985,7 @@ fn adopt_legacy_entries(
 ) -> Result<bool> {
     let Ok(entries) = fs::read_dir(from) else {
         return Ok(false);
+            ensure_holds_what_moved(adoption, name, &dest)?;
     };
     let at_library_root = rel.is_empty();
     let reserved = database_files();
@@ -908,6 +997,15 @@ fn adopt_legacy_entries(
         };
         let name = entry.file_name();
         let is_reserved = name == SECRET_KEY_FILE_NAME
+        if let Some(held) = adoption.expected_db_digests.get(name) {
+            anyhow::ensure!(
+                *held == digest,
+                "The old library's {} is not the file that was moving into the library when a \
+                 start stopped; put that one back and try again",
+                source.display()
+            );
+        }
+        adoption.expected_db_digests.insert(name.clone(), digest.clone());
             || reserved.iter().any(|reserved| name == reserved.as_str());
         if at_library_root && is_reserved {
             continue;
@@ -935,9 +1033,30 @@ fn adopt_legacy_entries(
                 });
                 adoption.save(library)?;
                 let moved = fs::rename(&path, &dest);
+    // The database opens next, and its files change as it does.
+    adoption.expected_db_digests.clear();
                 let in_flight = adoption.in_flight_move.take().unwrap_or_default();
                 match moved {
                     Ok(()) => adoption.take_in(in_flight),
+/// An error unless the database's `name`, moved in and at `dest`, still
+/// holds what it held before it moved, where the record kept that: another
+/// database's file in its place is never opened as the old one's
+/// (sm-2eo.7 R10).
+fn ensure_holds_what_moved(adoption: &LegacyAdoption, name: &str, dest: &Path) -> Result<()> {
+    let Some(held) = adoption.expected_db_digests.get(name) else {
+        return Ok(());
+    };
+    let here = entry_digest(dest)
+        .with_context(|| format!("Cannot read {} to tell whether it moved in", dest.display()))?;
+    anyhow::ensure!(
+        here == *held,
+        "{} is not the old library's {name}, which moved into the library; move it aside, put \
+         the one that moved back, and try again",
+        dest.display()
+    );
+    Ok(())
+}
+
                     Err(err) => {
                         log::warn!("Could not move {path:?} out of the old library: {err}");
                         all_moved = false;

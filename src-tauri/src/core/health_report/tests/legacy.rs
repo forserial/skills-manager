@@ -2219,3 +2219,101 @@ fn a_skill_reached_through_a_link_to_the_library_takes_part_in_the_sync() {
     junction::delete(&alias).unwrap();
     assert_eq!(PathBuf::from(stored(&lib.store, "case").central_path), skills.join("case"));
 }
+
+// ── Round 10 reviewer assertions (sm-2eo.7 R10) ──
+
+fn review10_other_wal(home: &LegacyHome) -> Vec<u8> {
+    let root = home.tmp.path().join("other-library");
+    fs::create_dir_all(&root).unwrap();
+    let db = database_file(&root, "");
+    drop(SkillStore::new(&db).unwrap());
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).unwrap();
+    let writer = SkillStore::new(&db).unwrap();
+    writer.set_setting("second_store", "second").unwrap();
+    fs::read(database_file(&root, "-wal")).unwrap()
+}
+
+#[test]
+fn review10_source_side_intent_checks_the_wal_it_resumes() {
+    let home = legacy_home();
+    let _library = database_split_from_its_wal(&home);
+    let source = database_file(&old_library(&home), "-wal");
+    let digest = central_repo::entry_digest(&source).unwrap();
+    let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
+    handoff_stopped_after_the_database_file(&home, json!({
+        "receipt_version": 2, "in_flight_db_file": {"name": wal, "digest": digest}
+    }));
+    fs::rename(&source, home.tmp.path().join("original.wal")).unwrap();
+    fs::write(&source, review10_other_wal(&home)).unwrap();
+
+    if let Ok(store) = app_state::initialize_cli_store() {
+        panic!("source-side retry opened owner={:?}, other={:?}",
+            store.get_setting("legacy_setting").unwrap(), store.get_setting("second_store").unwrap());
+    }
+}
+
+#[test]
+fn review10_settled_wal_stays_identified_until_the_database_opens() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let old = old_library(&home);
+    let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
+    let key = old.join(".secret.key");
+    let held = refuse_moving(&key);
+    handoff_stopped_after_the_database_file(&home, json!({"receipt_version": 2}));
+    assert!(app_state::initialize_cli_store().is_err());
+    let pending = library.join(".legacy-adoption-pending");
+    let receipt: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    assert!(receipt["moved_db_files"].as_array().unwrap().contains(&json!(wal)));
+    drop(held);
+    fs::rename(library.join(&wal), home.tmp.path().join("original.wal")).unwrap();
+    fs::write(library.join(wal), review10_other_wal(&home)).unwrap();
+
+    if let Ok(store) = app_state::initialize_cli_store() {
+        panic!("settled retry opened owner={:?}, other={:?}",
+            store.get_setting("legacy_setting").unwrap(), store.get_setting("second_store").unwrap());
+    }
+}
+
+#[test]
+fn review10_empty_legacy_journal_keeps_a_missing_sources_wal() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    adoption_begun_by_an_older_version(&library);
+    let old = old_library(&home);
+    let away = home.tmp.path().join("original-library");
+    fs::rename(&old, &away).unwrap();
+    let elsewhere = home.tmp.path().join("replacement");
+    fs::create_dir_all(&elsewhere).unwrap();
+    drop(SkillStore::new(&database_file(&elsewhere, "")).unwrap());
+    fs::create_dir_all(&old).unwrap();
+    fs::copy(elsewhere.join(".secret.key"), old.join(".secret.key")).unwrap();
+
+    if let Ok(store) = app_state::initialize_cli_store() {
+        panic!("empty marker opened owner={:?}, original wal={}, pending={}",
+            store.get_setting("legacy_setting").unwrap(), database_file(&away,"-wal").is_file(),
+            library.join(".legacy-adoption-pending").exists());
+    }
+}
+
+#[test]
+fn review10_current_digest_mismatch_is_retryable_for_the_right_wal() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let source = database_file(&old_library(&home), "-wal");
+    let correct = fs::read(&source).unwrap();
+    let digest = central_repo::entry_digest(&source).unwrap();
+    let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
+    let pending = json!({"name": wal, "digest":digest});
+    handoff_stopped_after_the_database_file(&home, json!({"receipt_version":2, "in_flight_db_file":pending}));
+    let dest = library.join(&wal);
+    fs::rename(&source, &dest).unwrap();
+    fs::write(&dest, review10_other_wal(&home)).unwrap();
+    assert!(app_state::initialize_cli_store().is_err());
+    let saved: Value = serde_json::from_slice(&fs::read(library.join(".legacy-adoption-pending")).unwrap()).unwrap();
+    assert_eq!(saved["in_flight_db_file"], pending);
+    fs::write(&dest, correct).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(store.get_setting("legacy_setting").unwrap().as_deref(), Some("kept"));
+}
