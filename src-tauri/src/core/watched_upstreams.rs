@@ -508,15 +508,24 @@ pub fn fork_skill(
 /// The watched upstream a fork of `original` starts with: its git source at
 /// the revision its library content came from. Prefers the baseline file's
 /// revision (it syncs), then `source_revision` (null on a device that got the
-/// library by backup clone, spike Q5).
+/// library by backup clone, spike Q5). The installation's folder and branch
+/// may have been parsed by an older version that took a tree link's query or
+/// fragment with them, and nothing kept says which version: one with a `?`
+/// or `#` in it is as uncertain as an older watch's (sm-2eo.7).
 fn fork_watch_for(original: &crate::core::skill_store::SkillRecord) -> Option<WatchedUpstream> {
     let source = skill_cmd::git_source_from_skill(original).ok()?;
     let revision = baseline_revision(&original.id).or_else(|| original.source_revision.clone());
+    let (subpath, branch) = (clean(source.subpath), clean(source.branch));
+    let has_query_or_hash = |part: &Option<String>| {
+        part.as_deref()
+            .is_some_and(|part| part.contains(['?', '#']))
+    };
+    let components_trusted = !has_query_or_hash(&subpath) && !has_query_or_hash(&branch);
     Some(WatchedUpstream {
         id: String::new(),
         git_url: source.clone_url,
-        subpath: clean(source.subpath),
-        branch: clean(source.branch),
+        subpath,
+        branch,
         last_seen_revision: revision,
         note: Some(format!("forked from {}", original.name)),
         added_at: chrono::Utc::now().timestamp_millis(),
@@ -524,7 +533,7 @@ fn fork_watch_for(original: &crate::core::skill_store::SkillRecord) -> Option<Wa
         moved: false,
         checked_at: None,
         check_error: None,
-        components_trusted: true,
+        components_trusted,
         extra: Map::new(),
     })
 }

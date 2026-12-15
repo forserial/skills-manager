@@ -855,7 +855,7 @@ out.
     "pinned_in_source_state": [{
       "id": "...", "name": "p", "source_state": "source_gone",
       "suggested_sources": [{ "watch_id": "...", "git_url": "https://github.com/fork/skills.git", "subpath": "skills/p", "branch": null,
-                              "location_unverified": false }]
+                              "location_unverified": false, "subpath_unverified": false, "branch_unverified": false }]
     }],
     "unrecorded_checks": []              // checks whose outcome could not be saved
   },
@@ -913,8 +913,12 @@ out.
   `watch_id`, so the address kept with the watch is used. An older version
   may have kept a tree link's query or fragment with a watch's folder or
   branch; those are shown cut at the first `?` or `#`, with
-  `location_unverified: true`, and the owner confirms them first. `keep_local` is `skills
-  set-source <skill> --local`. `pin` is `skills pin <skill>`. `open_backup` is
+  `location_unverified: true` and `subpath_unverified` or
+  `branch_unverified` saying which. The owner confirms each one shown cut,
+  or replaces it, first: replacing one confirms nothing about the other.
+  The plain output names the folder and the branch it asks about. A fork of
+  a skill whose recorded folder or branch has a `?` or `#` watches it the
+  same way. `keep_local` is `skills set-source <skill> --local`. `pin` is `skills pin <skill>`. `open_backup` is
   the app's Backup page. Ask the owner before you take any of them on their
   behalf.
 - **Pinned skills** count as `pinned` even when their source is gone or

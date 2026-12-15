@@ -264,6 +264,9 @@ pub struct SuggestedSource {
     /// Whether an older version kept more with the folder or branch, which
     /// is not shown: pointing the skill at the watch needs them confirmed.
     pub location_unverified: bool,
+    /// Which of the two: each one shown cut needs confirming, or replacing.
+    pub subpath_unverified: bool,
+    pub branch_unverified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -602,7 +605,9 @@ fn suggested_sources(skill: &SkillRecord) -> Vec<SuggestedSource> {
                 watch_id: watch.id,
                 subpath: location_shown(location.subpath.as_deref()),
                 branch: location_shown(location.branch.as_deref()),
-                location_unverified: location.unverified,
+                location_unverified: location.unverified(),
+                subpath_unverified: location.subpath_unverified,
+                branch_unverified: location.branch_unverified,
             }
         })
         .collect()
@@ -617,9 +622,17 @@ fn location_shown(part: Option<&str>) -> Option<String> {
 pub(crate) struct WatchLocation {
     pub subpath: Option<String>,
     pub branch: Option<String>,
-    /// Whether part of what was kept was left out, which may have been part
-    /// of the folder or branch name.
-    pub unverified: bool,
+    /// Whether part of the folder, or of the branch, as kept was left out,
+    /// which may have been part of its name.
+    pub subpath_unverified: bool,
+    pub branch_unverified: bool,
+}
+
+impl WatchLocation {
+    /// Whether part of either was left out.
+    pub fn unverified(&self) -> bool {
+        self.subpath_unverified || self.branch_unverified
+    }
 }
 
 /// A watch's folder and branch: as kept, when this version kept them; an
@@ -646,7 +659,8 @@ pub(crate) fn watch_location(watch: &WatchedUpstream) -> WatchLocation {
     WatchLocation {
         subpath: usable(&watch.subpath),
         branch: usable(&watch.branch),
-        unverified: is_ambiguous(&watch.subpath) || is_ambiguous(&watch.branch),
+        subpath_unverified: is_ambiguous(&watch.subpath),
+        branch_unverified: is_ambiguous(&watch.branch),
     }
 }
 

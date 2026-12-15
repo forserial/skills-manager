@@ -103,7 +103,7 @@ fn a_suggestion_chosen_by_its_watch_is_pointed_at_the_watch_as_a_whole() {
             watch_id: Some(&watch.id),
             subpath: Some("skills/theme"),
             branch: Some("release"),
-            location_given: false,
+            ..RepointRequest::default()
         },
     );
     assert_eq!(
@@ -180,7 +180,7 @@ fn a_watch_saved_now_keeps_its_branch_and_folder_as_given() {
         watch_id: Some(&watch.id),
         subpath: suggestion.subpath.as_deref(),
         branch: suggestion.branch.as_deref(),
-        location_given: false,
+        ..RepointRequest::default()
     };
     let target = repoint_target("gone", request).unwrap();
     assert_eq!((target.branch.as_deref(), target.subpath.as_deref()), given);
@@ -201,12 +201,13 @@ fn an_older_watch_shows_nothing_after_a_hash_and_is_used_only_once_its_location_
     assert!(suggestion.location_unverified);
     assert!(shown.contains("(confirm its folder and branch)"), "{shown}");
 
-    let shown_location = |location_given| RepointRequest {
+    let shown_location = |location_confirmed| RepointRequest {
         git_url: &suggestion.git_url,
         watch_id: Some(&watch.id),
         subpath: suggestion.subpath.as_deref(),
         branch: suggestion.branch.as_deref(),
-        location_given,
+        location_confirmed,
+        ..RepointRequest::default()
     };
     let unconfirmed = repoint_target("gone", shown_location(false)).expect_err("unconfirmed");
     assert!(!unconfirmed.message.contains("opaque_marker"));
@@ -233,7 +234,9 @@ fn a_folder_or_branch_edited_keeps_the_watched_address() {
             watch_id: Some(&watch.id),
             subpath: Some("skills/other"),
             branch: Some("main"),
-            location_given: true,
+            subpath_given: true,
+            branch_given: true,
+            ..RepointRequest::default()
         },
     );
     assert_eq!(
@@ -243,5 +246,85 @@ fn a_folder_or_branch_edited_keeps_the_watched_address() {
             subpath: Some("skills/other".to_string()),
             branch: Some("main".to_string()),
         }
+    );
+}
+
+/// An installation recorded by an older version may keep a tree link's
+/// fragment with its folder: a fork's watch of it is no more certain of its
+/// folder than an older watch is.
+#[test]
+fn a_fork_of_an_older_install_keeps_its_folder_unverified() {
+    let lib = library();
+    add(
+        &lib.store,
+        SkillRecord {
+            source_subpath: Some("skills/original#readme".to_string()),
+            ..git_skill("orig", TEAM_URL)
+        },
+    );
+
+    let forked = watched_upstreams::fork_skill(&lib.store, "orig", "my-version").unwrap();
+
+    let watch = forked.watched.expect("the fork watches where it came from");
+    let location = health_report::watch_location(&watch);
+    assert_eq!(location.subpath.as_deref(), Some("skills/original"));
+    assert!(location.subpath_unverified && !location.branch_unverified);
+}
+
+/// The plain text names the branch it asks the owner to confirm: two
+/// watches that differ only by branch read differently.
+#[test]
+fn the_plain_hint_shows_the_branch_it_asks_to_confirm() {
+    let lib = library();
+    let watch = gone_watching(&lib.store, "project-release#readme", "skills/foo");
+    saved_by_an_older_version("gone", &watch.id);
+
+    let shown = plain(&lib.store);
+
+    assert!(shown.contains("project-release"), "{shown}");
+    assert!(!shown.contains("#readme"), "{shown}");
+    assert!(shown.contains("(confirm its folder and branch)"), "{shown}");
+}
+
+/// An older watch whose folder may have lost part of its name, and whose
+/// branch did not: the owner editing only the branch has confirmed nothing
+/// about the folder.
+#[test]
+fn an_older_watch_with_only_its_branch_edited_still_needs_its_folder_confirmed() {
+    let lib = library();
+    let watch = gone_watching(&lib.store, "main", "skills/foo#readme");
+    saved_by_an_older_version("gone", &watch.id);
+    let (suggestion, _) = suggestion_for_gone(&lib.store);
+    assert!(suggestion.subpath_unverified && !suggestion.branch_unverified);
+
+    let branch_edited = |location_confirmed| RepointRequest {
+        git_url: &suggestion.git_url,
+        watch_id: Some(&watch.id),
+        subpath: Some("skills/foo"),
+        branch: Some("newbranch"),
+        branch_given: true,
+        location_confirmed,
+        ..RepointRequest::default()
+    };
+    repoint_target("gone", branch_edited(false)).expect_err("the folder is unconfirmed");
+    assert_eq!(
+        repoint_target("gone", branch_edited(true)).unwrap(),
+        RepointTarget {
+            git_url: watch.git_url.clone(),
+            subpath: Some("skills/foo".to_string()),
+            branch: Some("newbranch".to_string()),
+        }
+    );
+    let both_edited = RepointRequest {
+        subpath: Some("skills/foo-2"),
+        subpath_given: true,
+        ..branch_edited(false)
+    };
+    assert_eq!(
+        repoint_target("gone", both_edited)
+            .unwrap()
+            .subpath
+            .as_deref(),
+        Some("skills/foo-2")
     );
 }

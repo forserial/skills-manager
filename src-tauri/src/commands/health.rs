@@ -37,11 +37,13 @@ pub async fn check_health(store: State<'_, Arc<SkillStore>>) -> Result<HealthRep
 }
 
 /// Point a skill at another Git source, in place, as `skills set-source`
-/// does: at the watched upstream `watch_id` when given, else at `git_url`;
-/// with `location_given`, at `subpath` and `branch` as given. Without
-/// `replace_library_copy` it refuses when the new source's files differ from
-/// the library copy, so nothing that may exist nowhere else is replaced
-/// unasked.
+/// does: at the watched upstream `watch_id` when given, else at `git_url`
+/// with `subpath` and `branch` as given. With a watch, `subpath_given` and
+/// `branch_given` say which of the two the owner edited, and
+/// `location_confirmed` that they confirmed the watch's own as shown (see
+/// [`RepointRequest`]). Without `replace_library_copy` it refuses when the
+/// new source's files differ from the library copy, so nothing that may
+/// exist nowhere else is replaced unasked.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn set_skill_git_source(
@@ -50,7 +52,9 @@ pub async fn set_skill_git_source(
     watch_id: Option<String>,
     subpath: Option<String>,
     branch: Option<String>,
-    location_given: bool,
+    subpath_given: bool,
+    branch_given: bool,
+    location_confirmed: bool,
     replace_library_copy: bool,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<RepointResult, AppError> {
@@ -64,7 +68,9 @@ pub async fn set_skill_git_source(
                 watch_id: watch_id.as_deref(),
                 subpath: subpath.as_deref(),
                 branch: branch.as_deref(),
-                location_given,
+                subpath_given,
+                branch_given,
+                location_confirmed,
             },
             replace_library_copy,
         )
@@ -146,28 +152,32 @@ pub(crate) struct RepointRequest<'a> {
     pub watch_id: Option<&'a str>,
     pub subpath: Option<&'a str>,
     pub branch: Option<&'a str>,
-    /// Whether `subpath` and `branch` are the owner's, edited or confirmed:
-    /// with a watch named, they replace the watch's own.
-    pub location_given: bool,
+    /// Whether `subpath`, and `branch`, are the owner's own edit: with a
+    /// watch named, each replaces the watch's own.
+    pub subpath_given: bool,
+    pub branch_given: bool,
+    /// Whether the owner confirmed the watch's folder and branch as shown,
+    /// where an older version may have kept more with them.
+    pub location_confirmed: bool,
 }
 
 /// Where to point `skill_id`: at its watched upstream, at the address kept
 /// with the watch whatever came with it, and at the watch's folder and
-/// branch unless the owner gave their own; or as given when no watch is
+/// branch except each one the owner edited; or as given when no watch is
 /// named. The panel shows the watch's address cut down, so only its id says
 /// which one was chosen. An older watch's folder or branch that may have
-/// lost part of its name is never used unconfirmed (sm-2eo.7).
+/// lost part of its name is never used unless the owner confirmed it as
+/// shown, whatever else they edited (sm-2eo.7).
 pub(crate) fn repoint_target(
     skill_id: &str,
     request: RepointRequest,
 ) -> Result<RepointTarget, AppError> {
-    let given = |git_url: &str| RepointTarget {
-        git_url: git_url.to_string(),
-        subpath: request.subpath.map(str::to_string),
-        branch: request.branch.map(str::to_string),
-    };
     let Some(watch_id) = request.watch_id else {
-        return Ok(given(request.git_url));
+        return Ok(RepointTarget {
+            git_url: request.git_url.to_string(),
+            subpath: request.subpath.map(str::to_string),
+            branch: request.branch.map(str::to_string),
+        });
     };
     let watch = watched_upstreams::list(skill_id)?
         .into_iter()
@@ -177,19 +187,27 @@ pub(crate) fn repoint_target(
                 "Skill {skill_id} watches no upstream {watch_id}; reload the Health page"
             ))
         })?;
-    if request.location_given {
-        return Ok(given(&watch.git_url));
-    }
     let location = health_report::watch_location(&watch);
-    if location.unverified {
+    let unconfirmed =
+        |unverified: bool, edited: bool| unverified && !edited && !request.location_confirmed;
+    if unconfirmed(location.subpath_unverified, request.subpath_given)
+        || unconfirmed(location.branch_unverified, request.branch_given)
+    {
         return Err(AppError::invalid_input(
             "An older version may have kept more with this watched upstream's folder or \
              branch than is shown: confirm them, or correct them, and try again",
         ));
     }
+    let chosen = |edited: bool, given: Option<&str>, kept: Option<String>| {
+        if edited {
+            given.map(str::to_string)
+        } else {
+            kept
+        }
+    };
     Ok(RepointTarget {
         git_url: watch.git_url,
-        subpath: location.subpath,
-        branch: location.branch,
+        subpath: chosen(request.subpath_given, request.subpath, location.subpath),
+        branch: chosen(request.branch_given, request.branch, location.branch),
     })
 }

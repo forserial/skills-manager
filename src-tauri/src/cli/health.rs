@@ -162,14 +162,17 @@ fn render_updates(out: &mut String, report: &HealthReport) {
     }
 }
 
-/// `; could switch to <address> [<subpath>]` for each suggestion, saying
-/// when its folder and branch are to be confirmed first.
+/// `; could switch to <address> [<subpath>] [on branch <branch>]` for each
+/// suggestion, saying when its folder and branch are to be confirmed first.
 fn switch_hints(suggestions: &[SuggestedSource]) -> String {
     let mut hints = String::new();
     for suggestion in suggestions {
         let _ = write!(hints, "; could switch to {}", suggestion.git_url);
         if let Some(subpath) = &suggestion.subpath {
             let _ = write!(hints, " {subpath}");
+        }
+        if let Some(branch) = &suggestion.branch {
+            let _ = write!(hints, " on branch {branch}");
         }
         if suggestion.location_unverified {
             hints.push_str(" (confirm its folder and branch)");

@@ -91,7 +91,7 @@ const unreachable: OwnerGroup = {
       id: "two-id", name: "two", source_type: "git", hold: null,
       suggested_sources: [{
         watch_id: "watch-two", git_url: "https://git.test/fork/skills.git", subpath: "skills/two", branch: "main",
-        location_unverified: false,
+        location_unverified: false, subpath_unverified: false, branch_unverified: false,
       }],
     },
     { id: "three-id", name: "three", source_type: "git", hold: null },
@@ -125,7 +125,7 @@ const troubled: HealthReport = {
       id: "pinned-id", name: "pinned", source_state: "source_gone",
       suggested_sources: [{
         watch_id: "watch-pinned", git_url: "https://git.test/fork/pinned.git", subpath: null, branch: null,
-        location_unverified: false,
+        location_unverified: false, subpath_unverified: false, branch_unverified: false,
       }],
     }],
     unrecorded_checks: [{ id: "stale-id", name: "stale", error: "database or disk is full" }],
@@ -468,7 +468,9 @@ it("points a skill at its watched upstream by the watch, and shows only the scru
     watchId: "watch-two",
     subpath: "skills/two",
     branch: "main",
-    locationGiven: false,
+    subpathGiven: false,
+    branchGiven: false,
+    locationConfirmed: false,
     replaceLibraryCopy: true,
   }]);
   expect(toast.success).toHaveBeenCalledWith("health.repoint.done(two, https://host.test/org/repo.git)");
@@ -494,7 +496,9 @@ it("points a skill at an address typed instead of the suggestion, and never show
     watchId: null,
     subpath: "skills/two",
     branch: "main",
-    locationGiven: true,
+    subpathGiven: true,
+    branchGiven: true,
+    locationConfirmed: false,
     replaceLibraryCopy: false,
   }]);
   const shown = everythingShown();
@@ -509,7 +513,8 @@ function troubledWithAHashInTheWatch(): HealthReport {
           ...skill,
           suggested_sources: [{
             watch_id: "watch-hash", git_url: "https://git.test/fork/skills.git",
-            subpath: "skills/theme#2", branch: "release#2", location_unverified: false,
+            subpath: "skills/theme#2", branch: "release#2",
+            location_unverified: false, subpath_unverified: false, branch_unverified: false,
           }],
         }
       : skill
@@ -529,18 +534,18 @@ it("keeps the watch when its folder or branch is edited, and sends the edits wit
     await edit(repointFields(form));
     await click(button(form, "health.repoint.submit"));
     const [call] = calls("set_skill_git_source").slice(-1) as {
-      watchId: string | null; subpath: string; branch: string; locationGiven: boolean;
+      watchId: string | null; subpath: string; branch: string; subpathGiven: boolean; branchGiven: boolean;
     }[];
-    return [call.watchId, call.subpath, call.branch, call.locationGiven];
+    return [call.watchId, call.subpath, call.branch, call.subpathGiven, call.branchGiven];
   };
 
-  expect(await submitted(async () => {})).toEqual(["watch-hash", "skills/theme#2", "release#2", false]);
+  expect(await submitted(async () => {})).toEqual(["watch-hash", "skills/theme#2", "release#2", false, false]);
   expect(await submitted((fields) => type(fields.subpath, "skills/theme")))
-    .toEqual(["watch-hash", "skills/theme", "release#2", true]);
+    .toEqual(["watch-hash", "skills/theme", "release#2", true, false]);
   expect(await submitted((fields) => type(fields.branch, "release")))
-    .toEqual(["watch-hash", "skills/theme#2", "release", true]);
+    .toEqual(["watch-hash", "skills/theme#2", "release", false, true]);
   expect(await submitted((fields) => type(fields.url, "https://git.test/other/skills.git")))
-    .toEqual([null, "skills/theme#2", "release#2", true]);
+    .toEqual([null, "skills/theme#2", "release#2", true, true]);
 });
 
 it("asks the owner to confirm an older watch's folder and branch before pointing at it", async () => {
@@ -551,7 +556,8 @@ it("asks the owner to confirm an older watch's folder and branch before pointing
           ...skill,
           suggested_sources: [{
             watch_id: "watch-old", git_url: "https://git.test/fork/skills.git",
-            subpath: "skills/theme", branch: "release", location_unverified: true,
+            subpath: "skills/theme", branch: "release",
+            location_unverified: true, subpath_unverified: true, branch_unverified: true,
           }],
         }
       : skill
@@ -579,9 +585,66 @@ it("asks the owner to confirm an older watch's folder and branch before pointing
     watchId: "watch-old",
     subpath: "skills/theme",
     branch: "release",
-    locationGiven: true,
+    subpathGiven: false,
+    branchGiven: false,
+    locationConfirmed: true,
     replaceLibraryCopy: false,
   }]);
+});
+
+/** `troubled`, with skill two's suggestion an older watch whose folder may
+ *  have lost part of its name and whose branch did not. */
+function troubledWithAnOlderFolder(): HealthReport {
+  const report = troubledWithAHashInTheWatch();
+  const skills = report.updates.groups[1].skills.map((skill) =>
+    skill.id === "two-id"
+      ? {
+          ...skill,
+          suggested_sources: [{
+            watch_id: "watch-old", git_url: "https://git.test/fork/skills.git",
+            subpath: "skills/theme", branch: "release",
+            location_unverified: true, subpath_unverified: true, branch_unverified: false,
+          }],
+        }
+      : skill
+  );
+  return { ...report, updates: { ...report.updates, groups: [held, { ...unreachable, skills }] } };
+}
+
+it("asks about an older watch's folder until it is confirmed or edited, whatever else is edited", async () => {
+  await render(troubledWithAnOlderFolder(), {
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
+  });
+  const card = group("source_unreachable:team");
+  const open = async () => {
+    await click(button(card, "health.actions.pointAtAnotherSource"));
+    const form = card.querySelector("form")!;
+    await choose(form.querySelector("select")!, "two-id");
+    return form;
+  };
+  const confirmation = (form: HTMLFormElement) =>
+    [...form.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("health.repoint.confirmLocation"))
+      ?.querySelector("input") ?? null;
+
+  let form = await open();
+  await type(repointFields(form).branch, "newbranch");
+  expect(confirmation(form)?.checked).toBe(false);
+  expect(button(form, "health.repoint.submit").disabled).toBe(true);
+  await click(confirmation(form)!);
+  await click(button(form, "health.repoint.submit"));
+
+  form = await open();
+  await type(repointFields(form).branch, "newbranch");
+  await type(repointFields(form).subpath, "skills/theme-2");
+  expect(confirmation(form)).toBeNull();
+  await click(button(form, "health.repoint.submit"));
+
+  const sent = { skillId: "two-id", gitUrl: "https://git.test/fork/skills.git", watchId: "watch-old", replaceLibraryCopy: false };
+  expect(calls("set_skill_git_source")).toEqual([
+    { ...sent, subpath: "skills/theme", branch: "newbranch", subpathGiven: false, branchGiven: true, locationConfirmed: true },
+    { ...sent, subpath: "skills/theme-2", branch: "newbranch", subpathGiven: true, branchGiven: true, locationConfirmed: false },
+  ]);
 });
 
 it("starts the form over for each skill chosen", async () => {
@@ -609,7 +672,9 @@ it("starts the form over for each skill chosen", async () => {
     watchId: null,
     subpath: null,
     branch: null,
-    locationGiven: true,
+    subpathGiven: true,
+    branchGiven: true,
+    locationConfirmed: false,
     replaceLibraryCopy: false,
   });
 });
@@ -647,7 +712,9 @@ it("says why a source could not be changed, keeps the form open, and reloads the
     watchId: null,
     subpath: null,
     branch: null,
-    locationGiven: true,
+    subpathGiven: true,
+    branchGiven: true,
+    locationConfirmed: false,
     replaceLibraryCopy: false,
   }]);
   expect(group("source_unreachable:team").querySelector("form")?.textContent)

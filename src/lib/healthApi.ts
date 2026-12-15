@@ -34,6 +34,9 @@ export interface SuggestedSource {
   /** An older version kept more with the folder or branch than is shown:
    *  the owner confirms them before the skill is pointed at the watch. */
   location_unverified: boolean;
+  /** Which of the two: each needs confirming unless the owner replaces it. */
+  subpath_unverified: boolean;
+  branch_unverified: boolean;
 }
 
 export interface HoldDetail {
@@ -185,26 +188,23 @@ export const getHealthReport = () => invoke<HealthReport>("get_health_report");
 /** Check the skill sources and the backup remote, then report. */
 export const checkHealth = () => invoke<HealthReport>("check_health");
 
-/** Point a skill at another Git source, in place: at the watched upstream
- *  `watchId` when given, else at `gitUrl`; with `locationGiven`, at
- *  `subpath` and `branch` as given rather than the watch's own. Without
+/** Where to point a skill: the watched upstream `watchId` when given, else
+ *  `gitUrl` with `subpath` and `branch` as given. With a watch, each of
+ *  `subpath` and `branch` the owner edited (`subpathGiven`, `branchGiven`)
+ *  replaces the watch's own, and `locationConfirmed` says the owner
+ *  confirmed the watch's own as shown. */
+export interface RepointTarget {
+  gitUrl: string;
+  watchId: string | null;
+  subpath: string | null;
+  branch: string | null;
+  subpathGiven: boolean;
+  branchGiven: boolean;
+  locationConfirmed: boolean;
+}
+
+/** Point a skill at another Git source, in place, at `target`. Without
  *  `replaceLibraryCopy` it refuses when the new source's files differ from
  *  the library copy. */
-export const setSkillGitSource = (
-  skillId: string,
-  gitUrl: string,
-  watchId: string | null,
-  subpath: string | null,
-  branch: string | null,
-  locationGiven: boolean,
-  replaceLibraryCopy: boolean
-) =>
-  invoke<RepointResult>("set_skill_git_source", {
-    skillId,
-    gitUrl,
-    watchId,
-    subpath,
-    branch,
-    locationGiven,
-    replaceLibraryCopy,
-  });
+export const setSkillGitSource = (skillId: string, target: RepointTarget, replaceLibraryCopy: boolean) =>
+  invoke<RepointResult>("set_skill_git_source", { skillId, ...target, replaceLibraryCopy });

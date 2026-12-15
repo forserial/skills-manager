@@ -261,12 +261,15 @@ interface RepointFields {
   /** The watched upstream the address shows, until it is edited: the
    *  backend points the skill at the address kept with the watch. */
   watchId: string | null;
-  /** The folder and branch are the owner's, edited or confirmed, rather
-   *  than the watch's own. */
-  locationGiven: boolean;
-  /** The watch's folder and branch may have lost part of their names: the
-   *  owner confirms them first. */
-  locationUnverified: boolean;
+  /** The owner edited the folder, or the branch: it replaces the watch's own. */
+  subpathEdited: boolean;
+  branchEdited: boolean;
+  /** The watch's folder, or branch, may have lost part of its name: the
+   *  owner confirms it, or replaces it, first. */
+  subpathUnverified: boolean;
+  branchUnverified: boolean;
+  /** The owner confirmed the watch's folder and branch as shown. */
+  locationConfirmed: boolean;
   error: string | null;
 }
 
@@ -280,8 +283,11 @@ function fieldsFor(skill: OwnerSkill | undefined): RepointFields {
     branch: suggestion?.branch ?? "",
     replace: false,
     watchId: suggestion?.watch_id ?? null,
-    locationGiven: false,
-    locationUnverified: suggestion?.location_unverified ?? false,
+    subpathEdited: false,
+    branchEdited: false,
+    subpathUnverified: suggestion?.subpath_unverified ?? false,
+    branchUnverified: suggestion?.branch_unverified ?? false,
+    locationConfirmed: false,
     error: null,
   };
 }
@@ -314,8 +320,10 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
   }
   const edit = (change: Partial<RepointFields>) => setFields({ ...fields, ...change });
   // Pointing at the watch as kept would use a folder or branch the owner
-  // never saw whole.
-  const awaitsConfirmation = fields.watchId !== null && fields.locationUnverified;
+  // never saw whole. Editing one of them says nothing about the other.
+  const awaitsConfirmation =
+    fields.watchId !== null &&
+    ((fields.subpathUnverified && !fields.subpathEdited) || (fields.branchUnverified && !fields.branchEdited));
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -324,13 +332,19 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
     const name = skills.find((skill) => skill.id === target.skillId)?.name ?? target.skillId;
     void run(async () => {
       try {
+        // Without a watch, everything is the owner's own.
+        const typed = target.watchId === null;
         const result = await setSkillGitSource(
           target.skillId,
-          target.url.trim(),
-          target.watchId,
-          given(target.subpath),
-          given(target.branch),
-          target.locationGiven,
+          {
+            gitUrl: target.url.trim(),
+            watchId: target.watchId,
+            subpath: given(target.subpath),
+            branch: given(target.branch),
+            subpathGiven: typed || target.subpathEdited,
+            branchGiven: typed || target.branchEdited,
+            locationConfirmed: target.locationConfirmed,
+          },
           target.replace
         );
         toast.success(t("health.repoint.done", { name: result.name, url: result.clone_url }));
@@ -367,7 +381,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
         {t("health.repoint.url")}
         <input
           value={fields.url}
-          onChange={(event) => edit({ url: event.target.value, watchId: null, locationGiven: true })}
+          onChange={(event) => edit({ url: event.target.value, watchId: null })}
           disabled={locked}
           required
           className={cn(INPUT_CLASS, "mt-1 font-mono")}
@@ -378,7 +392,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
           {t("health.repoint.subpath")}
           <input
             value={fields.subpath}
-            onChange={(event) => edit({ subpath: event.target.value, locationGiven: true })}
+            onChange={(event) => edit({ subpath: event.target.value, subpathEdited: true })}
             disabled={locked}
             className={cn(INPUT_CLASS, "mt-1 font-mono")}
           />
@@ -387,7 +401,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
           {t("health.repoint.branch")}
           <input
             value={fields.branch}
-            onChange={(event) => edit({ branch: event.target.value, locationGiven: true })}
+            onChange={(event) => edit({ branch: event.target.value, branchEdited: true })}
             disabled={locked}
             className={cn(INPUT_CLASS, "mt-1 font-mono")}
           />
@@ -397,8 +411,8 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
         <label className="flex items-start gap-2 text-[12px] text-secondary">
           <input
             type="checkbox"
-            checked={fields.locationGiven}
-            onChange={(event) => edit({ locationGiven: event.target.checked })}
+            checked={fields.locationConfirmed}
+            onChange={(event) => edit({ locationConfirmed: event.target.checked })}
             disabled={locked}
             className="mt-0.5"
           />
@@ -424,7 +438,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
         <button type="button" onClick={onClose} disabled={locked} className={BUTTON_CLASS}>{t("common.cancel")}</button>
         <button
           type="submit"
-          disabled={locked || fields.url.trim() === "" || (awaitsConfirmation && !fields.locationGiven)}
+          disabled={locked || fields.url.trim() === "" || (awaitsConfirmation && !fields.locationConfirmed)}
           className={BUTTON_CLASS}
         >
           {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
