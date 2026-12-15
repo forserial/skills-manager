@@ -500,3 +500,19 @@ fn a_folder_shown_as_none_under_a_new_address_is_confirmed_first() {
         assert_eq!(repoint_target("gone", confirmed).unwrap().subpath, None);
     }
 }
+
+// ── a named suggestion is checked even when the location is confirmed (sm-2eo.7 R8) ──
+
+#[test]
+fn a_confirmed_location_never_waives_checking_the_suggestion_named() {
+    let lib = library();
+    gone_with_a_whole_and_a_cut_watch(&lib.store);
+    let confirmed = RepointRequest {
+        location_confirmed: true,
+        ..typed_over(Some("no-such-watch"))
+    };
+
+    let err = repoint_target("gone", confirmed)
+        .expect_err("a suggestion the skill does not watch was taken as named");
+    assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput, "{}", err.message);
+}

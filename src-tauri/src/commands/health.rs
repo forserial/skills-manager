@@ -141,18 +141,24 @@ fn given(value: Option<&str>) -> Option<&str> {
 /// a suggestion leaves its folder and branch as unsure as they were. Whose
 /// they are is the suggestion's the form was filled from, when it says
 /// (`origin_watch_id`); else any watch of the skill that shows the same, an
-/// empty one included, unless one that shows it whole does too.
+/// empty one included, unless one that shows it whole does too. A
+/// suggestion named that the skill does not watch is refused, confirmed or
+/// not.
 fn refuse_a_location_unconfirmed(
     skill_id: &str,
     watches: &[WatchedUpstream],
     request: RepointRequest,
 ) -> Result<(), AppError> {
+    let origin = match request.origin_watch_id {
+        Some(origin_id) => Some(origin_of(skill_id, watches, origin_id)?),
+        None => None,
+    };
     if request.location_confirmed {
         return Ok(());
     }
-    let (subpath_unsure, branch_unsure) = match request.origin_watch_id {
+    let (subpath_unsure, branch_unsure) = match origin {
         Some(origin) => {
-            let location = health_report::watch_location(watch_of(skill_id, watches, origin)?);
+            let location = health_report::watch_location(origin);
             (location.subpath_unverified, location.branch_unverified)
         }
         None => {
@@ -201,6 +207,21 @@ fn watch_of<'a>(
     watches.iter().find(|watch| watch.id == watch_id).ok_or_else(|| {
         AppError::not_found(format!(
             "Skill {skill_id} watches no upstream {watch_id}; reload the Health page"
+        ))
+    })
+}
+
+/// The suggestion `origin_id` the form was filled from, among `skill_id`'s
+/// `watches`.
+fn origin_of<'a>(
+    skill_id: &str,
+    watches: &'a [WatchedUpstream],
+    origin_id: &str,
+) -> Result<&'a WatchedUpstream, AppError> {
+    watch_of(skill_id, watches, origin_id).map_err(|_| {
+        AppError::invalid_input(format!(
+            "The suggestion the form was filled from, {origin_id}, is not one skill \
+             {skill_id} watches; reload the Health page"
         ))
     })
 }

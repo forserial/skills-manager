@@ -921,6 +921,7 @@ out.
   and neither does typing another address over the suggestion's. The app
   asks about the suggestion the form was filled from, a folder shown empty
   included, and never about another watch that happens to show the same.
+  A suggestion the skill no longer watches is refused, confirmed or not.
   The plain output names the folder and the branch it asks about. A fork of
   a skill whose recorded folder or branch has a `?` or `#` watches it the
   same way. `keep_local` is `skills set-source <skill> --local`. `pin` is `skills pin <skill>`. `open_backup` is
