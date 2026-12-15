@@ -294,14 +294,20 @@ fn finish<T>(
 /// Record the end of a libgit2 contact with a skill source in the library's
 /// settings, beside the backup remote's, so every remote contact can be
 /// reviewed. They are capped apart and never count as the backup's own.
+///
+/// Both records keep the time the contact ended, taken once: a wait for the
+/// first never dates the second after a later contact (sm-2eo.7).
 pub(crate) fn note_source_contact(url: &str, observer: &CredentialObserver, succeeded: bool) {
+    let ended_at = Utc::now();
+    let source = observer.source();
     if succeeded {
-        super::remote_contacts::note_source_success(url, Some(observer.source())); // sm-2eo.7
+        // sm-2eo.7
+        super::remote_contacts::note_source_success_at(url, Some(source), ended_at);
     }
     let Some(dir) = source_contacts_library() else {
         return;
     };
-    if let Err(error) = persist(&dir, url, Scope::Source, observer.source(), succeeded) {
+    if let Err(error) = persist_at(&dir, url, Scope::Source, source, succeeded, ended_at) {
         log::warn!(
             "Could not record which credential reached a skill source: {}",
             backup_health::sanitize(&format!("{error:#}"))
@@ -1261,6 +1267,8 @@ impl Trace {
     }
 }
 
+/// [`persist_at`] for a contact that ends now.
+#[cfg(test)]
 fn persist(
     dir: &Path,
     url: &str,

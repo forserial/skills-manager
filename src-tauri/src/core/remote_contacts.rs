@@ -77,6 +77,16 @@ struct ContactsFile {
 /// credential source seen answering it if the read could tell. Each read
 /// notes itself once, where it ends.
 pub(crate) fn note_source_success(url: &str, credential_source: Option<CredentialSource>) {
+    note_source_success_at(url, credential_source, Utc::now());
+}
+
+/// [`note_source_success`] for a read that ended `at`, the time its other
+/// records keep too: a wait for the record never makes it later.
+pub(crate) fn note_source_success_at(
+    url: &str,
+    credential_source: Option<CredentialSource>,
+    at: DateTime<Utc>,
+) {
     if !may_record_sources() {
         return;
     }
@@ -85,7 +95,7 @@ pub(crate) fn note_source_success(url: &str, credential_source: Option<Credentia
         ContactScope::Source,
         url,
         credential_source,
-        Utc::now(),
+        at,
     );
 }
 

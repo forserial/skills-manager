@@ -907,24 +907,29 @@ fn source_remotes(
                 .find(|contact| contact.scope == ContactScope::Source && contact.key == key)
                 .cloned();
             let entry = reachability.iter().find(|entry| entry.key == key);
-            // The rounds note the same reads, after each has noted itself and
-            // without what answered it: their time counts only where no
-            // contact was kept, as one kept before contacts were.
-            let contact = latest_contact(vec![
-                kept_contact(recorded),
-                credential_record(backup_identity::last_success(
-                    skills_dir,
-                    ContactScope::Source,
-                    &clone_url,
-                )),
-            ])
-            .or_else(|| {
-                let at = rfc3339_from_millis(entry?.last_success_at?)?;
-                Some(Contact {
-                    at,
-                    credential_source: None,
-                })
-            });
+            let credential = credential_record(backup_identity::last_success(
+                skills_dir,
+                ContactScope::Source,
+                &clone_url,
+            ));
+            // The rounds note the same reads a kept contact records, after
+            // it and without what answered it, so their time counts only for
+            // a source with no contact kept, as before contacts were. Then it
+            // is a contact of its own, weighed against the credential
+            // records' (which wins a tie).
+            let contact = match kept_contact(recorded) {
+                Some(kept) => latest_contact(vec![Some(kept), credential]),
+                None => {
+                    let reached = entry
+                        .and_then(|entry| entry.last_success_at)
+                        .and_then(rfc3339_from_millis)
+                        .map(|at| Contact {
+                            at,
+                            credential_source: None,
+                        });
+                    latest_contact(vec![reached, credential])
+                }
+            };
             RemoteHealth {
                 scope: ContactScope::Source,
                 role: RemoteRole::Fetch,

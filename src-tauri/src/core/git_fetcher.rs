@@ -1224,7 +1224,6 @@ fn read_remote_revision(
     proxy_url: Option<&str>,
 ) -> Result<String> {
     if let Ok(revision) = resolve_remote_revision_with_git(url, branch, proxy_url) {
-        super::remote_contacts::note_source_success(url, None); // sm-2eo.7
         auto_round_state::note_remote_reachable(url);
         return Ok(revision);
     }
@@ -1921,6 +1920,8 @@ fn resolve_remote_revision_with_git(
     if !output.status.success() {
         anyhow::bail!("git ls-remote exited with {}", output.status);
     }
+    // The remote answered, whether or not it has the ref asked for.
+    super::remote_contacts::note_source_success(url, None); // sm-2eo.7
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     select_remote_revision(&stdout, &candidates)

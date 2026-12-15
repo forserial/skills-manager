@@ -248,3 +248,128 @@ fn a_source_installed_while_a_writer_waits_keeps_its_last_contact() {
     );
     assert_eq!(remote_contacts::successful_contacts(&base).len(), 256);
 }
+
+/// The report's row for the source at `url`.
+fn source_row(json: &Value, url: &str) -> Value {
+    json["remotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|remote| remote["scope"] == "source" && remote["url"] == url)
+        .cloned()
+        .unwrap_or_else(|| panic!("no row for {url} in {json}"))
+}
+
+/// A libgit2 read whose note waits for the contact record keeps the time it
+/// ended in both its records: a system git read that ended after it, while
+/// it waited, is the source's last contact, with no credential seen.
+#[test]
+fn a_libgit2_read_that_waits_to_be_noted_never_overtakes_a_later_read() {
+    use crate::core::backup_identity::{self, CredentialObserver};
+    use fs2::FileExt;
+
+    let lib = library();
+    let store = &lib.store;
+    let upstream = lib.tmp.path().join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    commit(&upstream, "SKILL.md", "---\nname: a\n---\nv1\n");
+    let url = file_url(&upstream);
+    add(store, git_skill("a", &url));
+    let base = central_repo::base_dir();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(base.join("fork-remote-contacts.lock"))
+        .unwrap();
+    held.lock_exclusive().unwrap();
+
+    let libgit2_url = url.clone();
+    let libgit2_read = std::thread::spawn(move || {
+        let observer = CredentialObserver::default();
+        observer.offered(CredentialSource::StoredToken);
+        backup_identity::note_source_contact(&libgit2_url, &observer, true);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let system_url = url.clone();
+    let system_read = std::thread::spawn(move || {
+        git_fetcher::resolve_remote_revision(&system_url, None, None).unwrap();
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    FileExt::unlock(&held).unwrap();
+    libgit2_read.join().unwrap();
+    system_read.join().unwrap();
+
+    let last = remote_contacts::last_success(&base, ContactScope::Source, &url).unwrap();
+    assert_eq!(last.credential_source, None);
+    let (_, json, _) = health(store, false);
+    let row = source_row(&json, &url.trim_end_matches(".git").to_string());
+    assert_eq!(row["last_successful_contact"], last.at, "{row}");
+    assert_eq!(row["credential_source"], Value::Null, "{row}");
+}
+
+/// A ref listing system git made is a contact even when the branch asked
+/// for is not among the refs: the skill fails over the branch, and the
+/// remote's last contact moves on.
+#[test]
+fn a_ref_listing_without_the_branch_asked_for_is_still_a_contact() {
+    run_probe("contacts::ref_listing_without_the_branch_probe");
+}
+
+#[test]
+#[ignore = "run by a_ref_listing_without_the_branch_asked_for_is_still_a_contact in a child process"]
+fn ref_listing_without_the_branch_probe() {
+    let Some(root) = std::env::var_os(PROBE_ENV).map(PathBuf::from) else {
+        return;
+    };
+    let _lib = library();
+    let up = root.join("up");
+    fs::create_dir_all(&up).unwrap();
+    git(&up, &["init", "-q", "-b", "main"]);
+    commit(&up, "SKILL.md", "---\nname: a\n---\nv1\n");
+    let url = format!("{FAKE_HOST}up");
+
+    let read = git_fetcher::resolve_remote_revision(&url, Some("no-such-branch"), None);
+
+    assert!(read.is_err(), "{read:?}");
+    let base = central_repo::base_dir();
+    assert!(
+        remote_contacts::last_success(&base, ContactScope::Source, &url).is_some(),
+        "the listing that answered left no contact"
+    );
+}
+
+/// A library from before contacts were kept weighs the rounds' later
+/// recovery against an older contact the credential records kept, and shows
+/// the later one, with no credential seen.
+#[test]
+fn a_later_recovery_the_rounds_kept_outweighs_an_older_credential_record() {
+    let lib = library();
+    let store = &lib.store;
+    add(store, git_skill("a", TEAM_URL));
+    let kept = json!([{
+        "remote": "https://git.test/team/skills.git",
+        "credential_source": "stored_token",
+        "at": "2025-01-01T00:00:00+00:00",
+        "succeeded": true,
+        "endpoint": backup_health::endpoint_key(TEAM_URL),
+        "scope": "source"
+    }]);
+    store
+        .set_setting("backup_remote_contacts", &kept.to_string())
+        .unwrap();
+    auto_round_state::note_remote_failure(TEAM_URL, "Could not resolve host: git.test");
+    auto_round_state::note_remote_reachable(TEAM_URL);
+
+    let (_, json, _) = health(store, false);
+
+    let row = source_row(&json, "https://git.test/team/skills");
+    let shown = row["last_successful_contact"].as_str().unwrap();
+    let kept_at = DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").unwrap();
+    assert!(
+        DateTime::parse_from_rfc3339(shown).unwrap() > kept_at,
+        "{row}"
+    );
+    assert_eq!(row["credential_source"], Value::Null, "{row}");
+}
