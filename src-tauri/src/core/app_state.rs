@@ -322,22 +322,36 @@ impl StartupTimings {
 /// The old `~/.agent-skills` library moved in whichever opened it first, the
 /// app or an ordinary CLI command, so whichever opens the store points what
 /// still names it at the library: the paths its database recorded and the
-/// links deployed from it, as after a move. Never fatal; the marker stays
-/// until nothing failed and all of the old library is in.
+/// links deployed from it, each once what it names has moved in. Never
+/// fatal; the marker stays until nothing failed and all of the old library
+/// is in.
 fn repoint_after_legacy_adoption(store: &SkillStore) {
     let Some((from, to)) = central_repo::take_legacy_repoint_from() else {
         return;
     };
-    let repointed = repoint_after_move(store, &from, &to).and_then(|failures| match failures {
-        0 => central_repo::clear_legacy_repoint_from(),
-        _ => Ok(()),
-    });
+    let repointed =
+        repoint_paths(store, &from, &to, Rebase::WhatMoved).and_then(|failures| match failures {
+            0 => central_repo::clear_legacy_repoint_from(),
+            _ => Ok(()),
+        });
     if let Err(err) = repointed {
         central_repo::record_startup_error(format!(
             "central repo: repointing what names the old library {} failed ({err:#})",
             from.display()
         ));
     }
+}
+
+/// Which paths under the old location a repoint rewrites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebase {
+    /// The whole library moved: every one.
+    Everything,
+    /// Some of the old library moved in: only those whose folder is no
+    /// longer there and is here now. One that stayed behind (another skill
+    /// already where it would go) waits, and counts as a failure until it
+    /// moves in.
+    WhatMoved,
 }
 
 /// After the library moved, point what still names the old location at the new
@@ -352,31 +366,17 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
 /// read by the agents of all of them. Returns how many links could not be
 /// inspected or repointed.
 fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usize> {
-    let rebase = |path: &str| -> Option<String> {
-        let rel = Path::new(path).strip_prefix(from).ok()?;
-        Some(to.join(rel).to_string_lossy().to_string())
-    };
-    for mut skill in store.get_all_skills()? {
-        let mut changed = false;
-        if let Some(path) = rebase(&skill.central_path) {
-            skill.central_path = path;
-            changed = true;
-        }
-        for field in [&mut skill.source_ref, &mut skill.source_ref_resolved] {
-            if let Some(path) = field.as_deref().and_then(|p| rebase(p)) {
-                *field = Some(path);
-                changed = true;
-            }
-        }
-        if changed {
-            store.upsert_skill(&skill)?;
-        }
-    }
+    repoint_paths(store, from, to, Rebase::Everything)
+}
+
+/// [`repoint_after_move`], rewriting what `rebase` says. Rows that could not
+/// be read, and paths still waiting to move in, count as failures too.
+fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase) -> Result<usize> {
+    let mut failures = rebase_recorded_paths(store, from, to, rebase)?;
 
     // A link that became a copy last time, whose rows could not be updated,
     // is a copy now and not a link to repoint: its rows are brought to what is
     // there, or the marker stays so the next launch tries again.
-    let mut failures = 0;
     if let Err(err) = scenario_service::reconcile_stored_copies(store) {
         failures += 1;
         central_repo::record_startup_error(format!("central repo: {err}"));
@@ -485,14 +485,24 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
         };
         let moved = pointee.and_then(|pointee| {
             let Ok(rel) = pointee.strip_prefix(from) else {
-                return Ok(None);
+                return Ok(LinkMove::Elsewhere);
             };
+            if rebase == Rebase::WhatMoved && central_repo::is_taken(&pointee) {
+                return Ok(LinkMove::Waiting);
+            }
             let moved = to.join(rel);
-            Ok(moved.try_exists()?.then_some(moved))
+            Ok(match moved.try_exists()? {
+                true => LinkMove::To(moved),
+                false => LinkMove::Elsewhere,
+            })
         });
         let moved = match moved {
-            Ok(Some(moved)) => moved,
-            Ok(None) => continue,
+            Ok(LinkMove::To(moved)) => moved,
+            Ok(LinkMove::Elsewhere) => continue,
+            Ok(LinkMove::Waiting) => {
+                failures += 1;
+                continue;
+            }
             Err(err) => {
                 failures += 1;
                 central_repo::record_startup_error(format!(
@@ -529,6 +539,64 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
         }
     }
     Ok(failures)
+}
+
+/// Where a deployed link that resolves under the old location goes.
+enum LinkMove {
+    /// Somewhere else, or nothing is where it would go: left as it is.
+    Elsewhere,
+    /// Still in the old library: see [`Rebase::WhatMoved`].
+    Waiting,
+    To(PathBuf),
+}
+
+/// Point the paths the database records under `from` at `to`, as `rebase`
+/// says, and count what is left to do: a row that cannot be read (its paths
+/// are rewritten once it can be), and each path waiting to move in.
+fn rebase_recorded_paths(
+    store: &SkillStore,
+    from: &Path,
+    to: &Path,
+    rebase: Rebase,
+) -> Result<usize> {
+    let (skills, mut unfinished) = match store.get_all_skills_strict() {
+        Ok(skills) => (skills, 0),
+        Err(err) => {
+            central_repo::record_startup_error(format!(
+                "central repo: a skill row cannot be read ({err:#}); paths in it that name {} \
+                 are rewritten once it can be",
+                from.display()
+            ));
+            (store.get_all_skills()?, 1)
+        }
+    };
+    for mut skill in skills {
+        let mut changed = false;
+        let paths = std::iter::once(&mut skill.central_path)
+            .chain(skill.source_ref.iter_mut())
+            .chain(skill.source_ref_resolved.iter_mut());
+        for path in paths {
+            let Ok(rel) = Path::new(path.as_str()).strip_prefix(from) else {
+                continue;
+            };
+            let moved = to.join(rel);
+            if rebase == Rebase::WhatMoved {
+                if central_repo::is_taken(Path::new(path.as_str())) {
+                    unfinished += 1;
+                    continue;
+                }
+                if !central_repo::is_taken(&moved) {
+                    continue;
+                }
+            }
+            *path = moved.to_string_lossy().to_string();
+            changed = true;
+        }
+        if changed {
+            store.upsert_skill(&skill)?;
+        }
+    }
+    Ok(unfinished)
 }
 
 /// Journal a repointed link that became a copy at `link`, for the rows naming

@@ -270,7 +270,9 @@ fn anything_already_in_the_library_keeps_both_and_the_adoption_unfinished() {
             .as_deref(),
         Some("kept")
     );
-    assert!(home.library_skill().is_file(), "the rest stayed behind");
+    // The old skills stay with the database that records them.
+    assert!(home.legacy_skill().is_file());
+    assert!(!home.library_skill().exists());
     assert!(library.join(".legacy-adoption-pending").exists());
 }
 
@@ -301,4 +303,235 @@ fn a_resumed_adoption_never_merges_through_a_link_in_the_library() {
     );
     assert!(home.legacy_skill().is_file());
     assert!(library.join(".legacy-adoption-pending").exists());
+}
+
+// ── the old database moves as one, and its skills stay with it (sm-2eo.7 R5) ──
+
+/// The old library's database files, by name, beside `dir`.
+fn database_file(dir: &Path, suffix: &str) -> PathBuf {
+    dir.join(format!("{}{suffix}", central_repo::DB_FILE_NAME))
+}
+
+/// The old library's database with `legacy_setting` committed in its WAL,
+/// not yet in the database file: what SQLite leaves while a program has it
+/// open. Returns copies of the database file and of the WAL, taken while
+/// the commit was only in the WAL, and leaves no database in the old
+/// library.
+fn database_with_a_commit_in_its_wal(home: &LegacyHome) -> (Vec<u8>, Vec<u8>) {
+    let old = old_library(home);
+    let db = database_file(&old, "");
+    drop(SkillStore::new(&db).unwrap());
+    // A second connection kept reading: the store's own closing is not the
+    // last, so it neither checkpoints nor removes the WAL.
+    let holder = rusqlite::Connection::open(&db).unwrap();
+    holder
+        .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .unwrap();
+    let store = SkillStore::new(&db).unwrap();
+    store.set_setting("legacy_setting", "kept").unwrap();
+    drop(store);
+    let copies = (
+        fs::read(&db).unwrap(),
+        fs::read(database_file(&old, "-wal")).unwrap(),
+    );
+    assert!(!copies.1.is_empty(), "the commit is not in a WAL");
+    drop(holder);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(database_file(&old, suffix));
+    }
+    copies
+}
+
+/// The adoption's record, as a start that moved the database files up to
+/// some point wrote it before stopping.
+fn adoption_stopped_in_the_database_handoff(home: &LegacyHome) {
+    let library = home.tmp.path().join("library");
+    let old = old_library(home);
+    fs::write(
+        library.join(".legacy-adoption-pending"),
+        serde_json::to_string(&json!({
+            "legacy_root": old.display().to_string(),
+            "db_handoff_started": true,
+            "db_handoff_complete": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        library.join(".legacy-repoint-from"),
+        old.display().to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_adoption_stopped_between_the_database_files_finishes_before_the_database_opens() {
+    let home = legacy_home();
+    let (db, wal) = database_with_a_commit_in_its_wal(&home);
+    let library = home.tmp.path().join("library");
+    let old = old_library(&home);
+    // Stopped after the database file moved, before its WAL did.
+    fs::create_dir_all(&library).unwrap();
+    fs::write(database_file(&library, ""), db).unwrap();
+    fs::write(database_file(&old, "-wal"), wal).unwrap();
+    adoption_stopped_in_the_database_handoff(&home);
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept"),
+        "the database opened without the commit in its WAL"
+    );
+    assert!(!database_file(&old, "-wal").exists());
+    assert!(home.library_skill().is_file());
+    assert!(!library.join(".legacy-adoption-pending").exists());
+}
+
+/// A WAL that cannot be moved yet refuses the opening, and nothing opens
+/// the database that moved before it: the next start moves the WAL and
+/// opens them together.
+#[cfg(windows)]
+#[test]
+fn a_wal_held_open_refuses_the_opening_until_it_moves_too() {
+    let home = legacy_home();
+    let (db, wal) = database_with_a_commit_in_its_wal(&home);
+    let library = home.tmp.path().join("library");
+    let old = old_library(&home);
+    fs::write(database_file(&old, ""), db).unwrap();
+    fs::write(database_file(&old, "-wal"), wal).unwrap();
+    let refused = refuse_moving(&database_file(&old, "-wal"));
+
+    assert!(app_state::initialize_cli_store().is_err());
+    assert!(
+        !database_file(&library, "-wal").exists(),
+        "the database was opened without its WAL"
+    );
+    drop(refused);
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+    assert!(!database_file(&old, "-wal").exists());
+    assert!(!database_file(&old, "").exists());
+}
+
+#[test]
+fn the_old_skills_stay_with_their_database_when_the_library_has_one() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    SkillStore::new(&database_file(&library, ""))
+        .unwrap()
+        .set_setting("library_setting", "kept")
+        .unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("library_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+    assert!(
+        home.legacy_skill().is_file(),
+        "the old skill left the database that records it"
+    );
+    assert!(!home.library_skill().exists());
+    let old_db = SkillStore::new(&database_file(&old_library(&home), "")).unwrap();
+    let foo = PathBuf::from(stored(&old_db, "foo").central_path);
+    assert!(
+        foo.join("SKILL.md").is_file(),
+        "the old record lost its skill"
+    );
+    assert!(library.join(".legacy-adoption-pending").exists());
+}
+
+#[test]
+fn an_old_skill_left_behind_is_never_pointed_at_another_skill_in_its_place() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    write(
+        &library,
+        "skills/foo/SKILL.md",
+        "---\nname: other-owner\n---\n",
+    );
+    fs::write(library.join(".legacy-adoption-pending"), b"").unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    let foo = PathBuf::from(stored(&store, "foo").central_path);
+    let skill_md = fs::read_to_string(foo.join("SKILL.md")).unwrap();
+    assert!(skill_md.contains("name: foo"), "{foo:?}: {skill_md}");
+    assert!(home.legacy_skill().is_file());
+    assert!(library.join(".legacy-repoint-from").exists());
+}
+
+#[test]
+fn an_old_library_that_is_a_link_is_left_alone() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let elsewhere = home.tmp.path().join("elsewhere");
+    fs::rename(&old, &elsewhere).unwrap();
+    link_folder(&elsewhere, &old);
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert!(elsewhere.join("skills/foo/SKILL.md").is_file());
+    assert!(database_file(&elsewhere, "").is_file());
+    assert!(!home.library_skill().exists());
+    assert_eq!(store.get_setting("legacy_setting").unwrap(), None);
+}
+
+#[test]
+fn a_legacy_row_that_cannot_be_read_keeps_the_repoint_until_it_can() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let unreadable = |db: &Path, description: &str| {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute(
+                &format!("UPDATE skills SET description = {description} WHERE id = 'foo'"),
+                [],
+            )
+            .unwrap();
+    };
+    unreadable(&database_file(&old_library(&home), ""), "X'00'");
+    let library = home.tmp.path().join("library");
+
+    drop(app_state::initialize_cli_store().unwrap());
+    assert!(
+        library.join(".legacy-repoint-from").exists(),
+        "a row that could not be read was taken as repointed"
+    );
+    unreadable(&database_file(&library, ""), "NULL");
+    let store = app_state::initialize_cli_store().unwrap();
+
+    let foo = PathBuf::from(stored(&store, "foo").central_path);
+    assert_eq!(foo, home.tmp.path().join("library/skills/foo"));
+    assert!(!library.join(".legacy-repoint-from").exists());
+}
+
+#[test]
+fn a_skill_folder_named_like_the_database_is_taken_in() {
+    let home = legacy_home();
+    let named = format!("skills/{}/SKILL.md", central_repo::DB_FILE_NAME);
+    write(
+        &old_library(&home),
+        &named,
+        "---\nname: database-named\n---\n",
+    );
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(library.join("skills")).unwrap();
+    fs::write(library.join(".legacy-adoption-pending"), b"").unwrap();
+
+    open_the_app();
+
+    assert!(library.join(&named).is_file(), "the skill was passed over");
+    assert!(!old_library(&home).join(&named).exists());
+    assert!(!library.join(".legacy-adoption-pending").exists());
 }
