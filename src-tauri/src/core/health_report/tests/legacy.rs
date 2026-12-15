@@ -2256,6 +2256,9 @@ fn review10_source_side_intent_checks_the_wal_it_resumes() {
 /// Windows only: elsewhere, a key that cannot move is a folder that cannot
 /// be written, and the WAL beside it cannot move either. See
 /// [`review11_portable_settled_wal_stays_identified_until_the_database_opens`].
+/// The record keeps what the WAL and key held, as a plan of that version
+/// did: a WAL a listing record kept nothing of no longer moves at all
+/// (sm-2eo.7 R12-01).
 #[cfg(windows)]
 #[test]
 fn review10_settled_wal_stays_identified_until_the_database_opens() {
@@ -2264,8 +2267,14 @@ fn review10_settled_wal_stays_identified_until_the_database_opens() {
     let old = old_library(&home);
     let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
     let key = old.join(".secret.key");
+    let digest = |path: &Path| central_repo::entry_digest(path).unwrap();
+    let digests = json!({
+        wal.as_str(): digest(&old.join(&wal)),
+        central_repo::SECRET_KEY_FILE_NAME: digest(&key),
+    });
     let held = refuse_moving(&key);
-    handoff_stopped_after_the_database_file(&home, json!({"receipt_version": 2}));
+    let record = json!({"receipt_version": 2, "expected_db_digests": digests});
+    handoff_stopped_after_the_database_file(&home, record);
     assert!(app_state::initialize_cli_store().is_err());
     let pending = library.join(".legacy-adoption-pending");
     let receipt: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
@@ -2676,6 +2685,7 @@ fn review10_a_replaced_source_does_not_inherit_an_interrupted_folders_identity()
 /// (AGY R10-1): the next reindex keeps the source the owner chose.
 #[test]
 fn review10_agy_a_repoint_while_the_reindex_is_put_off_survives_it() {
+    let _parent_home = legacy_home();
     run_probe("legacy::repoint_while_the_reindex_is_put_off_probe");
 }
 
@@ -3177,4 +3187,477 @@ fn review11_agy_a_tool_toggle_while_the_reindex_is_put_off_survives_it() {
     let tools = lib.store.get_scenario_skill_tool_toggles(&preset.id, "known").unwrap();
     let cursor = tools.iter().find(|tool| tool.tool == "cursor").map(|tool| tool.enabled);
     assert_eq!(cursor, Some(false), "tools={tools:?}");
+}
+
+// ── Round 12 reviewer assertions (sm-2eo.7 R12) ──
+
+#[test]
+fn review12_v2_pending_wal_requires_family_evidence() {
+    let home = legacy_home();
+    let _library = database_split_from_its_wal(&home);
+    handoff_stopped_after_the_database_file(&home, json!({"receipt_version": 2}));
+    let pending = database_file(&old_library(&home), "-wal");
+    fs::rename(&pending, home.tmp.path().join("original.wal")).unwrap();
+    fs::write(&pending, review10_other_wal(&home)).unwrap();
+
+    if let Ok(store) = app_state::initialize_cli_store() {
+        panic!("opened owner={:?}, other={:?}",
+            store.get_setting("legacy_setting"), store.get_setting("second_store"));
+    }
+}
+
+#[test]
+fn review12_key_and_an_ordinary_file_do_not_account_for_the_wal() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let db = database_file(&old, "");
+    let store = SkillStore::new(&db).unwrap();
+    store.set_setting("proxy_url", "http://proxy.invalid").unwrap();
+    drop(store);
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).unwrap();
+    let writer = SkillStore::new(&db).unwrap();
+    writer.set_setting("legacy_setting", "latest-in-wal").unwrap();
+    let main = fs::read(&db).unwrap();
+    let wal = fs::read(database_file(&old, "-wal")).unwrap();
+    drop(writer);
+    drop(reader);
+
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(database_file(&library, ""), main).unwrap();
+    let saved = home.tmp.path().join("original");
+    fs::rename(&old, &saved).unwrap();
+    fs::write(database_file(&saved, "-wal"), wal).unwrap();
+    fs::create_dir_all(&old).unwrap();
+    fs::copy(saved.join(".secret.key"), old.join(".secret.key")).unwrap();
+    write(&old, "notes.txt", "restoring this folder");
+    adoption_begun_by_an_older_version(&library);
+
+    if let Ok(store) = app_state::initialize_cli_store() {
+        let actual = store.get_setting("legacy_setting").unwrap();
+        assert_eq!(actual.as_deref(), Some("latest-in-wal"),
+            "opened an older revision while the committed WAL remained in the saved library");
+    }
+}
+
+#[test]
+fn review12_v3_unbound_members_refuse_without_consuming_the_family() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let old = old_library(&home);
+    let main_path = database_file(&library, "");
+    let wal_path = database_file(&old, "-wal");
+    let main = fs::read(&main_path).unwrap();
+    let wal = fs::read(&wal_path).unwrap();
+    let key = fs::read(old.join(".secret.key")).unwrap();
+    handoff_stopped_after_the_database_file(&home, json!({
+        "receipt_version": 3,
+        "expected_db_digests": {
+            central_repo::DB_FILE_NAME: central_repo::entry_digest(&main_path).unwrap()
+        }
+    }));
+
+    for _ in 0..2 {
+        let failure = app_state::initialize_cli_store().err().expect("unverified WAL was opened");
+        let message = format!("{failure:#}");
+        assert!(message.contains("kept nothing"), "{message}");
+        assert_eq!(fs::read(&main_path).unwrap(), main);
+        assert_eq!(fs::read(&wal_path).unwrap(), wal);
+        assert_eq!(fs::read(old.join(".secret.key")).unwrap(), key);
+        assert!(library.join(".legacy-adoption-pending").is_file());
+    }
+}
+
+#[test]
+fn review12_fork_only_before_inventory_delivery_keeps_the_adopted_row() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let _incoming = incoming_sync_record(&home);
+    let metadata = library.join("skills/.skills-manager");
+    let saved = home.tmp.path().join("incoming");
+    fs::rename(&metadata, &saved).unwrap();
+    write(&metadata, "fork-example.json", "{}");
+    adoption_begun_by_an_older_version(&library);
+    drop(app_state::initialize_cli_store().unwrap());
+    for name in ["schema.json", "skills", "scenarios"] {
+        let to = metadata.join(name);
+        let from = saved.join(name);
+        if !to.exists() {
+            fs::rename(&from, &to).unwrap();
+        } else if from.is_dir() {
+            for entry in fs::read_dir(&from).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        } else {
+            fs::copy(&from, &to).unwrap();
+        }
+    }
+    let store = app_state::initialize_cli_store().unwrap();
+    assert!(store.get_skill_by_id("foo").unwrap().is_some(),
+        "the adopted skill directory remains but its row is gone");
+}
+
+#[test]
+fn review12_keep_local_with_record_in_transit_on_regular_restart() {
+    let lib = review10_deferred_library();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    assert!(!crate::core::reindex_guard::is_reindex_deferred());
+    let record = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    let away = lib.tmp.path().join("incoming.json");
+    fs::rename(&record, &away).unwrap();
+    crate::core::source_state::note_keeping_local("known").unwrap();
+    lib.store.update_skill_after_reinstall(
+        "known", "known", None, "local", None, None, None, None, None, None, None, "local_only"
+    ).unwrap();
+
+    crate::core::source_state::recover_at_startup(&lib.store);
+    fs::rename(&away, &record).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    assert_eq!(stored(&lib.store, "known").source_type, "local",
+        "baseline present={}", baseline::load("known").unwrap().is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn review12_journal_write_failure_keeps_recovery_baseline() {
+    let lib = review10_deferred_library();
+    let record = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    fs::rename(&record, lib.tmp.path().join("in-transit.json")).unwrap();
+    crate::core::source_state::note_keeping_local("known").unwrap();
+    lib.store.update_skill_after_reinstall(
+        "known", "known", None, "local", None, None, None, None, None, None, None, "local_only"
+    ).unwrap();
+    assert!(baseline::load("known").unwrap().is_some());
+    let path = crate::core::sync_metadata::deferred_edits_path();
+    fs::write(&path, "{}").unwrap();
+    let held = refuse_moving(&path);
+
+    crate::core::source_state::recover_at_startup(&lib.store);
+    drop(held);
+    assert!(baseline::load("known").unwrap().is_some(),
+        "an unsuccessful journal replacement consumed the recovery baseline");
+}
+
+#[test]
+fn review12_reused_tag_name_survives_eager_write_and_replay() {
+    use crate::commands::skills::rename_tag_internal;
+    let lib = review10_deferred_library();
+    lib.store.set_tags_for_skill("known", &["a".into(), "z".into()]).unwrap();
+    let path = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["tags"] = json!(["a", "remote", "z"]);
+    fs::write(&path, record.to_string()).unwrap();
+
+    rename_tag_internal(&lib.store, "a", "b").unwrap();
+    rename_tag_internal(&lib.store, "z", "a").unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let tags = lib.store.get_tags_map().unwrap().remove("known").unwrap();
+    assert_eq!(tags, vec!["a", "b", "remote"]);
+}
+
+#[test]
+fn review12_previous_journal_survives_rewrite_and_replay() {
+    use crate::commands::presets::create_preset_internal;
+    let lib = review10_deferred_library();
+    let preset = create_preset_internal(&lib.store, "existing", None, None).unwrap();
+    lib.store.set_tags_for_skill("known", &["saved".into()]).unwrap();
+    lib.store.add_skill_to_scenario(&preset.id, "known").unwrap();
+    let path = crate::core::sync_metadata::deferred_edits_path();
+    let journal = json!({
+        "skill_tags": {"known": ["saved"]},
+        "preset_members": {preset.id.as_str(): [{
+            "schema_version":1, "scenario_id":preset.id, "skill_id":"known",
+            "sort_order":0, "tools":{"cursor":true}
+        }]}
+    });
+    fs::write(&path, journal.to_string()).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let tags = lib.store.get_tags_map().unwrap().remove("known").unwrap_or_default();
+    let members = lib.store.get_skill_ids_for_scenario(&preset.id).unwrap();
+    assert_eq!((tags, members), (vec!["saved".to_owned()], vec!["known".to_owned()]),
+        "journal present={}", path.exists());
+}
+
+#[test]
+fn review12_partial_settlement_protects_unread_presets_on_next_edit() {
+    use crate::commands::presets::{create_preset_internal, update_preset_internal};
+    let lib = review10_deferred_library();
+    let preset = create_preset_internal(&lib.store, "original", None, None).unwrap();
+    let scenarios = crate::core::sync_metadata::metadata_dir().join("scenarios");
+    let saved = lib.tmp.path().join("in-transit");
+    fs::rename(&scenarios, &saved).unwrap();
+    update_preset_internal(&lib.store, &preset.id, "first", None, None).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    assert!(crate::core::sync_metadata::deferred_edits_path().is_file());
+    fs::rename(&saved, &scenarios).unwrap();
+    let incoming = scenarios.join("from-another-device.json");
+    let new_preset = json!({
+        "schema_version":1, "scenario_id":"incoming", "name":"Shared",
+        "description":null, "icon":null, "sort_order":1
+    });
+    fs::write(&incoming, new_preset.to_string()).unwrap();
+
+    update_preset_internal(&lib.store, &preset.id, "second", None, None).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let kept = lib.store.get_all_scenarios().unwrap();
+    assert!(kept.iter().any(|p| p.id == "incoming"), "file present={}", incoming.exists());
+}
+
+#[test]
+fn review12_deleting_preset_preserves_other_presets_embedded_membership() {
+    use crate::commands::presets::{create_preset_internal, delete_preset_internal,
+        set_preset_skills_internal};
+    let lib = review10_deferred_library();
+    let removed = create_preset_internal(&lib.store, "removed", None, None).unwrap();
+    let kept = create_preset_internal(&lib.store, "kept", None, None).unwrap();
+    set_preset_skills_internal(&lib.store, &kept.id, &["known".into()], true).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let root = crate::core::sync_metadata::metadata_dir().join("scenario-skills");
+    let saved = root.join(&removed.id).join("alternate.json");
+    fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    fs::rename(root.join(&kept.id).join("known.json"), &saved).unwrap();
+    crate::core::reindex_guard::record_reindex_deferred("incoming preset metadata");
+
+    delete_preset_internal(&lib.store, &removed.id).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let members = lib.store.get_skill_ids_for_scenario(&kept.id).unwrap();
+    assert_eq!(members, vec!["known"], "file present={}", saved.exists());
+}
+
+#[test]
+fn review12_full_write_after_uppercase_alternate_keeps_reindexable_inventory() {
+    use crate::commands::presets::create_preset_internal;
+    let lib = review10_deferred_library();
+    let path = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    fs::rename(&path, path.with_file_name("incoming.JSON")).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    create_preset_internal(&lib.store, "second edit", None, None).unwrap();
+
+    let result = crate::core::sync_metadata::reindex_from_metadata(&lib.store);
+    assert!(result.is_ok(), "next reindex failed: {result:?}");
+}
+
+#[test]
+fn review12_remove_add_toggle_and_set_tag_keep_new_intent() {
+    use crate::commands::presets::{create_preset_internal, set_preset_skills_internal};
+    use crate::commands::skills::{rename_tag_internal, set_skill_tags_internal};
+    use crate::commands::sync::record_skill_tool_toggle;
+    let lib = review10_deferred_library();
+    let preset = create_preset_internal(&lib.store, "local", None, None).unwrap();
+    let set_member = |present| {
+        set_preset_skills_internal(&lib.store, &preset.id, &["known".into()], present).unwrap();
+    };
+    set_member(true);
+    record_skill_tool_toggle(&lib.store, &preset.id, "known", "cursor", false).unwrap();
+    set_member(false);
+    set_member(true);
+    record_skill_tool_toggle(&lib.store, &preset.id, "known", "cursor", true).unwrap();
+    set_skill_tags_internal(&lib.store, "known", &["before".into()]).unwrap();
+    rename_tag_internal(&lib.store, "before", "middle").unwrap();
+    set_skill_tags_internal(&lib.store, "known", &["after".into()]).unwrap();
+
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let tools = lib.store.get_scenario_skill_tool_toggles(&preset.id, "known").unwrap();
+    assert!(tools.iter().any(|t| t.tool == "cursor" && t.enabled));
+    let tags = lib.store.get_tags_map().unwrap().remove("known").unwrap();
+    assert_eq!(tags, vec!["after"]);
+}
+
+#[test]
+fn review12_toggling_one_member_preserves_another_members_file() {
+    use crate::commands::presets::{create_preset_internal, set_preset_skills_internal};
+    use crate::commands::sync::record_skill_tool_toggle;
+    let lib = review10_deferred_library();
+    add(&lib.store, git_skill("other", TEAM_URL));
+    let preset = create_preset_internal(&lib.store, "shared", None, None).unwrap();
+    set_preset_skills_internal(&lib.store, &preset.id, &["known".into()], true).unwrap();
+    let root = crate::core::sync_metadata::metadata_dir()
+        .join("scenario-skills")
+        .join(&preset.id);
+    let path = root.join("known.json");
+    let incoming = json!({"schema_version":1, "scenario_id":preset.id,
+        "skill_id":"other", "sort_order":2, "tools":{"cursor":true}});
+    fs::write(&path, incoming.to_string()).unwrap();
+
+    record_skill_tool_toggle(&lib.store, &preset.id, "known", "cursor", false).unwrap();
+    let on_disk: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let members = lib.store.get_skill_ids_for_scenario(&preset.id).unwrap();
+    let tools = lib.store.get_scenario_skill_tool_toggles(&preset.id, "other").unwrap();
+    let cursor_on = tools.iter().any(|t| t.tool == "cursor" && t.enabled);
+    assert!(members.contains(&"other".into()) && cursor_on,
+        "after edit={on_disk}, after two reindexes={members:?} {tools:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn review12_verified_wal_restoration_resumes_the_fresh_handoff() {
+    let home = legacy_home();
+    let old = old_library(&home);
+    let (main, wal) = database_with_a_commit_in_its_wal(&home);
+    fs::write(database_file(&old, ""), main).unwrap();
+    fs::write(database_file(&old, "-wal"), &wal).unwrap();
+    let held = refuse_moving(&database_file(&old, ""));
+    assert!(app_state::initialize_cli_store().is_err());
+    drop(held);
+    fs::write(database_file(&old, "-wal"), review10_other_wal(&home)).unwrap();
+    assert!(app_state::initialize_cli_store().is_err());
+    fs::write(database_file(&old, "-wal"), &wal).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(store.get_setting("legacy_setting").unwrap().as_deref(), Some("kept"));
+}
+
+#[test]
+fn review12_normal_preset_delete_removes_the_uppercase_alternate_it_read() {
+    use crate::commands::presets::{create_preset_internal, delete_preset_internal};
+    let lib = review10_deferred_library();
+    let preset = create_preset_internal(&lib.store, "temporary", None, None).unwrap();
+    let records = crate::core::sync_metadata::metadata_dir().join("scenarios");
+    let alternate = records.join("incoming.JSON");
+    fs::rename(records.join(format!("{}.json", preset.id)), &alternate).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+
+    delete_preset_internal(&lib.store, &preset.id).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let presets = lib.store.get_all_scenarios().unwrap();
+    assert!(!presets.iter().any(|p| p.id == preset.id), "file present={}", alternate.exists());
+}
+
+#[test]
+fn review12_previously_converted_listing_does_not_expand_name_proof() {
+    let home = legacy_home();
+    let library = moved_by_an_earlier_version_beside_another(&home, "foo");
+    fs::rename(library.join("skills/foo-retained"), home.tmp.path().join("saved-foo")).unwrap();
+    write(&library, "skills/elsewhere/notes.md", "from old library");
+    let old = old_library(&home);
+    let digest = central_repo::entry_digest(&library.join("skills/elsewhere")).unwrap();
+    // The prior tip's serialized result for the v2 list used by review11_v2_list_omitted.
+    let receipt = json!({
+        "receipt_version":3, "legacy_root":old.display().to_string(),
+        "adopted_paths":["skills/elsewhere/"], "adopted_digests":{"skills/elsewhere":digest},
+        "historical_unlisted_reconcile":true
+    });
+    fs::write(library.join(".legacy-repoint-from"), receipt.to_string()).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), old.join("skills/foo"));
+}
+
+/// A handoff a listing record stopped after the database file moved, whose
+/// WAL it kept nothing of, refuses; the database file put back beside its
+/// WAL and key in the old library moves in with them as one, as the refusal
+/// says. A v3 record's digest of the database file still binds it: another
+/// file put back in its place is refused (sm-2eo.7 R12-14).
+#[test]
+fn review12_reuniting_unbound_family_at_source_recovers_cleanly() {
+    for version in [2, 3] {
+        let home = legacy_home();
+        let library = database_split_from_its_wal(&home);
+        let old = old_library(&home);
+        let moved = database_file(&library, "");
+        let digest = central_repo::entry_digest(&moved).unwrap();
+        let record = match version {
+            2 => json!({"receipt_version": 2}),
+            _ => json!({
+                "receipt_version": 3,
+                "expected_db_digests": {central_repo::DB_FILE_NAME: digest},
+            }),
+        };
+        handoff_stopped_after_the_database_file(&home, record);
+        let refused = app_state::initialize_cli_store().err().expect("an unbound WAL opened");
+        let message = format!("{refused:#}");
+        assert!(message.contains("kept nothing"), "v{version}: {message}");
+
+        let saved = home.tmp.path().join("moved.db");
+        fs::rename(&moved, &saved).unwrap();
+        let put_back = database_file(&old, "");
+        if version == 3 {
+            fs::write(&put_back, b"not the database that moved").unwrap();
+            let refused = app_state::initialize_cli_store();
+            assert!(refused.is_err(), "another file was taken for the database that moved");
+            assert!(library.join(".legacy-adoption-pending").is_file());
+            fs::remove_file(&put_back).unwrap();
+        }
+        fs::rename(&saved, &put_back).unwrap();
+        let store = app_state::initialize_cli_store().unwrap();
+        let kept = store.get_setting("legacy_setting").unwrap();
+        assert_eq!(kept.as_deref(), Some("kept"), "v{version}");
+        assert!(!library.join(".legacy-adoption-pending").exists(), "v{version}");
+    }
+}
+
+/// Two updates fetched one after the other while the reindex is put off: the
+/// record the first moved on is moved on by the second too, and the reindex
+/// keeps where the second left it (sm-2eo.7 AGY R12-2).
+#[test]
+fn review12_agy_two_sequential_fetched_updates_while_deferred_keep_second_update() {
+    use crate::core::sync_metadata::{with_repo_lock, write_skill_edit_unlocked, SkillEdit};
+    let lib = review10_deferred_library();
+    let fetch_moving_to = |branch: &str| {
+        let before = stored(&lib.store, "known");
+        let after = SkillRecord { source_branch: Some(branch.into()), ..before.clone() };
+        lib.store.upsert_skill(&after).unwrap();
+        let edit = SkillEdit::FetchedUpdate { before: &before };
+        with_repo_lock("fetched update", || {
+            write_skill_edit_unlocked(&lib.store, "known", edit)
+        })
+        .unwrap();
+    };
+    fetch_moving_to("first");
+    fetch_moving_to("second");
+
+    let record = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    let on_disk: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let kept = stored(&lib.store, "known").source_branch;
+    assert_eq!(kept.as_deref(), Some("second"), "record after the updates: {on_disk}");
+}
+
+/// A tag deleted, then another renamed to the name it had, while the reindex
+/// is put off: the record the edits were laid on at once is not laid with
+/// them again, and the renamed tag stays (sm-2eo.7 AGY R12-1).
+#[test]
+fn review12_agy_delete_then_rename_to_deleted_tag_survives_deferred_reindex() {
+    use crate::commands::skills::{delete_tag_internal, rename_tag_internal};
+    let lib = review10_deferred_library();
+    lib.store.set_tags_for_skill("known", &["x".into(), "y".into()]).unwrap();
+    let path = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["tags"] = json!(["x", "y"]);
+    fs::write(&path, record.to_string()).unwrap();
+
+    delete_tag_internal(&lib.store, "x").unwrap();
+    rename_tag_internal(&lib.store, "y", "x").unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let tags = lib.store.get_tags_map().unwrap().remove("known").unwrap_or_default();
+    assert_eq!(tags, vec!["x"]);
+}
+
+/// After a failed reindex, a full metadata write updates a skill's record in
+/// the file it is kept in, `incoming.JSON`, and makes no second file beside
+/// it (sm-2eo.7 AGY R12-3).
+#[test]
+fn review12_agy_full_write_under_reindex_failed_updates_alternate_file_in_place() {
+    let lib = library();
+    add(&lib.store, git_skill("known", TEAM_URL));
+    crate::core::sync_metadata::write_all_from_db(&lib.store).unwrap();
+    let skills = crate::core::sync_metadata::metadata_dir().join("skills");
+    let alternate = skills.join("incoming.JSON");
+    fs::rename(skills.join("known.json"), &alternate).unwrap();
+    let failed: anyhow::Result<()> = Err(anyhow::anyhow!("a reindex that failed"));
+    crate::core::reindex_guard::record_reindex_outcome(&failed);
+
+    lib.store.set_tags_for_skill("known", &["after".into()]).unwrap();
+    crate::core::sync_metadata::write_all_from_db(&lib.store).unwrap();
+    let names: Vec<String> = fs::read_dir(&skills)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["incoming.JSON"]);
+    let record: Value = serde_json::from_slice(&fs::read(&alternate).unwrap()).unwrap();
+    assert_eq!(record["tags"], json!(["after"]));
 }

@@ -312,8 +312,13 @@ pub fn recover_at_startup(store: &SkillStore) {
     for skill_id in pending::dropped_ids() {
         recover_dropped_merge_unlocked(store, &skill_id);
     }
+    // A keep-local left for the next start keeps its source files for it
+    // (sm-2eo.7 R12).
+    let still_keeping_local = pending::keeping_local_ids();
     for (skill_id, files) in sourceless_leftovers(store) {
-        forget_source_files_unlocked(&skill_id, &files);
+        if !still_keeping_local.contains(&skill_id) {
+            forget_source_files_unlocked(&skill_id, &files);
+        }
     }
 }
 

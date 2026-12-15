@@ -336,8 +336,18 @@ impl StartupTimings {
 /// that moves in gets the sync record it lacks, without which the next
 /// reindex would take it as deleted on another device. Never fatal; the
 /// marker stays until nothing failed, every such record is written, and all
-/// of the old library is in.
+/// of the old library is in. On a library no sync snapshot is in, nor on
+/// its way, records wait for one, kept aside: the old library is in until
+/// one arrives (sm-2eo.7 R12).
 fn repoint_after_legacy_adoption(store: &SkillStore) {
+    if sync_metadata::snapshot_here_or_arriving() {
+        if let Err(err) = central_repo::resume_awaited_sync_records() {
+            central_repo::record_startup_error(format!(
+                "sync metadata: the records of the skills taken in from the old library, kept \
+                 for a sync snapshot, are not written now one is here ({err:#})"
+            ));
+        }
+    }
     let Some(mut repoint) = central_repo::take_legacy_repoint_from() else {
         return;
     };
@@ -382,7 +392,21 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
              be written ({err:#}); the next start writes them"
         ));
     }
-    if failures > 0 || !repoint.pending_sync_ids().is_empty() {
+    if failures > 0 {
+        return;
+    }
+    if !repoint.pending_sync_ids().is_empty() {
+        if sync_metadata::snapshot_here_or_arriving() {
+            return;
+        }
+        if let Err(err) = central_repo::await_snapshot_for_sync_records() {
+            central_repo::record_startup_error(format!(
+                "central repo: the skills taken in from the old library {} wait for a sync \
+                 snapshot to write their records in, but its record cannot be kept aside \
+                 ({err:#}); the next start tries again",
+                repoint.from.display()
+            ));
+        }
         return;
     }
     if let Err(err) = central_repo::clear_legacy_repoint_from() {

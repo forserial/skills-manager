@@ -30,7 +30,7 @@
 //! (`git_fetcher::addresses_shown`). A watched upstream is offered by its id,
 //! so its address as kept is never shown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -463,11 +463,15 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
 /// The old library, while taking it in is unfinished: its record is still
 /// kept, a skill's folder or the local folder it was taken from is still in
 /// it, however either is spelled (sm-2eo.7 R9), or a skill taken in still
-/// has no sync record (sm-2eo.7 R8).
+/// has no sync record (sm-2eo.7 R8). Not one whose record waits for a sync
+/// snapshot no sync has brought: nothing is for the owner to do (R12).
 fn legacy_adoption(skills: &[SkillRecord]) -> Option<LegacyAdoptionHealth> {
     let root = central_repo::legacy_root()?;
     let library = central_repo::base_dir();
-    let awaiting_records = central_repo::skills_awaiting_sync_records();
+    let awaiting_records = match central_repo::legacy_adoption_unfinished() {
+        true => central_repo::skills_awaiting_sync_records(),
+        false => BTreeSet::new(),
+    };
     let in_old_library = |path: Option<&str>| {
         path.is_some_and(|path| {
             central_repo::relative_below_old(Path::new(path), &root, &library).is_some()

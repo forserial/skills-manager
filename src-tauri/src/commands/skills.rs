@@ -7113,4 +7113,33 @@ mod tests {
         let kept = stored_skill(&repo.store, "a").source_ref;
         assert_eq!(kept.as_deref(), Some("https://incoming.invalid/owner.git"));
     }
+
+    #[test]
+    fn review12_next_fetch_uses_incoming_source() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let central = central_repo::skills_dir().join("a");
+        let origin = crate::core::baseline::Origin::Install;
+        crate::core::baseline::record("a", &first, origin, &central).unwrap();
+        sync_metadata::write_all_from_db(&repo.store).unwrap();
+        crate::core::reindex_guard::record_reindex_deferred("adoption in progress");
+        let record = sync_metadata::metadata_dir().join("skills/a.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        meta["source"]["ref"] = serde_json::json!("https://incoming.invalid/owner.git");
+        fs::write(&record, meta.to_string()).unwrap();
+        git_in(&dir, &["commit", "--allow-empty", "-qm", "metadata-only update"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let skill = stored_skill(&repo.store, "a");
+        let source = git_source_from_skill(&skill).unwrap();
+        let result = apply_fetched(&repo.store, &skill, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, "up_to_date");
+        sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+        let kept = stored_skill(&repo.store, "a").source_ref;
+        assert_eq!(kept.as_deref(), Some("https://incoming.invalid/owner.git"));
+        let after = stored_skill(&repo.store, "a");
+        let next = git_source_from_skill(&after).unwrap();
+        assert_eq!(next.clone_url, "https://incoming.invalid/owner.git");
+    }
 }

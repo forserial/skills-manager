@@ -712,6 +712,8 @@ pub(crate) fn write_skill_edit_unlocked(
     skill_id: &str,
     edit: SkillEdit<'_>,
 ) -> Result<()> {
+    // Before the write, which makes the record (sm-2eo.7 R12).
+    let on_its_way = record_on_its_way(skill_id);
     match edit {
         SkillEdit::Tags | SkillEdit::TagRenamed { .. } | SkillEdit::TagDeleted(_) => {
             ensure_skill_metadata_unlocked(store, skill_id)?
@@ -720,7 +722,7 @@ pub(crate) fn write_skill_edit_unlocked(
             write_all_from_db_unlocked(store)?
         }
     }
-    note_skill_edit_unlocked(store, skill_id, edit)
+    note_skill_edit(store, skill_id, edit, on_its_way)
 }
 
 /// Keep the owner's `edit` of skill `skill_id` while a reindex is put off,
@@ -731,13 +733,28 @@ pub(crate) fn write_skill_edit_unlocked(
 /// record of the skill at once, field by field, in the file the record is
 /// kept in. A deleted skill's record goes at the reindex (sm-2eo.7 R10).
 /// Until a reindex has settled the edits kept before, a new one is kept
-/// too, so it is never taken back by an older one (R11).
+/// too, so it is never taken back by an older one (R11). So is a change of
+/// its source while its record may be on its way: one arriving would give
+/// the source back (R12).
 pub(crate) fn note_skill_edit_unlocked(
     store: &SkillStore,
     skill_id: &str,
     edit: SkillEdit<'_>,
 ) -> Result<()> {
-    if !super::reindex_guard::is_reindex_deferred() && !DeferredEdits::are_kept() {
+    note_skill_edit(store, skill_id, edit, record_on_its_way(skill_id))
+}
+
+/// [`note_skill_edit_unlocked`], `on_its_way` saying whether the record of
+/// `skill_id` was on its way when the owner changed it.
+fn note_skill_edit(
+    store: &SkillStore,
+    skill_id: &str,
+    edit: SkillEdit<'_>,
+    on_its_way: bool,
+) -> Result<()> {
+    let source_on_its_way = on_its_way && matches!(edit, SkillEdit::Source);
+    let keeps_edits = super::reindex_guard::is_reindex_deferred() || DeferredEdits::are_kept();
+    if !keeps_edits && !source_on_its_way {
         return Ok(());
     }
     let skill_source = || -> Result<SourceMeta> {
@@ -752,10 +769,11 @@ pub(crate) fn note_skill_edit_unlocked(
             DeferredEdits::keep(|edits| edits.note_source(skill_id, source))?
         }
         SkillEdit::FetchedUpdate { before } => {
-            let update = FetchedUpdate { from: source_meta(before), to: skill_source()? };
-            if update.from == update.to {
+            let (from, to) = (source_meta(before), skill_source()?);
+            if from == to {
                 return Ok(());
             }
+            let update = FetchedUpdate { accepted_from: vec![from], to };
             DeferredEdits::keep(|edits| edits.note_fetched_update(skill_id, update))?
         }
         SkillEdit::Tags => {
@@ -801,6 +819,16 @@ fn lay_edits_on_records_of(skill_id: &str, edits: &DeferredEdits) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Whether the record of `skill_id` may be on its way: a sync snapshot is
+/// here, or arriving, without it in any file.
+fn record_on_its_way(skill_id: &str) -> bool {
+    if !snapshot_here_or_arriving() {
+        return false;
+    }
+    let held = read_record::<SkillMetaFile>(&skill_file(skill_id)).ok().flatten();
+    !held.is_some_and(|meta| meta.skill_id == skill_id)
 }
 
 /// The source type the synced record of `skill_id` declares: what the next
@@ -1057,9 +1085,10 @@ impl SkillRecords {
 /// Write the record of each skill of `ids` that has none: one taken in from
 /// the old library (sm-2eo.7), which the next reindex would otherwise take
 /// as deleted on another device. Returns the ids settled: written, or
-/// needing none, as a skill gone, one whose record names its folder (the
-/// sync's, kept as it is), or any while there is no sync metadata at all,
-/// which no reindex reads. Not while its folder is there with none of the
+/// needing none, as a skill gone, or one whose record names its folder (the
+/// sync's, kept as it is). None while there is no sync metadata at all: a
+/// snapshot that arrives later without their records would take them for
+/// deleted (sm-2eo.7 R12). Nor while its folder is there with none of the
 /// snapshot in it yet: a sync delivering the snapshot made it, and one
 /// released then would be deleted once the snapshot arrives without its
 /// record (sm-2eo.7 R11). While the skills snapshot is only part synced,
@@ -1088,7 +1117,7 @@ pub(crate) fn write_missing_skill_records(
         return Ok(Vec::new());
     }
     if !metadata_exists() {
-        return Ok(ids.to_vec());
+        return skills_gone(store, ids);
     }
     if !has_complete_skill_snapshot() {
         return Ok(Vec::new());
@@ -1151,6 +1180,23 @@ pub(crate) fn write_missing_skill_records(
         }
     }
     Ok(settled)
+}
+
+/// Of `ids`, the skills the database no longer has.
+fn skills_gone(store: &SkillStore, ids: &[String]) -> Result<Vec<String>> {
+    let mut gone = Vec::new();
+    for id in ids {
+        if store.get_skill_by_id(id)?.is_none() {
+            gone.push(id.clone());
+        }
+    }
+    Ok(gone)
+}
+
+/// Whether a sync snapshot is here, part of one included, or on its way
+/// ([`snapshot_arriving`]).
+pub(crate) fn snapshot_here_or_arriving() -> bool {
+    metadata_exists() || snapshot_arriving()
 }
 
 /// Whether the metadata folder is there while none of the snapshot is: a
@@ -1309,15 +1355,17 @@ fn remove_stale_json_files(dir: &Path, expected_stems: &HashSet<String>) -> Resu
 /// `record`, as `meta` describes it, with the source facts only this device
 /// knows: a local skill's source folder, the resolved URL, the revisions, the
 /// update status and the last check. They carry over from `previous`, this
-/// device's row before the reindex, only while the skill keeps its source
-/// type. A skill made local on another device (sm-2eo.4) must not take back
-/// the URL it left; it is `local_only`, as keeping a skill as local leaves it.
+/// device's row before the reindex, only while the skill keeps its source:
+/// its type, address, subpath and branch. What was resolved from another
+/// address is not this one's (sm-2eo.7 R12). A skill made local on another
+/// device (sm-2eo.4) must not take back the URL it left; it is `local_only`,
+/// as keeping a skill as local leaves it.
 pub(crate) fn with_device_source(
     record: SkillRecord,
     meta: &SkillMetaFile,
     previous: Option<&SkillRecord>,
 ) -> SkillRecord {
-    let kept = previous.filter(|previous| previous.source_type == meta.source.source_type);
+    let kept = previous.filter(|previous| source_meta(previous) == meta.source);
     let is_local = matches!(meta.source.source_type.as_str(), "import" | "local");
     let update_status = match (kept, previous) {
         (Some(kept), _) => kept.update_status.clone(),

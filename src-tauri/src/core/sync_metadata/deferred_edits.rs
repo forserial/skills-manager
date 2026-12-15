@@ -63,14 +63,45 @@ pub(super) struct DeferredEdits {
     pub membership_toggles: BTreeMap<String, BTreeMap<String, BTreeMap<String, bool>>>,
 }
 
-/// An update that moved a skill's source on from `from` to `to`. It holds
-/// only for a record that still names `from`: one that names another source
-/// holds another device's change of it, which the update never saw
-/// (sm-2eo.7 R11).
+/// Updates that moved a skill's source on, each from where the one before
+/// left it, to `to`. They hold only for a record that still names one of
+/// the sources they moved on from, or `to` already: one that names another
+/// holds another device's change of it, which no update saw (sm-2eo.7 R11).
+/// Each is kept, so a record still naming the first, or one an earlier
+/// update was laid over, moves on to `to` alike (R12).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "KeptFetchedUpdate")]
 pub(super) struct FetchedUpdate {
-    pub from: SourceMeta,
+    pub accepted_from: Vec<SourceMeta>,
     pub to: SourceMeta,
+}
+
+/// A [`FetchedUpdate`] as kept, by this version or as an earlier one kept
+/// it: one source it moved on from.
+#[derive(Deserialize)]
+struct KeptFetchedUpdate {
+    #[serde(default)]
+    accepted_from: Vec<SourceMeta>,
+    from: Option<SourceMeta>,
+    to: SourceMeta,
+}
+
+impl From<KeptFetchedUpdate> for FetchedUpdate {
+    fn from(kept: KeptFetchedUpdate) -> Self {
+        let accepted_from = kept.from.into_iter().chain(kept.accepted_from);
+        Self { accepted_from: each_once(accepted_from), to: kept.to }
+    }
+}
+
+/// `sources`, in order, each once.
+fn each_once(sources: impl IntoIterator<Item = SourceMeta>) -> Vec<SourceMeta> {
+    let mut once = Vec::new();
+    for source in sources {
+        if !once.contains(&source) {
+            once.push(source);
+        }
+    }
+    once
 }
 
 /// What the owner did to tags.
@@ -149,17 +180,19 @@ impl DeferredEdits {
 
     /// Note an update that moved skill `skill_id`'s source on. Over a source
     /// the owner chose, it moves that on; over an update kept before, it
-    /// holds where that one did.
+    /// holds where that one did, and where that one left it.
     pub(super) fn note_fetched_update(&mut self, skill_id: &str, update: FetchedUpdate) {
         if let Some(chosen) = self.skill_sources.get_mut(skill_id) {
             *chosen = update.to;
             return;
         }
-        let from = match self.fetched_updates.remove(skill_id) {
-            Some(earlier) => earlier.from,
-            None => update.from,
-        };
-        let update = FetchedUpdate { from, to: update.to };
+        let earlier = self.fetched_updates.remove(skill_id).map(|earlier| {
+            let mut moved_from = earlier.accepted_from;
+            moved_from.push(earlier.to);
+            moved_from
+        });
+        let accepted_from = each_once(earlier.into_iter().flatten().chain(update.accepted_from));
+        let update = FetchedUpdate { accepted_from, to: update.to };
         self.fetched_updates.insert(skill_id.to_string(), update);
     }
 
@@ -230,7 +263,7 @@ impl DeferredEdits {
             record.source = source.clone();
         }
         if let Some(update) = self.fetched_updates.get(id) {
-            if record.source == update.from {
+            if update.accepted_from.contains(&record.source) {
                 record.source = update.to.clone();
             }
         }
