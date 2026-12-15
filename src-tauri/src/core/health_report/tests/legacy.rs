@@ -1166,3 +1166,117 @@ fn a_skill_spelled_with_another_case_still_takes_part_in_the_sync() {
         Some(&vec!["synced".to_string()])
     );
 }
+
+// ── a resumed handoff checks the whole family again, and moves the database first (sm-2eo.7 R8) ──
+
+/// A WAL another database committed `legacy_setting` to, placed in the
+/// library after a first start began the handoff and could not move the
+/// old database yet, never joins the old database.
+#[cfg(windows)]
+#[test]
+fn a_wal_that_arrives_between_two_starts_never_joins_the_old_database() {
+    let home = legacy_home();
+    let (_, other_wal) = database_with_a_commit_in_its_wal(&home);
+    let old = old_library(&home);
+    SkillStore::new(&database_file(&old, ""))
+        .unwrap()
+        .set_setting("owner_only", "my own setting")
+        .unwrap();
+    let library = home.tmp.path().join("library");
+    let refused = refuse_moving(&database_file(&old, ""));
+    assert!(app_state::initialize_cli_store().is_err());
+    fs::write(database_file(&library, "-wal"), other_wal).unwrap();
+    drop(refused);
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the library opened its database with a WAL that arrived after the handoff began"
+    );
+    assert!(!database_file(&library, "").exists());
+    assert!(database_file(&old, "").is_file());
+}
+
+/// The old database held where it is: none of its files moves before it,
+/// so its key stays beside it and its settings still read there.
+#[cfg(windows)]
+#[test]
+fn a_database_that_cannot_move_keeps_its_key_beside_it() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    SkillStore::new(&database_file(&old, ""))
+        .unwrap()
+        .set_setting("proxy_url", "http://proxy.invalid:3128")
+        .unwrap();
+    let refused = refuse_moving(&database_file(&old, ""));
+
+    assert!(app_state::initialize_cli_store().is_err());
+    drop(refused);
+
+    assert!(
+        old.join(central_repo::SECRET_KEY_FILE_NAME).is_file(),
+        "the key moved before the database it belongs to"
+    );
+    let original = SkillStore::new(&database_file(&old, "")).unwrap();
+    assert_eq!(
+        original.get_setting("proxy_url").unwrap().as_deref(),
+        Some("http://proxy.invalid:3128")
+    );
+}
+
+/// The record the version before this one wrote of an empty one it found:
+/// nothing said begun, though the database file had already moved.
+#[test]
+fn an_older_record_saying_nothing_began_never_opens_the_database_without_its_wal() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    fs::write(
+        library.join(".legacy-adoption-pending"),
+        serde_json::to_string(&json!({
+            "legacy_root": old_library(&home).display().to_string(),
+            "db_handoff_started": false,
+            "db_handoff_complete": false,
+            "key_handoff_complete": false,
+            "adopted_paths": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept"),
+        "the database opened without the commit in its WAL"
+    );
+    assert!(!database_file(&old_library(&home), "-wal").exists());
+}
+
+/// A record from before the files to move were kept, and in the old
+/// library's place a folder holding none of its database: not the old
+/// library, however much else it holds.
+#[test]
+fn a_folder_without_the_database_is_not_taken_for_the_old_library() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    adoption_stopped_in_the_database_handoff(&home);
+    let old = old_library(&home);
+    let away = home.tmp.path().join("away");
+    fs::rename(&old, &away).unwrap();
+    write(&old, "note.txt", "not the old library");
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "a folder holding none of the old database was taken for the old library"
+    );
+    assert!(!database_file(&library, "-wal").exists());
+    assert!(library.join(".legacy-adoption-pending").exists());
+    fs::remove_dir_all(&old).unwrap();
+    fs::rename(&away, &old).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+}

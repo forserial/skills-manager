@@ -157,11 +157,18 @@ const LEGACY_REPOINT_FROM: &str = ".legacy-repoint-from";
 /// makes one when it opens without it.
 pub(crate) const SECRET_KEY_FILE_NAME: &str = ".secret.key";
 
+/// The version of [`LegacyAdoption`] and [`LegacyRepointRecord`] this
+/// version keeps. A record without it is an earlier version's, whose paths
+/// say less than they seem to (sm-2eo.7 R8).
+const RECEIPT_VERSION: u32 = 2;
+
 /// How far taking in the old library got, as [`LEGACY_ADOPTION_PENDING`]
 /// keeps it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct LegacyAdoption {
+    /// [`RECEIPT_VERSION`] once this version keeps the record.
+    receipt_version: u32,
     /// The old library's path. A start that finds the record goes on from
     /// there, wherever the old home is meanwhile.
     legacy_root: String,
@@ -207,8 +214,17 @@ struct InFlightMove {
 }
 
 impl LegacyAdoption {
-    /// The record in `base`, if an adoption is unfinished there. One that
-    /// cannot be read is an error: it may stand for a database part moved.
+    /// The record of an adoption this version begins.
+    fn begun() -> Self {
+        Self {
+            receipt_version: RECEIPT_VERSION,
+            ..Self::default()
+        }
+    }
+
+    /// The record in `base`, if an adoption is unfinished there, as this
+    /// version keeps it. One that cannot be read is an error: it may stand
+    /// for a database part moved.
     fn read(base: &Path) -> Result<Option<Self>> {
         let path = base.join(LEGACY_ADOPTION_PENDING);
         let kept = match fs::read(&path) {
@@ -218,19 +234,32 @@ impl LegacyAdoption {
                 return Err(err).with_context(|| format!("Cannot read {}", path.display()));
             }
         };
-        if kept.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Some(Self {
-                begun_unrecorded: true,
-                ..Self::default()
-            }));
+        let record: Self = match kept.iter().all(u8::is_ascii_whitespace) {
+            true => Self::default(),
+            false => serde_json::from_slice(&kept).with_context(|| {
+                format!(
+                    "The record of taking in the old library, {}, cannot be read; the library \
+                     is not opened while its database may be part moved",
+                    path.display()
+                )
+            })?,
+        };
+        Ok(Some(record.as_this_version_keeps_it()))
+    }
+
+    /// An earlier version's record, as this version keeps it. One that says
+    /// the database did not begin to move may be the empty record an
+    /// earlier version wrote before its first move, rewritten without
+    /// saying so: how far the move got is unknown.
+    fn as_this_version_keeps_it(mut self) -> Self {
+        if self.receipt_version >= RECEIPT_VERSION {
+            return self;
         }
-        serde_json::from_slice(&kept).map(Some).with_context(|| {
-            format!(
-                "The record of taking in the old library, {}, cannot be read; the library is \
-                 not opened while its database may be part moved",
-                path.display()
-            )
-        })
+        if !self.db_handoff_started && !self.db_handoff_complete {
+            self.begun_unrecorded = true;
+        }
+        self.receipt_version = RECEIPT_VERSION;
+        self
     }
 
     /// Keep the record in `base`, replacing the last one whole: a crash
@@ -322,7 +351,10 @@ fn database_files() -> [String; 3] {
 }
 
 /// The database's files and the key its settings are encrypted with: what
-/// moves in as one, before the library may open.
+/// moves in as one, before the library may open, in the order they move.
+/// The database first: one that cannot move yet leaves every other file
+/// beside it, its key included, and still opens where it is. The key last:
+/// nothing here is opened before it has its key.
 fn handoff_files() -> [String; 4] {
     let [database, wal, shm] = database_files();
     [database, wal, shm, SECRET_KEY_FILE_NAME.to_string()]
@@ -364,7 +396,7 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
         Some(adoption) => adoption,
         // Another process took it all in while this one waited.
         None if into.join("skills").exists() => return Ok(()),
-        None => LegacyAdoption::default(),
+        None => LegacyAdoption::begun(),
     };
     let from = adoption.source(default_from);
     adoption.settle_in_flight_move(&from, into)?;
@@ -444,83 +476,142 @@ fn adopt_legacy_database(from: &Path, into: &Path, adoption: &mut LegacyAdoption
 /// Settle, before any of it moves, which of the old database's files and
 /// key are to move in, and keep that in the record: from then on each is
 /// waited for until it is here. Says whether they move: not when the
-/// library has a database of its own, which keeps it. Refuses the opening
-/// when one of them would land on a file already here, or the files here
-/// are not those of the database still to come.
+/// library has a database of its own, which keeps it. An earlier version's
+/// handoff, stopped before it kept which files it moved, takes those here
+/// as moved, and is only resumed from an old library that still holds some
+/// of the database. Refuses the opening when one of them would land on a
+/// file already here, or the files here are not those of the database
+/// still to come.
 fn plan_database_handoff(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> Result<bool> {
     let in_from = |name: &String| is_taken(&from.join(name));
     let in_into = |name: &String| is_taken(&into.join(name));
-    let [database, wal, shm, key] = handoff_files();
+    let family = handoff_files();
+    let [database, wal, _, key] = &family;
     let not_started = !adoption.db_handoff_started && !adoption.db_handoff_complete;
     let fresh = not_started && !adoption.begun_unrecorded;
-    let database_left =
-        !adoption.db_handoff_complete && [&database, &wal, &shm].into_iter().any(in_from);
+    let old_files: Vec<&String> = family.iter().filter(|name| in_from(name)).collect();
 
-    let beside_another = not_started
-        && in_into(&database)
-        && match adoption.begun_unrecorded {
-            // An earlier version moved the database file first: one still
-            // in the old library never moved.
-            true => in_from(&database),
-            false => database_left,
-        };
-    if beside_another {
+    // Two databases; or, before anything moved, files of a database the old
+    // library no longer holds. An earlier version moved the database file
+    // first: one still in the old library never moved.
+    let keeps_its_own =
+        not_started && in_into(database) && (in_from(database) || (fresh && !old_files.is_empty()));
+    if keeps_its_own {
         record_startup_error(format!(
             "central repo: the old library {} was not taken in, because {} is already there; \
-             both databases are kept, each with its own skills",
+             both libraries keep their own database files, each with its own skills",
             from.display(),
-            into.join(&database).display()
+            into.join(database).display()
         ));
         // None of the old database is on its way: the library's own opens.
         adoption.begun_unrecorded = false;
         adoption.save(into)?;
         return Ok(false);
     }
-    if database_left && !in_into(&database) {
+    if !adoption.db_handoff_complete && !in_into(database) {
         anyhow::ensure!(
-            in_from(&database) || !in_from(&wal),
+            in_from(database) || !in_from(wal),
             "The old library {} holds its database's WAL but not the database itself; put the \
              database back beside it and try again",
             from.display()
         );
-        if let Some(taken) = [&wal, &shm, &key].into_iter().find(|name| in_into(name)) {
-            anyhow::bail!(
-                "The old library's database is still to move into the library, where {} is \
-                 already, without a database it belongs to; move it aside and try again",
-                into.join(taken).display()
-            );
-        }
     }
     if !fresh {
-        let is_empty = fs::read_dir(from)
-            .with_context(|| format!("Cannot read the old library {}", from.display()))?
-            .next()
-            .is_none();
-        anyhow::ensure!(
-            !is_empty,
-            "The old library {} is empty, and its database may still be part in it, where it \
-             was before; put it back, so the rest of the database moves in, and try again",
-            from.display()
-        );
+        ensure_still_the_old_library(from, into, adoption, !old_files.is_empty())?;
     }
 
-    let moving: BTreeSet<String> = handoff_files()
-        .into_iter()
-        .filter(|name| in_from(name))
-        .filter(|name| *name == key || !adoption.db_handoff_complete)
-        .collect();
+    let carried = |name: &&String| *name == key || !adoption.db_handoff_complete;
+    let moving: BTreeSet<String> = old_files.into_iter().filter(carried).cloned().collect();
+    // What an earlier version moved before keeping which files it moved.
+    let arrived: BTreeSet<String> = match fresh {
+        true => BTreeSet::new(),
+        false => family.iter().filter(|name| in_into(name) && !in_from(name)).cloned().collect(),
+    };
     for name in &moving {
         ensure_room_for(from, into, name)?;
     }
-    adoption.expected_db_files = Some(moving);
+    let expected: BTreeSet<String> = moving.union(&arrived).cloned().collect();
+    ensure_only_the_handoffs_files_are_here(into, &expected, &arrived)?;
+    adoption.expected_db_files = Some(expected);
+    adoption.moved_db_files = arrived;
     adoption.db_handoff_started = true;
     adoption.save(into)?;
     Ok(true)
 }
 
-/// Move in, a file at a time, each of the database's files and key the
-/// handoff began with, from wherever an earlier start stopped, and keep that
-/// all are in once none is left in the old library.
+/// An error unless `from` can be the old library an earlier version's
+/// handoff stopped in: not an empty folder in its place, nor, when the
+/// database had begun to move and not all of it had, a folder that holds
+/// none of its files (`holds_some`), whatever else it holds.
+fn ensure_still_the_old_library(
+    from: &Path,
+    into: &Path,
+    adoption: &LegacyAdoption,
+    holds_some: bool,
+) -> Result<()> {
+    let is_empty = fs::read_dir(from)
+        .with_context(|| format!("Cannot read the old library {}", from.display()))?
+        .next()
+        .is_none();
+    anyhow::ensure!(
+        !is_empty,
+        "The old library {} is empty, and its database may still be part in it, where it was \
+         before; put it back, so the rest of the database moves in, and try again",
+        from.display()
+    );
+    let stopped_part_way = (adoption.db_handoff_started && !adoption.db_handoff_complete)
+        || (adoption.begun_unrecorded && is_taken(&into.join(DB_FILE_NAME)));
+    anyhow::ensure!(
+        holds_some || !stopped_part_way,
+        "The old library {} holds none of its database's files, and an earlier version stopped \
+         moving them before keeping which had moved: whether all are in cannot be told. Put \
+         the old library back and try again; or, if every file of its database is in {}, \
+         remove {} and try again",
+        from.display(),
+        into.display(),
+        into.join(LEGACY_ADOPTION_PENDING).display()
+    );
+    Ok(())
+}
+
+/// An error when the library holds one of the database's files that the
+/// handoff did not bring in (`moved`, of `expected`): one it is not to move,
+/// or one it is still to move. Nothing is checked when it moves none: the
+/// files here are then the library's own.
+fn ensure_only_the_handoffs_files_are_here(
+    into: &Path,
+    expected: &BTreeSet<String>,
+    moved: &BTreeSet<String>,
+) -> Result<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let unplanned = handoff_files()
+        .into_iter()
+        .find(|name| is_taken(&into.join(name)) && !moved.contains(name));
+    let Some(name) = unplanned else {
+        return Ok(());
+    };
+    let here = into.join(&name);
+    match expected.contains(&name) {
+        true => anyhow::bail!(
+            "The old library's {name} is still to move into the library, where {} is already; \
+             move it aside and try again",
+            here.display()
+        ),
+        false => anyhow::bail!(
+            "The old library's database is moving into the library, where {} is, and is none \
+             of the files moving with it; move it aside and try again",
+            here.display()
+        ),
+    }
+}
+
+/// Move in, a file at a time and in [`handoff_files`]' order, each of the
+/// database's files and key the handoff began with, from wherever an
+/// earlier start stopped, and keep that all are in once none is left in the
+/// old library. Each start first checks again that nothing else of a
+/// database is here.
 fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> Result<()> {
     if let Some(name) = adoption.in_flight_db_file.take() {
         if !is_taken(&from.join(&name)) && is_taken(&into.join(&name)) {
@@ -528,7 +619,8 @@ fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> 
         }
     }
     let expected = adoption.expected_db_files.clone().unwrap_or_default();
-    for name in &expected {
+    ensure_only_the_handoffs_files_are_here(into, &expected, &adoption.moved_db_files)?;
+    for name in handoff_files().iter().filter(|name| expected.contains(*name)) {
         let (source, dest) = (from.join(name), into.join(name));
         if adoption.moved_db_files.contains(name) {
             anyhow::ensure!(

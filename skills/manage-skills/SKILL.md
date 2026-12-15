@@ -969,9 +969,13 @@ out.
   folder is still in the old library keeps that folder. Ask the owner how to
   settle a name clash; never move or delete either folder for them. The old
   database, its WAL and SHM files and its `.secret.key` move in together
-  before the library opens: a start that finds one of them missing from
-  both libraries, or about to land on a file already there, refuses to open
-  and names the file. Ask the owner to put it back or move the other aside.
+  before the library opens, the database first and the key last: a start
+  that finds one of them missing from both libraries, about to land on a
+  file already there, or another database file in the library that is not
+  one of them, refuses to open and names the file. So does a start that
+  finds, where the old library was, a folder holding none of a database an
+  earlier version had begun moving. Ask the owner to put it back or move
+  the other aside.
 - URLs and errors in the report never carry credentials.
 
 ## Health check
