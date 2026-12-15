@@ -1784,9 +1784,10 @@ impl RemoteKey {
 pub struct PrefetchedRemote {
     key: RemoteKey,
     result: Result<String, String>,
-    /// The `(source_revision, subpath)` pairs this read compared: what it
-    /// found answers for no other directory or revision.
-    compared: Arc<HashSet<(String, String)>>,
+    /// The `(source_revision, subpath)` of each skill this read was made for,
+    /// the subpath empty for one installed from the repository's root: what
+    /// it found answers for no other directory or revision.
+    read_for: Arc<HashSet<(String, String)>>,
     /// The `(source_revision, subpath)` pairs whose directory is the same tree
     /// at the resolved revision — see [`git_fetcher::unchanged_subtrees`].
     /// Shared by every skill of the remote (sm-2eo.7).
@@ -1803,13 +1804,13 @@ impl PrefetchedRemote {
         git_source_from_skill(skill).is_ok_and(|source| self.applies_to(skill, &source))
     }
 
-    /// Whether this read answers for `skill` at `source`: the same remote and,
-    /// for a skill installed from a directory, a directory and revision it
-    /// compared. A repoint to another folder of the branch is compared again.
+    /// Whether this read answers for `skill` at `source`: the same remote,
+    /// and a directory and revision it was made for. A repoint to another
+    /// folder of the branch, or an update that landed meanwhile, is read
+    /// again.
     fn applies_to(&self, skill: &SkillRecord, source: &GitSkillSource) -> bool {
         self.key.matches(source)
-            && installed_subtree(skill, source)
-                .is_none_or(|installed| self.compared.contains(&installed))
+            && read_input(skill, source).is_none_or(|input| self.read_for.contains(&input))
     }
 
     #[cfg(test)]
@@ -1826,12 +1827,27 @@ fn installed_subtree(skill: &SkillRecord, source: &GitSkillSource) -> Option<(St
     Some((skill.source_revision.clone()?, subpath.to_string()))
 }
 
-/// Resolve `key`'s head, then which of `installed` it leaves unchanged.
+/// What a read of `skill`'s remote is made for: its `(source_revision,
+/// subpath)`, the subpath empty for a skill installed from the root. `None`
+/// for a skill with no installed revision, which any read of the remote
+/// answers.
+fn read_input(skill: &SkillRecord, source: &GitSkillSource) -> Option<(String, String)> {
+    let subpath = source.subpath.as_deref().unwrap_or_default();
+    Some((skill.source_revision.clone()?, subpath.to_string()))
+}
+
+/// Resolve `key`'s head for the skills at `read_for`, then which of their
+/// directories it leaves unchanged.
 fn resolve_remote(
     key: RemoteKey,
-    installed: &HashSet<(String, String)>,
+    read_for: &HashSet<(String, String)>,
     proxy_url: Option<&str>,
 ) -> PrefetchedRemote {
+    let installed: HashSet<(String, String)> = read_for
+        .iter()
+        .filter(|(_, subpath)| !subpath.is_empty())
+        .cloned()
+        .collect();
     let resolve = || {
         git_fetcher::resolve_remote_revision(&key.clone_url, key.branch.as_deref(), proxy_url)
             .map_err(|err| err.to_string())
@@ -1839,7 +1855,7 @@ fn resolve_remote(
     let result = resolve();
     let (unchanged, comparison_error) = match &result {
         Ok(head) => {
-            match git_fetcher::unchanged_subtrees(&key.clone_url, head, installed, proxy_url) {
+            match git_fetcher::unchanged_subtrees(&key.clone_url, head, &installed, proxy_url) {
                 Ok(unchanged) => (unchanged, None),
                 Err(err) => (HashSet::new(), Some(err.to_string())),
             }
@@ -1849,7 +1865,7 @@ fn resolve_remote(
     PrefetchedRemote {
         key,
         result,
-        compared: Arc::new(installed.clone()),
+        read_for: Arc::new(read_for.clone()),
         unchanged: Arc::new(unchanged),
         comparison_error,
     }
@@ -1877,10 +1893,10 @@ pub fn prefetch_skill_remote(
         return None;
     }
     let source = git_source_from_skill(&skill).ok()?;
-    let installed = installed_subtree(&skill, &source).into_iter().collect();
+    let read_for = read_input(&skill, &source).into_iter().collect();
     Some(resolve_remote(
         RemoteKey::from(source),
-        &installed,
+        &read_for,
         proxy_url,
     ))
 }
@@ -1904,9 +1920,9 @@ pub fn prefetch_skill_remotes(
         let Ok(source) = git_source_from_skill(skill) else {
             continue;
         };
-        let installed = installed_subtree(skill, &source);
+        let input = read_input(skill, &source);
         let key = RemoteKey::from(source);
-        remotes.entry(key.clone()).or_default().extend(installed);
+        remotes.entry(key.clone()).or_default().extend(input);
         remote_of.push((skill.id.clone(), key));
     }
     if remotes.is_empty() {
@@ -5254,11 +5270,23 @@ mod tests {
         store.insert_skill(&skill).unwrap();
     }
 
+    /// The `(revision, subpath)` pairs a read was made for.
+    fn read_for(pairs: &[(&str, &str)]) -> Arc<HashSet<(String, String)>> {
+        Arc::new(
+            pairs
+                .iter()
+                .map(|(revision, subpath)| (revision.to_string(), subpath.to_string()))
+                .collect(),
+        )
+    }
+
+    /// A read of `url` at `revision`, made for a skill installed from its
+    /// root at `old-rev`, as [`insert_git_skill`] installs one.
     fn prefetch(url: &str, revision: &str) -> Option<PrefetchedRemote> {
         Some(PrefetchedRemote {
             key: remote(url, None),
             result: Ok(revision.to_string()),
-            compared: Default::default(),
+            read_for: read_for(&[("old-rev", "")]),
             unchanged: Default::default(),
             comparison_error: None,
         })
@@ -5424,7 +5452,7 @@ mod tests {
             Some(PrefetchedRemote {
                 key: remote("https://example.test/a.git", None),
                 result: Err("could not read from remote".to_string()),
-                compared: Default::default(),
+                read_for: read_for(&[("old-rev", "")]),
                 unchanged: Default::default(),
                 comparison_error: None,
             }),
@@ -5440,20 +5468,16 @@ mod tests {
         );
     }
 
-    /// A head that resolved, followed by a failed comparison of the
-    /// `(revision, subpath)` pairs in `compared` (#582).
+    /// A head that resolved for the `(revision, subpath)` pairs in `made_for`,
+    /// followed by a failed comparison of their directories (#582).
     fn prefetch_comparison_error(
         url: &str,
         revision: &str,
         reason: &str,
-        compared: &[(&str, &str)],
+        made_for: &[(&str, &str)],
     ) -> Option<PrefetchedRemote> {
-        let compared = compared
-            .iter()
-            .map(|(revision, subpath)| (revision.to_string(), subpath.to_string()))
-            .collect();
         Some(PrefetchedRemote {
-            compared: Arc::new(compared),
+            read_for: read_for(made_for),
             comparison_error: Some(reason.to_string()),
             ..prefetch(url, revision).unwrap()
         })
@@ -5506,7 +5530,7 @@ mod tests {
                     url,
                     "new-rev",
                     "remote unreachable",
-                    &[("new-rev", "skills/b")],
+                    &[("old-rev", ""), ("new-rev", "skills/b")],
                 ),
             )
             .unwrap()

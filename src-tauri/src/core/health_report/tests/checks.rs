@@ -250,3 +250,39 @@ fn a_source_that_cannot_be_parsed_is_reported_for_what_it_is() {
         "{error}"
     );
 }
+
+/// A read made for a skill installed from a repository's root answers only
+/// for the revision it was made at: an update that lands while the read is
+/// in flight is never turned back into an update to the older head.
+#[test]
+fn a_root_skill_updated_while_its_read_is_in_flight_stays_up_to_date() {
+    let lib = library();
+    let store = &lib.store;
+    let upstream = lib.tmp.path().join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    let first = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv1\n");
+    let url = file_url(&upstream);
+    add(
+        store,
+        SkillRecord {
+            source_subpath: None,
+            source_revision: Some(first.clone()),
+            remote_revision: Some(first.clone()),
+            ..git_skill("root", &url)
+        },
+    );
+
+    let read_at_first = cmd::prefetch_skill_remote(store, "root", true, None);
+    let second = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv2\n");
+    store.update_skill_source_revision("root", &second).unwrap();
+    store
+        .update_skill_check_state("root", Some(&second), "up_to_date", None)
+        .unwrap();
+    let checked = check_one(store, "root", read_at_first, None).unwrap();
+
+    assert!(matches!(checked, Checked::Recorded));
+    let after = stored(store, "root");
+    assert_eq!(after.update_status, "up_to_date");
+    assert_eq!(after.remote_revision.as_deref(), Some(second.as_str()));
+}
