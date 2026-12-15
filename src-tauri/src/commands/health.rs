@@ -269,7 +269,9 @@ const UNCONFIRMED_LOCATION: &str = "An older version may have kept more with thi
 /// which one was chosen, and an address sent with it must be that one as
 /// shown. An older watch's folder or branch that may have lost part of its
 /// name is never used unless the owner confirmed it as shown, whatever else
-/// they edited, under the watch's address or another (sm-2eo.7).
+/// they edited, under the watch's address or another (sm-2eo.7). The
+/// suggestion the form was filled from, when one is named, must be one the
+/// skill watches either way.
 pub(crate) fn repoint_target(
     skill_id: &str,
     request: RepointRequest,
@@ -284,6 +286,10 @@ pub(crate) fn repoint_target(
         });
     };
     let watch = watch_of(skill_id, &watches, watch_id)?;
+    // A suggestion named as the origin is checked here too (sm-2eo.7 R9).
+    if let Some(origin_id) = request.origin_watch_id.filter(|id| !id.is_empty()) {
+        origin_of(skill_id, &watches, origin_id)?;
+    }
     let sent = request.git_url.trim();
     if !sent.is_empty() && sent != addresses_shown(&watch.git_url).trim() {
         return Err(AppError::invalid_input(
