@@ -3,6 +3,7 @@
 //! URL form and git's scp-like form, with a query.
 
 use super::*;
+use crate::core::fork_files::{self, ForkConcern};
 use crate::core::watched_upstreams::{self, NewWatch};
 
 /// An https address with a credential and a token in its query.
@@ -16,6 +17,19 @@ pub(super) fn assert_no_marker(shown: &str) {
     for marker in ["sec_marker", "q_marker", "scp_marker", "sec_user"] {
         assert!(!shown.contains(marker), "{marker} in {shown}");
     }
+}
+
+/// Keeps `skill_id`'s watch `watch_id` as a version before sm-2eo.7 R4 did:
+/// without saying that its branch and folder are exactly as given.
+pub(super) fn saved_by_an_older_version(skill_id: &str, watch_id: &str) {
+    let path = fork_files::path_for(ForkConcern::Watch, skill_id).unwrap();
+    let mut file: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    for watch in file["upstreams"].as_array_mut().unwrap() {
+        if watch["id"] == watch_id {
+            watch.as_object_mut().unwrap().remove("components_trusted");
+        }
+    }
+    fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
 }
 
 /// `id`, whose source is gone, with a watched upstream at [`HTTPS_MARKED`]
@@ -136,7 +150,7 @@ fn a_tree_link_query_reaches_no_suggestion_field() {
     assert_eq!(from_the_link.subpath.as_deref(), Some("skills/foo"));
 
     // What an older version saved from such a link.
-    watched_upstreams::add(
+    let older = watched_upstreams::add(
         store,
         "gone",
         NewWatch {
@@ -149,6 +163,7 @@ fn a_tree_link_query_reaches_no_suggestion_field() {
         None,
     )
     .unwrap();
+    saved_by_an_older_version("gone", &older.id);
 
     let (report, json, _) = health(store, false);
     let suggestions: Vec<&SuggestedSource> = report

@@ -2,9 +2,13 @@
 //! upstream is chosen by its id, so its address never has to be shown, and
 //! what the action answers names no secret.
 
-use super::secrets::{assert_no_marker, gone_with_a_marked_watch, HTTPS_MARKED, SCP_MARKED};
+use super::secrets::{
+    assert_no_marker, gone_with_a_marked_watch, saved_by_an_older_version, HTTPS_MARKED, SCP_MARKED,
+};
 use super::*;
-use crate::commands::health::{repoint, repoint_target, RepointResult, RepointTarget};
+use crate::commands::health::{
+    repoint, repoint_target, RepointRequest, RepointResult, RepointTarget,
+};
 use crate::commands::skills::SetSourceResult;
 use crate::core::watched_upstreams::{self, NewWatch};
 
@@ -15,13 +19,22 @@ fn a_suggestion_chosen_by_its_watch_is_pointed_at_the_watched_address() {
     let watch = watched_upstreams::list("gone").unwrap().remove(0);
 
     let shown = "https://host.test/org/repo.git";
-    let target = |watch_id| repoint_target("gone", shown, watch_id, None, None);
+    let target = |watch_id| {
+        let request = RepointRequest {
+            git_url: shown,
+            watch_id,
+            ..RepointRequest::default()
+        };
+        repoint_target("gone", request)
+    };
     assert_eq!(target(Some(&watch.id)).unwrap().git_url, HTTPS_MARKED);
     // An address typed instead is the one used.
+    let typed = RepointRequest {
+        git_url: "https://typed.test/org/repo.git",
+        ..RepointRequest::default()
+    };
     assert_eq!(
-        repoint_target("gone", "https://typed.test/org/repo.git", None, None, None)
-            .unwrap()
-            .git_url,
+        repoint_target("gone", typed).unwrap().git_url,
         "https://typed.test/org/repo.git"
     );
     let err = target(Some("nope")).expect_err("no such watch");
@@ -31,6 +44,15 @@ fn a_suggestion_chosen_by_its_watch_is_pointed_at_the_watched_address() {
 /// `gone` in the library, watching `skills/theme#2` on branch `release#2`
 /// of a plain address: `#` may be part of a branch or a folder name.
 fn gone_with_a_hash_in_its_watch(store: &SkillStore) -> watched_upstreams::WatchedUpstream {
+    gone_watching(store, "release#2", "skills/theme#2")
+}
+
+/// `gone` in the library, watching `subpath` on `branch` of a plain address.
+fn gone_watching(
+    store: &SkillStore,
+    branch: &str,
+    subpath: &str,
+) -> watched_upstreams::WatchedUpstream {
     add(
         store,
         SkillRecord {
@@ -43,8 +65,8 @@ fn gone_with_a_hash_in_its_watch(store: &SkillStore) -> watched_upstreams::Watch
         "gone",
         NewWatch {
             git_url: "https://github.com/fork/skills.git".to_string(),
-            branch: Some("release#2".to_string()),
-            subpath: Some("skills/theme#2".to_string()),
+            branch: Some(branch.to_string()),
+            subpath: Some(subpath.to_string()),
             revision: Some(REVISION.to_string()),
             ..NewWatch::default()
         },
@@ -76,10 +98,13 @@ fn a_suggestion_chosen_by_its_watch_is_pointed_at_the_watch_as_a_whole() {
     // Whatever folder and branch came with it, the watch's own are used.
     let target = repoint_target(
         "gone",
-        "https://github.com/fork/skills.git",
-        Some(&watch.id),
-        Some("skills/theme"),
-        Some("release"),
+        RepointRequest {
+            git_url: "https://github.com/fork/skills.git",
+            watch_id: Some(&watch.id),
+            subpath: Some("skills/theme"),
+            branch: Some("release"),
+            location_given: false,
+        },
     );
     assert_eq!(
         target.unwrap(),
@@ -90,8 +115,16 @@ fn a_suggestion_chosen_by_its_watch_is_pointed_at_the_watch_as_a_whole() {
         }
     );
     // Typed in, they are taken as given.
-    let typed = repoint_target("gone", "https://x.test/y.git", None, Some("a#1"), Some("b"));
-    assert_eq!(typed.unwrap().subpath.as_deref(), Some("a#1"));
+    let typed = RepointRequest {
+        git_url: "https://x.test/y.git",
+        subpath: Some("a#1"),
+        branch: Some("b"),
+        ..RepointRequest::default()
+    };
+    assert_eq!(
+        repoint_target("gone", typed).unwrap().subpath.as_deref(),
+        Some("a#1")
+    );
 }
 
 #[test]
@@ -114,15 +147,101 @@ fn what_a_repoint_answers_names_no_secret() {
     let lib = library();
     add(&lib.store, git_skill("a", TEAM_URL));
     let refused = "https://user:sec_marker@127.0.0.1:1/org/repo.git?tok=q_marker";
-    let err = repoint(
-        &lib.store,
-        "a",
-        refused,
-        None,
-        Some("skills/a"),
-        None,
-        false,
-    )
-    .expect_err("nothing listens there");
+    let request = RepointRequest {
+        git_url: refused,
+        subpath: Some("skills/a"),
+        ..RepointRequest::default()
+    };
+    let err = repoint(&lib.store, "a", request, false).expect_err("nothing listens there");
     assert_no_marker(&err.message);
+}
+
+/// The suggestion the report makes for `gone`, its JSON and its plain text.
+fn suggestion_for_gone(store: &SkillStore) -> (SuggestedSource, String) {
+    let (report, json, _) = health(store, false);
+    let suggestion = report.updates.groups[0].skills[0].suggested_sources[0].clone();
+    (suggestion, format!("{json}\n{}", plain(store)))
+}
+
+#[test]
+fn a_watch_saved_now_keeps_its_branch_and_folder_as_given() {
+    let lib = library();
+    let watch = gone_watching(&lib.store, "release#v=2", "skills/theme#v=2");
+
+    let (suggestion, _) = suggestion_for_gone(&lib.store);
+    let given = (Some("release#v=2"), Some("skills/theme#v=2"));
+    assert_eq!(
+        (suggestion.branch.as_deref(), suggestion.subpath.as_deref()),
+        given
+    );
+    assert!(!suggestion.location_unverified);
+    let request = RepointRequest {
+        git_url: &suggestion.git_url,
+        watch_id: Some(&watch.id),
+        subpath: suggestion.subpath.as_deref(),
+        branch: suggestion.branch.as_deref(),
+        location_given: false,
+    };
+    let target = repoint_target("gone", request).unwrap();
+    assert_eq!((target.branch.as_deref(), target.subpath.as_deref()), given);
+}
+
+#[test]
+fn an_older_watch_shows_nothing_after_a_hash_and_is_used_only_once_its_location_is_confirmed() {
+    let lib = library();
+    let watch = gone_watching(&lib.store, "main#opaque_marker", "skills/foo#opaque_marker");
+    saved_by_an_older_version("gone", &watch.id);
+
+    let (suggestion, shown) = suggestion_for_gone(&lib.store);
+    assert_eq!(
+        (suggestion.branch.as_deref(), suggestion.subpath.as_deref()),
+        (Some("main"), Some("skills/foo"))
+    );
+    assert!(!shown.contains("opaque_marker"), "{shown}");
+    assert!(suggestion.location_unverified);
+    assert!(shown.contains("(confirm its folder and branch)"), "{shown}");
+
+    let shown_location = |location_given| RepointRequest {
+        git_url: &suggestion.git_url,
+        watch_id: Some(&watch.id),
+        subpath: suggestion.subpath.as_deref(),
+        branch: suggestion.branch.as_deref(),
+        location_given,
+    };
+    let unconfirmed = repoint_target("gone", shown_location(false)).expect_err("unconfirmed");
+    assert!(!unconfirmed.message.contains("opaque_marker"));
+    assert_eq!(
+        repoint_target("gone", shown_location(true)).unwrap(),
+        RepointTarget {
+            git_url: watch.git_url.clone(),
+            subpath: Some("skills/foo".to_string()),
+            branch: Some("main".to_string()),
+        }
+    );
+}
+
+#[test]
+fn a_folder_or_branch_edited_keeps_the_watched_address() {
+    let lib = library();
+    gone_with_a_marked_watch(&lib.store, "gone");
+    let watch = watched_upstreams::list("gone").unwrap().remove(0);
+
+    let target = repoint_target(
+        "gone",
+        RepointRequest {
+            git_url: "https://host.test/org/repo.git",
+            watch_id: Some(&watch.id),
+            subpath: Some("skills/other"),
+            branch: Some("main"),
+            location_given: true,
+        },
+    );
+    assert_eq!(
+        target.unwrap(),
+        RepointTarget {
+            git_url: HTTPS_MARKED.to_string(),
+            subpath: Some("skills/other".to_string()),
+            branch: Some("main".to_string()),
+        }
+    );
 }

@@ -69,6 +69,12 @@ pub struct WatchedUpstream {
     /// Why the last check could not resolve the remote.
     #[serde(default)]
     pub check_error: Option<String>,
+    /// Whether `subpath` and `branch` are exactly as given or parsed by a
+    /// version that never took a tree link's query or fragment into them. An
+    /// older version's may end in one, or in a `#` that is part of the name;
+    /// which, nothing kept can tell (sm-2eo.7).
+    #[serde(default)]
+    pub components_trusted: bool,
     /// Fields written by a newer build, kept through a rewrite.
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
@@ -203,6 +209,7 @@ pub fn add(
         moved: false,
         checked_at: None,
         check_error: None,
+        components_trusted: true,
         extra: Map::new(),
     };
     add_unresolved(skill_id, watch)
@@ -517,6 +524,7 @@ fn fork_watch_for(original: &crate::core::skill_store::SkillRecord) -> Option<Wa
         moved: false,
         checked_at: None,
         check_error: None,
+        components_trusted: true,
         extra: Map::new(),
     })
 }

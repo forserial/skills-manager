@@ -51,6 +51,7 @@ use super::skill_store::{SkillRecord, SkillStore};
 use super::skill_update_merge::pending::PendingMerge;
 use super::source_state;
 use super::update_outcome::UpdateOutcome;
+use super::watched_upstreams::WatchedUpstream;
 use super::{audit_policy, central_repo, git_backup, pinning, skill_update_merge};
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,6 +261,9 @@ pub struct SuggestedSource {
     pub git_url: String,
     pub subpath: Option<String>,
     pub branch: Option<String>,
+    /// Whether an older version kept more with the folder or branch, which
+    /// is not shown: pointing the skill at the watch needs them confirmed.
+    pub location_unverified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -591,34 +595,59 @@ fn source_state_of(skill: &SkillRecord) -> Option<SkillState> {
 fn suggested_sources(skill: &SkillRecord) -> Vec<SuggestedSource> {
     source_state::switch_watches(skill)
         .into_iter()
-        .map(|watch| SuggestedSource {
-            git_url: addresses_shown(&watch.git_url),
-            watch_id: watch.id,
-            subpath: location_shown(watch.subpath.as_deref()),
-            branch: location_shown(watch.branch.as_deref()),
+        .map(|watch| {
+            let location = watch_location(&watch);
+            SuggestedSource {
+                git_url: addresses_shown(&watch.git_url),
+                watch_id: watch.id,
+                subpath: location_shown(location.subpath.as_deref()),
+                branch: location_shown(location.branch.as_deref()),
+                location_unverified: location.unverified,
+            }
         })
         .collect()
 }
 
 /// A watch's branch or subpath as it may be shown.
 fn location_shown(part: Option<&str>) -> Option<String> {
-    watch_location(part)
-        .map(|location| addresses_shown(&location))
-        .filter(|shown| !shown.is_empty())
+    part.map(addresses_shown).filter(|shown| !shown.is_empty())
 }
 
-/// A watch's branch or subpath, without what an older version took with it
-/// from a tree link: a query, which can carry a token, and a fragment that
-/// reads as one (`key=value`, or an address). Neither is any part of the
-/// location. Git forbids `?` in a branch name and Windows in a folder name,
-/// but a `#` alone is part of the name: `release#2`, `skills/theme#2`.
-pub(crate) fn watch_location(part: Option<&str>) -> Option<String> {
-    let location = part?.split('?').next().unwrap_or_default();
-    let location = match location.split_once('#') {
-        Some((name, fragment)) if fragment.contains('=') || fragment.contains("://") => name,
-        _ => location,
+/// Where a watched upstream points in its repository.
+pub(crate) struct WatchLocation {
+    pub subpath: Option<String>,
+    pub branch: Option<String>,
+    /// Whether part of what was kept was left out, which may have been part
+    /// of the folder or branch name.
+    pub unverified: bool,
+}
+
+/// A watch's folder and branch: as kept, when this version kept them; an
+/// older version's cut at a `?` or `#`, which it may have taken with them
+/// from a tree link (a query can carry a token). Git takes a `#` in a branch
+/// name, and a folder can have one, so what is cut may have been part of the
+/// name: the location is then unverified.
+pub(crate) fn watch_location(watch: &WatchedUpstream) -> WatchLocation {
+    let is_ambiguous = |part: &Option<String>| {
+        !watch.components_trusted
+            && part
+                .as_deref()
+                .is_some_and(|part| part.contains(['?', '#']))
     };
-    Some(location.to_string()).filter(|location| !location.is_empty())
+    let usable = |part: &Option<String>| {
+        let kept = part.as_deref()?;
+        let name = if is_ambiguous(part) {
+            kept.split(['?', '#']).next()?
+        } else {
+            kept
+        };
+        Some(name.to_string()).filter(|name| !name.is_empty())
+    };
+    WatchLocation {
+        subpath: usable(&watch.subpath),
+        branch: usable(&watch.branch),
+        unverified: is_ambiguous(&watch.subpath) || is_ambiguous(&watch.branch),
+    }
 }
 
 /// The skills that need the owner, one group per cause, repository and

@@ -91,6 +91,7 @@ const unreachable: OwnerGroup = {
       id: "two-id", name: "two", source_type: "git", hold: null,
       suggested_sources: [{
         watch_id: "watch-two", git_url: "https://git.test/fork/skills.git", subpath: "skills/two", branch: "main",
+        location_unverified: false,
       }],
     },
     { id: "three-id", name: "three", source_type: "git", hold: null },
@@ -124,6 +125,7 @@ const troubled: HealthReport = {
       id: "pinned-id", name: "pinned", source_state: "source_gone",
       suggested_sources: [{
         watch_id: "watch-pinned", git_url: "https://git.test/fork/pinned.git", subpath: null, branch: null,
+        location_unverified: false,
       }],
     }],
     unrecorded_checks: [{ id: "stale-id", name: "stale", error: "database or disk is full" }],
@@ -466,6 +468,7 @@ it("points a skill at its watched upstream by the watch, and shows only the scru
     watchId: "watch-two",
     subpath: "skills/two",
     branch: "main",
+    locationGiven: false,
     replaceLibraryCopy: true,
   }]);
   expect(toast.success).toHaveBeenCalledWith("health.repoint.done(two, https://host.test/org/repo.git)");
@@ -491,6 +494,7 @@ it("points a skill at an address typed instead of the suggestion, and never show
     watchId: null,
     subpath: "skills/two",
     branch: "main",
+    locationGiven: true,
     replaceLibraryCopy: false,
   }]);
   const shown = everythingShown();
@@ -505,7 +509,7 @@ function troubledWithAHashInTheWatch(): HealthReport {
           ...skill,
           suggested_sources: [{
             watch_id: "watch-hash", git_url: "https://git.test/fork/skills.git",
-            subpath: "skills/theme#2", branch: "release#2",
+            subpath: "skills/theme#2", branch: "release#2", location_unverified: false,
           }],
         }
       : skill
@@ -513,7 +517,7 @@ function troubledWithAHashInTheWatch(): HealthReport {
   return { ...troubled, updates: { ...troubled.updates, groups: [held, { ...unreachable, skills }] } };
 }
 
-it("points at a watch as a whole until its folder or branch is edited", async () => {
+it("keeps the watch when its folder or branch is edited, and sends the edits with it", async () => {
   await render(troubledWithAHashInTheWatch(), {
     set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
   });
@@ -524,13 +528,60 @@ it("points at a watch as a whole until its folder or branch is edited", async ()
     await choose(form.querySelector("select")!, "two-id");
     await edit(repointFields(form));
     await click(button(form, "health.repoint.submit"));
-    const [call] = calls("set_skill_git_source").slice(-1) as { watchId: string | null; subpath: string; branch: string }[];
-    return [call.watchId, call.subpath, call.branch];
+    const [call] = calls("set_skill_git_source").slice(-1) as {
+      watchId: string | null; subpath: string; branch: string; locationGiven: boolean;
+    }[];
+    return [call.watchId, call.subpath, call.branch, call.locationGiven];
   };
 
-  expect(await submitted(async () => {})).toEqual(["watch-hash", "skills/theme#2", "release#2"]);
-  expect(await submitted((fields) => type(fields.subpath, "skills/theme"))).toEqual([null, "skills/theme", "release#2"]);
-  expect(await submitted((fields) => type(fields.branch, "release"))).toEqual([null, "skills/theme#2", "release"]);
+  expect(await submitted(async () => {})).toEqual(["watch-hash", "skills/theme#2", "release#2", false]);
+  expect(await submitted((fields) => type(fields.subpath, "skills/theme")))
+    .toEqual(["watch-hash", "skills/theme", "release#2", true]);
+  expect(await submitted((fields) => type(fields.branch, "release")))
+    .toEqual(["watch-hash", "skills/theme#2", "release", true]);
+  expect(await submitted((fields) => type(fields.url, "https://git.test/other/skills.git")))
+    .toEqual([null, "skills/theme#2", "release#2", true]);
+});
+
+it("asks the owner to confirm an older watch's folder and branch before pointing at it", async () => {
+  const report = troubledWithAHashInTheWatch();
+  const skills = report.updates.groups[1].skills.map((skill) =>
+    skill.id === "two-id"
+      ? {
+          ...skill,
+          suggested_sources: [{
+            watch_id: "watch-old", git_url: "https://git.test/fork/skills.git",
+            subpath: "skills/theme", branch: "release", location_unverified: true,
+          }],
+        }
+      : skill
+  );
+  await render(
+    { ...report, updates: { ...report.updates, groups: [held, { ...unreachable, skills }] } },
+    { set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" } }
+  );
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  const form = card.querySelector("form")!;
+  await choose(form.querySelector("select")!, "two-id");
+  const submit = button(form, "health.repoint.submit");
+  expect(submit.disabled).toBe(true);
+
+  const confirm = [...form.querySelectorAll("label")]
+    .find((label) => label.textContent?.includes("health.repoint.confirmLocation"))!
+    .querySelector("input")!;
+  await click(confirm);
+  await click(submit);
+
+  expect(calls("set_skill_git_source")).toEqual([{
+    skillId: "two-id",
+    gitUrl: "https://git.test/fork/skills.git",
+    watchId: "watch-old",
+    subpath: "skills/theme",
+    branch: "release",
+    locationGiven: true,
+    replaceLibraryCopy: false,
+  }]);
 });
 
 it("starts the form over for each skill chosen", async () => {
@@ -558,6 +609,7 @@ it("starts the form over for each skill chosen", async () => {
     watchId: null,
     subpath: null,
     branch: null,
+    locationGiven: true,
     replaceLibraryCopy: false,
   });
 });
@@ -595,6 +647,7 @@ it("says why a source could not be changed, keeps the form open, and reloads the
     watchId: null,
     subpath: null,
     branch: null,
+    locationGiven: true,
     replaceLibraryCopy: false,
   }]);
   expect(group("source_unreachable:team").querySelector("form")?.textContent)

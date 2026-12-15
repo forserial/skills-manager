@@ -258,9 +258,15 @@ interface RepointFields {
   subpath: string;
   branch: string;
   replace: boolean;
-  /** The watched upstream the address, folder and branch show, until any
-   *  of them is edited: the backend points the skill at the watch as kept. */
+  /** The watched upstream the address shows, until it is edited: the
+   *  backend points the skill at the address kept with the watch. */
   watchId: string | null;
+  /** The folder and branch are the owner's, edited or confirmed, rather
+   *  than the watch's own. */
+  locationGiven: boolean;
+  /** The watch's folder and branch may have lost part of their names: the
+   *  owner confirms them first. */
+  locationUnverified: boolean;
   error: string | null;
 }
 
@@ -274,6 +280,8 @@ function fieldsFor(skill: OwnerSkill | undefined): RepointFields {
     branch: suggestion?.branch ?? "",
     replace: false,
     watchId: suggestion?.watch_id ?? null,
+    locationGiven: false,
+    locationUnverified: suggestion?.location_unverified ?? false,
     error: null,
   };
 }
@@ -305,6 +313,9 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
     setFields(fieldsFor(skills[0]));
   }
   const edit = (change: Partial<RepointFields>) => setFields({ ...fields, ...change });
+  // Pointing at the watch as kept would use a folder or branch the owner
+  // never saw whole.
+  const awaitsConfirmation = fields.watchId !== null && fields.locationUnverified;
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -319,6 +330,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
           target.watchId,
           given(target.subpath),
           given(target.branch),
+          target.locationGiven,
           target.replace
         );
         toast.success(t("health.repoint.done", { name: result.name, url: result.clone_url }));
@@ -355,7 +367,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
         {t("health.repoint.url")}
         <input
           value={fields.url}
-          onChange={(event) => edit({ url: event.target.value, watchId: null })}
+          onChange={(event) => edit({ url: event.target.value, watchId: null, locationGiven: true })}
           disabled={locked}
           required
           className={cn(INPUT_CLASS, "mt-1 font-mono")}
@@ -366,7 +378,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
           {t("health.repoint.subpath")}
           <input
             value={fields.subpath}
-            onChange={(event) => edit({ subpath: event.target.value, watchId: null })}
+            onChange={(event) => edit({ subpath: event.target.value, locationGiven: true })}
             disabled={locked}
             className={cn(INPUT_CLASS, "mt-1 font-mono")}
           />
@@ -375,12 +387,24 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
           {t("health.repoint.branch")}
           <input
             value={fields.branch}
-            onChange={(event) => edit({ branch: event.target.value, watchId: null })}
+            onChange={(event) => edit({ branch: event.target.value, locationGiven: true })}
             disabled={locked}
             className={cn(INPUT_CLASS, "mt-1 font-mono")}
           />
         </label>
       </div>
+      {awaitsConfirmation && (
+        <label className="flex items-start gap-2 text-[12px] text-secondary">
+          <input
+            type="checkbox"
+            checked={fields.locationGiven}
+            onChange={(event) => edit({ locationGiven: event.target.checked })}
+            disabled={locked}
+            className="mt-0.5"
+          />
+          {t("health.repoint.confirmLocation")}
+        </label>
+      )}
       <label className="flex items-start gap-2 text-[12px] text-secondary">
         <input
           type="checkbox"
@@ -398,7 +422,11 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
       )}
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onClose} disabled={locked} className={BUTTON_CLASS}>{t("common.cancel")}</button>
-        <button type="submit" disabled={locked || fields.url.trim() === ""} className={BUTTON_CLASS}>
+        <button
+          type="submit"
+          disabled={locked || fields.url.trim() === "" || (awaitsConfirmation && !fields.locationGiven)}
+          className={BUTTON_CLASS}
+        >
           {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           {t("health.repoint.submit")}
         </button>

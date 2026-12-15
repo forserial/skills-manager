@@ -322,6 +322,7 @@
       "url": "Git URL",
       "subpath": "Folder in the repository (optional)",
       "branch": "Branch (optional)",
+      "confirmLocation": "The folder and branch shown are right (an older version kept more with them, which is not shown)",
       "replace": "Replace the library copy if the new source has different files",
       "submit": "Point at this source",
       "done": "{{name}} now comes from {{url}}"

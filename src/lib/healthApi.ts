@@ -31,6 +31,9 @@ export interface SuggestedSource {
   git_url: string;
   subpath: string | null;
   branch: string | null;
+  /** An older version kept more with the folder or branch than is shown:
+   *  the owner confirms them before the skill is pointed at the watch. */
+  location_unverified: boolean;
 }
 
 export interface HoldDetail {
@@ -183,14 +186,17 @@ export const getHealthReport = () => invoke<HealthReport>("get_health_report");
 export const checkHealth = () => invoke<HealthReport>("check_health");
 
 /** Point a skill at another Git source, in place: at the watched upstream
- *  `watchId` when given, else at `gitUrl`. Without `replaceLibraryCopy` it
- *  refuses when the new source's files differ from the library copy. */
+ *  `watchId` when given, else at `gitUrl`; with `locationGiven`, at
+ *  `subpath` and `branch` as given rather than the watch's own. Without
+ *  `replaceLibraryCopy` it refuses when the new source's files differ from
+ *  the library copy. */
 export const setSkillGitSource = (
   skillId: string,
   gitUrl: string,
   watchId: string | null,
   subpath: string | null,
   branch: string | null,
+  locationGiven: boolean,
   replaceLibraryCopy: boolean
 ) =>
   invoke<RepointResult>("set_skill_git_source", {
@@ -199,5 +205,6 @@ export const setSkillGitSource = (
     watchId,
     subpath,
     branch,
+    locationGiven,
     replaceLibraryCopy,
   });

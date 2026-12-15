@@ -854,7 +854,8 @@ out.
     }],
     "pinned_in_source_state": [{
       "id": "...", "name": "p", "source_state": "source_gone",
-      "suggested_sources": [{ "watch_id": "...", "git_url": "https://github.com/fork/skills.git", "subpath": "skills/p", "branch": null }]
+      "suggested_sources": [{ "watch_id": "...", "git_url": "https://github.com/fork/skills.git", "subpath": "skills/p", "branch": null,
+                              "location_unverified": false }]
     }],
     "unrecorded_checks": []              // checks whose outcome could not be saved
   },
@@ -909,7 +910,10 @@ out.
   the skill's `suggested_sources` when it has them. A suggestion is a watched
   upstream on record, not one known to still have the skill. Its `git_url`
   is shown without credentials or query; the app points the skill at it by
-  `watch_id`, so the address kept with the watch is used. `keep_local` is `skills
+  `watch_id`, so the address kept with the watch is used. An older version
+  may have kept a tree link's query or fragment with a watch's folder or
+  branch; those are shown cut at the first `?` or `#`, with
+  `location_unverified: true`, and the owner confirms them first. `keep_local` is `skills
   set-source <skill> --local`. `pin` is `skills pin <skill>`. `open_backup` is
   the app's Backup page. Ask the owner before you take any of them on their
   behalf.
