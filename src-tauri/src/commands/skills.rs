@@ -3074,8 +3074,10 @@ fn apply_git_skill_update(
                 )
                 .map_err(AppError::db)?;
             resync_copy_targets(store, &skill.id)?;
-            sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
-            .map_err(AppError::db)?;
+            // sm-2eo.7 R11: accepting a revision is no choice of source.
+            let fetched = SkillEdit::FetchedUpdate { before: skill };
+            sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
+                .map_err(AppError::db)?;
         } else {
             let unchanged = UpdateSkillResult {
                 merge: merge_report.clone(),
@@ -3095,8 +3097,9 @@ fn apply_git_skill_update(
                 .update_skill_check_state(&skill.id, Some(remote_revision), "up_to_date", None)
                 .map_err(AppError::db)?;
             resync_copy_targets(store, &skill.id)?;
-            sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
-            .map_err(AppError::db)?;
+            let fetched = SkillEdit::FetchedUpdate { before: skill };
+            sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
+                .map_err(AppError::db)?;
         }
         let origin = match prepared {
             Some(_) => crate::core::baseline::Origin::Merge,
@@ -4631,10 +4634,12 @@ pub fn rename_tag_internal(
     if new_name == old_name {
         return Ok(Vec::new());
     }
+    // sm-2eo.7 R11: kept as the rename it is, never as the tags it left.
+    let edit = SkillEdit::TagRenamed { from: old_name, to: new_name };
     sync_metadata::with_repo_lock("rename tag", || {
         let affected = store.rename_tag(old_name, new_name)?;
         for skill_id in &affected {
-            sync_metadata::write_skill_edit_unlocked(store, skill_id, SkillEdit::Tags)?;
+            sync_metadata::write_skill_edit_unlocked(store, skill_id, edit)?;
         }
         Ok(affected)
     })
@@ -4654,10 +4659,11 @@ pub fn delete_tag_internal(store: &SkillStore, name: &str) -> Result<Vec<String>
     if name.is_empty() {
         return Err(AppError::invalid_input("Tag name cannot be empty"));
     }
+    let edit = SkillEdit::TagDeleted(name);
     sync_metadata::with_repo_lock("delete tag", || {
         let affected = store.delete_tag(name)?;
         for skill_id in &affected {
-            sync_metadata::write_skill_edit_unlocked(store, skill_id, SkillEdit::Tags)?;
+            sync_metadata::write_skill_edit_unlocked(store, skill_id, edit)?;
         }
         Ok(affected)
     })
@@ -7080,5 +7086,31 @@ mod tests {
             // The file-type bits of a mode are not permissions.
             assert!(permissions_match(&mode(0o100644), &mode(0o644)));
         }
+    }
+
+    #[test]
+    fn review11_normal_update_preserves_incoming_source() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let central = central_repo::skills_dir().join("a");
+        let origin = crate::core::baseline::Origin::Install;
+        crate::core::baseline::record("a", &first, origin, &central).unwrap();
+        sync_metadata::write_all_from_db(&repo.store).unwrap();
+        crate::core::reindex_guard::record_reindex_deferred("adoption in progress");
+        let record = sync_metadata::metadata_dir().join("skills/a.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        meta["source"]["ref"] = serde_json::json!("https://incoming.invalid/owner.git");
+        fs::write(&record, meta.to_string()).unwrap();
+        git_in(&dir, &["commit", "--allow-empty", "-qm", "metadata-only update"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let skill = stored_skill(&repo.store, "a");
+        let source = git_source_from_skill(&skill).unwrap();
+        let result = apply_fetched(&repo.store, &skill, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, "up_to_date");
+        sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+        let kept = stored_skill(&repo.store, "a").source_ref;
+        assert_eq!(kept.as_deref(), Some("https://incoming.invalid/owner.git"));
     }
 }

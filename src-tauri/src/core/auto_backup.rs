@@ -227,6 +227,11 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Outcome {
     if git_backup::ensure_no_interrupted_git_operation(&skills_dir).is_err() {
         return Outcome::Skipped("interrupted git operation");
     }
+    // sm-2eo.7 R11: its pull refuses while the old library is still being
+    // taken in, so the round waits before it commits, not after.
+    if crate::core::reindex_guard::ensure_old_library_in().is_err() {
+        return Outcome::Skipped("old library still being taken in");
+    }
     // Fetch under the lock: a lockless fetch into this directory races
     // clone/reclone, which replace the directory outright. The killable
     // runner (300s deadline) bounds the hang, and the off-lock

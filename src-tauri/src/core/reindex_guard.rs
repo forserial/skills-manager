@@ -109,14 +109,14 @@ fn deferred_marker_path() -> PathBuf {
 }
 
 /// Called with every reindex result. One that succeeds has read the
-/// metadata, and the owner's edits kept while it was put off with it
-/// (sm-2eo.7 R10): they go with its markers.
+/// metadata, and settled the owner's edits kept while it was put off that it
+/// read (sm-2eo.7 R10): its markers go. Edits it did not read stay, and are
+/// kept with until a reindex reads them (R11).
 pub(crate) fn record_reindex_outcome(result: &Result<()>) {
     let path = marker_path();
     match result {
         Ok(()) => {
-            let edits = sync_metadata::deferred_edits_path();
-            for path in [path, deferred_marker_path(), edits] {
+            for path in [path, deferred_marker_path()] {
                 if path.exists() {
                     if let Err(err) = std::fs::remove_file(&path) {
                         log::warn!("reindex succeeded but {} stays: {err}", path.display());

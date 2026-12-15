@@ -5,9 +5,16 @@
 //! (see `Deferral`), and the next reindex would read that record over an
 //! edit the owner made meanwhile. Each such edit is kept here, beside the
 //! database. The writers lay it over the record at once where there is one,
-//! the reindex lays it over what it reads, and it goes once a reindex has
-//! read the metadata. A record that arrives later, a sync's or one a skill
-//! taken in from the old library waited for, gets the edit too.
+//! the reindex lays it over what it reads, and a record that arrives later,
+//! a sync's or one a skill taken in from the old library waited for, gets
+//! the edit too.
+//!
+//! Each edit is kept as what the owner did, never as the whole list it left
+//! in the database: a tag renamed or deleted, a member added or taken out.
+//! So what another device added that the database has not read survives it
+//! (sm-2eo.7 R11). The edits of the skills go once a reindex has read the
+//! skill records, those of the presets once one has read the preset records,
+//! and the file with the last of them, before the reindex markers go.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -30,10 +37,12 @@ pub(crate) fn path() -> PathBuf {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct DeferredEdits {
-    /// A skill's source, by skill id.
+    /// A skill's source the owner chose, by skill id.
     pub skill_sources: BTreeMap<String, SourceMeta>,
-    /// A skill's tags, by skill id.
-    pub skill_tags: BTreeMap<String, Vec<String>>,
+    /// A skill's source an update moved on, by skill id.
+    pub fetched_updates: BTreeMap<String, FetchedUpdate>,
+    /// What the owner did to the tags, in the order they did it.
+    pub tag_edits: Vec<TagEdit>,
     /// The skills deleted.
     pub deleted_skills: BTreeSet<String>,
     /// A preset made, or its name, description or icon changed, by id.
@@ -42,12 +51,55 @@ pub(super) struct DeferredEdits {
     pub deleted_presets: BTreeSet<String>,
     /// Each preset's place, by id, once the presets are put in another order.
     pub preset_order: BTreeMap<String, i32>,
-    /// A preset's members, in their order, once skills are added to it,
-    /// taken out of it or put in another order, by preset id.
-    pub preset_members: BTreeMap<String, Vec<ScenarioSkillMetaFile>>,
+    /// The members added to a preset, by preset id, then skill id.
+    pub members_added: BTreeMap<String, BTreeMap<String, ScenarioSkillMetaFile>>,
+    /// The members taken out of a preset, by preset id.
+    pub members_removed: BTreeMap<String, BTreeSet<String>>,
+    /// Each member's place, by preset id, then skill id, once a preset's
+    /// members are put in another order.
+    pub member_order: BTreeMap<String, BTreeMap<String, i32>>,
     /// The agent toggles changed of a preset's member: by preset id, then
     /// skill id, then agent.
     pub membership_toggles: BTreeMap<String, BTreeMap<String, BTreeMap<String, bool>>>,
+}
+
+/// An update that moved a skill's source on from `from` to `to`. It holds
+/// only for a record that still names `from`: one that names another source
+/// holds another device's change of it, which the update never saw
+/// (sm-2eo.7 R11).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct FetchedUpdate {
+    pub from: SourceMeta,
+    pub to: SourceMeta,
+}
+
+/// What the owner did to tags.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(super) enum TagEdit {
+    /// One skill's tags set, whole.
+    Set { skill_id: String, tags: Vec<String> },
+    /// A tag renamed on every skill.
+    Renamed { from: String, to: String },
+    /// A tag deleted from every skill.
+    Deleted { tag: String },
+}
+
+impl TagEdit {
+    /// The tags `tags`, of skill `skill_id`, with this edit made to them.
+    fn apply(&self, skill_id: &str, tags: &mut Vec<String>) {
+        match self {
+            TagEdit::Set { skill_id: id, tags: set } if id == skill_id => *tags = set.clone(),
+            TagEdit::Set { .. } => {}
+            TagEdit::Renamed { from, to } => {
+                if tags.contains(from) {
+                    tags.retain(|tag| tag != from);
+                    tags.push(to.clone());
+                }
+            }
+            TagEdit::Deleted { tag } => tags.retain(|kept| kept != tag),
+        }
+    }
 }
 
 impl DeferredEdits {
@@ -55,6 +107,11 @@ impl DeferredEdits {
     /// are an error, never taken for none.
     pub(super) fn read() -> Result<Self> {
         Ok(super::read_record(&path())?.unwrap_or_default())
+    }
+
+    /// Whether any edit is kept: the file is there.
+    pub(super) fn are_kept() -> bool {
+        path().exists()
     }
 
     /// Keep the edit `note` adds to those kept, and return them all.
@@ -65,10 +122,67 @@ impl DeferredEdits {
         Ok(edits)
     }
 
+    /// Settle the edits a reindex has read: those of the skills, and those
+    /// of the presets when it read their records too. The file goes with
+    /// the last of them. An error leaves them all kept, for the next
+    /// reindex to read again.
+    pub(super) fn settle(mut self, presets_read: bool) -> Result<()> {
+        self.skill_sources.clear();
+        self.fetched_updates.clear();
+        self.tag_edits.clear();
+        self.deleted_skills.clear();
+        if presets_read {
+            self.clear_preset_edits();
+        }
+        if self.has_preset_edits() {
+            return super::atomic_write_json(&path(), &self);
+        }
+        super::remove_if_there(&path())
+    }
+
+    /// Note the owner's choice of skill `skill_id`'s source: an update kept
+    /// before is moot.
+    pub(super) fn note_source(&mut self, skill_id: &str, source: SourceMeta) {
+        self.fetched_updates.remove(skill_id);
+        self.skill_sources.insert(skill_id.to_string(), source);
+    }
+
+    /// Note an update that moved skill `skill_id`'s source on. Over a source
+    /// the owner chose, it moves that on; over an update kept before, it
+    /// holds where that one did.
+    pub(super) fn note_fetched_update(&mut self, skill_id: &str, update: FetchedUpdate) {
+        if let Some(chosen) = self.skill_sources.get_mut(skill_id) {
+            *chosen = update.to;
+            return;
+        }
+        let from = match self.fetched_updates.remove(skill_id) {
+            Some(earlier) => earlier.from,
+            None => update.from,
+        };
+        let update = FetchedUpdate { from, to: update.to };
+        self.fetched_updates.insert(skill_id.to_string(), update);
+    }
+
+    /// Note `edit` of the tags. Setting a skill's tags makes each earlier
+    /// setting of them moot; the same rename or deletion just made, of each
+    /// skill it changed, is kept once.
+    pub(super) fn note_tag_edit(&mut self, edit: TagEdit) {
+        if let TagEdit::Set { skill_id, .. } = &edit {
+            self.tag_edits.retain(|kept| {
+                !matches!(kept, TagEdit::Set { skill_id: id, .. } if id == skill_id)
+            });
+        }
+        if self.tag_edits.last() != Some(&edit) {
+            self.tag_edits.push(edit);
+        }
+    }
+
     /// Note skill `skill_id` deleted: an edit of it kept before is moot.
     pub(super) fn note_skill_deleted(&mut self, skill_id: &str) {
         self.skill_sources.remove(skill_id);
-        self.skill_tags.remove(skill_id);
+        self.fetched_updates.remove(skill_id);
+        self.tag_edits
+            .retain(|kept| !matches!(kept, TagEdit::Set { skill_id: id, .. } if id == skill_id));
         self.deleted_skills.insert(skill_id.to_string());
     }
 
@@ -76,32 +190,84 @@ impl DeferredEdits {
     pub(super) fn note_preset_deleted(&mut self, preset_id: &str) {
         self.preset_upserts.remove(preset_id);
         self.preset_order.remove(preset_id);
-        self.preset_members.remove(preset_id);
+        self.members_added.remove(preset_id);
+        self.members_removed.remove(preset_id);
+        self.member_order.remove(preset_id);
         self.membership_toggles.remove(preset_id);
         self.deleted_presets.insert(preset_id.to_string());
     }
 
+    /// Note `member` added to its preset, as the database holds it.
+    pub(super) fn note_member_added(&mut self, member: ScenarioSkillMetaFile) {
+        let preset = member.scenario_id.clone();
+        if let Some(removed) = self.members_removed.get_mut(&preset) {
+            removed.remove(&member.skill_id);
+        }
+        let added = self.members_added.entry(preset).or_default();
+        added.insert(member.skill_id.clone(), member);
+    }
+
+    /// Note skill `skill_id` taken out of preset `preset_id`: an edit of it
+    /// there kept before is moot.
+    pub(super) fn note_member_removed(&mut self, preset_id: &str, skill_id: &str) {
+        if let Some(added) = self.members_added.get_mut(preset_id) {
+            added.remove(skill_id);
+        }
+        if let Some(order) = self.member_order.get_mut(preset_id) {
+            order.remove(skill_id);
+        }
+        if let Some(toggles) = self.membership_toggles.get_mut(preset_id) {
+            toggles.remove(skill_id);
+        }
+        let removed = self.members_removed.entry(preset_id.to_string()).or_default();
+        removed.insert(skill_id.to_string());
+    }
+
     /// Lay the edits of the skill `record` is of over it.
     pub(super) fn lay_on_skill(&self, record: &mut SkillMetaFile) {
-        if let Some(source) = self.skill_sources.get(&record.skill_id) {
+        let id = record.skill_id.as_str();
+        if let Some(source) = self.skill_sources.get(id) {
             record.source = source.clone();
         }
-        if let Some(tags) = self.skill_tags.get(&record.skill_id) {
-            record.tags = tags.clone();
+        if let Some(update) = self.fetched_updates.get(id) {
+            if record.source == update.from {
+                record.source = update.to.clone();
+            }
         }
+        if self.tag_edits.is_empty() {
+            return;
+        }
+        let mut tags = record.tags.clone();
+        for edit in &self.tag_edits {
+            edit.apply(id, &mut tags);
+        }
+        record.tags = super::sorted_tags(&tags);
     }
 
     pub(super) fn has_preset_edits(&self) -> bool {
         !(self.preset_upserts.is_empty()
             && self.deleted_presets.is_empty()
             && self.preset_order.is_empty()
-            && self.preset_members.is_empty()
+            && self.members_added.is_empty()
+            && self.members_removed.is_empty()
+            && self.member_order.is_empty()
             && self.membership_toggles.is_empty())
+    }
+
+    fn clear_preset_edits(&mut self) {
+        self.preset_upserts.clear();
+        self.deleted_presets.clear();
+        self.preset_order.clear();
+        self.members_added.clear();
+        self.members_removed.clear();
+        self.member_order.clear();
+        self.membership_toggles.clear();
     }
 
     /// Lay the edits of the presets over the records of `presets` and of
     /// their `members`. A preset changed keeps its place unless the presets
-    /// were put in another order; a member kept keeps its agent toggles but
+    /// were put in another order. A member the owner neither added nor took
+    /// out stays as it is, and a member kept keeps its agent toggles but
     /// those changed.
     pub(super) fn lay_on_presets(
         &self,
@@ -125,29 +291,27 @@ impl DeferredEdits {
                 preset.sort_order = *place;
             }
         }
-        for (id, wanted) in &self.preset_members {
-            let is_wanted = |member: &ScenarioSkillMetaFile| {
-                wanted.iter().any(|it| it.skill_id == member.skill_id)
-            };
-            members.retain(|member| &member.scenario_id != id || is_wanted(member));
-            for want in wanted {
-                let kept = members
-                    .iter_mut()
-                    .find(|member| &member.scenario_id == id && member.skill_id == want.skill_id);
-                match kept {
-                    Some(member) => member.sort_order = want.sort_order,
-                    None => members.push(want.clone()),
-                }
+
+        members.retain(|member| {
+            let removed = self.members_removed.get(&member.scenario_id);
+            !removed.is_some_and(|removed| removed.contains(&member.skill_id))
+        });
+        for added in self.members_added.values().flat_map(BTreeMap::values) {
+            let is_there = members.iter().any(|member| {
+                member.scenario_id == added.scenario_id && member.skill_id == added.skill_id
+            });
+            if !is_there {
+                members.push(added.clone());
             }
         }
-        for (id, skills) in &self.membership_toggles {
-            for (skill_id, tools) in skills {
-                let kept = members
-                    .iter_mut()
-                    .find(|member| &member.scenario_id == id && &member.skill_id == skill_id);
-                if let Some(member) = kept {
-                    member.tools.extend(tools.clone());
-                }
+        for member in members.iter_mut() {
+            let order = self.member_order.get(&member.scenario_id);
+            if let Some(place) = order.and_then(|order| order.get(&member.skill_id)) {
+                member.sort_order = *place;
+            }
+            let toggles = self.membership_toggles.get(&member.scenario_id);
+            if let Some(tools) = toggles.and_then(|by_skill| by_skill.get(&member.skill_id)) {
+                member.tools.extend(tools.clone());
             }
         }
     }

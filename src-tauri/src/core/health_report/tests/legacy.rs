@@ -2785,6 +2785,111 @@ fn review11_empty_marker_key_with_arrived_wal() {
     }
 }
 
+#[test]
+fn review11_intervening_skill_only_reindex_keeps_preset_edit() {
+    use crate::commands::presets::{create_preset_internal, update_preset_internal};
+    let lib = review10_deferred_library();
+    let preset = create_preset_internal(&lib.store, "original", None, None).unwrap();
+    let scenarios = crate::core::sync_metadata::metadata_dir().join("scenarios");
+    let aside = lib.tmp.path().join("incoming");
+    fs::rename(&scenarios, &aside).unwrap();
+    update_preset_internal(&lib.store, &preset.id, "revised", None, None).unwrap();
+    let _ = crate::core::sync_metadata::reindex_from_metadata(&lib.store);
+    fs::rename(&aside, &scenarios).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let presets = lib.store.get_all_scenarios().unwrap();
+    let after = presets.into_iter().find(|p| p.id == preset.id).unwrap();
+    assert_eq!(after.name, "revised");
+}
+
+#[test]
+fn review11_adding_one_preset_member_preserves_unread_member() {
+    use crate::commands::presets::{create_preset_internal, set_preset_skills_internal};
+    let lib = review10_deferred_library();
+    add(&lib.store, git_skill("other", TEAM_URL));
+    let p = create_preset_internal(&lib.store, "shared", None, None).unwrap();
+    let remote_member = crate::core::sync_metadata::metadata_dir()
+        .join("scenario-skills")
+        .join(&p.id)
+        .join("other.json");
+    fs::create_dir_all(remote_member.parent().unwrap()).unwrap();
+    fs::write(&remote_member, json!({
+        "schema_version":1, "scenario_id":p.id, "skill_id":"other", "sort_order":1,
+        "tools":{"x":true}
+    }).to_string()).unwrap();
+    set_preset_skills_internal(&lib.store, &p.id, &["known".into()], true).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let members = lib.store.get_skill_ids_for_scenario(&p.id).unwrap();
+    assert!(members.contains(&"other".into()),
+        "members={members:?}, file={}", remote_member.exists());
+}
+
+#[test]
+fn review11_recover_keep_local_with_record_in_transit() {
+    let lib = review10_deferred_library();
+    let meta = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    let away = lib.tmp.path().join("incoming.json");
+    fs::rename(&meta, &away).unwrap();
+    crate::core::source_state::note_keeping_local("known").unwrap();
+    lib.store.update_skill_after_reinstall(
+        "known", "known", None, "local", None, None, None, None, None, None, None, "local_only"
+    ).unwrap();
+    crate::core::source_state::recover_at_startup(&lib.store);
+    fs::rename(&away, &meta).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    assert_eq!(stored(&lib.store, "known").source_type, "local", "baseline present={}",
+        baseline::load("known").unwrap().is_some());
+}
+
+#[test]
+fn review11_rename_one_tag_preserves_an_unread_tag() {
+    let lib = review10_deferred_library();
+    lib.store.set_tags_for_skill("known", &["old".into()]).unwrap();
+    let path = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["tags"] = json!(["old", "remote"]);
+    fs::write(&path, record.to_string()).unwrap();
+    crate::commands::skills::rename_tag_internal(&lib.store, "old", "new").unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let tags = lib.store.get_tags_map().unwrap().remove("known").unwrap();
+    assert!(tags.contains(&"remote".into()), "tags={tags:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn review11_cleanup_retry_preserves_the_newer_edit() {
+    let lib = review10_deferred_library();
+    let set = |tag: &str| {
+        crate::commands::skills::set_skill_tags_internal(&lib.store, "known", &[tag.into()])
+            .unwrap()
+    };
+    set("first");
+    let path = crate::core::sync_metadata::deferred_edits_path();
+    let held = refuse_moving(&path);
+    let first = crate::core::sync_metadata::reindex_from_metadata(&lib.store);
+    assert!(path.is_file());
+    drop(held);
+    set("latest");
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let tags = lib.store.get_tags_map().unwrap().remove("known").unwrap();
+    assert_eq!(tags, vec!["latest"], "first={first:?}");
+}
+
+#[test]
+fn review11_alternate_record_after_first_reindex() {
+    let lib = review10_deferred_library();
+    let path = crate::core::sync_metadata::metadata_dir().join("skills/known.json");
+    fs::rename(&path, path.with_file_name("incoming.json")).unwrap();
+    let set = |tag: &str| {
+        crate::commands::skills::set_skill_tags_internal(&lib.store, "known", &[tag.into()])
+            .unwrap()
+    };
+    set("deferred");
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    set("later");
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+}
+
 #[cfg(windows)]
 #[test]
 fn review11_repoint_below_replaced_junction() {
@@ -2832,6 +2937,47 @@ fn review11_v2_list_omitted_the_destination() {
     assert_eq!(PathBuf::from(stored(&store, "foo").central_path), old.join("skills/foo"));
 }
 
+#[test]
+fn review11_compound_backup_checks_before_local_commit() {
+    let lib = review10_deferred_library();
+    let skills = central_repo::skills_dir();
+    let remote = lib.tmp.path().join("remote.git");
+    let peer = lib.tmp.path().join("peer");
+    git(&skills, &["init", "-qb", "main"]);
+    let before = commit(&skills, "known/SKILL.md", "---\nname: known\n---\ninitial\n");
+    git(&skills, &["clone", "-q", "--bare", ".", remote.to_str().unwrap()]);
+    git(&skills, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&skills, &["fetch", "-q", "origin"]);
+    git(&skills, &["branch", "--set-upstream-to=origin/main", "main"]);
+    git(&skills, &["clone", "-q", remote.to_str().unwrap(), peer.to_str().unwrap()]);
+    commit(&peer, "incoming.md", "incoming");
+    git(&peer, &["push", "-q", "origin", "main"]);
+    write(&skills, "local-notes.md", "local");
+    fs::write(central_repo::base_dir().join(".legacy-repoint-from"), "pending").unwrap();
+    let err = crate::core::sync_metadata::with_repo_lock("fixture sync", || {
+        crate::commands::git_backup::run_sync_blocking(&lib.store, &skills, "owner changes")
+    }).err().expect("expected adoption refusal");
+    assert!(err.to_string().contains("old library"), "{err:#}");
+    assert_eq!(git(&skills, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn review11_preset_delete_uses_actual_record_filename() {
+    use crate::commands::presets::{create_preset_internal, delete_preset_internal};
+    let lib = review10_deferred_library();
+    let preset = create_preset_internal(&lib.store, "original", None, None).unwrap();
+    let scenarios = crate::core::sync_metadata::metadata_dir().join("scenarios");
+    let path = scenarios.join(format!("{}.json", preset.id));
+    let alternate = scenarios.join("incoming.json");
+    fs::rename(&path, &alternate).unwrap();
+    delete_preset_internal(&lib.store, &preset.id).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+    let presets = lib.store.get_all_scenarios().unwrap();
+    let resurrected = presets.into_iter().any(|p| p.id == preset.id);
+    assert!(!resurrected, "resurrected, alternate file present={}", alternate.exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn review11_failed_rename_remembers_original_folder() {
@@ -2846,6 +2992,58 @@ fn review11_failed_rename_remembers_original_folder() {
     write(&old, "skills/foo/SKILL.md", "---\nname: different\n---\n");
     let store = app_state::initialize_cli_store().unwrap();
     assert_eq!(PathBuf::from(stored(&store, "foo").central_path), old.join("skills/foo"));
+}
+
+#[cfg(windows)]
+#[test]
+fn review11_record_with_uppercase_extension_keeps_its_path() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let incoming = incoming_sync_record(&home);
+    let mut data: Value = serde_json::from_slice(&fs::read(&incoming).unwrap()).unwrap();
+    data["skill_id"] = json!("foo");
+    let path = incoming.with_file_name("FOO.JSON");
+    fs::rename(incoming, &path).unwrap();
+    fs::write(&path, data.to_string()).unwrap();
+    adoption_begun_by_an_older_version(&library);
+    let _ = app_state::initialize_cli_store();
+    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(after["path"], data["path"]);
+}
+
+#[test]
+fn review11_adoption_before_first_inventory_part_arrives() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    let _ = incoming_sync_record(&home);
+    let metadata = library.join("skills/.skills-manager");
+    let saved = home.tmp.path().join("incoming");
+    fs::rename(&metadata, &saved).unwrap();
+    fs::create_dir_all(&metadata).unwrap();
+    adoption_begun_by_an_older_version(&library);
+    let first = app_state::initialize_cli_store();
+    drop(first);
+    let pending = central_repo::skills_awaiting_sync_records().contains("foo");
+    // Deliver only what the other device sent, just as separate file sync does.
+    for name in ["schema.json", "skills", "scenarios"] {
+        if metadata.join(name).exists() {
+            let from = saved.join(name);
+            if from.is_dir() {
+                for entry in fs::read_dir(from).unwrap() {
+                    let entry = entry.unwrap();
+                    fs::copy(entry.path(), metadata.join(name).join(entry.file_name())).unwrap();
+                }
+            } else {
+                fs::copy(from, metadata.join(name)).unwrap();
+            }
+        } else {
+            fs::rename(saved.join(name), metadata.join(name)).unwrap();
+        }
+    }
+    let store = app_state::initialize_cli_store().unwrap();
+    assert!(store.get_skill_by_id("foo").unwrap().is_some(), "pending at first start={pending}");
 }
 
 #[test]
@@ -2956,4 +3154,27 @@ fn review11_agy_a_deployed_hash_proves_only_its_own_skills_folder() {
     fs::remove_dir(&deployed).unwrap();
     let resolved = dunce::simplified(&resolved).to_path_buf();
     assert_eq!(resolved, old.join("skills/bar"), "the link followed foo's hash elsewhere");
+}
+
+/// The preset tool toggle, made while the reindex is put off, survives it
+/// (sm-2eo.7 AGY R11-5).
+#[test]
+fn review11_agy_a_tool_toggle_while_the_reindex_is_put_off_survives_it() {
+    use crate::commands::presets::{create_preset_internal, set_preset_skills_internal};
+    let lib = review10_deferred_library();
+    let preset = create_preset_internal(&lib.store, "shared", None, None).unwrap();
+    set_preset_skills_internal(&lib.store, &preset.id, &["known".into()], true).unwrap();
+    lib.store.set_scenario_skill_tool_enabled(&preset.id, "known", "cursor", true).unwrap();
+    crate::core::sync_metadata::with_repo_lock("fixture", || {
+        crate::core::sync_metadata::write_all_from_db_unlocked(&lib.store)
+    })
+    .unwrap();
+
+    let toggle = crate::commands::sync::record_skill_tool_toggle;
+    toggle(&lib.store, &preset.id, "known", "cursor", false).unwrap();
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+
+    let tools = lib.store.get_scenario_skill_tool_toggles(&preset.id, "known").unwrap();
+    let cursor = tools.iter().find(|tool| tool.tool == "cursor").map(|tool| tool.enabled);
+    assert_eq!(cursor, Some(false), "tools={tools:?}");
 }

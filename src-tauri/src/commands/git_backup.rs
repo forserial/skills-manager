@@ -363,6 +363,8 @@ pub async fn git_backup_pull(
     let skills_dir = central_repo::skills_dir();
     tokio::task::spawn_blocking(move || {
         git_backup::with_repo_lock("git pull", || {
+            // sm-2eo.7 R11: refused before anything changes, the identity too.
+            crate::core::reindex_guard::ensure_old_library_in()?;
             // Merge commits must carry this device's identity too.
             apply_device_identity(&store, &skills_dir);
             // Object merge by default since 3d-β; merge_engine=system is the
@@ -456,6 +458,10 @@ pub(crate) fn run_sync_blocking(
     skills_dir: &Path,
     message: &str,
 ) -> anyhow::Result<SyncOutcome> {
+    // sm-2eo.7 R11: a pull it may need refuses while the old library is
+    // still being taken in, so the whole sync refuses first, before it
+    // commits, rather than after, with its commit left unreported.
+    crate::core::reindex_guard::ensure_old_library_in()?;
     apply_device_identity(store, skills_dir);
 
     // Local changes first — they must be safe before any network step.

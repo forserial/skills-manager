@@ -296,6 +296,22 @@ pub async fn get_skill_tool_toggles(
     .await?
 }
 
+/// Turn `tool` on or off for `skill_id` in the preset `preset_id`, and keep
+/// that in the membership's sync record: while the reindex is put off, the
+/// next one keeps it too (sm-2eo.7 AGY R11-5).
+pub(crate) fn record_skill_tool_toggle(
+    store: &SkillStore,
+    preset_id: &str,
+    skill_id: &str,
+    tool: &str,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    sync_metadata::with_repo_lock("set skill tool toggle", || {
+        store.set_scenario_skill_tool_enabled(preset_id, skill_id, tool, enabled)?;
+        sync_metadata::write_scenario_skill_unlocked(store, preset_id, skill_id, &[tool.into()])
+    })
+}
+
 #[tauri::command]
 pub async fn set_skill_tool_toggle(
     app: AppHandle,
@@ -334,11 +350,8 @@ pub async fn set_skill_tool_toggle(
             }
         }
 
-        sync_metadata::with_repo_lock("set skill tool toggle", || {
-            store.set_scenario_skill_tool_enabled(&preset_id, &skill_id, &tool, enabled)?;
-            sync_metadata::write_all_from_db_unlocked(&store)
-        })
-        .map_err(AppError::db)?;
+        record_skill_tool_toggle(&store, &preset_id, &skill_id, &tool, enabled)
+            .map_err(AppError::db)?;
 
         let is_active = store
             .get_active_scenario_id()
