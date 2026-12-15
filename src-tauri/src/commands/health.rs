@@ -18,7 +18,7 @@ use crate::core::error::AppError;
 use crate::core::git_fetcher::addresses_shown;
 use crate::core::health_report::{self, HealthReport};
 use crate::core::skill_store::SkillStore;
-use crate::core::watched_upstreams;
+use crate::core::watched_upstreams::{self, WatchedUpstream};
 
 /// The report from what is on record. No network.
 #[tauri::command]
@@ -38,10 +38,9 @@ pub async fn check_health(store: State<'_, Arc<SkillStore>>) -> Result<HealthRep
 
 /// Point a skill at another Git source, in place, as `skills set-source`
 /// does: at the watched upstream `watch_id` when given, else at `git_url`
-/// with `subpath` and `branch` as given. With a watch, `subpath_given` and
-/// `branch_given` say which of the two the owner edited, and
-/// `location_confirmed` that they confirmed the watch's own as shown (see
-/// [`RepointRequest`]). Without `replace_library_copy` it refuses when the
+/// with `subpath` and `branch` as given. `subpath_given` and `branch_given`
+/// say which of the two the owner edited, and `location_confirmed` that they
+/// confirmed a watch's own as shown (see [`RepointRequest`]). Without `replace_library_copy` it refuses when the
 /// new source's files differ from the library copy, so nothing that may
 /// exist nowhere else is replaced unasked.
 #[tauri::command]
@@ -134,6 +133,36 @@ fn given(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
+/// Refuse a folder or branch sent without a watch that is one a watch of
+/// the skill shows cut, unless the owner edited or confirmed it: an address
+/// typed over a suggestion leaves its folder and branch as unsure as they
+/// were. A folder or branch shown whole needs nothing.
+fn refuse_a_location_unconfirmed(
+    watches: &[WatchedUpstream],
+    request: RepointRequest,
+) -> Result<(), AppError> {
+    if request.location_confirmed {
+        return Ok(());
+    }
+    let as_shown = |sent: Option<&str>, kept: Option<&str>| {
+        given(sent).is_some_and(|sent| health_report::location_shown(kept).as_deref() == Some(sent))
+    };
+    let unconfirmed = watches.iter().any(|watch| {
+        let location = health_report::watch_location(watch);
+        let subpath = location.subpath_unverified
+            && !request.subpath_given
+            && as_shown(request.subpath, location.subpath.as_deref());
+        let branch = location.branch_unverified
+            && !request.branch_given
+            && as_shown(request.branch, location.branch.as_deref());
+        subpath || branch
+    });
+    match unconfirmed {
+        true => Err(AppError::invalid_input(UNCONFIRMED_LOCATION)),
+        false => Ok(()),
+    }
+}
+
 /// Where a repoint points a skill: an address, with the folder and branch
 /// that go with it.
 #[derive(Debug, PartialEq, Eq)]
@@ -153,33 +182,42 @@ pub(crate) struct RepointRequest<'a> {
     pub subpath: Option<&'a str>,
     pub branch: Option<&'a str>,
     /// Whether `subpath`, and `branch`, are the owner's own edit: with a
-    /// watch named, each replaces the watch's own.
+    /// watch named, each replaces the watch's own. Without one, a folder or
+    /// branch that is not the owner's own edit may be a suggestion's, kept
+    /// as shown under another address.
     pub subpath_given: bool,
     pub branch_given: bool,
-    /// Whether the owner confirmed the watch's folder and branch as shown,
+    /// Whether the owner confirmed a watch's folder and branch as shown,
     /// where an older version may have kept more with them.
     pub location_confirmed: bool,
 }
+
+/// Why a repoint to a watch's folder or branch as shown is refused.
+const UNCONFIRMED_LOCATION: &str = "An older version may have kept more with this watched \
+     upstream's folder or branch than is shown: confirm them, or correct them, and try again";
 
 /// Where to point `skill_id`: at its watched upstream, at the address kept
 /// with the watch whatever came with it, and at the watch's folder and
 /// branch except each one the owner edited; or as given when no watch is
 /// named. The panel shows the watch's address cut down, so only its id says
-/// which one was chosen. An older watch's folder or branch that may have
-/// lost part of its name is never used unless the owner confirmed it as
-/// shown, whatever else they edited (sm-2eo.7).
+/// which one was chosen, and an address sent with it must be that one as
+/// shown. An older watch's folder or branch that may have lost part of its
+/// name is never used unless the owner confirmed it as shown, whatever else
+/// they edited, under the watch's address or another (sm-2eo.7).
 pub(crate) fn repoint_target(
     skill_id: &str,
     request: RepointRequest,
 ) -> Result<RepointTarget, AppError> {
+    let watches = watched_upstreams::list(skill_id)?;
     let Some(watch_id) = request.watch_id else {
+        refuse_a_location_unconfirmed(&watches, request)?;
         return Ok(RepointTarget {
             git_url: request.git_url.to_string(),
             subpath: request.subpath.map(str::to_string),
             branch: request.branch.map(str::to_string),
         });
     };
-    let watch = watched_upstreams::list(skill_id)?
+    let watch = watches
         .into_iter()
         .find(|watch| watch.id == watch_id)
         .ok_or_else(|| {
@@ -187,16 +225,20 @@ pub(crate) fn repoint_target(
                 "Skill {skill_id} watches no upstream {watch_id}; reload the Health page"
             ))
         })?;
+    let sent = request.git_url.trim();
+    if !sent.is_empty() && sent != addresses_shown(&watch.git_url).trim() {
+        return Err(AppError::invalid_input(
+            "The address sent is not the chosen watched upstream's: reload the Health page \
+             and choose again",
+        ));
+    }
     let location = health_report::watch_location(&watch);
     let unconfirmed =
         |unverified: bool, edited: bool| unverified && !edited && !request.location_confirmed;
     if unconfirmed(location.subpath_unverified, request.subpath_given)
         || unconfirmed(location.branch_unverified, request.branch_given)
     {
-        return Err(AppError::invalid_input(
-            "An older version may have kept more with this watched upstream's folder or \
-             branch than is shown: confirm them, or correct them, and try again",
-        ));
+        return Err(AppError::invalid_input(UNCONFIRMED_LOCATION));
     }
     let chosen = |edited: bool, given: Option<&str>, kept: Option<String>| {
         if edited {

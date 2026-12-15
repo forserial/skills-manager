@@ -199,11 +199,12 @@ export const getHealthReport = () => invoke<HealthReport>("get_health_report");
 /** Check the skill sources and the backup remote, then report. */
 export const checkHealth = () => invoke<HealthReport>("check_health");
 
-/** Where to point a skill: the watched upstream `watchId` when given, else
- *  `gitUrl` with `subpath` and `branch` as given. With a watch, each of
- *  `subpath` and `branch` the owner edited (`subpathGiven`, `branchGiven`)
- *  replaces the watch's own, and `locationConfirmed` says the owner
- *  confirmed the watch's own as shown. */
+/** Where to point a skill: the watched upstream `watchId` when given, with
+ *  `gitUrl` as the watch shows it, else `gitUrl` with `subpath` and `branch`
+ *  as given. `subpathGiven` and `branchGiven` say which of the two the owner
+ *  edited: with a watch, each replaces the watch's own. `locationConfirmed`
+ *  says the owner confirmed a watch's folder and branch as shown, needed for
+ *  one shown cut and not edited, whatever the address. */
 export interface RepointTarget {
   gitUrl: string;
   watchId: string | null;

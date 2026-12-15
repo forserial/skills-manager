@@ -917,7 +917,8 @@ out.
   branch; those are shown cut at the first `?` or `#`, with
   `location_unverified: true` and `subpath_unverified` or
   `branch_unverified` saying which. The owner confirms each one shown cut,
-  or replaces it, first: replacing one confirms nothing about the other.
+  or replaces it, first: replacing one confirms nothing about the other,
+  and neither does typing another address over the suggestion's.
   The plain output names the folder and the branch it asks about. A fork of
   a skill whose recorded folder or branch has a `?` or `#` watches it the
   same way. `keep_local` is `skills set-source <skill> --local`. `pin` is `skills pin <skill>`. `open_backup` is

@@ -515,8 +515,8 @@ it("points a skill at an address typed instead of the suggestion, and never show
     watchId: null,
     subpath: "skills/two",
     branch: "main",
-    subpathGiven: true,
-    branchGiven: true,
+    subpathGiven: false,
+    branchGiven: false,
     locationConfirmed: false,
     replaceLibraryCopy: false,
   }]);
@@ -564,7 +564,7 @@ it("keeps the watch when its folder or branch is edited, and sends the edits wit
   expect(await submitted((fields) => type(fields.branch, "release")))
     .toEqual(["watch-hash", "skills/theme#2", "release", false, true]);
   expect(await submitted((fields) => type(fields.url, "https://git.test/other/skills.git")))
-    .toEqual([null, "skills/theme#2", "release#2", true, true]);
+    .toEqual([null, "skills/theme#2", "release#2", false, false]);
 });
 
 it("asks the owner to confirm an older watch's folder and branch before pointing at it", async () => {
@@ -666,6 +666,42 @@ it("asks about an older watch's folder until it is confirmed or edited, whatever
   ]);
 });
 
+it("keeps an older watch's folder unsure when only the address is edited, and the watch while the address is the same", async () => {
+  await render(troubledWithAnOlderFolder(), {
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
+  });
+  const card = group("source_unreachable:team");
+  const open = async () => {
+    await click(button(card, "health.actions.pointAtAnotherSource"));
+    const form = card.querySelector("form")!;
+    await choose(form.querySelector("select")!, "two-id");
+    return form;
+  };
+  const confirmation = (form: HTMLFormElement) =>
+    [...form.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("health.repoint.confirmLocation"))
+      ?.querySelector("input") ?? null;
+  const addressed = async (url: string) => {
+    const form = await open();
+    await type(repointFields(form).url, url);
+    expect(button(form, "health.repoint.submit").disabled).toBe(true);
+    await click(confirmation(form)!);
+    await click(button(form, "health.repoint.submit"));
+  };
+
+  await addressed("https://git.test/fork/skills.git ");
+  await addressed("https://git.test/other/skills.git");
+
+  const sent = {
+    skillId: "two-id", subpath: "skills/theme", branch: "release",
+    subpathGiven: false, branchGiven: false, locationConfirmed: true, replaceLibraryCopy: false,
+  };
+  expect(calls("set_skill_git_source")).toEqual([
+    { ...sent, gitUrl: "https://git.test/fork/skills.git", watchId: "watch-old" },
+    { ...sent, gitUrl: "https://git.test/other/skills.git", watchId: null },
+  ]);
+});
+
 it("starts the form over for each skill chosen", async () => {
   await render(troubled, { set_skill_git_source: new Error("the new source's files differ") });
   const card = group("source_unreachable:team");
@@ -691,8 +727,8 @@ it("starts the form over for each skill chosen", async () => {
     watchId: null,
     subpath: null,
     branch: null,
-    subpathGiven: true,
-    branchGiven: true,
+    subpathGiven: false,
+    branchGiven: false,
     locationConfirmed: false,
     replaceLibraryCopy: false,
   });
@@ -731,8 +767,8 @@ it("says why a source could not be changed, keeps the form open, and reloads the
     watchId: null,
     subpath: null,
     branch: null,
-    subpathGiven: true,
-    branchGiven: true,
+    subpathGiven: false,
+    branchGiven: false,
     locationConfirmed: false,
     replaceLibraryCopy: false,
   }]);

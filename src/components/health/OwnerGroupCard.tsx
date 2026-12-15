@@ -258,14 +258,17 @@ interface RepointFields {
   subpath: string;
   branch: string;
   replace: boolean;
-  /** The watched upstream the address shows, until it is edited: the
-   *  backend points the skill at the address kept with the watch. */
+  /** The suggestion the form was filled from, by address and watch. */
+  suggestedUrl: string | null;
+  suggestedWatchId: string | null;
+  /** The watched upstream the address shows, while it is the suggestion's:
+   *  the backend points the skill at the address kept with the watch. */
   watchId: string | null;
   /** The owner edited the folder, or the branch: it replaces the watch's own. */
   subpathEdited: boolean;
   branchEdited: boolean;
   /** The watch's folder, or branch, may have lost part of its name: the
-   *  owner confirms it, or replaces it, first. */
+   *  owner confirms it, or replaces it, first, whatever the address. */
   subpathUnverified: boolean;
   branchUnverified: boolean;
   /** The owner confirmed the watch's folder and branch as shown. */
@@ -282,6 +285,8 @@ function fieldsFor(skill: OwnerSkill | undefined): RepointFields {
     subpath: suggestion?.subpath ?? "",
     branch: suggestion?.branch ?? "",
     replace: false,
+    suggestedUrl: suggestion?.git_url ?? null,
+    suggestedWatchId: suggestion?.watch_id ?? null,
     watchId: suggestion?.watch_id ?? null,
     subpathEdited: false,
     branchEdited: false,
@@ -319,11 +324,16 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
     setFields(fieldsFor(skills[0]));
   }
   const edit = (change: Partial<RepointFields>) => setFields({ ...fields, ...change });
-  // Pointing at the watch as kept would use a folder or branch the owner
-  // never saw whole. Editing one of them says nothing about the other.
+  // The address still the suggestion's keeps its watch.
+  const editUrl = (url: string) => {
+    const isSuggested = fields.suggestedUrl !== null && url.trim() === fields.suggestedUrl.trim();
+    edit({ url, watchId: isSuggested ? fields.suggestedWatchId : null });
+  };
+  // A suggested folder or branch kept as shown may be one the owner never saw
+  // whole, under the watch's address or another. Editing one of them says
+  // nothing about the other.
   const awaitsConfirmation =
-    fields.watchId !== null &&
-    ((fields.subpathUnverified && !fields.subpathEdited) || (fields.branchUnverified && !fields.branchEdited));
+    (fields.subpathUnverified && !fields.subpathEdited) || (fields.branchUnverified && !fields.branchEdited);
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -332,8 +342,6 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
     const name = skills.find((skill) => skill.id === target.skillId)?.name ?? target.skillId;
     void run(async () => {
       try {
-        // Without a watch, everything is the owner's own.
-        const typed = target.watchId === null;
         const result = await setSkillGitSource(
           target.skillId,
           {
@@ -341,8 +349,8 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
             watchId: target.watchId,
             subpath: given(target.subpath),
             branch: given(target.branch),
-            subpathGiven: typed || target.subpathEdited,
-            branchGiven: typed || target.branchEdited,
+            subpathGiven: target.subpathEdited,
+            branchGiven: target.branchEdited,
             locationConfirmed: target.locationConfirmed,
           },
           target.replace
@@ -381,7 +389,7 @@ function RepointForm({ skills, locked, saving, run, onClose, onChanged }: Repoin
         {t("health.repoint.url")}
         <input
           value={fields.url}
-          onChange={(event) => edit({ url: event.target.value, watchId: null })}
+          onChange={(event) => editUrl(event.target.value)}
           disabled={locked}
           required
           className={cn(INPUT_CLASS, "mt-1 font-mono")}

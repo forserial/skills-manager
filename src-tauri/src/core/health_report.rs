@@ -648,7 +648,7 @@ fn suggested_sources(skill: &SkillRecord) -> Vec<SuggestedSource> {
 }
 
 /// A watch's branch or subpath as it may be shown.
-fn location_shown(part: Option<&str>) -> Option<String> {
+pub(crate) fn location_shown(part: Option<&str>) -> Option<String> {
     part.map(addresses_shown).filter(|shown| !shown.is_empty())
 }
 

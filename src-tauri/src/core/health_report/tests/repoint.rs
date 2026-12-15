@@ -328,3 +328,77 @@ fn an_older_watch_with_only_its_branch_edited_still_needs_its_folder_confirmed()
         Some("skills/foo-2")
     );
 }
+
+/// An address typed over a suggestion leaves its folder as unsure as it
+/// was: kept as shown, it is confirmed or edited first. A folder or branch
+/// shown whole needs nothing.
+#[test]
+fn a_new_address_keeps_an_older_watchs_folder_unconfirmed() {
+    let lib = library();
+    let watch = gone_watching(&lib.store, "release", "skills/theme#readme");
+    saved_by_an_older_version("gone", &watch.id);
+    let typed = RepointRequest {
+        git_url: "https://github.com/other/skills.git",
+        subpath: Some("skills/theme"),
+        branch: Some("release"),
+        ..RepointRequest::default()
+    };
+
+    repoint_target("gone", typed).expect_err("the folder is unconfirmed");
+    let confirmed = RepointRequest {
+        location_confirmed: true,
+        ..typed
+    };
+    assert_eq!(
+        repoint_target("gone", confirmed).unwrap(),
+        RepointTarget {
+            git_url: "https://github.com/other/skills.git".to_string(),
+            subpath: Some("skills/theme".to_string()),
+            branch: Some("release".to_string()),
+        }
+    );
+    let edited = RepointRequest {
+        subpath_given: true,
+        ..typed
+    };
+    assert!(repoint_target("gone", edited).is_ok());
+}
+
+#[test]
+fn a_new_address_takes_a_whole_folder_and_branch_as_shown() {
+    let lib = library();
+    gone_watching(&lib.store, "release", "skills/theme");
+    let typed = RepointRequest {
+        git_url: "https://github.com/other/skills.git",
+        subpath: Some("skills/theme"),
+        branch: Some("release"),
+        ..RepointRequest::default()
+    };
+
+    assert_eq!(
+        repoint_target("gone", typed).unwrap().subpath.as_deref(),
+        Some("skills/theme")
+    );
+}
+
+/// A watch chosen by its id is pointed at its own address: one sent with
+/// it that is not that address, as shown, is refused rather than dropped.
+#[test]
+fn a_watch_chosen_with_another_address_is_refused() {
+    let lib = library();
+    let watch = gone_watching(&lib.store, "release", "skills/theme");
+    let request = |git_url| RepointRequest {
+        git_url,
+        watch_id: Some(&watch.id),
+        ..RepointRequest::default()
+    };
+
+    repoint_target("gone", request("https://github.com/other/skills.git"))
+        .expect_err("another address");
+    assert_eq!(
+        repoint_target("gone", request(" https://github.com/fork/skills.git "))
+            .unwrap()
+            .git_url,
+        "https://github.com/fork/skills.git"
+    );
+}
