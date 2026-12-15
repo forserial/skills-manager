@@ -1780,7 +1780,8 @@ fn held_revision_probe() {
     assert_eq!(auto_hold(&a), Some(hold));
 
     // A manual update that reaches the repository ends a day's wait at
-    // once. The remote moved on, so the next round tries again.
+    // once. Its hold is remembered at the revision it saw, so the next round
+    // skips the skill instead of staging the same update again (sm-2eo.7).
     let third = commit(&up, "skills/a/notes.md", "notes v3\n");
     plant_failures(&url, 6);
     assert!(backing_off(&stored(&repo.store, &a)));
@@ -1791,11 +1792,16 @@ fn held_revision_probe() {
     );
     assert!(!backing_off(&stored(&repo.store, &a)));
     assert_eq!(reachability(&url).unwrap().consecutive_failures, 0);
+    let manual_hold = auto_hold(&a).expect("the manual update's hold is remembered");
+    assert_eq!(
+        (manual_hold.remote_revision.as_str(), manual_hold.manual),
+        (third.as_str(), true)
+    );
     let attempts = update_attempts(&repo.store, &a);
     let round = run_round_blocking(&repo.store).unwrap();
-    assert_eq!((round.held_back, round.skipped_held), (1, 0));
-    assert_eq!(update_attempts(&repo.store, &a), attempts + 1);
-    assert_eq!(auto_hold(&a).unwrap().remote_revision, third);
+    assert_eq!((round.held_back, round.skipped_held), (0, 1));
+    assert_eq!(update_attempts(&repo.store, &a), attempts);
+    assert_eq!(auto_hold(&a), Some(manual_hold));
 
     // Completing a merge forgets the hold. The local edit is kept.
     let merged = cmd::update_git_skill_with(
@@ -2509,4 +2515,47 @@ fn temporary_repository_probe() {
         .filter(|name| name.starts_with("skills-manager-remote-"))
         .collect();
     assert!(left.is_empty(), "left behind: {left:?}");
+}
+
+/// A repository whose refs only system git can read (libgit2 is not told
+/// where the made-up host is) answers without the branch a skill asks for:
+/// the branch is missing, the repository is not unreachable, and its wait
+/// ends. A transfer that failed since objects last came stays outstanding.
+#[test]
+fn missing_branch_does_not_leave_the_repository_in_backoff() {
+    run_probe("missing_branch_probe");
+}
+
+#[test]
+#[ignore = "run by missing_branch_does_not_leave_the_repository_in_backoff in a child process"]
+fn missing_branch_probe() {
+    let Some(root) = probe_root() else {
+        return;
+    };
+    let _repo = test_repo();
+    for name in ["up", "transfer"] {
+        let up = root.join(name);
+        write(&up, "SKILL.md", "---\nname: a\n---\nv1\n");
+        init_upstream(&up);
+        commit(&up, "notes.md", "notes\n");
+    }
+    let url = format!("{FAKE_HOST}up");
+    plant_failures(&url, 1);
+
+    let err = git_fetcher::resolve_remote_revision(&url, Some("missing"), None).unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("Unable to resolve remote revision"),
+        "{err:#}"
+    );
+    let entry = reachability(&url).unwrap();
+    assert_eq!((entry.consecutive_failures, entry.retry_after), (0, None));
+
+    let transfer = format!("{FAKE_HOST}transfer");
+    plant_transfer_failures(&transfer, 1);
+    git_fetcher::resolve_remote_revision(&transfer, Some("missing"), None).unwrap_err();
+    let entry = reachability(&transfer).unwrap();
+    assert_eq!(entry.consecutive_failures, 1);
+    assert!(entry.failed_in_transfer && entry.retry_after.is_some());
 }

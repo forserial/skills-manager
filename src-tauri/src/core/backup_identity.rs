@@ -28,14 +28,14 @@ use super::{
     git_credentials,
 };
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const SETTING: &str = "backup_remote_contacts";
+pub(super) const SETTING: &str = "backup_remote_contacts";
 /// A replaced backup remote ages out of the record instead of piling up.
 const MAX_BACKUP_REMOTES: usize = 16;
 /// Skill sources are capped apart, so they never push out the backup remote.
@@ -160,6 +160,21 @@ impl Kept {
             None => scope == Scope::Backup && self.contact.remote == remote,
         }
     }
+
+    /// When the contact ended; `None`, which sorts first, when that cannot
+    /// be read.
+    fn ended(&self) -> Option<DateTime<Utc>> {
+        DateTime::parse_from_rfc3339(&self.contact.at)
+            .ok()
+            .map(|at| at.with_timezone(&Utc))
+    }
+}
+
+/// Of `kept`, newest kept first, the contact that ended last; on a tie, the
+/// one kept last. A record arriving late from a delayed writer never stands
+/// for a contact that ended after it.
+fn latest(kept: impl DoubleEndedIterator<Item = Kept>) -> Option<Kept> {
+    kept.rev().max_by_key(Kept::ended)
 }
 
 /// What a libgit2 credentials callback offered, read after the operation.
@@ -279,11 +294,20 @@ fn finish<T>(
 /// Record the end of a libgit2 contact with a skill source in the library's
 /// settings, beside the backup remote's, so every remote contact can be
 /// reviewed. They are capped apart and never count as the backup's own.
+///
+/// Both records keep the time the contact ended, taken once: a wait for the
+/// first never dates the second after a later contact (sm-2eo.7).
 pub(crate) fn note_source_contact(url: &str, observer: &CredentialObserver, succeeded: bool) {
+    let ended_at = Utc::now();
+    let source = observer.source();
+    if succeeded {
+        // sm-2eo.7
+        super::remote_contacts::note_source_success_at(url, Some(source), ended_at);
+    }
     let Some(dir) = source_contacts_library() else {
         return;
     };
-    if let Err(error) = persist(&dir, url, Scope::Source, observer.source(), succeeded) {
+    if let Err(error) = persist_at(&dir, url, Scope::Source, source, succeeded, ended_at) {
         log::warn!(
             "Could not record which credential reached a skill source: {}",
             backup_health::sanitize(&format!("{error:#}"))
@@ -310,6 +334,28 @@ pub fn remote_contacts(skills_dir: &Path) -> Result<Vec<RemoteContact>> {
     }
 }
 
+/// The contact these records keep with `url` in `scope`, if it succeeded:
+/// libgit2's contacts were kept here before `remote_contacts` kept successes
+/// apart (sm-2eo.7). Only the newest contact per endpoint is kept, so a
+/// failure since hides it. A record that cannot be read has none.
+pub(crate) fn last_success(
+    skills_dir: &Path,
+    scope: super::remote_contacts::ContactScope,
+    url: &str,
+) -> Option<RemoteContact> {
+    let conn = backup_health::connection(skills_dir, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()??;
+    let scope = match scope {
+        super::remote_contacts::ContactScope::Backup => Scope::Backup,
+        super::remote_contacts::ContactScope::Source => Scope::Source,
+    };
+    let endpoint = backup_health::endpoint_key(url);
+    let remote = backup_health::sanitize(url.trim());
+    let kept = stored(&conn).ok()?.into_iter();
+    latest(kept.filter(|kept| kept.is_for(scope, &endpoint, &remote)))
+        .map(|kept| kept.contact)
+        .filter(|contact| contact.succeeded)
+}
+
 /// Fill in the last contact with origin, through its fetch or any push URL.
 pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
     let Some(fetch_url) = git_backup::raw_remote_url(dir) else {
@@ -328,14 +374,12 @@ pub(super) fn apply(dir: &Path, status: &mut GitBackupStatus) -> Result<()> {
         .iter()
         .map(|url| (backup_health::endpoint_key(url), backup_health::sanitize(url.trim())))
         .collect();
-    status.last_remote_contact = stored(&conn)?
-        .into_iter()
-        .find(|kept| {
-            endpoints
-                .iter()
-                .any(|(endpoint, remote)| kept.is_for(Scope::Backup, endpoint, remote))
-        })
-        .map(|kept| kept.contact);
+    let kept = stored(&conn)?.into_iter().filter(|kept| {
+        endpoints
+            .iter()
+            .any(|(endpoint, remote)| kept.is_for(Scope::Backup, endpoint, remote))
+    });
+    status.last_remote_contact = latest(kept).map(|kept| kept.contact);
     Ok(())
 }
 
@@ -437,6 +481,11 @@ struct Attempt<T> {
     used: Vec<CredentialSource>,
     /// Secret values offered, kept out of the error.
     secrets: Vec<String>,
+    /// The source a check before a push got in with, and when: a successful
+    /// contact even if the push itself is then refused (sm-2eo.7).
+    checked_in: Option<(CredentialSource, DateTime<Utc>)>,
+    /// When the operation ended: an attempt is made once its result is in.
+    ended_at: DateTime<Utc>,
 }
 
 impl<T> Attempt<T> {
@@ -446,7 +495,18 @@ impl<T> Attempt<T> {
             result,
             used: vec![source],
             secrets: Vec::new(),
+            checked_in: None,
+            ended_at: Utc::now(),
         }
+    }
+
+    /// This push, made after `check` got in, if it did.
+    fn checked_by(mut self, check: &Attempt<()>) -> Self {
+        self.checked_in = check
+            .result
+            .is_ok()
+            .then_some((check.source, check.ended_at));
+        self
     }
 
     /// The host refused the stored token before any ref could change.
@@ -483,6 +543,8 @@ impl Attempt<()> {
                 .and_then(|()| Err(anyhow::anyhow!("the remote check passed"))),
             used: self.used,
             secrets: self.secrets,
+            checked_in: None,
+            ended_at: self.ended_at,
         }
     }
 }
@@ -515,11 +577,11 @@ fn checked_push<T>(
     }
     let stored_check = check(true);
     if !stored_check.stored_token_turned_away() {
-        return run(true);
+        return run(true).checked_by(&stored_check);
     }
     let helper_check = check(false);
     if helper_check.result.is_ok() {
-        return run(false).after(stored_check);
+        return run(false).checked_by(&helper_check).after(stored_check);
     }
     // Nothing got in, so nothing is sent: the checks' failure is the push's.
     if helper_check.helper_answered() {
@@ -545,6 +607,8 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
         result,
         used,
         mut secrets,
+        checked_in,
+        ended_at,
     } = attempt;
     if let Some((cred, _)) = git_credentials::split_credentials_from_url(url) {
         secrets.extend(git_credentials::credential_secrets(&cred.username, &cred.password));
@@ -556,14 +620,41 @@ fn record<T>(settings: Option<&Path>, url: &str, scope: Scope, attempt: Attempt<
         explain(scrub(error, &secrets, from_http), &used, not_found)
     });
     if let Some(dir) = settings {
-        if let Err(error) = persist(dir, url, scope, source, result.is_ok()) {
+        if let Err(error) = persist_at(dir, url, scope, source, result.is_ok(), ended_at) {
             log::warn!(
                 "Could not record which credential reached the backup remote: {}",
                 backup_health::sanitize(&format!("{error:#}"))
             );
         }
+        // sm-2eo.7: the last successful contact, a push's check included,
+        // as of when the check got in.
+        let answered = if result.is_ok() {
+            Some((source, ended_at))
+        } else {
+            checked_in
+        };
+        if let Some((answered, at)) = answered.filter(|_| scope.is_backup()) {
+            super::remote_contacts::note_backup_success_at(dir, url, answered, at);
+        }
     }
     result
+}
+
+/// A successful backup contact through `source` that ended `at`, recorded as
+/// every attempt is: for tests that deliver attempts in another order than
+/// they ended, as a delayed writer can.
+#[cfg(test)]
+pub(crate) fn record_backup_contact_at(
+    skills_dir: &Path,
+    url: &str,
+    source: CredentialSource,
+    at: DateTime<Utc>,
+) {
+    let attempt = Attempt {
+        ended_at: at,
+        ..Attempt::new(source, Ok(()))
+    };
+    let _ = record(Some(skills_dir), url, Scope::Backup, attempt);
 }
 
 /// `error` without any offered secret, URL user part, query or header value,
@@ -1176,12 +1267,27 @@ impl Trace {
     }
 }
 
+/// [`persist_at`] for a contact that ends now.
+#[cfg(test)]
 fn persist(
     dir: &Path,
     url: &str,
     scope: Scope,
     source: CredentialSource,
     succeeded: bool,
+) -> Result<()> {
+    persist_at(dir, url, scope, source, succeeded, Utc::now())
+}
+
+/// [`persist`] for a contact that ended `at`: the same time the contact
+/// record keeps for it, so one contact is one time (sm-2eo.7).
+fn persist_at(
+    dir: &Path,
+    url: &str,
+    scope: Scope,
+    source: CredentialSource,
+    succeeded: bool,
+    at: DateTime<Utc>,
 ) -> Result<()> {
     let Some(mut conn) = backup_health::connection(dir, OpenFlags::SQLITE_OPEN_READ_WRITE)? else {
         return Ok(());
@@ -1190,6 +1296,14 @@ fn persist(
     let remote = backup_health::sanitize(url.trim());
     let endpoint = backup_health::endpoint_key(url);
     let mut kept = stored(&tx)?;
+    // A delayed writer's contact that ended before the one on record is no
+    // news about the endpoint.
+    let later_on_record = kept.iter().any(|record| {
+        record.is_for(scope, &endpoint, &remote) && record.ended().is_some_and(|ended| ended > at)
+    });
+    if later_on_record {
+        return Ok(());
+    }
     kept.retain(|record| !record.is_for(scope, &endpoint, &remote));
     kept.insert(
         0,
@@ -1197,7 +1311,7 @@ fn persist(
             contact: RemoteContact {
                 remote,
                 credential_source: source,
-                at: Utc::now().to_rfc3339(),
+                at: at.to_rfc3339(),
                 succeeded,
             },
             endpoint: Some(endpoint),

@@ -6,8 +6,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use super::{
-    central_repo, copy_journal, scenario_service, skill_metadata,
-    skill_store::{SkillStore, SkillTargetRecord},
+    central_repo, content_hash, copy_journal, scenario_service, skill_metadata,
+    skill_store::{SkillRecord, SkillStore, SkillTargetRecord},
     sync_engine, sync_metadata, tool_adapters, tool_service,
 };
 
@@ -187,6 +187,7 @@ fn initialize_store_inner(
             }
         }
     }
+    repoint_after_legacy_adoption(&store); // sm-2eo.7
 
     timings.skill_count = store.get_all_skills().map(|s| s.len()).unwrap_or(0);
 
@@ -198,9 +199,19 @@ fn initialize_store_inner(
 
     super::swap_leftovers::recover_at_startup(&store); // sm-69q.23: before the reindex looks for folders
     if sync_metadata::metadata_exists() {
-        let step = Instant::now();
-        reindex_or_rebuild_metadata(&store)?;
-        timings.reindex_from_metadata_ms = Some(step.elapsed().as_millis());
+        // Until a reindex reads the metadata, no write replaces or deletes a
+        // record (sm-2eo.7).
+        if let Err(put_off) = super::reindex_guard::ensure_old_library_in() {
+            central_repo::record_startup_error(format!("{put_off:#}"));
+            // As the reindex would: a snapshot part synced opens nothing, and
+            // nothing a skill taken in waits for is settled on it (R9).
+            sync_metadata::ensure_complete_skill_snapshot()
+                .context("Failed to reindex from sync metadata")?;
+        } else {
+            let step = Instant::now();
+            reindex_or_rebuild_metadata(&store)?;
+            timings.reindex_from_metadata_ms = Some(step.elapsed().as_millis());
+        }
     }
 
     let step = Instant::now();
@@ -318,6 +329,258 @@ impl StartupTimings {
     }
 }
 
+/// The old `~/.agent-skills` library moved in whichever opened it first, the
+/// app or an ordinary CLI command, so whichever opens the store points what
+/// still names it at the library: the paths its database recorded and the
+/// links deployed from it, each once what it names has moved in. A skill
+/// that moves in gets the sync record it lacks, without which the next
+/// reindex would take it as deleted on another device. Never fatal; the
+/// marker stays until nothing failed, every such record is written, and all
+/// of the old library is in. On a library no sync snapshot is in, nor on
+/// its way, records wait for one, kept aside: the old library is in until
+/// one arrives (sm-2eo.7 R12). Nothing while a record kept aside cannot be
+/// read: it is never written over (R16).
+fn repoint_after_legacy_adoption(store: &SkillStore) {
+    if let Err(err) = central_repo::ensure_awaited_sync_records_readable() {
+        central_repo::record_startup_error(format!(
+            "central repo: what names the old library is not rewritten, because the record of \
+             the skills taken in from it that wait for a sync snapshot cannot be read as this \
+             version keeps it ({err:#})"
+        ));
+        return;
+    }
+    if sync_metadata::snapshot_here_or_arriving() {
+        if let Err(err) = central_repo::resume_awaited_sync_records() {
+            central_repo::record_startup_error(format!(
+                "sync metadata: the records of the skills taken in from the old library, kept \
+                 for a sync snapshot, are not written now one is here ({err:#})"
+            ));
+        }
+    }
+    let mut repoint = match central_repo::take_legacy_repoint_from() {
+        Ok(Some(repoint)) => repoint,
+        Ok(None) => return,
+        Err(err) => {
+            central_repo::record_startup_error(format!(
+                "central repo: what names the old library is not rewritten, because the record \
+                 of taking it in cannot be read as this version keeps it ({err:#})"
+            ));
+            return;
+        }
+    };
+    let in_old_library = |path: &str| {
+        central_repo::relative_below_old(Path::new(path), &repoint.from, &repoint.to).is_some()
+    };
+    let waiting: Vec<String> = match store.get_all_skills() {
+        Ok(skills) => skills
+            .into_iter()
+            .filter(|skill| in_old_library(&skill.central_path))
+            .map(|skill| skill.id)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    // Before any of them leaves the old library: a start that stops before
+    // writing a record writes it at the next (sm-2eo.7 R8).
+    if let Err(err) = repoint.await_sync_records(waiting) {
+        central_repo::record_startup_error(format!(
+            "central repo: what names the old library {} is not rewritten, because the \
+             skills still to have a sync record cannot be kept ({err:#})",
+            repoint.from.display()
+        ));
+        return;
+    }
+    if repoint.can_prove_moves() {
+        prove_what_moved(store, &mut repoint);
+    }
+    let rebase = Rebase::WhatMoved(&repoint);
+    let failures = repoint_paths(store, &repoint.from, &repoint.to, rebase).unwrap_or_else(|err| {
+        central_repo::record_startup_error(format!(
+            "central repo: repointing what names the old library {} failed ({err:#})",
+            repoint.from.display()
+        ));
+        1
+    });
+    let pending: Vec<String> = repoint.pending_sync_ids().iter().cloned().collect();
+    let settled = sync_metadata::write_missing_skill_records(store, &pending)
+        .and_then(|settled| repoint.sync_records_settled(&settled));
+    if let Err(err) = settled {
+        central_repo::record_startup_error(format!(
+            "sync metadata: the records of the skills taken in from the old library cannot \
+             be written ({err:#}); the next start writes them"
+        ));
+    }
+    if failures > 0 {
+        return;
+    }
+    if !repoint.pending_sync_ids().is_empty() {
+        if sync_metadata::snapshot_here_or_arriving() {
+            return;
+        }
+        if let Err(err) = central_repo::await_snapshot_for_sync_records() {
+            central_repo::record_startup_error(format!(
+                "central repo: the skills taken in from the old library {} wait for a sync \
+                 snapshot to write their records in, but its record cannot be kept aside \
+                 ({err:#}); the next start tries again",
+                repoint.from.display()
+            ));
+        }
+        return;
+    }
+    if let Err(err) = central_repo::clear_legacy_repoint_from() {
+        central_repo::record_startup_error(format!(
+            "central repo: what names the old library {} is rewritten, but its record cannot \
+             be cleared ({err:#}); the next start clears it",
+            repoint.from.display()
+        ));
+    }
+}
+
+/// Prove which of what an old skill's row names in the old library moved
+/// in without a record of it: the skill's folder, and a local folder it was
+/// taken from. One is taken for moved in where nothing is left at its old
+/// path, no row names the same path here, and the folder there is a skill
+/// folder holding what the content hash its row keeps says (sm-2eo.7 R9).
+/// A name proves nothing: another folder may have it (sm-2eo.7 R14). A row
+/// names a folder through whichever path leads there (sm-2eo.7 R10).
+fn prove_what_moved(store: &SkillStore, repoint: &mut central_repo::LegacyRepoint) {
+    // A row that cannot be read leaves the proof to a start that can.
+    let Ok(skills) = store.get_all_skills_strict() else {
+        return;
+    };
+    let claims = Claims::of(skills.iter().flat_map(recorded_paths).map(Path::new));
+    let mut proven = Vec::new();
+    for skill in &skills {
+        let Some(hash) = skill.content_hash.as_deref().filter(|hash| !hash.is_empty()) else {
+            continue;
+        };
+        // Each path the row records in the old library.
+        let mut rels: Vec<PathBuf> = Vec::new();
+        for path in recorded_paths(skill) {
+            let rel = central_repo::relative_below_old(Path::new(path), &repoint.from, &repoint.to);
+            if let Some(rel) = rel.filter(|rel| !rels.contains(rel)) {
+                rels.push(rel);
+            }
+        }
+        for rel in &rels {
+            let here = repoint.to.join(rel);
+            let may_have_moved = !repoint.moved_in(rel)
+                && !central_repo::is_taken(&repoint.from.join(rel))
+                && skill_metadata::is_valid_skill_dir(&here)
+                && !claims.names(&here);
+            if !may_have_moved {
+                continue;
+            }
+            let proves = content_hash::hash_directory(&here).is_ok_and(|actual| actual == hash);
+            if let (true, Ok(digest)) = (proves, central_repo::entry_digest(&here)) {
+                proven.push((rel.clone(), digest));
+            }
+        }
+    }
+    for (rel, digest) in proven {
+        repoint.prove_moved(&rel, digest);
+    }
+    if let Err(err) = repoint.finish_proving() {
+        central_repo::record_startup_error(format!(
+            "central repo: what was proven moved in from the old library {} cannot be kept \
+             ({err:#}); it is proven again at the next start",
+            repoint.from.display()
+        ));
+    }
+}
+
+/// The paths a skill's row records: its folder first, then where it was
+/// taken from, as given and as resolved.
+fn recorded_paths(skill: &SkillRecord) -> impl Iterator<Item = &str> {
+    std::iter::once(skill.central_path.as_str())
+        .chain(skill.source_ref.as_deref())
+        .chain(skill.source_ref_resolved.as_deref())
+}
+
+/// Where the paths the rows record lead, on disk (sm-2eo.7 R10).
+struct Claims {
+    places: Vec<PathBuf>,
+}
+
+impl Claims {
+    /// Where each of `paths` leads. A relative one, as a URL is, leads to
+    /// nothing here, and neither does one that cannot be followed.
+    fn of<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
+        let places = paths
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| dunce::canonicalize(path).ok())
+            .collect();
+        Claims { places }
+    }
+
+    /// Whether a row names `folder`, through whichever path leads there.
+    fn names(&self, folder: &Path) -> bool {
+        let Ok(place) = dunce::canonicalize(folder) else {
+            return false;
+        };
+        self.places.iter().any(|claimed| same_place(claimed, &place))
+    }
+}
+
+/// Whether `a` and `b` name the same place, as this platform compares names:
+/// without regard to case on Windows.
+fn same_place(a: &Path, b: &Path) -> bool {
+    let parts = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .map(|part| if cfg!(windows) { part.to_lowercase() } else { part })
+            .collect()
+    };
+    parts(a) == parts(b)
+}
+
+/// Whether `skill`'s row names one of `paths` as its folder, however each
+/// is spelled.
+fn names_its_folder(skill: &SkillRecord, paths: &[&Path]) -> bool {
+    let own = dunce::simplified(Path::new(&skill.central_path));
+    paths.iter().any(|path| same_place(dunce::simplified(path), own))
+}
+
+/// Which paths under the old location a repoint rewrites.
+#[derive(Clone, Copy)]
+enum Rebase<'a> {
+    /// The whole library moved: every one.
+    Everything,
+    /// Some of the old library moved in: only what the adoption moved, and
+    /// only once it is here. Whatever else is at the same path here may be
+    /// another skill's (sm-2eo.7 R6). A path that has not moved in (another
+    /// skill already where it would go) is kept, and counts as a failure
+    /// until it does (sm-2eo.7 R9).
+    WhatMoved(&'a central_repo::LegacyRepoint),
+}
+
+impl Rebase<'_> {
+    /// Whether `rel`, a path under the old location, moved to `moved`, the
+    /// same path under the new one.
+    fn has_moved(&self, rel: &Path, moved: &Path) -> bool {
+        match self {
+            Rebase::Everything => true,
+            Rebase::WhatMoved(repoint) => repoint.moved_in(rel) && central_repo::is_taken(moved),
+        }
+    }
+
+    /// Whether what is at `moved` still holds what was at `rel` when it
+    /// moved in, as what was kept of it then says, or else as the content
+    /// hash of the skill naming it does: a folder put in its place is
+    /// another's (sm-2eo.7 R9). An error when it cannot be read.
+    fn holds_what_moved(&self, rel: &Path, moved: &Path, hash: Option<&str>) -> Result<bool> {
+        let Rebase::WhatMoved(repoint) = self else {
+            return Ok(true);
+        };
+        if repoint.holds_what_moved(rel, moved)? {
+            return Ok(true);
+        }
+        let hash = hash.filter(|hash| !hash.is_empty());
+        Ok(hash.is_some_and(|hash| {
+            content_hash::hash_directory(moved).is_ok_and(|actual| actual == hash)
+        }))
+    }
+}
+
 /// After the library moved, point what still names the old location at the new
 /// one: DB paths, and the symlinks deployed into agent and project skills
 /// directories. Project deployments have no target records and startup sync
@@ -330,31 +593,17 @@ impl StartupTimings {
 /// read by the agents of all of them. Returns how many links could not be
 /// inspected or repointed.
 fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usize> {
-    let rebase = |path: &str| -> Option<String> {
-        let rel = Path::new(path).strip_prefix(from).ok()?;
-        Some(to.join(rel).to_string_lossy().to_string())
-    };
-    for mut skill in store.get_all_skills()? {
-        let mut changed = false;
-        if let Some(path) = rebase(&skill.central_path) {
-            skill.central_path = path;
-            changed = true;
-        }
-        for field in [&mut skill.source_ref, &mut skill.source_ref_resolved] {
-            if let Some(path) = field.as_deref().and_then(|p| rebase(p)) {
-                *field = Some(path);
-                changed = true;
-            }
-        }
-        if changed {
-            store.upsert_skill(&skill)?;
-        }
-    }
+    repoint_paths(store, from, to, Rebase::Everything)
+}
+
+/// [`repoint_after_move`], rewriting what `rebase` says. Rows that could not
+/// be read, and paths still waiting to move in, count as failures too.
+fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase<'_>) -> Result<usize> {
+    let mut failures = rebase_recorded_paths(store, from, to, rebase)?;
 
     // A link that became a copy last time, whose rows could not be updated,
     // is a copy now and not a link to repoint: its rows are brought to what is
     // there, or the marker stays so the next launch tries again.
-    let mut failures = 0;
     if let Err(err) = scenario_service::reconcile_stored_copies(store) {
         failures += 1;
         central_repo::record_startup_error(format!("central repo: {err}"));
@@ -374,14 +623,16 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
         .map(|target| PathBuf::from(&target.target_path))
         .collect();
     let mut readers: HashMap<PathBuf, BTreeSet<String>> = HashMap::new();
+    // The skills each recorded link deploys: one alone proves, by its content
+    // hash, what is where the link would go, as it does for its row
+    // (sm-2eo.7 R10).
+    let mut deploys: HashMap<PathBuf, BTreeSet<&str>> = HashMap::new();
     for target in &targets {
-        readers
-            .entry(scenario_service::ownership_key(
-                Path::new(&target.target_path),
-                &mut memo,
-            ))
-            .or_default()
-            .insert(target.tool.clone());
+        let key = scenario_service::ownership_key(Path::new(&target.target_path), &mut memo);
+        if target.mode == "symlink" {
+            deploys.entry(key.clone()).or_default().insert(&target.skill_id);
+        }
+        readers.entry(key).or_default().insert(target.tool.clone());
     }
     let adapters = tool_adapters::all_tool_adapters(store);
     let mut roots: Vec<(PathBuf, Option<&str>)> = adapters
@@ -461,26 +712,53 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => Err(err),
         };
-        let moved = pointee.and_then(|pointee| {
-            let Ok(rel) = pointee.strip_prefix(from) else {
-                return Ok(None);
+        let key = scenario_service::ownership_key(&link, &mut memo);
+        let deployed = match deploys.get(&key).map(|ids| ids.iter().collect::<Vec<_>>()) {
+            Some(ids) if ids.len() == 1 => store.get_skill_by_id(ids[0]).ok().flatten(),
+            _ => None,
+        };
+        let moved = pointee.map_err(anyhow::Error::from).and_then(|pointee| {
+            let Some(rel) = central_repo::relative_below_old(&pointee, from, to) else {
+                return Ok(LinkMove::Elsewhere);
             };
-            let moved = to.join(rel);
-            Ok(moved.try_exists()?.then_some(moved))
+            let moved = to.join(&rel);
+            // The deployed skill's content hash proves only its own folder:
+            // a link pointed by hand at another proves nothing of it
+            // (sm-2eo.7 AGY R11-6).
+            let deployed_hash = deployed
+                .as_ref()
+                .filter(|skill| names_its_folder(skill, &[&pointee, &moved]))
+                .and_then(|skill| skill.content_hash.clone());
+            if !rebase.has_moved(&rel, &moved) {
+                return Ok(match central_repo::is_taken(&pointee) {
+                    true => LinkMove::Waiting,
+                    false => LinkMove::Elsewhere,
+                });
+            }
+            if !moved.try_exists()? {
+                return Ok(LinkMove::Elsewhere);
+            }
+            Ok(match rebase.holds_what_moved(&rel, &moved, deployed_hash.as_deref())? {
+                true => LinkMove::To(moved),
+                false => LinkMove::Waiting,
+            })
         });
         let moved = match moved {
-            Ok(Some(moved)) => moved,
-            Ok(None) => continue,
+            Ok(LinkMove::To(moved)) => moved,
+            Ok(LinkMove::Elsewhere) => continue,
+            Ok(LinkMove::Waiting) => {
+                failures += 1;
+                continue;
+            }
             Err(err) => {
                 failures += 1;
                 central_repo::record_startup_error(format!(
-                    "central repo: cannot inspect {} to repoint it ({err})",
+                    "central repo: cannot inspect {} to repoint it ({err:#})",
                     link.display()
                 ));
                 continue;
             }
         };
-        let key = scenario_service::ownership_key(&link, &mut memo);
         let link_readers = readers.get(&key).into_iter().flatten().map(String::as_str);
         match sync_engine::deploy_skill_with_fallback(
             &moved,
@@ -507,6 +785,78 @@ fn repoint_after_move(store: &SkillStore, from: &Path, to: &Path) -> Result<usiz
         }
     }
     Ok(failures)
+}
+
+/// Where a deployed link that resolves under the old location goes.
+enum LinkMove {
+    /// Somewhere else, or nothing is where it would go: left as it is.
+    Elsewhere,
+    /// Still in the old library, or what is where it would go is not what
+    /// moved there: see [`Rebase::WhatMoved`].
+    Waiting,
+    To(PathBuf),
+}
+
+/// Point the paths the database records under `from` at `to`, as `rebase`
+/// says, and count what is left to do: a row that cannot be read (its paths
+/// are rewritten once it can be), and each path still under `from`, however
+/// it is spelled, that has not moved in or no longer holds what did.
+fn rebase_recorded_paths(
+    store: &SkillStore,
+    from: &Path,
+    to: &Path,
+    rebase: Rebase<'_>,
+) -> Result<usize> {
+    let (skills, mut unfinished) = match store.get_all_skills_strict() {
+        Ok(skills) => (skills, 0),
+        Err(err) => {
+            central_repo::record_startup_error(format!(
+                "central repo: a skill row cannot be read ({err:#}); paths in it that name {} \
+                 are rewritten once it can be",
+                from.display()
+            ));
+            (store.get_all_skills()?, 1)
+        }
+    };
+    for mut skill in skills {
+        let (name, hash) = (skill.name.clone(), skill.content_hash.clone());
+        let mut changed = false;
+        let paths = std::iter::once(&mut skill.central_path)
+            .chain(skill.source_ref.iter_mut())
+            .chain(skill.source_ref_resolved.iter_mut());
+        for path in paths {
+            let Some(rel) = central_repo::relative_below_old(Path::new(path.as_str()), from, to)
+            else {
+                continue;
+            };
+            let moved = to.join(&rel);
+            if !rebase.has_moved(&rel, &moved) {
+                unfinished += 1;
+                continue;
+            }
+            let refused = match rebase.holds_what_moved(&rel, &moved, hash.as_deref()) {
+                Ok(true) => None,
+                Ok(false) => Some(format!(
+                    "{} is not what moved there from {path}",
+                    moved.display()
+                )),
+                Err(err) => Some(format!("cannot read {} ({err:#})", moved.display())),
+            };
+            if let Some(refused) = refused {
+                central_repo::record_startup_error(format!(
+                    "central repo: the skill {name} keeps naming {path}: {refused}"
+                ));
+                unfinished += 1;
+                continue;
+            }
+            *path = moved.to_string_lossy().to_string();
+            changed = true;
+        }
+        if changed {
+            store.upsert_skill(&skill)?;
+        }
+    }
+    Ok(unfinished)
 }
 
 /// Journal a repointed link that became a copy at `link`, for the rows naming

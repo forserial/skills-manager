@@ -127,6 +127,12 @@ struct HoldSlot {
     /// The epoch of the decision whose row set `published`.
     #[serde(skip_serializing)]
     published_epoch: u64,
+    /// The held outcome `hold` is, as the row of the decision that left it
+    /// named it: `held_removals`, `held_overwrites` or `held_merge_conflict`.
+    /// An identity is one outcome, so it holds for the slot's whole `hold`.
+    /// `None` in a slot kept before slots named it (sm-2eo.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_as: Option<String>,
 }
 
 /// Decisions of a hold episode whose rows, written, hold its skill as
@@ -336,6 +342,7 @@ pub fn reserve(
     });
     let met_again = identity.is_some() && slot.hold == identity;
     let mut moved = slot.moved_on(identity, epoch);
+    moved.held_as = named_hold(moved.held_as, met_again, row.as_ref().and_then(held_as));
     let reserved = match (row, owner) {
         (Some(_), _) if met_again => {
             // Its row is settled among the episode's by this epoch, later.
@@ -466,7 +473,8 @@ pub fn end_hold(store: &SkillStore, skill_id: &str) {
 /// End the hold of `skill_id` for an update attempt that decided at
 /// `decided` and changed nothing, writing no row. Best effort.
 pub fn end_hold_as_decided(store: &SkillStore, skill_id: &str, decided: Option<&DecidedAt>) {
-    let _ = store.in_write_transaction(|conn| settle(conn, skill_id, &HoldMark::Ends, decided));
+    let _ =
+        store.in_write_transaction(|conn| settle(conn, skill_id, &HoldMark::Ends, None, decided));
 }
 
 /// End the holds of `skill_ids`, as one owner action taken now: what a
@@ -618,11 +626,26 @@ fn settle_holds(conn: &Connection, draft: &AuditDraft) -> rusqlite::Result<bool>
         end_active_hold(conn, skill_id)?;
         return Ok(true);
     }
-    settle(conn, skill_id, &draft.hold, draft.decided_at.as_ref())
+    settle(
+        conn,
+        skill_id,
+        &draft.hold,
+        held_as(draft),
+        draft.decided_at.as_ref(),
+    )
+}
+
+/// The held outcome `row` names, for a row that holds its skill.
+fn held_as(row: &AuditDraft) -> Option<String> {
+    match row.hold {
+        HoldMark::Holds(_) => held_outcome_named(row.detail.as_deref()?).map(wire_name),
+        _ => None,
+    }
 }
 
 /// Apply `mark` to the hold of `skill_id` for an attempt that decided at
-/// `decided` (now, when `None`), and say whether the row it comes with is
+/// `decided` (now, when `None`), with `held_as` the held outcome its row
+/// names, and say whether the row it comes with is
 /// news: a hold the skill is in already is not, though meeting it again
 /// moves it on to this attempt's epoch. An attempt that decided before the
 /// epoch that left the skill's hold changes nothing, and its hold is news
@@ -634,6 +657,7 @@ fn settle(
     conn: &Connection,
     skill_id: &str,
     mark: &HoldMark,
+    held_as: Option<String>,
     decided: Option<&DecidedAt>,
 ) -> rusqlite::Result<bool> {
     let identity = match mark {
@@ -657,12 +681,25 @@ fn settle(
     if epoch < slot.epoch {
         return Ok(news_when_decided && !met_again);
     }
-    set_hold_slot(
-        conn,
-        skill_id,
-        &slot.moved_on(identity.map(str::to_string), epoch),
-    )?;
+    let mut moved = slot.moved_on(identity.map(str::to_string), epoch);
+    moved.held_as = named_hold(moved.held_as, met_again, held_as);
+    set_hold_slot(conn, skill_id, &moved)?;
     Ok(!met_again)
+}
+
+/// The held outcome a slot names once a row naming `row_held_as` settles
+/// it. A hold met again keeps the outcome its slot names, and a slot kept
+/// before slots named it learns it from the row (sm-2eo.7).
+fn named_hold(
+    slot_held_as: Option<String>,
+    met_again: bool,
+    row_held_as: Option<String>,
+) -> Option<String> {
+    if met_again {
+        slot_held_as.or(row_held_as)
+    } else {
+        row_held_as
+    }
 }
 
 /// Settle `row`, the final row of an attempt in a hold episode, and say
@@ -692,6 +729,69 @@ fn settle_episode_row(
     }
     set_hold_slot(conn, skill_id, &slot)?;
     Ok(news)
+}
+
+/// The skills an update attempt left in a hold, manual or automatic, each
+/// with the held outcome the hold's own episode named: `None` for a hold
+/// kept before holds named it, or whose record cannot be read, which is held
+/// all the same (sm-2eo.7). Reads only; a database that does not answer is
+/// an error, never a library with no holds.
+pub(crate) fn active_holds(
+    store: &SkillStore,
+) -> Result<std::collections::BTreeMap<String, Option<UpdateOutcome>>, crate::core::error::AppError>
+{
+    let conn = store
+        .conn
+        .lock()
+        .map_err(|_| crate::core::error::AppError::db("the database connection is poisoned"))?;
+    read_active_holds(&conn).map_err(crate::core::error::AppError::db)
+}
+
+fn read_active_holds(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::BTreeMap<String, Option<UpdateOutcome>>> {
+    let mut slots = conn.prepare("SELECT key, value FROM settings WHERE substr(key, 1, ?2) = ?1")?;
+    let rows = slots.query_map(
+        params![ACTIVE_HOLD_KEY_PREFIX, ACTIVE_HOLD_KEY_PREFIX.len() as i64],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut holds = std::collections::BTreeMap::new();
+    for row in rows {
+        let (key, value) = row?;
+        let Some(skill_id) = key.strip_prefix(ACTIVE_HOLD_KEY_PREFIX) else {
+            continue;
+        };
+        let held_as = match serde_json::from_str::<HoldSlot>(&value) {
+            Ok(slot) if slot.hold.is_none() => continue,
+            Ok(slot) => slot.held_as.as_deref().and_then(held_outcome_called),
+            Err(_) => None,
+        };
+        holds.insert(skill_id.to_string(), held_as);
+    }
+    Ok(holds)
+}
+
+/// The held outcome whose wire name is `name`.
+fn held_outcome_called(name: &str) -> Option<UpdateOutcome> {
+    HELD_OUTCOMES
+        .into_iter()
+        .find(|outcome| wire_name(outcome) == name)
+}
+
+const HELD_OUTCOMES: [UpdateOutcome; 3] = [
+    UpdateOutcome::HeldRemovals,
+    UpdateOutcome::HeldOverwrites,
+    UpdateOutcome::HeldMergeConflict,
+];
+
+/// The held outcome a hold row's detail names: `<source>; <outcome> — …`.
+fn held_outcome_named(detail: &str) -> Option<UpdateOutcome> {
+    HELD_OUTCOMES.into_iter().find(|outcome| {
+        let name = wire_name(outcome);
+        detail
+            .split("; ")
+            .any(|part| part == name || part.starts_with(&format!("{name} ")))
+    })
 }
 
 /// Whether `skill_id` is still in the hold episode `episode`.

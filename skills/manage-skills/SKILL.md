@@ -788,6 +788,219 @@ A project must be registered before any project command touches it. `<project>` 
 - If a project path no longer exists (`path_exists: false`), `deploy`, `undeploy` and `import` are refused. Ask the user whether it moved; do not `projects add` a new path on their behalf. `projects remove` still works to unregister it.
 - Project commands cannot be combined with `--skills-root`.
 
+## Does anything need the owner? `health`
+
+`health` gives one report on whether anything needs the owner. It covers
+skills that are held or stuck in a source state, the backup, the last
+successful contact with each remote, the automatic update rounds, and an old
+`~/.agent-skills` library still being taken in. The app's Health page shows
+the same report.
+
+```bash
+"$SM" --json health                 # what is on record; contacts no remote
+"$SM" --json health --check         # check the skill sources and the backup remote first
+"$SM" --skills-root <path> --json health   # the library at <path>
+```
+
+- **Offline by default.** Without `--check` the command reads only what is on
+  record and contacts nothing, so it is cheap to run at any time.
+- **`--check`** first checks every skill that has a source and is not already
+  in a source state, pinned skills included, as `skills check --all --force`
+  does. Each branch of a Git or skills.sh repository is read once for all
+  the skills installed from it: one lookup of its head (`ls-remote`), then,
+  only when the head moved and skills installed from its folders must be
+  compared with it, one fetch of the objects that comparison needs. Skills
+  of one repository on two branches make two such reads. Each local or
+  imported skill is compared with its
+  source folder. Then, when a backup remote is set up, it fetches from that
+  remote's fetch address. Skills in `source_gone` or `source_unreachable` are
+  left for a named `skills update`, and watched upstreams are not read. A
+  check records what it finds on each skill and
+  each contact. It changes no skill files, pins or local edits, and pushes
+  nothing. It needs the network and can take a while.
+- **`--skills-root <path>`** reports on that library. Its skills, holds,
+  rounds and remote contacts are kept in its own namespaced state folder, as
+  for every other command.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | Nothing needs the owner. |
+| `1` | The report could not be made, for example because the library database could not be opened. |
+| `2` | The CLI rejected an argument or flag. |
+| `3` | Something needs the owner. The whole report is already on stdout. stderr says how many groups of skills need the owner, how many checks could not be recorded, and whether the backup or the old library does. |
+
+With `--json`, stdout holds one object. On exit `3`, stderr also carries
+`{"ok": false, "code": "COMMAND_FAILED", "message": "Owner action required: ..."}`.
+Read the report from stdout, not from that envelope. The following excerpt
+shows the report's shape; `...` stands for an RFC 3339 time or a field left
+out.
+
+```jsonc
+{
+  "generated_at": "2026-12-14T10:00:00+00:00",
+  "checked": false,                    // true after --check
+  "needs_owner": true,
+  "updates": {
+    "total": 6, "needs_owner": 4,      // skills, and those that need the owner
+    "counts": { "up_to_date": 1, "pinned": 1, "held_overwrites": 1, "source_unreachable": 3, ... },
+    "groups": [{
+      "id": "source_unreachable:<repository key>:<error digest>",
+      "cause": "source_unreachable",
+      "repository": { "key": "<repository key>", "url": "https://github.com/team/skills" },
+      "error": "fatal: unable to access ...: 403",   // stated once for the group
+      "since": null,                     // when a hold began; null for failures
+      "last_checked_at": "...", "next_retry_at": "...",
+      "actions": ["retry", "point_at_another_source", "keep_local", "pin"],
+      "skills": [{ "id": "...", "name": "a", "source_type": "git", "hold": null }]
+    }],
+    "pinned_in_source_state": [{
+      "id": "...", "name": "p", "source_state": "source_gone",
+      "suggested_sources": [{ "watch_id": "...", "git_url": "https://github.com/fork/skills.git", "subpath": "skills/p", "branch": null,
+                              "location_unverified": false, "subpath_unverified": false, "branch_unverified": false }]
+    }],
+    "unrecorded_checks": []              // checks whose outcome could not be saved
+  },
+  "backup": {
+    "configured": true, "needs_owner": true, "status": "push_failed",
+    "remote_url": "https://github.com/me/backup.git", "branch": "main",
+    "last_successful_push": "...", "last_failed_push": "...", "consecutive_push_failures": 2,
+    "commits_waiting": 2, "last_error": "remote: Repository not found.",
+    "credential_source": "stored_token", "last_contact_at": "...", "last_contact_succeeded": false,
+    "prefer_stored_token": true, "fetch_error": null,
+    "actions": ["open_backup"]
+  },
+  "remotes": [{
+    "scope": "source", "role": "fetch", "key": "<repository key>", "url": "https://github.com/team/skills",
+    "skill_count": 3, "last_successful_contact": null, "credential_source": null,
+    "consecutive_failures": 3, "last_failure_at": "...", "retry_after": "..."
+  }],
+  "automatic_rounds": {
+    "enabled": true, "interval_secs": 21600, "applies_updates": true, "last_run_at": "...",
+    "last_round": { "finished_at": "...", "counts": { "checked": 5, "skipped_held": 1, ... } },
+    "next_due_at": "...", "repositories_backing_off": 1
+  },
+  "legacy_adoption": null              // or { "legacy_root": "...", "skills_left": ["foo"] }
+}
+```
+
+- **States.** `counts` lists all twelve states, including the ones at zero.
+  Seven states need the owner: `held_removals`, `held_overwrites`,
+  `held_merge_conflict`, `held_back`, `source_gone`, `source_unreachable` and
+  `failed`. Each name matches the update outcome that leaves a skill in that
+  state (see [Reading an update report](#reading-an-update-report)).
+  `held_back` means the skill is held, but what held it is no longer known.
+  A local or imported skill whose source folder is missing (`source_missing`)
+  is `failed`; a local skill that never had a source folder is `skipped` and
+  needs nothing. A source state on record (`source_gone`,
+  `source_unreachable`) outranks an older hold.
+- **Groups.** A group holds the skills from one repository that need the
+  owner for one cause and, for failures, with one error, stated once: the
+  same cause with two different errors is two groups. `since` says when a
+  hold began and is `null` for failures; `last_checked_at` says when a skill
+  of the group was last checked. `next_retry_at` says until when automatic
+  reads leave the repository alone. Local skills have `repository: null` and
+  offer only `retry` and `point_at_another_source`.
+- **Holds.** A held skill's `hold` has the `remote_revision` it was held at,
+  when known, and `held_at`. Rounds skip it (`skipped_held`) until the remote
+  moves past that revision, whether an automatic round (`automatic: true`) or
+  a named update (`automatic: false`) held it. A named update held over a
+  merge conflict is skipped the same way until the merge is applied or
+  aborted.
+- **Actions** map to commands. `retry` is `skills update <skill>`, which
+  imports a local or imported skill again from its source folder.
+  `point_at_another_source` is `skills set-source <skill> --git-url ...`; use
+  the skill's `suggested_sources` when it has them. A suggestion is a watched
+  upstream on record, not one known to still have the skill. Its `git_url`
+  is shown without credentials or query; the app points the skill at it by
+  `watch_id`, so the address kept with the watch is used. An older version
+  may have kept a tree link's query or fragment with a watch's folder or
+  branch; those are shown cut at the first `?` or `#`, with
+  `location_unverified: true` and `subpath_unverified` or
+  `branch_unverified` saying which. The owner confirms each one shown cut,
+  or replaces it, first: replacing one confirms nothing about the other,
+  and neither does typing another address over the suggestion's. The app
+  asks about the suggestion the form was filled from, a folder shown empty
+  included, and never about another watch that happens to show the same.
+  A suggestion the skill no longer watches is refused, confirmed or not,
+  whether it is the one chosen or the one the form was filled from.
+  The plain output names the folder and the branch it asks about. A fork of
+  a skill whose recorded folder or branch has a `?` or `#` watches it the
+  same way. `keep_local` is `skills set-source <skill> --local`. `pin` is `skills pin <skill>`. `open_backup` is
+  the app's Backup page. Ask the owner before you take any of them on their
+  behalf.
+- **Pinned skills** count as `pinned` even when their source is gone or
+  unreachable, and do not need the owner. `pinned_in_source_state` lists them
+  with their `suggested_sources`, so the source state is not lost.
+- **Unrecorded checks.** `unrecorded_checks` lists skills that `--check`
+  checked but whose outcome could not be saved, with the error. The record
+  still says what an older check found, so they need the owner.
+- **Backup.** A backup that is not set up (`configured: false`) needs
+  nothing. A configured backup needs the owner when its last push failed,
+  when it has nowhere to push to (`no_upstream`, `detached` or
+  `unrelated_histories`), when its status cannot be read (`status:
+  "unknown"`, with the reason in `last_error`), and when `--check` could not
+  fetch from it (`fetch_error`). `commits_waiting` is `null` when the
+  remote's tip has never been seen. `credential_source` is the source that
+  answered at the last contact: `stored_token`, `credential_helper`,
+  `ssh_agent` or `none`. `last_contact_succeeded` says whether that contact
+  worked. `prefer_stored_token: true` says pushes offer the token stored in
+  Skills Manager first, then the system credential helpers.
+- **Remotes.** The backup remote has a row for origin's fetch address
+  (`role: "fetch"`) and one for each push address of its own (`role:
+  "push"`), or a single row (`role: "fetch_and_push"`) when it pushes where it
+  fetches. Each repository that skills are installed from has a row with
+  `role: "fetch"`. `last_successful_contact` is kept from any successful
+  read or push, or a push's credential check that got in, whether the app,
+  the CLI or an automatic round made it; its `credential_source` is that same
+  contact's. The backup's rows carry no push failures
+  (`consecutive_failures: 0`, `last_failure_at: null`): the push history is
+  the branch's, not one address's, so only the `backup` object has it. On a
+  source row they count the repository's failed reads, and `retry_after` is
+  set while automatic rounds back off it.
+- **Rounds.** `interval_secs` is `null` when automatic updates are off.
+  `last_round.counts` are the counts the last finished round recorded.
+- **Old library.** `legacy_adoption` is set, and needs the owner, while the
+  old `~/.agent-skills` library (`legacy_root`) is still being taken in:
+  some of it could not move yet, or skills still name it, by their folder
+  or by the local folder they were taken from, however the path is spelled
+  (`skills_left`, by name). A folder stays there while the library already
+  has one of the same name, or while another program holds a file in it.
+  Each start of the app or the CLI moves in what it can. Until all of it is
+  in, the skills are not reindexed from the sync metadata, a backup pull,
+  restore, clone or conflict resolution refuses before it changes the
+  library, no metadata write deletes or replaces a sync record the
+  database has not read yet or makes a partial set of records look whole
+  (the presets' members alone count as part of one), and a skill whose
+  folder is still in the old library keeps that folder. The owner's own
+  edits still hold: a skill's tags or source, a deleted skill, and every
+  preset change are kept beside the database, laid over the skill's record
+  field by field in whatever file holds it, and laid over what the next
+  reindex reads, so neither a record not read yet nor one that arrives
+  later takes them back. A skill that moves in is in only once it has a
+  sync record: while another record names its folder, or is kept in the
+  file its record would be written to (however the name is cased), it
+  stays in `skills_left`. A folder counts as moved in only while it holds
+  what moved, or what its skill's content hash says: one made later at the
+  same path, at any depth, or put in the place of the one that moved, a
+  link pointed elsewhere included, is not. A move an earlier version was
+  making is finished only while what it was moving is unchanged; until
+  then the start names it and leaves it. A skill moved in by an earlier
+  version keeps the old path until its folder here matches its content
+  hash, at any later start, or, without one, its name, and no other
+  unclaimed folder has that name or cannot be read. Ask the owner how to
+  settle a name clash; never move or delete either folder for them. The old
+  database, its WAL and SHM files and its `.secret.key` move in together
+  before the library opens, the database first and the key last, each one
+  only while it holds what it held when the move began: a start that finds
+  one of them missing from both libraries, changed since, about to land on
+  a file already there, or another database file in the library that is
+  not one of them, refuses to open and names the file. So does a start
+  that finds, where the old library was, a folder holding none of a
+  database an earlier version had begun moving, or only a key that does
+  not open the database's settings. Ask the owner to put it back or move
+  the other aside.
+- URLs and errors in the report never carry credentials.
+
 ## Health check
 
 When sync misbehaves or a command errors in a confusing way:
@@ -847,6 +1060,12 @@ The `preset_ids`, `presets`, `deployed_to`, `tags`, and `source_type` fields are
 ```
 
 Report each skill's `outcome`, including on exit `3`. Leave pins in place unless the user asks to unpin. For held skills, list the paths and explain the reason (see [Reading an update report](#reading-an-update-report)). For a skill held by `--all` with `held_back_reason: "local_changes"`, offer a named `skills update <skill>` to merge its edits.
+
+### "Does anything need me?" / "Is my library healthy?"
+
+1. Run `"$SM" --json health`. On exit `0`, tell the user nothing needs them.
+2. On exit `3`, report each group from `updates.groups`: its cause, its repository, its error (once) and its skills. Offer the group's `actions`. Report `updates.unrecorded_checks` when there are any, and the backup when `backup.needs_owner` is true.
+3. Run `health --check` only when the user wants fresh answers from the remotes. Tell them first that it contacts the source of each skill not already in `source_gone` or `source_unreachable` (per repository and branch, one head lookup, plus one fetch of objects when the head moved and installed folders must be compared; watched upstreams left out) and the backup remote, if one is set up.
 
 ## Pitfalls
 

@@ -30,9 +30,11 @@ mod git_command;
 pub mod git_credentials;
 pub mod git_fetcher;
 pub mod github_api;
+pub mod health_report; // sm-2eo.7
 pub mod install_cancel;
 pub mod installer;
 pub(crate) mod local_only_files; // sm-tw2
+pub mod local_only; // sm-2eo.7
 pub mod log_sanitize;
 pub mod merge;
 pub mod migrations;
@@ -43,6 +45,7 @@ pub mod pinning;
 pub mod process;
 pub mod project_scanner;
 pub mod reindex_guard; // sm-69q.18 / sm-69q.22
+pub mod remote_contacts; // sm-2eo.7
 pub mod removals;
 pub mod repo_lock;
 pub mod scanner;

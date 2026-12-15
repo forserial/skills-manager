@@ -106,23 +106,39 @@ pub(crate) fn write_skill_metadata_unlocked(store: &SkillStore, skill_id: &str) 
     }
 }
 
-/// Undo an install whose registration failed: remove the row it inserted
-/// (`inserted_id`, with its metadata file) and the folder it created. A row
+/// A row an install inserted, for [`undo_new_install`]: its id, and whether
+/// a metadata file of that id was there before the install. That file is
+/// not the install's, and the undo keeps it (sm-2eo.7 R10).
+#[derive(Clone, Copy)]
+pub(crate) struct InsertedRow<'a> {
+    pub id: &'a str,
+    pub record_was_there: bool,
+}
+
+impl<'a> InsertedRow<'a> {
+    /// Row `id`, before it is inserted: whether its metadata file is there
+    /// is read now, before the install writes one.
+    pub(crate) fn before_insert(id: &'a str) -> Self {
+        let record_was_there = sync_metadata::skill_record_path(id).exists();
+        Self { id, record_was_there }
+    }
+}
+
+/// Undo an install whose registration failed: remove the row it inserted,
+/// with the metadata file it wrote, and the folder it created. A row, file
 /// or folder that was there before the install is kept.
 pub(crate) fn undo_new_install(
     store: &SkillStore,
-    inserted_id: Option<&str>,
+    inserted: Option<InsertedRow<'_>>,
     folder: &Path,
     created_folder: bool,
 ) {
-    if let Some(id) = inserted_id {
+    if let Some(InsertedRow { id, record_was_there }) = inserted {
         if let Err(err) = store.delete_skill(id) {
             log::warn!("could not remove the record of a failed install {id}: {err:#}");
         }
-        let file = sync_metadata::metadata_dir()
-            .join("skills")
-            .join(format!("{id}.json"));
-        if file.exists() {
+        let file = sync_metadata::skill_record_path(id);
+        if !record_was_there && file.exists() {
             if let Err(err) = std::fs::remove_file(&file) {
                 log::warn!("could not remove {}: {err:#}", file.display());
             }
@@ -148,12 +164,13 @@ pub(crate) fn register_new_skill_unlocked(
     created_folder: bool,
 ) -> Result<()> {
     let folder = Path::new(&record.central_path);
+    let inserted = InsertedRow::before_insert(&record.id);
     if let Err(err) = store.insert_skill(record) {
         undo_new_install(store, None, folder, created_folder);
         return Err(err);
     }
     if let Err(err) = write_skill_metadata_unlocked(store, &record.id) {
-        undo_new_install(store, Some(&record.id), folder, created_folder);
+        undo_new_install(store, Some(inserted), folder, created_folder);
         return Err(err);
     }
     Ok(())

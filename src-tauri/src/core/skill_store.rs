@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -44,6 +44,66 @@ pub struct SkillRecord {
     pub update_status: String,
     pub last_checked_at: Option<i64>,
     pub last_check_error: Option<String>,
+}
+
+/// A skill's row as a check read it: the source it reads, the revision and
+/// content installed, and what the last check recorded. What the check found
+/// is recorded only while the row is still so: a repoint, an update or a
+/// newer check meanwhile makes it read again (sm-2eo.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillReadStamp {
+    source_ref: Option<String>,
+    source_ref_resolved: Option<String>,
+    source_branch: Option<String>,
+    source_subpath: Option<String>,
+    source_revision: Option<String>,
+    content_hash: Option<String>,
+    remote_revision: Option<String>,
+    update_status: String,
+    last_checked_at: Option<i64>,
+}
+
+impl SkillReadStamp {
+    pub fn of(skill: &SkillRecord) -> Self {
+        Self {
+            source_ref: skill.source_ref.clone(),
+            source_ref_resolved: skill.source_ref_resolved.clone(),
+            source_branch: skill.source_branch.clone(),
+            source_subpath: skill.source_subpath.clone(),
+            source_revision: skill.source_revision.clone(),
+            content_hash: skill.content_hash.clone(),
+            remote_revision: skill.remote_revision.clone(),
+            update_status: skill.update_status.clone(),
+            last_checked_at: skill.last_checked_at,
+        }
+    }
+}
+
+/// The source a check read, where the row still names it otherwise.
+pub struct CheckedSource {
+    pub clone_url: String,
+    pub subpath: Option<String>,
+    pub branch: Option<String>,
+}
+
+/// What one check of a skill found, recorded in one write.
+pub struct CheckRecord {
+    pub source: Option<CheckedSource>,
+    /// A newer head recorded as the skill's source: its folder is the same
+    /// there.
+    pub source_revision: Option<String>,
+    pub remote_revision: Option<String>,
+    pub update_status: String,
+    pub last_check_error: Option<String>,
+}
+
+/// How [`SkillStore::record_check_if_unchanged`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckWriteOutcome {
+    Applied,
+    /// The row changed since the check read it: nothing was written.
+    StampMismatch,
+    SkillMissing,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -395,6 +455,67 @@ impl SkillStore {
         Ok(())
     }
 
+    /// Record what a check found for `id`, if its row is still as `read_as`
+    /// says, in one write transaction: a write that waits for another never
+    /// records an older read over what that one recorded (sm-2eo.7 R6).
+    pub fn record_check_if_unchanged(
+        &self,
+        id: &str,
+        read_as: &SkillReadStamp,
+        record: &CheckRecord,
+    ) -> Result<CheckWriteOutcome> {
+        self.in_write_transaction(|conn| {
+            let current = conn
+                .query_row(
+                    "SELECT id, name, description, source_type, source_ref, source_ref_resolved,
+                            source_subpath, source_branch, source_revision, remote_revision,
+                            central_path, content_hash, enabled, created_at, updated_at, status,
+                            update_status, last_checked_at, last_check_error
+                     FROM skills WHERE id = ?1",
+                    params![id],
+                    map_skill_row,
+                )
+                .optional()?;
+            let Some(current) = current else {
+                return Ok(CheckWriteOutcome::SkillMissing);
+            };
+            if SkillReadStamp::of(&current) != *read_as {
+                return Ok(CheckWriteOutcome::StampMismatch);
+            }
+
+            let now = chrono::Utc::now().timestamp_millis();
+            if let Some(source) = &record.source {
+                conn.execute(
+                    "UPDATE skills
+                     SET source_ref_resolved = ?1, source_subpath = ?2, source_branch = ?3,
+                         updated_at = ?4
+                     WHERE id = ?5",
+                    params![source.clone_url, source.subpath, source.branch, now, id],
+                )?;
+            }
+            if let Some(source_revision) = &record.source_revision {
+                conn.execute(
+                    "UPDATE skills SET source_revision = ?1 WHERE id = ?2",
+                    params![source_revision, id],
+                )?;
+            }
+            conn.execute(
+                "UPDATE skills
+                 SET remote_revision = ?1, update_status = ?2, last_checked_at = ?3,
+                     last_check_error = ?4
+                 WHERE id = ?5",
+                params![
+                    record.remote_revision,
+                    record.update_status,
+                    now,
+                    record.last_check_error,
+                    id
+                ],
+            )?;
+            Ok(CheckWriteOutcome::Applied)
+        })
+    }
+
     pub fn update_skill_update_status(&self, id: &str, update_status: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -499,17 +620,26 @@ impl SkillStore {
         Ok(())
     }
 
-    /// Park every skill's `central_path` on a unique placeholder before a
-    /// reindex rewrites them. Path reassignments between existing skills
-    /// (renames, collision reshuffles after a merge) would otherwise collide
-    /// with the UNIQUE constraint mid-loop — e.g. skill A moving onto the
-    /// path skill B is about to vacate.
-    pub fn park_central_paths_for_reindex(&self) -> Result<()> {
+    /// Park every skill's `central_path`, but those of `kept`, on a unique
+    /// placeholder before a reindex rewrites them. Path reassignments between
+    /// existing skills (renames, collision reshuffles after a merge) would
+    /// otherwise collide with the UNIQUE constraint mid-loop — e.g. skill A
+    /// moving onto the path skill B is about to vacate.
+    pub fn park_central_paths_for_reindex(
+        &self,
+        kept: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE skills SET central_path = 'sm-reindex-parked://' || id",
-            [],
-        )?;
+        let ids = conn
+            .prepare("SELECT id FROM skills")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for id in ids.iter().filter(|id| !kept.contains(*id)) {
+            conn.execute(
+                "UPDATE skills SET central_path = 'sm-reindex-parked://' || id WHERE id = ?1",
+                params![id],
+            )?;
+        }
         Ok(())
     }
 
@@ -1695,6 +1825,37 @@ mod scenario_membership_tests {
             vec!["ToolA".to_string()]
         );
     }
+}
+
+impl SkillStore {
+    /// Every skill, as [`Self::get_all_skills`] reads them, but a row that
+    /// cannot be read is an error, never left out: the health report and
+    /// the contacts kept for installed sources must not miss one (sm-2eo.7).
+    pub(crate) fn get_all_skills_strict(&self) -> Result<Vec<SkillRecord>> {
+        let conn = self.conn.lock().unwrap();
+        all_skills_strict(&conn)
+    }
+}
+
+fn all_skills_strict(conn: &Connection) -> Result<Vec<SkillRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, description, source_type, source_ref, source_ref_resolved, source_subpath,
+                source_branch, source_revision, remote_revision, central_path, content_hash, enabled,
+                created_at, updated_at, status, update_status, last_checked_at, last_check_error
+         FROM skills ORDER BY name",
+    )?;
+    let skills = stmt
+        .query_map([], map_skill_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(skills)
+}
+
+/// The skills in the database at `db_path`, read strictly without opening a
+/// store: no migration runs and nothing is written (sm-2eo.7).
+pub(crate) fn skills_in(db_path: &Path) -> Result<Vec<SkillRecord>> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    all_skills_strict(&conn)
 }
 
 fn map_skill_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {

@@ -18,6 +18,9 @@ use app_lib::core::watched_upstreams;
 use app_lib::core::reindex_guard; // sm-69q.18
 #[path = "../cli/backup_status.rs"]
 mod backup_status;
+#[path = "../cli/health.rs"]
+mod health_cli; // sm-2eo.7
+use app_lib::core::health_report;
 // sm-69q.16: `skills orphans`. CLI-only modules live in src/cli/, not in a
 // folder under src/bin/: Tauri's bundler treats every src/bin/ subfolder as
 // a binary to package, and the release build fails looking for it.
@@ -52,6 +55,16 @@ enum Commands {
     Presets(PresetArgs),
     Git(GitArgs),
     Projects(ProjectsArgs),
+    /// Whether anything needs the owner: updates, backup, remotes and
+    /// automatic rounds, from recorded state (sm-2eo.7)
+    Health(HealthArgs),
+}
+
+#[derive(Args, Debug)]
+struct HealthArgs {
+    /// Check the skill sources and the backup remote first (network)
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1137,7 +1150,7 @@ fn finish_cli(
         } else {
             eprintln!("error: {err:#}");
         }
-        std::process::exit(if err.is::<UpdatesNeedOwner>() { 3 } else { 1 });
+        std::process::exit(if err.is::<UpdatesNeedOwner>() { 3 } else { health_cli::exit_code_for(&err) });
     }
 }
 
@@ -1175,7 +1188,16 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Presets(args) => run_presets(args, &store, cli.json),
         Commands::Git(args) => run_git(args, &store, cli.skills_root.is_some(), cli.json),
         Commands::Projects(args) => run_projects(args, &store, cli.json),
+        Commands::Health(args) => run_health(args, &store, cli.json),
     }
+}
+
+/// `health` (sm-2eo.7): the report is printed before the exit code says
+/// whether anything needs the owner.
+fn run_health(args: HealthArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
+    let rendered = health_cli::run(store, args.check, json)?;
+    println!("{}", rendered.output);
+    rendered.finish()
 }
 
 // ── repo ──────────────────────────────────────────────────────────────────
@@ -5672,14 +5694,42 @@ mod tests {
         assert_eq!(audit[0].skill_id.as_deref(), Some("skill-demo"));
     }
 
+    const LOCAL_CHECK_PROBE_ENV: &str = "SKILLS_MANAGER_CLI_LOCAL_CHECK_PROBE";
+
     /// `skills check` on a local skill used to answer `skipped: true` with
     /// whatever status was stored, which reads as "checked, up to date" (#590).
+    /// A check takes the central-repo lock, so this runs in a child test
+    /// process whose library root is a temp folder, never the live one.
     #[test]
     fn check_compares_a_local_skill_with_its_source_folder() {
-        let tmp = tempdir().unwrap();
-        let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
-        let source = tmp.path().join("work/demo");
-        let central = tmp.path().join("central/demo");
+        let root = tempdir().unwrap();
+        let name = concat!(module_path!(), "::local_check_probe").split_once("::").unwrap().1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(LOCAL_CHECK_PROBE_ENV, root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "run by check_compares_a_local_skill_with_its_source_folder in a child process"]
+    fn local_check_probe() {
+        let Some(root) = std::env::var_os(LOCAL_CHECK_PROBE_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let base = root.join("base");
+        central_repo::set_runtime_base_dir_override(Some(base.clone()));
+        central_repo::set_runtime_skills_dir_override(Some(root.join("skills")));
+        fs::create_dir_all(&base).unwrap();
+        let store = SkillStore::new(&base.join("skills.db")).unwrap();
+        let source = root.join("work/demo");
+        let central = root.join("central/demo");
         for dir in [&source, &central] {
             fs::create_dir_all(dir).unwrap();
             fs::write(dir.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
@@ -5738,6 +5788,9 @@ mod tests {
             .unwrap()
             .remove(0);
         assert!(report.skipped);
+
+        // The checks took their lock in the temp library.
+        assert!(base.join(".skills-manager.lock").exists());
     }
 
     // ── pin and diff (sm-69q.5) ──
@@ -6068,6 +6121,11 @@ mod no_active_preset_tests;
 #[cfg(test)]
 #[path = "../cli/tests/sync_mode_deploy.rs"]
 mod sync_mode_deploy_tests;
+
+// sm-2eo.7: `health` parses and exits as `skills update` does.
+#[cfg(test)]
+#[path = "../cli/tests/health.rs"]
+mod health_tests;
 
 #[cfg(test)]
 mod project_tests {

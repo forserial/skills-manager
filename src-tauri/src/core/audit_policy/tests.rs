@@ -2550,3 +2550,35 @@ fn an_unreachable_attempt_reports_its_own_diagnosis_when_another_answers_right_a
     assert!(first_row.contains(error.trim()), "{rows:?}");
     assert!(!first_row.contains("404"), "{rows:?}");
 }
+
+/// Make `id`'s hold slot read as one kept before slots named their held
+/// outcome.
+fn unname_hold(lib: &Library, id: &str) {
+    let conn = Connection::open(&lib.db_path).unwrap();
+    let slot = HoldSlot {
+        held_as: None,
+        ..hold_slot(&conn, id).unwrap()
+    };
+    set_hold_slot(&conn, id, &slot).unwrap();
+}
+
+#[test]
+fn a_hold_kept_before_slots_named_it_learns_its_outcome_when_met_again() {
+    let lib = library();
+    add_git_skill(&lib.store, "a");
+    let named = || active_holds(&lib.store).unwrap()["a"];
+    let held = held_over_local_edits(&lib.store, "a", &["notes.md"]);
+
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held), None);
+    unname_hold(&lib, "a");
+    assert_eq!(named(), None);
+    // Met again by a row written without a decision first.
+    cmd::log_update_outcome(&lib.store, "a", "git", Ok(&held), None);
+    assert_eq!(named(), Some(UpdateOutcome::HeldOverwrites));
+
+    unname_hold(&lib, "a");
+    // Met again by an attempt deciding under the repo lock.
+    reserve(&lib.store, "a", update_entry("git", &held), None).unwrap();
+    assert_eq!(named(), Some(UpdateOutcome::HeldOverwrites));
+    assert_eq!(update_rows(&lib.store).len(), 1);
+}

@@ -1,0 +1,941 @@
+// @vitest-environment jsdom
+// sm-2eo.7: the Health page renders the report `get_health_report` returns,
+// and each action reaches the command it stands for.
+import { act } from "react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cleanup, mount } from "../test-utils/mount";
+import type { HealthReport, OwnerGroup } from "../lib/healthApi";
+import { Health } from "./Health";
+
+const { invoke, toast, refreshManagedSkills } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
+  refreshManagedSkills: vi.fn(async () => {}),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("sonner", () => ({ toast }));
+vi.mock("../context/AppContext", () => ({ useApp: () => ({ refreshManagedSkills }) }));
+vi.mock("react-i18next", () => {
+  // `key` alone, or `key(value, …)` with the values it interpolates.
+  const t = (key: string, options?: Record<string, unknown>) =>
+    options ? `${key}(${Object.values(options).join(", ")})` : key;
+  return { useTranslation: () => ({ t }) };
+});
+
+const NO_COUNTS = {
+  up_to_date: 0, update_available: 0, unknown: 0, skipped: 0, pinned: 0, held_removals: 0,
+  held_overwrites: 0, held_merge_conflict: 0, held_back: 0, source_gone: 0, source_unreachable: 0,
+  failed: 0,
+};
+
+const ROUND_COUNTS = {
+  checked: 5, available: 1, updated: 1, unchanged: 3, held_back: 0, pinned: 0, skipped_held: 1,
+  skipped_backoff: 2, probed: 1, source_gone: 0, source_unreachable: 0, failed: 0,
+};
+
+const healthy: HealthReport = {
+  generated_at: "2026-12-14T10:00:00Z",
+  checked: false,
+  needs_owner: false,
+  updates: {
+    total: 3,
+    needs_owner: 0,
+    counts: { ...NO_COUNTS, up_to_date: 2, pinned: 1 },
+    groups: [],
+    pinned_in_source_state: [],
+    unrecorded_checks: [],
+  },
+  backup: {
+    configured: true, needs_owner: false, status: "healthy",
+    remote_url: "https://git.test/me/backup.git", branch: "main",
+    last_successful_push: "2026-12-14T09:00:00Z", last_failed_push: null,
+    consecutive_push_failures: 0, commits_waiting: 0, last_error: null,
+    credential_source: "stored_token", last_contact_at: "2026-12-14T09:00:00Z",
+    last_contact_succeeded: true, prefer_stored_token: true, fetch_error: null,
+    actions: ["open_backup"],
+  },
+  remotes: [
+    {
+      scope: "backup", role: "fetch_and_push", key: "b", url: "https://git.test/me/backup", skill_count: 0,
+      last_successful_contact: "2026-12-14T09:00:00Z", credential_source: "stored_token",
+      consecutive_failures: 0, last_failure_at: null, retry_after: null,
+    },
+    {
+      scope: "source", role: "fetch", key: "s", url: "https://git.test/team/skills", skill_count: 3,
+      last_successful_contact: null, credential_source: null,
+      consecutive_failures: 0, last_failure_at: null, retry_after: null,
+    },
+  ],
+  automatic_rounds: {
+    enabled: true, interval_secs: 21600, applies_updates: true,
+    last_run_at: "2026-12-14T08:00:00Z",
+    last_round: { finished_at: "2026-12-14T08:00:00Z", counts: ROUND_COUNTS },
+    next_due_at: "2026-12-14T14:00:00Z", repositories_backing_off: 0,
+  },
+  legacy_adoption: null,
+};
+
+const unreachable: OwnerGroup = {
+  id: "source_unreachable:team",
+  cause: "source_unreachable",
+  repository: { key: "team", url: "https://git.test/team/skills" },
+  error: "Could not resolve host: git.test",
+  since: null,
+  last_checked_at: "2026-12-13T10:00:00Z",
+  next_retry_at: "2026-12-14T12:00:00Z",
+  actions: ["retry", "point_at_another_source", "keep_local", "pin"],
+  skills: [
+    { id: "one-id", name: "one", source_type: "git", hold: null },
+    {
+      id: "two-id", name: "two", source_type: "git", hold: null,
+      suggested_sources: [{
+        watch_id: "watch-two", git_url: "https://git.test/fork/skills.git", subpath: "skills/two", branch: "main",
+        location_unverified: false, subpath_unverified: false, branch_unverified: false,
+      }],
+    },
+    { id: "three-id", name: "three", source_type: "git", hold: null },
+  ],
+};
+
+const held: OwnerGroup = {
+  id: "held_overwrites:team",
+  cause: "held_overwrites",
+  repository: { key: "team", url: "https://git.test/team/skills" },
+  error: null,
+  since: "2026-12-14T08:00:00Z",
+  last_checked_at: "2026-12-14T08:00:00Z",
+  next_retry_at: null,
+  actions: ["retry", "point_at_another_source", "keep_local", "pin"],
+  skills: [{
+    id: "held-id", name: "held", source_type: "git",
+    hold: { automatic: true, remote_revision: "2222222222222222222222", held_at: "2026-12-14T08:00:00Z" },
+  }],
+};
+
+const troubled: HealthReport = {
+  ...healthy,
+  needs_owner: true,
+  updates: {
+    total: 6,
+    needs_owner: 4,
+    counts: { ...NO_COUNTS, up_to_date: 1, held_overwrites: 1, source_unreachable: 3, pinned: 1 },
+    groups: [held, unreachable],
+    pinned_in_source_state: [{
+      id: "pinned-id", name: "pinned", source_state: "source_gone",
+      suggested_sources: [{
+        watch_id: "watch-pinned", git_url: "https://git.test/fork/pinned.git", subpath: null, branch: null,
+        location_unverified: false, subpath_unverified: false, branch_unverified: false,
+      }],
+    }],
+    unrecorded_checks: [{ id: "stale-id", name: "stale", error: "database or disk is full" }],
+  },
+  backup: {
+    ...healthy.backup,
+    needs_owner: true, status: "push_failed", last_failed_push: "2026-12-14T09:30:00Z",
+    consecutive_push_failures: 2, commits_waiting: 2,
+    last_error: "remote: Repository not found.", last_contact_succeeded: false,
+  },
+  remotes: [
+    healthy.remotes[0],
+    {
+      ...healthy.remotes[1],
+      consecutive_failures: 3, last_failure_at: "2026-12-14T09:00:00Z",
+      retry_after: "2026-12-14T12:00:00Z",
+    },
+  ],
+  automatic_rounds: { ...healthy.automatic_rounds, repositories_backing_off: 1 },
+};
+
+/** The markers of a credential and a query in an address; never shown. */
+const MARKED_URL = "https://user:sec_marker@host.test/org/repo.git?tok=q_marker";
+const MARKERS = ["sec_marker", "q_marker", "sec_user", "scp_marker"];
+
+/** Answer each command as `answers` says, else with an empty object. An
+ *  answer may be a function of the command's arguments. */
+function answering(answers: Record<string, unknown>) {
+  invoke.mockImplementation(async (command: string, args: unknown) => {
+    const given = answers[command];
+    const answer = typeof given === "function" ? await given(args) : given;
+    if (answer instanceof Error) throw answer;
+    return answer ?? {};
+  });
+}
+
+/** A promise and the function that settles it. */
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => {
+    resolve = settle;
+  });
+  return { promise, resolve };
+}
+
+function calls(command: string) {
+  return invoke.mock.calls.filter(([name]) => name === command).map(([, args]) => args);
+}
+
+let node: HTMLDivElement;
+
+async function render(report: HealthReport, more: Record<string, unknown> = {}) {
+  answering({ get_health_report: report, ...more });
+  node = mount(
+    <MemoryRouter initialEntries={["/health"]}>
+      <Routes>
+        <Route path="/health" element={<Health />} />
+        <Route path="/backup" element={<h1>Backup page</h1>} />
+      </Routes>
+    </MemoryRouter>
+  );
+  await act(async () => {});
+}
+
+function group(id: string): HTMLElement {
+  return node.querySelector<HTMLElement>(`[data-group="${id}"]`)!;
+}
+
+function button(within: HTMLElement, label: string): HTMLButtonElement {
+  const found = [...within.querySelectorAll("button")].find((candidate) => candidate.textContent === label);
+  if (!found) throw new Error(`no button ${label} in ${within.textContent}`);
+  return found;
+}
+
+async function click(target: HTMLElement) {
+  await act(async () => target.click());
+}
+
+async function choose(select: HTMLSelectElement, value: string) {
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+async function type(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => {
+    setter.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+/** The repoint form's address, folder and branch fields, and its checkbox. */
+function repointFields(form: HTMLFormElement) {
+  const [url, subpath, branch] = form.querySelectorAll<HTMLInputElement>("input:not([type=checkbox])");
+  const replace = form.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  return { url, subpath, branch, replace };
+}
+
+/** Everything the page and its toasts said. */
+function everythingShown(): string {
+  const toasts = [toast.success, toast.warning, toast.error].flatMap((spy) => spy.mock.calls.flat());
+  return [node.textContent, ...toasts].join("\n");
+}
+
+beforeEach(() => vi.clearAllMocks());
+afterEach(cleanup);
+
+it("says nothing needs the owner for a healthy library", async () => {
+  await render(healthy);
+  const text = node.textContent!;
+  expect(calls("get_health_report")).toHaveLength(1);
+  expect(text).toContain("health.allClear");
+  expect(text).not.toContain("health.needsOwner");
+  expect(text).toContain("health.updates.nothing");
+  expect(text).toContain("health.state.up_to_date 2");
+  expect(text).toContain("health.state.pinned 1");
+  expect(node.querySelectorAll("[data-group]")).toHaveLength(0);
+  expect(text).toContain("health.backup.status.healthy");
+});
+
+it("shows several skills from one repository as one group with the cause stated once", async () => {
+  await render(troubled);
+  expect(node.textContent).toContain("health.needsOwnerGroups(2)");
+  const card = group("source_unreachable:team");
+  const text = card.textContent!;
+  expect(text).toContain("health.state.source_unreachable · health.updates.skillCount(3)");
+  expect(text).toContain("health.updates.from(https://git.test/team/skills)");
+  expect(node.textContent!.split("Could not resolve host: git.test")).toHaveLength(2);
+  expect([...card.querySelectorAll("li")].map((item) => item.querySelector("span")?.textContent))
+    .toEqual(["one", "two", "three"]);
+  expect(text).toContain("health.updates.suggestion(https://git.test/fork/skills.git)");
+  expect(text).toContain("health.updates.retryAt(");
+  expect([...card.querySelectorAll("button")].map((action) => action.textContent)).toEqual([
+    "health.actions.retry",
+    "health.actions.pointAtAnotherSource",
+    "health.actions.keepLocal",
+    "health.actions.pin",
+  ]);
+
+  expect(group("held_overwrites:team").textContent)
+    .toContain("health.updates.heldAutomatic(222222222222)");
+  expect(node.textContent).toContain("health.updates.pinnedBeside(pinned, health.state.source_gone)");
+});
+
+it("dates a failure by its last check and a hold by when it began", async () => {
+  await render(troubled);
+  const failing = group("source_unreachable:team").textContent!;
+  expect(failing).toContain("health.updates.lastChecked(");
+  expect(failing).not.toContain("health.updates.heldSince(");
+  const holding = group("held_overwrites:team").textContent!;
+  expect(holding).toContain("health.updates.heldSince(");
+  expect(node.textContent).not.toContain("health.updates.since(");
+});
+
+it("tells the owner the old library is still being taken in, and which skills are still in it", async () => {
+  await render({
+    ...healthy,
+    needs_owner: true,
+    legacy_adoption: { legacy_root: "C:\\Users\\me\\.agent-skills", skills_left: ["foo", "bar"] },
+  });
+  const text = node.textContent!;
+  expect(text).toContain("health.needsOwnerLegacy");
+  expect(text).toContain("health.legacy.title(C:\\Users\\me\\.agent-skills)");
+  expect(text).toContain("health.legacy.skillsLeft(2)");
+  expect(text).toContain("foo, bar");
+});
+
+it("says nothing of the old library once it is all in", async () => {
+  await render(healthy);
+  expect(node.textContent).not.toContain("health.legacy.");
+});
+
+it("shows where a pinned skill could switch to, and the checks that could not be recorded", async () => {
+  await render(troubled);
+  const text = node.textContent!;
+  expect(text).toContain("health.updates.suggestion(https://git.test/fork/pinned.git)");
+  expect(text).toContain("health.needsOwnerUnrecorded(1)");
+  expect(text).toContain("health.updates.unrecorded(1)");
+  expect(text).toContain("stale");
+  expect(text).toContain("database or disk is full");
+});
+
+it("shows the backup's failure, commits waiting and credential, and opens Backup", async () => {
+  await render(troubled);
+  const text = node.textContent!;
+  expect(text).toContain("health.needsOwnerBackup");
+  expect(text).toContain("health.backup.status.push_failed");
+  expect(text).toContain("remote: Repository not found.");
+  expect(text).toContain("health.backup.waiting2");
+  expect(text).toContain("backup.credential.stored_token · backup.credential.failed");
+  expect(text).toContain("health.backup.credentialOrderhealth.backup.storedTokenFirst");
+
+  await click(button(node, "health.actions.openBackup"));
+  expect(node.querySelector("h1")?.textContent).toBe("Backup page");
+});
+
+it("says a backup is not set up only when it has no remote, and claims nothing about it", async () => {
+  await render({
+    ...healthy,
+    backup: {
+      ...healthy.backup, configured: false, status: "no_remote", remote_url: null, branch: null,
+      last_successful_push: null, credential_source: null, last_contact_at: null,
+      last_contact_succeeded: null, commits_waiting: null,
+    },
+    remotes: [],
+  });
+  const text = node.textContent!;
+  expect(text).toContain("health.backup.notConfigured");
+  expect(text).toContain("health.allClearHintNoBackup");
+  expect(text).not.toContain("health.allClearHint ");
+  expect(text).not.toContain("health.backup.credentialOrder");
+});
+
+it("says why a backup whose status cannot be read needs the owner", async () => {
+  await render({
+    ...troubled,
+    backup: {
+      ...troubled.backup, status: "unknown", last_failed_push: null, consecutive_push_failures: 0,
+      commits_waiting: null, last_error: "Could not read the backup status: database is locked",
+      fetch_error: "fatal: could not read from host.test:org/repo.git",
+    },
+  });
+  const text = node.textContent!;
+  expect(text).toContain("health.backup.status.unknown");
+  expect(text).not.toContain("health.backup.notConfigured");
+  expect(text).toContain("Could not read the backup status: database is locked");
+  expect(text).toContain("health.backup.fetchFailed");
+  expect(text).toContain("fatal: could not read from host.test:org/repo.git");
+});
+
+it("lists the backup's fetch and push addresses apart", async () => {
+  await render({
+    ...healthy,
+    remotes: [
+      { ...healthy.remotes[0], role: "fetch", key: "f", url: "https://git.test/me/backup" },
+      { ...healthy.remotes[0], role: "push", key: "p", url: "https://push.test/me/backup" },
+    ],
+  });
+  const text = node.textContent!;
+  expect(text).toContain("health.remotes.backupFetch");
+  expect(text).toContain("health.remotes.backupPush");
+});
+
+it("shows each remote's last contact and backoff, and the automatic rounds", async () => {
+  await render(troubled);
+  const text = node.textContent!;
+  expect(text).toContain("https://git.test/me/backup");
+  expect(text).toContain("health.remotes.backup");
+  expect(text).toContain("health.remotes.source(3)");
+  expect(text).toContain("health.remotes.neverContacted");
+  expect(text).toContain("health.remotes.failures(3)");
+  expect(text).toContain("health.remotes.waitUntil(");
+  expect(text).toContain("health.rounds.every(6) · health.rounds.applying");
+  expect(text).toContain("health.rounds.counts.skipped_held1");
+  expect(text).toContain("health.rounds.counts.skipped_backoff2");
+  expect(text).toContain("health.rounds.backingOff(1)");
+});
+
+const UPDATED = { content_changed: true, pending_removals: [], removal_approval: null };
+
+it("retries every skill of a group, says which went through, and reloads the report", async () => {
+  await render(troubled, {
+    update_skill: ({ skillId }: { skillId: string }) => {
+      if (skillId === "two-id") {
+        return { ...UPDATED, pending_removals: [{ location: "library", path: "old.md" }], removal_approval: "t" };
+      }
+      if (skillId === "three-id") return new Error("no route to host");
+      return UPDATED;
+    },
+  });
+  await click(button(group("source_unreachable:team"), "health.actions.retry"));
+  expect(calls("update_skill")).toEqual([
+    { skillId: "one-id", approvedRemovals: null },
+    { skillId: "two-id", approvedRemovals: null },
+    { skillId: "three-id", approvedRemovals: null },
+  ]);
+  expect(toast.success).toHaveBeenCalledWith("health.actions.retried(1)");
+  expect(toast.warning).toHaveBeenCalledWith("health.actions.stillHeld(1)");
+  expect(toast.error).toHaveBeenCalledWith("health.actions.failed(three, no route to host)");
+  expect(calls("get_health_report")).toHaveLength(2);
+  expect(refreshManagedSkills).toHaveBeenCalled();
+});
+
+it("retries a local skill whose source folder is missing by importing it again", async () => {
+  const missing: OwnerGroup = {
+    id: "failed:local:0123456789ab",
+    cause: "failed",
+    repository: null,
+    error: "The source folder is missing: C:/skills/mine",
+    since: null,
+    last_checked_at: "2026-12-14T08:00:00Z",
+    next_retry_at: null,
+    actions: ["retry", "point_at_another_source"],
+    skills: [
+      { id: "local-id", name: "mine", source_type: "local", hold: null },
+      { id: "import-id", name: "imported", source_type: "import", hold: null },
+    ],
+  };
+  await render(
+    { ...troubled, updates: { ...troubled.updates, groups: [missing] } },
+    { reimport_local_skill: { pending_removals: [], removal_approval: null } },
+  );
+  await click(button(group(missing.id), "health.actions.retry"));
+  expect(calls("reimport_local_skill")).toEqual([
+    { skillId: "local-id", approvedRemovals: null },
+    { skillId: "import-id", approvedRemovals: null },
+  ]);
+  expect(calls("update_skill")).toHaveLength(0);
+  expect(toast.success).toHaveBeenCalledWith("health.actions.retried(2)");
+});
+
+it("pins every skill of a group", async () => {
+  await render(troubled);
+  await click(button(group("source_unreachable:team"), "health.actions.pin"));
+  expect(calls("pin_skill").map((args) => (args as { skillId: string }).skillId))
+    .toEqual(["one-id", "two-id", "three-id"]);
+  expect(toast.success).toHaveBeenCalledWith("health.actions.pinned(3)");
+});
+
+it("keeps the local copies only once the owner confirms", async () => {
+  await render(troubled);
+  await click(button(group("source_unreachable:team"), "health.actions.keepLocal"));
+  expect(calls("keep_skill_as_local")).toHaveLength(0);
+  expect(node.textContent).toContain("health.keepLocal.message");
+
+  await click(button(node, "health.keepLocal.confirm"));
+  expect(calls("keep_skill_as_local")).toEqual([
+    { skillId: "one-id" },
+    { skillId: "two-id" },
+    { skillId: "three-id" },
+  ]);
+  expect(toast.success).toHaveBeenCalledWith("health.actions.keptLocal(3)");
+  expect(node.textContent).not.toContain("health.keepLocal.message");
+});
+
+it("points a skill at its watched upstream by the watch, and shows only the scrubbed address", async () => {
+  await render(troubled, {
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://host.test/org/repo.git" },
+  });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  const form = card.querySelector("form")!;
+  await choose(form.querySelector("select")!, "two-id");
+  const fields = repointFields(form);
+  expect([fields.url.value, fields.subpath.value, fields.branch.value]).toEqual([
+    "https://git.test/fork/skills.git",
+    "skills/two",
+    "main",
+  ]);
+  await click(fields.replace);
+  await click(button(form, "health.repoint.submit"));
+
+  expect(calls("set_skill_git_source")).toEqual([{
+    skillId: "two-id",
+    gitUrl: "https://git.test/fork/skills.git",
+    watchId: "watch-two",
+    originWatchId: "watch-two",
+    subpath: "skills/two",
+    branch: "main",
+    subpathGiven: false,
+    branchGiven: false,
+    locationConfirmed: false,
+    replaceLibraryCopy: true,
+  }]);
+  expect(toast.success).toHaveBeenCalledWith("health.repoint.done(two, https://host.test/org/repo.git)");
+  expect(card.querySelector("form")).toBeNull();
+  expect(calls("get_health_report")).toHaveLength(2);
+  expect(refreshManagedSkills).toHaveBeenCalled();
+});
+
+it("points a skill at an address typed instead of the suggestion, and never shows its secrets", async () => {
+  await render(troubled, {
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://host.test/org/repo.git" },
+  });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  const form = card.querySelector("form")!;
+  await choose(form.querySelector("select")!, "two-id");
+  await type(repointFields(form).url, MARKED_URL);
+  await click(button(form, "health.repoint.submit"));
+
+  expect(calls("set_skill_git_source")).toEqual([{
+    skillId: "two-id",
+    gitUrl: MARKED_URL,
+    watchId: null,
+    originWatchId: "watch-two",
+    subpath: "skills/two",
+    branch: "main",
+    subpathGiven: false,
+    branchGiven: false,
+    locationConfirmed: false,
+    replaceLibraryCopy: false,
+  }]);
+  const shown = everythingShown();
+  for (const marker of MARKERS) expect(shown).not.toContain(marker);
+});
+
+/** `troubled`, with skill two's suggestion on branch `release#2`, folder `skills/theme#2`. */
+function troubledWithAHashInTheWatch(): HealthReport {
+  const skills = unreachable.skills.map((skill) =>
+    skill.id === "two-id"
+      ? {
+          ...skill,
+          suggested_sources: [{
+            watch_id: "watch-hash", git_url: "https://git.test/fork/skills.git",
+            subpath: "skills/theme#2", branch: "release#2",
+            location_unverified: false, subpath_unverified: false, branch_unverified: false,
+          }],
+        }
+      : skill
+  );
+  return { ...troubled, updates: { ...troubled.updates, groups: [held, { ...unreachable, skills }] } };
+}
+
+it("keeps the watch when its folder or branch is edited, and sends the edits with it", async () => {
+  await render(troubledWithAHashInTheWatch(), {
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
+  });
+  const card = group("source_unreachable:team");
+  const submitted = async (edit: (fields: ReturnType<typeof repointFields>) => Promise<void>) => {
+    await click(button(card, "health.actions.pointAtAnotherSource"));
+    const form = card.querySelector("form")!;
+    await choose(form.querySelector("select")!, "two-id");
+    await edit(repointFields(form));
+    await click(button(form, "health.repoint.submit"));
+    const [call] = calls("set_skill_git_source").slice(-1) as {
+      watchId: string | null; subpath: string; branch: string; subpathGiven: boolean; branchGiven: boolean;
+    }[];
+    return [call.watchId, call.subpath, call.branch, call.subpathGiven, call.branchGiven];
+  };
+
+  expect(await submitted(async () => {})).toEqual(["watch-hash", "skills/theme#2", "release#2", false, false]);
+  expect(await submitted((fields) => type(fields.subpath, "skills/theme")))
+    .toEqual(["watch-hash", "skills/theme", "release#2", true, false]);
+  expect(await submitted((fields) => type(fields.branch, "release")))
+    .toEqual(["watch-hash", "skills/theme#2", "release", false, true]);
+  expect(await submitted((fields) => type(fields.url, "https://git.test/other/skills.git")))
+    .toEqual([null, "skills/theme#2", "release#2", false, false]);
+});
+
+it("asks the owner to confirm an older watch's folder and branch before pointing at it", async () => {
+  const report = troubledWithAHashInTheWatch();
+  const skills = report.updates.groups[1].skills.map((skill) =>
+    skill.id === "two-id"
+      ? {
+          ...skill,
+          suggested_sources: [{
+            watch_id: "watch-old", git_url: "https://git.test/fork/skills.git",
+            subpath: "skills/theme", branch: "release",
+            location_unverified: true, subpath_unverified: true, branch_unverified: true,
+          }],
+        }
+      : skill
+  );
+  await render(
+    { ...report, updates: { ...report.updates, groups: [held, { ...unreachable, skills }] } },
+    { set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" } }
+  );
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  const form = card.querySelector("form")!;
+  await choose(form.querySelector("select")!, "two-id");
+  const submit = button(form, "health.repoint.submit");
+  expect(submit.disabled).toBe(true);
+
+  const confirm = [...form.querySelectorAll("label")]
+    .find((label) => label.textContent?.includes("health.repoint.confirmLocation"))!
+    .querySelector("input")!;
+  await click(confirm);
+  await click(submit);
+
+  expect(calls("set_skill_git_source")).toEqual([{
+    skillId: "two-id",
+    gitUrl: "https://git.test/fork/skills.git",
+    watchId: "watch-old",
+    originWatchId: "watch-old",
+    subpath: "skills/theme",
+    branch: "release",
+    subpathGiven: false,
+    branchGiven: false,
+    locationConfirmed: true,
+    replaceLibraryCopy: false,
+  }]);
+});
+
+/** `troubled`, with skill two's suggestion an older watch whose folder may
+ *  have lost part of its name and whose branch did not. */
+function troubledWithAnOlderFolder(): HealthReport {
+  const report = troubledWithAHashInTheWatch();
+  const skills = report.updates.groups[1].skills.map((skill) =>
+    skill.id === "two-id"
+      ? {
+          ...skill,
+          suggested_sources: [{
+            watch_id: "watch-old", git_url: "https://git.test/fork/skills.git",
+            subpath: "skills/theme", branch: "release",
+            location_unverified: true, subpath_unverified: true, branch_unverified: false,
+          }],
+        }
+      : skill
+  );
+  return { ...report, updates: { ...report.updates, groups: [held, { ...unreachable, skills }] } };
+}
+
+it("asks about an older watch's folder until it is confirmed or edited, whatever else is edited", async () => {
+  await render(troubledWithAnOlderFolder(), {
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
+  });
+  const card = group("source_unreachable:team");
+  const open = async () => {
+    await click(button(card, "health.actions.pointAtAnotherSource"));
+    const form = card.querySelector("form")!;
+    await choose(form.querySelector("select")!, "two-id");
+    return form;
+  };
+  const confirmation = (form: HTMLFormElement) =>
+    [...form.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("health.repoint.confirmLocation"))
+      ?.querySelector("input") ?? null;
+
+  let form = await open();
+  await type(repointFields(form).branch, "newbranch");
+  expect(confirmation(form)?.checked).toBe(false);
+  expect(button(form, "health.repoint.submit").disabled).toBe(true);
+  await click(confirmation(form)!);
+  await click(button(form, "health.repoint.submit"));
+
+  form = await open();
+  await type(repointFields(form).branch, "newbranch");
+  await type(repointFields(form).subpath, "skills/theme-2");
+  expect(confirmation(form)).toBeNull();
+  await click(button(form, "health.repoint.submit"));
+
+  const sent = {
+    skillId: "two-id", gitUrl: "https://git.test/fork/skills.git", watchId: "watch-old", originWatchId: "watch-old",
+    replaceLibraryCopy: false,
+  };
+  expect(calls("set_skill_git_source")).toEqual([
+    { ...sent, subpath: "skills/theme", branch: "newbranch", subpathGiven: false, branchGiven: true, locationConfirmed: true },
+    { ...sent, subpath: "skills/theme-2", branch: "newbranch", subpathGiven: true, branchGiven: true, locationConfirmed: false },
+  ]);
+});
+
+it("keeps an older watch's folder unsure when only the address is edited, and the watch while the address is the same", async () => {
+  await render(troubledWithAnOlderFolder(), {
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
+  });
+  const card = group("source_unreachable:team");
+  const open = async () => {
+    await click(button(card, "health.actions.pointAtAnotherSource"));
+    const form = card.querySelector("form")!;
+    await choose(form.querySelector("select")!, "two-id");
+    return form;
+  };
+  const confirmation = (form: HTMLFormElement) =>
+    [...form.querySelectorAll("label")]
+      .find((label) => label.textContent?.includes("health.repoint.confirmLocation"))
+      ?.querySelector("input") ?? null;
+  const addressed = async (url: string) => {
+    const form = await open();
+    await type(repointFields(form).url, url);
+    expect(button(form, "health.repoint.submit").disabled).toBe(true);
+    await click(confirmation(form)!);
+    await click(button(form, "health.repoint.submit"));
+  };
+
+  await addressed("https://git.test/fork/skills.git ");
+  await addressed("https://git.test/other/skills.git");
+
+  const sent = {
+    skillId: "two-id", subpath: "skills/theme", branch: "release", originWatchId: "watch-old",
+    subpathGiven: false, branchGiven: false, locationConfirmed: true, replaceLibraryCopy: false,
+  };
+  expect(calls("set_skill_git_source")).toEqual([
+    { ...sent, gitUrl: "https://git.test/fork/skills.git", watchId: "watch-old" },
+    { ...sent, gitUrl: "https://git.test/other/skills.git", watchId: null },
+  ]);
+});
+
+it("starts the form over for each skill chosen", async () => {
+  await render(troubled, { set_skill_git_source: new Error("the new source's files differ") });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  const form = card.querySelector("form")!;
+  const select = form.querySelector("select")!;
+  await choose(select, "two-id");
+  await click(repointFields(form).replace);
+  await click(button(form, "health.repoint.submit"));
+  expect(form.textContent).toContain("the new source's files differ");
+
+  await choose(select, "three-id");
+  const fields = repointFields(form);
+  expect([fields.url.value, fields.subpath.value, fields.branch.value]).toEqual(["", "", ""]);
+  expect(fields.replace.checked).toBe(false);
+  expect(form.textContent).not.toContain("the new source's files differ");
+
+  await type(fields.url, "https://git.test/other/skills.git");
+  await click(button(form, "health.repoint.submit"));
+  expect(calls("set_skill_git_source").at(-1)).toEqual({
+    skillId: "three-id",
+    gitUrl: "https://git.test/other/skills.git",
+    watchId: null,
+    originWatchId: null,
+    subpath: null,
+    branch: null,
+    subpathGiven: false,
+    branchGiven: false,
+    locationConfirmed: false,
+    replaceLibraryCopy: false,
+  });
+});
+
+it("keeps pointing at the skill it started with, and holds the group's actions meanwhile", async () => {
+  const pointing = deferred<unknown>();
+  await render(troubled, { set_skill_git_source: () => pointing.promise });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  const form = card.querySelector("form")!;
+  const select = form.querySelector("select")!;
+  await choose(select, "two-id");
+  await click(button(form, "health.repoint.submit"));
+
+  expect(select.disabled).toBe(true);
+  for (const action of ["health.actions.retry", "health.actions.keepLocal", "health.actions.pin"]) {
+    expect(button(card, action).disabled).toBe(true);
+  }
+  await act(async () => pointing.resolve({ skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" }));
+  expect(calls("set_skill_git_source")).toHaveLength(1);
+  expect(toast.success).toHaveBeenCalledWith("health.repoint.done(two, https://git.test/fork/skills.git)");
+  expect(button(card, "health.actions.retry").disabled).toBe(false);
+});
+
+it("says why a source could not be changed, keeps the form open, and reloads the report", async () => {
+  await render(troubled, { set_skill_git_source: new Error("the new source's files differ") });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  const form = card.querySelector("form")!;
+  await type(repointFields(form).url, "https://git.test/other/skills.git");
+  await click(button(card, "health.repoint.submit"));
+  expect(calls("set_skill_git_source")).toEqual([{
+    skillId: "one-id",
+    gitUrl: "https://git.test/other/skills.git",
+    watchId: null,
+    originWatchId: null,
+    subpath: null,
+    branch: null,
+    subpathGiven: false,
+    branchGiven: false,
+    locationConfirmed: false,
+    replaceLibraryCopy: false,
+  }]);
+  expect(group("source_unreachable:team").querySelector("form")?.textContent)
+    .toContain("the new source's files differ");
+  expect(calls("get_health_report")).toHaveLength(2);
+});
+
+it("checks the sources and the backup remote when asked", async () => {
+  await render(healthy, { check_health: { ...troubled, checked: true } });
+  expect(node.textContent).toContain("health.fromRecord(");
+  expect(calls("check_health")).toHaveLength(0);
+
+  await click(button(node, "health.checkNow"));
+  expect(calls("check_health")).toHaveLength(1);
+  expect(node.textContent).toContain("health.fromCheck(");
+  expect(node.textContent).toContain("health.needsOwner");
+  expect(refreshManagedSkills).toHaveBeenCalled();
+});
+
+it("shows the newest report when an older one answers late", async () => {
+  const firstLoad = deferred<HealthReport>();
+  await render(healthy, {
+    get_health_report: () => firstLoad.promise,
+    check_health: { ...troubled, checked: true },
+  });
+  await click(button(node, "health.checkNow"));
+  expect(node.textContent).toContain("health.fromCheck(");
+
+  await act(async () => firstLoad.resolve(healthy));
+  expect(node.textContent).toContain("health.fromCheck(");
+  expect(node.textContent).not.toContain("health.allClear");
+});
+
+/** `troubled`, with the unreachable group listing only the skills named. */
+function troubledWith(...skillIds: string[]): HealthReport {
+  const skills = unreachable.skills.filter((skill) => skillIds.includes(skill.id));
+  return {
+    ...troubled,
+    updates: { ...troubled.updates, groups: [held, { ...unreachable, skills }] },
+  };
+}
+
+/** Answer `get_health_report` with each report in turn, the last one after. */
+function reportsInTurn(...reports: HealthReport[]) {
+  let answered = 0;
+  return () => reports[Math.min(answered++, reports.length - 1)];
+}
+
+it("never brings back a replacement the owner allowed once the chosen skill leaves and returns", async () => {
+  await render(troubled, {
+    get_health_report: reportsInTurn(troubled, troubledWith("one-id", "three-id"), troubled),
+  });
+  const card = () => group("source_unreachable:team");
+  await click(button(card(), "health.actions.pointAtAnotherSource"));
+  await choose(card().querySelector("select")!, "two-id");
+  await click(repointFields(card().querySelector("form")!).replace);
+  expect(repointFields(card().querySelector("form")!).replace.checked).toBe(true);
+
+  await click(button(node, "settings.refresh"));
+  await click(button(node, "settings.refresh"));
+
+  const form = card().querySelector("form")!;
+  const fields = repointFields(form);
+  expect(form.querySelector("select")!.value).toBe("one-id");
+  expect(fields.replace.checked).toBe(false);
+  expect([fields.url.value, fields.subpath.value, fields.branch.value]).toEqual(["", "", ""]);
+});
+
+it("holds the group's actions until the report has reloaded after a repoint", async () => {
+  const reload = deferred<HealthReport>();
+  let loads = 0;
+  await render(troubled, {
+    get_health_report: () => (++loads === 1 ? troubled : reload.promise),
+    set_skill_git_source: { skill_id: "two-id", name: "two", clone_url: "https://git.test/fork/skills.git" },
+  });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  await choose(card.querySelector("select")!, "two-id");
+  await click(button(card, "health.repoint.submit"));
+
+  expect(toast.success).toHaveBeenCalled();
+  expect(button(card, "health.actions.retry").disabled).toBe(true);
+  await act(async () => reload.resolve(troubled));
+  expect(button(group("source_unreachable:team"), "health.actions.retry").disabled).toBe(false);
+});
+
+it("holds the group actions while a check runs, and the check while an action runs", async () => {
+  const checking = deferred<HealthReport>();
+  const pinning = deferred<unknown>();
+  await render(troubled, {
+    check_health: () => checking.promise,
+    pin_skill: () => pinning.promise,
+  });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  await type(repointFields(card.querySelector("form")!).url, "https://git.test/other/skills.git");
+
+  await click(button(node, "health.checkNow"));
+  for (const action of ["health.actions.retry", "health.actions.keepLocal", "health.actions.pin"]) {
+    expect(button(card, action).disabled).toBe(true);
+  }
+  expect(button(card, "health.repoint.submit").disabled).toBe(true);
+  await act(async () => checking.resolve({ ...troubled, checked: true }));
+  expect(node.textContent).toContain("health.fromCheck(");
+
+  const after = group("source_unreachable:team");
+  await click(button(after, "health.actions.pin"));
+  expect(button(node, "health.checkNow").disabled).toBe(true);
+  expect(button(node, "settings.refresh").disabled).toBe(true);
+  await act(async () => pinning.resolve(null));
+  expect(button(node, "health.checkNow").disabled).toBe(false);
+  expect(button(node, "settings.refresh").disabled).toBe(false);
+});
+
+it("keeps the local copies of no skill confirmed while a check runs, and shows what the check found", async () => {
+  const checking = deferred<HealthReport>();
+  await render(troubled, { check_health: () => checking.promise });
+  await click(button(group("source_unreachable:team"), "health.actions.keepLocal"));
+
+  await click(button(node, "health.checkNow"));
+  await click(button(node, "health.keepLocal.confirm"));
+  await act(async () => checking.resolve({ ...troubled, checked: true }));
+
+  expect(calls("keep_skill_as_local")).toHaveLength(0);
+  expect(node.textContent).toContain("health.fromCheck(");
+});
+
+it("names the skill a repoint failed for even when the reload takes its group away", async () => {
+  await render(troubled, {
+    get_health_report: reportsInTurn(troubled, healthy),
+    set_skill_git_source: new Error("the source changed, but copying it failed"),
+  });
+  const card = group("source_unreachable:team");
+  await click(button(card, "health.actions.pointAtAnotherSource"));
+  await choose(card.querySelector("select")!, "two-id");
+  await click(button(card, "health.repoint.submit"));
+
+  expect(node.querySelector("[data-group]")).toBeNull();
+  expect(toast.error).toHaveBeenCalledWith(
+    "health.actions.failed(two, the source changed, but copying it failed)"
+  );
+});
+
+it("never says a retry went through while the source is still unreachable", async () => {
+  await render(troubled, {
+    update_skill: { ...UPDATED, content_changed: false, skill: { update_status: "source_unreachable" } },
+  });
+  await click(button(group("source_unreachable:team"), "health.actions.retry"));
+  expect(calls("update_skill")).toHaveLength(3);
+  expect(toast.success).not.toHaveBeenCalled();
+  expect(toast.warning).toHaveBeenCalledWith("health.actions.stillFailing(3)");
+});
+
+it("never says no skill needs the owner while a check could not be recorded", async () => {
+  await render({
+    ...troubled,
+    updates: { ...troubled.updates, groups: [], pinned_in_source_state: [] },
+  });
+  expect(node.textContent).toContain("health.updates.unrecorded(1)");
+  expect(node.textContent).not.toContain("health.updates.nothing");
+});

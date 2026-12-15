@@ -363,6 +363,8 @@ pub async fn git_backup_pull(
     let skills_dir = central_repo::skills_dir();
     tokio::task::spawn_blocking(move || {
         git_backup::with_repo_lock("git pull", || {
+            // sm-2eo.7 R11: refused before anything changes, the identity too.
+            crate::core::reindex_guard::ensure_old_library_in()?;
             // Merge commits must carry this device's identity too.
             apply_device_identity(&store, &skills_dir);
             // Object merge by default since 3d-β; merge_engine=system is the
@@ -380,11 +382,14 @@ pub async fn git_backup_pull(
 /// route that pulls comes through here: the app's pull and its sync, the
 /// automatic backup and the CLI. So each ends the audit hold of every skill
 /// the pull changed, as the skill's library folder before and after it
-/// shows, and of no other (sm-2eo.2).
+/// shows, and of no other (sm-2eo.2). While the old library is still being
+/// taken in it refuses before it pulls, as the reindex after would
+/// (sm-2eo.7 R10).
 pub(crate) fn pull_and_reconcile_unlocked(
     store: &SkillStore,
     skills_dir: &Path,
 ) -> anyhow::Result<merge::MergeSummary> {
+    crate::core::reindex_guard::ensure_old_library_in()?;
     let held = crate::core::audit_policy::HeldBeforePull::snapshot(store);
     let pulled = merge::gated_pull_unlocked(store, skills_dir);
     let reindexed = match &pulled {
@@ -453,6 +458,10 @@ pub(crate) fn run_sync_blocking(
     skills_dir: &Path,
     message: &str,
 ) -> anyhow::Result<SyncOutcome> {
+    // sm-2eo.7 R11: a pull it may need refuses while the old library is
+    // still being taken in, so the whole sync refuses first, before it
+    // commits, rather than after, with its commit left unreported.
+    crate::core::reindex_guard::ensure_old_library_in()?;
     apply_device_identity(store, skills_dir);
 
     // Local changes first — they must be safe before any network step.
@@ -553,6 +562,8 @@ pub async fn git_backup_resolve_conflict(
     let skills_dir = central_repo::skills_dir();
     tokio::task::spawn_blocking(move || {
         git_backup::with_repo_lock("resolve conflict", || {
+            // Before the safety tag, as the reindex after would (sm-2eo.7 R10).
+            crate::core::reindex_guard::ensure_old_library_in()?;
             apply_device_identity(&store, &skills_dir);
             let safety_tag = merge::resolve::resolve_conflict_unlocked(
                 &store, &skills_dir, &skill_id, action,
@@ -588,6 +599,8 @@ pub async fn git_backup_clone(
     tokio::task::spawn_blocking(move || {
         let effective = sanitize_url_to_keychain(url.trim()).map_err(AppError::git)?;
         git_backup::with_repo_lock("git clone", || {
+            // Before the clone, as the reindex after would (sm-2eo.7 R10).
+            crate::core::reindex_guard::ensure_old_library_in()?;
             let local_copies = git_backup::clone_into_unlocked(
                 &skills_dir,
                 &effective,
@@ -626,6 +639,8 @@ pub async fn git_backup_reclone(
     tokio::task::spawn_blocking(move || {
         let effective = sanitize_url_to_keychain(url.trim()).map_err(AppError::git)?;
         git_backup::with_repo_lock("git reclone", || {
+            // Before the re-clone, as the reindex after would (sm-2eo.7 R10).
+            crate::core::reindex_guard::ensure_old_library_in()?;
             let outcome = git_backup::reclone_from_remote_unlocked(
                 &skills_dir,
                 &effective,
@@ -706,6 +721,8 @@ pub async fn git_backup_restore_version(
     let skills_dir = central_repo::skills_dir();
     tokio::task::spawn_blocking(move || {
         git_backup::with_repo_lock("git restore snapshot", || {
+            // Before the safety point, as the reindex after would (sm-2eo.7 R10).
+            crate::core::reindex_guard::ensure_old_library_in()?;
             // The safety-point and restore commits are made by this device.
             apply_device_identity(&store, &skills_dir);
             let safety_tag = git_backup::restore_snapshot_version_unlocked(&skills_dir, &tag)?;
@@ -1108,6 +1125,9 @@ mod tests {
 }
 
 pub(crate) fn reconcile_skills_index_unlocked(store: &SkillStore) -> anyhow::Result<()> {
+    // Neither way below is safe while the old library is being taken in
+    // (sm-2eo.7 R9).
+    crate::core::reindex_guard::ensure_old_library_in()?;
     sync_metadata::cleanup_temporary_files()?;
     if sync_metadata::has_complete_skill_snapshot() {
         sync_metadata::reindex_from_metadata_unlocked(store)?;

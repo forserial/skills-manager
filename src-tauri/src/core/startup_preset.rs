@@ -6,6 +6,7 @@
 //! skills too, although the owner had chosen neither.
 
 use super::error::AppError;
+use super::reindex_guard;
 use super::skill_store::{ScenarioRecord, SkillStore};
 use super::sync_metadata;
 
@@ -33,10 +34,17 @@ pub(crate) fn must_stay_without_active_preset(store: &SkillStore) -> Result<bool
 /// counts as emptied too. Git drops the empty folder that records "no presets",
 /// so the two look the same on disk after a clone.
 ///
+/// Nor is one a sync is delivering metadata to, or whose reindex is put off:
+/// its presets may be on their way. A skill taken in from the old library
+/// whose sync record waits for a snapshot no sync has brought makes none of
+/// that so (sm-2eo.7 R12).
+///
 /// Opening a library can itself write metadata, so the answer is only right if
 /// nothing has done that yet.
 fn is_new_library(presets: &[ScenarioRecord]) -> bool {
-    presets.is_empty() && !sync_metadata::metadata_exists()
+    presets.is_empty()
+        && !sync_metadata::snapshot_here_or_arriving()
+        && !reindex_guard::is_reindex_deferred()
 }
 
 #[cfg(test)]

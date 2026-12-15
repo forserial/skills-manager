@@ -566,20 +566,18 @@ fn check_updates_from_tray<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                     true,
                     proxy_url.as_deref(),
                 );
-                let _repo_lock = match core::repo_lock::RepoLock::acquire("tray check skill update")
-                {
-                    Ok(lock) => lock,
-                    Err(err) => {
-                        log::warn!("Tray update check: failed to acquire repo lock for {skill_id}: {err}");
-                        continue;
-                    }
-                };
-                if let Err(err) = commands::skills::check_skill_update_internal_with_remote(
+                let checked = commands::skills::check_with_fresh_reads(
                     &store_for_task,
                     &skill_id,
                     true,
+                    proxy_url.as_deref(),
                     prefetched,
-                ) {
+                    || {
+                        core::repo_lock::RepoLock::acquire("tray check skill update")
+                            .map_err(core::error::AppError::db)
+                    },
+                );
+                if let Err(err) = checked {
                     log::warn!("Tray update check failed for {skill_id}: {err}");
                 }
             }
@@ -1034,6 +1032,10 @@ pub fn run() {
             commands::skills::relink_local_skill_source,
             commands::skills::detach_local_skill_source,
             commands::skills::keep_skill_as_local,
+            // Health view (fork, sm-2eo.7)
+            commands::health::get_health_report,
+            commands::health::check_health,
+            commands::health::set_skill_git_source,
             // Watched upstreams and fork (fork, sm-69q.7)
             commands::watched_upstreams::get_watched_upstreams,
             commands::watched_upstreams::check_watched_upstreams,

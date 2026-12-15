@@ -312,8 +312,13 @@ pub fn recover_at_startup(store: &SkillStore) {
     for skill_id in pending::dropped_ids() {
         recover_dropped_merge_unlocked(store, &skill_id);
     }
+    // A keep-local left for the next start keeps its source files for it
+    // (sm-2eo.7 R12).
+    let still_keeping_local = pending::keeping_local_ids();
     for (skill_id, files) in sourceless_leftovers(store) {
-        forget_source_files_unlocked(&skill_id, &files);
+        if !still_keeping_local.contains(&skill_id) {
+            forget_source_files_unlocked(&skill_id, &files);
+        }
     }
 }
 
@@ -328,14 +333,15 @@ fn finish_keeping_local_unlocked(store: &SkillStore, skill_id: &str) {
         }
     };
     if let Some(skill) = skill.filter(has_no_source) {
-        // This skill's record only: before the reindex the database can lag
-        // behind records synced from another device, and a full rewrite
-        // would overwrite them.
-        if synced_record_names_source(skill_id) {
-            if let Err(err) = sync_metadata::ensure_skill_metadata_unlocked(store, skill_id) {
-                log::warn!("startup: left keeping {} as local for the next start: {err:#}", skill.name);
-                return;
-            }
+        // This skill's source only: before the reindex the database can lag
+        // behind records synced from another device, and a whole record
+        // would overwrite them (sm-2eo.7 R13). While the reindex is put off,
+        // or the record is away, the change is kept too (R10, R11), for the
+        // reindex to lay over the record it reads. Only then do the source
+        // files go.
+        if let Err(err) = sync_metadata::write_source_edit_unlocked(store, skill_id) {
+            log::warn!("startup: left keeping {} as local for the next start: {err:#}", skill.name);
+            return;
         }
         match source_files(skill_id) {
             Ok(files) => forget_source_files_unlocked(skill_id, &files),
@@ -442,6 +448,19 @@ pub struct SourceSuggestion {
 /// however its URL and path are spelled, and neither is a watch that
 /// `set-source` would refuse (a local path or `file://` URL).
 pub fn switch_suggestions(skill: &SkillRecord) -> Vec<SourceSuggestion> {
+    switch_watches(skill)
+        .into_iter()
+        .map(|watch| SourceSuggestion {
+            git_url: watch.git_url,
+            subpath: watch.subpath,
+            branch: watch.branch,
+        })
+        .collect()
+}
+
+/// The watched upstreams behind [`switch_suggestions`], as kept: their
+/// addresses may carry a credential, so they are not for showing.
+pub fn switch_watches(skill: &SkillRecord) -> Vec<watched_upstreams::WatchedUpstream> {
     if skill.update_status != SOURCE_GONE {
         return Vec::new();
     }
@@ -464,11 +483,6 @@ pub fn switch_suggestions(skill: &SkillRecord) -> Vec<SourceSuggestion> {
                 && normalized_subpath(watch.subpath.as_deref()) == gone_subpath
                 && normalized_branch(watch.branch.as_deref()) == gone_branch;
             !is_gone_location
-        })
-        .map(|watch| SourceSuggestion {
-            git_url: watch.git_url,
-            subpath: watch.subpath,
-            branch: watch.branch,
         })
         .collect()
 }

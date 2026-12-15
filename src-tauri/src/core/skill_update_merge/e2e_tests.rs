@@ -599,10 +599,11 @@ fn conflict_probe() {
     assert_eq!(held.merge.as_ref().unwrap().merged, vec!["tips.md"]);
     assert_eq!(snapshot(&dest), before, "byte for byte unchanged");
     no_staged_leftovers();
+    // No skill file: only the hold rounds pass over the skill by (sm-2eo.7).
     assert_eq!(
         library_status(),
-        Vec::<String>::new(),
-        "a held merge leaves nothing"
+        [format!(".skills-manager/fork-auto-hold.{id}.json")],
+        "a held merge leaves only its hold"
     );
     assert_eq!(
         repo.store
@@ -661,6 +662,11 @@ fn conflict_probe() {
         "applied: the record is gone"
     );
     assert!(require_pending(&skill).is_err());
+    assert_eq!(
+        crate::core::auto_round_state::auto_hold(&id),
+        None,
+        "applied: rounds are free to update it again"
+    );
 
     // `skills status`: the new baseline revision and the remaining local changes.
     assert_eq!(baseline::load(&id).unwrap().unwrap().revision, rev2);
@@ -733,8 +739,14 @@ fn never_merge_probe() {
     assert_eq!(snapshot(&dest), before);
     repo.store.replace_pending_conflicts(&[]).unwrap();
 
-    // The auto-updater and batch update skip the locally changed skill.
+    // The auto-updater and batch update skip the locally changed skill. The
+    // named update's hold at v2 is remembered, so the next round skips it
+    // without trying (sm-2eo.7); once the remote moves on, a round tries,
+    // and holds it rather than merge.
     repo.store.set_setting("auto_update_apply", "on").unwrap();
+    let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
+    assert_eq!((round.updated, round.held_back, round.skipped_held), (0, 0, 1));
+    up.commit(&[("notes.md", b"v3\n")], &[]);
     let round = skill_auto_updater::run_round_blocking(&repo.store).unwrap();
     assert_eq!((round.updated, round.held_back), (0, 1));
     assert_eq!(snapshot(&dest), before);

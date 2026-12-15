@@ -590,6 +590,7 @@ pub fn clone_repo_ref_scoped(
     if let Some(subpath) = sparse_pattern(subpath) {
         match clone_repo_sparse(url, branch, &subpath, cancel, proxy_url, &on_progress) {
             Ok(dir) => {
+                super::remote_contacts::note_source_success(url, None); // sm-2eo.7
                 auto_round_state::note_transfer_succeeded(url);
                 return Ok(dir);
             }
@@ -956,7 +957,10 @@ fn clone_repo_full(
     // Try cached repo first.
     if cached_dir.exists() {
         match try_update_cached_repo(&cached_dir, url, branch, proxy_url, cancel, &on_progress) {
-            Ok(true) => return materialize_cached_repo(&cached_dir, cancel),
+            Ok(true) => {
+                super::remote_contacts::note_source_success(url, None); // sm-2eo.7
+                return materialize_cached_repo(&cached_dir, cancel);
+            }
             Ok(false) => { /* cache invalid, fall through to clone */ }
             Err(e) => {
                 // Propagate cancellation.
@@ -1019,6 +1023,7 @@ fn clone_repo_full(
                 Ok(Some(status)) => {
                     let collected = stderr_thread.join().unwrap_or_default();
                     if status.success() {
+                        super::remote_contacts::note_source_success(url, None); // sm-2eo.7
                         return materialize_cached_repo(&cached_dir, cancel);
                     }
                     system_git_stderr = Some(collected);
@@ -1218,9 +1223,12 @@ fn read_remote_revision(
     branch: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<String> {
-    if let Ok(revision) = resolve_remote_revision_with_git(url, branch, proxy_url) {
+    // The refs advertised answer for the repository whatever they hold: one
+    // without the ref asked for is the skill's missing branch, not a
+    // transport failure for libgit2 to try again (sm-2eo.7).
+    if let Ok(advertised) = resolve_remote_revision_with_git(url, branch, proxy_url) {
         auto_round_state::note_remote_reachable(url);
-        return Ok(revision);
+        return advertised.ok_or_else(|| unresolved(url));
     }
 
     let refs = list_refs_with_git2(url, proxy_url)?;
@@ -1230,7 +1238,12 @@ fn read_remote_revision(
         }
     }
 
-    anyhow::bail!("Unable to resolve remote revision for {}", url)
+    Err(unresolved(url))
+}
+
+/// The error for a repository that answered without the ref asked for.
+fn unresolved(url: &str) -> anyhow::Error {
+    anyhow::anyhow!("Unable to resolve remote revision for {}", url)
 }
 
 /// A ref a repository advertises: its name (`HEAD`, `refs/heads/main`) and
@@ -1256,6 +1269,7 @@ pub(crate) fn list_remote_refs(url: &str, proxy_url: Option<&str>) -> Result<Vec
         .ok()
         .filter(|output| output.status.success());
     if let Some(output) = listed {
+        super::remote_contacts::note_source_success(url, None); // sm-2eo.7
         auto_round_state::note_remote_reachable(url);
         let stdout = String::from_utf8_lossy(&output.stdout);
         return Ok(stdout
@@ -1332,12 +1346,9 @@ fn without_credentials(err: anyhow::Error) -> anyhow::Error {
 /// `text` with every remote address in it cut down to what may be kept and
 /// shown: no credentials, user, query or fragment. Errors are cut down so
 /// ([`without_credentials`]), and so is the name automatic rounds show a
-/// repository by. Scp-like addresses are cut down both before and after
-/// `backup_health::sanitize`, so that its own rewrites running first cannot
-/// keep one from being recognized.
+/// repository by.
 pub(crate) fn addresses_shown(text: &str) -> String {
-    let sanitized = backup_health::sanitize(&scp_addresses_shown(text));
-    scp_addresses_shown(&sanitized).into_owned()
+    backup_health::sanitize(text)
 }
 
 /// `text` with every scp-like address in it, `[user@]host:path`, cut down to
@@ -1351,7 +1362,7 @@ pub(crate) fn addresses_shown(text: &str) -> String {
 /// relative or absolute, starts with none of `/`, `:` and `\`, so neither a
 /// URL's `scheme://`, a Rust path (`core::fetch`) nor a Windows path is an
 /// address.
-fn scp_addresses_shown(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn scp_addresses_shown(text: &str) -> std::borrow::Cow<'_, str> {
     static SCP_ADDRESS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     SCP_ADDRESS
         .get_or_init(|| {
@@ -1405,6 +1416,7 @@ pub(crate) fn fetch_ref_objects(
     ];
     run_git_watched_at(&temp.0, &args, proxy_url, None, &None)
         .map_err(|err| transfer_failed(url, err))?;
+    super::remote_contacts::note_source_success(url, None); // sm-2eo.7
     auto_round_state::note_transfer_succeeded(url);
     Ok(())
 }
@@ -1477,6 +1489,7 @@ pub fn unchanged_subtrees(
         args.extend(revs);
         run_git_watched_at(&temp, &args, proxy_url, None, &None)
             .map_err(|err| transfer_failed(url, err))?;
+        super::remote_contacts::note_source_success(url, None); // sm-2eo.7
         auto_round_state::note_transfer_succeeded(url);
 
         let repo = Repository::open_bare(&temp)?;
@@ -1681,9 +1694,13 @@ fn parse_github_tree_url(url: &str) -> Option<(String, String, Option<String>)> 
 
 /// Match a GitHub `…/tree/<path>` URL and return `(clone_url, path_after_tree)`.
 /// The path is left unsplit so callers can disambiguate branch-vs-subpath with
-/// knowledge of the actual remote branches.
+/// knowledge of the actual remote branches. A query or fragment is no part of
+/// it: either can carry a token (sm-2eo.7).
 fn parse_github_tree_url_path(url: &str) -> Option<(String, String)> {
-    let re = regex::Regex::new(r"^(https://github\.com/[^/]+/[^/]+?)(?:\.git)?/tree/(.+)$").ok()?;
+    let re = regex::Regex::new(
+        r"^(https://github\.com/[^/]+/[^/]+?)(?:\.git)?/tree/([^?#]+)(?:[?#].*)?$",
+    )
+    .ok()?;
     let caps = re.captures(url)?;
     let clone_url = format!("{}.git", caps.get(1)?.as_str());
     let path = caps.get(2)?.as_str().to_string();
@@ -1826,6 +1843,7 @@ fn list_remote_ref_names(url: &str, proxy_url: Option<&str>) -> Result<RemoteRef
     if !output.status.success() {
         anyhow::bail!("git ls-remote exited with {}", output.status);
     }
+    super::remote_contacts::note_source_success(url, None); // sm-2eo.7
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_remote_ref_names(&stdout))
@@ -1890,11 +1908,14 @@ fn select_remote_revision(stdout: &str, candidates: &[String]) -> Option<String>
     })
 }
 
+/// The revision of `branch` (or the default branch) that system git's
+/// `ls-remote` finds advertised, `Ok(None)` when the advertisement has no
+/// such ref; an error when git could not read the refs at all.
 fn resolve_remote_revision_with_git(
     url: &str,
     branch: Option<&str>,
     proxy_url: Option<&str>,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let candidates = candidate_ref_names(branch);
     let mut cmd = git_command();
     if let Some(proxy) = proxy_url.filter(|s| !s.is_empty()) {
@@ -1910,10 +1931,11 @@ fn resolve_remote_revision_with_git(
     if !output.status.success() {
         anyhow::bail!("git ls-remote exited with {}", output.status);
     }
+    // The remote answered, whether or not it has the ref asked for.
+    super::remote_contacts::note_source_success(url, None); // sm-2eo.7
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    select_remote_revision(&stdout, &candidates)
-        .ok_or_else(|| anyhow::anyhow!("No remote revision found"))
+    Ok(select_remote_revision(&stdout, &candidates))
 }
 
 #[cfg(test)]
@@ -2004,6 +2026,51 @@ mod tests {
             assert_eq!(refspec(name, id).as_deref(), Some(id), "{name}");
         }
         assert_eq!(refspec("refs/heads/a:b", "--upload-pack=evil"), None);
+    }
+
+    /// Listing a source's refs is a contact with it: one that answers is kept
+    /// as the source's last successful contact, one that fails is not
+    /// (sm-2eo.7).
+    #[test]
+    fn a_ref_listing_that_answers_is_kept_as_a_contact_with_the_source() {
+        use crate::core::remote_contacts::{self, ContactScope};
+
+        struct ResetBase;
+        impl Drop for ResetBase {
+            fn drop(&mut self) {
+                central_repo::set_test_base_dir_override(None);
+            }
+        }
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempdir().unwrap();
+        central_repo::set_test_base_dir_override(Some(tmp.path().to_path_buf()));
+        let _reset = ResetBase;
+        let source = tmp.path().join("source");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let source_dir = source.to_str().unwrap();
+        git(&["init", "-q", "-b", "main", source_dir]);
+        git(&["-C", source_dir, "commit", "-q", "--allow-empty", "-m", "first"]);
+        let url = |path: &Path| {
+            let path = path.display().to_string().replace('\\', "/");
+            format!("file:///{}", path.trim_start_matches('/'))
+        };
+        let kept = |url: &str| remote_contacts::last_success(tmp.path(), ContactScope::Source, url);
+
+        let missing = url(&tmp.path().join("missing"));
+        assert!(list_remote_ref_names(&missing, None).is_err());
+        assert!(kept(&missing).is_none());
+
+        let listed = list_remote_ref_names(&url(&source), None).unwrap();
+        assert_eq!(listed.heads, ["main"]);
+        assert!(kept(&url(&source)).is_some());
     }
 
     // ── parse_git_source ──

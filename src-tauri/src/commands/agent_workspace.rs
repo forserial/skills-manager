@@ -318,6 +318,7 @@ pub(crate) fn import_agent_local_skill_to_center(
         last_check_error: None,
     };
 
+    let inserted = crate::core::skill_placement::InsertedRow::before_insert(&skill_record.id);
     crate::core::skill_placement::register_new_skill_unlocked(
         store,
         &skill_record,
@@ -337,7 +338,7 @@ pub(crate) fn import_agent_local_skill_to_center(
     ) {
         crate::core::skill_placement::undo_new_install(
             store,
-            Some(&skill_record.id),
+            Some(inserted),
             &result.central_path,
             result.created_folder,
         );

@@ -3,6 +3,7 @@ use super::{
     auto_backup::SETTING_LAST_ERROR,
     central_repo,
     git_backup::{self, GitBackupStatus},
+    git_fetcher::scp_addresses_shown,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -26,7 +27,17 @@ const SETTING: &str = "backup_push_health";
 /// fragment, any of which can carry a secret or an account name (sm-2eo.6).
 /// The value of an `Authorization` header, or of a `Bearer` or `Basic`
 /// credential a host or helper repeats, goes too.
+///
+/// Git's scp-like addresses, at an IPv6 host too, are cut down both before
+/// and after the URLs, so that a rewrite of a URL cannot keep one from being
+/// recognized.
 pub fn sanitize(text: &str) -> String {
+    let text = scp_addresses_shown(text);
+    let text = urls_shown(&text);
+    scp_addresses_shown(&text).into_owned()
+}
+
+fn urls_shown(text: &str) -> String {
     static USERINFO: OnceLock<Regex> = OnceLock::new();
     static QUERY: OnceLock<Regex> = OnceLock::new();
     static SCP_USER: OnceLock<Regex> = OnceLock::new();
@@ -135,19 +146,60 @@ pub(super) fn save(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-// Scrub errors from older versions at store startup so status polling never
-// needs a writer. The comparison preserves a newer error from another process.
+// Scrub what older versions kept at store startup so status polling never
+// needs a writer: the automatic backup's error, the push history's remote and
+// error, and the remote of each contact kept. Only the addresses change;
+// endpoint keys, times, credential sources and history stay as they were.
 pub(super) fn sanitize_legacy_setting(conn: &Connection) -> Result<()> {
-    if let Some(raw) = setting(conn, SETTING_LAST_ERROR)? {
-        let clean = sanitize(&raw);
-        if clean != raw {
-            conn.execute(
-                "UPDATE settings SET value=?1 WHERE key=?2 AND value=?3",
-                params![clean, SETTING_LAST_ERROR, raw],
-            )?;
-        }
+    replace_unless_rewritten(conn, SETTING_LAST_ERROR, |raw| Some(sanitize(raw)))?;
+    replace_unless_rewritten(conn, SETTING, |raw| {
+        scrubbed_records(raw, &["remote", "last_push_error"])
+    })?;
+    replace_unless_rewritten(conn, super::backup_identity::SETTING, |raw| {
+        scrubbed_records(raw, &["remote"])
+    })
+}
+
+/// Replaces the setting `key` with what `clean` makes of it, unless that is
+/// the same or the setting was rewritten after it was read: the comparison
+/// keeps a newer write from another process.
+fn replace_unless_rewritten(
+    conn: &Connection,
+    key: &str,
+    clean: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let Some(raw) = setting(conn, key)? else {
+        return Ok(());
+    };
+    if let Some(clean) = clean(&raw).filter(|clean| *clean != raw) {
+        conn.execute(
+            "UPDATE settings SET value=?1 WHERE key=?2 AND value=?3",
+            params![clean, key, raw],
+        )?;
     }
     Ok(())
+}
+
+/// `raw`, a JSON record or list of records, with the text under each of
+/// `keys` sanitized; `None` when nothing in it changes or it cannot be read,
+/// as its readers then keep no history from it anyway.
+fn scrubbed_records(raw: &str, keys: &[&str]) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let records = match &mut value {
+        serde_json::Value::Array(records) => records.iter_mut().collect(),
+        record => vec![record],
+    };
+    let mut changed = false;
+    for record in records {
+        for key in keys {
+            if let Some(serde_json::Value::String(text)) = record.get_mut(*key) {
+                let clean = sanitize(text);
+                changed |= clean != *text;
+                *text = clean;
+            }
+        }
+    }
+    changed.then(|| value.to_string())
 }
 
 /// The history for origin at `url` (its raw URL, empty without one) and

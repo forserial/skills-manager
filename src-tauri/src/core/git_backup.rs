@@ -164,29 +164,39 @@ pub fn configure_device_identity(skills_dir: &Path, device_name: &str) -> Result
 /// Fetch from the remote without modifying the working tree.
 /// This is best-effort so status refresh still works while offline.
 pub fn fetch_remote(skills_dir: &Path) -> Result<()> {
-    if !skills_dir.join(".git").exists() {
-        return Ok(());
-    }
-    if run_git(skills_dir, &["remote", "get-url", "origin"]).is_err() {
-        return Ok(());
+    fetch_remote_reporting(skills_dir).map(drop)
+}
+
+/// [`fetch_remote`], with the failure of the fetch itself, which it keeps
+/// to itself, as `Ok(Some(error))` (sm-2eo.7).
+pub(crate) fn fetch_remote_reporting(skills_dir: &Path) -> Result<Option<anyhow::Error>> {
+    match origin_url(skills_dir) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(None),
+        Err(unreadable) => return Ok(Some(unreadable)),
     }
 
     let branch = run_git(skills_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_else(|_| "main".to_string());
     if let Some(url) = raw_remote_url(skills_dir).filter(|u| git2_engine::applies_to(u)) {
-        match git2_engine::fetch(skills_dir, Some(&branch), &url) {
-            Ok(()) => backup_health::after_fetch(skills_dir, &branch)?,
-            Err(e) => log::warn!("git fetch (git2, best-effort): {e:#}"),
-        }
-        return Ok(());
+        return match git2_engine::fetch(skills_dir, Some(&branch), &url) {
+            Ok(()) => backup_health::after_fetch(skills_dir, &branch).map(|()| None),
+            Err(e) => {
+                log::warn!(
+                    "git fetch (git2, best-effort): {}",
+                    backup_health::sanitize(&format!("{e:#}"))
+                );
+                Ok(Some(e))
+            }
+        };
     }
     let fetched = remote_contact(skills_dir, raw_remote_url(skills_dir).as_deref(), |env| {
         run_git_env(skills_dir, &["fetch", "--quiet", "origin", &branch], env)
     });
-    if fetched.is_ok() {
-        backup_health::after_fetch(skills_dir, &branch)?;
+    match fetched {
+        Ok(_) => backup_health::after_fetch(skills_dir, &branch).map(|()| None),
+        Err(e) => Ok(Some(e)),
     }
-    Ok(())
 }
 
 /// The raw (unredacted) origin URL, for credential lookup and rewriting.
@@ -194,6 +204,60 @@ pub fn fetch_remote(skills_dir: &Path) -> Result<()> {
 /// not-yet-migrated repos.
 pub(crate) fn raw_remote_url(skills_dir: &Path) -> Option<String> {
     run_git(skills_dir, &["remote", "get-url", "origin"]).ok()
+}
+
+/// The origin URL of the library repository, as status reads it, telling a
+/// library with no origin, `Ok(None)`, from one whose repository or
+/// configuration git cannot read, an error (sm-2eo.7).
+///
+/// The repository is named by `--git-dir`, which git checks (its HEAD,
+/// objects and refs, and the configuration it reads on the way) and never
+/// searches upward from: a broken one cannot pass for a parent folder's
+/// repository, or for none. The origin is then asked as status asks it,
+/// `remote get-url origin`, so every file git takes it from counts: the
+/// local configuration, the files it includes and the worktree's own
+/// (`extensions.worktreeConfig`). Git exits 2 when there is no origin; the
+/// local configuration is read whole then, so a malformed file is never
+/// taken for an origin left unset.
+pub(crate) fn origin_url(skills_dir: &Path) -> Result<Option<String>> {
+    if !skills_dir.join(".git").exists() {
+        return Ok(None);
+    }
+    let git = |args: &[&str]| {
+        git_command()
+            .arg("-C")
+            .arg(skills_dir)
+            .args(["--git-dir", ".git"])
+            .args(args)
+            .output()
+            .context("Failed to run git command")
+    };
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    let unreadable = |output: &std::process::Output| {
+        Err(anyhow::anyhow!(
+            "{}",
+            backup_health::sanitize(&text(&output.stderr))
+        ))
+        .context("The backup's Git repository or configuration cannot be read")
+    };
+
+    let repository = git(&["rev-parse", "--git-dir"])?;
+    if !repository.status.success() {
+        return unreadable(&repository);
+    }
+    let origin = git(&["remote", "get-url", "origin"])?;
+    match origin.status.code() {
+        Some(0) => Ok(Some(text(&origin.stdout))),
+        Some(2) => {
+            let config = git(&["config", "--local", "--includes", "--list"])?;
+            if config.status.success() {
+                Ok(None)
+            } else {
+                unreadable(&config)
+            }
+        }
+        _ => unreadable(&origin),
+    }
 }
 
 /// Run one network command against `url`, recording which credential source

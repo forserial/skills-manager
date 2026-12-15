@@ -18,9 +18,14 @@ use crate::core::{
     repo_lock::RepoLock,
     scanner, scenario_service,
     skill_metadata::{self, is_valid_skill_dir},
-    skill_store::{SkillRecord, SkillStore, SkillTargetRecord},
+    skill_placement::InsertedRow,
+    skill_store::{
+        CheckRecord, CheckWriteOutcome, CheckedSource, SkillReadStamp, SkillRecord, SkillStore,
+        SkillTargetRecord,
+    },
     skillssh_api::{self, validate_install_id},
-    source_state, sync_engine, sync_metadata,
+    source_state, sync_engine,
+    sync_metadata::{self, SkillEdit, TagChange},
     timing::should_log_first_or_slow,
     well_known,
 };
@@ -873,6 +878,7 @@ pub fn delete_managed_skills_by_ids(
 ) -> Result<BatchDeleteSkillsResult, AppError> {
     sync_metadata::with_repo_lock("delete skills", || {
         let mut deleted = 0;
+        let mut deleted_ids = Vec::new();
         let mut failed = Vec::new();
         let mut failure_reasons = Vec::new();
 
@@ -941,10 +947,14 @@ pub fn delete_managed_skills_by_ids(
                     .ok(),
             );
             deleted += 1;
+            deleted_ids.push(skill_id);
         }
 
         if deleted > 0 {
             sync_metadata::write_all_from_db_unlocked(store)?;
+            for skill_id in deleted_ids {
+                sync_metadata::note_skill_edit_unlocked(store, skill_id, SkillEdit::Deleted)?;
+            }
         }
 
         Ok(BatchDeleteSkillsResult {
@@ -1639,8 +1649,9 @@ pub async fn check_skill_update(
         // whole round-trip and fail every concurrent operation (#315).
         let prefetched = prefetch_skill_remote(&store, &skill_id, force, proxy_url.as_deref());
         crate::core::watched_upstreams::batch::check_skill(&skill_id, proxy_url.as_deref()); // sm-69q.13
-        let _lock = RepoLock::acquire_foreground("check skill update").map_err(AppError::db)?;
-        check_skill_update_internal_with_remote(&store, &skill_id, force, prefetched)
+        check_with_fresh_reads(&store, &skill_id, force, proxy_url.as_deref(), prefetched, || {
+            RepoLock::acquire_foreground("check skill update").map_err(AppError::db)
+        })
     })
     .await?
 }
@@ -1665,36 +1676,9 @@ pub async fn check_all_skill_updates(
         // lock-timeout "busy" failure — the reason "检查全部" both crawled and
         // popped failures. Each remote also carries its subpath skills' installed
         // directories, so the monorepo siblings share one subtree fetch (#561).
-        let mut remotes: HashMap<RemoteKey, HashSet<(String, String)>> = HashMap::new();
-        for skill in &skills {
-            if !matches!(skill.source_type.as_str(), "git" | "skillssh") {
-                continue;
-            }
-            match should_skip_update_check(&store, skill, force_check) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                // A transient skip-decision error (e.g. a settings read) must not
-                // abort the whole batch: fall through so Phase B still checks this
-                // skill and collects any real failure per-skill, as before.
-                Err(err) => log::warn!(
-                    "check all: skip-decision for {} failed, checking anyway: {}",
-                    skill.id,
-                    err.message
-                ),
-            }
-            if let Ok(source) = git_source_from_skill(skill) {
-                let installed = installed_subtree(skill, &source);
-                remotes
-                    .entry(RemoteKey::from(source))
-                    .or_default()
-                    .extend(installed);
-            }
-        }
-        let remote_revisions = if remotes.is_empty() {
-            HashMap::new()
-        } else {
-            resolve_remotes_concurrent(remotes, proxy_url.clone())
-        };
+        // Each skill's read is bound to its own row as it was before the read.
+        let mut prefetched =
+            prefetch_skill_remotes(&store, &skills, force_check, proxy_url.as_deref());
 
         // ── Phase B: apply the resolved revisions + local-source checks ──
         // Phase A already did every network read, so this loop only computes and
@@ -1709,23 +1693,14 @@ pub async fn check_all_skill_updates(
         // so the caller knows the check didn't complete for it.
         let mut failed = Vec::new();
         for skill in &skills {
-            let prefetched = if matches!(skill.source_type.as_str(), "git" | "skillssh") {
-                git_source_from_skill(skill)
-                    .ok()
-                    .and_then(|source| remote_revisions.get(&RemoteKey::from(source)).cloned())
-            } else {
-                None
-            };
-            let _lock = match RepoLock::acquire("check skill update") {
-                Ok(lock) => lock,
-                Err(err) => {
-                    failed.push(format!("{}: {}", skill.id, err));
-                    continue;
-                }
-            };
-            if let Err(err) =
-                check_skill_update_internal_with_remote(&store, &skill.id, force_check, prefetched)
-            {
+            let prefetched = prefetched.remove(&skill.id);
+            if let Err(err) = check_prefetched_skill(
+                &store,
+                &skill.id,
+                force_check,
+                proxy_url.as_deref(),
+                prefetched,
+            ) {
                 // Surface the real per-skill reason so a batch that "just fails"
                 // is diagnosable from the logs, not only the aggregated toast.
                 log::warn!("check all: {} failed: {}", skill.id, err.message);
@@ -1746,6 +1721,70 @@ pub async fn check_all_skill_updates(
         }
     })
     .await?
+}
+
+/// Phase B of a check of every skill, for one: write its status from the
+/// read Phase A made for it, under the central-repo lock, or from a fresh
+/// read when the skill's row moved on since that one.
+pub(crate) fn check_prefetched_skill(
+    store: &SkillStore,
+    skill_id: &str,
+    force: bool,
+    proxy_url: Option<&str>,
+    prefetched: Option<PrefetchedRemote>,
+) -> Result<ManagedSkillDto, AppError> {
+    check_with_fresh_reads(store, skill_id, force, proxy_url, prefetched, || {
+        RepoLock::acquire("check skill update").map_err(AppError::db)
+    })
+}
+
+/// How many times a check reads a skill's remote in all, when its row keeps
+/// changing between a read and the write of what it found (sm-2eo.7 R6).
+pub(crate) const CHECK_READS: usize = 3;
+
+/// Write one skill's status from `prefetched`, holding the lock `lock` takes
+/// for each write only. A read the skill's row moved past since (or none) is
+/// made again off the lock; after [`CHECK_READS`] reads the check fails
+/// rather than record an older read over a newer one.
+pub(crate) fn check_with_fresh_reads(
+    store: &SkillStore,
+    skill_id: &str,
+    force: bool,
+    proxy_url: Option<&str>,
+    prefetched: Option<PrefetchedRemote>,
+    lock: impl Fn() -> Result<RepoLock, AppError>,
+) -> Result<ManagedSkillDto, AppError> {
+    // Whatever the skill's last check's age: a check written since this
+    // read was made may be of an older head.
+    let read_again = || prefetch_skill_remote(store, skill_id, true, proxy_url);
+    check_with_reads(store, skill_id, force, prefetched, lock, read_again)
+}
+
+/// [`check_with_fresh_reads`], reading the remote again with `read_again`,
+/// never after the last write it may try.
+pub(crate) fn check_with_reads(
+    store: &SkillStore,
+    skill_id: &str,
+    force: bool,
+    mut prefetched: Option<PrefetchedRemote>,
+    lock: impl Fn() -> Result<RepoLock, AppError>,
+    mut read_again: impl FnMut() -> Option<PrefetchedRemote>,
+) -> Result<ManagedSkillDto, AppError> {
+    for attempt in 1..=CHECK_READS {
+        let held = lock()?;
+        let applied = check_skill_update_internal_with_remote(store, skill_id, force, prefetched)?;
+        if let ApplyPrefetchedOutcome::Applied(dto) = applied {
+            return Ok(dto);
+        }
+        drop(held);
+        prefetched = match attempt < CHECK_READS {
+            true => read_again(),
+            false => None,
+        };
+    }
+    Err(AppError::internal(format!(
+        "The skill {skill_id} changed each time its source was read; check it again."
+    )))
 }
 
 /// A distinct remote to resolve once during a batch check. Several skills can
@@ -1775,21 +1814,59 @@ impl RemoteKey {
     }
 }
 
-/// A remote revision resolved off the central-repo lock, tagged with the remote
-/// it was resolved for. The tag is what makes it safe to apply later: a
-/// reinstall keeps a skill's row and repoints its source
-/// (`update_skill_after_reinstall`), so the applying side re-derives the key
-/// from the freshly read record and drops a prefetch that no longer matches.
+/// What one read of a remote found, off the central-repo lock: shared by
+/// every skill it was made for.
 #[derive(Clone)]
-pub struct PrefetchedRemote {
+struct RemoteRead {
     key: RemoteKey,
     result: Result<String, String>,
     /// The `(source_revision, subpath)` pairs whose directory is the same tree
     /// at the resolved revision — see [`git_fetcher::unchanged_subtrees`].
-    unchanged: HashSet<(String, String)>,
+    /// Shared by every skill of the remote (sm-2eo.7).
+    unchanged: Arc<HashSet<(String, String)>>,
     /// Why those directories could not be compared. A resolved head alone
     /// does not establish whether an installed subtree changed.
     comparison_error: Option<String>,
+}
+
+/// A remote revision resolved off the central-repo lock for one skill, and
+/// that skill's row as it was before the read. The row is what makes it
+/// safe to apply later: a reinstall keeps a skill's row and repoints its
+/// source (`update_skill_after_reinstall`), an update moves its revision,
+/// and a later check records newer findings, so the applying side compares
+/// the freshly read row and drops a read made for anything else (sm-2eo.7).
+#[derive(Clone)]
+pub struct PrefetchedRemote {
+    read: RemoteRead,
+    made_for: SkillReadStamp,
+}
+
+impl PrefetchedRemote {
+    fn new(read: RemoteRead, skill: &SkillRecord) -> Self {
+        Self {
+            read,
+            made_for: SkillReadStamp::of(skill),
+        }
+    }
+
+    /// Whether this was resolved for the remote `skill` reads now: a repoint
+    /// since leaves it behind (sm-2eo.7).
+    pub(crate) fn is_for(&self, skill: &SkillRecord) -> bool {
+        git_source_from_skill(skill).is_ok_and(|source| self.applies_to(skill, &source))
+    }
+
+    /// Whether this read answers for `skill` at `source`: the same remote,
+    /// and the skill's row as the read was made for it. A repoint, an update
+    /// that landed meanwhile, or a newer check recorded meanwhile is read
+    /// again rather than overwritten by an older read.
+    fn applies_to(&self, skill: &SkillRecord, source: &GitSkillSource) -> bool {
+        self.read.key.matches(source) && self.made_for == SkillReadStamp::of(skill)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_unchanged_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.read.unchanged, &other.read.unchanged)
+    }
 }
 
 /// The directory a subpath skill was installed from, as `(revision, subpath)`.
@@ -1800,12 +1877,13 @@ fn installed_subtree(skill: &SkillRecord, source: &GitSkillSource) -> Option<(St
     Some((skill.source_revision.clone()?, subpath.to_string()))
 }
 
-/// Resolve `key`'s head, then which of `installed` it leaves unchanged.
+/// Resolve `key`'s head, then which of the `installed` subtrees it leaves
+/// unchanged.
 fn resolve_remote(
     key: RemoteKey,
     installed: &HashSet<(String, String)>,
     proxy_url: Option<&str>,
-) -> PrefetchedRemote {
+) -> RemoteRead {
     let resolve = || {
         git_fetcher::resolve_remote_revision(&key.clone_url, key.branch.as_deref(), proxy_url)
             .map_err(|err| err.to_string())
@@ -1820,10 +1898,10 @@ fn resolve_remote(
         }
         Err(_) => (HashSet::new(), None),
     };
-    PrefetchedRemote {
+    RemoteRead {
         key,
         result,
-        unchanged,
+        unchanged: Arc::new(unchanged),
         comparison_error,
     }
 }
@@ -1851,11 +1929,56 @@ pub fn prefetch_skill_remote(
     }
     let source = git_source_from_skill(&skill).ok()?;
     let installed = installed_subtree(&skill, &source).into_iter().collect();
-    Some(resolve_remote(
-        RemoteKey::from(source),
-        &installed,
-        proxy_url,
-    ))
+    let read = resolve_remote(RemoteKey::from(source), &installed, proxy_url);
+    Some(PrefetchedRemote::new(read, &skill))
+}
+
+/// [`prefetch_skill_remote`] for each of `skills`, reading each distinct
+/// remote once, as a check of every skill does: by skill id (sm-2eo.7).
+pub fn prefetch_skill_remotes(
+    store: &SkillStore,
+    skills: &[SkillRecord],
+    force: bool,
+    proxy_url: Option<&str>,
+) -> HashMap<String, PrefetchedRemote> {
+    let mut remotes: HashMap<RemoteKey, HashSet<(String, String)>> = HashMap::new();
+    let mut remote_of: Vec<(&SkillRecord, RemoteKey)> = Vec::new();
+    for skill in skills {
+        if !matches!(skill.source_type.as_str(), "git" | "skillssh") {
+            continue;
+        }
+        // A skip decision that cannot be made checks the skill anyway; the
+        // check itself reports what went wrong.
+        let skip = should_skip_update_check(store, skill, force).unwrap_or_else(|err| {
+            log::warn!(
+                "check: skip-decision for {} failed, checking anyway: {}",
+                skill.id,
+                err.message
+            );
+            false
+        });
+        if skip {
+            continue;
+        }
+        let Ok(source) = git_source_from_skill(skill) else {
+            continue;
+        };
+        let installed = installed_subtree(skill, &source);
+        let key = RemoteKey::from(source);
+        remotes.entry(key.clone()).or_default().extend(installed);
+        remote_of.push((skill, key));
+    }
+    if remotes.is_empty() {
+        return HashMap::new();
+    }
+    let resolved = resolve_remotes_concurrent(remotes, proxy_url.map(str::to_string));
+    remote_of
+        .into_iter()
+        .filter_map(|(skill, key)| {
+            let read = resolved.get(&key)?.clone();
+            Some((skill.id.clone(), PrefetchedRemote::new(read, skill)))
+        })
+        .collect()
 }
 
 /// Upper bound on concurrent `ls-remote` queries during a batch check. Collapses
@@ -1870,7 +1993,7 @@ const MAX_CHECK_CONCURRENCY: usize = 8;
 fn resolve_remotes_concurrent(
     remotes: HashMap<RemoteKey, HashSet<(String, String)>>,
     proxy_url: Option<String>,
-) -> HashMap<RemoteKey, PrefetchedRemote> {
+) -> HashMap<RemoteKey, RemoteRead> {
     resolve_concurrent(remotes.keys().cloned().collect(), |key| {
         resolve_remote(key.clone(), &remotes[key], proxy_url.as_deref())
     })
@@ -2146,7 +2269,8 @@ fn relink_local_skill_internal(
             )
             .map_err(AppError::db)?;
         resync_copy_targets(store, &skill.id)?;
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
         // A hold against the old source is over (sm-2eo.2).
         audit_policy::end_hold(store, &skill.id);
         Ok((Vec::new(), None))
@@ -2203,7 +2327,8 @@ pub async fn detach_local_skill_source(
                     "local_only",
                 )
                 .map_err(AppError::db)?;
-            sync_metadata::write_all_from_db_unlocked(&store).map_err(AppError::db)?;
+            sync_metadata::write_skill_edit_unlocked(&store, &skill.id, SkillEdit::Source)
+                .map_err(AppError::db)?;
             // With no source, nothing holds it (sm-2eo.2).
             audit_policy::end_hold(&store, &skill.id);
         }
@@ -2847,6 +2972,7 @@ fn apply_git_skill_update(
                 store
                     .update_skill_check_state(&skill.id, Some(remote_revision), "update_available", None)
                     .map_err(AppError::db)?;
+                crate::core::auto_round_state::remember_manual_merge_hold_unlocked(skill, &prepared.report.target_revision); // sm-2eo.7
                 return Ok(UpdateOutcome::MergeHeld);
             }
         }
@@ -2907,6 +3033,7 @@ fn apply_git_skill_update(
                 )
                 .map_err(AppError::db)?;
             crate::core::auto_round_state::remember_hold_unlocked(skill, remote_revision, &pending); // sm-2eo.3: what this staged
+            crate::core::auto_round_state::remember_manual_hold_unlocked(skill, remote_revision, &pending); // sm-2eo.7
             return Ok(UpdateOutcome::Held { pending, approval, overwrites });
         }
 
@@ -2947,7 +3074,10 @@ fn apply_git_skill_update(
                 )
                 .map_err(AppError::db)?;
             resync_copy_targets(store, &skill.id)?;
-            sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+            // sm-2eo.7 R11: accepting a revision is no choice of source.
+            let fetched = SkillEdit::FetchedUpdate { before: skill };
+            sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
+                .map_err(AppError::db)?;
         } else {
             let unchanged = UpdateSkillResult {
                 merge: merge_report.clone(),
@@ -2967,7 +3097,9 @@ fn apply_git_skill_update(
                 .update_skill_check_state(&skill.id, Some(remote_revision), "up_to_date", None)
                 .map_err(AppError::db)?;
             resync_copy_targets(store, &skill.id)?;
-            sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+            let fetched = SkillEdit::FetchedUpdate { before: skill };
+            sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
+                .map_err(AppError::db)?;
         }
         let origin = match prepared {
             Some(_) => crate::core::baseline::Origin::Merge,
@@ -3260,7 +3392,8 @@ pub fn set_git_source_internal(
         // A hold against the old source is over (sm-2eo.2).
         audit_policy::end_hold(store, &skill.id);
         resync_copy_targets(store, &skill.id)?;
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
         crate::core::baseline::on_upstream_accepted_unlocked(&skill.id, &skill.name, &remote_revision, crate::core::baseline::Origin::Install, &skill_dir);
         Ok((resolved_subpath.unwrap_or_default(), content_changed))
     })();
@@ -3381,7 +3514,8 @@ pub fn keep_skill_as_local_internal(
     let source_files = source_state::source_files(&skill.id)?;
     if already_local {
         // A run that stopped before writing the metadata is finished here.
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
     } else {
         // Noted before the row changes, so a hard stop between the row and
         // the synced metadata leaves the next start a note to finish from;
@@ -3417,6 +3551,8 @@ pub fn keep_skill_as_local_internal(
 /// Save `skill` as a local skill with no source, in the database and then in
 /// the synced metadata. When either write fails, the row is put back so the
 /// skill stays the git skill it was; its source files were never touched.
+/// While a reindex is put off, the change is kept before this returns, and
+/// so before the caller removes the source files (sm-2eo.7 R10).
 fn save_as_local(store: &SkillStore, skill: &SkillRecord) -> Result<(), AppError> {
     source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
     store
@@ -3435,12 +3571,15 @@ fn save_as_local(store: &SkillStore, skill: &SkillRecord) -> Result<(), AppError
             "local_only",
         )
         .map_err(AppError::db)?;
-    let Err(err) = sync_metadata::write_all_from_db_unlocked(store) else {
+    let write_metadata = || {
+        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+    };
+    let Err(err) = write_metadata() else {
         return Ok(());
     };
     if let Err(undo_err) = store.upsert_skill(skill) {
         log::error!("could not restore the source of {}: {undo_err:#}", skill.id);
-    } else if let Err(rewrite_err) = sync_metadata::write_all_from_db_unlocked(store) {
+    } else if let Err(rewrite_err) = write_metadata() {
         log::warn!("could not rewrite the metadata of {}: {rewrite_err:#}", skill.id);
     }
     Err(AppError::db(err))
@@ -3600,9 +3739,15 @@ pub fn store_installed_skill_unlocked(
         let inserted = (!had_record)
             .then(|| store.get_skill_by_central_path(&central_path).ok().flatten())
             .flatten();
+        // A row inserted here has a new id (`Uuid::new_v4`): no metadata file
+        // of it was there before.
+        let inserted = inserted.as_ref().map(|skill| InsertedRow {
+            id: &skill.id,
+            record_was_there: false,
+        });
         crate::core::skill_placement::undo_new_install(
             store,
-            inserted.as_ref().map(|s| s.id.as_str()),
+            inserted,
             &result.central_path,
             result.created_folder,
         );
@@ -3646,7 +3791,8 @@ fn store_installed_skill_inner(
                 .add_skill_to_scenario(scenario_id, &existing.id)
                 .map_err(AppError::db)?;
         }
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        sync_metadata::write_skill_edit_unlocked(store, &existing.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
         crate::core::baseline::on_installed_unlocked(&existing.id, &metadata.source_type, metadata.source_revision.as_deref(), &result.central_path);
 
         if let Some(scenario_id) = active_scenario_id {
@@ -3718,166 +3864,198 @@ pub fn check_skill_update_internal(
     proxy_url: Option<&str>,
 ) -> Result<ManagedSkillDto, AppError> {
     let prefetched = prefetch_skill_remote(store, skill_id, force, proxy_url);
-    check_skill_update_internal_with_remote(store, skill_id, force, prefetched)
+    check_with_fresh_reads(store, skill_id, force, proxy_url, prefetched, || {
+        RepoLock::acquire_foreground("check skill update").map_err(AppError::db)
+    })
+}
+
+/// How writing one skill's update status from a read went.
+#[derive(Debug)]
+pub enum ApplyPrefetchedOutcome {
+    /// Recorded, or there was nothing to record: the skill as it is now.
+    Applied(ManagedSkillDto),
+    /// Nothing was written: the skill's row is no longer as the read was
+    /// made for (a repoint, an update or a newer check meanwhile), or no
+    /// read was made for it. Read its remote again, off the lock.
+    StaleStamp,
+}
+
+impl ApplyPrefetchedOutcome {
+    #[cfg(test)]
+    pub(crate) fn expect_applied(self) -> ManagedSkillDto {
+        match self {
+            Self::Applied(dto) => dto,
+            Self::StaleStamp => panic!("the check was not applied: its read was stale"),
+        }
+    }
 }
 
 /// Write one skill's update status from an already-resolved remote revision.
 ///
 /// This never touches the network — [`prefetch_skill_remote`] does that off the
-/// central-repo lock, and callers hold the lock only for this write. A git
-/// skill whose `prefetched` is missing or points at a remote the skill no
-/// longer uses is left untouched for the next round.
+/// central-repo lock, and callers hold the lock only for this write. What the
+/// check found is written in one transaction, and only while the skill's row
+/// is still as it was read: never over a newer check that wrote first.
 pub fn check_skill_update_internal_with_remote(
     store: &SkillStore,
     skill_id: &str,
     force: bool,
     prefetched: Option<PrefetchedRemote>,
-) -> Result<ManagedSkillDto, AppError> {
+) -> Result<ApplyPrefetchedOutcome, AppError> {
     let skill = store
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
+    let applied = || managed_skill_by_id(store, skill_id).map(ApplyPrefetchedOutcome::Applied);
 
-    if should_skip_update_check(store, &skill, force)? {
-        return managed_skill_by_id(store, skill_id);
+    // A check not yet made waits out the skill's last one; a read already
+    // made is never thrown away for it: what it read is written, or read
+    // again, as the skill's row says (sm-2eo.7 R7).
+    let skip_force = force || prefetched.is_some();
+    if should_skip_update_check(store, &skill, skip_force)? {
+        return applied();
     }
 
-    match skill.source_type.as_str() {
+    let (record, failure) = match skill.source_type.as_str() {
         "git" | "skillssh" => {
             let git_source = git_source_from_skill(&skill)?;
-            let metadata_updated = skill.source_ref_resolved.as_deref()
-                != Some(git_source.clone_url.as_str())
-                || skill.source_subpath.as_deref() != git_source.subpath.as_deref()
-                || skill.source_branch.as_deref() != git_source.branch.as_deref();
-            if metadata_updated {
-                store
-                    .update_skill_source_metadata(
-                        &skill.id,
-                        Some(&git_source.clone_url),
-                        git_source.subpath.as_deref(),
-                        git_source.branch.as_deref(),
-                        skill.source_revision.as_deref(),
-                    )
-                    .map_err(AppError::db)?;
-            }
-
             // Apply the revision resolved off the lock — but only if the skill
-            // still points at the remote it was resolved for. A reinstall keeps
-            // the row and repoints its source, so a stale prefetch would record
-            // a status computed against the wrong remote.
+            // still points at the remote it was resolved for, as it was. A
+            // reinstall keeps the row and repoints its source, so a stale
+            // prefetch would record a status computed against the wrong remote.
             //
-            // When nothing usable was prefetched, skip the skill instead of
-            // resolving here: every caller of this function holds the
-            // central-repo lock, and a network call under that lock is the
-            // 20s "busy" failure the off-lock split exists to remove (#315).
-            // The next round picks the skill up.
-            let Some(PrefetchedRemote {
-                result: remote_result,
-                unchanged,
-                comparison_error,
-                ..
-            }) = prefetched.filter(|prefetched| prefetched.key.matches(&git_source))
+            // Nothing usable is never resolved here: every caller of this
+            // function holds the central-repo lock, and a network call under
+            // that lock is the 20s "busy" failure the off-lock split exists to
+            // remove (#315). The caller reads again off the lock.
+            let Some(prefetched) =
+                prefetched.filter(|prefetched| prefetched.applies_to(&skill, &git_source))
             else {
-                log::debug!(
-                    "check update: no usable prefetched remote for {}, skipping this round",
-                    skill.id
-                );
-                return managed_skill_by_id(store, skill_id);
+                log::debug!("check update: no usable prefetched remote for {}", skill.id);
+                return Ok(ApplyPrefetchedOutcome::StaleStamp);
             };
-            match remote_result {
-                Ok(remote_revision) => {
-                    // The repo moved, and the comparison that answers for this
-                    // skill's directory failed (#582). That
-                    // says nothing about the skill, so it is not an update:
-                    // record a failed check, as for a head that could not be
-                    // resolved, and let the next round ask again.
-                    if let Some(message) = comparison_error.filter(|_| {
-                        skill.source_revision.as_deref() != Some(remote_revision.as_str())
-                            && installed_subtree(&skill, &git_source).is_some()
-                    }) {
-                        store
-                            .update_skill_check_state(
-                                &skill.id,
-                                Some(&remote_revision),
-                                "error",
-                                Some(&message),
-                            )
-                            .map_err(AppError::db)?;
-                        return Err(AppError::git(message));
-                    }
-                    let update_status = match skill.source_revision.as_deref() {
-                        Some(current) if current == remote_revision => "up_to_date",
-                        // The repo moved but this skill's directory did not
-                        // (#561). Record the new head as its source, as an
-                        // update that changed nothing would, so the next
-                        // check compares from there without fetching again.
-                        Some(_)
-                            if installed_subtree(&skill, &git_source)
-                                .is_some_and(|installed| unchanged.contains(&installed)) =>
-                        {
-                            store
-                                .update_skill_source_revision(&skill.id, &remote_revision)
-                                .map_err(AppError::db)?;
-                            "up_to_date"
-                        }
-                        Some(_) => "update_available",
-                        None => "unknown",
-                    };
-                    store
-                        .update_skill_check_state(
-                            &skill.id,
-                            Some(&remote_revision),
-                            update_status,
-                            None,
-                        )
-                        .map_err(AppError::db)?;
-                }
-                Err(message) => {
-                    store
-                        .update_skill_check_state(
-                            &skill.id,
-                            skill.remote_revision.as_deref(),
-                            source_state::status_for_contact_failure(&message),
-                            Some(&message),
-                        )
-                        .map_err(AppError::db)?;
-                    return Err(AppError::git(message));
-                }
-            }
+            git_check_record(&skill, git_source, prefetched.read)
         }
-        "local" | "import" => {
-            let (status, error): (&str, Option<String>) = match skill.source_ref.as_deref() {
-                Some(path) => {
-                    let source_path = Path::new(path);
-                    if !source_path.exists() {
-                        (
-                            "source_missing",
-                            Some("Original source path no longer exists".to_string()),
-                        )
-                    } else {
-                        match installer::hash_local_source(source_path) {
-                            Ok(live_hash) => local_source_status(&skill, source_path, &live_hash),
-                            Err(err) => ("error", Some(err.to_string())),
-                        }
-                    }
-                }
-                None => ("local_only", None),
-            };
-            store
-                .update_skill_check_state(&skill.id, None, status, error.as_deref())
-                .map_err(AppError::db)?;
-        }
+        "local" | "import" => (local_check_record(&skill), None),
         // A website snapshot has no revision to compare against; it stays
         // `local_only` rather than turning `unknown` on every check.
-        "well-known" => {}
-        _ => {
-            store
-                .update_skill_check_state(&skill.id, None, "unknown", None)
-                .map_err(AppError::db)?;
-        }
-    }
+        "well-known" => return applied(),
+        _ => (check_record(None, "unknown", None), None),
+    };
 
-    managed_skill_by_id(store, skill_id)
+    let read_as = SkillReadStamp::of(&skill);
+    match store
+        .record_check_if_unchanged(&skill.id, &read_as, &record)
+        .map_err(AppError::db)?
+    {
+        CheckWriteOutcome::Applied => {}
+        CheckWriteOutcome::StampMismatch => return Ok(ApplyPrefetchedOutcome::StaleStamp),
+        CheckWriteOutcome::SkillMissing => return Err(AppError::not_found("Skill not found")),
+    }
+    match failure {
+        Some(err) => Err(err),
+        None => applied(),
+    }
+}
+
+/// A check's finding with nothing but its status: no source or revision of
+/// the skill's own to record.
+fn check_record(remote_revision: Option<String>, status: &str, error: Option<String>) -> CheckRecord {
+    CheckRecord {
+        source: None,
+        source_revision: None,
+        remote_revision,
+        update_status: status.to_string(),
+        last_check_error: error,
+    }
+}
+
+/// What a git skill's check found from `read`, and the error the check ends
+/// with, once that is recorded.
+fn git_check_record(
+    skill: &SkillRecord,
+    git_source: GitSkillSource,
+    read: RemoteRead,
+) -> (CheckRecord, Option<AppError>) {
+    let RemoteRead {
+        result,
+        unchanged,
+        comparison_error,
+        ..
+    } = read;
+    let installed = installed_subtree(skill, &git_source);
+    let names_another_source = skill.source_ref_resolved.as_deref()
+        != Some(git_source.clone_url.as_str())
+        || skill.source_subpath.as_deref() != git_source.subpath.as_deref()
+        || skill.source_branch.as_deref() != git_source.branch.as_deref();
+    let source = names_another_source.then(|| CheckedSource {
+        clone_url: git_source.clone_url,
+        subpath: git_source.subpath,
+        branch: git_source.branch,
+    });
+
+    let remote_revision = match result {
+        Ok(remote_revision) => remote_revision,
+        Err(message) => {
+            let status = source_state::status_for_contact_failure(&message);
+            let record = CheckRecord {
+                source,
+                ..check_record(skill.remote_revision.clone(), status, Some(message.clone()))
+            };
+            return (record, Some(AppError::git(message)));
+        }
+    };
+    // The repo moved, and the comparison that answers for this skill's
+    // directory failed (#582). That says nothing about the skill, so it is
+    // not an update: record a failed check, as for a head that could not be
+    // resolved, and let the next round ask again.
+    let moved = skill.source_revision.as_deref() != Some(remote_revision.as_str());
+    if let Some(message) = comparison_error.filter(|_| moved && installed.is_some()) {
+        let record = CheckRecord {
+            source,
+            ..check_record(Some(remote_revision), "error", Some(message.clone()))
+        };
+        return (record, Some(AppError::git(message)));
+    }
+    let (update_status, source_revision) = match skill.source_revision.as_deref() {
+        Some(current) if current == remote_revision => ("up_to_date", None),
+        // The repo moved but this skill's directory did not (#561). Record
+        // the new head as its source, as an update that changed nothing
+        // would, so the next check compares from there without fetching again.
+        Some(_) if installed.is_some_and(|installed| unchanged.contains(&installed)) => {
+            ("up_to_date", Some(remote_revision.clone()))
+        }
+        Some(_) => ("update_available", None),
+        None => ("unknown", None),
+    };
+    let record = CheckRecord {
+        source,
+        source_revision,
+        ..check_record(Some(remote_revision), update_status, None)
+    };
+    (record, None)
+}
+
+/// What a local or imported skill's check finds in its source folder.
+fn local_check_record(skill: &SkillRecord) -> CheckRecord {
+    let (status, error): (&str, Option<String>) = match skill.source_ref.as_deref() {
+        Some(path) => {
+            let source_path = Path::new(path);
+            if !source_path.exists() {
+                (
+                    "source_missing",
+                    Some("Original source path no longer exists".to_string()),
+                )
+            } else {
+                match installer::hash_local_source(source_path) {
+                    Ok(live_hash) => local_source_status(skill, source_path, &live_hash),
+                    Err(err) => ("error", Some(err.to_string())),
+                }
+            }
+        }
+        None => ("local_only", None),
+    };
+    check_record(None, status, error)
 }
 
 /// Classify a `local`/`import` skill against its freshly hashed source.
@@ -4423,7 +4601,7 @@ pub fn set_skill_tags_internal(
 
     sync_metadata::with_repo_lock("set skill tags", || {
         store.set_tags_for_skill(skill_id, &normalized)?;
-        sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)
+        sync_metadata::write_skill_edit_unlocked(store, skill_id, SkillEdit::Tags)
     })
     .map_err(AppError::db)
 }
@@ -4456,11 +4634,12 @@ pub fn rename_tag_internal(
     if new_name == old_name {
         return Ok(Vec::new());
     }
+    let change = TagChange::Renamed { from: old_name, to: new_name };
     sync_metadata::with_repo_lock("rename tag", || {
         let affected = store.rename_tag(old_name, new_name)?;
-        for skill_id in &affected {
-            sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)?;
-        }
+        // sm-2eo.7 R16: with no skill affected too, as on a retry after a
+        // record could not be written.
+        sync_metadata::write_tag_change_unlocked(store, change, &affected)?;
         Ok(affected)
     })
     .map_err(AppError::db)
@@ -4481,9 +4660,9 @@ pub fn delete_tag_internal(store: &SkillStore, name: &str) -> Result<Vec<String>
     }
     sync_metadata::with_repo_lock("delete tag", || {
         let affected = store.delete_tag(name)?;
-        for skill_id in &affected {
-            sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)?;
-        }
+        // sm-2eo.7 R16: with no skill affected too, as on a retry after a
+        // record could not be written.
+        sync_metadata::write_tag_change_unlocked(store, TagChange::Deleted(name), &affected)?;
         Ok(affected)
     })
     .map_err(AppError::db)
@@ -5191,13 +5370,32 @@ mod tests {
         store.insert_skill(&skill).unwrap();
     }
 
-    fn prefetch(url: &str, revision: &str) -> Option<PrefetchedRemote> {
-        Some(PrefetchedRemote {
+    /// A read of `url` that found `result`, made for `skill_id` as the store
+    /// holds it now.
+    fn read_with(
+        store: &SkillStore,
+        skill_id: &str,
+        url: &str,
+        result: Result<String, String>,
+    ) -> Option<PrefetchedRemote> {
+        let skill = store.get_skill_by_id(skill_id).unwrap().unwrap();
+        let read = RemoteRead {
             key: remote(url, None),
-            result: Ok(revision.to_string()),
-            unchanged: HashSet::new(),
+            result,
+            unchanged: Default::default(),
             comparison_error: None,
-        })
+        };
+        Some(PrefetchedRemote::new(read, &skill))
+    }
+
+    /// A read of `url` at `revision`, made for `skill_id` as the store holds it.
+    fn prefetch(
+        store: &SkillStore,
+        skill_id: &str,
+        url: &str,
+        revision: &str,
+    ) -> Option<PrefetchedRemote> {
+        read_with(store, skill_id, url, Ok(revision.to_string()))
     }
 
     /// The happy path: a prefetch resolved for the skill's own remote is applied.
@@ -5210,9 +5408,15 @@ mod tests {
             &repo.store,
             "skill-1",
             false,
-            prefetch("https://example.test/a.git", "new-rev"),
+            prefetch(
+                &repo.store,
+                "skill-1",
+                "https://example.test/a.git",
+                "new-rev",
+            ),
         )
-        .unwrap();
+        .unwrap()
+        .expect_applied();
 
         assert_eq!(dto.update_status, "update_available");
         let stored = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
@@ -5228,17 +5432,22 @@ mod tests {
         let repo = test_repo();
         insert_git_skill(&repo.store, "skill-1", "https://example.test/new.git");
 
-        let dto = check_skill_update_internal_with_remote(
+        let applied = check_skill_update_internal_with_remote(
             &repo.store,
             "skill-1",
             false,
-            prefetch("https://example.test/old.git", "rev-of-old-remote"),
+            prefetch(
+                &repo.store,
+                "skill-1",
+                "https://example.test/old.git",
+                "rev-of-old-remote",
+            ),
         )
         .unwrap();
 
-        assert_eq!(
-            dto.update_status, "unknown",
-            "status left for the next round"
+        assert!(
+            matches!(applied, ApplyPrefetchedOutcome::StaleStamp),
+            "the remote is to be read again"
         );
         let stored = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
         assert_eq!(
@@ -5283,8 +5492,9 @@ mod tests {
             "---\r\nname: skill-1\r\n---\r\nbody\r\n",
         );
 
-        let dto =
-            check_skill_update_internal_with_remote(&repo.store, "skill-1", true, None).unwrap();
+        let dto = check_skill_update_internal_with_remote(&repo.store, "skill-1", true, None)
+            .unwrap()
+            .expect_applied();
 
         assert_eq!(dto.update_status, "up_to_date");
     }
@@ -5299,8 +5509,9 @@ mod tests {
         fs::create_dir_all(&deps).unwrap();
         fs::write(deps.join("index.js"), "module.exports = 1;\n").unwrap();
 
-        let dto =
-            check_skill_update_internal_with_remote(&repo.store, "skill-1", true, None).unwrap();
+        let dto = check_skill_update_internal_with_remote(&repo.store, "skill-1", true, None)
+            .unwrap()
+            .expect_applied();
 
         assert_eq!(dto.update_status, "up_to_date");
     }
@@ -5321,8 +5532,9 @@ mod tests {
         );
         fs::remove_dir_all(central_repo::skills_dir().join("skill-1")).unwrap();
 
-        let dto =
-            check_skill_update_internal_with_remote(&repo.store, "skill-1", true, None).unwrap();
+        let dto = check_skill_update_internal_with_remote(&repo.store, "skill-1", true, None)
+            .unwrap()
+            .expect_applied();
 
         assert_eq!(dto.update_status, "update_available");
     }
@@ -5339,8 +5551,9 @@ mod tests {
             "---\r\nname: skill-1\r\n---\r\nbody, rewritten\r\n",
         );
 
-        let dto =
-            check_skill_update_internal_with_remote(&repo.store, "skill-1", true, None).unwrap();
+        let dto = check_skill_update_internal_with_remote(&repo.store, "skill-1", true, None)
+            .unwrap()
+            .expect_applied();
 
         assert_eq!(dto.update_status, "update_available");
     }
@@ -5357,12 +5570,12 @@ mod tests {
             &repo.store,
             "skill-1",
             false,
-            Some(PrefetchedRemote {
-                key: remote("https://example.test/a.git", None),
-                result: Err("could not read from remote".to_string()),
-                unchanged: HashSet::new(),
-                comparison_error: None,
-            }),
+            read_with(
+                &repo.store,
+                "skill-1",
+                "https://example.test/a.git",
+                Err("could not read from remote".to_string()),
+            ),
         )
         .unwrap_err();
 
@@ -5375,12 +5588,18 @@ mod tests {
         );
     }
 
-    /// A head that resolved, followed by a failed subtree comparison (#582).
-    fn prefetch_comparison_error(url: &str, revision: &str, reason: &str) -> Option<PrefetchedRemote> {
-        Some(PrefetchedRemote {
-            comparison_error: Some(reason.to_string()),
-            ..prefetch(url, revision).unwrap()
-        })
+    /// A head that resolved for `skill_id`, followed by a failed comparison
+    /// of the directories installed from it (#582).
+    fn prefetch_comparison_error(
+        store: &SkillStore,
+        skill_id: &str,
+        url: &str,
+        revision: &str,
+        reason: &str,
+    ) -> Option<PrefetchedRemote> {
+        let mut prefetched = prefetch(store, skill_id, url, revision).unwrap();
+        prefetched.read.comparison_error = Some(reason.to_string());
+        Some(prefetched)
     }
 
     /// The repo moved, but whether a subpath skill's directory moved with it
@@ -5399,7 +5618,7 @@ mod tests {
             &repo.store,
             "a",
             false,
-            prefetch_comparison_error(url, "new-rev", reason),
+            prefetch_comparison_error(&repo.store, "a", url, "new-rev", reason),
         )
         .unwrap_err();
 
@@ -5426,9 +5645,10 @@ mod tests {
                 &repo.store,
                 id,
                 false,
-                prefetch_comparison_error(url, "new-rev", "remote unreachable"),
+                prefetch_comparison_error(&repo.store, id, url, "new-rev", "remote unreachable"),
             )
             .unwrap()
+            .expect_applied()
         };
 
         assert_eq!(check("root").update_status, "update_available");
@@ -5444,11 +5664,12 @@ mod tests {
         let repo = test_repo();
         insert_git_skill(&repo.store, "skill-1", "https://example.test/a.git");
 
-        let dto =
+        let applied =
             check_skill_update_internal_with_remote(&repo.store, "skill-1", false, None).unwrap();
 
-        assert_eq!(dto.update_status, "unknown");
+        assert!(matches!(applied, ApplyPrefetchedOutcome::StaleStamp));
         let stored = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
+        assert_eq!(stored.update_status, "unknown");
         assert_eq!(stored.last_checked_at, None, "no network, no write");
     }
 
@@ -5715,9 +5936,10 @@ mod tests {
         assert_eq!(result.skill.source_ref.as_deref(), Some(url.as_str()));
         assert_eq!(result.skill.source_revision.as_deref(), Some(first.as_str()));
         assert!(prefetch_skill_remote(&repo.store, "a", false, None).is_none());
-        let dto =
-            check_skill_update_internal_with_remote(&repo.store, "a", false, prefetch(&url, "another-head"))
-                .unwrap();
+        let read = prefetch(&repo.store, "a", &url, "another-head");
+        let dto = check_skill_update_internal_with_remote(&repo.store, "a", false, read)
+            .unwrap()
+            .expect_applied();
         assert_eq!(dto.update_status, "source_gone");
         let stored = repo.store.get_skill_by_id("a").unwrap().unwrap();
         // Upstream lets a forced check through; here only the owner's act ends
@@ -6206,7 +6428,7 @@ mod tests {
         let out = resolve_remotes_concurrent(HashMap::from([(key.clone(), installed)]), None);
 
         assert_eq!(
-            out[&key].unchanged,
+            *out[&key].unchanged,
             HashSet::from([(second, "skills/b".to_string())])
         );
     }
@@ -6862,5 +7084,60 @@ mod tests {
             // The file-type bits of a mode are not permissions.
             assert!(permissions_match(&mode(0o100644), &mode(0o644)));
         }
+    }
+
+    #[test]
+    fn review11_normal_update_preserves_incoming_source() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let central = central_repo::skills_dir().join("a");
+        let origin = crate::core::baseline::Origin::Install;
+        crate::core::baseline::record("a", &first, origin, &central).unwrap();
+        sync_metadata::write_all_from_db(&repo.store).unwrap();
+        crate::core::reindex_guard::record_reindex_deferred("adoption in progress");
+        let record = sync_metadata::metadata_dir().join("skills/a.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        meta["source"]["ref"] = serde_json::json!("https://incoming.invalid/owner.git");
+        fs::write(&record, meta.to_string()).unwrap();
+        git_in(&dir, &["commit", "--allow-empty", "-qm", "metadata-only update"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let skill = stored_skill(&repo.store, "a");
+        let source = git_source_from_skill(&skill).unwrap();
+        let result = apply_fetched(&repo.store, &skill, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, "up_to_date");
+        sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+        let kept = stored_skill(&repo.store, "a").source_ref;
+        assert_eq!(kept.as_deref(), Some("https://incoming.invalid/owner.git"));
+    }
+
+    #[test]
+    fn review12_next_fetch_uses_incoming_source() {
+        let repo = test_repo();
+        let (dir, url, first) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first);
+        let central = central_repo::skills_dir().join("a");
+        let origin = crate::core::baseline::Origin::Install;
+        crate::core::baseline::record("a", &first, origin, &central).unwrap();
+        sync_metadata::write_all_from_db(&repo.store).unwrap();
+        crate::core::reindex_guard::record_reindex_deferred("adoption in progress");
+        let record = sync_metadata::metadata_dir().join("skills/a.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        meta["source"]["ref"] = serde_json::json!("https://incoming.invalid/owner.git");
+        fs::write(&record, meta.to_string()).unwrap();
+        git_in(&dir, &["commit", "--allow-empty", "-qm", "metadata-only update"]);
+        let head = git_in(&dir, &["rev-parse", "HEAD"]);
+        let skill = stored_skill(&repo.store, "a");
+        let source = git_source_from_skill(&skill).unwrap();
+        let result = apply_fetched(&repo.store, &skill, &source, &dir, &head);
+        assert_eq!(result.skill.update_status, "up_to_date");
+        sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+        let kept = stored_skill(&repo.store, "a").source_ref;
+        assert_eq!(kept.as_deref(), Some("https://incoming.invalid/owner.git"));
+        let after = stored_skill(&repo.store, "a");
+        let next = git_source_from_skill(&after).unwrap();
+        assert_eq!(next.clone_url, "https://incoming.invalid/owner.git");
     }
 }
