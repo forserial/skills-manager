@@ -3249,9 +3249,40 @@ mod tests {
         assert_eq!(vouches_for("Skills/Foo/", "skills/foo"), cfg!(windows));
     }
 
+    /// A scratch directory only this test uses: the test lock held, and the
+    /// base, home and config paths all inside it until it is dropped, so
+    /// nothing reaches the live library.
+    struct Scratch {
+        tmp: tempfile::TempDir,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            let lock = test_base_dir_lock();
+            let tmp = tempfile::tempdir().unwrap();
+            set_test_base_dir_override(Some(tmp.path().join("base")));
+            set_test_home_dir_override(Some(tmp.path().join("home")));
+            set_test_config_path_override(Some(tmp.path().join("config.json")));
+            Self { tmp, _lock: lock }
+        }
+
+        fn path(&self) -> &Path {
+            self.tmp.path()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            set_test_base_dir_override(None);
+            set_test_home_dir_override(None);
+            set_test_config_path_override(None);
+        }
+    }
+
     #[test]
     fn what_is_here_is_never_the_old_librarys_even_through_a_link_in_its_place() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = Scratch::new();
         let (from, to) = (tmp.path().join("old"), tmp.path().join("library"));
         fs::create_dir_all(to.join("skills/foo")).unwrap();
         #[cfg(windows)]
@@ -3269,7 +3300,7 @@ mod tests {
 
     #[test]
     fn a_survey_digests_each_folder_at_any_depth_wherever_it_is() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = Scratch::new();
         let deep = format!("foo/{}data.txt", "d/".repeat(40));
         let file = tmp.path().join("old").join(&deep);
         fs::create_dir_all(file.parent().unwrap()).unwrap();

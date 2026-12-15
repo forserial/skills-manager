@@ -330,9 +330,13 @@ fn finish_keeping_local_unlocked(store: &SkillStore, skill_id: &str) {
     if let Some(skill) = skill.filter(has_no_source) {
         // This skill's record only: before the reindex the database can lag
         // behind records synced from another device, and a full rewrite
-        // would overwrite them.
+        // would overwrite them. While the reindex is put off, the record is
+        // not written whole, and the change is kept (sm-2eo.7 R10).
         if synced_record_names_source(skill_id) {
-            if let Err(err) = sync_metadata::ensure_skill_metadata_unlocked(store, skill_id) {
+            let edit = sync_metadata::SkillEdit::Source;
+            let written = sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)
+                .and_then(|()| sync_metadata::note_skill_edit_unlocked(store, skill_id, edit));
+            if let Err(err) = written {
                 log::warn!("startup: left keeping {} as local for the next start: {err:#}", skill.name);
                 return;
             }

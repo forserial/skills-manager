@@ -18,12 +18,14 @@ use crate::core::{
     repo_lock::RepoLock,
     scanner, scenario_service,
     skill_metadata::{self, is_valid_skill_dir},
+    skill_placement::InsertedRow,
     skill_store::{
         CheckRecord, CheckWriteOutcome, CheckedSource, SkillReadStamp, SkillRecord, SkillStore,
         SkillTargetRecord,
     },
     skillssh_api::{self, validate_install_id},
-    source_state, sync_engine, sync_metadata,
+    source_state, sync_engine,
+    sync_metadata::{self, SkillEdit},
     timing::should_log_first_or_slow,
     well_known,
 };
@@ -876,6 +878,7 @@ pub fn delete_managed_skills_by_ids(
 ) -> Result<BatchDeleteSkillsResult, AppError> {
     sync_metadata::with_repo_lock("delete skills", || {
         let mut deleted = 0;
+        let mut deleted_ids = Vec::new();
         let mut failed = Vec::new();
         let mut failure_reasons = Vec::new();
 
@@ -944,10 +947,14 @@ pub fn delete_managed_skills_by_ids(
                     .ok(),
             );
             deleted += 1;
+            deleted_ids.push(skill_id);
         }
 
         if deleted > 0 {
             sync_metadata::write_all_from_db_unlocked(store)?;
+            for skill_id in deleted_ids {
+                sync_metadata::note_skill_edit_unlocked(store, skill_id, SkillEdit::Deleted)?;
+            }
         }
 
         Ok(BatchDeleteSkillsResult {
@@ -2262,7 +2269,8 @@ fn relink_local_skill_internal(
             )
             .map_err(AppError::db)?;
         resync_copy_targets(store, &skill.id)?;
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
         // A hold against the old source is over (sm-2eo.2).
         audit_policy::end_hold(store, &skill.id);
         Ok((Vec::new(), None))
@@ -2319,7 +2327,8 @@ pub async fn detach_local_skill_source(
                     "local_only",
                 )
                 .map_err(AppError::db)?;
-            sync_metadata::write_all_from_db_unlocked(&store).map_err(AppError::db)?;
+            sync_metadata::write_skill_edit_unlocked(&store, &skill.id, SkillEdit::Source)
+                .map_err(AppError::db)?;
             // With no source, nothing holds it (sm-2eo.2).
             audit_policy::end_hold(&store, &skill.id);
         }
@@ -3065,7 +3074,8 @@ fn apply_git_skill_update(
                 )
                 .map_err(AppError::db)?;
             resync_copy_targets(store, &skill.id)?;
-            sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+            sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
         } else {
             let unchanged = UpdateSkillResult {
                 merge: merge_report.clone(),
@@ -3085,7 +3095,8 @@ fn apply_git_skill_update(
                 .update_skill_check_state(&skill.id, Some(remote_revision), "up_to_date", None)
                 .map_err(AppError::db)?;
             resync_copy_targets(store, &skill.id)?;
-            sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+            sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
         }
         let origin = match prepared {
             Some(_) => crate::core::baseline::Origin::Merge,
@@ -3378,7 +3389,8 @@ pub fn set_git_source_internal(
         // A hold against the old source is over (sm-2eo.2).
         audit_policy::end_hold(store, &skill.id);
         resync_copy_targets(store, &skill.id)?;
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
         crate::core::baseline::on_upstream_accepted_unlocked(&skill.id, &skill.name, &remote_revision, crate::core::baseline::Origin::Install, &skill_dir);
         Ok((resolved_subpath.unwrap_or_default(), content_changed))
     })();
@@ -3499,7 +3511,8 @@ pub fn keep_skill_as_local_internal(
     let source_files = source_state::source_files(&skill.id)?;
     if already_local {
         // A run that stopped before writing the metadata is finished here.
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
     } else {
         // Noted before the row changes, so a hard stop between the row and
         // the synced metadata leaves the next start a note to finish from;
@@ -3535,6 +3548,8 @@ pub fn keep_skill_as_local_internal(
 /// Save `skill` as a local skill with no source, in the database and then in
 /// the synced metadata. When either write fails, the row is put back so the
 /// skill stays the git skill it was; its source files were never touched.
+/// While a reindex is put off, the change is kept before this returns, and
+/// so before the caller removes the source files (sm-2eo.7 R10).
 fn save_as_local(store: &SkillStore, skill: &SkillRecord) -> Result<(), AppError> {
     source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
     store
@@ -3553,12 +3568,15 @@ fn save_as_local(store: &SkillStore, skill: &SkillRecord) -> Result<(), AppError
             "local_only",
         )
         .map_err(AppError::db)?;
-    let Err(err) = sync_metadata::write_all_from_db_unlocked(store) else {
+    let write_metadata = || {
+        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+    };
+    let Err(err) = write_metadata() else {
         return Ok(());
     };
     if let Err(undo_err) = store.upsert_skill(skill) {
         log::error!("could not restore the source of {}: {undo_err:#}", skill.id);
-    } else if let Err(rewrite_err) = sync_metadata::write_all_from_db_unlocked(store) {
+    } else if let Err(rewrite_err) = write_metadata() {
         log::warn!("could not rewrite the metadata of {}: {rewrite_err:#}", skill.id);
     }
     Err(AppError::db(err))
@@ -3718,9 +3736,15 @@ pub fn store_installed_skill_unlocked(
         let inserted = (!had_record)
             .then(|| store.get_skill_by_central_path(&central_path).ok().flatten())
             .flatten();
+        // A row inserted here has a new id (`Uuid::new_v4`): no metadata file
+        // of it was there before.
+        let inserted = inserted.as_ref().map(|skill| InsertedRow {
+            id: &skill.id,
+            record_was_there: false,
+        });
         crate::core::skill_placement::undo_new_install(
             store,
-            inserted.as_ref().map(|s| s.id.as_str()),
+            inserted,
             &result.central_path,
             result.created_folder,
         );
@@ -3764,7 +3788,8 @@ fn store_installed_skill_inner(
                 .add_skill_to_scenario(scenario_id, &existing.id)
                 .map_err(AppError::db)?;
         }
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+        sync_metadata::write_skill_edit_unlocked(store, &existing.id, SkillEdit::Source)
+            .map_err(AppError::db)?;
         crate::core::baseline::on_installed_unlocked(&existing.id, &metadata.source_type, metadata.source_revision.as_deref(), &result.central_path);
 
         if let Some(scenario_id) = active_scenario_id {
@@ -4573,7 +4598,7 @@ pub fn set_skill_tags_internal(
 
     sync_metadata::with_repo_lock("set skill tags", || {
         store.set_tags_for_skill(skill_id, &normalized)?;
-        sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)
+        sync_metadata::write_skill_edit_unlocked(store, skill_id, SkillEdit::Tags)
     })
     .map_err(AppError::db)
 }
@@ -4609,7 +4634,7 @@ pub fn rename_tag_internal(
     sync_metadata::with_repo_lock("rename tag", || {
         let affected = store.rename_tag(old_name, new_name)?;
         for skill_id in &affected {
-            sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)?;
+            sync_metadata::write_skill_edit_unlocked(store, skill_id, SkillEdit::Tags)?;
         }
         Ok(affected)
     })
@@ -4632,7 +4657,7 @@ pub fn delete_tag_internal(store: &SkillStore, name: &str) -> Result<Vec<String>
     sync_metadata::with_repo_lock("delete tag", || {
         let affected = store.delete_tag(name)?;
         for skill_id in &affected {
-            sync_metadata::ensure_skill_metadata_unlocked(store, skill_id)?;
+            sync_metadata::write_skill_edit_unlocked(store, skill_id, SkillEdit::Tags)?;
         }
         Ok(affected)
     })

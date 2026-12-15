@@ -966,27 +966,38 @@ out.
   (`skills_left`, by name). A folder stays there while the library already
   has one of the same name, or while another program holds a file in it.
   Each start of the app or the CLI moves in what it can. Until all of it is
-  in, the skills are not reindexed from the sync metadata, not even after a
-  backup is pulled or restored, no metadata write deletes or replaces a sync
-  record the database has not read yet or makes a partial set of records
-  look whole, and a skill whose folder is still in the old library keeps
-  that folder. Preset edits and the owner's own skill edits are still
-  written. A skill that moves in is in only once it has a sync record:
-  while another record names its folder, it stays in `skills_left`. A
-  folder counts as moved in only while it holds what moved, or what its
-  skill's content hash says: one made later at the same path, at any depth,
-  or put in the place of the one that moved, is not. A skill moved in by an
-  earlier version keeps the old path until its folder here matches its
-  content hash, at any later start, or, without one, its name, and no other
+  in, the skills are not reindexed from the sync metadata, a backup pull,
+  restore, clone or conflict resolution refuses before it changes the
+  library, no metadata write deletes or replaces a sync record the
+  database has not read yet or makes a partial set of records look whole
+  (the presets' members alone count as part of one), and a skill whose
+  folder is still in the old library keeps that folder. The owner's own
+  edits still hold: a skill's tags or source, a deleted skill, and every
+  preset change are kept beside the database, laid over the skill's record
+  field by field in whatever file holds it, and laid over what the next
+  reindex reads, so neither a record not read yet nor one that arrives
+  later takes them back. A skill that moves in is in only once it has a
+  sync record: while another record names its folder, or is kept in the
+  file its record would be written to (however the name is cased), it
+  stays in `skills_left`. A folder counts as moved in only while it holds
+  what moved, or what its skill's content hash says: one made later at the
+  same path, at any depth, or put in the place of the one that moved, a
+  link pointed elsewhere included, is not. A move an earlier version was
+  making is finished only while what it was moving is unchanged; until
+  then the start names it and leaves it. A skill moved in by an earlier
+  version keeps the old path until its folder here matches its content
+  hash, at any later start, or, without one, its name, and no other
   unclaimed folder has that name or cannot be read. Ask the owner how to
   settle a name clash; never move or delete either folder for them. The old
   database, its WAL and SHM files and its `.secret.key` move in together
-  before the library opens, the database first and the key last: a start
-  that finds one of them missing from both libraries, about to land on a
-  file already there, or another database file in the library that is not
-  one of them, refuses to open and names the file. So does a start that
-  finds, where the old library was, a folder holding none of a database an
-  earlier version had begun moving. Ask the owner to put it back or move
+  before the library opens, the database first and the key last, each one
+  only while it holds what it held when the move began: a start that finds
+  one of them missing from both libraries, changed since, about to land on
+  a file already there, or another database file in the library that is
+  not one of them, refuses to open and names the file. So does a start
+  that finds, where the old library was, a folder holding none of a
+  database an earlier version had begun moving, or only a key that does
+  not open the database's settings. Ask the owner to put it back or move
   the other aside.
 - URLs and errors in the report never carry credentials.
 

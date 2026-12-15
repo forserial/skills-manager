@@ -54,13 +54,16 @@ fn reconcile(store: &SkillStore) -> Result<()> {
 }
 
 /// CLI `git pull`: the merge and the reindex under the one lock, as the app's
-/// `git_backup_pull` does, ending the audit holds of what it changed.
+/// `git_backup_pull` does, ending the audit holds of what it changed. Each
+/// of these refuses before it changes the library while the old library is
+/// still being taken in, as the reindex after it would (sm-2eo.7 R10).
 pub fn pull_and_reindex(
     store: &SkillStore,
     skills_dir: &Path,
     device_name: &str,
 ) -> Result<merge::MergeSummary> {
     let _lock = RepoLock::acquire_foreground("git pull")?;
+    ensure_old_library_in()?;
     let _ = git_backup::configure_device_identity(skills_dir, device_name);
     crate::commands::git_backup::pull_and_reconcile_unlocked(store, skills_dir)
 }
@@ -69,6 +72,7 @@ pub fn pull_and_reindex(
 /// safety-point tag.
 pub fn restore_and_reindex(store: &SkillStore, skills_dir: &Path, tag: &str) -> Result<String> {
     let _lock = RepoLock::acquire_foreground("git restore snapshot")?;
+    ensure_old_library_in()?;
     let safety_tag = git_backup::restore_snapshot_version_unlocked(skills_dir, tag)?;
     reconcile(store)?;
     Ok(safety_tag)
@@ -78,6 +82,7 @@ pub fn restore_and_reindex(store: &SkillStore, skills_dir: &Path, tag: &str) -> 
 /// populated target that is not a repository (`git_backup::clone_into_strict`).
 pub fn clone_and_reindex(store: &SkillStore, skills_dir: &Path, url: &str, strict: bool) -> Result<()> {
     let _lock = RepoLock::acquire_foreground("git clone")?;
+    ensure_old_library_in()?;
     if strict {
         git_backup::ensure_clean_clone_target(skills_dir)?;
     }
@@ -103,12 +108,15 @@ fn deferred_marker_path() -> PathBuf {
     central_repo::base_dir().join(DEFERRED_MARKER)
 }
 
-/// Called with every reindex result.
+/// Called with every reindex result. One that succeeds has read the
+/// metadata, and the owner's edits kept while it was put off with it
+/// (sm-2eo.7 R10): they go with its markers.
 pub(crate) fn record_reindex_outcome(result: &Result<()>) {
     let path = marker_path();
     match result {
         Ok(()) => {
-            for path in [path, deferred_marker_path()] {
+            let edits = sync_metadata::deferred_edits_path();
+            for path in [path, deferred_marker_path(), edits] {
                 if path.exists() {
                     if let Err(err) = std::fs::remove_file(&path) {
                         log::warn!("reindex succeeded but {} stays: {err}", path.display());
@@ -158,7 +166,8 @@ pub(crate) fn record_reindex_deferred(reason: &str) {
 /// another's than a record of the same id says, and a skill taken in may
 /// still wait for its record (sm-2eo.7). Every reconciliation of the
 /// database with the disk enters through it: the start's reindex, and a
-/// backup's pull, restore and clone (sm-2eo.7 R9).
+/// backup's pull, restore and clone (sm-2eo.7 R9), which ask it first,
+/// before they change the library, so a refusal leaves it as it was (R10).
 pub(crate) fn ensure_old_library_in() -> Result<()> {
     if !central_repo::legacy_adoption_unfinished() {
         return Ok(());
