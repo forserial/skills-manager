@@ -160,6 +160,32 @@ fn a_backup_whose_git_config_cannot_be_read_needs_the_owner() {
     }
 }
 
+/// A backup repository git cannot open is no library without an origin,
+/// though its configuration still names one and git reads configuration
+/// from elsewhere all the same.
+#[test]
+fn a_backup_repository_git_cannot_open_needs_the_owner() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let store = &lib.store;
+    pushed_backup(&lib);
+    let git_dir = central_repo::skills_dir().join(".git");
+    fs::rename(git_dir.join("HEAD"), lib.tmp.path().join("HEAD.aside")).unwrap();
+    assert!(fs::read_to_string(git_dir.join("config"))
+        .unwrap()
+        .contains("[remote \"origin\"]"));
+
+    for check in [false, true] {
+        let (_, json, exit_code) = health(store, check);
+        assert_eq!(
+            (exit_code, backup_verdict(&json)),
+            (3, (&json!("unknown"), &json!(true), &json!(true))),
+            "--check {check}: {}",
+            json["backup"]
+        );
+    }
+}
+
 #[test]
 fn a_check_that_cannot_reach_the_backup_remote_needs_the_owner() {
     git_credentials::use_mock_keyring();

@@ -206,19 +206,32 @@ pub(crate) fn raw_remote_url(skills_dir: &Path) -> Option<String> {
     run_git(skills_dir, &["remote", "get-url", "origin"]).ok()
 }
 
-/// [`raw_remote_url`], telling a library with no origin, `Ok(None)`, from
-/// one whose Git configuration cannot be read, an error (sm-2eo.7).
+/// The origin URL in the library repository's own configuration, telling a
+/// library with no origin, `Ok(None)`, from one whose repository or
+/// configuration git cannot read, an error (sm-2eo.7).
+///
+/// The repository is named by `--git-dir`, which git checks (its HEAD,
+/// objects and refs) and never searches upward from: a broken one cannot
+/// pass for a parent folder's repository, or for none. Only its local
+/// configuration is asked, where `git config` exits 1 when no origin is set.
 pub(crate) fn origin_url(skills_dir: &Path) -> Result<Option<String>> {
     if !skills_dir.join(".git").exists() {
         return Ok(None);
     }
-    if let Ok(url) = run_git(skills_dir, &["remote", "get-url", "origin"]) {
-        return Ok(Some(url));
+    let output = git_command()
+        .arg("-C")
+        .arg(skills_dir)
+        .args(["--git-dir", ".git", "config", "--local", "--get"])
+        .arg("remote.origin.url")
+        .output()
+        .context("Failed to run git command")?;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    match output.status.code() {
+        Some(0) => Ok(Some(text(&output.stdout))),
+        Some(1) => Ok(None),
+        _ => Err(anyhow::anyhow!("{}", backup_health::sanitize(&text(&output.stderr))))
+            .context("The backup's Git repository or configuration cannot be read"),
     }
-    // A configuration git reads in full, with no origin in it.
-    run_git(skills_dir, &["config", "--list"])
-        .map(|_| None)
-        .context("The backup's Git configuration cannot be read")
 }
 
 /// Run one network command against `url`, recording which credential source
