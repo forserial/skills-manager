@@ -755,8 +755,20 @@ impl LegacyRepointRecord {
     /// which skills still wait for their record, is not this version's to
     /// guess, and nothing is rebound or deleted on it (sm-2eo.7 R14). So is
     /// one holding a field this version does not keep, though it names this
-    /// version's number, as one an unreleased build kept may (R15).
+    /// version's number, as one an unreleased build kept may (R15), and
+    /// anything there but a file, a link included (R16).
     fn read_at(path: &Path) -> Result<Option<Self>> {
+        match fs::symlink_metadata(path) {
+            Ok(found) => anyhow::ensure!(
+                found.file_type().is_file(),
+                "The record of what moved in from the old library, {}, is not a file",
+                path.display()
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| format!("Cannot read {}", path.display()));
+            }
+        }
         let kept = match fs::read(path) {
             Ok(kept) => kept,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -788,6 +800,31 @@ impl LegacyRepointRecord {
     fn save_at(&mut self, path: &Path) -> Result<()> {
         self.receipt_version = REPOINT_RECEIPT_VERSION;
         write_whole(path, &serde_json::to_vec(self)?)
+    }
+
+    /// Take in what `other`, another record of the same old library, keeps:
+    /// the skills of both wait for their records, and what either says moved
+    /// in, did. An error where they name two old libraries, or say a folder
+    /// held two contents: which holds is not this version's to guess
+    /// (sm-2eo.7 R16).
+    fn absorb(&mut self, other: Self) -> Result<()> {
+        anyhow::ensure!(
+            Path::new(&self.legacy_root) == Path::new(&other.legacy_root),
+            "The records of what moved in from the old library name two of them, {} and {}",
+            self.legacy_root,
+            other.legacy_root
+        );
+        for (path, digest) in &other.adopted_digests {
+            let kept = self.adopted_digests.get(path);
+            anyhow::ensure!(
+                kept.is_none_or(|kept| kept == digest),
+                "The records of what moved in from the old library say {path} held two contents"
+            );
+        }
+        self.adopted_paths.extend(other.adopted_paths);
+        self.adopted_digests.extend(other.adopted_digests);
+        self.pending_sync_ids.extend(other.pending_sync_ids);
+        Ok(())
     }
 }
 
@@ -1826,15 +1863,37 @@ pub(crate) fn skills_awaiting_sync_records() -> BTreeSet<String> {
 /// Keep the old library's record aside ([`LEGACY_SYNC_RECORDS_AWAITED`]),
 /// what names it being rewritten, while the skills still to have a sync
 /// record wait for a snapshot to write it in. Nothing while any of the old
-/// library is still to move in.
+/// library is still to move in. A record kept aside before is joined, never
+/// written over: the skills of both wait. Where the two cannot be joined
+/// ([`LegacyRepointRecord::absorb`]), or either read, both stay as they are
+/// (sm-2eo.7 R16).
 pub(crate) fn await_snapshot_for_sync_records() -> Result<()> {
     let base = base_dir();
     let _lock = lock_legacy_adoption(&base)?;
     if is_taken(&base.join(LEGACY_ADOPTION_PENDING)) {
         return Ok(());
     }
-    fs::rename(base.join(LEGACY_REPOINT_FROM), base.join(LEGACY_SYNC_RECORDS_AWAITED))?;
+    let active = base.join(LEGACY_REPOINT_FROM);
+    let aside = base.join(LEGACY_SYNC_RECORDS_AWAITED);
+    let mut record = LegacyRepointRecord::read_at(&active)?
+        .with_context(|| format!("{} is gone", active.display()))?;
+    match LegacyRepointRecord::read_at(&aside)? {
+        None => fs::rename(&active, &aside)?,
+        Some(awaited) => {
+            record.absorb(awaited)?;
+            record.save_at(&aside)?;
+            fs::remove_file(&active)?;
+        }
+    }
     Ok(())
+}
+
+/// An error where the record kept aside while sync records wait for a
+/// snapshot ([`LEGACY_SYNC_RECORDS_AWAITED`]) is there, but cannot be read
+/// as this version keeps it: nothing that would join it, or write over it,
+/// may start (sm-2eo.7 R16).
+pub(crate) fn ensure_awaited_sync_records_readable() -> Result<()> {
+    LegacyRepointRecord::read_at(&base_dir().join(LEGACY_SYNC_RECORDS_AWAITED)).map(drop)
 }
 
 /// Make the record kept aside while sync records waited for a snapshot the

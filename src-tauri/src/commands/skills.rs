@@ -25,7 +25,7 @@ use crate::core::{
     },
     skillssh_api::{self, validate_install_id},
     source_state, sync_engine,
-    sync_metadata::{self, SkillEdit},
+    sync_metadata::{self, SkillEdit, TagChange},
     timing::should_log_first_or_slow,
     well_known,
 };
@@ -4634,13 +4634,12 @@ pub fn rename_tag_internal(
     if new_name == old_name {
         return Ok(Vec::new());
     }
-    // sm-2eo.7 R11: kept as the rename it is, never as the tags it left.
-    let edit = SkillEdit::TagRenamed { from: old_name, to: new_name };
+    let change = TagChange::Renamed { from: old_name, to: new_name };
     sync_metadata::with_repo_lock("rename tag", || {
         let affected = store.rename_tag(old_name, new_name)?;
-        for skill_id in &affected {
-            sync_metadata::write_skill_edit_unlocked(store, skill_id, edit)?;
-        }
+        // sm-2eo.7 R16: with no skill affected too, as on a retry after a
+        // record could not be written.
+        sync_metadata::write_tag_change_unlocked(store, change, &affected)?;
         Ok(affected)
     })
     .map_err(AppError::db)
@@ -4659,12 +4658,11 @@ pub fn delete_tag_internal(store: &SkillStore, name: &str) -> Result<Vec<String>
     if name.is_empty() {
         return Err(AppError::invalid_input("Tag name cannot be empty"));
     }
-    let edit = SkillEdit::TagDeleted(name);
     sync_metadata::with_repo_lock("delete tag", || {
         let affected = store.delete_tag(name)?;
-        for skill_id in &affected {
-            sync_metadata::write_skill_edit_unlocked(store, skill_id, edit)?;
-        }
+        // sm-2eo.7 R16: with no skill affected too, as on a retry after a
+        // record could not be written.
+        sync_metadata::write_tag_change_unlocked(store, TagChange::Deleted(name), &affected)?;
         Ok(affected)
     })
     .map_err(AppError::db)

@@ -338,8 +338,17 @@ impl StartupTimings {
 /// marker stays until nothing failed, every such record is written, and all
 /// of the old library is in. On a library no sync snapshot is in, nor on
 /// its way, records wait for one, kept aside: the old library is in until
-/// one arrives (sm-2eo.7 R12).
+/// one arrives (sm-2eo.7 R12). Nothing while a record kept aside cannot be
+/// read: it is never written over (R16).
 fn repoint_after_legacy_adoption(store: &SkillStore) {
+    if let Err(err) = central_repo::ensure_awaited_sync_records_readable() {
+        central_repo::record_startup_error(format!(
+            "central repo: what names the old library is not rewritten, because the record of \
+             the skills taken in from it that wait for a sync snapshot cannot be read as this \
+             version keeps it ({err:#})"
+        ));
+        return;
+    }
     if sync_metadata::snapshot_here_or_arriving() {
         if let Err(err) = central_repo::resume_awaited_sync_records() {
             central_repo::record_startup_error(format!(

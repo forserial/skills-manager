@@ -4087,6 +4087,23 @@ mod round14 {
         crate::core::source_state::recover_at_startup(&lib.store);
     }
 
+    /// A symbolic link at `link` to the folder `target`, which may be gone
+    /// once it is made.
+    fn symlink_folder(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+        #[cfg(not(windows))]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Remove the folder link at `link`, not what it names.
+    fn remove_folder_link(link: &Path) {
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(not(windows))]
+        fs::remove_file(link).unwrap();
+    }
+
     /// An empty record and a database here: no copy of a skill in the old
     /// library's place vouches for the WAL, and nothing opens.
     #[test]
@@ -4662,6 +4679,7 @@ mod round14 {
         assert_eq!(actual_tags(&lib, "known"), vec!["remote", "renamed", "x"]);
     }
 
+    #[cfg(windows)]
     #[test]
     fn review15_current_awaited_receipt_retries_after_read_error() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -4695,11 +4713,11 @@ mod round14 {
         let target = home.tmp.path().join("disconnected-drive");
         fs::create_dir(&target).unwrap();
         let link = central_repo::skills_dir().join("offline-copy");
-        std::os::windows::fs::symlink_dir(&target, &link).unwrap();
+        symlink_folder(&target, &link);
         fs::remove_dir(&target).unwrap();
 
         let result = reindex_from_metadata(&store);
-        fs::remove_dir(&link).unwrap();
+        remove_folder_link(&link);
         assert_eq!(stored(&store, "foo").central_path, original, "reindex={result:?}");
         assert!(central_repo::skills_awaiting_sync_records().contains("foo"));
     }
@@ -4821,5 +4839,199 @@ mod round14 {
         let bytes = fs::read(library.join(".legacy-repoint-from")).ok();
         let unchanged = bytes.as_deref() == Some(previous.as_bytes());
         assert_eq!((read_refused, unchanged, row), (true, true, old.join("skills/foo")));
+    }
+
+    // ── Round 16 reviewer assertions (sm-2eo.7 R16) ──
+
+    #[test]
+    fn review16_adoption_seed_does_not_acknowledge_keep_local() {
+        let home = legacy_home();
+        let (store, metadata) = awaiting_store(&home);
+        let file = metadata.join("skills/foo.json");
+        assert!(!file.exists());
+        let mut incoming = json_at(&metadata.join("skills/other.json"));
+        incoming["skill_id"] = json!("foo");
+        incoming["path"] = json!("foo");
+        incoming["path_key"] = json!("foo");
+        let folder = PathBuf::from(stored(&store, "foo").central_path);
+        baseline::record("foo", REVISION, baseline::Origin::Install, &folder).unwrap();
+        crate::core::source_state::note_keeping_local("foo").unwrap();
+        store.update_skill_after_reinstall(
+            "foo", "foo", None, "local", None, None, None, None, None, None, None, "local_only",
+        ).unwrap();
+        crate::core::source_state::recover_at_startup(&store);
+        assert!(deferred_edits_path().is_file());
+        assert!(baseline::load("foo").unwrap().is_none());
+
+        reindex_from_metadata(&store).unwrap();
+        let seeded = file.exists();
+        let pending = deferred_edits_path().exists();
+        save(&file, &incoming);
+        reindex_from_metadata(&store).unwrap();
+        assert_eq!(stored(&store, "foo").source_type, "local", "seeded={seeded}, pending={pending}");
+    }
+
+    #[test]
+    fn review16_delivered_set_retires_while_another_id_waits() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        let root = metadata_dir().join("skills");
+        let first = root.join("known.json");
+        let second = root.join("other.json");
+        let delayed = fs::read(&second).unwrap();
+        fs::remove_file(&second).unwrap();
+        set_skill_tags_internal(&lib.store, "other", &["pending".into()]).unwrap();
+        set_skill_tags_internal(&lib.store, "known", &["first".into()]).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), ["first"]);
+
+        let mut newer = json_at(&first);
+        newer["tags"] = json!(["first", "later-device-edit"]);
+        save(&first, &newer);
+        fs::write(second, delayed).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "other"), ["pending"]);
+        assert_eq!(actual_tags(&lib, "known"), ["first", "later-device-edit"]);
+    }
+
+    #[test]
+    fn review16_global_rename_includes_delivered_tag_on_second_skill() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        set_skill_tags_internal(&lib.store, "known", &["old".into()]).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        let other = metadata_dir().join("skills/other.json");
+        let mut incoming = json_at(&other);
+        incoming["tags"] = json!(["old", "unrelated"]);
+        save(&other, &incoming);
+
+        rename_tag_internal(&lib.store, "old", "new").unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), ["new"]);
+        assert_eq!(actual_tags(&lib, "other"), ["new", "unrelated"]);
+    }
+
+    #[test]
+    fn review16_record_before_folder_survives_next_preset_write() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        let file = metadata_dir().join("skills/known.json");
+        let folder = central_repo::skills_dir().join("known");
+        let saved_folder = lib.tmp.path().join("folder-in-transit");
+        let delayed = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::rename(&folder, &saved_folder).unwrap();
+        set_skill_tags_internal(&lib.store, "known", &["owner-edit".into()]).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert!(lib.store.get_skill_by_id("known").unwrap().is_some());
+
+        fs::write(&file, delayed).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        let row_present = lib.store.get_skill_by_id("known").unwrap().is_some();
+        create_preset_internal(&lib.store, "unrelated", None, None).unwrap();
+        fs::rename(saved_folder, &folder).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), ["owner-edit"], "row={row_present}, file={}", file.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review16_rename_retry_after_record_sharing_error_converges() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lib = review10_deferred_library();
+        let (file, _) = change_tags_in_both_records(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        let first = rename_tag_internal(&lib.store, "y", "renamed");
+        drop(held);
+        assert!(first.is_err());
+        let retry = rename_tag_internal(&lib.store, "y", "renamed").unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), ["renamed", "x"], "retry affected={retry:?}");
+    }
+
+    #[test]
+    fn review16_parking_repoint_preserves_unsupported_awaited_receipt() {
+        let home = legacy_home();
+        let old = old_library(&home);
+        let library = moved_in_with_repoint_record(&home, &repoint_from(&old));
+        let aside = library.join(".legacy-sync-records-awaited");
+        let unsupported = br#"{"receipt_version":4,"legacy_root":"retained","unrecognized":true}"#;
+        fs::write(&aside, unsupported).unwrap();
+        assert!(!crate::core::sync_metadata::snapshot_here_or_arriving());
+
+        let _opened = app_state::initialize_cli_store();
+        let bytes = fs::read(&aside).unwrap();
+        assert_eq!(String::from_utf8_lossy(&bytes), String::from_utf8_lossy(unsupported));
+    }
+
+    #[test]
+    fn review16_parking_repoint_retains_both_current_awaited_ids() {
+        let home = legacy_home();
+        let old = old_library(&home);
+        let library = moved_in_with_repoint_record(&home, &repoint_from(&old));
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        add(&store, git_skill("earlier", TEAM_URL));
+        drop(store);
+        let aside = library.join(".legacy-sync-records-awaited");
+        let receipt = json!({
+            "receipt_version": 4, "legacy_root": old.display().to_string(),
+            "pending_sync_ids": ["earlier"]
+        });
+        save(&aside, &receipt);
+        assert!(!crate::core::sync_metadata::snapshot_here_or_arriving());
+
+        let _opened = app_state::initialize_cli_store();
+        let remaining = central_repo::try_skills_awaiting_sync_records().unwrap();
+        assert!(remaining.contains("foo") && remaining.contains("earlier"), "{remaining:?}");
+    }
+
+    /// A tag deletion that failed to write a record the database had already
+    /// dropped the tag from: its retry finds no skill affected, and writes
+    /// the record still (sm-2eo.7 R16).
+    #[cfg(windows)]
+    #[test]
+    fn review16_delete_retry_after_record_sharing_error_converges() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lib = review10_deferred_library();
+        let (file, _) = change_tags_in_both_records(&lib);
+        reindex_from_metadata(&lib.store).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        let first = crate::commands::skills::delete_tag_internal(&lib.store, "y");
+        drop(held);
+        assert!(first.is_err());
+        let retry = crate::commands::skills::delete_tag_internal(&lib.store, "y").unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), ["x"], "retry affected={retry:?}");
+    }
+
+    /// One skill's tags set, a tag renamed, then another skill's tags set,
+    /// while the second's record is away: the first's set retires once its
+    /// record is read, so another device's later change of it stays, and
+    /// the edits left keep their order for the second (sm-2eo.7 R16).
+    #[test]
+    fn review16_retired_set_keeps_the_order_of_the_edits_left() {
+        let lib = review10_deferred_library();
+        with_second_skill(&lib);
+        let root = metadata_dir().join("skills");
+        let (first, second) = (root.join("known.json"), root.join("other.json"));
+        let mut delayed = json_at(&second);
+        delayed["tags"] = json!(["x"]);
+        fs::remove_file(&second).unwrap();
+        set_skill_tags_internal(&lib.store, "known", &["a".into(), "x".into()]).unwrap();
+        rename_tag_internal(&lib.store, "x", "y").unwrap();
+        set_skill_tags_internal(&lib.store, "other", &["x".into()]).unwrap();
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), ["a", "y"]);
+        assert!(deferred_edits_path().is_file());
+
+        let mut newer = json_at(&first);
+        newer["tags"] = json!(["a", "remote", "y"]);
+        save(&first, &newer);
+        save(&second, &delayed);
+        reindex_from_metadata(&lib.store).unwrap();
+        assert_eq!(actual_tags(&lib, "known"), ["a", "remote", "y"]);
+        assert_eq!(actual_tags(&lib, "other"), ["x"]);
+        assert!(!deferred_edits_path().exists());
     }
 }

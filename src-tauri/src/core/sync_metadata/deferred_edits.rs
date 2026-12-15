@@ -203,13 +203,17 @@ impl DeferredEdits {
 
     /// Settle the edits a reindex has read: those of the skills, but while
     /// it kept the row of a skill of `unread` without reading its record,
-    /// the source chosen of it and an update of it, kept for its record, and
-    /// every tag edit, which that record may be without (sm-2eo.7 R13, R14);
-    /// and those of the presets when it read `presets_read`, their records
-    /// and their members': but the agent toggles of a member of a preset
-    /// read whose record it did not read, which may still be on its way
-    /// (R13). The file goes with the last of them. An error leaves them all
-    /// kept, for the next reindex to read again.
+    /// the source chosen of it, an update of it and its tags set, kept for
+    /// its record, and every tag edit of every skill, which that record may
+    /// be without (sm-2eo.7 R13, R14). A set of a skill's tags whose record
+    /// it read goes, though another's waits: another device's later change
+    /// of them is never taken back by it, and the edits left keep their
+    /// numbers, and so their order (R16). And those of the presets when it
+    /// read `presets_read`, their records and their members': but the agent
+    /// toggles of a member of a preset read whose record it did not read,
+    /// which may still be on its way (R13). The file goes with the last of
+    /// them. An error leaves them all kept, for the next reindex to read
+    /// again.
     pub(super) fn settle(
         mut self,
         unread: &HashSet<String>,
@@ -217,8 +221,11 @@ impl DeferredEdits {
     ) -> Result<()> {
         self.skill_sources.retain(|id, _| unread.contains(id));
         self.fetched_updates.retain(|id, _| unread.contains(id));
+        self.tag_edits.retain(|kept| match &kept.edit {
+            TagEdit::Set { skill_id, .. } => unread.contains(skill_id),
+            TagEdit::Renamed { .. } | TagEdit::Deleted { .. } => !unread.is_empty(),
+        });
         if unread.is_empty() {
-            self.tag_edits.clear();
             self.tag_watermarks.clear();
         }
         self.deleted_skills.clear();
