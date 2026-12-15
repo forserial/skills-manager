@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const SETTING: &str = "backup_remote_contacts";
+pub(super) const SETTING: &str = "backup_remote_contacts";
 /// A replaced backup remote ages out of the record instead of piling up.
 const MAX_BACKUP_REMOTES: usize = 16;
 /// Skill sources are capped apart, so they never push out the backup remote.

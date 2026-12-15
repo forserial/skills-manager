@@ -198,3 +198,64 @@ fn marked_addresses_are_never_kept_in_the_settings() {
         assert_no_marker(&kept);
     }
 }
+
+/// `kept`, a settings record or list of them, with each `remote` shown as one
+/// of the marked addresses put back as an older version kept it, and each
+/// `last_push_error` put back as `error`.
+fn as_kept_before(kept: &str, error: &str) -> String {
+    let mut value: Value = serde_json::from_str(kept).unwrap();
+    let records = match &mut value {
+        Value::Array(records) => records.iter_mut().collect::<Vec<_>>(),
+        record => vec![record],
+    };
+    for record in records {
+        let shown = record["remote"].as_str().unwrap().to_string();
+        let raw = [SCP_MARKED, HTTPS_MARKED]
+            .into_iter()
+            .find(|raw| backup_health::sanitize(raw) == shown)
+            .expect("a marked address");
+        record["remote"] = Value::from(raw);
+        if record.get("last_push_error").is_some() {
+            record["last_push_error"] = Value::from(error);
+        }
+    }
+    value.to_string()
+}
+
+/// Settings an older version wrote with the addresses whole are cut down
+/// when the library opens, keeping everything else in them as it was.
+#[test]
+fn marked_addresses_kept_by_an_older_version_are_cut_down_when_the_library_opens() {
+    git_credentials::use_mock_keyring();
+    let lib = library();
+    let dir = central_repo::skills_dir();
+    git_backup::init_repo_unlocked(&dir, "Test Device").unwrap();
+    git(&dir, &["remote", "add", "origin", SCP_MARKED]);
+    let error = format!("push to {HTTPS_MARKED} failed; {SCP_MARKED} refused");
+    let _ = backup_health::record_push(&dir, Err(anyhow::anyhow!("{error}")));
+    let observer = crate::core::backup_identity::CredentialObserver::default();
+    crate::core::backup_identity::note_source_contact(SCP_MARKED, &observer, true);
+    crate::core::backup_identity::note_source_contact(HTTPS_MARKED, &observer, false);
+    let keys = ["backup_push_health", "backup_remote_contacts"];
+    let written: Vec<String> = keys
+        .iter()
+        .map(|key| lib.store.get_setting(key).unwrap().expect(key))
+        .collect();
+    for (key, kept) in keys.iter().zip(&written) {
+        lib.store
+            .set_setting(key, &as_kept_before(kept, &error))
+            .unwrap();
+    }
+
+    let reopened = SkillStore::new(&central_repo::db_path()).unwrap();
+
+    for (key, written) in keys.iter().zip(&written) {
+        let kept = reopened.get_setting(key).unwrap().expect(key);
+        assert_no_marker(&kept);
+        assert_eq!(
+            serde_json::from_str::<Value>(&kept).unwrap(),
+            serde_json::from_str::<Value>(written).unwrap(),
+            "{key} lost more than the marked parts"
+        );
+    }
+}
