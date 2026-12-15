@@ -171,3 +171,134 @@ fn a_legacy_library_whose_first_move_was_refused_is_taken_on_the_next_start() {
         .join("library/.legacy-adoption-pending")
         .exists());
 }
+
+fn old_library(home: &LegacyHome) -> PathBuf {
+    home.tmp.path().join("home/.agent-skills")
+}
+
+/// The old library's database: a setting, and the skill in its `skills/foo`
+/// recorded at that path.
+fn legacy_database(home: &LegacyHome) {
+    let old = old_library(home);
+    let store = SkillStore::new(&old.join(central_repo::DB_FILE_NAME)).unwrap();
+    store.set_setting("legacy_setting", "kept").unwrap();
+    let mut foo = git_skill("foo", "https://example.invalid/skills.git");
+    foo.central_path = old.join("skills/foo").display().to_string();
+    store.insert_skill(&foo).unwrap();
+}
+
+#[test]
+fn a_legacy_database_held_open_is_never_replaced_by_a_blank_one() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old_db = old_library(&home).join(central_repo::DB_FILE_NAME);
+    let library_db = home
+        .tmp
+        .path()
+        .join("library")
+        .join(central_repo::DB_FILE_NAME);
+    let refused = refuse_moving(&old_db);
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the CLI opened the library without the old library's database"
+    );
+    assert!(!library_db.exists());
+    drop(refused);
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+    assert!(!old_db.exists());
+}
+
+#[test]
+fn the_skills_an_adopted_database_records_are_found_in_the_library() {
+    let home = legacy_home();
+    legacy_database(&home);
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    let foo = PathBuf::from(stored(&store, "foo").central_path);
+    assert_eq!(foo, home.tmp.path().join("library/skills/foo"));
+    assert!(foo.join("SKILL.md").is_file());
+    // All of it is in and repointed: no later start rewrites anything again.
+    assert!(!home
+        .tmp
+        .path()
+        .join("library/.legacy-repoint-from")
+        .exists());
+}
+
+#[test]
+fn anything_already_in_the_library_keeps_both_and_the_adoption_unfinished() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    let library_db = library.join(central_repo::DB_FILE_NAME);
+    SkillStore::new(&library_db)
+        .unwrap()
+        .set_setting("library_setting", "kept")
+        .unwrap();
+    write(&old_library(&home), "notes.txt", "old");
+    write(&library, "notes.txt", "new");
+    fs::write(library.join(".legacy-adoption-pending"), b"").unwrap();
+
+    open_the_app();
+
+    assert_eq!(
+        fs::read_to_string(old_library(&home).join("notes.txt")).unwrap(),
+        "old"
+    );
+    assert_eq!(
+        fs::read_to_string(library.join("notes.txt")).unwrap(),
+        "new"
+    );
+    let old_db = SkillStore::new(&old_library(&home).join(central_repo::DB_FILE_NAME)).unwrap();
+    assert_eq!(
+        old_db.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+    let library_db = SkillStore::new(&library_db).unwrap();
+    assert_eq!(
+        library_db
+            .get_setting("library_setting")
+            .unwrap()
+            .as_deref(),
+        Some("kept")
+    );
+    assert!(home.library_skill().is_file(), "the rest stayed behind");
+    assert!(library.join(".legacy-adoption-pending").exists());
+}
+
+/// A link at `link` to the folder `target`: a junction on Windows, where a
+/// symbolic link needs a privilege.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(windows)]
+    junction::create(target, link).unwrap();
+    #[cfg(not(windows))]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn a_resumed_adoption_never_merges_through_a_link_in_the_library() {
+    let home = legacy_home();
+    let library = home.tmp.path().join("library");
+    let outside = home.tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&library).unwrap();
+    link_folder(&outside, &library.join("skills"));
+    fs::write(library.join(".legacy-adoption-pending"), b"").unwrap();
+
+    open_the_app();
+
+    assert!(
+        !outside.join("foo").exists(),
+        "the old skill moved through the link out of the library"
+    );
+    assert!(home.legacy_skill().is_file());
+    assert!(library.join(".legacy-adoption-pending").exists());
+}

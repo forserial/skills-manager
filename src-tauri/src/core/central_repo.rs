@@ -139,31 +139,152 @@ fn legacy_library(base: &Path) -> Option<PathBuf> {
 /// an earlier one left behind, even though the skills folder now exists.
 const LEGACY_ADOPTION_PENDING: &str = ".legacy-adoption-pending";
 
+/// Left in the library, holding the old library's path, from the start of
+/// taking it in until what still names it has been rewritten: the paths in
+/// the database and the links deployed from it ([`take_legacy_repoint_from`]).
+const LEGACY_REPOINT_FROM: &str = ".legacy-repoint-from";
+
+/// The library's database and the files SQLite keeps beside it.
+fn database_files() -> [String; 3] {
+    [
+        DB_FILE_NAME.to_string(),
+        format!("{DB_FILE_NAME}-wal"),
+        format!("{DB_FILE_NAME}-shm"),
+    ]
+}
+
+/// Whether anything, a dangling link included, is at `path`. One that cannot
+/// be inspected counts as there.
+fn is_taken(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Moves the old library's database in, before anything else, and says
+/// whether it is in. A database already in the library is never replaced:
+/// both stay where they are, and the adoption stays unfinished. A move that
+/// is refused (another program holding the database open) is put back and
+/// refuses the opening, which would otherwise start a blank database in its
+/// place.
+fn adopt_legacy_database(from: &Path, into: &Path) -> Result<bool> {
+    if !is_taken(&from.join(DB_FILE_NAME)) {
+        return Ok(true);
+    }
+    let files = database_files();
+    if let Some(taken) = files.iter().find(|name| is_taken(&into.join(name))) {
+        record_startup_error(format!(
+            "central repo: the old library's database {} was not taken in, because {} is \
+             already there; both are kept",
+            from.join(DB_FILE_NAME).display(),
+            into.join(taken).display()
+        ));
+        return Ok(false);
+    }
+    let present: Vec<&String> = files
+        .iter()
+        .filter(|name| is_taken(&from.join(name)))
+        .collect();
+    for (moved, name) in present.iter().enumerate() {
+        if let Err(err) = fs::rename(from.join(name), into.join(name)) {
+            for name in present[..moved].iter().rev() {
+                let _ = fs::rename(into.join(name), from.join(name));
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "Cannot move the old library's database {} into {}; close any program \
+                     using it and try again",
+                    from.join(name).display(),
+                    into.display()
+                )
+            });
+        }
+    }
+    Ok(true)
+}
+
+/// A folder itself, not a link, junction or other reparse point standing in
+/// for one: merging into it stays inside the library.
+fn is_plain_dir(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
+}
+
 /// Moves what `from` holds into `into`, never over anything already there,
-/// and says whether every move it tried went through. With `merge_folders`,
-/// a folder on both sides is merged one level down, so each skill folder
-/// moves whole.
+/// and says whether all of it is in. With `merge_folders`, a folder on both
+/// sides (neither of them a link) is merged one level down, so each skill
+/// folder moves whole; anything else already there keeps both and leaves
+/// the adoption unfinished. The database is [`adopt_legacy_database`]'s.
 fn adopt_legacy_entries(from: &Path, into: &Path, merge_folders: bool) -> bool {
     let Ok(entries) = fs::read_dir(from) else {
         return false;
     };
+    let database = database_files();
     let mut all_moved = true;
     for entry in entries {
         let Ok(entry) = entry else {
             all_moved = false;
             continue;
         };
+        if database
+            .iter()
+            .any(|name| entry.file_name() == name.as_str())
+        {
+            continue;
+        }
         let (path, dest) = (entry.path(), into.join(entry.file_name()));
-        if !dest.exists() {
-            if let Err(err) = fs::rename(&path, &dest) {
-                log::warn!("Could not move {path:?} out of the old library: {err}");
-                all_moved = false;
+        let dest_meta = match fs::symlink_metadata(&dest) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(err) = fs::rename(&path, &dest) {
+                    log::warn!("Could not move {path:?} out of the old library: {err}");
+                    all_moved = false;
+                }
+                continue;
             }
-        } else if merge_folders && dest.is_dir() && path.is_dir() {
+            Err(_) => {
+                all_moved = false;
+                continue;
+            }
+            Ok(meta) => meta,
+        };
+        let both_folders = merge_folders
+            && is_plain_dir(&dest_meta)
+            && fs::symlink_metadata(&path).is_ok_and(|meta| is_plain_dir(&meta));
+        if both_folders {
             all_moved &= adopt_legacy_entries(&path, &dest, false);
+        } else {
+            log::warn!("{path:?} stays in the old library: {dest:?} is already there");
+            all_moved = false;
         }
     }
     all_moved
+}
+
+/// The old library whose paths still need rewriting to this one, while
+/// [`LEGACY_REPOINT_FROM`] holds it. Call [`clear_legacy_repoint_from`] once
+/// that is done, so a crash in between retries at the next start.
+pub(crate) fn take_legacy_repoint_from() -> Option<(PathBuf, PathBuf)> {
+    let base = base_dir();
+    let from = fs::read_to_string(base.join(LEGACY_REPOINT_FROM)).ok()?;
+    Some((PathBuf::from(from), base))
+}
+
+/// Forget the old library once its paths are rewritten, unless some of it
+/// is still to move in: the next start rewrites the paths of that too.
+pub(crate) fn clear_legacy_repoint_from() -> Result<()> {
+    let base = base_dir();
+    if is_taken(&base.join(LEGACY_ADOPTION_PENDING)) {
+        return Ok(());
+    }
+    match fs::remove_file(base.join(LEGACY_REPOINT_FROM)) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.into()),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1151,7 +1272,9 @@ pub fn ensure_central_repo(allow_migration: bool) -> Result<()> {
     // first takes it, the app or an ordinary CLI command; a `--skills-root`
     // checkout never does. A move refused part way (another program holding
     // a folder open) leaves the pending marker, and the next start finishes
-    // the move into the folders this one created.
+    // the move into the folders this one created. The database moves first,
+    // or the opening fails, and the store's opening rewrites the paths that
+    // name the old library (sm-2eo.7).
     if let Some(old_path) = legacy_library(&current_base) {
         let pending = current_base.join(LEGACY_ADOPTION_PENDING);
         let unfinished = !current_base.join("skills").exists() || pending.exists();
@@ -1159,7 +1282,13 @@ pub fn ensure_central_repo(allow_migration: bool) -> Result<()> {
             log::info!("Migrating from old path {:?}", old_path);
             fs::create_dir_all(&current_base)?;
             fs::write(&pending, b"")?;
-            if adopt_legacy_entries(&old_path, &current_base, true) {
+            fs::write(
+                current_base.join(LEGACY_REPOINT_FROM),
+                old_path.to_string_lossy().as_bytes(),
+            )?;
+            let database_in = adopt_legacy_database(&old_path, &current_base)?;
+            let entries_in = adopt_legacy_entries(&old_path, &current_base, true);
+            if database_in && entries_in {
                 let _ = fs::remove_file(&pending);
             }
         }

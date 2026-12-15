@@ -187,6 +187,7 @@ fn initialize_store_inner(
             }
         }
     }
+    repoint_after_legacy_adoption(&store); // sm-2eo.7
 
     timings.skill_count = store.get_all_skills().map(|s| s.len()).unwrap_or(0);
 
@@ -315,6 +316,27 @@ impl StartupTimings {
             self.apply_scenario_ms,
             self.skill_count
         );
+    }
+}
+
+/// The old `~/.agent-skills` library moved in whichever opened it first, the
+/// app or an ordinary CLI command, so whichever opens the store points what
+/// still names it at the library: the paths its database recorded and the
+/// links deployed from it, as after a move. Never fatal; the marker stays
+/// until nothing failed and all of the old library is in.
+fn repoint_after_legacy_adoption(store: &SkillStore) {
+    let Some((from, to)) = central_repo::take_legacy_repoint_from() else {
+        return;
+    };
+    let repointed = repoint_after_move(store, &from, &to).and_then(|failures| match failures {
+        0 => central_repo::clear_legacy_repoint_from(),
+        _ => Ok(()),
+    });
+    if let Err(err) = repointed {
+        central_repo::record_startup_error(format!(
+            "central repo: repointing what names the old library {} failed ({err:#})",
+            from.display()
+        ));
     }
 }
 
