@@ -1280,3 +1280,226 @@ fn a_folder_without_the_database_is_not_taken_for_the_old_library() {
         Some("kept")
     );
 }
+
+// ── only what proves it moved counts as moved in (sm-2eo.7 R8) ──
+
+/// The adoption's record as this version keeps it, with the database and
+/// key in and `in_flight_move` kept before that entry's move, and a repoint
+/// record of nothing moved yet.
+fn adoption_moving(home: &LegacyHome, in_flight_move: Value) {
+    let library = home.tmp.path().join("library");
+    let old = old_library(home).display().to_string();
+    let handed_off = [central_repo::DB_FILE_NAME, central_repo::SECRET_KEY_FILE_NAME];
+    let pending = json!({
+        "receipt_version": 2,
+        "legacy_root": old,
+        "db_handoff_started": true,
+        "db_handoff_complete": true,
+        "key_handoff_complete": true,
+        "expected_db_files": handed_off,
+        "moved_db_files": handed_off,
+        "in_flight_move": in_flight_move,
+    });
+    fs::write(library.join(".legacy-adoption-pending"), pending.to_string()).unwrap();
+    let repoint = json!({ "receipt_version": 2, "legacy_root": old });
+    fs::write(library.join(".legacy-repoint-from"), repoint.to_string()).unwrap();
+}
+
+/// Stopped before the move began, with the old library away and another
+/// skill where the moving one would go: the move waits for the old library.
+#[test]
+fn a_move_stopped_before_it_began_waits_for_the_old_library_to_return() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = database_moved_in(&home);
+    let old = old_library(&home);
+    let paths = json!(["skills/foo/", "skills/foo/SKILL.md"]);
+    adoption_moving(&home, json!({ "rel": "skills/foo", "paths": paths, "digest": "x" }));
+    write(&library, "skills/foo/SKILL.md", "---\nname: other-owner\n---\n");
+    let away = home.tmp.path().join("away");
+    fs::rename(&old, &away).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        old.join("skills/foo"),
+        "a move that never began was taken as done while the old library was away"
+    );
+}
+
+/// The entry that was moving is no longer in the old library, and in its
+/// place here is another: what moved is what was there, and it is not.
+#[test]
+fn another_folder_where_a_moving_one_would_go_is_not_taken_for_it() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = database_moved_in(&home);
+    let old = old_library(&home);
+    let paths = json!(["skills/foo/", "skills/foo/SKILL.md"]);
+    let digest = central_repo::entry_digest(&old.join("skills/foo")).unwrap();
+    adoption_moving(&home, json!({ "rel": "skills/foo", "paths": paths, "digest": digest }));
+    fs::remove_dir_all(old.join("skills/foo")).unwrap();
+    write(&library, "skills/foo/SKILL.md", "---\nname: other-owner\n---\n");
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        old.join("skills/foo"),
+        "another skill's folder was taken for the one that was moving"
+    );
+}
+
+#[test]
+fn a_move_whose_folder_arrived_before_its_record_did_is_taken_as_moved() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = database_moved_in(&home);
+    let old = old_library(&home);
+    let paths = json!(["skills/", "skills/foo/", "skills/foo/SKILL.md"]);
+    let digest = central_repo::entry_digest(&old.join("skills")).unwrap();
+    adoption_moving(&home, json!({ "rel": "skills", "paths": paths, "digest": digest }));
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo")
+    );
+    assert!(!library.join(".legacy-repoint-from").exists());
+}
+
+/// The skill kept under another name deep in the old library, and after the
+/// move another made where it was: a folder listed when it moved vouches for
+/// what it held then, at any depth.
+#[test]
+fn a_folder_deep_in_one_that_moved_never_vouches_for_a_skill_made_in_it_later() {
+    let home = legacy_home();
+    let old = old_library(&home);
+    write(&old, "skills/team/group/foo/SKILL.md", "---\nname: foo\n---\n");
+    let mut foo = git_skill("foo", "https://example.invalid/skills.git");
+    foo.central_path = old.join("skills/team/group/foo").display().to_string();
+    SkillStore::new(&database_file(&old, "")).unwrap().insert_skill(&foo).unwrap();
+    let group = old.join("skills/team/group");
+    fs::rename(group.join("foo"), group.join("retained")).unwrap();
+    let library = home.tmp.path().join("library");
+    drop(app_state::initialize_cli_store().unwrap());
+    assert!(library.join("skills/team/group/retained/SKILL.md").is_file());
+    write(&library, "skills/team/group/foo/SKILL.md", "---\nname: other-owner\n---\n");
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        group.join("foo"),
+        "the old skill's row took a folder made after its library moved"
+    );
+    assert!(library.join(".legacy-repoint-from").exists());
+}
+
+/// The old library's skills moved in by an earlier version, `foo` kept under
+/// another name, and another `foo` made here: `name` is the newcomer's.
+fn moved_by_an_earlier_version_beside_another(home: &LegacyHome, name: &str) -> PathBuf {
+    legacy_database(home);
+    let library = database_moved_in(home);
+    let old_skills = old_library(home).join("skills");
+    fs::rename(old_skills.join("foo"), old_skills.join("foo-retained")).unwrap();
+    fs::rename(&old_skills, library.join("skills")).unwrap();
+    let newcomer = format!("---\nname: {name}\n---\nanother skill\n");
+    write(&library, "skills/foo/SKILL.md", &newcomer);
+    library
+}
+
+#[test]
+fn an_earlier_versions_record_of_a_parent_never_vouches_for_a_child_made_later() {
+    let home = legacy_home();
+    let library = moved_by_an_earlier_version_beside_another(&home, "other-owner");
+    let old = old_library(&home);
+    let record = json!({ "legacy_root": old.display().to_string(), "adopted_paths": ["skills"] });
+    fs::write(library.join(".legacy-repoint-from"), record.to_string()).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        old.join("skills/foo"),
+        "an earlier version's record of a folder vouched for a skill made in it later"
+    );
+    assert!(library.join(".legacy-repoint-from").exists());
+}
+
+#[test]
+fn an_earlier_versions_bare_record_takes_no_folder_another_skill_may_own() {
+    let home = legacy_home();
+    let library = moved_by_an_earlier_version_beside_another(&home, "foo");
+    let old = old_library(&home);
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        old.join("skills/foo"),
+        "the old skill's row took a folder another skill of its name may own"
+    );
+    assert!(library.join(".legacy-repoint-from").exists());
+}
+
+/// Two folders here say they are `foo`; the old row's content hash tells
+/// which is its own.
+#[test]
+fn an_earlier_versions_bare_record_takes_the_folder_its_content_proves() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let old_db = SkillStore::new(&database_file(&old, "")).unwrap();
+    let mut foo = stored(&old_db, "foo");
+    let hash = crate::core::content_hash::hash_directory(&old.join("skills/foo")).unwrap();
+    foo.content_hash = Some(hash);
+    old_db.upsert_skill(&foo).unwrap();
+    drop(old_db);
+    let library = database_moved_in(&home);
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+    write(&library, "skills/foo-copy/SKILL.md", "---\nname: foo\n---\nanother copy\n");
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo")
+    );
+    assert!(!library.join(".legacy-repoint-from").exists());
+}
+
+/// An earlier version moved the database and the skills, kept the old
+/// library's path alone, and stopped before the last entry moved.
+#[test]
+fn an_earlier_versions_unfinished_move_keeps_what_had_already_moved() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let library = database_moved_in(&home);
+    let old = old_library(&home);
+    fs::rename(old.join("skills"), library.join("skills")).unwrap();
+    write(&old, "notes.txt", "the last entry");
+    let pending = json!({
+        "legacy_root": old.display().to_string(),
+        "db_handoff_started": true,
+        "db_handoff_complete": true,
+        "key_handoff_complete": true,
+    });
+    fs::write(library.join(".legacy-adoption-pending"), pending.to_string()).unwrap();
+    fs::write(library.join(".legacy-repoint-from"), old.display().to_string()).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo"),
+        "a skill an earlier version moved in kept the old library's path"
+    );
+    assert!(library.join("notes.txt").is_file());
+    assert!(!library.join(".legacy-repoint-from").exists());
+}

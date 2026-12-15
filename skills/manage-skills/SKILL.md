@@ -966,7 +966,11 @@ out.
   Each start of the app or the CLI moves in what it can. Until all of it is
   in, the skills are not reindexed from the sync metadata, no metadata write
   deletes a sync record the database has not read yet, and a skill whose
-  folder is still in the old library keeps that folder. Ask the owner how to
+  folder is still in the old library keeps that folder. A folder counts as
+  moved in only if it is what moved: one made later at the same path, at
+  any depth, is not. A skill moved in by an earlier version keeps the old
+  path until its folder here matches its content hash, or, without one,
+  its name, and no other unclaimed folder has that name. Ask the owner how to
   settle a name clash; never move or delete either folder for them. The old
   database, its WAL and SHM files and its `.secret.key` move in together
   before the library opens, the database first and the key last: a start

@@ -6,8 +6,8 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 
 use super::{
-    central_repo, copy_journal, scenario_service, skill_metadata,
-    skill_store::{SkillStore, SkillTargetRecord},
+    central_repo, content_hash, copy_journal, scenario_service, skill_metadata,
+    skill_store::{SkillRecord, SkillStore, SkillTargetRecord},
     sync_engine, sync_metadata, tool_adapters, tool_service,
 };
 
@@ -335,7 +335,7 @@ impl StartupTimings {
 /// fatal; the marker stays until nothing failed and all of the old library
 /// is in.
 fn repoint_after_legacy_adoption(store: &SkillStore) {
-    let Some(repoint) = central_repo::take_legacy_repoint_from() else {
+    let Some(mut repoint) = central_repo::take_legacy_repoint_from() else {
         return;
     };
     let waiting: Vec<String> = match store.get_all_skills() {
@@ -346,11 +346,14 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
             .collect(),
         Err(_) => Vec::new(),
     };
+    if repoint.has_moves_to_prove() {
+        prove_what_moved(store, &mut repoint);
+    }
     let rebase = Rebase::WhatMoved(&repoint);
     let repointed = repoint_paths(store, &repoint.from, &repoint.to, rebase).and_then(
         |failures| match failures {
             0 => central_repo::clear_legacy_repoint_from(),
-            _ => repoint.keep_only_what_was_found(),
+            _ => Ok(()),
         },
     );
     if let Err(err) = repointed {
@@ -367,6 +370,106 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
              be written ({err:#})"
         ));
     }
+}
+
+/// An earlier version's record says nothing to be trusted of what of the
+/// old library moved in. An old skill's folder is taken for moved in only
+/// where nothing is left at its old path, no other row names the folder of
+/// the same path here, and that folder proves it is the skill's: by the
+/// content hash its row keeps, or without one by its name, which no other
+/// folder here that is no skill's yet has too (sm-2eo.7 R8). Once done,
+/// only that, and what this version moves in, counts as moved in.
+fn prove_what_moved(store: &SkillStore, repoint: &mut central_repo::LegacyRepoint) {
+    // A row that cannot be read leaves the proof to a start that can.
+    let Ok(skills) = store.get_all_skills_strict() else {
+        return;
+    };
+    let claimed: Vec<&Path> = skills.iter().map(|skill| Path::new(&skill.central_path)).collect();
+    let skills_dir = repoint.to.join("skills");
+    let mut proven = Vec::new();
+    for skill in &skills {
+        let Ok(rel) = Path::new(&skill.central_path).strip_prefix(&repoint.from) else {
+            continue;
+        };
+        let here = repoint.to.join(rel);
+        let may_have_moved = !repoint.moved_in(rel)
+            && !central_repo::is_taken(&repoint.from.join(rel))
+            && here.join("SKILL.md").is_file()
+            && !claimed.iter().any(|path| same_place(path, &here));
+        if may_have_moved && is_skills_own_folder(skill, &here, &skills_dir, &claimed) {
+            proven.push(rel.to_path_buf());
+        }
+    }
+    for rel in &proven {
+        repoint.prove_moved(rel);
+    }
+    if let Err(err) = repoint.finish_proving() {
+        central_repo::record_startup_error(format!(
+            "central repo: what was proven moved in from the old library {} cannot be kept \
+             ({err:#}); it is proven again at the next start",
+            repoint.from.display()
+        ));
+    }
+}
+
+/// Whether `here` is `skill`'s own folder: as the content hash its row keeps
+/// says, or without one, as its name says, while no other folder in
+/// `skills_dir` that no row in `claimed` names has that name too.
+fn is_skills_own_folder(
+    skill: &SkillRecord,
+    here: &Path,
+    skills_dir: &Path,
+    claimed: &[&Path],
+) -> bool {
+    if let Some(hash) = skill.content_hash.as_deref().filter(|hash| !hash.is_empty()) {
+        return content_hash::hash_directory(here).is_ok_and(|actual| actual == hash);
+    }
+    let named_so = |folder: &Path| {
+        skill_metadata::parse_skill_md(folder).name.as_deref() == Some(skill.name.as_str())
+    };
+    named_so(here) && !another_unclaimed_folder(skills_dir, here, claimed, named_so)
+}
+
+/// Whether a skill folder in `skills_dir`, other than `except` and named by
+/// no row in `claimed`, is `wanted`. One that cannot be looked at may be.
+fn another_unclaimed_folder(
+    skills_dir: &Path,
+    except: &Path,
+    claimed: &[&Path],
+    wanted: impl Fn(&Path) -> bool,
+) -> bool {
+    let walk = walkdir::WalkDir::new(skills_dir)
+        .min_depth(1)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|entry| {
+            !matches!(entry.file_name().to_str(), Some(".git" | ".skills-manager"))
+        });
+    for entry in walk {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let folder = entry.path();
+        let candidate = entry.file_type().is_dir()
+            && !same_place(folder, except)
+            && !claimed.iter().any(|path| same_place(path, folder));
+        if candidate && wanted(folder) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `a` and `b` name the same place, as this platform compares names:
+/// without regard to case on Windows.
+fn same_place(a: &Path, b: &Path) -> bool {
+    let parts = |path: &Path| -> Vec<String> {
+        path.components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .map(|part| if cfg!(windows) { part.to_lowercase() } else { part })
+            .collect()
+    };
+    parts(a) == parts(b)
 }
 
 /// Which paths under the old location a repoint rewrites.

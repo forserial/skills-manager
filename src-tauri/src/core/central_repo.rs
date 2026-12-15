@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -202,15 +201,22 @@ struct LegacyAdoption {
     /// first move: the move began, and how far it got is unknown. Kept until
     /// the database and its key are all in.
     begun_unrecorded: bool,
+    /// The record was an earlier version's: what it says moved in vouches
+    /// for itself alone, and what else of the old library is here is to be
+    /// proven its own ([`LegacyRepointRecord::historical_unlisted_reconcile`]).
+    #[serde(skip)]
+    older_receipt: bool,
 }
 
 /// An entry of the old library on its way in: where it is in the old
-/// library, and what moves with it.
+/// library, what moves with it, and what it held before it moved
+/// ([`entry_digest`]; empty in a record from before that was kept).
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct InFlightMove {
     rel: String,
     paths: BTreeSet<String>,
+    digest: String,
 }
 
 impl LegacyAdoption {
@@ -250,7 +256,8 @@ impl LegacyAdoption {
     /// An earlier version's record, as this version keeps it. One that says
     /// the database did not begin to move may be the empty record an
     /// earlier version wrote before its first move, rewritten without
-    /// saying so: how far the move got is unknown.
+    /// saying so: how far the move got is unknown. What it says moved in
+    /// may hold what was made in it since ([`only_themselves`]).
     fn as_this_version_keeps_it(mut self) -> Self {
         if self.receipt_version >= RECEIPT_VERSION {
             return self;
@@ -258,6 +265,8 @@ impl LegacyAdoption {
         if !self.db_handoff_started && !self.db_handoff_complete {
             self.begun_unrecorded = true;
         }
+        self.adopted_paths = only_themselves(std::mem::take(&mut self.adopted_paths));
+        self.older_receipt = true;
         self.receipt_version = RECEIPT_VERSION;
         self
     }
@@ -289,14 +298,19 @@ impl LegacyAdoption {
         self.db_handoff_complete && self.key_handoff_complete && !self.begun_unrecorded
     }
 
-    /// Settle the entry that was moving from `from` when the record was last
-    /// kept in `into`: what moved with it is in if it is here and no longer
-    /// there; otherwise it did not move.
+    /// Settle the entry that was moving from `from`, which is there, when
+    /// the record was last kept in `into`: what moved with it is in if it is
+    /// no longer there and what is here holds what it held. Otherwise it did
+    /// not move, and what is here may be another's (sm-2eo.7 R8).
     fn settle_in_flight_move(&mut self, from: &Path, into: &Path) -> Result<()> {
         let Some(in_flight) = self.in_flight_move.take() else {
             return Ok(());
         };
-        if !is_taken(&from.join(&in_flight.rel)) && is_taken(&into.join(&in_flight.rel)) {
+        let here = into.join(&in_flight.rel);
+        let arrived = !is_taken(&from.join(&in_flight.rel))
+            && is_taken(&here)
+            && entry_digest(&here).is_ok_and(|digest| digest == in_flight.digest);
+        if arrived {
             self.adopted_paths.extend(in_flight.paths);
         }
         self.save(into)
@@ -323,22 +337,69 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct LegacyRepointRecord {
+    /// [`RECEIPT_VERSION`] once this version keeps the record.
+    receipt_version: u32,
     legacy_root: String,
+    /// What moved in, as [`LegacyAdoption::adopted_paths`] keeps it, and
+    /// what was proven moved in since ([`LegacyRepoint::prove_moved`]).
     adopted_paths: BTreeSet<String>,
-    /// Kept as a bare path by the version before this one, once all of the
-    /// old library had moved in, without what moved: a path there that is
-    /// no longer in the old library and is here moved in.
-    unlisted_prior_complete_move: bool,
+    /// The record was an earlier version's, which kept the old library's
+    /// path alone, or what moved without what was in it then: what of the
+    /// old library is here is taken for moved in only once proven its own,
+    /// at the next start that can ([`LegacyRepoint::has_moves_to_prove`]).
+    historical_unlisted_reconcile: bool,
 }
 
-/// Keep the old library's path, and what of it moved in, for the repoint.
+impl LegacyRepointRecord {
+    /// The record in `base`, if one is, as this version keeps it.
+    fn read(base: &Path) -> Result<Option<Self>> {
+        let path = base.join(LEGACY_REPOINT_FROM);
+        let kept = match fs::read_to_string(&path) {
+            Ok(kept) => kept,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| format!("Cannot read {}", path.display()));
+            }
+        };
+        let record = match serde_json::from_str::<Self>(&kept) {
+            Ok(record) if record.receipt_version >= RECEIPT_VERSION => record,
+            Ok(record) => Self {
+                adopted_paths: only_themselves(record.adopted_paths),
+                historical_unlisted_reconcile: true,
+                ..record
+            },
+            // The version before the last kept the old library's path alone.
+            Err(_) => Self {
+                legacy_root: kept,
+                historical_unlisted_reconcile: true,
+                ..Self::default()
+            },
+        };
+        Ok(Some(record))
+    }
+
+    fn save(&mut self, base: &Path) -> Result<()> {
+        self.receipt_version = RECEIPT_VERSION;
+        write_whole(&base.join(LEGACY_REPOINT_FROM), &serde_json::to_vec(self)?)
+    }
+}
+
+/// An earlier version's paths of what moved in, each vouching for itself
+/// alone ([`vouches_for`]): it kept a folder as moving with what it held
+/// without listing that, and what is in it now may have been made since.
+fn only_themselves(paths: BTreeSet<String>) -> BTreeSet<String> {
+    let exact = |path: String| format!("{}/", path.trim_end_matches('/'));
+    paths.into_iter().map(exact).collect()
+}
+
+/// Keep the old library's path, and what of it moved in, for the repoint,
+/// with all the record there already keeps: never less (sm-2eo.7 R8).
 fn save_legacy_repoint_from(base: &Path, from: &Path, adoption: &LegacyAdoption) -> Result<()> {
-    let record = LegacyRepointRecord {
-        legacy_root: from.to_string_lossy().into_owned(),
-        adopted_paths: adoption.adopted_paths.clone(),
-        ..LegacyRepointRecord::default()
-    };
-    write_whole(&base.join(LEGACY_REPOINT_FROM), &serde_json::to_vec(&record)?)
+    let mut record = LegacyRepointRecord::read(base)?.unwrap_or_default();
+    record.legacy_root = from.to_string_lossy().into_owned();
+    record.adopted_paths.extend(adoption.adopted_paths.iter().cloned());
+    record.historical_unlisted_reconcile |= adoption.older_receipt;
+    record.save(base)
 }
 
 /// The library's database and the files SQLite keeps beside it.
@@ -399,7 +460,10 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
         None => LegacyAdoption::begun(),
     };
     let from = adoption.source(default_from);
-    adoption.settle_in_flight_move(&from, into)?;
+    if adoption.older_receipt {
+        // Before this version's record replaces it.
+        save_legacy_repoint_from(into, &from, &adoption)?;
+    }
     if !is_taken(&from) {
         anyhow::ensure!(
             !adoption.database_may_be_split(),
@@ -424,6 +488,7 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
         return Ok(());
     }
     log::info!("Migrating from old path {:?}", from);
+    adoption.settle_in_flight_move(&from, into)?;
     adoption.legacy_root = from.to_string_lossy().into_owned();
     adoption.save(into)?;
     if !adopt_legacy_database(&from, into, &mut adoption)? {
@@ -733,9 +798,18 @@ fn adopt_legacy_entries(
         let (path, dest) = (entry.path(), into.join(&name));
         let dest_meta = match fs::symlink_metadata(&dest) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let digest = match entry_digest(&path) {
+                    Ok(digest) => digest,
+                    Err(err) => {
+                        log::warn!("{path:?} stays in the old library: unreadable ({err:#})");
+                        all_moved = false;
+                        continue;
+                    }
+                };
                 adoption.in_flight_move = Some(InFlightMove {
                     paths: paths_moving_with(&path, &entry_rel),
                     rel: entry_rel,
+                    digest,
                 });
                 adoption.save(library)?;
                 let moved = fs::rename(&path, &dest);
@@ -767,34 +841,79 @@ fn adopt_legacy_entries(
     Ok(all_moved)
 }
 
-/// How deep in the old library a folder that moves whole has what it holds
-/// listed: down to each skill folder's own contents, so that a folder never
-/// vouches for one made in it after it moved.
-const LISTED_DEPTH: usize = 2;
+/// How many folders deep an entry moving in has what it holds listed, and
+/// read for its digest: far deeper than any skill keeps its files.
+const LISTED_DEPTH: usize = 32;
 
-/// What moves with `path`, at `rel` in the old library, as it is now: a
-/// folder within [`LISTED_DEPTH`] levels, kept with a trailing `/`, and each
-/// thing it holds; anything else, itself.
+/// What moves with `path`, at `rel` in the old library, as it is now: each
+/// folder, kept with a trailing `/`, and each thing it holds, at any depth;
+/// a link, or anything else, itself. A folder never vouches for one made in
+/// it after it moved (sm-2eo.7 R8).
 fn paths_moving_with(path: &Path, rel: &str) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
-    list_moving(path, rel, &mut paths);
+    list_moving(path, rel, 0, &mut paths);
     paths
 }
 
-fn list_moving(path: &Path, rel: &str, paths: &mut BTreeSet<String>) {
-    if rel.split('/').count() > LISTED_DEPTH || !is_plain_dir_at(path) {
+fn list_moving(path: &Path, rel: &str, depth: usize, paths: &mut BTreeSet<String>) {
+    if !is_plain_dir_at(path) {
         paths.insert(rel.to_string());
         return;
     }
     paths.insert(format!("{rel}/"));
-    // What cannot be listed is not vouched for.
+    // What cannot be listed, or lies deeper than that, is not vouched for.
+    if depth >= LISTED_DEPTH {
+        return;
+    }
     let Ok(entries) = fs::read_dir(path) else {
         return;
     };
     for entry in entries.flatten() {
         let child = format!("{rel}/{}", entry.file_name().to_string_lossy());
-        list_moving(&entry.path(), &child, paths);
+        list_moving(&entry.path(), &child, depth + 1, paths);
     }
+}
+
+/// What `path` holds, down to the last byte, as a SHA-256 in hex: its
+/// files' names and contents and its links' targets, never what a link
+/// leads to. The same wherever it is: an entry that moved keeps it.
+pub(crate) fn entry_digest(path: &Path) -> Result<String> {
+    let mut hasher = Sha256::new();
+    digest_entry(path, &mut hasher, 0)?;
+    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn digest_entry(path: &Path, hasher: &mut Sha256, depth: usize) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        hasher.update(b"link\0");
+        hasher.update(fs::read_link(path)?.to_string_lossy().as_bytes());
+        return Ok(());
+    }
+    if !is_plain_dir(&meta) {
+        let bytes = fs::read(path)?;
+        hasher.update(b"file\0");
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        return Ok(());
+    }
+    anyhow::ensure!(
+        depth < LISTED_DEPTH,
+        "{} is nested deeper than {LISTED_DEPTH} folders",
+        path.display()
+    );
+    let mut names = fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
+    hasher.update(b"dir\0");
+    for name in names {
+        hasher.update(name.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        digest_entry(&path.join(&name), hasher, depth + 1)?;
+    }
+    hasher.update(b"end\0");
+    Ok(())
 }
 
 /// Whether `adopted`, as an adoption keeps what moved, vouches that `rel`
@@ -834,70 +953,64 @@ pub(crate) struct LegacyRepoint {
     pub from: PathBuf,
     pub to: PathBuf,
     adopted_paths: BTreeSet<String>,
-    /// See [`LegacyRepointRecord::unlisted_prior_complete_move`].
-    unlisted_prior_complete_move: bool,
-    /// What of such a move was found moved in, this time.
-    found_moved: RefCell<BTreeSet<String>>,
+    /// See [`LegacyRepointRecord::historical_unlisted_reconcile`].
+    moves_unproven: bool,
 }
 
 impl LegacyRepoint {
     /// Whether `rel`, a path under the old library, moved in: what was there
-    /// when it moved. Only that is proof it is what is now at the same path
-    /// here; anything else there may be another's.
+    /// when it moved, or was proven so since. Only that is proof it is what
+    /// is now at the same path here; anything else there may be another's.
     pub(crate) fn moved_in(&self, rel: &Path) -> bool {
-        let rel_name = slash_separated(rel);
-        if !self.unlisted_prior_complete_move {
-            return self.adopted_paths.iter().any(|adopted| vouches_for(adopted, &rel_name));
-        }
-        let moved = !is_taken(&self.from.join(rel)) && is_taken(&self.to.join(rel));
-        if moved {
-            self.found_moved.borrow_mut().insert(rel_name);
-        }
-        moved
+        let rel = slash_separated(rel);
+        self.adopted_paths.iter().any(|adopted| vouches_for(adopted, &rel))
     }
 
-    /// Keep, of a move the version before this one finished, only what this
-    /// time found moved in: a path made here since, or later, at that of one
-    /// still to be rewritten, is never taken for it.
-    pub(crate) fn keep_only_what_was_found(&self) -> Result<()> {
-        if !self.unlisted_prior_complete_move {
+    /// Whether an earlier version's record leaves what of the old library
+    /// moved in to be proven ([`Self::prove_moved`]), and it can be now: the
+    /// old library says what is no longer in it, unless it is away while
+    /// some of it is still to move in.
+    pub(crate) fn has_moves_to_prove(&self) -> bool {
+        self.moves_unproven
+            && (is_plain_dir_at(&self.from) || !is_taken(&self.to.join(LEGACY_ADOPTION_PENDING)))
+    }
+
+    /// Take `rel`, a folder under the old library, as moved in: what is at
+    /// the same path here was proven what was there.
+    pub(crate) fn prove_moved(&mut self, rel: &Path) {
+        self.adopted_paths.insert(format!("{}/", slash_separated(rel)));
+    }
+
+    /// Keep what was proven moved in, and that nothing more is to be: from
+    /// now on only that, and what this version moves in, counts as moved.
+    pub(crate) fn finish_proving(&mut self) -> Result<()> {
+        self.moves_unproven = false;
+        let _lock = lock_legacy_adoption(&self.to)?;
+        let Some(mut record) = LegacyRepointRecord::read(&self.to)? else {
             return Ok(());
-        }
-        let record = LegacyRepointRecord {
-            legacy_root: self.from.to_string_lossy().into_owned(),
-            adopted_paths: self.found_moved.borrow().clone(),
-            unlisted_prior_complete_move: false,
         };
-        write_whole(&self.to.join(LEGACY_REPOINT_FROM), &serde_json::to_vec(&record)?)
+        record.adopted_paths.extend(self.adopted_paths.iter().cloned());
+        record.historical_unlisted_reconcile = false;
+        record.save(&self.to)
     }
 }
 
 /// The old library whose paths still need rewriting to this one, while
 /// [`LEGACY_REPOINT_FROM`] holds it, with what of it moved in so far. Call
 /// [`clear_legacy_repoint_from`] once that is done, so a crash in between
-/// retries at the next start; otherwise
-/// [`LegacyRepoint::keep_only_what_was_found`]. A record the version before
-/// this one kept as a bare path says nothing of what moved in: once its
-/// adoption was finished, all of the old library had.
+/// retries at the next start.
 pub(crate) fn take_legacy_repoint_from() -> Option<LegacyRepoint> {
     let base = base_dir();
-    let kept = fs::read_to_string(base.join(LEGACY_REPOINT_FROM)).ok()?;
-    let adoption_unfinished = is_taken(&base.join(LEGACY_ADOPTION_PENDING));
-    let mut record =
-        serde_json::from_str::<LegacyRepointRecord>(&kept).unwrap_or_else(|_| LegacyRepointRecord {
-            legacy_root: kept.clone(),
-            unlisted_prior_complete_move: !adoption_unfinished,
-            ..LegacyRepointRecord::default()
-        });
+    let record = LegacyRepointRecord::read(&base).ok().flatten()?;
+    let mut adopted_paths = record.adopted_paths;
     if let Ok(Some(adoption)) = LegacyAdoption::read(&base) {
-        record.adopted_paths.extend(adoption.adopted_paths);
+        adopted_paths.extend(adoption.adopted_paths);
     }
     Some(LegacyRepoint {
         from: PathBuf::from(record.legacy_root),
         to: base,
-        adopted_paths: record.adopted_paths,
-        unlisted_prior_complete_move: record.unlisted_prior_complete_move,
-        found_moved: RefCell::default(),
+        adopted_paths,
+        moves_unproven: record.historical_unlisted_reconcile,
     })
 }
 
@@ -905,6 +1018,7 @@ pub(crate) fn take_legacy_repoint_from() -> Option<LegacyRepoint> {
 /// is still to move in: the next start rewrites the paths of that too.
 pub(crate) fn clear_legacy_repoint_from() -> Result<()> {
     let base = base_dir();
+    let _lock = lock_legacy_adoption(&base)?;
     if is_taken(&base.join(LEGACY_ADOPTION_PENDING)) {
         return Ok(());
     }
