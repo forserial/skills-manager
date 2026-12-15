@@ -222,16 +222,19 @@ pub(crate) fn origin_url(skills_dir: &Path) -> Result<Option<String>> {
     let output = git_command()
         .arg("-C")
         .arg(skills_dir)
-        .args(["--git-dir", ".git", "config", "--local", "--includes", "--get"])
-        .arg("remote.origin.url")
+        .args(["--git-dir", ".git", "config"])
+        .args(["--local", "--includes", "--get", "remote.origin.url"])
         .output()
         .context("Failed to run git command")?;
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
     match output.status.code() {
         Some(0) => Ok(Some(text(&output.stdout))),
         Some(1) => Ok(None),
-        _ => Err(anyhow::anyhow!("{}", backup_health::sanitize(&text(&output.stderr))))
-            .context("The backup's Git repository or configuration cannot be read"),
+        _ => Err(anyhow::anyhow!(
+            "{}",
+            backup_health::sanitize(&text(&output.stderr))
+        ))
+        .context("The backup's Git repository or configuration cannot be read"),
     }
 }
 
