@@ -209,3 +209,42 @@ fn a_source_reached_again_through_libgit2_shows_the_credential_that_answered() {
     assert_eq!(remote["credential_source"], "stored_token", "{remote}");
     assert_eq!(remote["consecutive_failures"], 0, "{remote}");
 }
+
+/// A skill installed while a writer at the cap waits for the record keeps
+/// its source's last contact: which sources are installed is read once the
+/// writer holds the record, not before.
+#[test]
+fn a_source_installed_while_a_writer_waits_keeps_its_last_contact() {
+    use fs2::FileExt;
+
+    let lib = library();
+    let store = &lib.store;
+    let base = central_repo::base_dir();
+    let oldest = "https://git.test/oldest/skills.git";
+    remote_contacts::note_source_success(oldest, None);
+    for n in 0..255 {
+        remote_contacts::note_source_success(&format!("https://git.test/other/{n}.git"), None);
+    }
+    assert_eq!(remote_contacts::successful_contacts(&base).len(), 256);
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(base.join("fork-remote-contacts.lock"))
+        .unwrap();
+    held.lock_exclusive().unwrap();
+
+    let writer = std::thread::spawn(|| {
+        remote_contacts::note_source_success("https://git.test/other/last.git", None);
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    add(store, git_skill("oldest", oldest));
+    FileExt::unlock(&held).unwrap();
+    writer.join().unwrap();
+
+    assert!(
+        remote_contacts::last_success(&base, ContactScope::Source, oldest).is_some(),
+        "the installed source's contact made way"
+    );
+    assert_eq!(remote_contacts::successful_contacts(&base).len(), 256);
+}

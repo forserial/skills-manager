@@ -164,9 +164,6 @@ fn record_success(
     at: DateTime<Utc>,
 ) {
     let repository = repository_for_url(url);
-    // Read off both locks, and only when the record is full: the library
-    // may be slow to answer, and every writer waits on the locks.
-    let installed = (load(base).remotes.len() >= MAX_REMOTES).then(|| installed_sources(base));
     let changed = change(base, |file| {
         let kept = file
             .remotes
@@ -188,7 +185,11 @@ fn record_success(
                 credential_source,
             },
         );
-        make_room(&mut file.remotes, installed.as_ref());
+        // Only past the cap, under both locks: a skill installed while this
+        // writer waited for them keeps its source's contact.
+        if file.remotes.len() > MAX_REMOTES {
+            make_room(&mut file.remotes, installed_sources(base).ok().as_ref());
+        }
         true
     });
     if let Err(err) = changed {
@@ -206,15 +207,9 @@ fn ended(contact: &SuccessfulContact) -> Option<DateTime<Utc>> {
 /// skill comes from, by `installed`, go. Without a reading of the library's
 /// skills nothing goes: the record stays over the cap until a later contact
 /// can tell which sources are installed.
-fn make_room(
-    remotes: &mut Vec<SuccessfulContact>,
-    installed: Option<&anyhow::Result<HashSet<String>>>,
-) {
+fn make_room(remotes: &mut Vec<SuccessfulContact>, installed: Option<&HashSet<String>>) {
     let excess = remotes.len().saturating_sub(MAX_REMOTES);
-    if excess == 0 {
-        return;
-    }
-    let Some(Ok(installed)) = installed else {
+    let Some(installed) = installed.filter(|_| excess > 0) else {
         return;
     };
     let mut removable: Vec<(Option<DateTime<Utc>>, String)> = remotes
@@ -251,7 +246,8 @@ fn installed_sources(base: &Path) -> anyhow::Result<HashSet<String>> {
 static CONTACTS_LOCK: Mutex<()> = Mutex::new(());
 
 /// Load the record in `base`, let `apply` change it, and save it if `apply`
-/// says it changed. Nothing slow may run in `apply`: both locks are held.
+/// says it changed. Both locks are held meanwhile, so `apply` reads nothing
+/// slower than the library's skills, and those only past the cap.
 fn change(base: &Path, apply: impl FnOnce(&mut ContactsFile) -> bool) -> anyhow::Result<()> {
     let _guard = CONTACTS_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let _file_lock = ContactsFileLock::acquire(base)?;
