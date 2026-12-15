@@ -179,7 +179,8 @@ const LISTING_RECEIPT_VERSION: u32 = 2;
 /// [`RECEIPT_VERSION`] may be an earlier version's of a listing record, which
 /// kept, of a list that missed a digest, only that it was not whole
 /// ([`LegacyRepointRecord::historical_unlisted_reconcile`]): what it listed
-/// is gone, and no path of it is proven moved in by its name (sm-2eo.7 R12).
+/// is gone, and no path of it is proven moved in by its name (sm-2eo.7 R12),
+/// even when nothing of the list is left (R13).
 const REPOINT_RECEIPT_VERSION: u32 = 4;
 
 /// How far taking in the old library got, as [`LEGACY_ADOPTION_PENDING`]
@@ -243,6 +244,11 @@ struct LegacyAdoption {
     /// The entry that was moving when the record was last kept, kept before
     /// it moved: in, if it is here and no longer in the old library.
     in_flight_move: Option<InFlightMove>,
+    /// A folder that was moving whose place here was taken before it moved,
+    /// as it was then: it moves in entry by entry, each only while it holds
+    /// what it held then, and stays kept until none of it is left in the old
+    /// library (sm-2eo.7 R13).
+    in_flight_merge: Option<InFlightMove>,
     /// The record was the empty one an earlier version wrote before its
     /// first move: the move began, and how far it got is unknown. Kept until
     /// the database and its key are all in.
@@ -286,6 +292,26 @@ impl InFlightMove {
             return Ok(true);
         }
         Ok(self.streamed && streamed_digest(path)? == self.digest)
+    }
+
+    /// Whether what is left of the folder at `path`, being merged into the
+    /// library ([`LegacyAdoption::in_flight_merge`]), holds what it held:
+    /// each entry still in it as it was, and nothing made in it since.
+    fn holds_what_is_left(&self, path: &Path) -> Result<bool> {
+        if !is_plain_dir_at(path) {
+            return Ok(false);
+        }
+        let unreadable = || format!("Cannot list {}", path.display());
+        for entry in fs::read_dir(path).with_context(unreadable)? {
+            let entry = entry.with_context(unreadable)?;
+            let rel = format!("{}/{}", self.rel, entry.file_name().to_string_lossy());
+            let digest = entry_digest(&entry.path())
+                .with_context(|| format!("Cannot read {}", entry.path().display()))?;
+            if self.digests.get(&rel) != Some(&digest) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -493,19 +519,13 @@ impl LegacyAdoption {
     /// before it moves, and kept as moving until it has (sm-2eo.7 R12). Says
     /// whether the rest of the old library may move; else it stays kept as
     /// moving, and nothing more of the old library moves in meanwhile. With
-    /// its place here taken since, it no longer moves as one: as any entry
-    /// then, it moves into a folder here entry by entry, each kept as
-    /// moving, or stays.
+    /// its place here taken since, it no longer moves as one
+    /// ([`Self::merge_in_flight_move`]).
     fn resume_in_flight_move(&mut self, from: &Path, into: &Path) -> Result<bool> {
         let Some(in_flight) = &self.in_flight_move else {
             return Ok(true);
         };
         let (source, dest) = (from.join(&in_flight.rel), into.join(&in_flight.rel));
-        if is_taken(&dest) {
-            self.in_flight_move = None;
-            self.save(into)?;
-            return Ok(true);
-        }
         let survey = survey_entry(&source, &in_flight.rel).with_context(|| {
             format!("Cannot read {} to tell whether it is still to move", source.display())
         })?;
@@ -517,6 +537,9 @@ impl LegacyAdoption {
             ));
             return Ok(false);
         }
+        if is_taken(&dest) {
+            return self.merge_in_flight_move(from, into, survey);
+        }
         if let Err(err) = fs::rename(&source, &dest) {
             log::warn!("Could not move {source:?} out of the old library: {err}");
             return Ok(false);
@@ -525,6 +548,87 @@ impl LegacyAdoption {
         self.take_in(InFlightMove { paths: survey.paths, digests: survey.digests, ..in_flight });
         self.save(into)?;
         Ok(true)
+    }
+
+    /// The entry kept as moving from `from`, still holding what it held
+    /// (`survey`), whose place in `into` was taken before it moved. A folder
+    /// of the old library's root, whose place is a folder too, moves in
+    /// entry by entry ([`adopt_legacy_entries`]), kept as it is now in
+    /// [`Self::in_flight_merge`] until none of it is left: a start that stops
+    /// first never takes another put there for it (sm-2eo.7 R13). One in such
+    /// a folder is kept by that folder's record, and stays. Anything else
+    /// stays kept as moving, and nothing more of the old library moves in
+    /// until one of them is moved aside. Says whether the rest may move.
+    fn merge_in_flight_move(&mut self, from: &Path, into: &Path, survey: Survey) -> Result<bool> {
+        let in_flight = self.in_flight_move.take().unwrap_or_default();
+        let (source, dest) = (from.join(&in_flight.rel), into.join(&in_flight.rel));
+        let merging = self.in_flight_merge.as_ref();
+        let kept_by_its_folder =
+            merging.is_some_and(|merge| in_flight.rel.starts_with(&format!("{}/", merge.rel)));
+        let mergeable =
+            !in_flight.rel.contains('/') && is_plain_dir_at(&source) && is_plain_dir_at(&dest);
+        if !kept_by_its_folder && !mergeable {
+            self.in_flight_move = Some(in_flight);
+            record_startup_error(format!(
+                "central repo: {} was moving into the library, where {} is already, and nothing \
+                 more of the old library moves in while both are there; move one of them aside \
+                 and start again",
+                source.display(),
+                dest.display()
+            ));
+            return Ok(false);
+        }
+        if !kept_by_its_folder {
+            self.in_flight_merge = Some(InFlightMove {
+                paths: survey.paths,
+                digests: survey.digests,
+                digest: survey.digest,
+                streamed: false,
+                ..in_flight
+            });
+        }
+        self.save(into)?;
+        Ok(true)
+    }
+
+    /// Settle the folder that was merging into the library from `from` when
+    /// the record was last kept in `into` ([`Self::in_flight_merge`]): done
+    /// once none of it is left in the old library. Says whether its merge may
+    /// go on: only while what is left of it holds what it held. Anything else
+    /// there may be another's, and nothing more of the old library moves in
+    /// while it is (sm-2eo.7 R13).
+    fn settle_in_flight_merge(&mut self, from: &Path, into: &Path) -> Result<bool> {
+        let Some(merge) = &self.in_flight_merge else {
+            return Ok(true);
+        };
+        let source = from.join(&merge.rel);
+        if !is_taken(&source) {
+            self.in_flight_merge = None;
+            self.save(into)?;
+            return Ok(true);
+        }
+        if merge.holds_what_is_left(&source)? {
+            return Ok(true);
+        }
+        record_startup_error(format!(
+            "central repo: {} is not what was moving into the library entry by entry when a \
+             start stopped, and nothing more of the old library moves in while it is there; put \
+             back what was there, or move it out of the old library, and start again",
+            source.display()
+        ));
+        Ok(false)
+    }
+
+    /// Settle the folder `source`, at `rel` in the old library, once merged
+    /// into the library entry by entry: when it was [`Self::in_flight_merge`]
+    /// and none of it is left, it is removed, and no longer kept as moving.
+    fn finish_merge(&mut self, source: &Path, rel: &str, library: &Path) -> Result<()> {
+        let is_merging = self.in_flight_merge.as_ref().is_some_and(|merge| merge.rel == rel);
+        if !is_merging || fs::remove_dir(source).is_err() {
+            return Ok(());
+        }
+        self.in_flight_merge = None;
+        self.save(library)
     }
 
     /// Settle the file of the database that was moving from `from` when the
@@ -607,14 +711,21 @@ impl LegacyAdoption {
     /// Begin the database's handoff again, from the old library `from`, once
     /// the whole database is back there and none of it is in `into`: as a
     /// refusal of a file kept nothing of tells the owner to put it
-    /// (sm-2eo.7 R12). Each of its files must be there again, and hold what
-    /// it held when the handoff began wherever that was kept: else an error,
-    /// and the record stays as it is. The plan made next binds each file to
-    /// what it holds.
+    /// (sm-2eo.7 R12). Only a handoff some file of which moved can have been
+    /// put back: one that stopped before any moved is still the plan it was,
+    /// and goes on as it is (R13). Each of its files must be there again, and
+    /// hold what it held when the handoff began wherever that was kept: else
+    /// an error, and the record stays as it is. The next plan keeps what each
+    /// was proven to hold, binds the rest to what they hold, and replaces
+    /// this one in a single save: a start that stops between the two never
+    /// leaves a record that forgot them (R13).
     fn begin_again_if_reunited(&mut self, from: &Path, into: &Path) -> Result<()> {
         let Some(expected) = &self.expected_db_files else {
             return Ok(());
         };
+        if self.moved_db_files.is_empty() {
+            return Ok(());
+        }
         let family = handoff_files();
         let none_here = !family.iter().any(|name| is_taken(&into.join(name)));
         if self.database_is_in() || !none_here || !is_taken(&from.join(DB_FILE_NAME)) {
@@ -633,6 +744,7 @@ impl LegacyAdoption {
         }
         let in_flight = self.in_flight_db_file.iter().filter(|file| !file.digest.is_empty());
         let in_flight = in_flight.map(|file| (&file.name, &file.digest));
+        let mut proven = BTreeMap::new();
         for (name, held) in self.expected_db_digests.iter().chain(in_flight) {
             let source = from.join(name);
             if !is_taken(&source) {
@@ -646,15 +758,16 @@ impl LegacyAdoption {
                  move began; put that one back and try again",
                 source.display()
             );
+            proven.insert(name.clone(), digest);
         }
         self.db_handoff_started = false;
         self.expected_db_files = None;
         self.moved_db_files.clear();
-        self.expected_db_digests.clear();
+        self.expected_db_digests = proven;
         self.unbound_db_files.clear();
         self.in_flight_db_file = None;
         self.sidecars_bind_at_first_sight = false;
-        self.save(into)
+        plan_database_handoff(from, into, self).map(|_| ())
     }
 }
 
@@ -732,11 +845,11 @@ impl LegacyRepointRecord {
         };
         let record = match serde_json::from_str::<Self>(&kept) {
             Ok(record) if record.receipt_version >= REPOINT_RECEIPT_VERSION => record,
-            // Only a record that took nothing for moved in may have kept
-            // the old library's path alone (sm-2eo.7 R12).
+            // Whether it kept the old library's path alone, or a list none of
+            // which kept a digest, cannot be told: either left the list empty
+            // (sm-2eo.7 R12, R13). What it names is proven by what it held.
             Ok(record) if record.receipt_version >= RECEIPT_VERSION => Self {
-                historical_unlisted_reconcile: record.historical_unlisted_reconcile
-                    && record.adopted_paths.is_empty(),
+                historical_unlisted_reconcile: false,
                 ..record
             },
             Ok(record) => {
@@ -893,6 +1006,7 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
     }
     log::info!("Migrating from old path {:?}", from);
     let still_to_move = adoption.settle_in_flight_move(&from, into)?;
+    let merge_goes_on = adoption.settle_in_flight_merge(&from, into)?;
     adoption.legacy_root = from.to_string_lossy().into_owned();
     adoption.save(into)?;
     if !adopt_legacy_database(&from, into, &mut adoption)? {
@@ -901,12 +1015,12 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
     save_legacy_repoint_from(into, &from, &adoption)?;
     // An entry still kept as moving moves first, or, holding what it did
     // not, keeps anything else from moving, so the record never stops
-    // keeping it (sm-2eo.7 R10, R12).
+    // keeping it (sm-2eo.7 R10, R12); so does a folder merging in (R13).
     let in_flight_moved = match adoption.in_flight_move.is_some() {
         true => still_to_move && adoption.resume_in_flight_move(&from, into)?,
         false => true,
     };
-    let all_moved = match in_flight_moved {
+    let all_moved = match in_flight_moved && merge_goes_on {
         true => adopt_legacy_entries(&from, into, "", into, &mut adoption)?,
         false => false,
     };
@@ -1101,7 +1215,11 @@ fn holds_only_a_key(from: &Path, into: &Path) -> bool {
 /// did not move. A folder holding none of them may be another in its place,
 /// the key copied into it, while the old library and its WAL are elsewhere:
 /// whatever else it holds, however rightly the key opens the database
-/// (sm-2eo.7 R11, R12).
+/// (sm-2eo.7 R11, R12). A skill folder is one only as a folder of its own
+/// holding its skill file: a file in its place, or a path that cannot be
+/// inspected, is none (R13). The database's own header cannot tell whether
+/// a WAL with later changes was left behind: SQLite keeps it the same while
+/// a WAL is in use and after its last connection closed cleanly.
 fn ensure_no_wal_is_elsewhere(from: &Path, into: &Path) -> Result<()> {
     let [database, wal, _] = database_files();
     if is_taken(&into.join(&wal)) {
@@ -1111,10 +1229,7 @@ fn ensure_no_wal_is_elsewhere(from: &Path, into: &Path) -> Result<()> {
     let folders = skill_folders_recorded(&db_path).with_context(|| {
         format!("Cannot read which skills {} records in the old library", db_path.display())
     })?;
-    let still_there = folders.iter().any(|folder| {
-        let rel = relative_below(folder, from).filter(|rel| !rel.as_os_str().is_empty());
-        rel.is_some_and(|rel| is_taken(&from.join(rel)))
-    });
+    let still_there = holds_a_skill_folder(from, &folders)?;
     anyhow::ensure!(
         still_there,
         "The old library {} holds its database's key and none of the skills its database records \
@@ -1131,6 +1246,39 @@ fn ensure_no_wal_is_elsewhere(from: &Path, into: &Path) -> Result<()> {
         into.join(LEGACY_ADOPTION_PENDING).display()
     );
     Ok(())
+}
+
+/// Whether `from` still holds one of `folders` below it as a skill folder.
+fn holds_a_skill_folder(from: &Path, folders: &[PathBuf]) -> Result<bool> {
+    for folder in folders {
+        let rel = relative_below(folder, from).filter(|rel| !rel.as_os_str().is_empty());
+        if let Some(rel) = rel {
+            if is_skill_folder(&from.join(rel))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `path` is a skill folder: a folder itself, not a link or anything
+/// standing in for one, holding a skill file. An error when either cannot be
+/// inspected: what cannot be told is never taken for one.
+fn is_skill_folder(path: &Path) -> Result<bool> {
+    let inspect = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("Cannot inspect {}", path.display())),
+    };
+    if !inspect(path)?.is_some_and(|meta| is_plain_dir(&meta)) {
+        return Ok(false);
+    }
+    for marker in crate::core::merge::snapshot::SKILL_DIR_MARKERS {
+        if inspect(&path.join(marker))?.is_some_and(|meta| meta.is_file()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The folders of the skills the database at `db_path` records, read as it
@@ -1398,7 +1546,9 @@ pub(crate) fn is_plain_dir(meta: &fs::Metadata) -> bool {
 /// [`adopt_legacy_database`]'s. Anything else already there keeps both and
 /// leaves the adoption unfinished. What moves with each entry is kept in
 /// `adoption`, saved in `library` before it moves (as on its way) and once
-/// it has.
+/// it has. An entry of the folder merging in ([`LegacyAdoption::in_flight_merge`])
+/// moves only while it holds what it held when the merge began; anything
+/// else there stays (sm-2eo.7 R13).
 fn adopt_legacy_entries(
     from: &Path,
     into: &Path,
@@ -1438,6 +1588,17 @@ fn adopt_legacy_entries(
                         continue;
                     }
                 };
+                let merging = adoption.in_flight_merge.as_ref().filter(|merge| merge.rel == rel);
+                let held_when_moving = merging.map(|merge| merge.digests.get(&entry_rel));
+                if held_when_moving.is_some_and(|digest| digest != Some(&survey.digest)) {
+                    record_startup_error(format!(
+                        "central repo: {} stays in the old library: it is not what it held when \
+                         its folder began to move into the library",
+                        path.display()
+                    ));
+                    all_moved = false;
+                    continue;
+                }
                 adoption.in_flight_move = Some(InFlightMove {
                     rel: entry_rel,
                     paths: survey.paths,
@@ -1470,6 +1631,7 @@ fn adopt_legacy_entries(
             if adoption.in_flight_move.is_some() {
                 return Ok(false);
             }
+            adoption.finish_merge(&path, &entry_rel, library)?;
         } else {
             log::warn!("{path:?} stays in the old library: {dest:?} is already there");
             all_moved = false;
@@ -3754,5 +3916,60 @@ mod tests {
         adopt_legacy_library(&old, &library).unwrap();
         assert!(source.join("notes.txt").is_file(),
             "a second interruption allowed the replacement to inherit the first move");
+    }
+
+    #[test]
+    fn review13_replan_keeps_verified_family_across_second_stop() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        let db = old.join(DB_FILE_NAME);
+        fs::write(&db, b"original checkpoint bytes").unwrap();
+        let mut receipt = LegacyAdoption::begun();
+        assert!(plan_database_handoff(&old, &library, &mut receipt).unwrap());
+        assert!(receipt.expected_db_digests.contains_key(DB_FILE_NAME));
+
+        // Simulate a stop after the retry accepts the family at the source.
+        receipt.begin_again_if_reunited(&old, &library).unwrap();
+        drop(receipt);
+        fs::rename(&db, scratch.path().join("saved-checkpoint")).unwrap();
+        fs::write(&db, b"replacement checkpoint bytes").unwrap();
+        let mut retry = LegacyAdoption::read(&library).unwrap().unwrap();
+        let result = adopt_legacy_database(&old, &library, &mut retry);
+        assert!(result.is_err() && !library.join(DB_FILE_NAME).exists(),
+            "an independently verified checkpoint was replaced: {result:?}");
+    }
+
+    #[test]
+    fn review13_collision_during_verified_rename_keeps_source_identity() {
+        let scratch = Scratch::new();
+        let old = scratch.path().join("old");
+        let library = scratch.path().join("library");
+        let original = old.join("drafts");
+        fs::create_dir_all(&original).unwrap();
+        fs::create_dir_all(library.join("drafts")).unwrap();
+        fs::write(original.join("notes.txt"), b"original").unwrap();
+        let survey = survey_entry(&original, "drafts").unwrap();
+        let mut receipt = LegacyAdoption::begun();
+        receipt.db_handoff_complete = true;
+        receipt.key_handoff_complete = true;
+        receipt.in_flight_move = Some(InFlightMove {
+            rel: "drafts".into(), paths: survey.paths, digests: survey.digests,
+            digest: survey.digest, streamed: false,
+        });
+        receipt.save(&library).unwrap();
+        assert!(receipt.settle_in_flight_move(&old, &library).unwrap());
+        receipt.resume_in_flight_move(&old, &library).unwrap();
+        drop(receipt);
+
+        // Stop before the generic merge has recorded an intent for a child.
+        fs::rename(&original, scratch.path().join("saved-drafts")).unwrap();
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("notes.txt"), b"replacement").unwrap();
+        adopt_legacy_library(&old, &library).unwrap();
+        assert!(original.join("notes.txt").exists(),
+            "restart moved the replacement into the existing destination");
     }
 }
