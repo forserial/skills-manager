@@ -194,9 +194,17 @@ struct LegacyAdoption {
     /// Those of them that are in.
     moved_db_files: BTreeSet<String>,
     /// What each of them held before it moved ([`entry_digest`]), by name,
-    /// kept before it moves: until the database opens, each is moved, or
-    /// taken for in, only while it still holds that (sm-2eo.7 R10).
+    /// kept with the plan, before the first of them moves: until the
+    /// database opens, each is moved, or taken for in, only while it still
+    /// holds that (sm-2eo.7 R10, R11).
     expected_db_digests: BTreeMap<String, String>,
+    /// Of those, the ones an earlier version's record says were moving or
+    /// moved without keeping what they held. Each is bound to what it holds
+    /// the first time a start finds it in the old library
+    /// ([`Self::bind_unbound_db_files`]). One already here cannot be told
+    /// from another database's: the database file and key are taken as
+    /// they are, and a WAL or SHM is never opened (sm-2eo.7 R11).
+    unbound_db_files: BTreeSet<String>,
     /// The one that was moving when the record was last kept: in, if it is
     /// no longer in the old library and what is here holds what it held.
     in_flight_db_file: Option<InFlightDbFile>,
@@ -215,11 +223,16 @@ struct LegacyAdoption {
     /// first move: the move began, and how far it got is unknown. Kept until
     /// the database and its key are all in.
     begun_unrecorded: bool,
-    /// The record was an earlier version's: what it says moved in vouches
-    /// for itself alone, and what else of the old library is here is to be
-    /// proven its own ([`LegacyRepointRecord::historical_unlisted_reconcile`]).
+    /// The record was an earlier version's that did not list what moved:
+    /// what it says moved in vouches for itself alone, and what else of the
+    /// old library is here is to be proven its own
+    /// ([`LegacyRepointRecord::historical_unlisted_reconcile`]).
     #[serde(skip)]
     older_receipt: bool,
+    /// What an earlier version's list of what moved names without a digest
+    /// of it ([`LegacyRepointRecord::historical_undigested_paths`]).
+    #[serde(skip)]
+    undigested_paths: BTreeSet<String>,
 }
 
 /// An entry of the old library on its way in: where it is in the old
@@ -325,13 +338,16 @@ impl LegacyAdoption {
     /// the database did not begin to move may be the empty record an
     /// earlier version wrote before its first move, rewritten without
     /// saying so: how far the move got is unknown. What it says moved in
-    /// may hold what was made in it since ([`only_themselves`]).
+    /// may hold what was made in it since ([`only_themselves`]). The
+    /// database's files it names kept nothing of what they held
+    /// ([`Self::unbound_db_files`]).
     fn as_this_version_keeps_it(mut self) -> Self {
         if self.receipt_version >= RECEIPT_VERSION {
             return self;
         }
         let mut paths = std::mem::take(&mut self.adopted_paths);
-        if self.receipt_version < LISTING_RECEIPT_VERSION {
+        let listed = self.receipt_version >= LISTING_RECEIPT_VERSION;
+        if !listed {
             if !self.db_handoff_started && !self.db_handoff_complete {
                 self.begun_unrecorded = true;
             }
@@ -340,7 +356,15 @@ impl LegacyAdoption {
         }
         let (digested, undigested) = only_digested(paths, &self.adopted_digests);
         self.adopted_paths = digested;
-        self.older_receipt |= undigested;
+        if listed {
+            self.undigested_paths = undigested;
+        }
+        let named = self.expected_db_files.iter().flatten().chain(&self.moved_db_files);
+        let unbound: BTreeSet<String> = named
+            .filter(|name| !self.expected_db_digests.contains_key(*name))
+            .cloned()
+            .collect();
+        self.unbound_db_files.extend(unbound);
         if let Some(moving) = &mut self.in_flight_move {
             moving.streamed = true;
         }
@@ -478,6 +502,34 @@ impl LegacyAdoption {
         self.in_flight_db_file = None;
         Ok(())
     }
+
+    /// Bind each of [`Self::unbound_db_files`] that this start finds in the
+    /// old library `from` to what it holds now, and keep that in `into`
+    /// before any of them moves. One the record says moved, and that is
+    /// back in the old library and not here, was put back to move in again
+    /// as this version moves it: the owner's word that it is the old
+    /// library's (sm-2eo.7 R11).
+    fn bind_unbound_db_files(&mut self, from: &Path, into: &Path) -> Result<()> {
+        let unbound: Vec<String> = self.unbound_db_files.iter().cloned().collect();
+        let mut bound_any = false;
+        for name in unbound {
+            let (source, dest) = (from.join(&name), into.join(&name));
+            let here = self.moved_db_files.contains(&name) && is_taken(&dest);
+            if here || self.expected_db_digests.contains_key(&name) || !is_taken(&source) {
+                continue;
+            }
+            let digest = entry_digest(&source)
+                .with_context(|| format!("Cannot read the old library's {}", source.display()))?;
+            self.moved_db_files.remove(&name);
+            self.expected_db_digests.insert(name.clone(), digest);
+            self.unbound_db_files.remove(&name);
+            bound_any = true;
+        }
+        match bound_any {
+            true => self.save(into),
+            false => Ok(()),
+        }
+    }
 }
 
 /// Replace `path` with `bytes` whole, through a file beside it written to
@@ -514,6 +566,11 @@ struct LegacyRepointRecord {
     /// old library is here is taken for moved in only once proven its own,
     /// at the next start that can ([`LegacyRepoint::has_moves_to_prove`]).
     historical_unlisted_reconcile: bool,
+    /// What an earlier version's list of what moved in names without a
+    /// digest of what it held: not taken for moved in, and proven its own
+    /// by its name too, at the next start that can. Nothing else of the old
+    /// library is, the list being whole (sm-2eo.7 R11).
+    historical_undigested_paths: BTreeSet<String>,
     /// The skills of the old library whose sync record is still to be
     /// written, kept before any of them leaves it: until each has one, or
     /// needs none, the old library is not all in (sm-2eo.7 R8).
@@ -540,11 +597,14 @@ impl LegacyRepointRecord {
                     false => only_themselves(record.adopted_paths),
                 };
                 let (adopted_paths, undigested) = only_digested(paths, &record.adopted_digests);
+                let mut historical_undigested_paths = record.historical_undigested_paths;
+                if listed {
+                    historical_undigested_paths.extend(undigested);
+                }
                 Self {
                     adopted_paths,
-                    historical_unlisted_reconcile: record.historical_unlisted_reconcile
-                        || !listed
-                        || undigested,
+                    historical_unlisted_reconcile: record.historical_unlisted_reconcile || !listed,
+                    historical_undigested_paths,
                     ..record
                 }
             }
@@ -573,21 +633,16 @@ fn only_themselves(paths: BTreeSet<String>) -> BTreeSet<String> {
 }
 
 /// Of `paths`, as a record from before this version keeps what moved in,
-/// those it kept a digest of, and whether it kept none of some: only what
-/// holds what moved is taken for it (sm-2eo.7 R10). The rest is proven its
-/// own as what an earlier version left unlisted is
-/// ([`LegacyRepointRecord::historical_unlisted_reconcile`]).
+/// those it kept a digest of, and those it did not: only what holds what
+/// moved is taken for it (sm-2eo.7 R10). The rest is proven its own, each
+/// by itself ([`LegacyRepointRecord::historical_undigested_paths`]).
 fn only_digested(
     paths: BTreeSet<String>,
     digests: &BTreeMap<String, String>,
-) -> (BTreeSet<String>, bool) {
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let key = |path: &str| comparable_name(path.trim_end_matches('/'));
     let digested: BTreeSet<String> = digests.keys().map(|rel| key(rel)).collect();
-    let listed = paths.len();
-    let kept: BTreeSet<String> =
-        paths.into_iter().filter(|path| digested.contains(&key(path))).collect();
-    let undigested = kept.len() < listed;
-    (kept, undigested)
+    paths.into_iter().partition(|path| digested.contains(&key(path)))
 }
 
 /// Keep the old library's path, and what of it moved in, for the repoint,
@@ -598,6 +653,7 @@ fn save_legacy_repoint_from(base: &Path, from: &Path, adoption: &LegacyAdoption)
     record.adopted_paths.extend(adoption.adopted_paths.iter().cloned());
     record.adopted_digests.extend(adoption.adopted_digests.clone());
     record.historical_unlisted_reconcile |= adoption.older_receipt;
+    record.historical_undigested_paths.extend(adoption.undigested_paths.iter().cloned());
     record.save(base)
 }
 
@@ -659,7 +715,7 @@ fn adopt_legacy_library(default_from: &Path, into: &Path) -> Result<()> {
         None => LegacyAdoption::begun(),
     };
     let from = adoption.source(default_from);
-    if adoption.older_receipt {
+    if adoption.older_receipt || !adoption.undigested_paths.is_empty() {
         // Before this version's record replaces it.
         save_legacy_repoint_from(into, &from, &adoption)?;
     }
@@ -803,6 +859,21 @@ fn plan_database_handoff(from: &Path, into: &Path, adoption: &mut LegacyAdoption
     }
     let expected: BTreeSet<String> = moving.union(&arrived).cloned().collect();
     ensure_only_the_handoffs_files_are_here(into, &expected, &arrived)?;
+    // What each file to move holds, kept with the plan before the first of
+    // them moves: another file put in one's place is never taken for it
+    // (sm-2eo.7 R11). What arrived kept nothing of it.
+    let mut digests = BTreeMap::new();
+    for name in &moving {
+        let source = from.join(name);
+        let digest = entry_digest(&source)
+            .with_context(|| format!("Cannot read the old library's {}", source.display()))?;
+        digests.insert(name.clone(), digest);
+    }
+    for (name, digest) in digests {
+        adoption.expected_db_digests.entry(name).or_insert(digest);
+    }
+    let unbound = arrived.iter().filter(|name| !adoption.expected_db_digests.contains_key(*name));
+    adoption.unbound_db_files.extend(unbound.cloned());
     adoption.expected_db_files = Some(expected);
     adoption.moved_db_files = arrived;
     adoption.db_handoff_started = true;
@@ -851,23 +922,53 @@ fn ensure_still_the_old_library(from: &Path, into: &Path, adoption: &LegacyAdopt
     );
     if adoption.begun_unrecorded && holds_only_a_key(from, into) {
         ensure_key_opens_the_database(from, into)?;
+        ensure_no_wal_is_elsewhere(from, into)?;
     }
     Ok(())
 }
 
 /// Whether, of the database's files and key, `from` holds the key alone
-/// and `into` the database file alone: what any library holds, the old one
-/// or another, after its database moved; so the key is not the old
-/// library's for being there (sm-2eo.7 R10).
+/// and `into` the database file, whatever else of it: what any library
+/// holds, the old one or another, after its database moved; so the key is
+/// not the old library's for being there (sm-2eo.7 R10, R11).
 fn holds_only_a_key(from: &Path, into: &Path) -> bool {
     let [database, wal, shm] = database_files();
     let in_from = |name: &str| is_taken(&from.join(name));
-    let in_into = |name: &str| is_taken(&into.join(name));
     in_from(SECRET_KEY_FILE_NAME)
         && ![&database, &wal, &shm].into_iter().any(|name| in_from(name))
-        && in_into(&database)
-        && !in_into(&wal)
-        && !in_into(&shm)
+        && is_taken(&into.join(&database))
+}
+
+/// An error when the database in `into` has no WAL beside it, and `from`,
+/// holding its key alone of it, holds nothing else of the old library
+/// either. An earlier version moved the database before the rest of the
+/// old library: a WAL with its latest changes that was in the old library
+/// when it stopped would be beside the rest. With none of the rest there,
+/// whether one is elsewhere cannot be told, however rightly the key opens
+/// the database (sm-2eo.7 R11).
+fn ensure_no_wal_is_elsewhere(from: &Path, into: &Path) -> Result<()> {
+    let [database, wal, _] = database_files();
+    if is_taken(&into.join(&wal)) {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(from)
+        .with_context(|| format!("Cannot read the old library {}", from.display()))?;
+    let holds_more =
+        entries.any(|entry| entry.map_or(true, |entry| entry.file_name() != SECRET_KEY_FILE_NAME));
+    anyhow::ensure!(
+        holds_more,
+        "The old library {} holds its key and nothing else, and {} is in the library without a \
+         WAL: whether the WAL with its latest changes is elsewhere cannot be told. Put the old \
+         library back and try again; or, if {} is the whole of the old database, move {} into \
+         {}, remove {}, and try again",
+        from.display(),
+        into.join(&database).display(),
+        into.join(&database).display(),
+        from.join(SECRET_KEY_FILE_NAME).display(),
+        into.display(),
+        into.join(LEGACY_ADOPTION_PENDING).display()
+    );
+    Ok(())
 }
 
 /// An error unless the key in `from` opens one of the encrypted settings of
@@ -974,6 +1075,7 @@ fn ensure_only_the_handoffs_files_are_here(
 /// holds what it held when it was first to move (sm-2eo.7 R10).
 fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> Result<()> {
     adoption.settle_in_flight_db_file(from, into)?;
+    adoption.bind_unbound_db_files(from, into)?;
     let expected = adoption.expected_db_files.clone().unwrap_or_default();
     ensure_only_the_handoffs_files_are_here(into, &expected, &adoption.moved_db_files)?;
     for name in handoff_files().iter().filter(|name| expected.contains(*name)) {
@@ -997,15 +1099,20 @@ fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> 
         ensure_room_for(from, into, name)?;
         let digest = entry_digest(&source)
             .with_context(|| format!("Cannot read the old library's {}", source.display()))?;
-        if let Some(held) = adoption.expected_db_digests.get(name) {
-            anyhow::ensure!(
-                *held == digest,
-                "The old library's {} is not the file that was moving into the library when a \
-                 start stopped; put that one back and try again",
+        let held = adoption.expected_db_digests.get(name).with_context(|| {
+            format!(
+                "The record of the old database's move into the library kept nothing of what \
+                 {} held, and whether it is the old library's cannot be told; the library is \
+                 not opened with it",
                 source.display()
-            );
-        }
-        adoption.expected_db_digests.insert(name.clone(), digest.clone());
+            )
+        })?;
+        anyhow::ensure!(
+            *held == digest,
+            "The old library's {} is not the file that was to move into the library when the \
+             move began; put that one back and try again",
+            source.display()
+        );
         adoption.in_flight_db_file = Some(InFlightDbFile {
             name: name.clone(),
             digest,
@@ -1035,15 +1142,31 @@ fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> 
     adoption.begun_unrecorded = false;
     // The database opens next, and its files change as it does.
     adoption.expected_db_digests.clear();
+    adoption.unbound_db_files.clear();
     adoption.save(into)
 }
 
 /// An error unless the database's `name`, moved in and at `dest`, still
-/// holds what it held before it moved, where the record kept that: another
-/// database's file in its place is never opened as the old one's
-/// (sm-2eo.7 R10).
+/// holds what it held before it moved: another database's file in its
+/// place is never opened as the old one's (sm-2eo.7 R10). Of what an
+/// earlier version moved without keeping that, the database file and key
+/// are taken as they are; a WAL or SHM, which another database's could
+/// change, is not (sm-2eo.7 R11).
 fn ensure_holds_what_moved(adoption: &LegacyAdoption, name: &str, dest: &Path) -> Result<()> {
     let Some(held) = adoption.expected_db_digests.get(name) else {
+        let unbound = adoption.unbound_db_files.contains(name);
+        let changes_the_database = database_files()[1..].iter().any(|sidecar| sidecar == name);
+        anyhow::ensure!(
+            unbound && !changes_the_database,
+            "{} moved into the library before what each of the old database's files held was \
+             kept, and whether it is the old library's {name} cannot be told; the database is \
+             not opened with it. If it is, move it back into {} and try again: it moves in as \
+             this version moves it. If it is not, move it aside, put the old library's own \
+             into {}, and try again",
+            dest.display(),
+            adoption.legacy_root,
+            adoption.legacy_root
+        );
         return Ok(());
     };
     let here = entry_digest(dest)
@@ -1141,15 +1264,15 @@ fn adopt_legacy_entries(
                     streamed: false,
                 });
                 adoption.save(library)?;
-                let moved = fs::rename(&path, &dest);
-                let in_flight = adoption.in_flight_move.take().unwrap_or_default();
-                match moved {
-                    Ok(()) => adoption.take_in(in_flight),
-                    Err(err) => {
-                        log::warn!("Could not move {path:?} out of the old library: {err}");
-                        all_moved = false;
-                    }
+                if let Err(err) = fs::rename(&path, &dest) {
+                    // Still kept as moving, with what it held: the next start
+                    // moves it on only while it holds that, and nothing else
+                    // moves meanwhile (sm-2eo.7 R11).
+                    log::warn!("Could not move {path:?} out of the old library: {err}");
+                    return Ok(false);
                 }
+                let in_flight = adoption.in_flight_move.take().unwrap_or_default();
+                adoption.take_in(in_flight);
                 adoption.save(library)?;
                 continue;
             }
@@ -1162,6 +1285,9 @@ fn adopt_legacy_entries(
         let both_folders = at_library_root && is_plain_dir(&dest_meta) && is_plain_dir_at(&path);
         if both_folders {
             all_moved &= adopt_legacy_entries(&path, &dest, &entry_rel, library, adoption)?;
+            if adoption.in_flight_move.is_some() {
+                return Ok(false);
+            }
         } else {
             log::warn!("{path:?} stays in the old library: {dest:?} is already there");
             all_moved = false;
@@ -1178,7 +1304,7 @@ struct Survey {
     /// any depth; a link, or anything else, itself. A folder never vouches
     /// for one made in it after it moved (sm-2eo.7 R8).
     paths: BTreeSet<String>,
-    /// What the entry, and each folder and link in it, holds
+    /// What the entry, and each folder, link and file in it, holds
     /// ([`entry_digest`]), by its path under the old library, without a
     /// trailing `/`.
     digests: BTreeMap<String, String>,
@@ -1206,11 +1332,10 @@ fn survey_entry(path: &Path, rel: &str) -> Result<Survey> {
                     .with_context(|| format!("Cannot inspect {}", path.display()))?;
                 if !is_plain_dir(&meta) {
                     let digest = leaf_digest(&path, &meta)?;
-                    // A link moves as itself: what is at its path is what
-                    // moved only while it points where it did (sm-2eo.7 R10).
-                    if meta.file_type().is_symlink() {
-                        survey.digests.insert(rel.clone(), digest.clone());
-                    }
+                    // A link or a file moves as itself: what is at its path,
+                    // and below it, is what moved only while it is what it
+                    // was (sm-2eo.7 R10, R11).
+                    survey.digests.insert(rel.clone(), digest.clone());
                     done.push(digest);
                     survey.paths.insert(rel);
                     continue;
@@ -1259,7 +1384,7 @@ fn leaf_digest(path: &Path, meta: &fs::Metadata) -> Result<String> {
         hasher.update(b"link\0");
         hasher.update(read_link_bytes(path)?);
     } else {
-        hasher.update(file_stream(path)?);
+        hash_file(&mut hasher, path)?;
     }
     Ok(hex(hasher))
 }
@@ -1286,11 +1411,13 @@ fn streamed_digest(path: &Path) -> Result<String> {
         let meta = fs::symlink_metadata(&path)
             .with_context(|| format!("Cannot inspect {}", path.display()))?;
         if !is_plain_dir(&meta) {
-            let leaf = match meta.file_type().is_symlink() {
-                true => [b"link\0".as_slice(), read_link_bytes(&path)?.as_slice()].concat(),
-                false => file_stream(&path)?,
-            };
-            hasher.update(&leaf);
+            match meta.file_type().is_symlink() {
+                true => {
+                    hasher.update(b"link\0");
+                    hasher.update(read_link_bytes(&path)?);
+                }
+                false => hash_file(&mut hasher, &path)?,
+            }
             continue;
         }
         let listed: std::io::Result<Vec<_>> = fs::read_dir(&path).and_then(|entries| {
@@ -1318,11 +1445,30 @@ fn read_link_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(target.to_string_lossy().into_owned().into_bytes())
 }
 
-/// A file as digests take it: its length, then its bytes.
-fn file_stream(path: &Path) -> Result<Vec<u8>> {
-    let bytes = fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
-    let length = (bytes.len() as u64).to_le_bytes();
-    Ok([b"file\0".as_slice(), &length, &bytes].concat())
+/// Feed `hasher` a file as digests take it: its length, then its bytes,
+/// read a part at a time. An error when the file changes length as it is
+/// read: what it holds is then not what was digested.
+fn hash_file(hasher: &mut Sha256, path: &Path) -> Result<()> {
+    use std::io::Read;
+    let context = || format!("Cannot read {}", path.display());
+    let mut file = fs::File::open(path).with_context(context)?;
+    let length = file.metadata().with_context(context)?.len();
+    hasher.update(b"file\0");
+    hasher.update(length.to_le_bytes());
+    let mut buffer = [0u8; 65536];
+    let mut read = 0u64;
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).with_context(context),
+        };
+        hasher.update(&buffer[..count]);
+        read += count as u64;
+    }
+    anyhow::ensure!(read == length, "{} changed while it was read", path.display());
+    Ok(())
 }
 
 fn hex(hasher: Sha256) -> String {
@@ -1449,6 +1595,9 @@ pub(crate) struct LegacyRepoint {
     adopted_digests: BTreeMap<String, String>,
     /// See [`LegacyRepointRecord::historical_unlisted_reconcile`].
     moves_unproven: bool,
+    /// See [`LegacyRepointRecord::historical_undigested_paths`], by
+    /// [`comparable_name`], without a trailing `/`.
+    undigested: BTreeSet<String>,
     /// The folders proven moved in at this start, with what each held.
     proven: BTreeMap<String, String>,
     /// See [`LegacyRepointRecord::pending_sync_ids`].
@@ -1465,13 +1614,33 @@ impl LegacyRepoint {
     }
 
     /// Whether `here` holds what was at `rel` under the old library when it
-    /// moved in, as was kept then. What moved in with nothing kept of what
-    /// it held does. An error when `here` cannot be read (sm-2eo.7 R9).
+    /// moved in, as was kept then. Below what moved as itself (a link, a
+    /// file), only while that is still what it was: a link pointed
+    /// elsewhere leads to another's folder, and no file holds a folder
+    /// (sm-2eo.7 R11). With nothing kept of what `rel` held, only below a
+    /// link that is, or where an earlier version's record leaves it to be
+    /// proven by its name ([`Self::proves_by_name`]). An error when what is
+    /// here cannot be read (sm-2eo.7 R9).
     pub(crate) fn holds_what_moved(&self, rel: &Path, here: &Path) -> Result<bool> {
-        let Some(kept) = self.adopted_digests.get(&comparable_name(&slash_separated(rel))) else {
-            return Ok(true);
-        };
-        Ok(entry_digest(here)? == *kept)
+        let rel = slash_separated(rel);
+        let mut below_what_moved = false;
+        for adopted in &self.adopted_paths {
+            let moved_as_itself = !adopted.ends_with('/') && vouches_for(adopted, &rel);
+            if !moved_as_itself || comparable_name(adopted) == comparable_name(&rel) {
+                continue;
+            }
+            let Some(kept) = self.adopted_digests.get(&comparable_name(adopted)) else {
+                return Ok(false);
+            };
+            if entry_digest(&self.to.join(adopted))? != *kept {
+                return Ok(false);
+            }
+            below_what_moved = true;
+        }
+        match self.adopted_digests.get(&comparable_name(&rel)) {
+            Some(kept) => Ok(entry_digest(here)? == *kept),
+            None => Ok(below_what_moved || self.proves_by_name(Path::new(&rel))),
+        }
     }
 
     /// Whether what of the old library moved in can be proven now
@@ -1481,11 +1650,14 @@ impl LegacyRepoint {
         is_plain_dir_at(&self.from) || !is_taken(&self.to.join(LEGACY_ADOPTION_PENDING))
     }
 
-    /// Whether an earlier version's record leaves what of the old library
-    /// moved in to be proven by its name too, where no content hash says.
-    /// Once that is done, only a content hash proves more (sm-2eo.7 R9).
-    pub(crate) fn proves_by_name(&self) -> bool {
-        self.moves_unproven
+    /// Whether an earlier version's record leaves `rel`, a path under the
+    /// old library, to be proven moved in by its name too, where no content
+    /// hash says: anything, where the record did not list what moved; else
+    /// only what its list names without a digest (sm-2eo.7 R11). Once that
+    /// is done, only a content hash proves more (sm-2eo.7 R9).
+    pub(crate) fn proves_by_name(&self, rel: &Path) -> bool {
+        let rel = comparable_name(&slash_separated(rel));
+        self.moves_unproven || self.undigested.contains(&rel)
     }
 
     /// Take `rel`, a folder under the old library, as moved in, holding
@@ -1501,10 +1673,11 @@ impl LegacyRepoint {
     /// by name: from now on only that, what a content hash proves, and what
     /// this version moves in, counts as moved.
     pub(crate) fn finish_proving(&mut self) -> Result<()> {
-        if !self.moves_unproven && self.proven.is_empty() {
+        if !self.moves_unproven && self.undigested.is_empty() && self.proven.is_empty() {
             return Ok(());
         }
         self.moves_unproven = false;
+        self.undigested.clear();
         let proven = std::mem::take(&mut self.proven);
         self.update_record(|record| {
             for (rel, digest) in proven {
@@ -1512,6 +1685,7 @@ impl LegacyRepoint {
                 record.adopted_digests.insert(rel, digest);
             }
             record.historical_unlisted_reconcile = false;
+            record.historical_undigested_paths.clear();
         })
     }
 
@@ -1580,12 +1754,15 @@ pub(crate) fn take_legacy_repoint_from() -> Option<LegacyRepoint> {
         .into_iter()
         .map(|(rel, digest)| (comparable_name(&rel), digest))
         .collect();
+    let undigested = record.historical_undigested_paths.iter();
+    let undigested = undigested.map(|rel| comparable_name(rel.trim_end_matches('/'))).collect();
     Some(LegacyRepoint {
         from: PathBuf::from(record.legacy_root),
         to: base,
         adopted_paths,
         adopted_digests,
         moves_unproven: record.historical_unlisted_reconcile,
+        undigested,
         proven: BTreeMap::new(),
         pending_sync_ids: record.pending_sync_ids,
     })

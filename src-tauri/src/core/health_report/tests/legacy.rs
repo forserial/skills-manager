@@ -2253,6 +2253,10 @@ fn review10_source_side_intent_checks_the_wal_it_resumes() {
     }
 }
 
+/// Windows only: elsewhere, a key that cannot move is a folder that cannot
+/// be written, and the WAL beside it cannot move either. See
+/// [`review11_portable_settled_wal_stays_identified_until_the_database_opens`].
+#[cfg(windows)]
 #[test]
 fn review10_settled_wal_stays_identified_until_the_database_opens() {
     let home = legacy_home();
@@ -2704,4 +2708,252 @@ fn repoint_while_the_reindex_is_put_off_probe() {
     let after = stored(&lib.store, "known");
     let kept = after.source_ref.as_deref();
     assert_eq!(kept, Some(url.as_str()), "the reindex took the old source back");
+}
+
+// ── Round 11 reviewer assertions (sm-2eo.7 R11) ──
+
+#[cfg(windows)]
+#[test]
+fn review11_resume_before_wal_intent() {
+    let home = legacy_home();
+    let old = old_library(&home);
+    let (db, wal) = database_with_a_commit_in_its_wal(&home);
+    fs::write(database_file(&old, ""), db).unwrap();
+    fs::write(database_file(&old, "-wal"), &wal).unwrap();
+    let held = refuse_moving(&database_file(&old, ""));
+    assert!(app_state::initialize_cli_store().is_err());
+    drop(held);
+    fs::write(home.tmp.path().join("original.wal"), wal).unwrap();
+    fs::write(database_file(&old, "-wal"), review10_other_wal(&home)).unwrap();
+    if let Ok(store) = app_state::initialize_cli_store() {
+        panic!("opened owner={:?} other={:?}", store.get_setting("legacy_setting"),
+            store.get_setting("second_store"));
+    }
+}
+
+#[test]
+fn review11_previous_version_settled_wal() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let old = old_library(&home);
+    let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
+    fs::rename(old.join(&wal), library.join(&wal)).unwrap();
+    handoff_stopped_after_the_database_file(&home, json!({
+        "receipt_version": 2, "moved_db_files": [central_repo::DB_FILE_NAME, wal]
+    }));
+    fs::rename(library.join(&wal), home.tmp.path().join("original.wal")).unwrap();
+    fs::write(library.join(wal), review10_other_wal(&home)).unwrap();
+    if let Ok(store) = app_state::initialize_cli_store() {
+        panic!("opened owner={:?} other={:?}", store.get_setting("legacy_setting"),
+            store.get_setting("second_store"));
+    }
+}
+
+#[test]
+fn review11_empty_marker_key_with_arrived_wal() {
+    let home = legacy_home();
+    let old = old_library(&home);
+    legacy_database(&home);
+    let db = database_file(&old, "");
+    let store = SkillStore::new(&db).unwrap();
+    store.set_setting("proxy_url", "http://proxy.invalid").unwrap();
+    drop(store);
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).unwrap();
+    let writer = SkillStore::new(&db).unwrap();
+    writer.set_setting("legacy_setting", "in-wal").unwrap();
+    let main = fs::read(&db).unwrap();
+    let wal = fs::read(database_file(&old, "-wal")).unwrap();
+    drop(writer);
+    drop(reader);
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(database_file(&library, ""), main).unwrap();
+    fs::write(database_file(&library, "-wal"), wal).unwrap();
+    fs::rename(&old, home.tmp.path().join("original")).unwrap();
+    fs::create_dir_all(&old).unwrap();
+    let other = home.tmp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    drop(SkillStore::new(&database_file(&other, "")).unwrap());
+    fs::copy(other.join(".secret.key"), old.join(".secret.key")).unwrap();
+    adoption_begun_by_an_older_version(&library);
+    if let Ok(store) = app_state::initialize_cli_store() {
+        let proxy = store.get_setting("proxy_url");
+        panic!("opened setting={:?}, encrypted proxy readable={}",
+            store.get_setting("legacy_setting"),
+            proxy.is_ok_and(|v| v.as_deref() == Some("http://proxy.invalid")));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn review11_repoint_below_replaced_junction() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let original = home.tmp.path().join("original");
+    let replacement = home.tmp.path().join("replacement");
+    fs::create_dir_all(&original).unwrap();
+    fs::rename(old.join("skills/foo"), original.join("foo")).unwrap();
+    write(&replacement, "foo/SKILL.md", "---\nname: different\n---\n");
+    let db = SkillStore::new(&database_file(&old, "")).unwrap();
+    let mut foo = stored(&db, "foo");
+    let prior_path = old.join("skills/group/foo");
+    foo.central_path = prior_path.display().to_string();
+    db.upsert_skill(&foo).unwrap();
+    drop(db);
+    link_folder(&original, &old.join("skills/group"));
+    open_the_app();
+    let group = home.tmp.path().join("library/skills/group");
+    fs::rename(&group, home.tmp.path().join("saved-junction")).unwrap();
+    link_folder(&replacement, &group);
+    let store = app_state::initialize_cli_store().unwrap();
+    let bound = PathBuf::from(stored(&store, "foo").central_path);
+    junction::delete(&group).unwrap();
+    assert_eq!(bound, prior_path);
+}
+
+#[test]
+fn review11_v2_list_omitted_the_destination() {
+    let home = legacy_home();
+    let library = moved_by_an_earlier_version_beside_another(&home, "foo");
+    let saved = home.tmp.path().join("saved-original");
+    fs::rename(library.join("skills/foo-retained"), saved).unwrap();
+    write(&library, "skills/elsewhere/notes.md", "from old library");
+    let old = old_library(&home);
+    let elsewhere = central_repo::entry_digest(&library.join("skills/elsewhere")).unwrap();
+    let receipt = json!({
+        "receipt_version":2, "legacy_root":old.display().to_string(),
+        "adopted_paths":["skills/elsewhere/","skills/elsewhere/notes.md"],
+        "adopted_digests":{"skills/elsewhere":elsewhere}
+    });
+    fs::write(library.join(".legacy-repoint-from"), receipt.to_string()).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), old.join("skills/foo"));
+}
+
+#[cfg(windows)]
+#[test]
+fn review11_failed_rename_remembers_original_folder() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    let held = refuse_moving(&old.join("skills"));
+    open_the_app();
+    assert!(home.legacy_skill().is_file());
+    drop(held);
+    fs::rename(old.join("skills"), home.tmp.path().join("original")).unwrap();
+    write(&old, "skills/foo/SKILL.md", "---\nname: different\n---\n");
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(PathBuf::from(stored(&store, "foo").central_path), old.join("skills/foo"));
+}
+
+#[test]
+fn review11_key_matches_but_wal_is_still_away() {
+    let home = legacy_home();
+    let old = old_library(&home);
+    let db = database_file(&old, "");
+    legacy_database(&home);
+    let store = SkillStore::new(&db).unwrap();
+    store.set_setting("proxy_url", "http://proxy.invalid").unwrap();
+    drop(store);
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).unwrap();
+    let writer = SkillStore::new(&db).unwrap();
+    writer.set_setting("legacy_setting", "latest-in-wal").unwrap();
+    let main = fs::read(&db).unwrap();
+    let wal = fs::read(database_file(&old, "-wal")).unwrap();
+    drop(writer);
+    drop(reader);
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(database_file(&library, ""), main).unwrap();
+    let away = home.tmp.path().join("original");
+    fs::rename(&old, &away).unwrap();
+    fs::write(database_file(&away, "-wal"), wal).unwrap();
+    fs::create_dir_all(&old).unwrap();
+    fs::copy(away.join(".secret.key"), old.join(".secret.key")).unwrap();
+    adoption_begun_by_an_older_version(&library);
+    if let Ok(store) = app_state::initialize_cli_store() {
+        let actual = store.get_setting("legacy_setting").unwrap();
+        let proxy = store.get_setting("proxy_url").unwrap();
+        assert_eq!(actual.as_deref(), Some("latest-in-wal"), "WAL still away={} proxy readable={}",
+            database_file(&away, "-wal").is_file(), proxy.is_some());
+    }
+}
+
+/// [`review10_settled_wal_stays_identified_until_the_database_opens`] on any
+/// platform: this version's record of a handoff stopped after the database
+/// file and its WAL moved, before the key did. Another database's WAL in
+/// place of the one that moved is refused; the one that moved, put back,
+/// opens (sm-2eo.7 R11-17).
+#[test]
+fn review11_portable_settled_wal_stays_identified_until_the_database_opens() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let old = old_library(&home);
+    let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
+    let key = central_repo::SECRET_KEY_FILE_NAME;
+    let digest = |path: &Path| central_repo::entry_digest(path).unwrap();
+    let digests = json!({
+        central_repo::DB_FILE_NAME: digest(&database_file(&library, "")),
+        wal.as_str(): digest(&old.join(&wal)),
+        key: digest(&old.join(key)),
+    });
+    fs::rename(old.join(&wal), library.join(&wal)).unwrap();
+    handoff_stopped_after_the_database_file(&home, json!({
+        "receipt_version": 3,
+        "moved_db_files": [central_repo::DB_FILE_NAME, wal],
+        "expected_db_digests": digests,
+    }));
+    let original = home.tmp.path().join("original.wal");
+    fs::rename(library.join(&wal), &original).unwrap();
+    fs::write(library.join(&wal), review10_other_wal(&home)).unwrap();
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the database opened with another database's WAL"
+    );
+    fs::remove_file(library.join(&wal)).unwrap();
+    fs::rename(&original, library.join(&wal)).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(store.get_setting("legacy_setting").unwrap().as_deref(), Some("kept"));
+}
+
+/// A link that deploys one skill, pointed by hand at another folder of the
+/// old library: the skill's content hash proves nothing of that folder,
+/// whatever it holds (sm-2eo.7 AGY R11-6).
+#[cfg(windows)]
+#[test]
+fn review11_agy_a_deployed_hash_proves_only_its_own_skills_folder() {
+    use crate::core::skill_store::SkillTargetRecord;
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    write(&old, "skills/bar/SKILL.md", "---\nname: bar\n---\n");
+    let store = SkillStore::new(&database_file(&old, "")).unwrap();
+    let mut foo = stored(&store, "foo");
+    let foo_dir = old.join("skills/foo");
+    foo.content_hash = Some(crate::core::content_hash::hash_directory(&foo_dir).unwrap());
+    store.upsert_skill(&foo).unwrap();
+    let deployed = home.tmp.path().join("deployed");
+    link_folder(&old.join("skills/bar"), &deployed);
+    store.insert_target(&SkillTargetRecord {
+        id: "deployment".into(), skill_id: "foo".into(), tool: "cursor".into(),
+        target_path: deployed.display().to_string(), mode: "symlink".into(),
+        status: "ok".into(), synced_at: None, last_error: None,
+        source_hash: foo.content_hash.clone(),
+    }).unwrap();
+    drop(store);
+    open_the_app();
+    // What is now where bar moved holds foo's content, not what bar held.
+    let bar_here = home.tmp.path().join("library/skills/bar");
+    fs::remove_dir_all(&bar_here).unwrap();
+    write(&bar_here, "SKILL.md", "---\nname: foo\n---\n");
+
+    let _store = app_state::initialize_cli_store().unwrap();
+    let resolved = fs::read_link(&deployed).unwrap();
+    fs::remove_dir(&deployed).unwrap();
+    let resolved = dunce::simplified(&resolved).to_path_buf();
+    assert_eq!(resolved, old.join("skills/bar"), "the link followed foo's hash elsewhere");
 }

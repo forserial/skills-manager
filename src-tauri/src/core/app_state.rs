@@ -438,7 +438,7 @@ fn prove_what_moved(store: &SkillStore, repoint: &mut central_repo::LegacyRepoin
             }
             let proves = match skill.content_hash.as_deref().filter(|hash| !hash.is_empty()) {
                 Some(hash) => content_hash::hash_directory(here).is_ok_and(|actual| actual == hash),
-                None if repoint.proves_by_name() && claim == Claim::Unnamed => {
+                None if repoint.proves_by_name(rel) && claim == Claim::Unnamed => {
                     let others = unclaimed
                         .entry(root.to_path_buf())
                         .or_insert_with(|| unclaimed_folders(root, &claims));
@@ -607,6 +607,13 @@ fn same_place(a: &Path, b: &Path) -> bool {
             .collect()
     };
     parts(a) == parts(b)
+}
+
+/// Whether `skill`'s row names one of `paths` as its folder, however each
+/// is spelled.
+fn names_its_folder(skill: &SkillRecord, paths: &[&Path]) -> bool {
+    let own = dunce::simplified(Path::new(&skill.central_path));
+    paths.iter().any(|path| same_place(dunce::simplified(path), own))
 }
 
 /// Which paths under the old location a repoint rewrites.
@@ -782,11 +789,8 @@ fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase<'_>)
             Err(err) => Err(err),
         };
         let key = scenario_service::ownership_key(&link, &mut memo);
-        let deployed_hash = match deploys.get(&key).map(|ids| ids.iter().collect::<Vec<_>>()) {
-            Some(ids) if ids.len() == 1 => {
-                let skill = store.get_skill_by_id(ids[0]).ok().flatten();
-                skill.and_then(|skill| skill.content_hash)
-            }
+        let deployed = match deploys.get(&key).map(|ids| ids.iter().collect::<Vec<_>>()) {
+            Some(ids) if ids.len() == 1 => store.get_skill_by_id(ids[0]).ok().flatten(),
             _ => None,
         };
         let moved = pointee.map_err(anyhow::Error::from).and_then(|pointee| {
@@ -794,6 +798,13 @@ fn repoint_paths(store: &SkillStore, from: &Path, to: &Path, rebase: Rebase<'_>)
                 return Ok(LinkMove::Elsewhere);
             };
             let moved = to.join(&rel);
+            // The deployed skill's content hash proves only its own folder:
+            // a link pointed by hand at another proves nothing of it
+            // (sm-2eo.7 AGY R11-6).
+            let deployed_hash = deployed
+                .as_ref()
+                .filter(|skill| names_its_folder(skill, &[&pointee, &moved]))
+                .and_then(|skill| skill.content_hash.clone());
             if !rebase.has_moved(&rel, &moved) {
                 return Ok(match central_repo::is_taken(&pointee) {
                     true => LinkMove::Waiting,
