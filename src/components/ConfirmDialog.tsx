@@ -14,6 +14,8 @@ interface Props {
   /** Keep the dialog up while the confirmed action runs (closing would not
    *  stop it). Only for actions that always finish, like a clone. */
   lockWhileRunning?: boolean;
+  /** Something else that excludes the action is running: no confirming. */
+  disabled?: boolean;
   onClose: () => void;
   onConfirm: () => Promise<void>;
 }
@@ -27,6 +29,7 @@ export function ConfirmDialog({
   confirmLabel,
   tone = "danger",
   lockWhileRunning = false,
+  disabled = false,
   onClose,
   onConfirm,
 }: Props) {
@@ -51,6 +54,7 @@ export function ConfirmDialog({
   };
 
   const handleConfirm = async () => {
+    if (disabled) return;
     setLoading(true);
     try {
       await onConfirm();
@@ -103,7 +107,7 @@ export function ConfirmDialog({
           </button>
           <button
             onClick={handleConfirm}
-            disabled={loading}
+            disabled={loading || disabled}
             className={
               tone === "warning"
                 ? "px-3 py-1.5 rounded-lg bg-accent-dark hover:bg-accent text-white text-[13px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed border border-accent-border outline-none"

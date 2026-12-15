@@ -82,8 +82,10 @@ export function OwnerGroupCard({ group, onChanged, locked, onActing }: Props) {
   const held = busy !== null || locked;
 
   // Run `work` as `action`, holding every action and check on the page until
-  // it and the reload it ends with are done.
+  // it and the reload it ends with are done. Nothing starts while either runs,
+  // even from a confirmation opened before.
   const run = async (action: GroupAction, work: () => Promise<void>) => {
+    if (held) return;
     setBusy(action);
     onActing(true);
     try {
@@ -214,6 +216,7 @@ export function OwnerGroupCard({ group, onChanged, locked, onActing }: Props) {
         details={group.skills.map((skill) => skill.name)}
         confirmLabel={t("health.keepLocal.confirm")}
         tone="warning"
+        disabled={held}
         onClose={() => setConfirmingKeepLocal(false)}
         onConfirm={() =>
           forEachSkill("keep_local", async (skill) => {

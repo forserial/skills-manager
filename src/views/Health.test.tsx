@@ -709,6 +709,19 @@ it("holds the group actions while a check runs, and the check while an action ru
   expect(button(node, "settings.refresh").disabled).toBe(false);
 });
 
+it("keeps the local copies of no skill confirmed while a check runs, and shows what the check found", async () => {
+  const checking = deferred<HealthReport>();
+  await render(troubled, { check_health: () => checking.promise });
+  await click(button(group("source_unreachable:team"), "health.actions.keepLocal"));
+
+  await click(button(node, "health.checkNow"));
+  await click(button(node, "health.keepLocal.confirm"));
+  await act(async () => checking.resolve({ ...troubled, checked: true }));
+
+  expect(calls("keep_skill_as_local")).toHaveLength(0);
+  expect(node.textContent).toContain("health.fromCheck(");
+});
+
 it("names the skill a repoint failed for even when the reload takes its group away", async () => {
   await render(troubled, {
     get_health_report: reportsInTurn(troubled, healthy),

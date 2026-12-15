@@ -23,6 +23,9 @@ export function Health() {
   // overlap: a reload after the action would hide what only the check says.
   const [acting, setActing] = useState(false);
   const latestFetch = useRef(0);
+  // A check is in flight. A ref and not `checking`: a load may come from a
+  // callback made before the check began.
+  const checkRunning = useRef(false);
 
   // Show what `fetchReport` answers, or `onFailure` its error, unless a later
   // load or check started meanwhile: an older answer never replaces a newer.
@@ -42,20 +45,23 @@ export function Health() {
     }
   }, []);
 
-  const load = useCallback(
-    () => showLatest(getHealthReport, (error) => setLoadError(getErrorMessage(error, ""))),
-    [showLatest]
-  );
+  // No load replaces a check in flight: it would hide what only the check says.
+  const load = useCallback(async () => {
+    if (checkRunning.current) return;
+    await showLatest(getHealthReport, (error) => setLoadError(getErrorMessage(error, "")));
+  }, [showLatest]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   const check = async () => {
+    checkRunning.current = true;
     setChecking(true);
     try {
       await showLatest(checkHealth, (error) => toast.error(getErrorMessage(error, t("health.checkFailed"))));
     } finally {
+      checkRunning.current = false;
       setChecking(false);
     }
     // The check recorded what it found on each skill.
