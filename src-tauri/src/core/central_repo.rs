@@ -188,8 +188,8 @@ struct LegacyAdoption {
     /// Those of them that are in.
     moved_db_files: BTreeSet<String>,
     /// The one that was moving when the record was last kept: in, if it is
-    /// here and no longer in the old library.
-    in_flight_db_file: Option<String>,
+    /// no longer in the old library and what is here holds what it held.
+    in_flight_db_file: Option<InFlightDbFile>,
     /// What moved in, as `/`-separated paths under the old library, as they
     /// were when they moved ([`paths_moving_with`]): only what one vouches
     /// for ([`vouches_for`]) has moved.
@@ -217,6 +217,41 @@ struct InFlightMove {
     rel: String,
     paths: BTreeSet<String>,
     digest: String,
+}
+
+/// A file of the database on its way in, and what it held before it moved
+/// ([`entry_digest`]). An earlier version kept its name alone: what is here
+/// under that name is then never taken for it (sm-2eo.7 R9).
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(from = "KeptInFlightDbFile")]
+struct InFlightDbFile {
+    name: String,
+    digest: String,
+}
+
+/// [`InFlightDbFile`] as a record keeps it.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum KeptInFlightDbFile {
+    /// An earlier version's: the name alone.
+    Name(String),
+    Digested {
+        name: String,
+        #[serde(default)]
+        digest: String,
+    },
+}
+
+impl From<KeptInFlightDbFile> for InFlightDbFile {
+    fn from(kept: KeptInFlightDbFile) -> Self {
+        match kept {
+            KeptInFlightDbFile::Name(name) => Self {
+                name,
+                digest: String::new(),
+            },
+            KeptInFlightDbFile::Digested { name, digest } => Self { name, digest },
+        }
+    }
 }
 
 impl LegacyAdoption {
@@ -314,6 +349,50 @@ impl LegacyAdoption {
             self.adopted_paths.extend(in_flight.paths);
         }
         self.save(into)
+    }
+
+    /// Settle the file of the database that was moving from `from` when the
+    /// record was last kept in `into`: in, if it is no longer there and what
+    /// is here holds what it held; still to move, if it is there and nothing
+    /// is here. What is here otherwise may be another database's: an error,
+    /// and the record keeps the file as moving (sm-2eo.7 R9).
+    fn settle_in_flight_db_file(&mut self, from: &Path, into: &Path) -> Result<()> {
+        let Some(in_flight) = &self.in_flight_db_file else {
+            return Ok(());
+        };
+        let (source, dest) = (from.join(&in_flight.name), into.join(&in_flight.name));
+        match (is_taken(&source), is_taken(&dest)) {
+            (true, false) => {}
+            (false, true) => {
+                let held = entry_digest(&dest).with_context(|| {
+                    format!("Cannot read {} to tell whether it moved in", dest.display())
+                })?;
+                anyhow::ensure!(
+                    !in_flight.digest.is_empty(),
+                    "The old library's {} was moving into the library when a start stopped, \
+                     and whether {} is that file cannot be told; put it back into {} if it is, \
+                     or move it aside, and try again",
+                    in_flight.name,
+                    dest.display(),
+                    from.display()
+                );
+                anyhow::ensure!(
+                    held == in_flight.digest,
+                    "{} is not the old library's {}, which was moving into the library when a \
+                     start stopped; move it aside, put the one that was moving back into {}, \
+                     and try again",
+                    dest.display(),
+                    in_flight.name,
+                    from.display()
+                );
+                self.moved_db_files.insert(in_flight.name.clone());
+            }
+            // A file still to move where one is already, or in neither
+            // place: the checks that follow refuse it.
+            _ => return Ok(()),
+        }
+        self.in_flight_db_file = None;
+        Ok(())
     }
 }
 
@@ -586,15 +665,17 @@ fn plan_database_handoff(from: &Path, into: &Path, adoption: &mut LegacyAdoption
         );
     }
     if !fresh {
-        ensure_still_the_old_library(from, into, adoption, !old_files.is_empty())?;
+        ensure_still_the_old_library(from, into, adoption)?;
     }
 
     let carried = |name: &&String| *name == key || !adoption.db_handoff_complete;
     let moving: BTreeSet<String> = old_files.into_iter().filter(carried).cloned().collect();
-    // What an earlier version moved before keeping which files it moved.
-    let arrived: BTreeSet<String> = match fresh {
-        true => BTreeSet::new(),
-        false => family.iter().filter(|name| in_into(name) && !in_from(name)).cloned().collect(),
+    // What an earlier version moved before keeping which files it moved. It
+    // moved the database file first: before that one is here, none of the
+    // files here is the old database's (sm-2eo.7 R9).
+    let arrived: BTreeSet<String> = match !fresh && in_into(database) {
+        true => family.iter().filter(|name| in_into(name) && !in_from(name)).cloned().collect(),
+        false => BTreeSet::new(),
     };
     for name in &moving {
         ensure_room_for(from, into, name)?;
@@ -611,13 +692,11 @@ fn plan_database_handoff(from: &Path, into: &Path, adoption: &mut LegacyAdoption
 /// An error unless `from` can be the old library an earlier version's
 /// handoff stopped in: not an empty folder in its place, nor, when the
 /// database had begun to move and not all of it had, a folder that holds
-/// none of its files (`holds_some`), whatever else it holds.
-fn ensure_still_the_old_library(
-    from: &Path,
-    into: &Path,
-    adoption: &LegacyAdoption,
-    holds_some: bool,
-) -> Result<()> {
+/// none of its files, whatever else it holds. A handoff its record says
+/// began, without which files it was to move, needs one of the database's
+/// own: a key alone, as any library has one, is not the old library's
+/// (sm-2eo.7 R9). One the record left empty may have moved all but the key.
+fn ensure_still_the_old_library(from: &Path, into: &Path, adoption: &LegacyAdoption) -> Result<()> {
     let is_empty = fs::read_dir(from)
         .with_context(|| format!("Cannot read the old library {}", from.display()))?
         .next()
@@ -628,10 +707,19 @@ fn ensure_still_the_old_library(
          before; put it back, so the rest of the database moves in, and try again",
         from.display()
     );
-    let stopped_part_way = (adoption.db_handoff_started && !adoption.db_handoff_complete)
-        || (adoption.begun_unrecorded && is_taken(&into.join(DB_FILE_NAME)));
+    let holds_any = |names: &[String]| names.iter().any(|name| is_taken(&from.join(name)));
+    let begun_unlisted = adoption.db_handoff_started
+        && !adoption.db_handoff_complete
+        && adoption.expected_db_files.is_none();
+    let holds_enough = if begun_unlisted {
+        holds_any(&database_files())
+    } else if adoption.begun_unrecorded && is_taken(&into.join(DB_FILE_NAME)) {
+        holds_any(&handoff_files())
+    } else {
+        true
+    };
     anyhow::ensure!(
-        holds_some || !stopped_part_way,
+        holds_enough,
         "The old library {} holds none of its database's files, and an earlier version stopped \
          moving them before keeping which had moved: whether all are in cannot be told. Put \
          the old library back and try again; or, if every file of its database is in {}, \
@@ -682,11 +770,7 @@ fn ensure_only_the_handoffs_files_are_here(
 /// old library. Each start first checks again that nothing else of a
 /// database is here.
 fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> Result<()> {
-    if let Some(name) = adoption.in_flight_db_file.take() {
-        if !is_taken(&from.join(&name)) && is_taken(&into.join(&name)) {
-            adoption.moved_db_files.insert(name);
-        }
-    }
+    adoption.settle_in_flight_db_file(from, into)?;
     let expected = adoption.expected_db_files.clone().unwrap_or_default();
     ensure_only_the_handoffs_files_are_here(into, &expected, &adoption.moved_db_files)?;
     for name in handoff_files().iter().filter(|name| expected.contains(*name)) {
@@ -707,7 +791,12 @@ fn move_database_in(from: &Path, into: &Path, adoption: &mut LegacyAdoption) -> 
             source.display()
         );
         ensure_room_for(from, into, name)?;
-        adoption.in_flight_db_file = Some(name.clone());
+        let digest = entry_digest(&source)
+            .with_context(|| format!("Cannot read the old library's {}", source.display()))?;
+        adoption.in_flight_db_file = Some(InFlightDbFile {
+            name: name.clone(),
+            digest,
+        });
         adoption.save(into)?;
         fs::rename(&source, &dest).with_context(|| {
             format!(

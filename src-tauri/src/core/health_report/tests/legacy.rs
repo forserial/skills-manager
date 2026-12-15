@@ -909,8 +909,33 @@ fn a_handoff_waits_for_each_file_it_was_to_move() {
     assert!(!library.join(".legacy-adoption-pending").exists());
 }
 
+/// This version's record of the WAL on its way, with what it held, and the
+/// WAL here and no longer in the old library.
 #[test]
 fn a_handoff_stopped_as_a_file_moved_takes_it_as_moved() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
+    let old_wal = database_file(&old_library(&home), "-wal");
+    let digest = central_repo::entry_digest(&old_wal).unwrap();
+    let in_flight = json!({ "name": wal, "digest": digest });
+    let record = json!({ "receipt_version": 2, "in_flight_db_file": in_flight });
+    handoff_stopped_after_the_database_file(&home, record);
+    fs::rename(&old_wal, database_file(&library, "-wal")).unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+}
+
+/// An earlier version's record of the WAL on its way, by name alone: what is
+/// here under that name is not taken for it, and the record keeps it as
+/// moving (sm-2eo.7 R9).
+#[test]
+fn an_earlier_versions_record_of_a_file_moving_never_takes_what_is_here_for_it() {
     let home = legacy_home();
     let library = database_split_from_its_wal(&home);
     let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
@@ -921,12 +946,10 @@ fn a_handoff_stopped_as_a_file_moved_takes_it_as_moved() {
     )
     .unwrap();
 
-    let store = app_state::initialize_cli_store().unwrap();
-
-    assert_eq!(
-        store.get_setting("legacy_setting").unwrap().as_deref(),
-        Some("kept")
-    );
+    assert!(app_state::initialize_cli_store().is_err());
+    let pending = fs::read(library.join(".legacy-adoption-pending")).unwrap();
+    let record: Value = serde_json::from_slice(&pending).unwrap();
+    assert_eq!(record["in_flight_db_file"]["name"], json!(wal));
 }
 
 /// An older version moved the database files, then stopped before moving
@@ -1660,4 +1683,99 @@ fn a_skill_spelled_with_another_case_has_its_sync_record_written() {
     assert_eq!(tags_in(&record), json!([]));
     let record: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(record["path"], json!("case"));
+}
+
+// ── the database moves in only as its own files (sm-2eo.7 R9) ──
+
+/// An earlier version's record left empty, the database still in the old
+/// library, and a WAL of another database already here: no file of the old
+/// database had moved, so the WAL is not one of them.
+#[test]
+fn an_older_record_never_takes_a_wal_here_for_the_old_databases_before_it_moves() {
+    let home = legacy_home();
+    let (_, unrelated_wal) = database_with_a_commit_in_its_wal(&home);
+    let old = old_library(&home);
+    let owner = SkillStore::new(&database_file(&old, "")).unwrap();
+    owner.set_setting("owner_only", "yes").unwrap();
+    drop(owner);
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(database_file(&library, "-wal"), unrelated_wal).unwrap();
+    adoption_begun_by_an_older_version(&library);
+
+    if let Ok(opened) = app_state::initialize_cli_store() {
+        panic!(
+            "accepted the foreign WAL: owner={:?}, foreign={:?}",
+            opened.get_setting("owner_only").unwrap(),
+            opened.get_setting("legacy_setting").unwrap()
+        );
+    }
+}
+
+/// A record from before the files to move were kept, and in the old
+/// library's place a folder holding only another library's key: the key
+/// alone does not tell it is the old library.
+#[test]
+fn a_folder_holding_only_another_key_is_not_taken_for_the_old_library() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    adoption_stopped_in_the_database_handoff(&home);
+    let old = old_library(&home);
+    let away = home.tmp.path().join("away");
+    fs::rename(&old, &away).unwrap();
+    let elsewhere = home.tmp.path().join("other-store");
+    fs::create_dir_all(&elsewhere).unwrap();
+    drop(SkillStore::new(&database_file(&elsewhere, "")).unwrap());
+    fs::create_dir_all(&old).unwrap();
+    fs::copy(elsewhere.join(".secret.key"), old.join(".secret.key")).unwrap();
+
+    if let Ok(opened) = app_state::initialize_cli_store() {
+        panic!(
+            "opened without the original WAL: committed={:?}, old_wal={}, pending={}",
+            opened.get_setting("legacy_setting").unwrap(),
+            database_file(&away, "-wal").exists(),
+            library.join(".legacy-adoption-pending").exists()
+        );
+    }
+}
+
+/// This version's record of the WAL on its way, the WAL that was moving
+/// kept elsewhere by the owner, and another database's WAL here under its
+/// name: only the bytes that were moving are the old database's.
+#[test]
+fn a_file_of_the_database_moving_in_is_in_only_if_it_holds_what_it_held() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let old = old_library(&home);
+    let foreign = home.tmp.path().join("second-database");
+    fs::create_dir_all(&foreign).unwrap();
+    let foreign_db = database_file(&foreign, "");
+    drop(SkillStore::new(&foreign_db).unwrap());
+    let reader = rusqlite::Connection::open(&foreign_db).unwrap();
+    reader.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).unwrap();
+    let second = SkillStore::new(&foreign_db).unwrap();
+    second.set_setting("other_database_only", "from-other-wal").unwrap();
+    let wal = fs::read(database_file(&foreign, "-wal")).unwrap();
+    assert!(!wal.is_empty());
+    drop(second);
+    drop(reader);
+    let db = central_repo::DB_FILE_NAME;
+    let wal_name = format!("{db}-wal");
+    let record = json!({
+        "receipt_version": 2, "legacy_root": old.display().to_string(),
+        "db_handoff_started": true, "expected_db_files": [db, wal_name, ".secret.key"],
+        "moved_db_files": [db], "in_flight_db_file": wal_name,
+    });
+    fs::write(library.join(".legacy-adoption-pending"), record.to_string()).unwrap();
+    let retained = home.tmp.path().join("owner-retained.wal");
+    fs::rename(database_file(&old, "-wal"), retained).unwrap();
+    fs::write(database_file(&library, "-wal"), wal).unwrap();
+
+    if let Ok(store) = app_state::initialize_cli_store() {
+        panic!(
+            "accepted different WAL for the in-flight filename: owner={:?}, foreign={:?}",
+            store.get_setting("legacy_setting").unwrap(),
+            store.get_setting("other_database_only").unwrap()
+        );
+    }
 }
