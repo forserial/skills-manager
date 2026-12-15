@@ -794,3 +794,162 @@ fn health_says_nothing_of_an_old_library_all_taken_in() {
     assert!(report.legacy_adoption.is_none());
     assert!(json["legacy_adoption"].is_null());
 }
+
+// ── the whole database family is accounted for before any of it moves (sm-2eo.7 R7) ──
+
+/// The old library's database, with `owner_only` set and nothing in a WAL,
+/// and in the library a WAL another database committed `legacy_setting` to.
+#[test]
+fn a_wal_already_in_the_library_never_joins_the_old_database() {
+    let home = legacy_home();
+    let (_, other_wal) = database_with_a_commit_in_its_wal(&home);
+    let old = old_library(&home);
+    SkillStore::new(&database_file(&old, ""))
+        .unwrap()
+        .set_setting("owner_only", "my own setting")
+        .unwrap();
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    fs::write(database_file(&library, "-wal"), other_wal).unwrap();
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the library opened its database with another database's WAL"
+    );
+    assert!(!database_file(&library, "").exists());
+    assert!(database_file(&old, "").is_file());
+}
+
+#[test]
+fn a_record_left_empty_stays_uncertain_after_a_refused_start() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    adoption_begun_by_an_older_version(&library);
+    let library_key = library.join(central_repo::SECRET_KEY_FILE_NAME);
+    fs::write(&library_key, [7u8; 32]).unwrap();
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the old library's key moved over the library's"
+    );
+    fs::remove_file(&library_key).unwrap();
+
+    assert_refused_while_the_old_library_is_away(&home, &library);
+}
+
+/// An adoption stopped as the database moved, before this version: its
+/// record says the move began, and not which files it was to move.
+#[test]
+fn an_empty_folder_where_the_old_library_was_is_not_taken_for_it() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    adoption_stopped_in_the_database_handoff(&home);
+    let old = old_library(&home);
+    let away = home.tmp.path().join("away");
+    fs::rename(&old, &away).unwrap();
+    fs::create_dir_all(&old).unwrap();
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the library opened while its database's WAL was away"
+    );
+    assert!(!database_file(&library, "-wal").exists());
+    assert!(library.join(".legacy-adoption-pending").exists());
+    fs::remove_dir(&old).unwrap();
+    fs::rename(&away, &old).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+}
+
+/// The adoption's record, as this version keeps it, of a handoff stopped
+/// after the database file moved and before its WAL did.
+fn handoff_stopped_after_the_database_file(home: &LegacyHome, extra: Value) {
+    let library = home.tmp.path().join("library");
+    let mut record = json!({
+        "legacy_root": old_library(home).display().to_string(),
+        "db_handoff_started": true,
+        "expected_db_files": [
+            central_repo::DB_FILE_NAME,
+            format!("{}-wal", central_repo::DB_FILE_NAME),
+            central_repo::SECRET_KEY_FILE_NAME,
+        ],
+        "moved_db_files": [central_repo::DB_FILE_NAME],
+    });
+    record.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    fs::write(
+        library.join(".legacy-adoption-pending"),
+        serde_json::to_string(&record).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_handoff_waits_for_each_file_it_was_to_move() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    handoff_stopped_after_the_database_file(&home, json!({}));
+    let old_wal = database_file(&old_library(&home), "-wal");
+    let away = home.tmp.path().join("away.wal");
+    fs::rename(&old_wal, &away).unwrap();
+
+    assert!(
+        app_state::initialize_cli_store().is_err(),
+        "the library opened while its database's WAL was away"
+    );
+    assert!(!database_file(&library, "-wal").exists());
+    fs::rename(&away, &old_wal).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+    assert!(!library.join(".legacy-adoption-pending").exists());
+}
+
+#[test]
+fn a_handoff_stopped_as_a_file_moved_takes_it_as_moved() {
+    let home = legacy_home();
+    let library = database_split_from_its_wal(&home);
+    let wal = format!("{}-wal", central_repo::DB_FILE_NAME);
+    handoff_stopped_after_the_database_file(&home, json!({ "in_flight_db_file": wal }));
+    fs::rename(
+        database_file(&old_library(&home), "-wal"),
+        database_file(&library, "-wal"),
+    )
+    .unwrap();
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("legacy_setting").unwrap().as_deref(),
+        Some("kept")
+    );
+}
+
+/// An older version moved the database files, then stopped before moving
+/// the key, which it moved with the skills.
+#[test]
+fn a_key_left_behind_by_an_older_version_moves_in_before_the_database_opens() {
+    let home = legacy_home();
+    legacy_database(&home);
+    let old = old_library(&home);
+    SkillStore::new(&database_file(&old, ""))
+        .unwrap()
+        .set_setting("proxy_url", "http://proxy.invalid:3128")
+        .unwrap();
+    let library = home.tmp.path().join("library");
+    fs::create_dir_all(&library).unwrap();
+    fs::rename(database_file(&old, ""), database_file(&library, "")).unwrap();
+    adoption_begun_by_an_older_version(&library);
+
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert_eq!(
+        store.get_setting("proxy_url").unwrap().as_deref(),
+        Some("http://proxy.invalid:3128")
+    );
+    assert!(!old.join(central_repo::SECRET_KEY_FILE_NAME).exists());
+}
