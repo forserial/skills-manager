@@ -359,3 +359,97 @@ fn earlier_check_cannot_clear_a_newer_root_update() {
     assert_eq!(after.update_status, "update_available");
     assert_eq!(after.remote_revision.as_deref(), Some(second.as_str()));
 }
+
+/// An upstream repository with one commit of a root skill, and its address.
+fn root_upstream(lib: &Library) -> (PathBuf, String, String) {
+    let upstream = lib.tmp.path().join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    let first = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv1\n");
+    let url = file_url(&upstream);
+    (upstream, url, first)
+}
+
+/// Of two checks of every skill that read one root skill as it was, the
+/// one that read the newer head and writes last is never thrown away.
+#[test]
+fn a_newer_read_of_a_check_of_all_survives_an_older_one_written_first() {
+    let lib = library();
+    let store = &lib.store;
+    let (upstream, url, first) = root_upstream(&lib);
+    let skill = root_skill_at(store, "root", &url, &first);
+
+    let mut older = cmd::prefetch_skill_remotes(store, std::slice::from_ref(&skill), true, None);
+    let second = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv2\n");
+    let mut newer = cmd::prefetch_skill_remotes(store, &[skill], true, None);
+    cmd::check_prefetched_skill(store, "root", true, None, older.remove("root")).unwrap();
+    let checked = cmd::check_prefetched_skill(store, "root", true, None, newer.remove("root"));
+
+    assert!(checked.is_ok(), "{:?}", checked.err());
+    let after = stored(store, "root");
+    assert_eq!(after.remote_revision.as_deref(), Some(second.as_str()));
+    assert_eq!(after.update_status, "update_available");
+}
+
+/// Set by [`wait_for_the_write_lock`] once a write had to wait.
+static WRITE_WAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A busy handler that notes a write waited, then waits a little and tries
+/// again.
+fn wait_for_the_write_lock(attempts: i32) -> bool {
+    WRITE_WAITED.store(true, Ordering::SeqCst);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    attempts < 500
+}
+
+/// A check `skills check` runs, which read the row before a newer check
+/// wrote and writes once that one is done, never overwrites what the newer
+/// one found.
+#[test]
+fn a_check_waiting_to_write_never_overwrites_a_newer_one() {
+    let lib = library();
+    let store = &lib.store;
+    let (upstream, url, first) = root_upstream(&lib);
+    root_skill_at(store, "root", &url, &first);
+    commit(&upstream, "SKILL.md", "---\nname: root\n---\nv2\n");
+    WRITE_WAITED.store(false, Ordering::SeqCst);
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .busy_handler(Some(wait_for_the_write_lock))
+        .unwrap();
+
+    // A newer check holds the database's write lock until the CLI's check
+    // waits for it, reads the newer head, and records it.
+    let db = central_repo::db_path();
+    let (holding, held) = std::sync::mpsc::channel();
+    let newer = std::thread::spawn({
+        let upstream = upstream.clone();
+        move || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            holding.send(()).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !WRITE_WAITED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let third = commit(&upstream, "SKILL.md", "---\nname: root\n---\nv3\n");
+            conn.execute(
+                "UPDATE skills SET remote_revision = ?1, update_status = 'update_available',
+                 last_checked_at = 99 WHERE id = 'root'",
+                [&third],
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT").unwrap();
+            third
+        }
+    });
+    held.recv().unwrap();
+    let _ = cmd::check_skill_update_internal(store, "root", true, None);
+    let third = newer.join().unwrap();
+
+    let after = stored(store, "root");
+    assert_eq!(after.remote_revision.as_deref(), Some(third.as_str()));
+    assert_eq!(after.update_status, "update_available");
+}

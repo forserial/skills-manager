@@ -566,20 +566,18 @@ fn check_updates_from_tray<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                     true,
                     proxy_url.as_deref(),
                 );
-                let _repo_lock = match core::repo_lock::RepoLock::acquire("tray check skill update")
-                {
-                    Ok(lock) => lock,
-                    Err(err) => {
-                        log::warn!("Tray update check: failed to acquire repo lock for {skill_id}: {err}");
-                        continue;
-                    }
-                };
-                if let Err(err) = commands::skills::check_skill_update_internal_with_remote(
+                let checked = commands::skills::check_with_fresh_reads(
                     &store_for_task,
                     &skill_id,
                     true,
+                    proxy_url.as_deref(),
                     prefetched,
-                ) {
+                    || {
+                        core::repo_lock::RepoLock::acquire("tray check skill update")
+                            .map_err(core::error::AppError::db)
+                    },
+                );
+                if let Err(err) = checked {
                     log::warn!("Tray update check failed for {skill_id}: {err}");
                 }
             }

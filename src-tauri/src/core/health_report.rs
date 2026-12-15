@@ -1178,6 +1178,7 @@ fn check_one(
 ) -> Result<Checked, AppError> {
     use crate::commands::skills::{
         check_skill_update_internal_with_remote, git_source_from_skill, prefetch_skill_remote,
+        ApplyPrefetchedOutcome,
     };
 
     for _ in 0..REMOTE_READS {
@@ -1196,9 +1197,15 @@ fn check_one(
                 continue;
             }
         }
-        let Err(err) = check_skill_update_internal_with_remote(store, skill_id, true, remote)
-        else {
-            return Ok(Checked::Recorded);
+        let err = match check_skill_update_internal_with_remote(store, skill_id, true, remote) {
+            Ok(ApplyPrefetchedOutcome::Applied(_)) => return Ok(Checked::Recorded),
+            // The row moved on since the read: read again, off the lock.
+            Ok(ApplyPrefetchedOutcome::StaleStamp) => {
+                drop(lock);
+                remote = prefetch_skill_remote(store, skill_id, true, proxy);
+                continue;
+            }
+            Err(err) => err,
         };
         let error = addresses_shown(&err.message);
         let after = store.get_skill_by_id(skill_id).map_err(AppError::db)?;

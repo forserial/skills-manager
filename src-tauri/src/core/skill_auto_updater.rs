@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::commands::skills::{
-    check_skill_update_internal_with_remote, prefetch_skill_remote, update_git_skill_internal,
+    check_with_fresh_reads, prefetch_skill_remote, update_git_skill_internal,
 };
 use crate::core::auto_round_state::{self, AutomaticAttempt};
 use crate::core::error::{AppError, ErrorKind};
@@ -182,19 +182,25 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Result<RoundCounts, Stri
         // whatever happens to the skill next.
         let prefetched = prefetch_skill_remote(store, skill_id, true, proxy.as_deref());
 
-        // The check holds the repo lock; it must be released before applying,
-        // because update_git_skill_internal acquires the lock itself.
+        // The check holds the repo lock for each write only; it is released
+        // before applying, because update_git_skill_internal acquires the lock
+        // itself.
         let status = {
-            let _lock = match RepoLock::acquire("auto-update check") {
-                Ok(lock) => lock,
-                Err(_) => {
+            let busy = std::cell::Cell::new(false);
+            let checked =
+                check_with_fresh_reads(store, skill_id, true, proxy.as_deref(), prefetched, || {
+                    RepoLock::acquire("auto-update check").map_err(|err| {
+                        busy.set(true);
+                        AppError::db(err)
+                    })
+                });
+            match checked {
+                Ok(dto) => dto.update_status,
+                Err(_) if busy.get() => {
                     counts.failed += 1;
                     log::info!("skill auto-updater: skipping {skill_id} (repo busy)");
                     continue;
                 }
-            };
-            match check_skill_update_internal_with_remote(store, skill_id, true, prefetched) {
-                Ok(dto) => dto.update_status,
                 Err(err) => {
                     // A check that could not reach the repository has an
                     // answer: it recorded the state.
