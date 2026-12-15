@@ -110,8 +110,8 @@ fn an_installed_skills_repository_keeps_its_last_contact_while_the_skills_cannot
 }
 
 /// One libgit2 read is one contact: the round-state note that follows its
-/// own note keeps the credential seen answering it. A later read that saw
-/// none is a contact of its own.
+/// own note keeps the credential seen answering it, however late it comes.
+/// A later read that saw none is a contact of its own.
 #[test]
 fn a_libgit2_read_keeps_the_credential_that_answered_it() {
     use crate::core::backup_identity::{self, CredentialObserver};
@@ -139,5 +139,73 @@ fn a_libgit2_read_keeps_the_credential_that_answered_it() {
 
     std::thread::sleep(std::time::Duration::from_millis(5));
     auto_round_state::note_remote_reachable(TEAM_URL);
+    assert_eq!(credential_of(TEAM_URL), Some(CredentialSource::StoredToken));
+    remote_contacts::note_source_success(TEAM_URL, None);
     assert_eq!(credential_of(TEAM_URL), None);
+}
+
+/// Every system git read is a contact of its own, however soon it follows
+/// another: each one moves the remote's last successful contact on.
+#[test]
+fn each_system_git_read_moves_the_last_contact_on() {
+    let lib = library();
+    let upstream = lib.tmp.path().join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    commit(&upstream, "README.md", "readme\n");
+    let url = file_url(&upstream);
+    let base = central_repo::base_dir();
+    let last_contact = || {
+        let contact = remote_contacts::last_success(&base, ContactScope::Source, &url);
+        DateTime::parse_from_rfc3339(&contact.expect("a contact").at).unwrap()
+    };
+
+    git_fetcher::resolve_remote_revision(&url, None, None).unwrap();
+    let first = last_contact();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    git_fetcher::resolve_remote_revision(&url, None, None).unwrap();
+
+    assert!(
+        last_contact() > first,
+        "the second read left {first} on record"
+    );
+}
+
+/// A repository the rounds were waiting on, reached again by a libgit2 read,
+/// shows the credential that answered that read: the rounds' own note of the
+/// same read, made after it, is no contact of a later time.
+#[test]
+fn a_source_reached_again_through_libgit2_shows_the_credential_that_answered() {
+    use crate::core::backup_identity::{self, CredentialObserver};
+
+    let lib = library();
+    let store = &lib.store;
+    add(store, git_skill("a", TEAM_URL));
+    auto_round_state::note_remote_failure(TEAM_URL, "Could not resolve host: git.test");
+    let team_remote = |json: &Value| {
+        json["remotes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|remote| remote["url"] == "https://git.test/team/skills")
+            .cloned()
+            .unwrap()
+    };
+    let (_, waiting, _) = health(store, false);
+    assert_eq!(
+        team_remote(&waiting)["consecutive_failures"],
+        1,
+        "{waiting}"
+    );
+    let observer = CredentialObserver::default();
+    observer.offered(CredentialSource::StoredToken);
+
+    backup_identity::note_source_contact(TEAM_URL, &observer, true);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    auto_round_state::note_remote_reachable(TEAM_URL);
+
+    let (_, json, _) = health(store, false);
+    let remote = team_remote(&json);
+    assert_eq!(remote["credential_source"], "stored_token", "{remote}");
+    assert_eq!(remote["consecutive_failures"], 0, "{remote}");
 }

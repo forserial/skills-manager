@@ -590,6 +590,7 @@ pub fn clone_repo_ref_scoped(
     if let Some(subpath) = sparse_pattern(subpath) {
         match clone_repo_sparse(url, branch, &subpath, cancel, proxy_url, &on_progress) {
             Ok(dir) => {
+                super::remote_contacts::note_source_success(url, None); // sm-2eo.7
                 auto_round_state::note_transfer_succeeded(url);
                 return Ok(dir);
             }
@@ -956,7 +957,10 @@ fn clone_repo_full(
     // Try cached repo first.
     if cached_dir.exists() {
         match try_update_cached_repo(&cached_dir, url, branch, proxy_url, cancel, &on_progress) {
-            Ok(true) => return materialize_cached_repo(&cached_dir, cancel),
+            Ok(true) => {
+                super::remote_contacts::note_source_success(url, None); // sm-2eo.7
+                return materialize_cached_repo(&cached_dir, cancel);
+            }
             Ok(false) => { /* cache invalid, fall through to clone */ }
             Err(e) => {
                 // Propagate cancellation.
@@ -1019,6 +1023,7 @@ fn clone_repo_full(
                 Ok(Some(status)) => {
                     let collected = stderr_thread.join().unwrap_or_default();
                     if status.success() {
+                        super::remote_contacts::note_source_success(url, None); // sm-2eo.7
                         return materialize_cached_repo(&cached_dir, cancel);
                     }
                     system_git_stderr = Some(collected);
@@ -1219,6 +1224,7 @@ fn read_remote_revision(
     proxy_url: Option<&str>,
 ) -> Result<String> {
     if let Ok(revision) = resolve_remote_revision_with_git(url, branch, proxy_url) {
+        super::remote_contacts::note_source_success(url, None); // sm-2eo.7
         auto_round_state::note_remote_reachable(url);
         return Ok(revision);
     }
@@ -1256,6 +1262,7 @@ pub(crate) fn list_remote_refs(url: &str, proxy_url: Option<&str>) -> Result<Vec
         .ok()
         .filter(|output| output.status.success());
     if let Some(output) = listed {
+        super::remote_contacts::note_source_success(url, None); // sm-2eo.7
         auto_round_state::note_remote_reachable(url);
         let stdout = String::from_utf8_lossy(&output.stdout);
         return Ok(stdout
@@ -1402,6 +1409,7 @@ pub(crate) fn fetch_ref_objects(
     ];
     run_git_watched_at(&temp.0, &args, proxy_url, None, &None)
         .map_err(|err| transfer_failed(url, err))?;
+    super::remote_contacts::note_source_success(url, None); // sm-2eo.7
     auto_round_state::note_transfer_succeeded(url);
     Ok(())
 }
@@ -1474,6 +1482,7 @@ pub fn unchanged_subtrees(
         args.extend(revs);
         run_git_watched_at(&temp, &args, proxy_url, None, &None)
             .map_err(|err| transfer_failed(url, err))?;
+        super::remote_contacts::note_source_success(url, None); // sm-2eo.7
         auto_round_state::note_transfer_succeeded(url);
 
         let repo = Repository::open_bare(&temp)?;

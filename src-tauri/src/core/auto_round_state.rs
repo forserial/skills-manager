@@ -650,7 +650,6 @@ pub(crate) fn note_transfer_succeeded(url: &str) {
 }
 
 fn note_success(url: &str, contact: Contact) {
-    super::remote_contacts::note_source_reached(url); // sm-2eo.7
     if !may_save_state() {
         return;
     }

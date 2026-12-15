@@ -907,6 +907,9 @@ fn source_remotes(
                 .find(|contact| contact.scope == ContactScope::Source && contact.key == key)
                 .cloned();
             let entry = reachability.iter().find(|entry| entry.key == key);
+            // The rounds note the same reads, after each has noted itself and
+            // without what answered it: their time counts only where no
+            // contact was kept, as one kept before contacts were.
             let contact = latest_contact(vec![
                 kept_contact(recorded),
                 credential_record(backup_identity::last_success(
@@ -914,14 +917,14 @@ fn source_remotes(
                     ContactScope::Source,
                     &clone_url,
                 )),
-                entry
-                    .and_then(|entry| entry.last_success_at)
-                    .and_then(rfc3339_from_millis)
-                    .map(|at| Contact {
-                        at,
-                        credential_source: None,
-                    }),
-            ]);
+            ])
+            .or_else(|| {
+                let at = rfc3339_from_millis(entry?.last_success_at?)?;
+                Some(Contact {
+                    at,
+                    credential_source: None,
+                })
+            });
             RemoteHealth {
                 scope: ContactScope::Source,
                 role: RemoteRole::Fetch,

@@ -1,12 +1,13 @@
 //! When each remote last answered (sm-2eo.7), for the Health view. Fork-only.
 //!
 //! A remote is the library's backup remote or a Git repository skills are
-//! installed from. Each successful contact is noted where it happens: a
+//! installed from. Each successful contact is noted once, where it ends: a
 //! backup push, fetch or check through `backup_identity`, and every remote
-//! read `git_fetcher` makes for a skill source, which it reports to
-//! `auto_round_state` and `backup_identity`. A failed contact changes
-//! nothing here, so the time of the last success survives the failures after
-//! it.
+//! read `git_fetcher` makes for a skill source, libgit2's through
+//! `backup_identity` with the credential it saw and system git's here
+//! without one. `auto_round_state`'s own notes of those reads keep only the
+//! rounds' backoff. A failed contact changes nothing here, so the time of
+//! the last success survives the failures after it.
 //!
 //! Whether a remote can be reached depends on this device's network and
 //! credentials, so the record lives beside the database, in
@@ -22,14 +23,13 @@
 //! with sources no installed skill comes from make room; the backup remote's
 //! and an installed skill's source stay.
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
@@ -73,45 +73,20 @@ struct ContactsFile {
     remotes: Vec<SuccessfulContact>,
 }
 
-thread_local! {
-    /// The repository whose read this thread noted last, and when: the
-    /// round-state note that follows for the same read is no second contact.
-    static JUST_NOTED: RefCell<Option<(String, DateTime<Utc>)>> = const { RefCell::new(None) };
-}
-
-/// How soon after a read's own note a round-state note of the same
-/// repository is that read's: long enough for a clone to be checked out.
-const SAME_READ: TimeDelta = TimeDelta::minutes(5);
-
-/// Note a successful read of the skill source at `url`, with the credential
-/// source seen answering it if the read could tell.
+/// Note a successful read of the skill source at `url`, ending now, with the
+/// credential source seen answering it if the read could tell. Each read
+/// notes itself once, where it ends.
 pub(crate) fn note_source_success(url: &str, credential_source: Option<CredentialSource>) {
     if !may_record_sources() {
         return;
     }
-    let at = Utc::now();
     record_success(
         &central_repo::base_dir(),
         ContactScope::Source,
         url,
         credential_source,
-        at,
+        Utc::now(),
     );
-    JUST_NOTED.set(Some((repository_for_url(url).key, at)));
-}
-
-/// Note that a read of the skill source at `url` reached it, for the
-/// automatic rounds. A read that noted itself just before, with what
-/// answered it, is that one contact; any other is a contact of its own,
-/// whose credential source cannot be told.
-pub(crate) fn note_source_reached(url: &str) {
-    let key = repository_for_url(url).key;
-    let noted_by_the_read = JUST_NOTED
-        .take()
-        .is_some_and(|(noted, at)| noted == key && Utc::now() - at < SAME_READ);
-    if !noted_by_the_read {
-        note_source_success(url, None);
-    }
 }
 
 /// A contact with the backup remote that ends now.
