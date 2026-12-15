@@ -18,6 +18,8 @@
 //!   in a marker beside the database ([`record_reindex_outcome`]), and while the
 //!   marker is there the metadata rewrite writes records but deletes none
 //!   ([`deletions_allowed`]). The next reindex that succeeds removes it. A
+//!   start that puts its reindex off while the old library is being taken in
+//!   leaves the same marker ([`record_reindex_deferred`]) (sm-2eo.7). A
 //!   deliberate delete is therefore only deferred, never lost: its record file
 //!   goes on the first rewrite after a good reindex, and on other devices the
 //!   reindex drops a record whose folder is gone.
@@ -120,9 +122,36 @@ pub(crate) fn record_reindex_outcome(result: &Result<()>) {
     }
 }
 
+/// Called when a start puts off its reindex: until a reindex succeeds, what
+/// the database does not know may be what it has not read yet.
+pub(crate) fn record_reindex_deferred(reason: &str) {
+    let path = marker_path();
+    let note = format!(
+        "The reindex was put off, so the database may not match the library on disk.\n\
+         Metadata rewrites keep record files until a reindex succeeds.\n\
+         at: {}\nreason: {reason}\n",
+        chrono::Utc::now().to_rfc3339()
+    );
+    if let Err(err) = std::fs::write(&path, note) {
+        log::error!(
+            "reindex put off and {} cannot be written ({err}); the next metadata rewrite \
+             keeps record files only while the old library is still being taken in",
+            path.display()
+        );
+    }
+}
+
 /// Whether the metadata rewrite may delete record files the database does not
-/// know: not while the last reindex failed.
+/// know: not while the last reindex failed or was put off, nor while the old
+/// library is still being taken in, when a start puts it off (sm-2eo.7).
 pub(crate) fn deletions_allowed() -> bool {
+    if central_repo::legacy_adoption_unfinished() {
+        log::warn!(
+            "metadata rewrite: keeping record files the database does not know, because the \
+             old library is still being taken in"
+        );
+        return false;
+    }
     let path = marker_path();
     if !path.exists() {
         return true;

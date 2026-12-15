@@ -1087,3 +1087,82 @@ fn a_move_an_earlier_version_finished_never_vouches_for_a_skill_made_since() {
     );
     assert!(library.join(".legacy-repoint-from").exists());
 }
+
+// ── a reindex put off keeps what it has not read (sm-2eo.7 R7) ──
+
+/// A sync record for a skill this library has not read yet, written as the
+/// app writes one: by another device's database.
+fn incoming_sync_record(home: &LegacyHome) -> PathBuf {
+    let library = home.tmp.path().join("library");
+    write(&library, "skills/other/SKILL.md", "---\nname: other\n---\n");
+    let elsewhere = home.tmp.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let device = SkillStore::new(&elsewhere.join(central_repo::DB_FILE_NAME)).unwrap();
+    let mut other = git_skill("other", "https://example.invalid/other.git");
+    other.central_path = library.join("skills/other").display().to_string();
+    device.insert_skill(&other).unwrap();
+    crate::core::sync_metadata::write_all_from_db(&device).unwrap();
+    library.join("skills/.skills-manager/skills/other.json")
+}
+
+#[test]
+fn a_reindex_put_off_keeps_the_sync_records_it_has_not_read() {
+    let home = legacy_home();
+    legacy_database(&home);
+    SkillStore::new(&database_file(&old_library(&home), ""))
+        .unwrap()
+        .update_skill_enabled("foo", false)
+        .unwrap();
+    let library = home.tmp.path().join("library");
+    write(
+        &library,
+        "skills/foo/SKILL.md",
+        "---\nname: other-owner\n---\n",
+    );
+    adoption_begun_by_an_older_version(&library);
+    let record = incoming_sync_record(&home);
+
+    let store = app_state::initialize_cli_store().unwrap();
+    assert!(record.is_file(), "the start deleted a sync record it had not read");
+    crate::core::sync_metadata::write_all_from_db(&store).unwrap();
+    assert!(record.is_file(), "a metadata write deleted a sync record not read yet");
+    drop(store);
+    // The owner keeps the other skill under another name.
+    fs::rename(library.join("skills/foo"), library.join("skills/foo-other")).unwrap();
+    let store = app_state::initialize_cli_store().unwrap();
+
+    assert!(
+        store.get_skill_by_id("other").unwrap().is_some(),
+        "the sync record was not read once the old library was in"
+    );
+    assert_eq!(
+        PathBuf::from(stored(&store, "foo").central_path),
+        library.join("skills/foo"),
+    );
+}
+
+/// A row whose folder is spelled with another case than the library's, as
+/// Windows allows, is the library's own: the sync reads its record.
+#[cfg(windows)]
+#[test]
+fn a_skill_spelled_with_another_case_still_takes_part_in_the_sync() {
+    let lib = library();
+    let skills = central_repo::skills_dir();
+    write(&skills, "case/SKILL.md", "---\nname: case\n---\n");
+    let mut case = git_skill("case", TEAM_URL);
+    lib.store.insert_skill(&case).unwrap();
+    crate::core::sync_metadata::write_all_from_db(&lib.store).unwrap();
+    let record_path = crate::core::sync_metadata::metadata_dir().join("skills/case.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+    record["tags"] = json!(["synced"]);
+    fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    case.central_path = skills.parent().unwrap().join("Skills/case").display().to_string();
+    lib.store.upsert_skill(&case).unwrap();
+
+    crate::core::sync_metadata::reindex_from_metadata(&lib.store).unwrap();
+
+    assert_eq!(
+        lib.store.get_tags_map().unwrap().get("case"),
+        Some(&vec!["synced".to_string()])
+    );
+}

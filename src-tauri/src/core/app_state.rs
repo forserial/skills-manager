@@ -202,10 +202,10 @@ fn initialize_store_inner(
         if central_repo::legacy_adoption_unfinished() {
             // A folder of the skills folder may be another's than a record
             // of the same id says until the old library is all in (sm-2eo.7).
-            central_repo::record_startup_error(
-                "sync metadata: not reindexed while the old library is still being taken in"
-                    .to_string(),
-            );
+            // Until a reindex reads them, no metadata write deletes records.
+            let reason = "not reindexed while the old library is still being taken in";
+            super::reindex_guard::record_reindex_deferred(reason);
+            central_repo::record_startup_error(format!("sync metadata: {reason}"));
         } else {
             let step = Instant::now();
             reindex_or_rebuild_metadata(&store)?;
@@ -338,6 +338,14 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
     let Some(repoint) = central_repo::take_legacy_repoint_from() else {
         return;
     };
+    let waiting: Vec<String> = match store.get_all_skills() {
+        Ok(skills) => skills
+            .into_iter()
+            .filter(|skill| Path::new(&skill.central_path).starts_with(&repoint.from))
+            .map(|skill| skill.id)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
     let rebase = Rebase::WhatMoved(&repoint);
     let repointed = repoint_paths(store, &repoint.from, &repoint.to, rebase).and_then(
         |failures| match failures {
@@ -349,6 +357,14 @@ fn repoint_after_legacy_adoption(store: &SkillStore) {
         central_repo::record_startup_error(format!(
             "central repo: repointing what names the old library {} failed ({err:#})",
             repoint.from.display()
+        ));
+    }
+    // What moved in now has no sync record: without one, the next reindex
+    // would take it as deleted on another device (sm-2eo.7 R7).
+    if let Err(err) = sync_metadata::write_missing_skill_records(store, &waiting) {
+        central_repo::record_startup_error(format!(
+            "sync metadata: the records of the skills taken in from the old library cannot \
+             be written ({err:#})"
         ));
     }
 }

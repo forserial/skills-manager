@@ -427,6 +427,33 @@ fn write_skill_records_from_db(store: &SkillStore) -> Result<()> {
     Ok(())
 }
 
+/// Write the record of each skill of `ids` that has none: one the database
+/// gained without a record, taken in from the old library (sm-2eo.7), which
+/// the next reindex would otherwise take as deleted on another device. A
+/// record already there is the sync's and stays as it is. Nothing while the
+/// library has no metadata, nor for a skill still outside the skills folder.
+pub(crate) fn write_missing_skill_records(store: &SkillStore, ids: &[String]) -> Result<()> {
+    if ids.is_empty() || !metadata_exists() {
+        return Ok(());
+    }
+    let _lock = RepoLock::acquire_foreground("write sync metadata")?;
+    let mut tags = store.get_tags_map()?;
+    for id in ids {
+        let Some(skill) = store.get_skill_by_id(id)? else {
+            continue;
+        };
+        let record = metadata_dir().join("skills").join(format!("{id}.json"));
+        if is_outside_skills_root(&skill.central_path) || record.exists() {
+            continue;
+        }
+        // Not the other folders: an empty scenarios folder reads as a
+        // snapshot of no presets.
+        fs::create_dir_all(metadata_dir().join("skills"))?;
+        write_skill_file(&skill, &tags.remove(id).unwrap_or_default())?;
+    }
+    Ok(())
+}
+
 fn write_scenario_records_from_db(store: &SkillStore) -> Result<()> {
     for scenario in store.get_all_scenarios()? {
         write_scenario_file(&scenario)?;
@@ -732,7 +759,49 @@ fn ensure_unique_path_keys(skills: &[SkillMetaFile]) -> Result<()> {
 /// it, and a reindex neither gives it a folder here nor deletes it, whatever
 /// a record of the same id says: only taking in the old library settles it.
 fn is_outside_skills_root(central_path: &str) -> bool {
-    !Path::new(central_path).starts_with(central_repo::skills_dir())
+    !is_within(Path::new(central_path), &central_repo::skills_dir())
+}
+
+/// Whether `path` is `root` or inside it, however each is spelled: by name,
+/// as this platform compares names, or by where each is on disk (a short
+/// name, a parent reached through a link). A path that is inside by name
+/// stays inside even when it is itself a link to elsewhere.
+fn is_within(path: &Path, root: &Path) -> bool {
+    named_within(path, root) || resolved_within(path, root).unwrap_or(false)
+}
+
+fn named_within(path: &Path, root: &Path) -> bool {
+    let (path, root) = (comparable_parts(path), comparable_parts(root));
+    path.len() >= root.len() && path.iter().zip(&root).all(|(part, root_part)| part == root_part)
+}
+
+/// `path`'s parts, without `.`, and without regard to case on Windows.
+fn comparable_parts(path: &Path) -> Vec<String> {
+    path.components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .map(|part| {
+            let part = part.as_os_str().to_string_lossy();
+            match cfg!(windows) {
+                true => part.to_lowercase(),
+                false => part.into_owned(),
+            }
+        })
+        .collect()
+}
+
+/// [`named_within`], for where `path`'s nearest existing folder and `root`
+/// are on disk. `None` when either cannot be found.
+fn resolved_within(path: &Path, root: &Path) -> Option<bool> {
+    let root = dunce::canonicalize(root).ok()?;
+    let mut existing = path;
+    let mut below = Vec::new();
+    while !existing.exists() {
+        below.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+    let mut resolved = dunce::canonicalize(existing).ok()?;
+    resolved.extend(below.iter().rev());
+    Some(named_within(&resolved, &root))
 }
 
 fn relative_skill_path(central_path: &str) -> Result<String> {
@@ -1270,5 +1339,29 @@ mod tests {
             after.updated_at, 1_000_000,
             "updated_at must be refreshed when skill content changes"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_spelled_with_another_case_is_within_the_skills_folder() {
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempdir().unwrap();
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(tmp.path().join("config.json")));
+        central_repo::set_test_base_dir_override(Some(tmp.path().join("library")));
+        fs::create_dir_all(central_repo::skills_dir().join("case")).unwrap();
+        let outside = |path: PathBuf| is_outside_skills_root(&path.display().to_string());
+
+        let seen = [
+            outside(tmp.path().join("library/Skills/case")),
+            outside(tmp.path().join("library/skills/./case")),
+            outside(tmp.path().join("library/Skills/not-yet-made")),
+            outside(tmp.path().join("home/.agent-skills/skills/case")),
+        ];
+        central_repo::set_test_config_path_override(None);
+        central_repo::set_test_home_dir_override(None);
+        central_repo::set_test_base_dir_override(None);
+
+        assert_eq!(seen, [false, false, false, true]);
     }
 }
