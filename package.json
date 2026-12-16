@@ -7,6 +7,9 @@
   "scripts": {
     "dev": "vite",
     "test": "vitest run",
+    "check:rust": "cargo check --manifest-path src-tauri/Cargo.toml --all-targets",
+    "test:rust": "node scripts/test-rust.mjs",
+    "test:rust:all": "node scripts/test-rust.mjs --all",
     "build": "tsc -b && vite build",
     "lint": "eslint . && node scripts/check-ui-spec.mjs && node scripts/check-i18n.mjs",
     "preview": "vite preview",
