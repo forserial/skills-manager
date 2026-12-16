@@ -188,6 +188,12 @@ fn query_part_carries_secret(part: &str) -> bool {
 }
 
 fn keyring_entry(host: &str) -> Result<keyring::Entry> {
+    // Tests get the mock even when they never ask for it: a test such as
+    // `clone_into_unlocked_failure_redacts_credentials_in_url` stores a token,
+    // and under nextest no earlier test in its process has installed the mock,
+    // so the token would land in the developer's real keychain.
+    #[cfg(test)]
+    use_mock_keyring();
     keyring::Entry::new(KEYRING_SERVICE, host).context("Failed to open keychain entry")
 }
 
