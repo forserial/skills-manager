@@ -2609,6 +2609,7 @@ mod tests {
 
     #[test]
     fn repo_cache_dir_is_deterministic() {
+        let _scratch = central_repo::Scratch::new();
         let a = repo_cache_dir("https://github.com/acme/skills.git");
         let b = repo_cache_dir("https://github.com/acme/skills.git");
         assert_eq!(a, b);
@@ -2616,6 +2617,7 @@ mod tests {
 
     #[test]
     fn repo_cache_dir_differs_for_different_urls() {
+        let _scratch = central_repo::Scratch::new();
         let a = repo_cache_dir("https://github.com/acme/skills.git");
         let b = repo_cache_dir("https://github.com/acme/other.git");
         assert_ne!(a, b);
@@ -2624,6 +2626,7 @@ mod tests {
     #[test]
     fn repo_cache_dir_canonicalizes_dot_git_suffix() {
         // `…/y` and `…/y.git` clone the same repo; they must share a cache slot.
+        let _scratch = central_repo::Scratch::new();
         let a = repo_cache_dir("https://github.com/acme/skills");
         let b = repo_cache_dir("https://github.com/acme/skills.git");
         assert_eq!(a, b);
@@ -2631,6 +2634,7 @@ mod tests {
 
     #[test]
     fn repo_cache_dir_canonicalizes_trailing_slash() {
+        let _scratch = central_repo::Scratch::new();
         let a = repo_cache_dir("https://github.com/acme/skills/");
         let b = repo_cache_dir("https://github.com/acme/skills");
         assert_eq!(a, b);
@@ -2639,6 +2643,7 @@ mod tests {
     #[test]
     fn repo_cache_dir_canonicalizes_dot_git_with_trailing_slash() {
         // `.git` after a trailing slash strip — must collapse to the same key.
+        let _scratch = central_repo::Scratch::new();
         let a = repo_cache_dir("https://github.com/acme/skills.git/");
         let b = repo_cache_dir("https://github.com/acme/skills");
         assert_eq!(a, b);
@@ -2672,6 +2677,7 @@ mod tests {
 
     #[test]
     fn sparse_slot_is_separate_from_the_full_slot() {
+        let _scratch = central_repo::Scratch::new();
         let url = "https://github.com/acme/skills";
         assert_ne!(
             repo_cache_dir_for(url, true),

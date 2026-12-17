@@ -74,6 +74,11 @@ fn setup() -> Env {
     Env { _guard: guard, _tmp: tmp, remote }
 }
 
+// Both devices keep the line endings they write, whatever the machine's git
+// config says: with `core.autocrlf=true` (Git for Windows' and the Windows CI
+// runner's default) a checkout writes CRLF, and a commit after the app
+// rewrote its metadata in LF finds nothing to commit (sm-ksf). A test about
+// line endings turns it on for its own device.
 impl Env {
     /// First device: initializes the repo, seeds it, wires the remote.
     fn device_a(&self) -> Device {
@@ -84,6 +89,7 @@ impl Env {
         let dev = Device { base, skills, store, name: "Device A" };
         dev.activate();
         git(&dev.skills, &["init", "-b", "main"]);
+        git(&dev.skills, &["config", "core.autocrlf", "false"]);
         git_backup::configure_device_identity(&dev.skills, dev.name).unwrap();
         git(&dev.skills, &["remote", "add", "origin", self.remote.to_str().unwrap()]);
         dev
@@ -94,8 +100,9 @@ impl Env {
         let base = self._tmp.path().join("b");
         std::fs::create_dir_all(&base).unwrap();
         let skills = base.join("skills");
+        // `--config` also governs the checkout the clone makes.
         assert!(Command::new("git")
-            .arg("clone")
+            .args(["clone", "--config", "core.autocrlf=false"])
             .arg(&self.remote)
             .arg(&skills)
             .output()

@@ -1047,6 +1047,8 @@ mod tests {
 
     struct Fixture {
         _tmp: tempfile::TempDir,
+        // A run reads the target's baseline from the library: this one's own.
+        _scratch: central_repo::Scratch,
         store: SkillStore,
         target: SkillRecord,
         work_root: PathBuf,
@@ -1083,6 +1085,7 @@ mod tests {
     }
 
     fn fixture(with_evaluator: bool) -> Fixture {
+        let scratch = central_repo::Scratch::new();
         let tmp = tempfile::tempdir().unwrap();
         let store = store_in(tmp.path());
         let skills = tmp.path().join("skills");
@@ -1098,6 +1101,7 @@ mod tests {
             target,
             scripts,
             _tmp: tmp,
+            _scratch: scratch,
         }
     }
 

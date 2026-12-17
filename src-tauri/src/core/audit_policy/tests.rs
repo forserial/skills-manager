@@ -13,6 +13,7 @@ use crate::core::skill_update_merge::{ConflictKind, MergeConflict, MergeReport};
 use crate::core::{central_repo, installer, pinning};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::MutexGuard;
 use tempfile::{tempdir, TempDir};
 
@@ -1408,12 +1409,13 @@ fn an_update_the_app_stopped_after_its_files_landed_logs_its_row_once_when_the_l
 }
 
 /// A repository on a local port nothing listens on, so the connection is
-/// refused.
+/// refused. Port 1 is outside the ephemeral range: no other test's server can
+/// take it, as one could a port bound and released (sm-7rw). Each call names
+/// another repository.
 fn closed_port_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    format!("http://127.0.0.1:{port}/owner/skills.git")
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    format!("http://127.0.0.1:1/unreachable-{call}/skills.git")
 }
 
 /// A git skill from the repository at `url`.
