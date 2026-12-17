@@ -80,6 +80,40 @@ pub(crate) fn test_base_dir_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// A scratch directory for one test: the test lock held, and the base, home
+/// and config paths all inside it until it is dropped, so nothing reaches the
+/// live library.
+#[cfg(test)]
+pub(crate) struct Scratch {
+    tmp: tempfile::TempDir,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Scratch {
+    pub(crate) fn new() -> Self {
+        let lock = test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        set_test_base_dir_override(Some(tmp.path().join("base")));
+        set_test_home_dir_override(Some(tmp.path().join("home")));
+        set_test_config_path_override(Some(tmp.path().join("config.json")));
+        Self { tmp, _lock: lock }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.tmp.path()
+    }
+}
+
+#[cfg(test)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        set_test_base_dir_override(None);
+        set_test_home_dir_override(None);
+        set_test_config_path_override(None);
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RepoPathConfig {
     repo_path: Option<String>,
@@ -108,12 +142,46 @@ pub fn home_base_dir() -> PathBuf {
 
 /// The user's home folder, or the folder a test stands in for it.
 fn home_dir() -> Option<PathBuf> {
-    HOME_DIR_OVERRIDE
+    // Read before falling back: a refusal must not poison the override.
+    let stood_in = HOME_DIR_OVERRIDE
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap()
-        .clone()
-        .or_else(dirs::home_dir)
+        .clone();
+    stood_in.or_else(live_home_dir)
+}
+
+#[cfg(not(test))]
+fn live_home_dir() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+#[cfg(not(test))]
+fn live_config_dir() -> Option<PathBuf> {
+    dirs::config_dir()
+}
+
+// A unit test is refused the real profile. On Windows `dirs::home_dir` and
+// `dirs::config_dir` ask the shell and ignore HOME and APPDATA, so no sandbox
+// moves them: a test without the overrides would read and write the
+// developer's live library (sm-bcw).
+#[cfg(test)]
+fn live_home_dir() -> Option<PathBuf> {
+    refuse_live_profile("home folder")
+}
+
+#[cfg(test)]
+fn live_config_dir() -> Option<PathBuf> {
+    refuse_live_profile("config folder")
+}
+
+#[cfg(test)]
+fn refuse_live_profile(folder: &str) -> ! {
+    panic!(
+        "a unit test asked central_repo for the real {folder}, which is the developer's \
+         live profile: take test_base_dir_lock() and install set_test_base_dir_override, \
+         set_test_home_dir_override and set_test_config_path_override first (sm-bcw)"
+    )
 }
 
 /// The old `~/.agent-skills` library, when `base` is the library it belongs
@@ -1993,7 +2061,7 @@ fn config_file_path() -> PathBuf {
     {
         return path;
     }
-    dirs::config_dir()
+    live_config_dir()
         .unwrap_or_else(default_base_dir)
         .join("skills-manager")
         .join(CONFIG_FILE_NAME)
@@ -2051,9 +2119,9 @@ fn normalize_path(raw: &str) -> Result<PathBuf> {
     }
 
     let expanded = if trimmed == "~" {
-        dirs::home_dir().ok_or_else(|| anyhow!("Cannot determine home directory"))?
+        home_dir().ok_or_else(|| anyhow!("Cannot determine home directory"))?
     } else if trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
-        dirs::home_dir()
+        home_dir()
             .ok_or_else(|| anyhow!("Cannot determine home directory"))?
             .join(&trimmed[2..])
     } else {
@@ -3060,6 +3128,7 @@ mod tests {
     /// will never take effect (#509, #541), or refused one that would have.
     #[test]
     fn the_save_time_check_agrees_with_the_startup_migration() {
+        let _scratch = Scratch::new();
         fn verdicts(make_target: impl Fn(&Path, &Path) -> PathBuf) -> (Result<()>, bool) {
             let src = tempfile::tempdir().unwrap();
             let dst = tempfile::tempdir().unwrap();
@@ -3142,6 +3211,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let config_path = tmp.path().join("repo-config.json");
         set_test_config_path_override(Some(config_path.clone()));
+        set_test_home_dir_override(Some(tmp.path().join("home")));
         let library = tmp.path().join("library");
         fs::create_dir_all(&library).unwrap();
         fs::write(library.join("a.txt"), b"src").unwrap();
@@ -3162,6 +3232,7 @@ mod tests {
         let accepted = set_base_dir_override(Some(fresh.to_string_lossy().to_string()));
         let config = load_config();
         set_test_config_path_override(None);
+        set_test_home_dir_override(None);
 
         assert!(refused
             .unwrap_err()
@@ -3180,6 +3251,7 @@ mod tests {
 
     #[test]
     fn app_file_names_count_as_debris_only_at_the_target_root() {
+        let _scratch = Scratch::new();
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
         fs::write(src.path().join("a.txt"), b"src").unwrap();
@@ -3239,6 +3311,7 @@ mod tests {
     fn a_bin_dir_outside_the_default_home_is_not_debris() {
         // Only the default home's `bin/` holds the bridge; elsewhere a file
         // with the bridge's name is the user's.
+        let _scratch = Scratch::new();
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
         fs::write(src.path().join("a.txt"), b"src").unwrap();
@@ -3270,6 +3343,7 @@ mod tests {
     #[test]
     fn migration_leaves_a_target_with_real_content_untouched() {
         // One real file among the leftovers: nothing is removed.
+        let _scratch = Scratch::new();
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
         fs::write(src.path().join("a.txt"), b"src").unwrap();
@@ -3324,6 +3398,7 @@ mod tests {
         // The whole point of #252's safety: never blind-merge over a
         // non-empty target (real data or failed-attempt debris we can't tell
         // apart). Fall back to the intact source and keep retrying.
+        let _scratch = Scratch::new();
         let src = tempfile::tempdir().unwrap();
         let dst = tempfile::tempdir().unwrap();
         fs::write(src.path().join("a.txt"), b"src").unwrap();
@@ -3496,6 +3571,7 @@ mod tests {
 
     #[test]
     fn external_base_dir_lives_under_default_base_external() {
+        let _scratch = Scratch::new();
         let dir = external_base_dir(Path::new("/tmp/some/my-skills"));
         let prefix = default_base_dir().join("external");
         assert!(
@@ -3508,6 +3584,7 @@ mod tests {
 
     #[test]
     fn external_base_dir_is_stable_for_same_path() {
+        let _scratch = Scratch::new();
         let a = external_base_dir(Path::new("/tmp/some/my-skills"));
         let b = external_base_dir(Path::new("/tmp/some/my-skills"));
         assert_eq!(a, b);
@@ -3515,6 +3592,7 @@ mod tests {
 
     #[test]
     fn external_base_dir_differs_for_different_paths() {
+        let _scratch = Scratch::new();
         let a = external_base_dir(Path::new("/tmp/one/my-skills"));
         let b = external_base_dir(Path::new("/tmp/two/my-skills"));
         assert_ne!(a, b);
@@ -3522,6 +3600,7 @@ mod tests {
 
     #[test]
     fn external_base_dir_does_not_pollute_skills_root_or_its_parent() {
+        let _scratch = Scratch::new();
         let skills_root = Path::new("/tmp/external-test/my-skills");
         let dir = external_base_dir(skills_root);
         assert!(!dir.starts_with(skills_root));
@@ -3540,6 +3619,7 @@ mod tests {
         // For a not-yet-existing target, a relative path should namespace the
         // same as its cwd-absolutized form. We simulate by passing both forms
         // and asserting they match.
+        let _scratch = Scratch::new();
         let cwd = std::env::current_dir().unwrap();
         let rel = Path::new("nonexistent-skills-target-xyz");
         let abs = cwd.join(rel);
@@ -3550,6 +3630,7 @@ mod tests {
     fn external_base_dir_normalizes_redundant_segments() {
         // `./x`, `x`, and `a/../x` should all hash to the same namespace when
         // none of them exist on disk.
+        let _scratch = Scratch::new();
         let plain = external_base_dir(Path::new("nonexistent-norm-target"));
         let dot = external_base_dir(Path::new("./nonexistent-norm-target"));
         let parent = external_base_dir(Path::new("a/../nonexistent-norm-target"));
@@ -3579,35 +3660,45 @@ mod tests {
         assert_eq!(vouches_for("Skills/Foo/", "skills/foo"), cfg!(windows));
     }
 
-    /// A scratch directory only this test uses: the test lock held, and the
-    /// base, home and config paths all inside it until it is dropped, so
-    /// nothing reaches the live library.
-    struct Scratch {
-        tmp: tempfile::TempDir,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
+    /// Without the overrides, every way to the live profile panics and names
+    /// the fix, instead of answering with the developer's real folders
+    /// (sm-bcw).
+    #[test]
+    fn a_test_without_the_overrides_is_refused_the_live_profile() {
+        let _lock = test_base_dir_lock();
+        set_test_base_dir_override(None);
+        set_test_home_dir_override(None);
+        set_test_config_path_override(None);
 
-    impl Scratch {
-        fn new() -> Self {
-            let lock = test_base_dir_lock();
-            let tmp = tempfile::tempdir().unwrap();
-            set_test_base_dir_override(Some(tmp.path().join("base")));
-            set_test_home_dir_override(Some(tmp.path().join("home")));
-            set_test_config_path_override(Some(tmp.path().join("config.json")));
-            Self { tmp, _lock: lock }
+        let ways_in: [(&str, fn()); 4] = [
+            ("base_dir", || {
+                let _ = base_dir();
+            }),
+            ("home_base_dir", || {
+                let _ = home_base_dir();
+            }),
+            ("config_file_path", || {
+                let _ = config_file_path();
+            }),
+            ("normalize_path(\"~\")", || {
+                let _ = normalize_path("~");
+            }),
+        ];
+        for (way_in, reach) in ways_in {
+            let refusal = std::panic::catch_unwind(reach)
+                .expect_err(&format!("{way_in} answered with the live profile"));
+            let message = refusal.downcast_ref::<String>().map_or("", String::as_str);
+            assert!(
+                message.contains("set_test_home_dir_override"),
+                "{way_in}: {message}"
+            );
         }
 
-        fn path(&self) -> &Path {
-            self.tmp.path()
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            set_test_base_dir_override(None);
-            set_test_home_dir_override(None);
-            set_test_config_path_override(None);
-        }
+        // A refusal leaves no override poisoned: the next test can still use them.
+        let home = tempfile::tempdir().unwrap();
+        set_test_home_dir_override(Some(home.path().to_path_buf()));
+        assert_eq!(home_base_dir(), home.path().join(".skills-manager"));
+        set_test_home_dir_override(None);
     }
 
     #[test]

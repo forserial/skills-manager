@@ -369,6 +369,7 @@ pub fn start_file_watcher<R: tauri::Runtime>(app: tauri::AppHandle<R>, store: Ar
 #[cfg(test)]
 mod tests {
     use super::{collect_watch_paths, muted_at};
+    use crate::core::central_repo::Scratch;
     use crate::core::skill_store::{ProjectRecord, SkillStore};
     use std::fs;
     use tempfile::tempdir;
@@ -447,6 +448,7 @@ mod tests {
 
     #[test]
     fn linked_workspace_watch_paths_only_include_selected_roots() {
+        let _scratch = Scratch::new();
         let tmp = tempdir().unwrap();
         let db_path = tmp.path().join("watcher.db");
         let skills_root = tmp.path().join("external").join("skills");
@@ -496,6 +498,7 @@ mod tests {
 
     #[test]
     fn non_linked_project_skips_empty_skill_dirs() {
+        let _scratch = Scratch::new();
         let tmp = tempdir().unwrap();
         let db_path = tmp.path().join("watcher.db");
         let project_path = tmp.path().join("proj");
@@ -516,6 +519,7 @@ mod tests {
 
     #[test]
     fn non_linked_project_skips_missing_skill_dirs() {
+        let _scratch = Scratch::new();
         let tmp = tempdir().unwrap();
         let db_path = tmp.path().join("watcher.db");
         let project_path = tmp.path().join("proj");
@@ -533,6 +537,7 @@ mod tests {
 
     #[test]
     fn non_linked_project_watches_non_empty_skill_dirs() {
+        let _scratch = Scratch::new();
         let tmp = tempdir().unwrap();
         let db_path = tmp.path().join("watcher.db");
         let project_path = tmp.path().join("proj");
