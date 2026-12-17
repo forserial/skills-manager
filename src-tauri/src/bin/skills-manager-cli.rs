@@ -4371,10 +4371,15 @@ fn count_synced_targets_for_preset(store: &SkillStore, preset_id: &str) -> anyho
 /// `presets deactivate`: removes the preset's deployments. Closing the active
 /// preset leaves no preset active; it used to apply the first other preset,
 /// deploying skills nobody named (sm-sxw, owner decision 2026-12-17).
+///
+/// Which preset is active is read under the repo lock, so a preset another
+/// client applied while this waited for it counts as the active one and is
+/// re-synced, not closed.
 fn deactivate_preset(
     store: &SkillStore,
     reference: &str,
 ) -> anyhow::Result<PresetDeactivateReport> {
+    let _lock = RepoLock::acquire_foreground("cli presets deactivate")?;
     let preset = resolve_scenario(store, reference)?;
     let active = current_preset(store)?.map(|active| active.id);
     let is_active = active.as_deref() == Some(preset.id.as_str());
@@ -4382,7 +4387,8 @@ fn deactivate_preset(
 
     scenario_service::unsync_scenario_skills(store, &preset.id).map_err(map_app_err)?;
     if is_active {
-        store.clear_active_scenario()?;
+        // The app applies a preset without the lock; one it set meanwhile stays.
+        store.clear_active_scenario_if(&preset.id)?;
     } else if let Some(active_id) = active.as_deref() {
         // Unsyncing also removed the skills this preset shares with the
         // active one; re-syncing the active preset restores them. The close

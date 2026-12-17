@@ -1473,6 +1473,18 @@ impl SkillStore {
         Ok(())
     }
 
+    /// Clears the active mark only while it names `scenario_id`. A caller that
+    /// read the mark earlier then cannot clear one that another client set
+    /// since (sm-sxw).
+    pub fn clear_active_scenario_if(&self, scenario_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM active_scenario WHERE key = 'current' AND scenario_id = ?1",
+            params![scenario_id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_active_scenario(&self, scenario_id: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -2128,5 +2140,42 @@ mod tag_tests {
         let map = store.get_tags_map().unwrap();
         assert_eq!(map.get("a").unwrap(), &vec!["keep".to_string()]);
         assert!(map.get("b").is_none());
+    }
+}
+
+#[cfg(test)]
+mod active_scenario_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn scenario(id: &str) -> ScenarioRecord {
+        ScenarioRecord {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: None,
+            icon: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    /// A client that closes the preset it read as active leaves the mark of a
+    /// preset another client applied since (sm-sxw).
+    #[test]
+    fn a_conditional_clear_leaves_a_mark_naming_another_preset() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+        for id in ["closed", "applied"] {
+            store.insert_scenario(&scenario(id)).unwrap();
+        }
+
+        store.set_active_scenario("applied").unwrap();
+        store.clear_active_scenario_if("closed").unwrap();
+        let active = store.get_active_scenario_id().unwrap();
+        assert_eq!(active.as_deref(), Some("applied"));
+
+        store.clear_active_scenario_if("applied").unwrap();
+        assert_eq!(store.get_active_scenario_id().unwrap(), None);
     }
 }

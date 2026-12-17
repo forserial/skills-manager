@@ -456,3 +456,43 @@ fn deactivate_other_preset_probe() {
     assert_eq!(current.as_deref(), Some("active"));
     assert_eq!(deployed_skills(&library, &agent_dir), ["active-skill"]);
 }
+
+/// sm-sxw: closing the active preset while another client applies a
+/// different one. The close waits for the repo lock and only then reads which
+/// preset is active, so the applied preset stays active and deployed,
+/// including the skill it shares with the closed one.
+#[test]
+fn deactivating_a_preset_keeps_the_one_another_client_applied_meanwhile() {
+    run_probe("deactivate_while_another_applies_probe");
+}
+
+#[test]
+#[ignore = "run by deactivating_a_preset_keeps_the_one_another_client_applied_meanwhile in a child process"]
+fn deactivate_while_another_applies_probe() {
+    let Some(root) = probe_root() else { return };
+    let agent_dir = root.join("agent-skills");
+    let library = library_with_one_agent(&root, &agent_dir);
+    add_preset(&library, "closed", 0);
+    add_preset(&library, "applied", 1);
+    library.add_skill_to_scenario("applied", "closed-skill").unwrap();
+    sync_metadata::write_all_from_db(&library).unwrap();
+    apply(&library, "closed");
+    let cli = app_state::initialize_cli_store().unwrap();
+
+    let other_client = RepoLock::acquire_foreground("another client").unwrap();
+    let report = std::thread::scope(|scope| {
+        let deactivate = scope.spawn(|| deactivate_preset(&cli, "closed"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!deactivate.is_finished(), "the close did not wait for the repo lock");
+        apply(&library, "applied");
+        drop(other_client);
+        deactivate.join().unwrap()
+    })
+    .unwrap();
+
+    let expected = deactivate_report("closed", 0, Some("applied"));
+    assert_eq!(serde_json::to_value(&report).unwrap(), expected);
+    let current = current_preset(&cli).unwrap().map(|preset| preset.id);
+    assert_eq!(current.as_deref(), Some("applied"));
+    assert_eq!(deployed_skills(&library, &agent_dir), ["applied-skill", "closed-skill"]);
+}
