@@ -8,15 +8,21 @@ import { cleanup, mount } from "../test-utils/mount";
 import type { GitBackupStatus, GitBackupVersion, PendingConflict } from "../lib/tauri";
 import { Backup } from "./Backup";
 
-const { invoke, toast, refreshManagedSkills, refreshPresets } = vi.hoisted(() => ({
+const { invoke, toast, refreshManagedSkills, refreshPresets, listeners } = vi.hoisted(() => ({
   invoke: vi.fn(),
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn(), warning: vi.fn() },
   refreshManagedSkills: vi.fn(async () => {}),
   refreshPresets: vi.fn(async () => {}),
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.set(name, handler);
+    return () => listeners.delete(name);
+  }),
+}));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ writeText: vi.fn(async () => {}) }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => {}) }));
 vi.mock("sonner", () => ({ toast }));
@@ -105,6 +111,11 @@ function recoveryDialogIsOpen() {
   return node.textContent?.includes("settings.gitRecoverySubtitle") ?? false;
 }
 
+/** The text under the status card's title. */
+function statusCard(): string {
+  return node.querySelector("section h2")?.nextElementSibling?.textContent ?? "";
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
@@ -179,6 +190,46 @@ describe("a stop that names paths", () => {
     expect(recoveryDialogIsOpen()).toBe(false);
     expect(toast.error).toHaveBeenCalledTimes(1);
     expect(toast.error).toHaveBeenCalledWith(message, PATH_TOAST);
+  });
+});
+
+describe("the status card", () => {
+  const sevenPaths = ["s/1.md", "s/2.md", "s/3.md", "s/4.md", "s/5.md", "s/6.md", "s/7.md"];
+  // Left by an earlier push and an earlier automatic round.
+  const olderErrors = {
+    ...connected,
+    upstream_health: "push_failed" as const,
+    last_push_error: "fatal: unable to access 'https://git.test/me/backup.git/': Could not resolve host: git.test",
+    last_auto_error: "auto backup: commit refused by policy",
+  };
+
+  it("shows every path of the sync that just stopped, over older stored errors", async () => {
+    await render({ git_backup_status: olderErrors, git_backup_sync: failing(blockedByFiles(sevenPaths)) });
+    expect(statusCard()).toBe("settings.gitErrorNetwork");
+
+    await click("backup.actions.retry");
+
+    expect(toast.error).toHaveBeenCalledWith(
+      "sync blocked: untracked or ignored files are in the way of incoming skills: s/1.md, s/2.md, s/3.md, s/4.md, s/5.md and 2 more — move or delete them and sync again",
+      PATH_TOAST,
+    );
+    expect(statusCard()).toBe(blockedByFiles(sevenPaths));
+  });
+
+  it("gives way to an automatic round that finishes later", async () => {
+    await render({ git_backup_sync: failing(blockedByFiles(sevenPaths)) });
+    await click("backup.actions.backupNow");
+    expect(statusCard()).toBe(blockedByFiles(sevenPaths));
+
+    answering({ git_backup_status: { ...connected, last_auto_error: "auto backup: a newer failure" } });
+    await act(async () =>
+      listeners.get("backup-auto-completed")?.({
+        payload: { ok: false, pending: false, error: "auto backup: a newer failure" },
+      }),
+    );
+    await act(async () => {});
+
+    expect(statusCard()).toBe("settings.gitErrorGeneric (auto backup: a newer failure)");
   });
 });
 

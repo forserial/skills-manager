@@ -132,9 +132,12 @@ export function Backup() {
     (error: unknown) => mapGitErrorMessage(error, t),
     [t],
   );
-  const storedError = gitStatus?.last_push_error || gitStatus?.last_auto_error;
-  const backupError = storedError ? mapGitError(storedError) : operationError;
-  const backupErrorRaw = storedError || operationErrorRaw;
+  const storedError = gitStatus?.last_push_error || gitStatus?.last_auto_error || "";
+  // The sync this page last ran comes first: a stored error can describe an
+  // older push or automatic round, and a sync's toast leaves the full list of
+  // its blocked paths to this card. A later automatic round clears it.
+  const backupError = operationError ?? (storedError ? mapGitError(storedError) : null);
+  const backupErrorRaw = operationError === null ? storedError : operationErrorRaw;
 
   useEffect(() => onBackupStatusChanged(setGitStatus), []);
 
@@ -508,8 +511,8 @@ export function Backup() {
       await Promise.all([refreshGitStatus(true), refreshVersions()]);
     } catch (error) {
       const latest = await refreshGitStatus();
-      setBackupError(latest?.last_push_error ? null : mapGitError(error));
-      setBackupErrorRaw(latest?.last_push_error ? "" : getErrorMessage(error, ""));
+      setBackupError(mapGitError(error));
+      setBackupErrorRaw(getErrorMessage(error, ""));
       if (isBlockedOnBothDevicesError(error)) {
         // Object-merge block (§4 双侧声明): the fix is resolving the pending
         // conflict on one device — reclone/recovery would be wrong advice.

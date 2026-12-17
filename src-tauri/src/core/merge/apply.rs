@@ -198,7 +198,7 @@ pub fn object_merge_pull_unlocked(store: &SkillStore, skills_dir: &Path) -> Resu
     if !blockers.is_empty() {
         bail!(
             "sync blocked: untracked or ignored files are in the way of incoming skills: {} — move or delete them and sync again",
-            blockers.join(", ")
+            path_list(&blockers)
         );
     }
 
@@ -349,7 +349,7 @@ fn apply_fast_forward(
     if !blockers.is_empty() {
         bail!(
             "sync blocked: untracked or ignored files are in the way of incoming skills: {} — move or delete them and sync again",
-            blockers.join(", ")
+            path_list(&blockers)
         );
     }
 
@@ -467,7 +467,7 @@ fn check_old_client_writes(
             bail!(
                 "sync blocked: conflict markers found in {} (written by an old version): {}",
                 label,
-                markers.join(", ")
+                path_list(&markers)
             );
         }
     }
@@ -744,6 +744,23 @@ fn blocking_workdir_paths(
         }
     }
     Ok(blockers)
+}
+
+/// `paths` for a "sync blocked:" message, separated by ", ". A path that holds
+/// ", " itself, or begins with a quote, is written quoted, so the Backup page
+/// can still tell where each path ends when it shortens a long list.
+fn path_list(paths: &[String]) -> String {
+    let shown: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            if path.contains(", ") || path.starts_with('"') {
+                format!("{path:?}")
+            } else {
+                path.clone()
+            }
+        })
+        .collect();
+    shown.join(", ")
 }
 
 // ── pending projection (§4 SQLite 投影) ──
@@ -1085,8 +1102,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::object_merge_pull_unlocked;
     use super::test_hooks::{REFUSING_HOOK, UNDOING_HOOK, install_pre_commit_hook};
+    use super::{object_merge_pull_unlocked, path_list};
     use crate::core::skill_store::SkillStore;
     use crate::core::{central_repo, git_backup};
 
@@ -1154,6 +1171,20 @@ mod tests {
         git(&other, &["add", "-A"]);
         git(&other, &["commit", "-q", "-m", "from another device"]);
         git(&other, &["push", "-q", "origin", "main"]);
+    }
+
+    /// Ordinary paths read as before; only a path the separator could split,
+    /// or one that looks quoted already, is quoted (sm-0su).
+    #[test]
+    fn a_path_list_quotes_only_the_paths_that_hold_its_separator() {
+        let paths = ["a/one.md", "a/hello, world.md", "\"quoted\".md", "b/two, three", "b/x,y.md"]
+            .map(String::from);
+
+        assert_eq!(
+            path_list(&paths),
+            r#"a/one.md, "a/hello, world.md", "\"quoted\".md", "b/two, three", b/x,y.md"#
+        );
+        assert_eq!(path_list(&paths[..1]), "a/one.md");
     }
 
     /// P1's commit is judged by Git's answer, not by the tree it leaves: under

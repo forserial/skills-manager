@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import { describe, expect, it } from "vitest";
-import { gitErrorToast, mapGitErrorMessage } from "./gitErrors";
+import { gitErrorToast, isPathBearingGitError, mapGitErrorMessage } from "./gitErrors";
 
 const t = ((key: string) => key) as unknown as TFunction;
 
@@ -25,6 +25,35 @@ describe("an operation that stopped for local-only files", () => {
     expect(mapGitErrorMessage({ kind: "git", message: "CONFLICT in a file" }, t)).toBe(
       "settings.gitErrorConflict",
     );
+  });
+});
+
+// The backend's own words for sm-clv and sm-wm7: src-tauri/src/core/local_only_files.
+const ignoreRulesStopped =
+  "Restore stopped: the snapshot's ignore rules would let files that no backup holds into the backup: skill-a/.env — move them out of the library, then try again";
+const lateFilesKeptAside =
+  '"Use remote" finished, but files that no backup holds were written into the local copy while it ran: skill-a/draft.md — kept at C:\\Users\\me\\.skills-manager\\.sm-use-remote-recovery\\123\\parked\\skill-a';
+const remoteCopyKeptAside =
+  '"Use remote" was undone, but the remote copy was kept at C:\\Users\\me\\.skills-manager\\.sm-use-remote-recovery\\123\\placed\\skill-a';
+
+describe("a restore or \"Use remote\" that stopped or left files aside", () => {
+  it("shows the message with its paths", () => {
+    expect(mapGitErrorMessage({ kind: "git", message: ignoreRulesStopped }, t)).toBe(ignoreRulesStopped);
+    expect(mapGitErrorMessage({ kind: "git", message: lateFilesKeptAside }, t)).toBe(lateFilesKeptAside);
+    expect(mapGitErrorMessage({ kind: "git", message: remoteCopyKeptAside }, t)).toBe(
+      `settings.gitErrorFilesKeptAside (${remoteCopyKeptAside})`,
+    );
+  });
+
+  it("names paths, so its toast stays up with every path in it", () => {
+    for (const message of [ignoreRulesStopped, lateFilesKeptAside, remoteCopyKeptAside]) {
+      const error = { kind: "git", message };
+      expect(isPathBearingGitError(error)).toBe(true);
+      expect(gitErrorToast(error, t)).toEqual({
+        message: mapGitErrorMessage(error, t),
+        options: { duration: 12000 },
+      });
+    }
   });
 });
 
@@ -82,6 +111,26 @@ describe("a backup error as a toast", () => {
   it("names all of them when there are five or fewer", () => {
     const message = blockedByFiles(sevenPaths.slice(0, 5));
     expect(gitErrorToast({ kind: "git", message }, t).message).toBe(message);
+  });
+
+  // The backend quotes a path that holds ", " (path_list in apply.rs).
+  it("counts a quoted path with a comma in it as one path", () => {
+    const withComma = '"s/hello, world.md"';
+    const sixPaths = ["s/1.md", withComma, "s/3.md", "s/4.md", "s/5.md", "s/6.md"];
+
+    expect(gitErrorToast({ kind: "git", message: blockedByFiles(sixPaths) }, t).message).toBe(
+      'sync blocked: untracked or ignored files are in the way of incoming skills: s/1.md, "s/hello, world.md", s/3.md, s/4.md, s/5.md and 1 more — move or delete them and sync again',
+    );
+    const fiveListed = blockedByMarkers(sixPaths.slice(0, 5));
+    expect(gitErrorToast({ kind: "git", message: fiveListed }, t).message).toBe(fiveListed);
+  });
+
+  it("keeps a quoted path whole when it holds an escaped quote", () => {
+    const sixPaths = ["s/1.md", "s/2.md", "s/3.md", "s/4.md", '"s/say \\"hi, there\\".md"', "s/6.md"];
+
+    expect(gitErrorToast({ kind: "git", message: blockedByFiles(sixPaths) }, t).message).toBe(
+      'sync blocked: untracked or ignored files are in the way of incoming skills: s/1.md, s/2.md, s/3.md, s/4.md, "s/say \\"hi, there\\".md" and 1 more — move or delete them and sync again',
+    );
   });
 });
 

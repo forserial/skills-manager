@@ -17,6 +17,10 @@ const KEPT_ASIDE = "kept at";
  *  the list itself, and the advice after it (src-tauri/src/core/merge/apply.rs). */
 const SYNC_BLOCKED_PATH_LIST =
   /^(.*?sync blocked: (?:untracked or ignored files are in the way of incoming skills|conflict markers found in \w+ \(written by an old version\)): )(.+?)( — move or delete them and sync again)?$/s;
+/** One path of such a list and the ", " after it. The backend quotes a path
+ *  that holds ", " itself, escaping quotes and backslashes inside it
+ *  (`path_list` in apply.rs). */
+const LISTED_PATH = /("(?:[^"\\]|\\.)*"|(?:(?!, ).)+)(?:, |$)/gsy;
 /** As many paths as the backend names before it counts the rest
  *  (src-tauri/src/core/local_only_files.rs). */
 const TOAST_PATH_LIMIT = 5;
@@ -122,13 +126,13 @@ export function gitErrorToast(
 }
 
 /** `message` with a long "sync blocked:" path list cut to its first paths and
- *  a count of the rest. A path with ", " in it counts as two. */
+ *  a count of the rest. */
 function capSyncBlockedPaths(message: string): string {
   const match = SYNC_BLOCKED_PATH_LIST.exec(message);
   if (!match) return message;
 
   const [, lead, list, advice = ""] = match;
-  const paths = list.split(", ");
+  const paths = [...list.matchAll(LISTED_PATH)].map(([, path]) => path);
   if (paths.length <= TOAST_PATH_LIMIT) return message;
 
   const shown = paths.slice(0, TOAST_PATH_LIMIT).join(", ");
