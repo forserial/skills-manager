@@ -1699,6 +1699,52 @@ mod tests {
         assert!(sync_metadata::has_complete_skill_snapshot());
     }
 
+    /// The backup of a library with no skills holds its schema and presets
+    /// but not the empty folder of its skill records, which Git does not
+    /// keep. A clone of it is a whole snapshot: the preset arrives, the
+    /// folder is made and no failure marker is left (sm-1pg.3 A6).
+    #[test]
+    fn a_backup_of_no_skills_clones_into_a_new_library() {
+        let env = test_env();
+        init_backup_repo(&env.store).unwrap();
+        env.store
+            .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                id: "p1".to_string(),
+                name: "Work".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        commit_backup_snapshot(&env.store, "a preset").unwrap();
+        let remote = env._tmp.path().join("remote.git");
+        git(&env.skills_dir, &["clone", "--bare", ".", remote.to_str().unwrap()]);
+        let tracked = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&remote)
+            .args(["ls-tree", "-r", "--name-only", "HEAD"])
+            .output()
+            .unwrap();
+        let tracked = String::from_utf8_lossy(&tracked.stdout).to_string();
+        assert!(tracked.contains(".skills-manager/schema.json"), "{tracked}");
+        assert!(!tracked.contains(".skills-manager/skills/"), "{tracked}");
+
+        let fresh = env._tmp.path().join("fresh");
+        central_repo::set_test_base_dir_override(Some(fresh.clone()));
+        std::fs::create_dir_all(central_repo::skills_dir()).unwrap();
+        let store = SkillStore::new(&fresh.join("test.db")).unwrap();
+        clone_backup(&store, remote.to_str().unwrap(), false).unwrap();
+
+        let presets: Vec<String> =
+            store.get_all_scenarios().unwrap().into_iter().map(|p| p.name).collect();
+        assert!(presets.contains(&"Work".to_string()), "{presets:?}");
+        assert!(skill_names(&store).is_empty());
+        assert!(!reindex_failed_marker().exists());
+        assert!(sync_metadata::metadata_dir().join("skills").is_dir());
+    }
+
     const CREDENTIAL_PROBE_ENV: &str = "SKILLS_MANAGER_GIT_CMD_CREDENTIAL_PROBE";
     const URL_SECRET: &str = "sm-cli-url-secret-4c1e";
 

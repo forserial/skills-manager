@@ -140,12 +140,77 @@ pub fn has_complete_skill_snapshot() -> bool {
 }
 
 /// An error unless the skills snapshot is whole: a reindex never reads part
-/// of one, nor does a start open the library on it.
+/// of one, nor does a start open the library on it. The snapshot of a
+/// library with no skills is completed here: Git keeps no empty folder, so
+/// its clone has the schema without `skills/` (sm-1pg.3 A6).
 pub(crate) fn ensure_complete_skill_snapshot() -> Result<()> {
-    if !has_complete_skill_snapshot() {
-        bail!("incomplete sync metadata snapshot: missing schema.json or skills directory");
+    if has_complete_skill_snapshot() {
+        return Ok(());
     }
-    Ok(())
+    if is_snapshot_of_no_skills()? {
+        fs::create_dir_all(metadata_dir().join("skills"))?;
+        return Ok(());
+    }
+    bail!("incomplete sync metadata snapshot: missing schema.json or skills directory");
+}
+
+/// Whether the snapshot is one of no skills that Git left without its empty
+/// `skills/` folder: a valid schema file, no `skills/` entry at all, nothing
+/// in the library that could be a skill (any folder or link, a dangling one
+/// included) and no preset membership record. Anything else is part of a
+/// snapshot, which fails closed.
+fn is_snapshot_of_no_skills() -> Result<bool> {
+    let meta = metadata_dir();
+    match fs::symlink_metadata(meta.join("skills")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Ok(false),
+    }
+    if !has_valid_schema_file(&meta.join("schema.json")) {
+        return Ok(false);
+    }
+    Ok(!library_has_skill_entry(&central_repo::skills_dir())?
+        && !has_membership_record(&meta.join("scenario-skills"))?)
+}
+
+/// Whether `path` is a regular file holding a schema this app reads.
+fn has_valid_schema_file(path: &Path) -> bool {
+    let is_regular_file = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file());
+    is_regular_file
+        && fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<SchemaFile>(&raw).ok())
+            .is_some_and(|schema| schema.schema_version <= SCHEMA_VERSION)
+}
+
+/// Whether the library root holds anything but files beside the repository
+/// and the metadata: every skill is a folder, or a link to one.
+fn library_has_skill_entry(root: &Path) -> Result<bool> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if matches!(entry.file_name().to_str(), Some(".git" | ".skills-manager")) {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the membership folder holds anything but empty folders.
+fn has_membership_record(root: &Path) -> Result<bool> {
+    match fs::symlink_metadata(root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+        Ok(meta) if !meta.file_type().is_dir() => return Ok(true),
+        Ok(_) => {}
+    }
+    for entry in WalkDir::new(root).min_depth(1) {
+        if !entry?.file_type().is_dir() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[allow(dead_code)]
@@ -2536,6 +2601,47 @@ mod tests {
         let err = reindex_from_metadata_unlocked(&repo.store).unwrap_err();
         assert!(err.to_string().contains("incomplete sync metadata"));
         assert!(repo.store.get_skill_by_id("skill-1").unwrap().is_some());
+    }
+
+    /// Git keeps no empty folder, so the backup of a library with no skills
+    /// clones without `skills/`. That snapshot alone is completed: while the
+    /// library holds anything that could be a skill, a preset names a member
+    /// or the schema cannot be read, it is part of one (sm-1pg.3 A6).
+    #[test]
+    fn only_a_snapshot_of_no_skills_is_completed_without_its_records_folder() {
+        let repo = test_repo();
+        let meta = metadata_dir();
+        let root = central_repo::skills_dir();
+        fs::create_dir_all(&meta).unwrap();
+        write_schema().unwrap();
+
+        let folder = root.join("arrived");
+        fs::create_dir_all(&folder).unwrap();
+        ensure_complete_skill_snapshot().unwrap_err();
+        fs::remove_dir(&folder).unwrap();
+
+        let target = repo._tmp.path().join("elsewhere");
+        let link = root.join("linked");
+        fs::create_dir_all(&target).unwrap();
+        if link_folder(&target, &link) {
+            fs::remove_dir(&target).unwrap();
+            ensure_complete_skill_snapshot().unwrap_err();
+            fs::remove_dir(&link).or_else(|_| fs::remove_file(&link)).unwrap();
+        }
+
+        let members = meta.join("scenario-skills").join("p1");
+        fs::create_dir_all(&members).unwrap();
+        fs::write(members.join("skill-1.json"), "{}").unwrap();
+        ensure_complete_skill_snapshot().unwrap_err();
+        fs::remove_file(members.join("skill-1.json")).unwrap();
+
+        fs::write(meta.join("schema.json"), "{}").unwrap();
+        ensure_complete_skill_snapshot().unwrap_err();
+        write_schema().unwrap();
+
+        assert!(!meta.join("skills").exists());
+        ensure_complete_skill_snapshot().unwrap();
+        assert!(meta.join("skills").is_dir());
     }
 
     #[test]
