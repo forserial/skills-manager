@@ -3296,15 +3296,19 @@ fn run_remove(
     let mut failed = Vec::new();
     for r in references {
         match resolve_skill(store, r) {
-            Ok(skill) => ids.push(skill.id),
+            Ok(skill) => match cmd::library_dir(&skill.central_path) {
+                Ok(_) => ids.push(skill.id),
+                Err(e) => failed.push(format!("{r}: {e}")),
+            },
             Err(e) => failed.push(format!("{r}: {e}")),
         }
     }
 
     // Before the dry run returns: a preview must fail exactly where the real
-    // run would (24f74cd).
+    // run would (24f74cd), including for a skill recorded outside the
+    // library, which the real run never deletes (sm-1pg.3 A7).
     if !failed.is_empty() {
-        bail!("could not resolve every skill: {}", failed.join("; "));
+        bail!("could not remove every skill: {}", failed.join("; "));
     }
     if dry_run {
         return Ok(RemoveReport {

@@ -196,8 +196,34 @@ fn dry_runs_refuse_what_the_real_run_refuses() {
     run_probe("dry_run_probe");
 }
 
-/// A dry run used to preview a success for refs it could not resolve, and
-/// for an adopt `--git-url` that the real run refuses.
+/// A local skill row named `id` for the folder `dir`.
+fn local_row(id: &str, dir: &Path) -> SkillRecord {
+    SkillRecord {
+        id: id.to_string(),
+        name: id.to_string(),
+        description: None,
+        source_type: "local".to_string(),
+        source_ref: None,
+        source_ref_resolved: None,
+        source_subpath: None,
+        source_branch: None,
+        source_revision: None,
+        remote_revision: None,
+        central_path: dir.to_string_lossy().to_string(),
+        content_hash: None,
+        enabled: true,
+        created_at: 1,
+        updated_at: 1,
+        status: "ok".to_string(),
+        update_status: "local_only".to_string(),
+        last_checked_at: None,
+        last_check_error: None,
+    }
+}
+
+/// A dry run used to preview a success for refs it could not resolve, for
+/// a skill recorded outside the library, which the real run never deletes
+/// (sm-1pg.3 A7), and for an adopt `--git-url` that the real run refuses.
 #[test]
 #[ignore = "run by dry_runs_refuse_what_the_real_run_refuses in a child process"]
 fn dry_run_probe() {
@@ -205,29 +231,7 @@ fn dry_run_probe() {
     let store = open_library(&root);
     let kept = central_repo::skills_dir().join("kept");
     write_skill(&kept, "kept");
-    store
-        .insert_skill(&SkillRecord {
-            id: "kept".to_string(),
-            name: "kept".to_string(),
-            description: None,
-            source_type: "local".to_string(),
-            source_ref: None,
-            source_ref_resolved: None,
-            source_subpath: None,
-            source_branch: None,
-            source_revision: None,
-            remote_revision: None,
-            central_path: kept.to_string_lossy().to_string(),
-            content_hash: None,
-            enabled: true,
-            created_at: 1,
-            updated_at: 1,
-            status: "ok".to_string(),
-            update_status: "local_only".to_string(),
-            last_checked_at: None,
-            last_check_error: None,
-        })
-        .unwrap();
+    store.insert_skill(&local_row("kept", &kept)).unwrap();
 
     let refs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     let err = run_remove(&store, &refs(&["kept", "no-such-skill"]), false, true).unwrap_err();
@@ -235,6 +239,18 @@ fn dry_run_probe() {
     let preview = run_remove(&store, &refs(&["kept"]), false, true).unwrap();
     assert_eq!(preview.deleted, 1);
     assert!(kept.join("SKILL.md").is_file(), "a dry run deleted the skill");
+
+    let elsewhere = root.join("elsewhere").join("outside");
+    write_skill(&elsewhere, "outside");
+    store.insert_skill(&local_row("outside", &elsewhere)).unwrap();
+    for dry_run in [true, false] {
+        let err = run_remove(&store, &refs(&["kept", "outside"]), true, dry_run).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("outside: This skill is recorded outside the library"), "{message}");
+        assert!(store.get_skill_by_id("outside").unwrap().is_some());
+        assert!(store.get_skill_by_id("kept").unwrap().is_some());
+        assert!(elsewhere.join("SKILL.md").is_file() && kept.join("SKILL.md").is_file());
+    }
 
     let scan = root.join("agent-skills");
     write_skill(&scan.join("one"), "one");
@@ -244,5 +260,5 @@ fn dry_run_probe() {
     assert!(format!("{err:#}").contains("exactly one adoptable skill"), "{err:#}");
     let preview = run_adopt(&store, &[scan.join("one")], git_url, None, true).unwrap();
     assert_eq!(preview.candidates.len(), 1);
-    assert_eq!(library_skill_names(&store), vec!["kept".to_string()]);
+    assert_eq!(library_skill_names(&store), vec!["kept".to_string(), "outside".to_string()]);
 }
