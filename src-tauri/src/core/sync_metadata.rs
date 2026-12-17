@@ -777,14 +777,15 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
         let previous = existing_by_id.get(&meta.skill_id);
         // The name the record keeps (9d54a1c). A record written before names
         // were kept has none: this device's row keeps the name it was
-        // installed under, while its folder has not moved. A folder a
-        // snapshot moved is named by what it holds.
+        // installed under, while its folder has not moved, however its path
+        // is spelled (sm-1pg.3 A3). A folder a snapshot moved is named by
+        // what it holds.
         let name = meta
             .installed_name()
             .map(str::to_string)
             .or_else(|| {
                 previous
-                    .filter(|prev| Path::new(&prev.central_path) == skill_dir)
+                    .filter(|prev| is_same_skill_folder(Path::new(&prev.central_path), &skill_dir))
                     .map(|prev| prev.name.clone())
                     .filter(|name| !name.trim().is_empty())
             })
@@ -2194,6 +2195,35 @@ fn is_within(path: &Path, root: &Path) -> bool {
 /// Whether `a` and `b` are the same folder, however each is spelled.
 fn is_same_folder(a: &Path, b: &Path) -> bool {
     central_repo::relative_below(a, b).is_some_and(|rel| rel.as_os_str().is_empty())
+}
+
+/// Whether `a` and `b` are the same skill folder, however each is spelled
+/// (sm-1pg.3 A3): [`is_same_folder`], or, where either is a link leading
+/// nowhere and so cannot be resolved, the same name in the same parent.
+pub(crate) fn is_same_skill_folder(a: &Path, b: &Path) -> bool {
+    if is_same_folder(a, b) {
+        return true;
+    }
+    let is_unresolvable = |path: &Path| dunce::canonicalize(path).is_err();
+    if !is_unresolvable(a) && !is_unresolvable(b) {
+        return false;
+    }
+    match (a.parent(), a.file_name(), b.parent(), b.file_name()) {
+        (Some(parent_a), Some(name_a), Some(parent_b), Some(name_b)) => {
+            is_same_folder_name(name_a, name_b) && is_same_folder(parent_a, parent_b)
+        }
+        _ => false,
+    }
+}
+
+/// Whether two folder names are the same as this platform compares names:
+/// without regard to case on Windows.
+fn is_same_folder_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 /// `central_path`'s parts below the skills folder, `/`-separated, however

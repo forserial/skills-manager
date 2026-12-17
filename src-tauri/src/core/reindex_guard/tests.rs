@@ -622,3 +622,113 @@ fn an_unreachable_skill_takes_the_name_its_record_keeps() {
     assert_eq!(name_with(&meta, None), "linked");
     assert_eq!(name_with(&meta, Some(&previous)), "row-name");
 }
+
+// ── sm-1pg.3 A3: a record without a name keeps the row's only at its folder ──
+
+/// A record written before names were kept, for the skill in `dir`.
+fn nameless_meta(id: &str, dir: &str) -> SkillMetaFile {
+    SkillMetaFile {
+        schema_version: 1,
+        skill_id: id.to_string(),
+        name: None,
+        path: dir.to_string(),
+        path_key: sync_metadata::path_key(dir),
+        enabled: true,
+        tags: Vec::new(),
+        source: SourceMeta {
+            source_type: "local".to_string(),
+            ref_: None,
+            subpath: None,
+            branch: None,
+        },
+    }
+}
+
+fn row_named(id: &str, name: &str, central_path: &Path) -> SkillRecord {
+    SkillRecord { name: name.to_string(), ..record(id, central_path) }
+}
+
+fn name_of(store: &SkillStore, id: &str) -> String {
+    store.get_skill_by_id(id).unwrap().unwrap().name
+}
+
+/// A reachable folder whose row spells its path through a linked parent, or
+/// in other case on Windows, keeps the row's name; a folder the record moved
+/// is named by what it holds.
+#[test]
+fn a_nameless_record_keeps_the_row_name_of_the_same_folder_however_spelled() {
+    let lib = lib();
+    let alias = lib.tmp.path().join("alias-skills");
+    if !link_dir(&central_repo::skills_dir(), &alias) {
+        eprintln!("skipped: cannot create a directory link here");
+        return;
+    }
+    add_skill(&lib.store, "plain");
+    let guide = skill_dir("guide");
+    lib.store.insert_skill(&row_named("guide", "team-guide", &alias.join("guide"))).unwrap();
+    write_record_file("guide", "guide");
+    if cfg!(windows) {
+        skill_dir("cased-guide");
+        let cased = central_repo::skills_dir().join("CASED-GUIDE");
+        lib.store.insert_skill(&row_named("cased", "team-cased", &cased)).unwrap();
+        write_record_file("cased", "cased-guide");
+    }
+    skill_dir("new-home");
+    let old_home = central_repo::skills_dir().join("old-home");
+    lib.store.insert_skill(&row_named("moved", "stale-name", &old_home)).unwrap();
+    write_record_file("moved", "new-home");
+
+    sync_metadata::reindex_from_metadata_unlocked(&lib.store).unwrap();
+
+    let kept = lib.store.get_skill_by_id("guide").unwrap().unwrap();
+    assert_eq!(kept.name, "team-guide");
+    assert_eq!(kept.central_path, guide.to_string_lossy());
+    if cfg!(windows) {
+        assert_eq!(name_of(&lib.store, "cased"), "team-cased");
+    }
+    assert_eq!(name_of(&lib.store, "moved"), "new-home");
+}
+
+/// A folder that is a link leading nowhere keeps the row's name while the
+/// row names that same link, through a linked parent or in other case on
+/// Windows; a moved one takes its link's name, and a name the record keeps
+/// follows it anywhere.
+#[test]
+fn a_dangling_nameless_record_keeps_the_row_name_only_at_the_same_folder() {
+    let lib = lib();
+    let alias = lib.tmp.path().join("alias-skills");
+    let target = lib.tmp.path().join("external").join("linked");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("SKILL.md"), "---\nname: upstream-linked\n---\nbody\n").unwrap();
+    let link = central_repo::skills_dir().join("linked");
+    if !link_dir(&central_repo::skills_dir(), &alias) || !link_dir(&target, &link) {
+        eprintln!("skipped: cannot create a directory link here");
+        return;
+    }
+    add_skill(&lib.store, "plain");
+    lib.store.insert_skill(&row_named("linked", "team-linked", &alias.join("linked"))).unwrap();
+    write_record_file("linked", "linked");
+    std::fs::remove_dir_all(lib.tmp.path().join("external")).unwrap();
+    assert!(!link.is_dir() && dunce::canonicalize(&link).is_err());
+
+    sync_metadata::reindex_from_metadata_unlocked(&lib.store).unwrap();
+
+    let kept = lib.store.get_skill_by_id("linked").unwrap().unwrap();
+    assert_eq!(kept.name, "team-linked");
+    assert_eq!(kept.central_path, link.to_string_lossy());
+
+    let mut meta = nameless_meta("linked", "linked");
+    let name_with = |meta: &SkillMetaFile, row_path: &Path| {
+        let previous = row_named("linked", "team-linked", row_path);
+        super::unreachable_record(meta, &link, Some(&previous), 7).name
+    };
+    if cfg!(windows) {
+        let cased = central_repo::skills_dir().join("LINKED");
+        assert_eq!(name_with(&meta, &cased), "team-linked");
+    }
+    let old_home = central_repo::skills_dir().join("old-home");
+    assert_eq!(name_with(&meta, &old_home), "linked");
+    meta.name = Some("custom-linked".to_string());
+    assert_eq!(name_with(&meta, &old_home), "custom-linked");
+    assert_eq!(name_with(&meta, &alias.join("linked")), "custom-linked");
+}
