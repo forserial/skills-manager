@@ -597,6 +597,42 @@ fn copy_retry_probe() {
     assert!(baseline::replaced_ignore_files(&id).unwrap().is_empty());
 }
 
+/// Codex #22: deleting a `.gitignore` from a deployed copy is an edit there.
+/// Rewriting the copy for an update would bring the file back, so the update
+/// asks first.
+#[test]
+fn a_gitignore_deleted_from_a_copy_is_not_brought_back_unasked() {
+    run_probe("gitignore::deleted_in_copy_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_gitignore_deleted_from_a_copy_is_not_brought_back_unasked"]
+fn deleted_in_copy_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let up = Upstream::new(
+        &root,
+        "up",
+        &[(".gitignore", b"dist/\n"), ("notes.md", b"v1\n")],
+    );
+    let (id, _dest) = install(&repo.store, &up, "demo");
+    let target = root.join("agent/demo");
+    let copy = deploy_copy(&repo.store, &id, &target);
+    fs::remove_file(target.join(".gitignore")).unwrap();
+    up.commit(&[("notes.md", b"v2\n")], &[]);
+
+    let held = unattended(&repo.store, &id).unwrap();
+    assert!(held.is_held());
+    let listed: Vec<(&str, &str)> = held
+        .pending_removals
+        .iter()
+        .map(|removal| (removal.location.as_str(), removal.path.as_str()))
+        .collect();
+    assert_eq!(listed, vec![(copy.tool.as_str(), ".gitignore")]);
+    assert_eq!(read(&target, ".gitignore"), None);
+    assert_eq!(read(&target, "notes.md").unwrap(), b"v1\n");
+}
+
 // ── 4. baselines from before `.gitignore` was recorded ──
 
 #[test]

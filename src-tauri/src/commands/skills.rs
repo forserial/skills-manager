@@ -212,9 +212,10 @@ pub(crate) fn pending_removals_for(
 }
 
 /// The `.gitignore` files of a deployed copy at `target` that were edited
-/// there (they differ from the library's) and that rewriting the copy from
-/// `staged` would replace with different rules (sm-21g). One `staged` lacks
-/// is a removal already.
+/// there (they differ from the library's, or the copy lacks one the library
+/// has) and that rewriting the copy from `staged` would replace or bring back
+/// (sm-21g, Codex #22). One `staged` lacks is a removal already, so only the
+/// paths `staged` has can be listed.
 fn replaced_target_ignore_files(
     library: &Path,
     target: &Path,
@@ -231,11 +232,11 @@ fn replaced_target_ignore_files(
             .map(|file| (file.path, file.sha256))
             .collect())
     };
-    let (library, staged) = (index(library)?, index(staged)?);
-    let mut replaced: Vec<String> = index(target)?
+    let (library, target) = (index(library)?, index(target)?);
+    let mut replaced: Vec<String> = index(staged)?
         .into_iter()
-        .filter(|(path, sha)| library.get(path) != Some(sha))
-        .filter(|(path, sha)| staged.get(path).is_some_and(|new| new != sha))
+        .filter(|(path, _)| target.get(path) != library.get(path))
+        .filter(|(path, new)| target.get(path) != Some(new))
         .map(|(path, _)| path)
         .collect();
     replaced.sort();
