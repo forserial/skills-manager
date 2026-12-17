@@ -1571,18 +1571,19 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
     }
 }
 
+/// The files a restore writes itself, after its checkout.
+const RESTORE_APP_FILES: [&str; 2] = [".gitignore", protocol::PROTOCOL_FILE_REL];
+
 /// Stage what a restore changed: tracked files, and the app's own files when
 /// the snapshot lacks them. A file that the snapshot's rules let in stops
 /// the restore instead of riding into this commit or the next backup (sm-clv).
 fn stage_restore(skills_dir: &Path) -> Result<()> {
-    const APP_FILES: [&str; 2] = [".gitignore", protocol::PROTOCOL_FILE_REL];
-
     run_git_checked(skills_dir, &["add", "-u"])?;
-    local_only_files::ensure_restore_lets_nothing_in(skills_dir, &APP_FILES)?;
+    local_only_files::ensure_restore_lets_nothing_in(skills_dir, &RESTORE_APP_FILES)?;
     // Named one by one, Git refuses a path that a rule ignores.
     let new_app_files = run_git(
         skills_dir,
-        &[&["ls-files", "--others", "--exclude-standard", "--"][..], &APP_FILES].concat(),
+        &[&["ls-files", "--others", "--exclude-standard", "--"][..], &RESTORE_APP_FILES].concat(),
     )?;
     let new_app_files: Vec<&str> = new_app_files.lines().collect();
     if !new_app_files.is_empty() {
@@ -1615,7 +1616,8 @@ fn has_staged_changes(skills_dir: &Path) -> Result<bool> {
 ///
 /// First the index forgets what the restore staged: a file that only the
 /// restore put into the index would otherwise be deleted from disk (sm-tw2).
-/// When that fails, the working files stay as they are (sm-awi).
+/// When that fails, the working files stay as they are (sm-awi), and so they
+/// do when a file saved while the restore ran would be overwritten (Codex #7).
 fn roll_back_restore(
     skills_dir: &Path,
     target: &str,
@@ -1631,6 +1633,15 @@ fn roll_back_restore(
             "Restore failed part way, and its automatic rollback left the files as they are: \
              resetting the index failed ({e:#}). The state before the restore is the \
              snapshot {safety_tag}"
+        ));
+    }
+    let loses_nothing = oid(safety).and_then(|safety| {
+        local_only_files::ensure_rollback_loses_nothing(skills_dir, safety, oid(target)?, &RESTORE_APP_FILES)
+    });
+    if let Err(e) = loses_nothing {
+        return failure.context(format!(
+            "Restore failed part way, and its automatic rollback left the files as they are: \
+             {e:#}. The state before the restore is the snapshot {safety_tag}"
         ));
     }
     if let Err(e) = run_git_checked(skills_dir, &["read-tree", "--reset", "-u", safety]) {

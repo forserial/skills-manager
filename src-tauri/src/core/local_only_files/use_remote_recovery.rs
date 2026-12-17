@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use super::hidden_edits::{self, TrackedFile};
 use super::ignore_rules::IgnoreRules;
-use super::{LOST_FILES, SafetySnapshot, name_paths, open_repository, with_slashes};
+use super::{LOST_FILES, SafetySnapshot, collect_files, git_path_text, name_paths, open_repository};
 use crate::core::central_repo;
 use crate::core::repo_lock::{self, RepoLock};
 
@@ -348,7 +348,8 @@ impl UseRemoteRecovery {
         let content = repo.find_tree(Oid::from_str(&remote.content)?)?;
         let mut held = HashMap::new();
         content.walk(TreeWalkMode::PreOrder, |folder, entry| {
-            if let (Some(ObjectType::Blob), Some(name)) = (entry.kind(), entry.name()) {
+            if entry.kind() == Some(ObjectType::Blob) {
+                let name = git_path_text(entry.name_bytes());
                 held.insert(format!("{}/{folder}{name}", remote.path), entry.id());
             }
             TreeWalkResult::Ok
@@ -518,25 +519,6 @@ fn unaccounted(
 
     let disposable = IgnoreRules::standard(skills_dir)?.ignored(&unaccounted)?;
     Ok(unaccounted.into_iter().filter(|path| !disposable.contains(path)).collect())
-}
-
-/// The library paths of the files and links at or below `path` under `root`.
-fn collect_files(root: &Path, path: &Path, files: &mut Vec<String>) -> Result<()> {
-    let found = match std::fs::symlink_metadata(root.join(path)) {
-        Ok(found) => found,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
-    };
-    if !found.is_dir() {
-        files.push(with_slashes(path));
-        return Ok(());
-    }
-    let entries = std::fs::read_dir(root.join(path))
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    for entry in entries {
-        collect_files(root, &path.join(entry?.file_name()), files)?;
-    }
-    Ok(())
 }
 
 fn create_parent(path: &Path) -> Result<()> {

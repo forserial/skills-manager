@@ -9,17 +9,18 @@
 //! itself and compares it with the snapshot.
 
 use std::collections::BTreeSet;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use git2::{ObjectType, Oid};
 
-use super::git_records;
+use super::{git_path_bytes, git_records, native, output_with_input};
 use crate::core::git_command::git_command;
 
-/// A file of the safety snapshot: its path, as Git writes it, and its blob.
+/// A file of the safety snapshot: its path, as Git writes it in the form of
+/// [`super::git_path_text`], and its blob.
 #[derive(Debug, Clone)]
 pub(super) struct TrackedFile {
     pub(super) path: String,
@@ -54,7 +55,8 @@ pub(super) fn assumed_unchanged(skills_dir: &Path) -> Result<Vec<String>> {
 
 /// The files of `tracked` whose bytes on disk the snapshot does not hold. A
 /// file that is not on disk is safe: nothing of it would be lost. That
-/// includes a sparse entry left out of the checkout on purpose.
+/// includes a sparse entry left out of the checkout on purpose. A file this
+/// system has no name for counts as changed.
 pub(super) fn find(skills_dir: &Path, tracked: &[TrackedFile]) -> Result<Edits> {
     find_under(skills_dir, skills_dir, tracked)
 }
@@ -66,7 +68,10 @@ pub(super) fn find_under(root: &Path, skills_dir: &Path, tracked: &[TrackedFile]
     let mut edits = Edits::default();
     let mut unsure = Vec::new();
     for file in tracked {
-        let on_disk = root.join(&file.path);
+        let Some(on_disk) = native(root, &file.path) else {
+            edits.changed.insert(file.path.clone());
+            continue;
+        };
         let found = match std::fs::symlink_metadata(&on_disk) {
             Ok(found) => found,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -96,10 +101,23 @@ pub(super) fn find_under(root: &Path, skills_dir: &Path, tracked: &[TrackedFile]
     Ok(edits)
 }
 
-/// The blob Git stores for a symbolic link: the path it points to.
+/// The blob Git stores for a symbolic link: the path it points to, byte for
+/// byte. Only Git for Windows writes a `\` in it as `/`; on Unix that is a
+/// character of a name like any other.
 fn link_blob(link: &Path) -> Result<Oid> {
-    let target = std::fs::read_link(link)?.to_string_lossy().replace('\\', "/");
-    Ok(Oid::hash_object(ObjectType::Blob, target.as_bytes())?)
+    let target = std::fs::read_link(link)?;
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        target.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = target
+        .to_str()
+        .context("the link points to a path that is not Unicode")?
+        .replace('\\', "/")
+        .into_bytes();
+    Ok(Oid::hash_object(ObjectType::Blob, &bytes)?)
 }
 
 /// The blob `git add` would make of each file, through the line-ending
@@ -120,7 +138,8 @@ fn clean_blobs(root: &Path, skills_dir: &Path, files: &[&TrackedFile]) -> Vec<Op
     files
         .iter()
         .map(|file| {
-            let output = hash_object(root, skills_dir).args(["--", &file.path]).output().ok()?;
+            let path = native(Path::new(""), &file.path)?;
+            let output = hash_object(root, skills_dir).arg("--").arg(path).output().ok()?;
             output.status.success().then_some(())?;
             Oid::from_str(String::from_utf8_lossy(&output.stdout).trim()).ok()
         })
@@ -141,19 +160,11 @@ fn hash_object(root: &Path, skills_dir: &Path) -> Command {
 }
 
 fn hash_listed(root: &Path, skills_dir: &Path, files: &[&TrackedFile]) -> Result<Vec<Option<Oid>>> {
-    let mut child = hash_object(root, skills_dir)
-        .arg("--stdin-paths")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("failed to run git")?;
-    let listing: String = files.iter().map(|file| format!("{}\n", file.path)).collect();
-    let mut stdin = child.stdin.take().context("git hash-object has no input")?;
-    let written = stdin.write_all(listing.as_bytes());
-    drop(stdin);
-    let output = child.wait_with_output()?;
-    written?;
+    let listing: Vec<u8> = files
+        .iter()
+        .flat_map(|file| git_path_bytes(&file.path).into_iter().chain([b'\n']))
+        .collect();
+    let output = output_with_input(hash_object(root, skills_dir).arg("--stdin-paths"), &listing)?;
     anyhow::ensure!(output.status.success(), "git hash-object failed");
 
     let blobs: Vec<Option<Oid>> = String::from_utf8_lossy(&output.stdout)

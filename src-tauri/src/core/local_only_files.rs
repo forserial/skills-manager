@@ -25,11 +25,15 @@
 
 mod hidden_edits;
 mod ignore_rules;
+#[cfg(test)]
+mod tests;
 mod use_remote_recovery;
 
 use std::collections::{BTreeSet, HashSet};
-use std::io::ErrorKind;
+use std::fmt::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, bail};
 use git2::{Delta, FileMode, Oid, Repository, Tree, TreeWalkMode, TreeWalkResult};
@@ -100,6 +104,84 @@ pub(crate) fn ensure_restore_lets_nothing_in(skills_dir: &Path, app_files: &[&st
         return Err(letting_in(&let_in));
     }
     Ok(())
+}
+
+/// Stops the rollback of a failed restore from the tree `target_tree`, which
+/// the index holds, to the safety snapshot `safety_tree` that would overwrite
+/// or delete a file neither tree holds: one saved while the restore ran
+/// (Codex #7). `read-tree --reset -u` writes every path the trees differ at
+/// and every tracked file that differs from the index, and clears what is in
+/// the way of either. The restore rewrites `app_files` itself.
+pub(crate) fn ensure_rollback_loses_nothing(
+    skills_dir: &Path,
+    safety_tree: Oid,
+    target_tree: Oid,
+    app_files: &[&str],
+) -> Result<()> {
+    let repo = open_repository(skills_dir)?;
+    let (safety_tree, target_tree) = (repo.find_tree(safety_tree)?, repo.find_tree(target_tree)?);
+
+    let mut rewritten = BTreeSet::new();
+    for delta in repo.diff_tree_to_tree(Some(&target_tree), Some(&safety_tree), None)?.deltas() {
+        for file in [delta.old_file(), delta.new_file()] {
+            rewritten.extend(file.path_bytes().map(git_path_text));
+        }
+    }
+    rewritten.extend(git_records(skills_dir, &["diff-files", "--name-only", "-z"])?);
+    rewritten.extend(hidden_edits::assumed_unchanged(skills_dir)?);
+
+    let mut saved = BTreeSet::new();
+    for path in rewritten.iter().filter(|path| !app_files.contains(&path.as_str())) {
+        files_at_and_in_the_way(skills_dir, path, &mut saved)?;
+    }
+    for tree in [&target_tree, &safety_tree] {
+        let held = files_held_by(skills_dir, tree, &saved)?;
+        saved.retain(|file| !held.contains(file));
+    }
+    if !saved.is_empty() {
+        bail!("{LOST_FILES} were saved while it ran: {}", name_paths(&saved));
+    }
+    Ok(())
+}
+
+/// Adds the files on disk at `path`, below it when it is a folder, and in
+/// place of a folder above it. A path this system has no name for counts as
+/// one of them.
+fn files_at_and_in_the_way(skills_dir: &Path, path: &str, files: &mut BTreeSet<String>) -> Result<()> {
+    let Some(relative) = native(Path::new(""), path) else {
+        files.insert(path.to_string());
+        return Ok(());
+    };
+    for folder in parent_folders(path) {
+        let is_file = native(skills_dir, folder)
+            .and_then(|folder| std::fs::symlink_metadata(folder).ok())
+            .is_some_and(|found| !found.is_dir());
+        if is_file {
+            files.insert(folder.to_string());
+            return Ok(());
+        }
+    }
+    let mut found = Vec::new();
+    collect_files(skills_dir, &relative, &mut found)?;
+    files.extend(found);
+    Ok(())
+}
+
+/// The files of `files` whose bytes on disk `tree` holds at their paths.
+fn files_held_by(skills_dir: &Path, tree: &Tree, files: &BTreeSet<String>) -> Result<HashSet<String>> {
+    let tracked: Vec<TrackedFile> = files
+        .iter()
+        .filter_map(|file| {
+            let entry = tree.get_path(&native(Path::new(""), file)?).ok()?;
+            holds_bytes(entry.filemode()).then(|| TrackedFile { path: file.clone(), blob: entry.id() })
+        })
+        .collect();
+    let edits = hidden_edits::find(skills_dir, &tracked)?;
+    Ok(tracked
+        .into_iter()
+        .map(|file| file.path)
+        .filter(|file| !edits.changed.contains(file))
+        .collect())
 }
 
 fn letting_in(paths: &BTreeSet<String>) -> anyhow::Error {
@@ -185,13 +267,18 @@ fn files_the_restore_rewrites(
     let mut rewritten = Vec::new();
     for delta in diff.deltas().filter(|delta| delta.status() != Delta::Added) {
         let old = delta.old_file();
-        if let (Some(path), true) = (old.path(), holds_bytes(i32::from(old.mode()))) {
-            rewritten.push(TrackedFile { path: with_slashes(path), blob: old.id() });
+        if let (Some(path), true) = (old.path_bytes(), holds_bytes(i32::from(old.mode()))) {
+            rewritten.push(TrackedFile { path: git_path_text(path), blob: old.id() });
         }
     }
 
     for path in hidden_edits::assumed_unchanged(skills_dir)? {
-        let Ok(entry) = safety_tree.get_path(Path::new(&path)) else {
+        let Some(relative) = native(Path::new(""), &path) else {
+            // No name for it here to read it by: it counts as changed.
+            rewritten.push(TrackedFile { path, blob: Oid::zero() });
+            continue;
+        };
+        let Ok(entry) = safety_tree.get_path(&relative) else {
             continue;
         };
         if holds_bytes(entry.filemode()) {
@@ -234,12 +321,13 @@ fn files_the_restore_lets_in(
 
     let rules = IgnoreRules::new(skills_dir)?;
     for file in ignored.iter().filter(|file| is_ignore_file(file)) {
-        rules.write(file, &std::fs::read(skills_dir.join(file))?)?;
+        let on_disk = native(skills_dir, file).with_context(|| format!("cannot read {file} here"))?;
+        rules.write(file, &std::fs::read(on_disk)?)?;
     }
     let mut root_rules = String::new();
     let mut failure = None;
     target_tree.walk(TreeWalkMode::PreOrder, |folder, entry| {
-        let path = format!("{folder}{}", entry.name().unwrap_or_default());
+        let path = format!("{folder}{}", git_path_text(entry.name_bytes()));
         if !is_ignore_file(&path) || !holds_bytes(entry.filemode()) {
             return TreeWalkResult::Ok;
         }
@@ -458,7 +546,8 @@ fn disposable_files(skills_dir: &Path) -> Result<Vec<String>> {
 }
 
 /// Runs a Git command that prints records separated by NUL, which is also how
-/// it prints a path without quoting it.
+/// it prints a path without quoting it. Paths in them are in the form of
+/// [`git_path_text`].
 fn git_records(skills_dir: &Path, args: &[&str]) -> Result<Vec<String>> {
     let output = git_command()
         .arg("-C")
@@ -474,13 +563,101 @@ fn git_records(skills_dir: &Path, args: &[&str]) -> Result<Vec<String>> {
         .stdout
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty())
-        .map(|record| String::from_utf8_lossy(record).into_owned())
+        .map(git_path_text)
         .collect())
 }
 
-/// `path` as Git writes it, on Windows too.
+/// Runs `command` with `input` on its standard input. Git answers path by
+/// path while it reads them, so its output is read as the input is written:
+/// a pipe left full on either side would stop both for good, with the
+/// library locked.
+fn output_with_input(command: &mut Command, input: &[u8]) -> Result<Output> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to run git")?;
+    let mut stdin = child.stdin.take().context("git takes no input")?;
+    let (written, output) = std::thread::scope(|scope| {
+        // The input closes when the thread ends, and Git then finishes.
+        let writer = scope.spawn(move || stdin.write_all(input));
+        let output = child.wait_with_output();
+        (writer.join(), output)
+    });
+    let output = output.context("failed to run git")?;
+    written
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .context("failed to pass the paths to git")?;
+    Ok(output)
+}
+
+/// A path as Git holds it, as text that keeps every byte: UTF-8 stays as it
+/// is, and any other byte becomes a NUL and its two hex digits. No path holds
+/// a NUL, so no two paths share a text, and [`native`] finds the very file.
+fn git_path_text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            let _ = write!(text, "\0{byte:02x}");
+        }
+    }
+    text
+}
+
+/// The bytes of a path that [`git_path_text`] wrote.
+fn git_path_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut parts = text.split('\0');
+    bytes.extend_from_slice(parts.next().unwrap_or_default().as_bytes());
+    for part in parts {
+        let (hex, rest) = part.split_at(2.min(part.len()));
+        bytes.extend(u8::from_str_radix(hex, 16).ok());
+        bytes.extend_from_slice(rest.as_bytes());
+    }
+    bytes
+}
+
+/// Where the file at `path`, in the form of [`git_path_text`], is under
+/// `root`: by its very bytes on Unix. Elsewhere a path that is not UTF-8 has
+/// no name to find it by, and `None` says so: never a file of a name close
+/// to it.
+fn native(root: &Path, path: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(root.join(std::ffi::OsStr::from_bytes(&git_path_bytes(path))))
+    }
+    #[cfg(not(unix))]
+    {
+        (!path.contains('\0')).then(|| root.join(path))
+    }
+}
+
+/// The paths in the library of the files and links at or below `path` under
+/// `root`, a folder laid out as the library is.
+fn collect_files(root: &Path, path: &Path, files: &mut Vec<String>) -> Result<()> {
+    let found = match std::fs::symlink_metadata(root.join(path)) {
+        Ok(found) => found,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("failed to read {}", path.display())),
+    };
+    if !found.is_dir() {
+        files.push(with_slashes(path));
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(root.join(path))
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    for entry in entries {
+        collect_files(root, &path.join(entry?.file_name()), files)?;
+    }
+    Ok(())
+}
+
+/// `path` as Git writes it, on Windows too, in the form of [`git_path_text`].
 fn with_slashes(path: &Path) -> String {
-    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    let parts: Vec<_> = path.iter().map(|part| git_path_text(part.as_encoded_bytes())).collect();
     parts.join("/")
 }
 
@@ -490,10 +667,11 @@ fn parent_folders(path: &str) -> impl Iterator<Item = &str> {
 }
 
 fn name_paths(paths: &BTreeSet<String>) -> String {
-    let named: Vec<&str> = paths
+    // A byte that is not UTF-8 shows as `\xNN`.
+    let named: Vec<String> = paths
         .iter()
         .take(MAX_NAMED_PATHS)
-        .map(String::as_str)
+        .map(|path| path.replace('\0', "\\x"))
         .collect();
     let named = named.join(", ");
     match paths.len().saturating_sub(MAX_NAMED_PATHS) {

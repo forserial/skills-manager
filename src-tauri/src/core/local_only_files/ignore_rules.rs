@@ -9,13 +9,12 @@
 //! no byte of them leaves the library.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
 
+use super::{git_path_bytes, git_path_text, native, output_with_input};
 use crate::core::git_backup::STANDARD_IGNORES;
 use crate::core::git_command::git_command;
 
@@ -35,7 +34,10 @@ impl IgnoreRules {
             rules.write(".git/info/exclude", &exclude)?;
         }
         if let Some(file) = library_setting(skills_dir, "core.excludesFile", true)? {
-            rules.settings.push(format!("core.excludesFile={file}"));
+            // Git reads a relative path from the library's top folder, which
+            // the repository here is not.
+            let file = skills_dir.join(file);
+            rules.settings.push(format!("core.excludesFile={}", file.display()));
         }
         Ok(rules)
     }
@@ -74,45 +76,38 @@ impl IgnoreRules {
 
     /// Writes `rules` as the ignore file at `path` in the library.
     pub(super) fn write(&self, path: &str, rules: &[u8]) -> Result<()> {
-        let file = self.dir.path().join(path);
+        let file = native(self.dir.path(), path).with_context(|| format!("cannot lay out {path} here"))?;
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&file, rules).with_context(|| format!("failed to lay out {path}"))
     }
 
-    /// The paths of `files` that the rules keep out of a commit. A rule for
-    /// folders only matches a parent folder, never one of the files.
+    /// The paths of `files`, in the form of [`git_path_text`], that the rules
+    /// keep out of a commit. A rule for folders only matches a parent folder,
+    /// never one of the files. A file this system has no name for is never
+    /// matched.
     pub(super) fn ignored(&self, files: &[String]) -> Result<HashSet<String>> {
-        if files.is_empty() {
-            return Ok(HashSet::new());
-        }
+        let mut listing = Vec::new();
         for file in files {
-            if let Some(parent) = Path::new(file).parent() {
-                std::fs::create_dir_all(self.dir.path().join(parent))
+            let Some(laid_out) = native(self.dir.path(), file) else { continue };
+            if let Some(parent) = laid_out.parent() {
+                std::fs::create_dir_all(parent)
                     .with_context(|| format!("failed to lay out the folders of {file}"))?;
             }
+            listing.extend(git_path_bytes(file));
+            listing.push(0);
+        }
+        if listing.is_empty() {
+            return Ok(HashSet::new());
         }
 
         let mut command = git_command();
         for setting in &self.settings {
             command.args(["-c", setting]);
         }
-        let mut child = command
-            .arg("-C")
-            .arg(self.dir.path())
-            .args(["check-ignore", "--no-index", "-z", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to run git")?;
-        let listing: Vec<u8> = files.iter().flat_map(|file| file.bytes().chain([0])).collect();
-        let mut stdin = child.stdin.take().context("git check-ignore has no input")?;
-        let written = stdin.write_all(&listing);
-        drop(stdin);
-        let output = child.wait_with_output()?;
-        written?;
+        command.arg("-C").arg(self.dir.path()).args(["check-ignore", "--no-index", "-z", "--stdin"]);
+        let output = output_with_input(&mut command, &listing)?;
         // 1: none of them is ignored.
         if !matches!(output.status.code(), Some(0 | 1)) {
             bail!("git check-ignore failed: {}", String::from_utf8_lossy(&output.stderr).trim());
@@ -121,7 +116,7 @@ impl IgnoreRules {
             .stdout
             .split(|byte| *byte == 0)
             .filter(|path| !path.is_empty())
-            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .map(git_path_text)
             .collect())
     }
 }

@@ -116,6 +116,39 @@ fn restore_keeps_a_private_file_out_of_every_backup_when_the_snapshot_has_its_ru
     }
 }
 
+// ── the user's own excludes file (Codex #25) ──
+
+/// Git reads a relative `core.excludesFile` from the library's top folder.
+#[test]
+fn restore_reads_the_excludes_file_the_library_names() {
+    for relative in [true, false] {
+        let env = setup();
+        let a = env.device_a();
+        a.write_skill("skill-1", "alpha", "base content");
+        a.commit("seed");
+        let older = git_backup::create_snapshot_tag_unlocked(&a.skills).unwrap();
+
+        let excludes = a.skills.join(".git/info/private-excludes");
+        std::fs::write(&excludes, format!("/{PRIVATE}\n")).unwrap();
+        let setting = if relative {
+            ".git/info/private-excludes".to_string()
+        } else {
+            excludes.to_str().unwrap().to_string()
+        };
+        git(&a.skills, &["config", "core.excludesFile", &setting]);
+        a.write_skill("skill-1", "alpha", "new content");
+        a.commit("new content");
+        write_file(&a, PRIVATE, SECRET);
+        assert!(!git_backup::has_uncommitted_changes(&a.skills).unwrap(), "{setting} keeps nothing out");
+
+        git_backup::restore_snapshot_version_unlocked(&a.skills, &older).unwrap();
+
+        assert_eq!(a.skill_md("alpha"), "base content", "{setting}");
+        assert_eq!(read_file(&a, PRIVATE), SECRET);
+        assert_no_trace_of(PRIVATE, &a.skills);
+    }
+}
+
 // ── how rules match ──
 
 #[test]

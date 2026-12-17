@@ -248,6 +248,40 @@ fn a_rollback_that_cannot_reset_the_index_leaves_every_file_where_it_is() {
     assert_eq!(commit_of(&a, "HEAD"), head_before);
 }
 
+/// A pre-commit hook that saves `NOTES` as an editor would while the restore
+/// runs, and refuses the restore commit.
+const SAVING_REFUSING_HOOK: &str =
+    "#!/bin/sh\nprintf LATE_USER_SAVE > alpha/notes.md\necho 'refused by policy' >&2\nexit 1\n";
+
+/// The restore to `older` fails, and its rollback keeps the notes saved
+/// while it ran: it leaves every file as it is and says why.
+fn assert_the_rollback_keeps_the_late_notes(a: &Device, older: &str) {
+    install_pre_commit_hook(a, SAVING_REFUSING_HOOK);
+    let head_before = commit_of(a, "HEAD");
+
+    let message = failed_restore(a, older);
+
+    assert!(message.contains("refused by policy"), "{message}");
+    assert!(message.contains("left the files as they are"), "{message}");
+    assert!(message.contains(&format!("files that no backup holds were saved while it ran: {NOTES}")), "{message}");
+    assert_eq!(read_file(a, NOTES), "LATE_USER_SAVE");
+    assert_eq!(commit_of(a, "HEAD"), head_before);
+}
+
+#[test]
+fn a_rollback_keeps_a_file_saved_where_the_restore_deleted_one() {
+    let env = setup();
+    let (a, older) = device_with_an_older_snapshot(&env, no_notes, notes("current notes"));
+    assert_the_rollback_keeps_the_late_notes(&a, &older);
+}
+
+#[test]
+fn a_rollback_keeps_a_file_saved_over_one_the_restore_left_alone() {
+    let env = setup();
+    let (a, older) = device_with_an_older_snapshot(&env, notes("the same notes"), |_| {});
+    assert_the_rollback_keeps_the_late_notes(&a, &older);
+}
+
 #[test]
 fn a_checkout_that_git_refuses_is_not_rolled_back() {
     let env = setup();
