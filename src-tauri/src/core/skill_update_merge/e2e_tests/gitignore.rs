@@ -72,6 +72,30 @@ fn assert_no_private_bytes_pending() {
     }
 }
 
+/// No merge left its folder behind.
+fn assert_no_merge_folders() {
+    let staging = central_repo::base_dir().join(".merge-staging");
+    let left: Vec<PathBuf> = fs::read_dir(&staging)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// A folder's permission bits, where the platform has them.
+#[cfg(unix)]
+fn mode_of(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(fs::metadata(path).unwrap().permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn mode_of(_path: &Path) -> Option<u32> {
+    None
+}
+
 fn refusal_message(result: Result<UpdateSkillResult, AppError>) -> String {
     let message = match result {
         Ok(result) => panic!("expected a refusal, got {:?}", result.merge),
@@ -353,6 +377,7 @@ fn weakening_probe() {
     );
     assert_eq!(snapshot(&dest), before);
     assert!(pending::load(&id).unwrap().is_none());
+    assert_no_merge_folders();
 
     // Unattended, the edited rules hold the update instead.
     let held = unattended(&repo.store, &id).unwrap();
@@ -428,10 +453,45 @@ fn same_bytes_probe() {
         );
     }
     assert_eq!(snapshot(&dest), before);
+    assert_no_merge_folders();
     back_up();
     assert_never_backed_up("private.md");
     assert_no_private_bytes_pending();
     no_staged_leftovers();
+}
+
+/// Codex #11: the merge copies the private file, so it is built in a folder
+/// of the app's that only this user can open, gone with the merge.
+#[test]
+fn a_merge_is_built_in_a_private_folder_that_goes_with_it() {
+    run_probe("gitignore::staging_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_merge_is_built_in_a_private_folder_that_goes_with_it"]
+fn staging_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let (up, id, _dest) = customized(&root, &repo, b"dist/\n", b"dist/\nprivate.md\n");
+    let rev = up.commit(&[("notes.md", b"v2\n")], &[]);
+    let skill = repo.store.get_skill_by_id(&id).unwrap().unwrap();
+    let checkout =
+        git_fetcher::clone_repo_ref_scoped(&up.url, None, None, None, None, None).unwrap();
+    git_fetcher::checkout_revision(&checkout, &rev).unwrap();
+
+    let prepared = prepare(&repo.store, &skill, &checkout, &rev, None)
+        .unwrap()
+        .expect("a merge");
+    let folder = prepared.root.clone();
+    assert!(folder.starts_with(central_repo::base_dir().join(".merge-staging")));
+    assert_eq!(read(prepared.merged_dir(), "private.md").unwrap(), SENTINEL);
+    if let Some(mode) = mode_of(&folder) {
+        assert_eq!(mode, 0o700);
+    }
+    drop(prepared);
+    git_fetcher::cleanup_temp(&checkout);
+    assert!(!folder.exists());
+    assert_no_merge_folders();
 }
 
 #[test]

@@ -6,12 +6,12 @@
 //! How an update of a locally changed skill goes, for a person who asked
 //! for it ([`MergeMode::WhenLocallyChanged`]):
 //! 1. Off the repo lock, [`prepare`] stages the new upstream tree through the
-//!    installer into a temp directory, plans every path with the table in
-//!    design §4 ([`plan`]), gets the base content of the files that need a
-//!    three-way merge (the local base store, else a by-SHA fetch, each file
-//!    verified against the baseline's hashes), and builds the merged tree in
-//!    another temp directory ([`build`]). Choices recorded in a pending-merge
-//!    record for exactly these conflicts are applied.
+//!    installer into a folder of its own ([`staging`]), plans every path
+//!    with the table in design §4 ([`plan`]), gets the base content of the
+//!    files that need a three-way merge (the local base store, else a by-SHA
+//!    fetch, each file verified against the baseline's hashes), and builds
+//!    the merged tree beside it ([`build`]). Choices recorded in a
+//!    pending-merge record for exactly these conflicts are applied.
 //! 2. Under the lock, the update compares the library with what was read
 //!    (anything changed means "run it again"), then either holds, writing the
 //!    pending-merge record ([`pending`]) and touching nothing in the library,
@@ -37,6 +37,7 @@ pub mod exposure;
 mod ignore_files;
 pub mod pending;
 mod plan;
+mod staging;
 
 pub use build::{build, merge_text, BaseContent, MergeResult};
 pub use pending::{PendingConflict, PendingMerge, Resolution, Take};
@@ -195,6 +196,7 @@ pub struct Prepared {
     pub report: MergeReport,
 }
 
+/// Removes the merge's folder ([`staging`]), whatever the outcome.
 impl Drop for Prepared {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
@@ -321,7 +323,7 @@ pub fn prepare(
     };
     let recorded_ignores = record.gitignores.as_deref().or(fetched_ignores.as_deref());
 
-    let root = std::env::temp_dir().join(format!("skills-manager-merge-{}", uuid::Uuid::new_v4()));
+    let root = staging::new_folder()?;
     let mut prepared = Prepared {
         upstream: root.join("upstream"),
         merged: root.join("merged"),
@@ -338,7 +340,6 @@ pub fn prepare(
         },
         library,
     };
-    std::fs::create_dir_all(&prepared.root)?;
     installer::install_skill_dir_to_destination(
         checkout_skill_dir,
         &skill.name,
