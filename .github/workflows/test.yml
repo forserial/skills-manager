@@ -5,10 +5,12 @@ on:
     branches: [main]
     paths:
       - 'src-tauri/**'
+      - 'scripts/test-rust.mjs'
       - '.github/workflows/test.yml'
   pull_request:
     paths:
       - 'src-tauri/**'
+      - 'scripts/test-rust.mjs'
       - '.github/workflows/test.yml'
   workflow_dispatch:
 
@@ -27,6 +29,13 @@ jobs:
             label: macOS
           - platform: windows-latest
             label: Windows
+          # Linux has its own code paths (the keyring secret-service backend
+          # with its vendored libdbus build, symlink handling on ext4), and it
+          # was otherwise only compiled by the release workflow at tag time.
+          # Run the tests here too, so a Linux-only break shows up on the
+          # pull request.
+          - platform: ubuntu-22.04
+            label: Linux
 
     runs-on: ${{ matrix.platform }}
     name: Rust tests (${{ matrix.label }})
@@ -43,10 +52,36 @@ jobs:
         with:
           workspaces: src-tauri
 
-      # cargo test needs no frontend build: tauri's generate_context only
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      # The version src-tauri/.config/nextest.toml recommends.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-nextest@0.9.154
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      # The local pre-merge gate (scripts/test-rust.mjs): every lib, bin,
+      # integration and doc test, each in a process of its own under
+      # cargo-nextest, with HOME, the temp folder and git's global config in
+      # a throwaway sandbox, so neither another test's process-wide state nor
+      # the runner's git config (core.autocrlf=true on Windows) reaches a
+      # test. No frontend build is needed: tauri's generate_context only
       # reads the config, and beforeBuildCommand applies to `tauri build`.
       - name: Run tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: npm run test:rust:all
 
       # vctip.exe (VC++ telemetry) lingers after cl.exe and locks files in
       # target/, which intermittently breaks the post-job cache save and
@@ -56,35 +91,3 @@ jobs:
         if: runner.os == 'Windows'
         continue-on-error: true
         run: taskkill /f /im vctip.exe
-
-  # Linux has its own code paths (the keyring secret-service backend with its
-  # vendored libdbus build, symlink handling on ext4), and it was otherwise
-  # only compiled by the release workflow at tag time. Run the tests here too,
-  # so a Linux-only break shows up on the pull request.
-  linux-tests:
-    runs-on: ubuntu-22.04
-    name: Rust tests (Linux)
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
-
-      - name: Cache Rust dependencies
-        uses: swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          workspaces: src-tauri
-
-      - name: Install Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libappindicator3-dev \
-            librsvg2-dev \
-            patchelf
-
-      - name: Run tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml

@@ -431,7 +431,10 @@ fn use_remote_stops_when_the_skill_holds_a_git_repository() {
     assert!(message.contains(" alpha/vendor/ "), "{message}");
 }
 
-/// Unicode case folding takes the two names for one. Git and the disk do not.
+/// Unicode case folding takes the two names for one. Git does not, nor do NTFS
+/// and ext4, where the second file is local-only. A Mac's case-insensitive APFS
+/// volume does: there the second write lands in the backed-up file, and the
+/// safety snapshot holds its new content.
 #[test]
 fn use_remote_stops_for_a_file_whose_name_only_resembles_one_in_the_backup() {
     let env = setup();
@@ -441,9 +444,15 @@ fn use_remote_stops_for_a_file_whose_name_only_resembles_one_in_the_backup() {
     a.commit("a file with a similar name");
     write_file(&a, "alpha/straße.md", "only copy");
 
-    let message = stopped_use_remote(&a);
-
-    assert!(message.contains(" alpha/straße.md "), "{message}");
+    let disk_folds_the_names = read_file(&a, "alpha/strasse.md") == "only copy";
+    if disk_folds_the_names {
+        let safety_tag = resolve(&a, ResolveAction::UseRemote).unwrap();
+        let in_safety_snapshot = format!("{safety_tag}:alpha/strasse.md");
+        assert_eq!(git(&a.skills, &["show", &in_safety_snapshot]), "only copy");
+    } else {
+        let message = stopped_use_remote(&a);
+        assert!(message.contains(" alpha/straße.md "), "{message}");
+    }
 }
 
 #[test]

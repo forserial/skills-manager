@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Runs the Rust tests of src-tauri quickly and away from the live library.
 //
-//   npm run test:rust -- <filter> [<filter> ...] [--bins] [--check]
+//   npm run test:rust -- <filter> [<filter> ...] [--bins] [--integration] [--check]
 //   npm run test:rust:all
 //   node scripts/test-rust.mjs --partitions [--partition <name>[,<name>...]]
 //   node scripts/test-rust.mjs --verify-partitions
@@ -24,8 +24,9 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const USAGE = `Usage:
-  node scripts/test-rust.mjs <filter> [<filter> ...] [--bins] [--check]
-      Lib tests whose names contain any filter (--bins: CLI tests too).
+  node scripts/test-rust.mjs <filter> [<filter> ...] [--bins] [--integration] [--check]
+      Lib tests whose names contain any filter (--bins: CLI tests too,
+      --integration: the src-tauri/tests integration tests too).
       --check also runs \`cargo check --all-targets\` first.
   node scripts/test-rust.mjs --all
       Every lib, bin, integration and doc test: the pre-merge gate.
@@ -38,7 +39,8 @@ const USAGE = `Usage:
   --dry-run prints the cargo commands of a run without running them.`;
 
 const MANIFEST_ARGS = ['--manifest-path', 'src-tauri/Cargo.toml'];
-const ALL_TEST_TARGETS = ['--lib', '--bins', '--test', '*'];
+const INTEGRATION_TESTS = ['--test', '*'];
+const ALL_TEST_TARGETS = ['--lib', '--bins', ...INTEGRATION_TESTS];
 const SINGLE_THREADED = ['--test-threads=1'];
 
 const BACKUP_HEALTH_FIRST_HALF = ['a', 'b', 'c', 'd', 'e', 'f'].map(
@@ -116,6 +118,7 @@ function parseArgs(argv) {
   const options = {
     filters: [],
     bins: false,
+    integration: false,
     check: false,
     all: false,
     partitions: false,
@@ -129,6 +132,9 @@ function parseArgs(argv) {
     switch (arg) {
       case '--bins':
         options.bins = true;
+        break;
+      case '--integration':
+        options.integration = true;
         break;
       case '--check':
         options.check = true;
@@ -212,8 +218,8 @@ function libPartitionArgs({ filters, skips, serial }) {
   ];
 }
 
-function targetedPlan({ filters, bins, check }, hasNextest) {
-  const targets = bins ? ['--lib', '--bins'] : ['--lib'];
+function targetedPlan({ filters, bins, integration, check }, hasNextest) {
+  const targets = ['--lib', ...(bins ? ['--bins'] : []), ...(integration ? INTEGRATION_TESTS : [])];
   const steps = [];
 
   if (check) steps.push(buildStep('check', ['check', ...MANIFEST_ARGS, '--all-targets']));

@@ -336,6 +336,9 @@ mod tests {
     fn recursive_survives_symlink_cycle() {
         use std::os::unix::fs::symlink;
 
+        // A link makes the scan ask whether it leads into the library, which
+        // must be a scratch one (sm-bcw).
+        let _library = crate::core::central_repo::Scratch::new();
         let tmp = tempdir().unwrap();
         write_skill(&tmp.path().join("category/real-skill"));
         // Self-referential loop: `category/loop -> category`
