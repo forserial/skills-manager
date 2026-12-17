@@ -105,8 +105,9 @@ pub fn https_host(url: &str) -> Option<String> {
 /// previous credential back when the command fails (24f74cd). A URL whose
 /// secret cannot be taken out is refused instead of being saved as it is: a
 /// fragment, a query parameter that names a credential, a password in a URL
-/// other than http(s), or an http(s) credential the keychain cannot take
-/// (e.g. Linux without a secret service). An SSH user name and a query that
+/// other than http(s), a `file://` URI with a user name, a query or a
+/// fragment, or an http(s) credential the keychain cannot take (e.g. Linux
+/// without a secret service). An SSH user name and a query that
 /// only routes the request stay: the transport needs them, and they are left
 /// out wherever the URL is shown.
 pub fn move_url_credentials_to_keychain(url: &str) -> Result<String> {
@@ -119,7 +120,11 @@ pub(crate) fn move_url_credentials_with(
 ) -> Result<String> {
     let url = url.trim();
     let lower = url.to_ascii_lowercase();
-    if lower.contains("://") && !lower.starts_with("file://") {
+    if lower.starts_with("file://") {
+        refuse_file_uri_extras(url)?;
+        return Ok(url.to_string());
+    }
+    if lower.contains("://") {
         if url.contains('#') {
             anyhow::bail!(
                 "Remote URLs with a fragment (#...) are not supported: it can carry a secret \
@@ -162,6 +167,35 @@ pub(crate) fn move_url_credentials_with(
         )
     })?;
     Ok(sanitized)
+}
+
+/// Refuses a `file://` URI with a user name, a query or a fragment. Git reads
+/// the folder it names directly and has no use for any of them, so each can
+/// only be a secret that `.git/config` and the settings would keep in plain
+/// text (sm-1pg.3 A4). `file:///C:/...`, `file:///tmp/...`,
+/// `file://localhost/...` and `file://server/share/...` stay as they are.
+fn refuse_file_uri_extras(url: &str) -> Result<()> {
+    let rest = &url["file://".len()..];
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        anyhow::bail!(
+            "This file:// remote URL names a user or a password, which would be saved in plain \
+             text. Remove the part before '@'."
+        );
+    }
+    if url.contains('?') {
+        anyhow::bail!(
+            "file:// remote URLs with a query (?...) are not supported: it can carry a secret \
+             that would be saved in plain text. Remove that part."
+        );
+    }
+    if url.contains('#') {
+        anyhow::bail!(
+            "file:// remote URLs with a fragment (#...) are not supported: it can carry a \
+             secret that would be saved in plain text. Remove that part."
+        );
+    }
+    Ok(())
 }
 
 /// Whether one `name=value` part of a URL query looks like it carries a

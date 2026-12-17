@@ -1367,6 +1367,16 @@ mod tests {
     #[test]
     fn clone_backup_indexes_what_it_cloned() {
         let env = test_env();
+        let remote = bare_backup(&env);
+
+        clone_backup(&env.store, remote.to_str().unwrap(), false).unwrap();
+
+        assert_eq!(skill_names(&env.store), vec!["foo".to_string()]);
+    }
+
+    /// A bare repository holding one skill folder, `foo`, and no metadata:
+    /// a backup made before metadata existed.
+    fn bare_backup(env: &TestEnv) -> std::path::PathBuf {
         let source = env._tmp.path().join("source");
         std::fs::create_dir_all(source.join("foo")).unwrap();
         std::fs::write(source.join("foo/SKILL.md"), "---\nname: foo\n---\n").unwrap();
@@ -1385,17 +1395,75 @@ mod tests {
             .unwrap()
             .status
             .success());
+        remote
+    }
 
-        clone_backup(&env.store, remote.to_str().unwrap(), false).unwrap();
+    fn skill_names(store: &SkillStore) -> Vec<String> {
+        store.get_all_skills().unwrap().into_iter().map(|skill| skill.name).collect()
+    }
 
-        let names: Vec<String> = env
-            .store
-            .get_all_skills()
-            .unwrap()
-            .into_iter()
-            .map(|skill| skill.name)
-            .collect();
-        assert_eq!(names, vec!["foo".to_string()]);
+    /// `path` as a `file://` URI: `file:///C:/...` on Windows,
+    /// `file:///tmp/...` elsewhere.
+    fn file_uri(path: &Path) -> String {
+        let slashed = path.to_string_lossy().replace('\\', "/");
+        match slashed.starts_with('/') {
+            true => format!("file://{slashed}"),
+            false => format!("file:///{slashed}"),
+        }
+    }
+
+    /// A backup on a local or mounted disk is the CLI user's to choose: a
+    /// plain path and a `file://` URI without a user, query or fragment are
+    /// cloned from and set as the remote as they are (sm-1pg.3 A4).
+    #[test]
+    fn a_local_path_or_a_clean_file_uri_is_a_backup_remote() {
+        let env = test_env();
+        let remote = bare_backup(&env);
+        let uri = file_uri(&remote);
+
+        clone_backup(&env.store, &uri, false).unwrap();
+        assert_eq!(skill_names(&env.store), vec!["foo".to_string()]);
+        assert_eq!(origin_url(&env.skills_dir), uri);
+
+        let local = remote.to_string_lossy().to_string();
+        for url in [local.as_str(), uri.as_str()] {
+            assert_eq!(set_backup_remote(&env.store, url).unwrap(), url);
+            assert_eq!(origin_url(&env.skills_dir), url);
+            assert_eq!(env.store.get_setting("git_backup_remote_url").unwrap().as_deref(), Some(url));
+        }
+    }
+
+    /// The guard keeps a clean `file://` URI, whatever names its folder, and
+    /// refuses one with a user, a query or a fragment before anything runs
+    /// or is stored, without repeating the secret.
+    #[test]
+    fn a_file_uri_is_kept_unless_it_carries_a_user_query_or_fragment() {
+        let keychain = RecordingKeychain::default();
+        for url in [
+            "file:///C:/backups/skills.git",
+            "file:///tmp/skills.git",
+            "file://localhost/srv/skills.git",
+            "file://server/share/skills.git",
+        ] {
+            let used = with_url_credentials_in(&keychain, url, |clean| Ok(clean.to_string()));
+            assert_eq!(used.unwrap(), url);
+        }
+        for url in [
+            "file://user:sm-hidden-1@host/repo.git",
+            "file://sm-hidden-2@host/repo.git",
+            "file:///repo.git?token=sm-hidden-3",
+            "file:///repo.git#sm-hidden-4",
+        ] {
+            let mut ran = false;
+            let err = with_url_credentials_in(&keychain, url, |_| {
+                ran = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!ran, "{url} reached the command");
+            assert!(!format!("{err:#}").contains("sm-hidden"), "{err:#}");
+        }
+        assert!(keychain.0.borrow().is_empty());
     }
 
     const CREDENTIAL_PROBE_ENV: &str = "SKILLS_MANAGER_GIT_CMD_CREDENTIAL_PROBE";
@@ -1466,6 +1534,19 @@ mod tests {
         assert!(!env.skills_dir.join(".git").exists());
         assert!(!printed_status().contains(URL_SECRET));
 
+        // A file:// URI with a user, a query or a fragment is refused before
+        // anything is cloned, set or stored (sm-1pg.3 A4).
+        let file_urls = [
+            format!("file://user:{URL_SECRET}@host/repo.git"),
+            format!("file:///repo.git?token={URL_SECRET}"),
+            format!("file:///repo.git#{URL_SECRET}"),
+        ];
+        for url in &file_urls {
+            let err = clone_backup(&env.store, url, true).unwrap_err();
+            assert!(!format!("{err:#}").contains(URL_SECRET), "{err:#}");
+            assert!(!env.skills_dir.join(".git").exists());
+        }
+
         // `git init`, then `git set-remote`: the fetch fails, which
         // set-remote tolerates, and the remote is saved without the secret.
         init_backup_repo(&env.store).unwrap();
@@ -1478,6 +1559,19 @@ mod tests {
             Some(clean_url)
         );
         assert!(!printed_status().contains(URL_SECRET));
+
+        for url in &file_urls {
+            let err = set_backup_remote(&env.store, url).unwrap_err();
+            assert!(!format!("{err:#}").contains(URL_SECRET), "{err:#}");
+            assert_eq!(origin_url(&env.skills_dir), clean_url);
+            let config = std::fs::read_to_string(env.skills_dir.join(".git/config")).unwrap();
+            assert!(!config.contains(URL_SECRET), "{config}");
+            assert_eq!(
+                env.store.get_setting("git_backup_remote_url").unwrap().as_deref(),
+                Some(clean_url)
+            );
+            assert!(!printed_status().contains(URL_SECRET));
+        }
 
         let logs = LOGS.0.lock().unwrap().clone();
         assert_eq!(
