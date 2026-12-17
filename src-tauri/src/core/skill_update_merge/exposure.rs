@@ -29,7 +29,7 @@ use std::process::Stdio;
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
-use super::ignore_files::{adds_exception, keeps_every_rule};
+use super::ignore_files::{exception_reaches_further, keeps_every_rule};
 use crate::core::baseline::{
     folded_sha256, ignore_file_paths, ignore_files_of, same_ignore_files, slash_path, BaselineFile,
     IgnoreFile, GITIGNORE,
@@ -168,7 +168,8 @@ pub fn ensure_replacement_keeps_local_only(
 
 /// The `.gitignore` files of `existing` whose rules `incoming` would drop:
 /// its file at the same path keeps fewer of them, or a `.gitignore` of its
-/// further down adds an exception that could take an ignored path back out.
+/// further down adds or moves an exception, which could take an ignored
+/// path back out.
 fn dropped_rule_files(
     existing: &Path,
     incoming: &Path,
@@ -198,7 +199,8 @@ fn dropped_rule_files(
 }
 
 /// Whether a `.gitignore` of `incoming` in a folder below the one at `path`
-/// adds an exception that the same file of `existing` lacks.
+/// has an exception that reaches further than in the same file of
+/// `existing`, by [`exception_reaches_further`].
 fn overridden_below(
     existing: &Path,
     incoming: &Path,
@@ -212,7 +214,7 @@ fn overridden_below(
     {
         let theirs = std::fs::read(incoming.join(nested))
             .with_context(|| format!("failed to read {nested}"))?;
-        if adds_exception(&theirs, &read_if_present(&existing.join(nested))?) {
+        if exception_reaches_further(&theirs, &read_if_present(&existing.join(nested))?) {
             return Ok(true);
         }
     }
@@ -336,6 +338,19 @@ fn read_if_present(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
+/// The directory where Git keeps what a repository shares with its linked
+/// worktrees, `info/exclude` among it: the one a linked worktree's
+/// `git_dir` names in its `commondir` file, and `git_dir` itself otherwise.
+/// (git2 0.19 has no `Repository::commondir`.)
+fn common_dir(git_dir: &Path) -> Result<PathBuf> {
+    let named = git_dir.join("commondir");
+    match std::fs::read_to_string(&named) {
+        Ok(common) => Ok(git_dir.join(common.trim_end_matches(['\n', '\r']))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(git_dir.to_path_buf()),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", named.display())),
+    }
+}
+
 /// A regular file, not a link to one: the installer copies no links.
 fn is_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
@@ -435,7 +450,7 @@ impl IgnoreRules {
         let Ok(library) = Repository::open(skills_dir) else {
             return Ok(());
         };
-        let exclude = library.path().join("info").join("exclude");
+        let exclude = common_dir(library.path())?.join("info").join("exclude");
         if exclude.is_file() {
             copy_rules(&exclude, &repo.path().join("info").join("exclude"))?;
         }

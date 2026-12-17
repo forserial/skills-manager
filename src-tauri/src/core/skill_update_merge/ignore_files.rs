@@ -167,13 +167,29 @@ pub(super) fn keeps_every_rule(kept: &[u8], other: &[u8]) -> bool {
     wanted.peek().is_none()
 }
 
-/// Whether `new` has an exception (`!` line) that `old` lacks.
-pub(super) fn adds_exception(new: &[u8], old: &[u8]) -> bool {
+/// Whether an exception (`!` line) of `new` could take back out a path that
+/// `old` leaves ignored: `old` lacks it, or a pattern that follows it in
+/// `old` no longer follows it in `new`. Git lets the last matching line
+/// decide, so an exception reaches only the paths no pattern after it
+/// matches.
+pub(super) fn exception_reaches_further(new: &[u8], old: &[u8]) -> bool {
     let new = String::from_utf8_lossy(new);
     let old = String::from_utf8_lossy(old);
-    let old_rules: HashSet<&str> = rule_lines(&old).collect();
-    let mut new_rules = rule_lines(&new);
-    new_rules.any(|rule| is_exception(rule) && !old_rules.contains(rule))
+    let new_rules: Vec<&str> = rule_lines(&new).collect();
+    let old_rules: Vec<&str> = rule_lines(&old).collect();
+    let reaches_further = |at: usize, exception: &str| {
+        let Some(was_at) = old_rules.iter().rposition(|rule| *rule == exception) else {
+            return true;
+        };
+        let follows_now: HashSet<&str> = new_rules[at + 1..].iter().copied().collect();
+        old_rules[was_at + 1..]
+            .iter()
+            .any(|rule| !is_exception(rule) && !follows_now.contains(rule))
+    };
+    new_rules
+        .iter()
+        .enumerate()
+        .any(|(at, rule)| is_exception(rule) && reaches_further(at, rule))
 }
 
 fn is_exception(rule: &str) -> bool {

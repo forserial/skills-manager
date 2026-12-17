@@ -177,7 +177,28 @@ fn an_added_exception_never_keeps_every_rule() {
         "an exception out of its place counts as added"
     );
 
-    assert!(adds_exception(b"a\n!b\n", b"a\n"));
-    assert!(!adds_exception(b"a\n!b\n", b"!b\n"));
-    assert!(!adds_exception(b"a\nc\n", b""));
+    assert!(exception_reaches_further(b"a\n!b\n", b"a\n"));
+    assert!(!exception_reaches_further(b"a\n!b\n", b"!b\n"));
+    assert!(!exception_reaches_further(b"a\nc\n", b""));
+}
+
+/// Codex #12: an exception moved past a pattern, or left without the
+/// pattern after it, takes back out what that pattern ignored.
+#[test]
+fn an_exception_reaches_further_once_a_pattern_no_longer_follows_it() {
+    let reaches = exception_reaches_further;
+    assert!(reaches(
+        b"private.md\n!private.md\n",
+        b"!private.md\nprivate.md\n"
+    ));
+    assert!(reaches(b"!private.md\n", b"!private.md\nprivate.md\n"));
+    assert!(!reaches(b"!a\nb\n!a\nc\n", b"!a\nb\n!a\nc\n"), "unchanged");
+    assert!(
+        !reaches(b"!keep.md\nx\n", b"y\n!keep.md\nx\n"),
+        "dropped before it"
+    );
+    assert!(!reaches(
+        b"!keep.md\n*.md\n",
+        b"!keep.md\n!other.md\n*.md\n"
+    ));
 }

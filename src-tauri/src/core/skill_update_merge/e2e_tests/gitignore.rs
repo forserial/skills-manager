@@ -633,6 +633,76 @@ fn deleted_in_copy_probe() {
     assert_eq!(read(&target, "notes.md").unwrap(), b"v1\n");
 }
 
+/// Codex #22: an update that stopped after the library took the new version
+/// leaves its copies behind. Its retry has no new version to stage and
+/// rewrites them from the library, which would bring back a `.gitignore`
+/// deleted from one, so it asks first too.
+#[test]
+fn a_retry_does_not_bring_back_a_gitignore_deleted_from_a_copy_unasked() {
+    run_probe("gitignore::deleted_in_copy_retry_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_retry_does_not_bring_back_a_gitignore_deleted_from_a_copy_unasked"]
+fn deleted_in_copy_retry_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let up = Upstream::new(
+        &root,
+        "up",
+        &[(".gitignore", b"dist/\n"), ("notes.md", b"v1\n")],
+    );
+    let (id, dest) = install(&repo.store, &up, "demo");
+    let target = root.join("agent/demo");
+    let copy = deploy_copy(&repo.store, &id, &target);
+    up.commit(&[("notes.md", b"v2\n")], &[]);
+
+    // A file stands where the copy was, so it cannot be rewritten.
+    let moved_aside = root.join("agent/demo-aside");
+    fs::rename(&target, &moved_aside).unwrap();
+    fs::write(&target, b"not a folder\n").unwrap();
+    let held = unattended(&repo.store, &id).unwrap();
+    let approval = held.removal_approval.expect("held for approval");
+    let failed = cmd::update_git_skill_with(
+        &repo.store,
+        &id,
+        None,
+        None,
+        Some(&approval),
+        MergeMode::Never,
+    );
+    assert!(failed.is_err());
+    assert_eq!(read(&dest, "notes.md").unwrap(), b"v2\n");
+    fs::remove_file(&target).unwrap();
+    fs::rename(&moved_aside, &target).unwrap();
+    fs::remove_file(target.join(".gitignore")).unwrap();
+
+    let held = unattended(&repo.store, &id).unwrap();
+    assert!(held.is_held());
+    let listed: Vec<(&str, &str)> = held
+        .pending_removals
+        .iter()
+        .map(|removal| (removal.location.as_str(), removal.path.as_str()))
+        .collect();
+    assert_eq!(listed, vec![(copy.tool.as_str(), ".gitignore")]);
+    assert_eq!(read(&target, ".gitignore"), None);
+    assert_eq!(read(&target, "notes.md").unwrap(), b"v1\n");
+
+    let approval = held.removal_approval.expect("held for approval");
+    let approved = cmd::update_git_skill_with(
+        &repo.store,
+        &id,
+        None,
+        None,
+        Some(&approval),
+        MergeMode::Never,
+    )
+    .unwrap();
+    assert!(!approved.is_held());
+    assert_eq!(read(&target, ".gitignore").unwrap(), b"dist/\n");
+    assert_eq!(read(&target, "notes.md").unwrap(), b"v2\n");
+}
+
 // ── 4. baselines from before `.gitignore` was recorded ──
 
 #[test]

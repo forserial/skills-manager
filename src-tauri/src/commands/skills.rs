@@ -187,6 +187,13 @@ pub(crate) fn pending_removals_for(
         }
     }
 
+    // The `.gitignore` files a copy holds when nobody edited them there: the
+    // library's before this update or, on the retry of an update that stopped
+    // after the library took the new version, those it replaced (Codex #22).
+    let unedited_rules = match staged {
+        Some(_) => vec![crate::core::baseline::ignore_manifest_of(library).map_err(AppError::io)?],
+        None => crate::core::baseline::replaced_ignore_files(&skill.id).map_err(AppError::io)?,
+    };
     let effective_new = staged.unwrap_or(library);
     for target in store
         .get_targets_for_skill(&skill.id)
@@ -198,8 +205,21 @@ pub(crate) fn pending_removals_for(
         let target_path = Path::new(&target.target_path);
         let mut removed = crate::core::removals::removed_paths(target_path, effective_new)
             .map_err(AppError::io)?;
-        if let Some(staged) = staged {
-            removed.extend(replaced_target_ignore_files(library, target_path, staged)?);
+        // With no new version, only the copies that are behind are rewritten.
+        let is_rewritten = staged.is_some()
+            || !scenario_service::recorded_target_is_current(
+                Some(&target),
+                library,
+                target_path,
+                sync_engine::SyncMode::Copy,
+                skill.content_hash.as_deref(),
+            );
+        if is_rewritten {
+            removed.extend(replaced_target_ignore_files(
+                target_path,
+                effective_new,
+                &unedited_rules,
+            )?);
         }
         for path in removed {
             pending.push(PendingRemoval {
@@ -212,34 +232,38 @@ pub(crate) fn pending_removals_for(
 }
 
 /// The `.gitignore` files of a deployed copy at `target` that were edited
-/// there (they differ from the library's, or the copy lacks one the library
-/// has) and that rewriting the copy from `staged` would replace or bring back
-/// (sm-21g, Codex #22). One `staged` lacks is a removal already, so only the
-/// paths `staged` has can be listed.
+/// there (the copy's file, or its lack of one, matches none of `unedited`)
+/// and that rewriting the copy from `new` would replace or bring back
+/// (sm-21g, Codex #22). One `new` lacks is a removal already, so only the
+/// paths `new` has can be listed. Sorted.
 fn replaced_target_ignore_files(
-    library: &Path,
     target: &Path,
-    staged: &Path,
+    new: &Path,
+    unedited: &[crate::core::baseline::IgnoreManifest],
 ) -> Result<Vec<String>, AppError> {
-    use crate::core::baseline::ignore_manifest_of;
+    use crate::core::baseline::{ignore_manifest_of, BaselineFile};
+    fn sha_at<'a>(files: &'a [BaselineFile], path: &str) -> Option<&'a str> {
+        files
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.sha256.as_str())
+    }
     if !target.is_dir() {
         return Ok(Vec::new());
     }
-    let index = |dir: &Path| -> Result<HashMap<String, String>, AppError> {
-        Ok(ignore_manifest_of(dir)
-            .map_err(AppError::io)?
-            .into_iter()
-            .map(|file| (file.path, file.sha256))
-            .collect())
-    };
-    let (library, target) = (index(library)?, index(target)?);
-    let mut replaced: Vec<String> = index(staged)?
+    let deployed = ignore_manifest_of(target).map_err(AppError::io)?;
+    let replaced = ignore_manifest_of(new)
+        .map_err(AppError::io)?
         .into_iter()
-        .filter(|(path, _)| target.get(path) != library.get(path))
-        .filter(|(path, new)| target.get(path) != Some(new))
-        .map(|(path, _)| path)
+        .filter(|file| {
+            let held = sha_at(&deployed, &file.path);
+            held != Some(file.sha256.as_str())
+                && unedited
+                    .iter()
+                    .all(|rules| sha_at(rules, &file.path) != held)
+        })
+        .map(|file| file.path)
         .collect();
-    replaced.sort();
     Ok(replaced)
 }
 
@@ -326,13 +350,28 @@ impl StagedSkill {
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::create_dir(&root)?;
+        create_owner_only_dir(&root)?;
         Ok(Self { root })
     }
 
     fn contents(&self) -> PathBuf {
         self.root.join("skill")
     }
+}
+
+/// Create the folder a replacement is staged in. It gets copies of the
+/// skill's private files too, so on Unix only this user may open it,
+/// whatever the skill folder allows (Codex #11). What is swapped in out of
+/// it takes the skill folder's own mode ([`keep_folder_mode`]).
+#[cfg(unix)]
+fn create_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dir)
 }
 
 impl Drop for StagedSkill {
@@ -4561,6 +4600,10 @@ pub fn swap_skill_directory(staged_path: &Path, current_path: &Path) -> Result<(
         uuid::Uuid::new_v4()
     ));
 
+    if let Err(err) = keep_folder_mode(current_path, staged_path) {
+        let _ = remove_path_if_exists(staged_path);
+        return Err(err.into());
+    }
     if current_path.exists() {
         std::fs::rename(current_path, &backup_path)?;
     }
@@ -4590,6 +4633,24 @@ pub fn swap_skill_directory(staged_path: &Path, current_path: &Path) -> Result<(
             err
         );
     }
+    Ok(())
+}
+
+/// Give the folder at `staged` the permission bits of the skill folder at
+/// `current` it is about to replace, so a swap never opens up a folder its
+/// owner closed (Codex #11). A `current` that is no folder has none to keep.
+#[cfg(unix)]
+fn keep_folder_mode(current: &Path, staged: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(current) {
+        Ok(meta) if meta.is_dir() => std::fs::set_permissions(staged, meta.permissions()),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_folder_mode(_current: &Path, _staged: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -4675,7 +4736,8 @@ pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), App
 /// ([`replaced_ignore_files`](crate::core::baseline::replaced_ignore_files)),
 /// also when that update stopped part way and this is its retry. A copy with
 /// any other `.gitignore` files was edited where it is deployed, and keeps
-/// them.
+/// them. The record of replaced files is kept until every copy could be
+/// read and checked or rewritten (Codex #21).
 fn resync_copies_after_update(
     store: &SkillStore,
     skill_id: &str,
@@ -4690,14 +4752,39 @@ fn resync_copies_after_update(
     }
     let current = ignore_manifest_of(library).map_err(AppError::io)?;
     resync_copies_where(store, skill_id, |target| {
-        ignore_manifest_of(target).is_ok_and(|rules| rules != current && replaced.contains(&rules))
+        Ok(copy_ignore_manifest(target)?
+            .is_some_and(|rules| rules != current && replaced.contains(&rules)))
     })?;
     forget_replaced_ignore_files(skill_id).map_err(AppError::io)
 }
 
+/// The `.gitignore` files of the deployed copy at `target`, `None` when they
+/// are gone since it was found current.
+fn copy_ignore_manifest(
+    target: &Path,
+) -> Result<Option<crate::core::baseline::IgnoreManifest>, AppError> {
+    let read = crate::core::fail_points::hit("resync.read_copy_rules")
+        .map_err(anyhow::Error::from)
+        .and_then(|()| crate::core::baseline::ignore_manifest_of(target));
+    match read {
+        Ok(rules) => Ok(Some(rules)),
+        Err(err) if is_not_found(&err) => Ok(None),
+        Err(err) => Err(AppError::io(err)),
+    }
+}
+
+/// Whether `err` comes from a file or folder that is not there.
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// [`resync_copy_targets`], returning how many deployed copies it rewrote.
 fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppError> {
-    resync_copies_where(store, skill_id, |_| false)
+    resync_copies_where(store, skill_id, |_| Ok(false))
 }
 
 /// Rewrite the deployed copies of `skill_id` that are not current, and those
@@ -4705,7 +4792,7 @@ fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppE
 fn resync_copies_where(
     store: &SkillStore,
     skill_id: &str,
-    outdated_rules: impl Fn(&Path) -> bool,
+    outdated_rules: impl Fn(&Path) -> Result<bool, AppError>,
 ) -> Result<usize, AppError> {
     let skill = store
         .get_skill_by_id(skill_id)
@@ -4728,7 +4815,7 @@ fn resync_copies_where(
             Path::new(&target.target_path),
             sync_engine::SyncMode::Copy,
             skill.content_hash.as_deref(),
-        ) && !outdated_rules(Path::new(&target.target_path))
+        ) && !outdated_rules(Path::new(&target.target_path))?
         {
             continue;
         }
@@ -5507,6 +5594,98 @@ mod tests {
         stopped_after_reserving();
         fs::write(dir.join(".gitignore"), "dist/\nbuild/\n").unwrap();
         assert_eq!(update_rows_once_reopened(), 1, "stopped after the swap");
+    }
+
+    /// Codex #21: a copy whose `.gitignore` files cannot be read was neither
+    /// checked nor rewritten, so the record of the rules an update replaced
+    /// stays for the retry that can read them.
+    #[test]
+    fn a_copy_whose_rules_cannot_be_read_keeps_the_replaced_rules_record() {
+        use crate::core::baseline::{
+            ignore_manifest_of, remember_replaced_ignore_files, replaced_ignore_files,
+        };
+        let repo = test_repo();
+        let central = write_skill_dir("rules");
+        fs::write(central.join(".gitignore"), "dist/\nbuild/\n").unwrap();
+        let content_hash = crate::core::content_hash::hash_directory(&central).unwrap();
+        repo.store
+            .insert_skill(&SkillRecord {
+                content_hash: Some(content_hash.clone()),
+                ..sample_skill("skill-1", "rules", &central)
+            })
+            .unwrap();
+        // Deployed before the update: current by the hash, behind on rules.
+        let copy = repo._tmp.path().join("agent/rules");
+        fs::create_dir_all(&copy).unwrap();
+        fs::copy(central.join("SKILL.md"), copy.join("SKILL.md")).unwrap();
+        fs::write(copy.join(".gitignore"), "dist/\n").unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t1".to_string(),
+                skill_id: "skill-1".to_string(),
+                tool: "cursor".to_string(),
+                target_path: copy.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some(content_hash),
+            })
+            .unwrap();
+        let replaced = ignore_manifest_of(&copy).unwrap();
+        remember_replaced_ignore_files(
+            "skill-1",
+            &replaced,
+            &ignore_manifest_of(&central).unwrap(),
+        )
+        .unwrap();
+
+        {
+            let _unreadable = crate::core::fail_points::arm("resync.read_copy_rules");
+            resync_copies_after_update(&repo.store, "skill-1", &central).unwrap_err();
+        }
+        assert_eq!(replaced_ignore_files("skill-1").unwrap(), vec![replaced]);
+        assert_eq!(
+            fs::read_to_string(copy.join(".gitignore")).unwrap(),
+            "dist/\n"
+        );
+
+        resync_copies_after_update(&repo.store, "skill-1", &central).unwrap();
+        assert_eq!(
+            fs::read_to_string(copy.join(".gitignore")).unwrap(),
+            "dist/\nbuild/\n"
+        );
+        assert!(replaced_ignore_files("skill-1").unwrap().is_empty());
+    }
+
+    /// Codex #11: updating an owner-only skill folder copies its private
+    /// note once more, into a staging folder only this user can open, and
+    /// the folder it swaps in is no more open than the one it replaces.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_keeps_an_owner_only_skill_folder_owner_only() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let _repo = test_repo();
+        let central = write_skill_dir("owner-only");
+        fs::write(central.join(".gitignore"), "private.md\n").unwrap();
+        fs::write(central.join("private.md"), "mine").unwrap();
+        fs::set_permissions(central.join("private.md"), Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&central, Permissions::from_mode(0o700)).unwrap();
+
+        // The update's own steps: stage the new version, then swap it in.
+        let stage = StagedSkill::new(&central.to_string_lossy()).unwrap();
+        installer::install_skill_dir_to_destination(&central, "owner-only", &stage.contents())
+            .unwrap();
+        assert_eq!(mode_of(&stage.root), 0o700, "the staging folder");
+        swap_skill_directory(&stage.contents(), &central).unwrap();
+
+        assert_eq!(mode_of(&central), 0o700, "the skill folder");
+        assert_eq!(
+            fs::read_to_string(central.join("private.md")).unwrap(),
+            "mine"
+        );
     }
 
     fn write_skill_at(root: &Path, rel: &str) -> PathBuf {

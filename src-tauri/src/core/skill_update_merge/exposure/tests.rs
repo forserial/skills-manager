@@ -391,6 +391,40 @@ fn a_replacement_whose_exceptions_override_added_rules_stops() {
     }
 }
 
+/// Codex #12, AGY MINOR-6: upstream's own file further down that moves its
+/// exception after its pattern overrides the owner's rule as a new one would.
+#[test]
+fn a_replacement_reordering_an_exception_below_added_rules_stops() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.library.join("private.md")).unwrap();
+    write(&fx.library, "notes/.gitignore", "!private.md\nprivate.md\n");
+    let recorded: Vec<_> = ignore_files_of(&fx.library)
+        .unwrap()
+        .into_iter()
+        .filter(|file| file.path == "notes/.gitignore")
+        .collect();
+    let incoming = fx.tree(
+        "incoming",
+        &[
+            (GITIGNORE, "private.md\n"),
+            ("notes/.gitignore", "private.md\n!private.md\n"),
+        ],
+    );
+
+    let message = refusal(ensure_replacement_keeps_local_only(
+        "Reinstall",
+        &fx.library,
+        &incoming,
+        Some(&recorded),
+        None,
+        CheckFiles::ReplacedOrDeleted,
+    ));
+    assert!(
+        message.contains("lack rules of .gitignore that keep files out of the backup"),
+        "{message}"
+    );
+}
+
 // ── the rules Git reads for the library (Codex #8, AGY MINOR-5) ──
 
 /// Make the library a Git repository, as turning backups on does.
@@ -420,6 +454,48 @@ fn the_library_repositorys_info_exclude_counts() {
     );
     let message = refusal(fx.update(&upstream, &merged));
     assert!(message.contains("private.md"), "{message}");
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = git_command()
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Codex #8: Git reads `info/exclude` from the common directory, so a
+/// library that is a linked worktree takes it from its main repository.
+#[test]
+fn a_linked_worktrees_common_info_exclude_counts() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.library.join(GITIGNORE)).unwrap();
+    let skills_dir = central_repo::skills_dir();
+    let main = fx.tmp.path().join("main");
+    fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+    // `git worktree add` wants a new folder: set the library aside meanwhile.
+    let aside = fx.tmp.path().join("aside");
+    fs::rename(&skills_dir, &aside).unwrap();
+    let worktree = skills_dir.to_string_lossy();
+    git(&main, &["worktree", "add", "-q", "--detach", &worktree]);
+    fs::rename(aside.join("demo"), &fx.library).unwrap();
+    assert!(local_only(&fx.library).is_empty());
+
+    let exclude = main.join(".git").join("info").join("exclude");
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    fs::write(exclude, "private.md\n").unwrap();
+    assert_eq!(local_only(&fx.library), vec!["private.md"]);
 }
 
 #[test]
