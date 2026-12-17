@@ -5,6 +5,24 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.49.1] - 2026-12-17
+
+### 发布概览
+- 强化了技能更新、快照恢复和「使用远端」冲突解决期间对仅本地文件的保护；将 Git `pre-commit` 钩子拒绝完整透传至自动备份与拉取合并流程，并在备份状态卡片保留当前阻塞原因及 12 秒含路径错误提示；统一了 CLI 预设状态处理、`install --sync` 预检和 `skills watch add --revision` 行为。
+
+### 用户可见更新
+
+- **技能更新保留自定义 `.gitignore` 规则并保护仅本地文件** — 更新、重装、重新导入或重新指向技能时，会在 `content_hash` 之外完整保留自定义 `.gitignore` 规则，平稳兼容 `v1.48.1` 之前的旧基线，并在上游变更可能暴露仅本地文件或与其冲突前主动暂缓。
+- **更安全的快照恢复与「使用远端」冲突解决** — 恢复快照或选择「使用远端」时，遇到通过 `--assume-unchanged` / `--skip-worktree` 隐藏的本地修改会主动停止并按固定树对象 OID 安全回滚；若旧快照的 `.gitignore` 规则会暴露仅本地文件则阻止恢复；被替换的本地技能目录会先非破坏性暂存，并在异常中断后于下次启动时安全恢复。
+- **更清晰的备份 `pre-commit` 钩子拒绝与含路径错误提示** — Git `pre-commit` 钩子的拒绝结果现在会跨自动备份轮次和合并前拉取完整透传，不再被静默忽略。携带文件路径的备份错误提示会停留 12 秒，且当前阻塞项会持续显示在备份状态卡片中。
+- **CLI 与预设行为一致性增强** — 统一了当前活跃预设的解析逻辑，无活跃预设时 `install --sync` 会前置校验并明确提示；`presets deactivate` 在 `RepoLock` 保护下安全取消活跃预设，并发删除与应用预设不再竞争；`skills watch add --revision` 支持展开简写和大写提交 SHA，并在输出中脱敏 URL 凭据。
+
+### 开发者与治理更新
+- 技能 `.gitignore` 保留与仅本地文件暴露保护（`sm-21g`）：将自定义 `.gitignore` 规则保持在 `content_hash` 之外，在 `core::baseline::{ignore_files, copy_refresh, local_changes, overwrites}` 中对齐 `v1.48.1` 之前的旧基线，并在 `core::skill_update_merge::{exposure, ignore_files, staging}` 与 `commands::skills` 中新增暴露/冲突暂缓及暂存保护。
+- 快照恢复与「使用远端」仅本地文件保护（`sm-awi`、`sm-clv`、`sm-wm7`、`sm-ifw`）：新增 `core::local_only_files::{hidden_edits, ignore_rules, checked_removal, use_remote_recovery}`，支持 `--assume-unchanged` / `--skip-worktree` 隐藏编辑检测与固定树 OID 回滚、恢复前 `.gitignore` 暴露校验，以及在 `core::app_state`、`core::git_backup` 与 `core::merge::resolve` 中非破坏性暂存本地目录并提供崩溃安全启动恢复。
+- 备份 `pre-commit` 钩子拒绝透传与错误提示（`sm-qce`、`sm-0su`）：在 `core::auto_backup` 与 `core::merge::apply` 中透传 `pre-commit` 钩子拒绝，将含路径错误提示延长至 12 秒，并在备份状态卡片保留当前阻塞状态（`src/lib/gitErrors.ts`、`src/views/Backup.tsx`）。
+- CLI 与预设一致性（`sm-7ez`、`sm-sxw`、`sm-n9q`、`sm-1me`、`sm-69q.26`）：统一活跃预设解析并在无活跃预设时为 `install --sync` 增加前置检查；在 `commands::presets` 与 `core::skill_store` 中实现受 `RepoLock` 保护的 `presets deactivate` 以及预设并发删除与应用安全；在 `core::watched_upstreams` 与 `skills-manager-cli` 中实现简写/大写提交 SHA 展开与 URL 凭据脱敏。无数据库迁移（`LATEST_VERSION` 仍为 9）。
+
 ## [1.49.0] - 2026-12-17
 
 ### 发布概览

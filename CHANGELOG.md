@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.49.1] - 2026-12-17
+
+### Release Overview
+- Hardens local-only file protection across skill updates, snapshot restores, and `"Use remote"` conflict resolution; propagates Git `pre-commit` hook refusals with persistent Backup status blockers and longer path-bearing error toasts; and brings CLI preset lifecycle, `install --sync`, and `skills watch add --revision` into parity.
+
+### User-facing
+
+- **Skill updates preserve custom `.gitignore` rules and protect local-only files** — Updating, reinstalling, reimporting, or repointing a skill keeps your custom `.gitignore` rules intact outside `content_hash`, reconciles legacy pre-`v1.48.1` baselines cleanly, and holds before an incoming change would expose or collide with local-only files.
+- **Safer snapshot restores and `"Use remote"` conflict resolution** — Restoring a snapshot or choosing `"Use remote"` now stops before overwriting hidden `--assume-unchanged` / `--skip-worktree` edits (rolling back cleanly to the pinned tree OID), blocks restores whose older `.gitignore` rules would expose local-only files, and parks replaced local skill folders non-destructively with crash-safe recovery on the next startup.
+- **Clearer Backup `pre-commit` hook and path-bearing error reporting** — Refusals from Git `pre-commit` hooks now propagate cleanly across auto-backup rounds and pre-merge pulls instead of being swallowed. Path-bearing Backup error toasts stay visible for 12 seconds and the current blocker persists on the Backup status card.
+- **CLI and preset parity** — Active-preset resolution is unified across the app and CLI, and `install --sync` now checks upfront when no preset is active. `presets deactivate` safely leaves no preset active under `RepoLock`, concurrent preset delete and apply operations no longer race, and `skills watch add --revision` expands abbreviated or uppercase commit SHAs while redacting URL credentials.
+
+### Developer & Governance
+- Skill `.gitignore` preservation & local-only exposure protection (`sm-21g`): keeps custom `.gitignore` rules outside `content_hash`, reconciles pre-`v1.48.1` baselines in `core::baseline::{ignore_files, copy_refresh, local_changes, overwrites}`, and adds exposure/collision holds and staging guards in `core::skill_update_merge::{exposure, ignore_files, staging}` and `commands::skills`.
+- Restore and `"Use remote"` local-only file protection (`sm-awi`, `sm-clv`, `sm-wm7`, `sm-ifw`): adds `core::local_only_files::{hidden_edits, ignore_rules, checked_removal, use_remote_recovery}` with pinned-tree-OID rollback on hidden `--assume-unchanged` / `--skip-worktree` edits, restore-time `.gitignore` exposure checks, and non-destructive parking with crash-safe startup recovery in `core::app_state`, `core::git_backup`, and `core::merge::resolve`.
+- Backup `pre-commit` hook refusal propagation & UI error toasts (`sm-qce`, `sm-0su`): propagates `pre-commit` hook refusals through `core::auto_backup` and `core::merge::apply`, extends path-bearing error toast lifetime to 12 seconds, and persists current sync/restore blockers on the Backup status card (`src/lib/gitErrors.ts`, `src/views/Backup.tsx`).
+- CLI & preset parity (`sm-7ez`, `sm-sxw`, `sm-n9q`, `sm-1me`, `sm-69q.26`): unifies active-preset resolution and adds `install --sync` preflight checks when no preset is active; adds `RepoLock`-protected `presets deactivate` and concurrent preset delete/apply safety in `commands::presets` and `core::skill_store`; and expands abbreviated/uppercase commit SHAs with URL credential redaction in `core::watched_upstreams` and `skills-manager-cli`. No database migration (`LATEST_VERSION` remains 9).
+
 ## [1.49.0] - 2026-12-17
 
 ### Release Overview
