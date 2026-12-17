@@ -614,4 +614,53 @@ mod tests {
         let project_paths = get_custom_tool_project_paths(&store);
         assert_eq!(project_paths.get("omp_agent"), Some(&".explicit/skills".to_string()));
     }
+
+    /// `set_custom_tool_icon` rewrites the whole `custom_tools` setting, so it
+    /// must carry every other field and agent through unchanged.
+    #[test]
+    fn setting_a_custom_agent_icon_changes_only_that_icon() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+        let custom_agent = |key: &str| CustomToolDef {
+            key: key.to_string(),
+            display_name: format!("Agent {key}"),
+            skills_dir: format!("/agents/{key}/skills"),
+            project_relative_skills_dir: Some(format!(".{key}/skills")),
+            category: ToolCategory::Lobster,
+            icon: None,
+        };
+        set_custom_tools(&store, &[custom_agent("first"), custom_agent("second")]).unwrap();
+        let icons_by_agent = |store: &SkillStore| -> Vec<(String, Option<String>)> {
+            get_custom_tools(store)
+                .into_iter()
+                .map(|custom| (custom.key, custom.icon))
+                .collect()
+        };
+
+        set_custom_tool_icon(&store, "second", Some("cursor".to_string())).unwrap();
+
+        assert_eq!(
+            icons_by_agent(&store),
+            vec![
+                ("first".to_string(), None),
+                ("second".to_string(), Some("cursor".to_string())),
+            ]
+        );
+        let second = &get_custom_tools(&store)[1];
+        assert_eq!(second.display_name, "Agent second");
+        assert_eq!(second.skills_dir, "/agents/second/skills");
+        assert_eq!(second.project_relative_skills_dir.as_deref(), Some(".second/skills"));
+        assert_eq!(second.category, ToolCategory::Lobster);
+
+        set_custom_tool_icon(&store, "second", None).unwrap();
+        assert_eq!(get_custom_tools(&store)[1].icon, None);
+
+        let unknown = set_custom_tool_icon(&store, "missing", Some("cursor".to_string()))
+            .unwrap_err();
+        assert_eq!(unknown.kind, crate::core::error::ErrorKind::NotFound);
+        assert_eq!(
+            icons_by_agent(&store),
+            vec![("first".to_string(), None), ("second".to_string(), None)]
+        );
+    }
 }

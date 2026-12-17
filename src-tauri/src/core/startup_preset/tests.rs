@@ -71,6 +71,7 @@ impl Library {
             skills_dir: self.agent_dir().to_string_lossy().to_string(),
             project_relative_skills_dir: None,
             category: Default::default(),
+            icon: None,
         }];
         let builtin_tools: Vec<String> = tool_adapters::default_tool_adapters()
             .into_iter()
