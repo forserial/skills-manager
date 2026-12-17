@@ -11,33 +11,44 @@
 //!
 //! Each stops with the relative paths of the files concerned and nothing of
 //! their content: the rules are asked of a throwaway repository that holds
-//! only `.gitignore` files, so no file of the skill is ever copied, logged or
-//! kept for "open both versions".
+//! only ignore rules, so no file of the skill is ever copied, logged or kept
+//! for "open both versions".
 //!
-//! A file counts as local-only when the rules in force ignore it and it is
-//! not a file upstream shipped as it is (an unchanged baseline file), which
-//! is upstream's to change. Without a baseline, every ignored file counts.
+//! A file counts as local-only when the rules the library backup applies
+//! ignore it (every source Git reads, see [`IgnoreRules`]) and it is neither
+//! disposable nor a file upstream shipped as it is (an unchanged baseline
+//! file), which is upstream's to change. Without a baseline, every ignored
+//! file counts.
 
 use anyhow::{bail, Context, Result};
-use git2::Repository;
-use std::collections::HashMap;
+use git2::{ConfigLevel, Repository};
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
-use super::ignore_files::keeps_every_rule;
+use super::ignore_files::{adds_exception, keeps_every_rule};
 use crate::core::baseline::{
-    folded_sha256, ignore_files_of, same_ignore_files, slash_path, BaselineFile, IgnoreFile,
-    GITIGNORE,
+    folded_sha256, ignore_file_paths, ignore_files_of, same_ignore_files, slash_path, BaselineFile,
+    IgnoreFile, GITIGNORE,
 };
 use crate::core::central_repo;
+use crate::core::git_command::git_command;
 
 /// How many paths a message names before it only counts the rest.
 const MAX_NAMED_PATHS: usize = 5;
 
-/// Names that come back when the skill runs, as `removals` treats them.
-fn is_regenerable(name: &str) -> bool {
-    matches!(name, "__pycache__" | ".DS_Store" | "Thumbs.db") || name.ends_with(".pyc")
+/// Names nobody would miss: what comes back when the skill runs, as
+/// `removals` treats it, and what the library's standard ignore lines
+/// (`git_backup::STANDARD_IGNORES`) leave out as disposable.
+fn is_disposable(name: &str) -> bool {
+    matches!(
+        name,
+        "__pycache__" | ".DS_Store" | "Thumbs.db" | ".skills-manager.lock"
+    ) || name.ends_with(".pyc")
+        || name.ends_with(".tmp")
 }
 
 /// What an update writes from the trees it built.
@@ -52,12 +63,14 @@ pub enum Written<'a> {
     HeldCopies(&'a [String]),
 }
 
-/// Stop an update that would replace a local-only file of `library` with
-/// upstream's (a tracked file at its path, also when the names differ only
-/// in case or Unicode form), or that would write what `written` says over a
-/// local-only file it keeps: rules that no longer ignore it, or a copy of it
-/// kept for a held merge. `upstream` is the staged upstream tree;
-/// `baseline_files` is the baseline's content manifest, when known.
+/// Stop an update that would put upstream's file at the path of a
+/// local-only file of `library` (a tracked file there, also when the names
+/// differ only in case or Unicode form, and also with the same bytes: it
+/// would join the baseline as upstream's and lose its protection), or that
+/// would write what `written` says over a local-only file it keeps: rules
+/// that no longer ignore it, or a copy of it kept for a held merge.
+/// `upstream` is the staged upstream tree; `baseline_files` is the
+/// baseline's content manifest, when known.
 pub fn ensure_update_keeps_local_only(
     library: &Path,
     upstream: &Path,
@@ -69,17 +82,9 @@ pub fn ensure_update_keeps_local_only(
         return Ok(());
     }
     let upstream_files = case_folded_files(upstream)?;
-    let mut replaced = Vec::new();
-    let mut kept = Vec::new();
-    for path in local_only {
-        match upstream_files.get(&case_fold(&path)) {
-            Some(theirs) if !same_content(&library.join(&path), &upstream.join(theirs))? => {
-                replaced.push(path)
-            }
-            Some(_) => {}
-            None => kept.push(path),
-        }
-    }
+    let (replaced, kept): (Vec<String>, Vec<String>) = local_only
+        .into_iter()
+        .partition(|path| upstream_files.contains_key(&case_fold(path)));
     let (uncovered, copied) = match written {
         Written::Tree(tree) => (uncovered_files(library, tree, &kept)?, Vec::new()),
         Written::HeldCopies(paths) => {
@@ -101,14 +106,12 @@ pub fn ensure_update_keeps_local_only(
     Ok(())
 }
 
-/// Which local-only files of a folder a replacement checks.
+/// Which local-only files of a folder a replacement stops for. Which ones
+/// the folder holds is always checked: the content hash cannot tell, as it
+/// counts the files the rules ignore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckFiles {
-    /// None: the folder still hashes to what was installed, so it holds
-    /// nothing of its own. The hash leaves `.gitignore` out, and those are
-    /// checked whatever this says.
-    None,
-    /// Those the new tree would replace with other content. One it lacks is
+    /// Those the new tree would replace with other bytes. One it lacks is
     /// listed for approval as a removal (#256), which asks first.
     Replaced,
     /// Those the new tree would replace or delete: nobody is asked.
@@ -118,8 +121,10 @@ pub enum CheckFiles {
 /// Stop `action` (a reinstall, re-import or re-point writing `incoming` over
 /// `existing`) when it would:
 /// - drop an ignore rule of a `.gitignore` in `existing` that `incoming`
-///   lacks, unless that file is upstream's own as `recorded` in the baseline;
-/// - replace or delete a local-only file of `existing`, as `check` says.
+///   lacks or overrides, unless that file is upstream's own as `recorded` in
+///   the baseline;
+/// - replace or delete a local-only file of `existing`, as `check` says;
+/// - keep a local-only file under rules that no longer ignore it.
 ///
 /// `baseline_files` is the baseline's content manifest, when known.
 pub fn ensure_replacement_keeps_local_only(
@@ -139,29 +144,31 @@ pub fn ensure_replacement_keeps_local_only(
             name_paths(&dropped)
         );
     }
-    if check == CheckFiles::None {
-        return Ok(());
-    }
     let mut lost = Vec::new();
+    let mut kept = Vec::new();
     for path in local_only_files(existing, baseline_files)? {
         let theirs = incoming.join(&path);
-        let is_lost = if is_file(&theirs) {
-            !same_content(&existing.join(&path), &theirs)?
+        if !is_file(&theirs) {
+            if check == CheckFiles::ReplacedOrDeleted {
+                lost.push(path);
+            }
+        } else if same_bytes(&existing.join(&path), &theirs)? {
+            kept.push(path);
         } else {
-            check == CheckFiles::ReplacedOrDeleted
-        };
-        if is_lost {
             lost.push(path);
         }
     }
+    let uncovered = uncovered_files(existing, incoming, &kept)?;
     let verb = match check {
         CheckFiles::ReplacedOrDeleted => "replace or remove",
-        _ => "replace",
+        CheckFiles::Replaced => "replace",
     };
-    refuse_if_any(action, verb, &lost, &[])
+    refuse_if_any(action, verb, &lost, &uncovered)
 }
 
-/// The `.gitignore` files of `existing` whose rules `incoming` would drop.
+/// The `.gitignore` files of `existing` whose rules `incoming` would drop:
+/// its file at the same path keeps fewer of them, or a `.gitignore` of its
+/// further down adds an exception that could take an ignored path back out.
 fn dropped_rule_files(
     existing: &Path,
     incoming: &Path,
@@ -172,6 +179,7 @@ fn dropped_rule_files(
         .iter()
         .map(|file| (file.path.as_str(), file.sha256.as_str()))
         .collect();
+    let incoming_files = ignore_file_paths(incoming)?;
     let mut dropped = Vec::new();
     for file in ignore_files_of(existing)? {
         if upstream_own.get(file.path.as_str()) == Some(&file.sha256.as_str()) {
@@ -180,11 +188,35 @@ fn dropped_rule_files(
         let ours = std::fs::read(existing.join(&file.path))
             .with_context(|| format!("failed to read {}", file.path))?;
         let theirs = read_if_present(&incoming.join(&file.path))?;
-        if !keeps_every_rule(&theirs, &ours) {
+        if !keeps_every_rule(&theirs, &ours)
+            || overridden_below(existing, incoming, &file.path, &incoming_files)?
+        {
             dropped.push(file.path);
         }
     }
     Ok(dropped)
+}
+
+/// Whether a `.gitignore` of `incoming` in a folder below the one at `path`
+/// adds an exception that the same file of `existing` lacks.
+fn overridden_below(
+    existing: &Path,
+    incoming: &Path,
+    path: &str,
+    incoming_files: &[String],
+) -> Result<bool> {
+    let folder = path.strip_suffix(GITIGNORE).unwrap_or_default();
+    for nested in incoming_files
+        .iter()
+        .filter(|nested| nested.as_str() != path && nested.starts_with(folder))
+    {
+        let theirs = std::fs::read(incoming.join(nested))
+            .with_context(|| format!("failed to read {nested}"))?;
+        if adds_exception(&theirs, &read_if_present(&existing.join(nested))?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The files of `dir` that the rules in force ignore and that are not
@@ -195,16 +227,16 @@ fn local_only_files(dir: &Path, baseline_files: Option<&[BaselineFile]>) -> Resu
         .iter()
         .map(|file| (file.path.as_str(), file.sha256.as_str()))
         .collect();
-    let paths = file_paths(dir)?;
+    let paths: Vec<String> = file_paths(dir)?
+        .into_iter()
+        .filter(|path| path.rsplit('/').next() != Some(GITIGNORE))
+        .collect();
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let rules = IgnoreRules::new(dir, dir)?;
+    let ignored = IgnoreRules::new(dir, dir)?.ignored(&paths)?;
     let mut local_only = Vec::new();
-    for path in paths {
-        if path.rsplit('/').next() == Some(GITIGNORE) || !rules.is_ignored(&path)? {
-            continue;
-        }
+    for path in paths.into_iter().filter(|path| ignored.contains(path)) {
         if let Some(sha) = shipped.get(path.as_str()) {
             let bytes =
                 std::fs::read(dir.join(&path)).with_context(|| format!("failed to read {path}"))?;
@@ -220,17 +252,19 @@ fn local_only_files(dir: &Path, baseline_files: Option<&[BaselineFile]>) -> Resu
 /// The files among `kept` that `candidate` keeps and its `.gitignore` files
 /// would no longer ignore.
 fn uncovered_files(library: &Path, candidate: &Path, kept: &[String]) -> Result<Vec<String>> {
-    if kept.is_empty() || same_ignore_files(library, candidate)? {
+    let still_there: Vec<String> = kept
+        .iter()
+        .filter(|path| is_file(&candidate.join(path)))
+        .cloned()
+        .collect();
+    if still_there.is_empty() || same_ignore_files(library, candidate)? {
         return Ok(Vec::new());
     }
-    let rules = IgnoreRules::new(library, candidate)?;
-    let mut uncovered = Vec::new();
-    for path in kept {
-        if is_file(&candidate.join(path)) && !rules.is_ignored(path)? {
-            uncovered.push(path.clone());
-        }
-    }
-    Ok(uncovered)
+    let ignored = IgnoreRules::new(library, candidate)?.ignored(&still_there)?;
+    Ok(still_there
+        .into_iter()
+        .filter(|path| !ignored.contains(path))
+        .collect())
 }
 
 /// Stop `action` when it would `verb` the `lost` files or leave the
@@ -258,14 +292,14 @@ fn refuse_if_any(action: &str, verb: &str, lost: &[String], uncovered: &[String]
     )
 }
 
-/// Every regular file under `dir` outside `.git` and regenerable names,
+/// Every regular file under `dir` outside `.git` and disposable names,
 /// relative with `/` separators. Links are skipped, as the installer skips
 /// them. Sorted.
 fn file_paths(dir: &Path) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     let walk = WalkDir::new(dir).into_iter().filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
-        entry.depth() == 0 || (name != ".git" && !is_regenerable(&name))
+        entry.depth() == 0 || (name != ".git" && !is_disposable(&name))
     });
     for entry in walk {
         let entry = entry.with_context(|| format!("failed to walk {}", dir.display()))?;
@@ -307,11 +341,12 @@ fn is_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
 }
 
-fn same_content(left: &Path, right: &Path) -> Result<bool> {
+/// Byte for byte: a file whose line endings change is replaced too.
+fn same_bytes(left: &Path, right: &Path) -> Result<bool> {
     let read = |path: &Path| {
         std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))
     };
-    Ok(folded_sha256(&read(left)?) == folded_sha256(&read(right)?))
+    Ok(read(left)? == read(right)?)
 }
 
 fn name_paths(paths: &[String]) -> String {
@@ -327,15 +362,20 @@ fn name_paths(paths: &[String]) -> String {
     }
 }
 
-/// The ignore rules the library backup applies to one skill folder: the
-/// library's own `.gitignore`, then the `.gitignore` files of the folder.
-/// Git is asked in a throwaway repository laid out like the library that
-/// holds those files and nothing else, so its answer follows Git's own rules
-/// (order, negation, directory patterns, nested files) without a file of the
-/// skill being read or copied.
+/// The ignore rules the library backup applies to one skill folder, from
+/// every source Git reads for it: the library repository's
+/// `core.excludesFile` and `info/exclude`, the `.gitignore` files from the
+/// library down to the folder, then those of the folder, matched with the
+/// library's `core.ignorecase` and `core.precomposeunicode`. They are laid
+/// out in a throwaway repository like the library's that holds them and
+/// nothing else, and Git itself is asked there, so the answer follows its
+/// own rules (precedence, order, negation, directory patterns, nested
+/// files) without a file of the skill being read or copied. libgit2 is not
+/// asked: it drops an exception that undoes no rule of its own file, where
+/// Git lets it undo one from a file above. A folder outside the library has
+/// only its own `.gitignore` files.
 struct IgnoreRules {
     root: PathBuf,
-    repo: Repository,
     /// Where the folder sits in the throwaway repository, as in the library.
     prefix: String,
 }
@@ -346,13 +386,6 @@ impl IgnoreRules {
     fn new(skill_dir: &Path, rules_dir: &Path) -> Result<Self> {
         let root =
             std::env::temp_dir().join(format!("skills-manager-ignore-{}", uuid::Uuid::new_v4()));
-        let skills_dir = central_repo::skills_dir();
-        let (prefix, library_rules) = match skill_dir.strip_prefix(&skills_dir) {
-            Ok(relative) if !relative.as_os_str().is_empty() => {
-                (slash_path(relative), Some(skills_dir.join(GITIGNORE)))
-            }
-            _ => (folder_name(skill_dir), None),
-        };
         let repo = match Repository::init(&root) {
             Ok(repo) => repo,
             Err(err) => {
@@ -360,26 +393,124 @@ impl IgnoreRules {
                 return Err(err).context("failed to create a repository for ignore rules");
             }
         };
-        let rules = Self { root, repo, prefix };
-        if let Some(library_rules) = library_rules.filter(|path| path.is_file()) {
-            std::fs::copy(&library_rules, rules.root.join(GITIGNORE))
-                .with_context(|| format!("failed to read {}", library_rules.display()))?;
+        let skills_dir = central_repo::skills_dir();
+        let in_library = central_repo::relative_below(skill_dir, &skills_dir)
+            .filter(|relative| !relative.as_os_str().is_empty());
+        let prefix = in_library
+            .as_deref()
+            .map_or_else(|| folder_name(skill_dir), central_repo::slash_separated);
+        let rules = Self { root, prefix };
+        if in_library.is_some() {
+            rules.add_library_rules(&repo, &skills_dir)?;
         }
         for file in ignore_files_of(rules_dir)? {
             let dest = rules.root.join(&rules.prefix).join(&file.path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(rules_dir.join(&file.path), &dest)
-                .with_context(|| format!("failed to read {}", file.path))?;
+            copy_rules(&rules_dir.join(&file.path), &dest)?;
         }
         Ok(rules)
     }
 
-    fn is_ignored(&self, path: &str) -> Result<bool> {
-        let in_repo = format!("{}/{path}", self.prefix);
-        Ok(self.repo.is_path_ignored(Path::new(&in_repo))?)
+    /// The library's rules above the folder: its `.gitignore` files on the
+    /// way down, and what its repository adds, when it has one. `repo` is
+    /// the throwaway repository.
+    fn add_library_rules(&self, repo: &Repository, skills_dir: &Path) -> Result<()> {
+        let parents = self
+            .prefix
+            .rsplit_once('/')
+            .map_or("", |(parents, _)| parents);
+        let mut folder = String::new();
+        let mut folders = vec![String::new()];
+        for part in parents.split('/').filter(|part| !part.is_empty()) {
+            folder.push_str(part);
+            folder.push('/');
+            folders.push(folder.clone());
+        }
+        for folder in folders {
+            let rules = format!("{folder}{GITIGNORE}");
+            if skills_dir.join(&rules).is_file() {
+                copy_rules(&skills_dir.join(&rules), &self.root.join(&rules))?;
+            }
+        }
+
+        let Ok(library) = Repository::open(skills_dir) else {
+            return Ok(());
+        };
+        let exclude = library.path().join("info").join("exclude");
+        if exclude.is_file() {
+            copy_rules(&exclude, &repo.path().join("info").join("exclude"))?;
+        }
+        let settings = library
+            .config()
+            .context("failed to read the library's Git settings")?;
+        let mut config = repo
+            .config()
+            .and_then(|config| config.open_level(ConfigLevel::Local))
+            .context("failed to set up the repository for ignore rules")?;
+        // Git takes a relative excludes file from the top of the work tree.
+        if let Ok(excludes) = settings.get_path("core.excludesfile") {
+            let excludes = skills_dir.join(excludes);
+            config.set_str("core.excludesfile", &excludes.to_string_lossy())?;
+        }
+        for name in ["core.ignorecase", "core.precomposeunicode"] {
+            config.set_bool(name, settings.get_bool(name).unwrap_or(false))?;
+        }
+        Ok(())
     }
+
+    /// Which of `paths`, relative to the folder, the rules ignore.
+    fn ignored(&self, paths: &[String]) -> Result<HashSet<String>> {
+        let mut child = git_command()
+            .arg("-C")
+            .arg(&self.root)
+            .args(["check-ignore", "--no-index", "-z", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to run git check-ignore")?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("git check-ignore takes no input")?;
+        let input: Vec<u8> = paths
+            .iter()
+            .flat_map(|path| format!("{}/{path}\0", self.prefix).into_bytes())
+            .collect();
+        // Written while the answer is read: either pipe can fill and wait
+        // for the other.
+        let (written, output) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || stdin.write_all(&input));
+            let output = child.wait_with_output();
+            let written = writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("the writer stopped")));
+            (written, output)
+        });
+        let output = output.context("failed to run git check-ignore")?;
+        // 0: some path is ignored; 1: none is.
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            let error = String::from_utf8_lossy(&output.stderr);
+            bail!("git check-ignore failed: {}", error.trim());
+        }
+        written.context("failed to write to git check-ignore")?;
+        let in_folder = format!("{}/", self.prefix);
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|record| std::str::from_utf8(record).ok())
+            .filter_map(|path| path.strip_prefix(&in_folder))
+            .map(str::to_string)
+            .collect())
+    }
+}
+
+/// Copy an ignore-rules file to `dest` in the throwaway repository.
+fn copy_rules(source: &Path, dest: &Path) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(source, dest).with_context(|| format!("failed to read {}", source.display()))?;
+    Ok(())
 }
 
 impl Drop for IgnoreRules {

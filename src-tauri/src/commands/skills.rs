@@ -280,6 +280,10 @@ fn held_approval_token(
 /// replace a file that no backup holds (sm-21g). With `removals_listed`, a
 /// file the staged tree lacks is left to the removal list, which asks first;
 /// otherwise deleting one stops it too.
+///
+/// The library copy is always checked: its content hash counts the files
+/// the rules ignore, and a reindex or merged update records it with them
+/// in, so a matching hash says nothing about them (AGY BLOCKER-1).
 fn ensure_replacement_keeps_local_only(
     action: &str,
     skill: &SkillRecord,
@@ -289,12 +293,10 @@ fn ensure_replacement_keeps_local_only(
     use crate::core::skill_update_merge::exposure::{self, CheckFiles};
     let library = Path::new(&skill.central_path);
     let record = crate::core::baseline::load_record(&skill.id).ok().flatten();
-    let untouched = skill.content_hash.is_some()
-        && crate::core::content_hash::hash_directory(library).ok() == skill.content_hash;
-    let check = match (untouched, removals_listed) {
-        (true, _) => CheckFiles::None,
-        (false, true) => CheckFiles::Replaced,
-        (false, false) => CheckFiles::ReplacedOrDeleted,
+    let check = if removals_listed {
+        CheckFiles::Replaced
+    } else {
+        CheckFiles::ReplacedOrDeleted
     };
     exposure::ensure_replacement_keeps_local_only(
         action,
@@ -5332,6 +5334,87 @@ mod tests {
             "dist/\nprivate.md\n"
         );
         assert!(central.join("private.md").is_file());
+    }
+
+    /// A local skill `gen` whose library copy keeps `private.md` out of the
+    /// backup, recorded with the content hash a reindex gives it, which
+    /// counts the ignored file; and its source folder holding `source_files`.
+    fn reindexed_private_skill(repo: &TestRepo, source_files: &[(&str, &str)]) -> PathBuf {
+        let source = repo._tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "---\nname: gen\n---\n").unwrap();
+        for (path, body) in source_files {
+            fs::write(source.join(path), body).unwrap();
+        }
+        let central = write_skill_dir("gen");
+        fs::write(central.join(".gitignore"), "private.md\n").unwrap();
+        fs::write(central.join("private.md"), "TOP_SECRET_PRIVATE_SENTINEL").unwrap();
+        let mut record = sample_skill("skill-1", "gen", &central);
+        record.source_ref = Some(source.to_string_lossy().to_string());
+        record.content_hash = Some(crate::core::content_hash::hash_directory(&central).unwrap());
+        repo.store.insert_skill(&record).unwrap();
+        central
+    }
+
+    /// AGY BLOCKER-1: a content hash that matches the folder says nothing
+    /// about the files the rules ignore, so it skips no check.
+    #[test]
+    fn a_reimport_or_relink_over_a_reindexed_private_file_stops() {
+        let repo = test_repo();
+        let central = reindexed_private_skill(
+            &repo,
+            &[
+                (".gitignore", "private.md\n"),
+                ("private.md", "the source's own notes"),
+            ],
+        );
+        let source = repo._tmp.path().join("source");
+
+        let reimport = reimport_local_skill_internal(&repo.store, "skill-1", None).unwrap_err();
+        let relink =
+            relink_local_skill_internal(&repo.store, "skill-1", &source.to_string_lossy(), None)
+                .unwrap_err();
+        for (action, err) in [("Re-import", reimport), ("Relink", relink)] {
+            assert!(
+                err.message.starts_with(&format!("{action} stopped")),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message
+                    .contains("replace files that no backup holds: private.md"),
+                "{}",
+                err.message
+            );
+            assert!(!err.message.contains("TOP_SECRET"), "{}", err.message);
+        }
+        assert_eq!(
+            fs::read_to_string(central.join("private.md")).unwrap(),
+            "TOP_SECRET_PRIVATE_SENTINEL"
+        );
+    }
+
+    /// Codex #12, AGY MINOR-6: without a recorded baseline every rule of the
+    /// library copy is the owner's, and an exception that cancels one drops it,
+    /// before the file it protects exists.
+    #[test]
+    fn a_reimport_whose_exception_cancels_an_added_rule_stops() {
+        for incoming in ["private.md\n!private.md\n", "private.md\n!*.md\n"] {
+            let repo = test_repo();
+            let central = reindexed_private_skill(&repo, &[(".gitignore", incoming)]);
+            fs::remove_file(central.join("private.md")).unwrap();
+
+            let err = reimport_local_skill_internal(&repo.store, "skill-1", None).unwrap_err();
+            assert!(
+                err.message.starts_with("Re-import stopped") && err.message.contains(".gitignore"),
+                "{incoming:?}: {}",
+                err.message
+            );
+            assert_eq!(
+                fs::read_to_string(central.join(".gitignore")).unwrap(),
+                "private.md\n"
+            );
+        }
     }
 
     fn write_skill_at(root: &Path, rel: &str) -> PathBuf {

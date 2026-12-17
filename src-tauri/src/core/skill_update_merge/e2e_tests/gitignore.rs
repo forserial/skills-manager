@@ -114,6 +114,15 @@ fn make_legacy(id: &str) {
         .is_none());
 }
 
+/// Point the baseline at a revision upstream never had, so the update cannot
+/// fetch the base of a legacy baseline and falls back to comparing rules.
+fn lose_legacy_base(id: &str) {
+    let path = fork_files::path_for(ForkConcern::Baseline, id).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["revision"] = serde_json::Value::String("1".repeat(40));
+    fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+}
+
 fn overwritten(result: &UpdateSkillResult) -> Vec<&str> {
     result
         .pending_overwrites
@@ -387,6 +396,44 @@ fn collision_probe() {
     no_staged_leftovers();
 }
 
+/// Codex #9: the same bytes at the private path, with rules that no longer
+/// ignore it, would have made the next backup commit the file.
+#[test]
+fn upstream_tracking_a_private_path_with_the_same_bytes_stops_the_update() {
+    run_probe("gitignore::same_bytes_probe", None);
+}
+
+#[test]
+#[ignore = "run by upstream_tracking_a_private_path_with_the_same_bytes_stops_the_update"]
+fn same_bytes_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let (up, id, dest) = customized(&root, &repo, b"dist/\n", b"dist/\nprivate.md\n");
+    start_backup();
+    back_up();
+    up.commit(
+        &[
+            (".gitignore", b"dist/\n!private.md\n"),
+            ("private.md", SENTINEL),
+        ],
+        &[],
+    );
+    let before = snapshot(&dest);
+
+    for attempt in [try_update(&repo.store, &id), unattended(&repo.store, &id)] {
+        let message = refusal_message(attempt);
+        assert!(
+            message.contains("would replace files that no backup holds: private.md"),
+            "{message}"
+        );
+    }
+    assert_eq!(snapshot(&dest), before);
+    back_up();
+    assert_never_backed_up("private.md");
+    assert_no_private_bytes_pending();
+    no_staged_leftovers();
+}
+
 #[test]
 fn an_upstream_change_to_gitignore_alone_is_applied() {
     run_probe("gitignore::ignore_only_probe", None);
@@ -566,6 +613,50 @@ fn legacy_base_probe() {
     );
 }
 
+/// Codex #12, AGY MINOR-6: with no base to merge against, the owner's
+/// rules are kept only when they have every rule of upstream's in order; an
+/// exception upstream added never counts as one they have.
+#[test]
+fn a_legacy_baseline_without_a_base_holds_an_exception_against_the_owners_rule() {
+    run_probe("gitignore::legacy_exception_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_legacy_baseline_without_a_base_holds_an_exception_against_the_owners_rule"]
+fn legacy_exception_probe() {
+    let Some(root) = probe_root() else { return };
+    for (n, incoming) in [&b"private.md\n!private.md\n"[..], b"private.md\n!*.md\n"]
+        .into_iter()
+        .enumerate()
+    {
+        let repo = test_repo();
+        let up = Upstream::new(
+            &root,
+            &format!("up-{n}"),
+            &[(".gitignore", b"dist/\n"), ("notes.md", b"v1\n")],
+        );
+        let (id, dest) = install(&repo.store, &up, "demo");
+        start_backup();
+        make_legacy(&id);
+        lose_legacy_base(&id);
+        write(&dest, ".gitignore", b"private.md\n");
+        up.commit(&[(".gitignore", incoming)], &[]);
+
+        let held = update(&repo.store, &id, None);
+        assert!(held.is_held(), "{:?}", held.merge);
+        assert_eq!(
+            conflict_kinds(&held),
+            vec![(".gitignore".to_string(), ConflictKind::AddedBoth)]
+        );
+        assert!(unattended(&repo.store, &id).unwrap().is_held());
+        assert_eq!(read(&dest, ".gitignore").unwrap(), b"private.md\n");
+
+        write(&dest, "private.md", SENTINEL);
+        back_up();
+        assert_never_backed_up("private.md");
+    }
+}
+
 // ── reinstall ──
 
 #[test]
@@ -602,4 +693,135 @@ fn a_reinstall_over_private_rules_and_files_stops() {
     fs::remove_file(dest.join("private.md")).unwrap();
     reinstall().unwrap();
     assert_eq!(read(&dest, ".gitignore").unwrap(), b"dist/\nprivate.md\n");
+}
+
+/// Codex #10: rules above the skill folder protect a file as well as its own.
+#[test]
+fn a_reinstall_over_a_file_only_the_library_rules_protect_stops() {
+    let repo = test_repo();
+    let source = repo._tmp.path().join("source");
+    write(&source, "SKILL.md", b"---\nname: demo\n---\n");
+    let dest = central_repo::skills_dir().join("demo");
+    installer::install_skill_dir_to_destination(&source, "demo", &dest).unwrap();
+    write(&central_repo::skills_dir(), ".gitignore", b"private.md\n");
+    write(&dest, "private.md", SENTINEL);
+    let before = snapshot(&dest);
+
+    let message = installer::install_skill_dir_to_destination(&source, "demo", &dest)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(
+        message.contains("replace or remove files that no backup holds: private.md"),
+        "{message}"
+    );
+    assert_eq!(snapshot(&dest), before);
+}
+
+/// Codex #12, AGY MINOR-6: before the owner writes the file their rule
+/// protects, a new version whose exception cancels the rule stops; the file
+/// written afterwards stays out of the backup.
+#[test]
+fn a_reinstall_whose_exception_cancels_the_owners_rule_stops() {
+    let repo = test_repo();
+    let source = repo._tmp.path().join("source");
+    write(&source, "SKILL.md", b"---\nname: demo\n---\n");
+    write(&source, ".gitignore", b"dist/\n");
+    let dest = central_repo::skills_dir().join("demo");
+    installer::install_skill_dir_to_destination(&source, "demo", &dest).unwrap();
+    write(&dest, ".gitignore", b"private.md\n");
+    start_backup();
+
+    for incoming in [&b"private.md\n!private.md\n"[..], b"private.md\n!*.md\n"] {
+        write(&source, ".gitignore", incoming);
+        let message = installer::install_skill_dir_to_destination(&source, "demo", &dest)
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(message.starts_with("Reinstall stopped"), "{message}");
+        assert_eq!(read(&dest, ".gitignore").unwrap(), b"private.md\n");
+    }
+
+    write(&dest, "private.md", SENTINEL);
+    back_up();
+    assert_never_backed_up("private.md");
+}
+
+/// AGY MINOR-4: the baseline tells upstream's own `.gitignore` from the
+/// owner's, so a new version may drop a rule of an unmodified one.
+#[test]
+fn a_reinstall_may_drop_a_rule_of_upstreams_unmodified_rules() {
+    run_probe("gitignore::reinstall_upstream_rules_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_reinstall_may_drop_a_rule_of_upstreams_unmodified_rules"]
+fn reinstall_upstream_rules_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let up = Upstream::new(
+        &root,
+        "up",
+        &[(".gitignore", b"dist/\nbuild/\n"), ("notes.md", b"v1\n")],
+    );
+    let (_id, dest) = install(&repo.store, &up, "demo");
+    let source = root.join("source");
+    write(&source, "SKILL.md", b"---\nname: demo\n---\n");
+    write(&source, ".gitignore", b"dist/\n");
+
+    installer::install_skill_dir_to_destination(&source, "demo", &dest).unwrap();
+    assert_eq!(read(&dest, ".gitignore").unwrap(), b"dist/\n");
+}
+
+/// AGY BLOCKER-1: after a merged update the recorded content hash counts the
+/// private file, and a forced re-point must still not delete or replace it.
+#[test]
+fn a_forced_repoint_after_a_merged_update_keeps_the_private_file() {
+    run_probe("gitignore::repoint_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_forced_repoint_after_a_merged_update_keeps_the_private_file"]
+fn repoint_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let (up, id, dest) = customized(&root, &repo, b"dist/\n", b"dist/\nprivate.md\n");
+    up.commit(&[("notes.md", b"v2\n")], &[]);
+    let merged = update(&repo.store, &id, None);
+    assert!(!merged.is_held(), "{:?}", merged.merge);
+    let skill = repo.store.get_skill_by_id(&id).unwrap().unwrap();
+    assert_eq!(
+        skill.content_hash,
+        Some(crate::core::content_hash::hash_directory(&dest).unwrap()),
+        "the recorded hash counts the private file"
+    );
+    let before = snapshot(&dest);
+
+    let other = Upstream::new(
+        &root,
+        "other",
+        &[
+            (".gitignore", b"dist/\nprivate.md\n"),
+            ("notes.md", b"v2\n"),
+        ],
+    );
+    let repoint = || {
+        cmd::set_git_source_internal(&repo.store, &id, &other.url, None, None, None, true, false)
+    };
+    let message = repoint().err().expect("refused").message;
+    assert!(message.starts_with("Re-point stopped"), "{message}");
+    assert!(
+        message.contains("replace or remove files that no backup holds: private.md"),
+        "{message}"
+    );
+    assert_eq!(snapshot(&dest), before);
+
+    // The other source tracks its own file despite the rule.
+    write(&other.dir, "private.md", b"the other source's notes\n");
+    git_in(&other.dir, &["add", "-f", "private.md"]);
+    git_in(&other.dir, &["commit", "-qm", "notes"]);
+    let message = repoint().err().expect("refused").message;
+    assert!(message.contains("private.md"), "{message}");
+    assert!(!message.contains(SENTINEL_TEXT), "{message}");
+    assert_eq!(snapshot(&dest), before);
 }

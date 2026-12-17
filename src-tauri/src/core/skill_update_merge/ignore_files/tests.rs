@@ -148,7 +148,36 @@ fn unrecorded_rules_need_a_merge_only_where_they_differ() {
 }
 
 #[test]
-fn rules_compare_without_comments_blank_lines_or_line_endings() {
-    assert!(keeps_every_rule(b"a\r\n\n# note\nb\n", b"b\na\n"));
+fn rules_compare_in_order_without_comments_blank_lines_or_line_endings() {
+    assert!(keeps_every_rule(b"a\r\n\n# note\nb\n", b"a\nb\n"));
+    assert!(
+        keeps_every_rule(b"x\na\ny\nb\nz\n", b"a\nb\n"),
+        "added patterns only ignore more"
+    );
+    assert!(!keeps_every_rule(b"b\na\n", b"a\nb\n"), "reordered");
     assert!(!keeps_every_rule(b"a\n", b"a\n!a\n"));
+}
+
+/// Codex #12, AGY MINOR-6: an exception the kept file adds can take back
+/// out a path the other file's rules ignore.
+#[test]
+fn an_added_exception_never_keeps_every_rule() {
+    assert!(!keeps_every_rule(
+        b"private.md\n!private.md\n",
+        b"private.md\n"
+    ));
+    assert!(!keeps_every_rule(b"private.md\n!*.md\n", b"private.md\n"));
+    assert!(!keeps_every_rule(b"!*.md\nprivate.md\n", b"private.md\n"));
+    assert!(keeps_every_rule(
+        b"*.md\n!keep.md\nprivate.md\n",
+        b"*.md\n!keep.md\n"
+    ));
+    assert!(
+        !keeps_every_rule(b"!keep.md\n*.md\n", b"*.md\n!keep.md\n"),
+        "an exception out of its place counts as added"
+    );
+
+    assert!(adds_exception(b"a\n!b\n", b"a\n"));
+    assert!(!adds_exception(b"a\n!b\n", b"!b\n"));
+    assert!(!adds_exception(b"a\nc\n", b""));
 }

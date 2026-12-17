@@ -101,12 +101,30 @@ fn a_collision_in_another_case_stops_the_update() {
     assert!(message.contains("private.md"), "{message}");
 }
 
+/// Codex #9: upstream tracking the file takes it over even with the same
+/// bytes. It would join the baseline as upstream's, and nothing would check
+/// its rules again; here the update also drops them.
 #[test]
-fn an_upstream_file_with_the_same_bytes_replaces_nothing() {
+fn an_upstream_file_with_the_same_bytes_at_a_local_only_path_stops_the_update() {
     let fx = Fixture::new();
     let upstream = fx.tree("upstream", &[("private.md", SECRET)]);
 
-    fx.update(&upstream, &upstream).unwrap();
+    let message = refusal(fx.update(&upstream, &upstream));
+    assert!(
+        message.contains("replace files that no backup holds: private.md"),
+        "{message}"
+    );
+    let ruled = fx.tree(
+        "ruled",
+        &[(GITIGNORE, "private.md\n"), ("private.md", SECRET)],
+    );
+    refusal(fx.update(&ruled, &ruled));
+    refusal(ensure_update_keeps_local_only(
+        &fx.library,
+        &ruled,
+        Written::HeldCopies(&[]),
+        None,
+    ));
 }
 
 #[test]
@@ -232,7 +250,7 @@ fn a_replacement_without_the_added_rules_stops() {
         &incoming,
         None,
         None,
-        CheckFiles::None,
+        CheckFiles::Replaced,
     ));
     assert!(message.starts_with("Reinstall stopped"), "{message}");
     assert!(message.contains(".gitignore"), "{message}");
@@ -250,7 +268,7 @@ fn a_replacement_may_drop_rules_of_upstreams_own_file() {
         &incoming,
         Some(&recorded),
         None,
-        CheckFiles::None,
+        CheckFiles::Replaced,
     )
     .unwrap();
 }
@@ -285,6 +303,183 @@ fn a_replacement_that_overwrites_a_local_only_file_stops() {
         CheckFiles::Replaced,
     ));
     assert!(message.contains("private.md"), "{message}");
+}
+
+/// Codex #9: a replacement that keeps the same file must keep it ignored.
+#[test]
+fn a_replacement_keeping_a_local_only_file_keeps_its_rules() {
+    let fx = Fixture::new();
+    let recorded = ignore_files_of(&fx.library).unwrap();
+    let replace = |incoming: &Path| {
+        ensure_replacement_keeps_local_only(
+            "Re-import",
+            &fx.library,
+            incoming,
+            Some(&recorded),
+            None,
+            CheckFiles::Replaced,
+        )
+    };
+
+    let unruled = fx.tree("unruled", &[("private.md", SECRET)]);
+    let message = refusal(replace(&unruled));
+    assert!(
+        message.contains(
+            "would no longer keep files that no backup holds out of the backup: private.md"
+        ),
+        "{message}"
+    );
+    let ruled = fx.tree(
+        "ruled",
+        &[(GITIGNORE, "private.md\n"), ("private.md", SECRET)],
+    );
+    replace(&ruled).unwrap();
+}
+
+#[test]
+fn a_replacement_changing_only_line_endings_replaces_the_file() {
+    let fx = Fixture::new();
+    write(&fx.library, "private.md", "line\n");
+    let incoming = fx.tree(
+        "incoming",
+        &[(GITIGNORE, "private.md\n"), ("private.md", "line\r\n")],
+    );
+
+    let message = refusal(ensure_replacement_keeps_local_only(
+        "Re-import",
+        &fx.library,
+        &incoming,
+        None,
+        None,
+        CheckFiles::Replaced,
+    ));
+    assert!(
+        message.contains("replace files that no backup holds: private.md"),
+        "{message}"
+    );
+}
+
+/// Codex #12: an exception the new version adds, in the same file or in
+/// one further down, overrides the owner's rule before its file exists.
+#[test]
+fn a_replacement_whose_exceptions_override_added_rules_stops() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.library.join("private.md")).unwrap();
+    let cases = [
+        vec![(GITIGNORE, "private.md\n!private.md\n")],
+        vec![(GITIGNORE, "private.md\n!*.md\n")],
+        vec![
+            (GITIGNORE, "private.md\n"),
+            ("notes/.gitignore", "!private.md\n"),
+        ],
+    ];
+
+    for (n, files) in cases.iter().enumerate() {
+        let incoming = fx.tree(&format!("incoming-{n}"), files);
+        let message = refusal(ensure_replacement_keeps_local_only(
+            "Reinstall",
+            &fx.library,
+            &incoming,
+            None,
+            None,
+            CheckFiles::ReplacedOrDeleted,
+        ));
+        assert!(
+            message.contains("lack rules of .gitignore that keep files out of the backup"),
+            "{files:?}: {message}"
+        );
+    }
+}
+
+// ── the rules Git reads for the library (Codex #8, AGY MINOR-5) ──
+
+/// Make the library a Git repository, as turning backups on does.
+fn library_repository() -> Repository {
+    Repository::init(central_repo::skills_dir()).unwrap()
+}
+
+fn local_only(dir: &Path) -> Vec<String> {
+    local_only_files(dir, None).unwrap()
+}
+
+#[test]
+fn the_library_repositorys_info_exclude_counts() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.library.join(GITIGNORE)).unwrap();
+    assert!(local_only(&fx.library).is_empty());
+
+    let repo = library_repository();
+    fs::write(repo.path().join("info").join("exclude"), "private.md\n").unwrap();
+    assert_eq!(local_only(&fx.library), vec!["private.md"]);
+
+    // An update that adds a nearer exception would uncover it.
+    let upstream = fx.tree("upstream", &[(GITIGNORE, "!private.md\n")]);
+    let merged = fx.tree(
+        "merged",
+        &[(GITIGNORE, "!private.md\n"), ("private.md", SECRET)],
+    );
+    let message = refusal(fx.update(&upstream, &merged));
+    assert!(message.contains("private.md"), "{message}");
+}
+
+#[test]
+fn the_library_repositorys_excludes_file_counts_relative_or_absolute() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.library.join(GITIGNORE)).unwrap();
+    let repo = library_repository();
+    let absolute = fx.tmp.path().join("excludes");
+    fs::write(&absolute, "private.md\n").unwrap();
+    fs::write(
+        central_repo::skills_dir().join("my-excludes"),
+        "private.md\n",
+    )
+    .unwrap();
+
+    for setting in [
+        absolute.to_string_lossy().into_owned(),
+        "my-excludes".to_string(),
+    ] {
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesfile", &setting)
+            .unwrap();
+        assert_eq!(local_only(&fx.library), vec!["private.md"], "{setting}");
+    }
+}
+
+#[test]
+fn the_rules_of_folders_above_a_nested_skill_count() {
+    let _fx = Fixture::new();
+    let nested = central_repo::skills_dir().join("group").join("demo");
+    write(&nested, "SKILL.md", "---\nname: demo\n---\n");
+    write(&nested, "private.md", SECRET);
+    assert!(local_only(&nested).is_empty());
+
+    write(
+        &central_repo::skills_dir(),
+        "group/.gitignore",
+        "private.md\n",
+    );
+    assert_eq!(local_only(&nested), vec!["private.md"]);
+}
+
+#[test]
+fn the_library_repositorys_case_setting_counts() {
+    let fx = Fixture::new();
+    fs::rename(fx.library.join("private.md"), fx.library.join("Private.md")).unwrap();
+    let repo = library_repository();
+
+    for (ignores_case, expected) in [(false, vec![]), (true, vec!["Private.md"])] {
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", ignores_case)
+            .unwrap();
+        assert_eq!(
+            local_only(&fx.library),
+            expected,
+            "ignorecase {ignores_case}"
+        );
+    }
 }
 
 #[test]

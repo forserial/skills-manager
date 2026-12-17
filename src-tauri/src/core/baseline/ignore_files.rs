@@ -28,6 +28,7 @@ use walkdir::WalkDir;
 
 use super::{folded_sha256, Baseline, BaselineFile};
 use crate::core::fork_files::{self, ForkConcern};
+use crate::core::{central_repo, sync_metadata};
 
 pub const GITIGNORE: &str = ".gitignore";
 
@@ -78,6 +79,21 @@ impl BaselineRecord {
 /// no baseline.
 pub fn load_record(skill_id: &str) -> Result<Option<BaselineRecord>> {
     fork_files::read(ForkConcern::Baseline, skill_id)
+}
+
+/// The baseline record of the skill in the library folder `folder`, found
+/// through the library's skill metadata: for a caller that has a folder and
+/// no skill, as a reinstall has. `None` without one.
+pub fn record_for_folder(folder: &Path) -> Option<BaselineRecord> {
+    let relative = central_repo::relative_below(folder, &central_repo::skills_dir())?;
+    let key = sync_metadata::path_key(&central_repo::slash_separated(&relative));
+    let records = std::fs::read_dir(sync_metadata::metadata_dir().join("skills")).ok()?;
+    let skill_id = records.flatten().find_map(|entry| {
+        let bytes = std::fs::read(entry.path()).ok()?;
+        let meta: sync_metadata::SkillMetaFile = serde_json::from_slice(&bytes).ok()?;
+        (meta.path_key == key).then_some(meta.skill_id)
+    })?;
+    load_record(&skill_id).ok().flatten()
 }
 
 /// Relative paths of every `.gitignore` file under `dir`, outside `.git`,

@@ -11,8 +11,8 @@
 //!   update fetches upstream's files at the baseline's revision as the base
 //!   when a library file differs from upstream's. When that fails, a library
 //!   file equal to upstream's is its own base, and one that differs is kept
-//!   when it already has every rule of upstream's (an owner who only added
-//!   rules) and is a conflict otherwise.
+//!   when it already has every rule of upstream's in order (an owner who only
+//!   added patterns) and is a conflict otherwise.
 //!
 //! The new baseline records upstream's files, never the merged ones, so the
 //! next update still sees the owner's rules as the owner's.
@@ -147,14 +147,37 @@ fn unchanged_files(local: &[BaselineFile], upstream: &[BaselineFile]) -> Vec<Bas
         .collect()
 }
 
-/// Whether `kept` has every rule line of `other`, so keeping it drops none.
-/// Blank lines and comments are no rules.
+/// Whether `kept` ignores whatever `other` ignores: it has every rule line
+/// of `other` in the same order, and each line it adds is a pattern, never
+/// an exception (`!`) that could take a path back out. Git lets the last
+/// matching line decide, so only a line added after it can change a path's
+/// answer, and a pattern only ignores more. Blank lines and comments are no
+/// rules.
 pub(super) fn keeps_every_rule(kept: &[u8], other: &[u8]) -> bool {
     let kept = String::from_utf8_lossy(kept);
     let other = String::from_utf8_lossy(other);
-    let kept_rules: HashSet<&str> = rule_lines(&kept).collect();
-    let other_rules: HashSet<&str> = rule_lines(&other).collect();
-    other_rules.is_subset(&kept_rules)
+    let mut wanted = rule_lines(&other).peekable();
+    for rule in rule_lines(&kept) {
+        if wanted.peek() == Some(&rule) {
+            wanted.next();
+        } else if is_exception(rule) {
+            return false;
+        }
+    }
+    wanted.peek().is_none()
+}
+
+/// Whether `new` has an exception (`!` line) that `old` lacks.
+pub(super) fn adds_exception(new: &[u8], old: &[u8]) -> bool {
+    let new = String::from_utf8_lossy(new);
+    let old = String::from_utf8_lossy(old);
+    let old_rules: HashSet<&str> = rule_lines(&old).collect();
+    let mut new_rules = rule_lines(&new);
+    new_rules.any(|rule| is_exception(rule) && !old_rules.contains(rule))
+}
+
+fn is_exception(rule: &str) -> bool {
+    rule.starts_with('!')
 }
 
 /// The rule lines of a `.gitignore`, without line endings.
