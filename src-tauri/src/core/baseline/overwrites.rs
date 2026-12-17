@@ -35,8 +35,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use super::{
-    ignore_manifest_of, is_object_id, load_record, local_changes, manifest_of, FileChangeState,
-    LocalState,
+    ignore_file_paths, ignore_manifest_of, is_object_id, load_record, local_changes, manifest_of,
+    FileChangeState, LocalState,
 };
 use crate::core::git_fetcher;
 use crate::core::skill_store::{SkillRecord, SkillStore};
@@ -237,8 +237,9 @@ pub fn refine_unknown_reason(check: &mut OverwriteCheck, skill: &SkillRecord, pr
 ///
 /// Upstream's `.gitignore` files, in `upstream_dir`, must also be the ones
 /// the baseline recorded (sm-21g); a change to them alone is a change. A
-/// baseline from before they were recorded is taken at its content hash, as
-/// it always was.
+/// baseline from before they were recorded cannot tell, since the content
+/// hash leaves `.gitignore` files out: it answers true only when neither the
+/// library nor upstream has one.
 pub fn upstream_unchanged_since_baseline(
     store: &SkillStore,
     skill: &SkillRecord,
@@ -251,15 +252,23 @@ pub fn upstream_unchanged_since_baseline(
     if record.baseline.content_hash.as_deref() != Some(upstream_hash) {
         return false;
     }
-    if let Some(recorded) = record.ignore_manifest() {
-        if ignore_manifest_of(upstream_dir).ok() != Some(recorded) {
-            return false;
+    let same_ignore_files = match record.ignore_manifest() {
+        Some(recorded) => ignore_manifest_of(upstream_dir).ok() == Some(recorded),
+        None => {
+            has_no_ignore_files(Path::new(&skill.central_path)) && has_no_ignore_files(upstream_dir)
         }
+    };
+    if !same_ignore_files {
+        return false;
     }
     matches!(
         local_changes(store, skill).map(|changes| changes.state),
         Ok(LocalState::Changed)
     )
+}
+
+fn has_no_ignore_files(dir: &Path) -> bool {
+    ignore_file_paths(dir).is_ok_and(|paths| paths.is_empty())
 }
 
 /// The log line unattended callers write for a skill held over overwrites.

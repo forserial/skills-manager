@@ -586,6 +586,45 @@ fn legacy_probe() {
     assert!(copy_is_current(&repo.store, &id));
 }
 
+/// Codex #20: the content hash leaves `.gitignore` out, so a baseline from
+/// before it was recorded cannot show that upstream changed only its rules.
+/// A local edit elsewhere must not make the update a no-op that takes the
+/// revision.
+#[test]
+fn a_legacy_baseline_holds_an_upstream_change_to_gitignore_alone() {
+    run_probe("gitignore::legacy_ignore_only_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_legacy_baseline_holds_an_upstream_change_to_gitignore_alone"]
+fn legacy_ignore_only_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let up = Upstream::new(
+        &root,
+        "up",
+        &[(".gitignore", b"dist/\n"), ("notes.md", b"v1\n")],
+    );
+    let (id, dest) = install(&repo.store, &up, "demo");
+    make_legacy(&id);
+    let installed_revision = repo
+        .store
+        .get_skill_by_id(&id)
+        .unwrap()
+        .unwrap()
+        .source_revision;
+    write(&dest, "notes.md", b"v1, edited\n");
+    up.commit(&[(".gitignore", b"dist/\nbuild/\n")], &[]);
+
+    let held = unattended(&repo.store, &id).unwrap();
+    assert!(held.is_held(), "not taken as up to date");
+    assert!(overwritten(&held).contains(&".gitignore"));
+    let skill = repo.store.get_skill_by_id(&id).unwrap().unwrap();
+    assert_eq!(skill.source_revision, installed_revision);
+    assert_eq!(read(&dest, ".gitignore").unwrap(), b"dist/\n");
+    assert_eq!(read(&dest, "notes.md").unwrap(), b"v1, edited\n");
+}
+
 #[test]
 fn a_legacy_baseline_protects_customized_rules() {
     run_probe("gitignore::legacy_customized_probe", None);
