@@ -225,8 +225,15 @@ fn legacy_local_sources_survive_reindex_and_reimport_from_another_directory() {
         let paths = read_paths();
         assert_eq!(Path::new(&paths.0), central);
         assert_eq!(Path::new(&paths.1), expected_source);
+        // An adopted source is the library copy itself: the update finds it
+        // unchanged and leaves it in place (sm-2eo.2).
         let update = cli(&home, &other, &root, &["skills", "update", id]);
-        assert_eq!(update[0]["refreshed"], true, "{update}");
+        assert_eq!(update[0]["refreshed"], !adopted, "{update}");
+        assert_eq!(
+            update[0]["outcome"],
+            if adopted { "unchanged" } else { "applied" },
+            "{update}"
+        );
         assert_eq!(
             fs::read_to_string(central.join("content")).unwrap(),
             if adopted {

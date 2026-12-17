@@ -27,9 +27,20 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 # This end-to-end probe drives a child test process through many pushes to a
-# local HTTP host, one after another: about 4 minutes on its own and about 9
-# beside the rest of the suite, which itself needs about 7. It starts first so
-# it overlaps the rest, and it is stopped after twelve periods (720s).
+# local HTTP host, one after another, each a chain of git, CGI and credential
+# helper processes: 2 to 4 minutes on its own. Beside 19 other tests on a
+# Windows machine with 20 threads it starved past 12 minutes and was stopped
+# (sm-2yi), so it reserves every test thread and runs alone, first. It is
+# stopped after twelve periods (720s).
 filter = 'test(=core::backup_identity::tests::credential_sources_against_a_local_http_host)'
 priority = 100
+threads-required = "num-test-threads"
 slow-timeout = { period = "60s", terminate-after = 12 }
+
+[[profile.default.overrides]]
+# Logs 432 orders of three and four attempts, each in a fresh library: about
+# 30s on its own and up to 2 minutes beside the suite on a 20-thread machine.
+# It was the slowest lib test of the single-process `cargo test` runs on the
+# 4-core CI runners (sm-2yi), so it is stopped after ten periods (600s).
+filter = 'test(=core::audit_policy::tests::attempts_at_one_hold_log_a_reason_where_it_changes_in_every_order)'
+slow-timeout = { period = "60s", terminate-after = 10 }

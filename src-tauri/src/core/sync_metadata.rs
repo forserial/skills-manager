@@ -3243,6 +3243,16 @@ mod tests {
         );
 
         crate::commands::git_backup::init_backup_repo(&repo.store).unwrap();
+        // The restore below checks SKILL.md out again, which under
+        // `core.autocrlf=true` (Git for Windows' and the Windows CI runner's
+        // default) writes CRLF. Turned off as in the merge fixtures (sm-ksf),
+        // so the bytes this test compares stay as written.
+        git2::Repository::open(central_repo::skills_dir())
+            .unwrap()
+            .config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
         let snapshot = super::super::git_backup::create_snapshot_tag(&central_repo::skills_dir())
             .unwrap();
 
