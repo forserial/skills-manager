@@ -5,6 +5,9 @@
 //! active mark names a preset that no longer exists, and `skills install
 //! --sync` with none active is refused before it installs anything.
 //!
+//! sm-sxw: `presets deactivate` on the active preset leaves none active. It
+//! used to apply the first other preset and deploy that preset's skills.
+//!
 //! Each case runs as a probe in a child test process, because the library
 //! root is process-wide state.
 
@@ -193,6 +196,42 @@ fn footprint(store: &SkillStore, agent_dir: &Path) -> Footprint {
     }
 }
 
+/// Makes `preset` the active one and deploys its skills, as the app does.
+fn apply(store: &SkillStore, preset: &str) {
+    let refusals = scenario_service::apply_scenario_to_default(store, preset).unwrap();
+    assert!(refusals.is_empty(), "{refusals:?}");
+}
+
+/// The skills deployed to the agent, by the library's records and by the
+/// agent's folder. The two must agree.
+fn deployed_skills(store: &SkillStore, agent_dir: &Path) -> Vec<String> {
+    let mut recorded: Vec<String> = store
+        .get_all_targets()
+        .unwrap()
+        .into_iter()
+        .map(|target| target.skill_id)
+        .collect();
+    recorded.sort();
+    let mut in_folder: Vec<String> = fs::read_dir(agent_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    in_folder.sort();
+    assert_eq!(recorded, in_folder, "records and agent folder disagree");
+    recorded
+}
+
+fn deactivate_report(preset: &str, removed: usize, active: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "preset_id": preset,
+        "preset_name": preset,
+        "removed_target_count": removed,
+        "active_preset_id": active,
+        "active_preset_name": active,
+    })
+}
+
 #[test]
 fn a_command_with_no_active_preset_reports_none_and_syncs_nothing() {
     run_probe("no_active_preset_probe");
@@ -301,8 +340,8 @@ fn dangling_active_mark_probe() {
     assert_eq!(refused.unwrap_err().to_string(), SYNC_NEEDS_A_PRESET);
     assert_eq!(footprint(&library, &agent_dir), before);
 
-    // What deactivating the active preset does is sm-sxw's; closing another
-    // one must not re-sync the gone preset as if it were active.
+    // Closing another preset must not re-sync the gone one as if it were
+    // active.
     let deactivate_kept = PresetArgs {
         command: PresetCommand::Deactivate {
             reference: "kept".to_string(),
@@ -310,4 +349,110 @@ fn dangling_active_mark_probe() {
     };
     run_presets(deactivate_kept, &open(), true).unwrap();
     assert_eq!(footprint(&library, &agent_dir), before);
+}
+
+/// sm-sxw: closing the active preset removes its deployments and activates
+/// nothing, even with other presets to choose from. Skills outside it keep
+/// their deployments exactly as they were.
+#[test]
+fn deactivating_the_active_preset_activates_no_other() {
+    run_probe("deactivate_active_preset_probe");
+}
+
+#[test]
+#[ignore = "run by deactivating_the_active_preset_activates_no_other in a child process"]
+fn deactivate_active_preset_probe() {
+    let Some(root) = probe_root() else { return };
+    let agent_dir = root.join("agent-skills");
+    let library = library_with_one_agent(&root, &agent_dir);
+    // `next` is the preset the old command applied in the closed one's place.
+    add_preset(&library, "active", 0);
+    add_preset(&library, "next", 1);
+    add_preset(&library, "deployed", 2);
+    apply(&library, "active");
+    let open = || app_state::initialize_cli_store().unwrap();
+    run_preset_deployment(&open(), "deployed", &[], true, false).unwrap();
+    assert_eq!(deployed_skills(&library, &agent_dir), ["active-skill", "deployed-skill"]);
+    let outside = library.get_targets_for_skill("deployed-skill").unwrap();
+
+    let report = deactivate_preset(&open(), "active").unwrap();
+
+    let current = current_preset(&open()).unwrap();
+    assert!(current.is_none(), "{:?} became active", current.map(|preset| preset.name));
+    assert_eq!(render_json(&current, true), "null", "presets current");
+    assert_eq!(deployed_skills(&library, &agent_dir), ["deployed-skill"]);
+    assert_eq!(
+        serde_json::to_value(library.get_targets_for_skill("deployed-skill").unwrap()).unwrap(),
+        serde_json::to_value(outside).unwrap()
+    );
+
+    // Both outputs keep the keys and say null, the JSON one and the
+    // indented one a person reads.
+    let expected = deactivate_report("active", 1, None);
+    let compact: serde_json::Value = serde_json::from_str(&render_json(&report, true)).unwrap();
+    assert_eq!(compact, expected);
+    let indented = render_json(&report, false);
+    assert!(indented.contains("\"active_preset_id\": null"), "{indented}");
+    assert!(indented.contains("\"active_preset_name\": null"), "{indented}");
+}
+
+/// sm-sxw: closing the active preset when it is the only one leaves none
+/// active, and closing it again with none active changes nothing.
+#[test]
+fn deactivating_the_only_preset_leaves_none_active() {
+    run_probe("deactivate_only_preset_probe");
+}
+
+#[test]
+#[ignore = "run by deactivating_the_only_preset_leaves_none_active in a child process"]
+fn deactivate_only_preset_probe() {
+    let Some(root) = probe_root() else { return };
+    let agent_dir = root.join("agent-skills");
+    let library = library_with_one_agent(&root, &agent_dir);
+    add_preset(&library, "only", 0);
+    apply(&library, "only");
+    let open = || app_state::initialize_cli_store().unwrap();
+    assert_eq!(deployed_skills(&library, &agent_dir), ["only-skill"]);
+
+    let report = deactivate_preset(&open(), "only").unwrap();
+    assert_eq!(serde_json::to_value(&report).unwrap(), deactivate_report("only", 1, None));
+    assert!(current_preset(&open()).unwrap().is_none());
+    assert!(deployed_skills(&library, &agent_dir).is_empty());
+
+    let closed = footprint(&library, &agent_dir);
+    let again = deactivate_preset(&open(), "only").unwrap();
+    assert_eq!(serde_json::to_value(&again).unwrap(), deactivate_report("only", 0, None));
+    assert_eq!(footprint(&library, &agent_dir), closed);
+}
+
+/// Closing a preset that is not active works as before sm-sxw: its
+/// deployments go, the active preset stays active, and a skill the two share
+/// is deployed again by re-syncing the active preset.
+#[test]
+fn deactivating_another_preset_keeps_the_active_one() {
+    run_probe("deactivate_other_preset_probe");
+}
+
+#[test]
+#[ignore = "run by deactivating_another_preset_keeps_the_active_one in a child process"]
+fn deactivate_other_preset_probe() {
+    let Some(root) = probe_root() else { return };
+    let agent_dir = root.join("agent-skills");
+    let library = library_with_one_agent(&root, &agent_dir);
+    add_preset(&library, "active", 0);
+    add_preset(&library, "other", 1);
+    library.add_skill_to_scenario("other", "active-skill").unwrap();
+    sync_metadata::write_all_from_db(&library).unwrap();
+    apply(&library, "active");
+    let open = || app_state::initialize_cli_store().unwrap();
+    run_preset_deployment(&open(), "other", &[], true, false).unwrap();
+    assert_eq!(deployed_skills(&library, &agent_dir), ["active-skill", "other-skill"]);
+
+    let report = deactivate_preset(&open(), "other").unwrap();
+
+    let expected = deactivate_report("other", 1, Some("active"));
+    assert_eq!(serde_json::to_value(&report).unwrap(), expected);
+    let current = current_preset(&open()).unwrap().map(|preset| preset.id);
+    assert_eq!(current.as_deref(), Some("active"));
+    assert_eq!(deployed_skills(&library, &agent_dir), ["active-skill"]);
 }

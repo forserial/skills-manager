@@ -596,7 +596,9 @@ enum PresetCommand {
     Apply {
         reference: String,
     },
-    /// Legacy exclusive close operation. Prefer undeploy for additive presets.
+    /// Legacy exclusive close: removes this preset's deployments, and closing
+    /// the active preset leaves no preset active. Prefer undeploy for additive
+    /// presets.
     Deactivate {
         reference: String,
     },
@@ -3995,56 +3997,7 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
             print_json(&current_preset(store)?, json);
         }
         PresetCommand::Deactivate { reference } => {
-            let preset = resolve_scenario(store, &reference)?;
-            let active = current_preset(store)?.map(|active| active.id);
-            let is_active = active.as_deref() == Some(preset.id.as_str());
-            let count_before = count_synced_targets_for_preset(store, &preset.id)?;
-
-            if is_active {
-                let next_active = replacement_preset_after_deactivate(store, &preset.id)?;
-                if let Some(next) = next_active.as_ref() {
-                    for refusal in scenario_service::apply_scenario_to_default(store, &next.id)
-                        .map_err(map_app_err)?
-                    {
-                        eprintln!("warning: {refusal}");
-                    }
-                } else {
-                    scenario_service::unsync_scenario_skills(store, &preset.id)
-                        .map_err(map_app_err)?;
-                    store.clear_active_scenario()?;
-                }
-            } else {
-                // Closing a non-active preset still tears down sync targets for
-                // any skills it shares with the active preset. Unsync this
-                // preset first, then re-sync the active preset so the shared
-                // targets are restored.
-                scenario_service::unsync_scenario_skills(store, &preset.id).map_err(map_app_err)?;
-                if let Some(active_id) = active.as_deref() {
-                    // The delete already happened; a refusal here must not fail
-                    // the command, only be reported.
-                    for refusal in scenario_service::sync_scenario_skills(store, active_id)
-                        .map_err(map_app_err)?
-                    {
-                        eprintln!("warning: {refusal}");
-                    }
-                }
-            }
-
-            let count_after = count_synced_targets_for_preset(store, &preset.id)?;
-            let removed_target_count = count_before.saturating_sub(count_after);
-
-            let active_after = current_preset(store)?;
-            print_json(
-                &PresetDeactivateReport {
-                    ok: true,
-                    preset_id: preset.id,
-                    preset_name: preset.name,
-                    removed_target_count,
-                    active_preset_id: active_after.as_ref().map(|preset| preset.id.clone()),
-                    active_preset_name: active_after.map(|preset| preset.name),
-                },
-                json,
-            );
+            print_json(&deactivate_preset(store, &reference)?, json);
         }
         PresetCommand::Deploy {
             reference,
@@ -4415,14 +4368,42 @@ fn count_synced_targets_for_preset(store: &SkillStore, preset_id: &str) -> anyho
     Ok(count)
 }
 
-fn replacement_preset_after_deactivate(
+/// `presets deactivate`: removes the preset's deployments. Closing the active
+/// preset leaves no preset active; it used to apply the first other preset,
+/// deploying skills nobody named (sm-sxw, owner decision 2026-12-17).
+fn deactivate_preset(
     store: &SkillStore,
-    deactivated_id: &str,
-) -> anyhow::Result<Option<app_lib::core::skill_store::ScenarioRecord>> {
-    let scenarios = store.get_all_scenarios()?;
-    Ok(scenarios
-        .into_iter()
-        .find(|scenario| scenario.id != deactivated_id))
+    reference: &str,
+) -> anyhow::Result<PresetDeactivateReport> {
+    let preset = resolve_scenario(store, reference)?;
+    let active = current_preset(store)?.map(|active| active.id);
+    let is_active = active.as_deref() == Some(preset.id.as_str());
+    let count_before = count_synced_targets_for_preset(store, &preset.id)?;
+
+    scenario_service::unsync_scenario_skills(store, &preset.id).map_err(map_app_err)?;
+    if is_active {
+        store.clear_active_scenario()?;
+    } else if let Some(active_id) = active.as_deref() {
+        // Unsyncing also removed the skills this preset shares with the
+        // active one; re-syncing the active preset restores them. The close
+        // already happened, so a refusal here is reported, not a failure.
+        for refusal in
+            scenario_service::sync_scenario_skills(store, active_id).map_err(map_app_err)?
+        {
+            eprintln!("warning: {refusal}");
+        }
+    }
+
+    let count_after = count_synced_targets_for_preset(store, &preset.id)?;
+    let active_after = current_preset(store)?;
+    Ok(PresetDeactivateReport {
+        ok: true,
+        preset_id: preset.id,
+        preset_name: preset.name,
+        removed_target_count: count_before.saturating_sub(count_after),
+        active_preset_id: active_after.as_ref().map(|active| active.id.clone()),
+        active_preset_name: active_after.map(|active| active.name),
+    })
 }
 
 fn resolve_scenario(
@@ -5070,12 +5051,16 @@ fn map_app_err(e: AppError) -> anyhow::Error {
 }
 
 fn print_json<T: Serialize>(value: &T, json: bool) {
-    let rendered = if json {
+    println!("{}", render_json(value, json));
+}
+
+/// Compact with `--json`, indented for a person reading the terminal.
+fn render_json<T: Serialize>(value: &T, json: bool) -> String {
+    if json {
         serde_json::to_string(value).unwrap()
     } else {
         serde_json::to_string_pretty(value).unwrap()
-    };
-    println!("{rendered}");
+    }
 }
 
 #[cfg(test)]
