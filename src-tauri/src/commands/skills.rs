@@ -3163,8 +3163,20 @@ fn apply_git_skill_update(
                 content_hash: install_result.content_hash.clone(),
             };
             decided = Some(reserve_audit_row(store, &applied, Some(lands))?);
+            // sm-21g: until every copy has the new `.gitignore` files, even
+            // past a failure below, the old ones mark the copies behind.
             let ignore_files_before =
                 crate::core::baseline::ignore_manifest_of(library).map_err(AppError::io)?;
+            let ignore_files_after = crate::core::baseline::ignore_manifest_of(&stage.contents())
+                .map_err(AppError::io)?;
+            if ignore_files_after != ignore_files_before {
+                crate::core::baseline::remember_replaced_ignore_files(
+                    skill_id,
+                    &ignore_files_before,
+                    &ignore_files_after,
+                )
+                .map_err(AppError::io)?;
+            }
             swap_skill_directory(&stage.contents(), Path::new(&skill.central_path))?;
             // Its row is true from here, whatever replaces the folder later.
             if let Some(decided) = &decided {
@@ -3190,7 +3202,7 @@ fn apply_git_skill_update(
                     "up_to_date",
                 )
                 .map_err(AppError::db)?;
-            resync_copy_targets_after_update(store, &skill.id, library, &ignore_files_before)?;
+            resync_copies_after_update(store, &skill.id, library)?;
             // sm-2eo.7 R11: accepting a revision is no choice of source.
             let fetched = SkillEdit::FetchedUpdate { before: skill };
             sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
@@ -3213,7 +3225,7 @@ fn apply_git_skill_update(
             store
                 .update_skill_check_state(&skill.id, Some(remote_revision), "up_to_date", None)
                 .map_err(AppError::db)?;
-            resync_copy_targets(store, &skill.id)?;
+            resync_copies_after_update(store, &skill.id, library)?;
             let fetched = SkillEdit::FetchedUpdate { before: skill };
             sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
                 .map_err(AppError::db)?;
@@ -4636,26 +4648,31 @@ pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), App
     resync_stale_copies(store, skill_id).map(|_| ())
 }
 
-/// [`resync_copy_targets`] after an update that replaced the library copy,
-/// whose `.gitignore` files were `ignore_files_before` (sm-21g). The content
-/// hash leaves them out, so a copy that is current by the hash still gets
-/// the library's new ones when it holds exactly the old ones. A copy whose
-/// `.gitignore` files differ from those was edited where it is deployed, and
-/// keeps them.
-fn resync_copy_targets_after_update(
+/// [`resync_copy_targets`] after an update of the library copy at `library`
+/// (sm-21g). The content hash leaves `.gitignore` files out, so a copy that
+/// is current by the hash still gets the library's when it holds ones an
+/// update replaced and that copies are still behind on
+/// ([`replaced_ignore_files`](crate::core::baseline::replaced_ignore_files)),
+/// also when that update stopped part way and this is its retry. A copy with
+/// any other `.gitignore` files was edited where it is deployed, and keeps
+/// them.
+fn resync_copies_after_update(
     store: &SkillStore,
     skill_id: &str,
     library: &Path,
-    ignore_files_before: &[crate::core::baseline::BaselineFile],
 ) -> Result<(), AppError> {
-    use crate::core::baseline::ignore_manifest_of;
-    if ignore_manifest_of(library).map_err(AppError::io)? == ignore_files_before {
+    use crate::core::baseline::{
+        forget_replaced_ignore_files, ignore_manifest_of, replaced_ignore_files,
+    };
+    let replaced = replaced_ignore_files(skill_id).map_err(AppError::io)?;
+    if replaced.is_empty() {
         return resync_copy_targets(store, skill_id);
     }
+    let current = ignore_manifest_of(library).map_err(AppError::io)?;
     resync_copies_where(store, skill_id, |target| {
-        ignore_manifest_of(target).is_ok_and(|rules| rules == ignore_files_before)
-    })
-    .map(|_| ())
+        ignore_manifest_of(target).is_ok_and(|rules| rules != current && replaced.contains(&rules))
+    })?;
+    forget_replaced_ignore_files(skill_id).map_err(AppError::io)
 }
 
 /// [`resync_copy_targets`], returning how many deployed copies it rewrote.

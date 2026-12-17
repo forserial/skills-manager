@@ -158,6 +158,11 @@ fn overwritten(result: &UpdateSkillResult) -> Vec<&str> {
 /// Deploy the library copy of `id` as a copy at `target`, recorded as the
 /// sync does.
 fn deploy_copy(store: &SkillStore, id: &str, target: &Path) -> SkillTargetRecord {
+    deploy_copy_for(store, id, "claude_code", target)
+}
+
+/// [`deploy_copy`] for `tool`: a skill has one copy per tool.
+fn deploy_copy_for(store: &SkillStore, id: &str, tool: &str, target: &Path) -> SkillTargetRecord {
     let skill = store.get_skill_by_id(id).unwrap().unwrap();
     sync_engine::sync_skill(
         Path::new(&skill.central_path),
@@ -167,9 +172,9 @@ fn deploy_copy(store: &SkillStore, id: &str, target: &Path) -> SkillTargetRecord
     )
     .unwrap();
     let record = SkillTargetRecord {
-        id: "copy-target".to_string(),
+        id: format!("copy-target-{tool}"),
         skill_id: id.to_string(),
-        tool: "claude_code".to_string(),
+        tool: tool.to_string(),
         target_path: target.display().to_string(),
         mode: "copy".to_string(),
         status: "ok".to_string(),
@@ -532,6 +537,64 @@ fn ignore_only_probe() {
         !again.content_changed && !again.is_held(),
         "nothing new is a clean no-op"
     );
+}
+
+/// Codex #21: the content hash leaves `.gitignore` out, so after an update
+/// that changed only the rules stopped while refreshing the copies, a retry
+/// still finds the copies that are behind, while upstream has nothing new. A
+/// copy whose rules were edited where it is deployed keeps them.
+#[test]
+fn a_copy_an_update_could_not_refresh_gets_the_new_rules_on_retry() {
+    run_probe("gitignore::copy_retry_probe", None);
+}
+
+#[test]
+#[ignore = "run by a_copy_an_update_could_not_refresh_gets_the_new_rules_on_retry"]
+fn copy_retry_probe() {
+    let Some(root) = probe_root() else { return };
+    let repo = test_repo();
+    let up = Upstream::new(
+        &root,
+        "up",
+        &[(".gitignore", b"dist/\n"), ("notes.md", b"v1\n")],
+    );
+    let (id, dest) = install(&repo.store, &up, "demo");
+    let first = root.join("claude/demo");
+    let second = root.join("codex/demo");
+    let edited = root.join("cursor/demo");
+    deploy_copy_for(&repo.store, &id, "claude_code", &first);
+    deploy_copy_for(&repo.store, &id, "codex", &second);
+    deploy_copy_for(&repo.store, &id, "cursor", &edited);
+    write(&edited, ".gitignore", b"dist/\nmine/\n");
+    up.commit(&[(".gitignore", b"dist/\nbuild/\n")], &[]);
+
+    // A file stands where the second copy was, so it cannot be rewritten.
+    let moved_aside = root.join("codex/demo-aside");
+    fs::rename(&second, &moved_aside).unwrap();
+    fs::write(&second, b"not a folder\n").unwrap();
+    let held = unattended(&repo.store, &id).unwrap();
+    let approval = held.removal_approval.expect("held for approval");
+    let failed = cmd::update_git_skill_with(
+        &repo.store,
+        &id,
+        None,
+        None,
+        Some(&approval),
+        MergeMode::Never,
+    );
+    assert!(failed.is_err());
+    assert_eq!(read(&dest, ".gitignore").unwrap(), b"dist/\nbuild/\n");
+    assert!(!baseline::replaced_ignore_files(&id).unwrap().is_empty());
+
+    fs::remove_file(&second).unwrap();
+    fs::rename(&moved_aside, &second).unwrap();
+    let retried = unattended(&repo.store, &id).unwrap();
+    assert!(!retried.is_held());
+    for copy in [&first, &second] {
+        assert_eq!(read(copy, ".gitignore").unwrap(), b"dist/\nbuild/\n");
+    }
+    assert_eq!(read(&edited, ".gitignore").unwrap(), b"dist/\nmine/\n");
+    assert!(baseline::replaced_ignore_files(&id).unwrap().is_empty());
 }
 
 // ── 4. baselines from before `.gitignore` was recorded ──

@@ -921,6 +921,10 @@ impl TreeNode {
 mod ignore_files;
 pub use ignore_files::*;
 
+// Deployed copies an update's new `.gitignore` files have not reached (sm-21g).
+mod copy_refresh;
+pub use copy_refresh::*;
+
 // Local-change detection (sm-69q.3).
 mod local_changes;
 pub use local_changes::*;
