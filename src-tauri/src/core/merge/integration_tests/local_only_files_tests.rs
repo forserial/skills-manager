@@ -286,12 +286,14 @@ fn restore_goes_on_when_the_snapshot_records_a_repository_that_is_still_there() 
     assert_eq!(read_file(&a, "alpha/vendor/tool/README.md"), "only copy");
 }
 
-/// The older snapshot has no rule for the file, so the restore stages it. When
-/// the restore commit then fails, undoing the restore must not delete it.
+/// When the restore commit fails, undoing the restore must not delete a
+/// local-only file. The older snapshot lacks the skill's rule for it, so a
+/// rule of the user's own keeps it out (sm-clv stops the restore otherwise).
 #[test]
 fn a_restore_that_fails_and_is_undone_keeps_a_local_only_file() {
     let env = setup();
     let (a, older) = device_with_files_taken_out_of_the_backup(&env, &[], "private.md\n");
+    std::fs::write(a.skills.join(".git/info/exclude"), "/alpha/private.md\n").unwrap();
     write_file(&a, "alpha/private.md", "only copy");
     install_pre_commit_hook(&a, REFUSING_HOOK);
 

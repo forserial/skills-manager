@@ -15,20 +15,26 @@
 //!
 //! Both checks take the trees by id, resolved once before the operation: a
 //! tag that moves or goes away meanwhile changes nothing (sm-awi).
+//!
+//! A restore also brings back the snapshot's ignore files. A file that only a
+//! rule added since keeps out of the backup would then be committed and
+//! pushed, so the restore stops for it too (sm-clv).
 
 mod hidden_edits;
+mod ignore_rules;
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use git2::{Delta, FileMode, Oid, Repository, Tree};
+use git2::{Delta, FileMode, Oid, Repository, Tree, TreeWalkMode, TreeWalkResult};
 use unicode_normalization::UnicodeNormalization;
 
-use super::git_backup::STANDARD_IGNORES;
+use super::git_backup::{self, STANDARD_IGNORES};
 use super::git_command::git_command;
 use hidden_edits::TrackedFile;
+use ignore_rules::IgnoreRules;
 
 /// Part of both messages. `src/lib/gitErrors.ts` looks for these words, to show
 /// such a message as it is.
@@ -64,7 +70,37 @@ pub(crate) fn ensure_restore_loses_nothing(
             name_paths(&lost)
         );
     }
+
+    let exposed = files_the_restore_lets_in(&repo, &safety, &target_tree)?;
+    if !exposed.is_empty() {
+        return Err(letting_in(&exposed));
+    }
     Ok(())
+}
+
+/// Stops a restore that has checked out its snapshot and the app's own
+/// ignore lines, when files that neither the index nor any rule holds are
+/// on disk, apart from `app_files`. Each was kept out of the backup before,
+/// or arrived during the restore: the next backup would take it (sm-clv).
+pub(crate) fn ensure_restore_lets_nothing_in(skills_dir: &Path, app_files: &[&str]) -> Result<()> {
+    let let_in: BTreeSet<String> = git_records(skills_dir, &["ls-files", "--others", "--exclude-standard", "-z"])?
+        .into_iter()
+        // A nested repository is listed as its folder. A backup holds only
+        // its commit id.
+        .filter(|path| !path.ends_with('/') && !app_files.contains(&path.as_str()))
+        .collect();
+    if !let_in.is_empty() {
+        return Err(letting_in(&let_in));
+    }
+    Ok(())
+}
+
+fn letting_in(paths: &BTreeSet<String>) -> anyhow::Error {
+    anyhow::anyhow!(
+        "Restore stopped: the snapshot's ignore rules would let {LOST_FILES} into the backup: {} \
+         — move them out of the library, then try again",
+        name_paths(paths)
+    )
 }
 
 /// Stops a "Use remote" that would remove a file no backup holds along with
@@ -156,6 +192,98 @@ fn files_the_restore_rewrites(
         }
     }
     Ok(rewritten)
+}
+
+/// The local-only files that the ignore rules a restore to `target_tree`
+/// leaves on disk no longer keep out of the backup, named as
+/// [`SafetySnapshot::outermost_local_only`] names them.
+///
+/// The rules after the restore are the target tree's ignore files, the
+/// untracked ones the checkout leaves alone, the library's root file as the
+/// restore rebuilds it, and the user's own. Git matches them in a repository
+/// of their own: the live `.gitignore` files are still the ones before the
+/// restore, whatever the index says.
+fn files_the_restore_lets_in(
+    repo: &Repository,
+    safety: &SafetySnapshot,
+    target_tree: &Tree,
+) -> Result<BTreeSet<String>> {
+    let skills_dir = safety.skills_dir;
+    let ignored = git_records(skills_dir, &["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?;
+    let disposable: HashSet<String> = disposable_files(skills_dir)?
+        .iter()
+        .map(|file| safety.key(file))
+        .collect();
+    let private: Vec<String> = ignored
+        .iter()
+        // A nested repository is listed as its folder. A backup holds only
+        // its commit id.
+        .filter(|file| !file.ends_with('/') && !disposable.contains(&safety.key(file)))
+        .cloned()
+        .collect();
+    if private.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let rules = IgnoreRules::new(skills_dir)?;
+    for file in ignored.iter().filter(|file| is_ignore_file(file)) {
+        rules.write(file, &std::fs::read(skills_dir.join(file))?)?;
+    }
+    let mut root_rules = String::new();
+    let mut failure = None;
+    target_tree.walk(TreeWalkMode::PreOrder, |folder, entry| {
+        let path = format!("{folder}{}", entry.name().unwrap_or_default());
+        if !is_ignore_file(&path) || !holds_bytes(entry.filemode()) {
+            return TreeWalkResult::Ok;
+        }
+        let written = repo.find_blob(entry.id()).map_err(anyhow::Error::from).and_then(|blob| {
+            if path == ".gitignore" {
+                root_rules = String::from_utf8_lossy(blob.content()).into_owned();
+                Ok(())
+            } else {
+                rules.write(&path, blob.content())
+            }
+        });
+        match written {
+            Ok(()) => TreeWalkResult::Ok,
+            Err(e) => {
+                failure = Some(e);
+                TreeWalkResult::Abort
+            }
+        }
+    })?;
+    if let Some(e) = failure {
+        return Err(e.context("failed to read the snapshot's ignore files"));
+    }
+    let section = git_backup::oversized_section_lines(skills_dir, &oversized_after_restore(safety, target_tree))?;
+    rules.write(".gitignore", git_backup::root_gitignore_after_restore(&root_rules, &section).as_bytes())?;
+
+    let still_ignored = rules.ignored(&private)?;
+    Ok(private
+        .iter()
+        .filter(|file| !still_ignored.contains(*file))
+        .map(|file| safety.outermost_local_only(file))
+        .collect())
+}
+
+fn is_ignore_file(path: &str) -> bool {
+    path == ".gitignore" || path.ends_with("/.gitignore")
+}
+
+/// The oversized skill folders that the restore keeps out of the backup: those
+/// the target tree does not track and that hold no file the safety snapshot
+/// holds, so the checkout leaves them as they are. Should the restore's own
+/// pass keep out fewer, [`ensure_restore_lets_nothing_in`] stops it.
+fn oversized_after_restore(safety: &SafetySnapshot, target_tree: &Tree) -> Vec<String> {
+    let (folders, _) = git_backup::oversized_skill_dirs(safety.skills_dir, git_backup::skill_size_limit());
+    folders
+        .into_iter()
+        .map(|(folder, _)| folder)
+        .filter(|folder| {
+            target_tree.get_path(Path::new(folder)).is_err()
+                && !safety.folders.contains(&safety.key(folder))
+        })
+        .collect()
 }
 
 /// A file or a link: a tree entry whose bytes a commit holds. A nested

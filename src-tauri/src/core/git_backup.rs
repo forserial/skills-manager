@@ -419,7 +419,7 @@ pub(crate) fn init_repo_unlocked(skills_dir: &Path, device_name: &str) -> Result
     }
     // §3.6: a pre-existing oversized skill must not slip into the very first
     // commit — once tracked it can never be excluded again.
-    if let Err(e) = apply_oversized_exclusions(skills_dir, SKILL_SIZE_LIMIT_BYTES) {
+    if let Err(e) = apply_oversized_exclusions(skills_dir, skill_size_limit()) {
         log::warn!("backup size: exclusion scan failed (continuing): {e:#}");
     }
     protocol::ensure_protocol_file(skills_dir)?;
@@ -609,7 +609,7 @@ pub(crate) fn stage_and_commit_unlocked(skills_dir: &Path, message: &str) -> Res
     // never reconciles.)
     remove_tmp_metadata_files(skills_dir);
     // §3.6: new oversized skills stay local, out of the backup.
-    if let Err(e) = apply_oversized_exclusions(skills_dir, SKILL_SIZE_LIMIT_BYTES) {
+    if let Err(e) = apply_oversized_exclusions(skills_dir, skill_size_limit()) {
         log::warn!("backup size: exclusion scan failed (continuing): {e:#}");
     }
     // app_commit (§6): protocol marker is sticky in the tree and the message
@@ -881,7 +881,7 @@ pub(crate) fn commit_resolution_unlocked(skills_dir: &Path, full_message: &str) 
         log::warn!("backup: could not untrack compiled-Python artifacts (continuing): {e:#}");
     }
     remove_tmp_metadata_files(skills_dir);
-    if let Err(e) = apply_oversized_exclusions(skills_dir, SKILL_SIZE_LIMIT_BYTES) {
+    if let Err(e) = apply_oversized_exclusions(skills_dir, skill_size_limit()) {
         log::warn!("backup size: exclusion scan failed (continuing): {e:#}");
     }
     protocol::ensure_protocol_file(skills_dir)?;
@@ -1528,19 +1528,25 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
         // then commit as a forward change.
         run_git_checked(skills_dir, &["read-tree", "--reset", "-u", &target])?;
 
+        // sm-clv: an older snapshot can predate the app's own ignore lines
+        // and its cleanup of compiled Python, as a backup commit does.
+        ensure_gitignore(skills_dir)?;
+        if let Err(e) = untrack_python_artifacts(skills_dir) {
+            log::warn!("restore: could not untrack compiled-Python artifacts (continuing): {e:#}");
+        }
+        remove_tmp_metadata_files(skills_dir);
         // Sticky protocol marker (§6): a pre-protocol snapshot self-heals on
         // the restore commit instead of resurrecting a marker-less tree.
         protocol::ensure_protocol_file(skills_dir)?;
         // The snapshot's .gitignore predates the managed oversized section —
-        // rebuild it before add -A, or a locally-kept oversized skill would
-        // ride into the restore commit.
-        if let Err(e) = apply_oversized_exclusions(skills_dir, SKILL_SIZE_LIMIT_BYTES) {
-            log::warn!("backup size: exclusion scan failed (continuing): {e:#}");
-        }
-        run_git_checked(skills_dir, &["add", "-A"])?;
+        // rebuild it before staging, or a locally-kept oversized skill would
+        // ride into the restore commit. Without it nothing says which files
+        // stay local, so the restore stops (sm-clv).
+        apply_oversized_exclusions(skills_dir, skill_size_limit())
+            .context("could not work out which oversized skills stay out of the backup")?;
+        stage_restore(skills_dir)?;
 
-        let changed = run_git(skills_dir, &["status", "--porcelain"])?;
-        if !changed.is_empty() {
+        if has_staged_changes(skills_dir)? {
             run_git_checked(
                 skills_dir,
                 &[
@@ -1562,6 +1568,45 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
             Ok(safety_tag)
         }
         Err(err) => Err(roll_back_restore(skills_dir, &target, &safety, &safety_tag, err)),
+    }
+}
+
+/// Stage what a restore changed: tracked files, and the app's own files when
+/// the snapshot lacks them. A file that the snapshot's rules let in stops
+/// the restore instead of riding into this commit or the next backup (sm-clv).
+fn stage_restore(skills_dir: &Path) -> Result<()> {
+    const APP_FILES: [&str; 2] = [".gitignore", protocol::PROTOCOL_FILE_REL];
+
+    run_git_checked(skills_dir, &["add", "-u"])?;
+    local_only_files::ensure_restore_lets_nothing_in(skills_dir, &APP_FILES)?;
+    // Named one by one, Git refuses a path that a rule ignores.
+    let new_app_files = run_git(
+        skills_dir,
+        &[&["ls-files", "--others", "--exclude-standard", "--"][..], &APP_FILES].concat(),
+    )?;
+    let new_app_files: Vec<&str> = new_app_files.lines().collect();
+    if !new_app_files.is_empty() {
+        run_git_checked(skills_dir, &[&["add", "--"][..], &new_app_files].concat())?;
+    }
+    Ok(())
+}
+
+/// Whether the index differs from HEAD, a nested repository's commit
+/// included. Files changed on disk but not staged do not count (sm-clv).
+fn has_staged_changes(skills_dir: &Path) -> Result<bool> {
+    let output = git_command()
+        .arg("-C")
+        .arg(skills_dir)
+        .args(["diff", "--cached", "--quiet", "--ignore-submodules=none", "HEAD", "--"])
+        .output()
+        .context("Failed to run git command")?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => anyhow::bail!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
     }
 }
 
@@ -2121,6 +2166,23 @@ fn count_changed_top_dirs(porcelain: &str) -> u32 {
 pub const SKILL_SIZE_LIMIT_BYTES: u64 = 100 * 1024 * 1024;
 pub const REPO_SIZE_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// A lower [`SKILL_SIZE_LIMIT_BYTES`] for the commits and restores of the
+    /// test on this thread, so its skills cross the limit with a few bytes.
+    pub(crate) static TEST_SKILL_SIZE_LIMIT: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The size above which a skill that no backup holds yet stays out of it.
+pub(crate) fn skill_size_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_SKILL_SIZE_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    SKILL_SIZE_LIMIT_BYTES
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OversizedSkill {
     pub name: String,
@@ -2143,7 +2205,7 @@ pub struct BackupSizeReport {
 /// Skill directories (valid, depth ≤ 6) whose content exceeds `limit`,
 /// as repo-relative slash paths with their sizes. Also returns the total
 /// working-tree size.
-fn oversized_skill_dirs(skills_dir: &Path, limit: u64) -> (Vec<(String, u64)>, u64) {
+pub(crate) fn oversized_skill_dirs(skills_dir: &Path, limit: u64) -> (Vec<(String, u64)>, u64) {
     let mut total_bytes: u64 = 0;
     let mut oversized = Vec::new();
     if skills_dir.exists() {
@@ -2243,43 +2305,58 @@ fn gitignore_escape(path: &str) -> String {
 pub(crate) fn apply_oversized_exclusions(skills_dir: &Path, limit: u64) -> Result<Vec<String>> {
     let (dirs, _total) = oversized_skill_dirs(skills_dir, limit);
     let mut excluded: Vec<String> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
+    for (rel, bytes) in dirs {
+        if is_tracked(skills_dir, &rel) {
+            continue; // already backed up: warn only, never untrack
+        }
+        log::info!(
+            "backup size: excluding oversized skill '{rel}' ({} MB) from backup",
+            bytes / (1024 * 1024)
+        );
+        excluded.push(rel);
+    }
 
-    if !dirs.is_empty() {
-        // Map content path → skill_id so the paired metadata file is
-        // excluded too (a tracked metadata file pointing at an ignored dir
-        // would fail §7 validation on every other device).
-        let mut id_by_path = std::collections::HashMap::new();
-        let meta_dir = skills_dir.join(".skills-manager/skills");
-        if meta_dir.is_dir() {
-            for entry in std::fs::read_dir(&meta_dir)?.flatten() {
-                if let Ok(raw) = std::fs::read_to_string(entry.path()) {
-                    if let Ok(meta) =
-                        serde_json::from_str::<crate::core::sync_metadata::SkillMetaFile>(&raw)
-                    {
-                        id_by_path.insert(meta.path, meta.skill_id);
-                    }
+    rewrite_gitignore_section(skills_dir, &oversized_section_lines(skills_dir, &excluded)?)?;
+    Ok(excluded)
+}
+
+/// The managed section's lines that keep the skill folders `excluded`, and
+/// the metadata files that name them, out of the backup.
+pub(crate) fn oversized_section_lines(skills_dir: &Path, excluded: &[String]) -> Result<Vec<String>> {
+    if excluded.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Map content path → skill_id so the paired metadata file is
+    // excluded too (a tracked metadata file pointing at an ignored dir
+    // would fail §7 validation on every other device).
+    let mut id_by_path = std::collections::HashMap::new();
+    let meta_dir = skills_dir.join(".skills-manager/skills");
+    if meta_dir.is_dir() {
+        for entry in std::fs::read_dir(&meta_dir)?.flatten() {
+            if let Ok(raw) = std::fs::read_to_string(entry.path()) {
+                if let Ok(meta) =
+                    serde_json::from_str::<crate::core::sync_metadata::SkillMetaFile>(&raw)
+                {
+                    id_by_path.insert(meta.path, meta.skill_id);
                 }
             }
         }
-        for (rel, bytes) in dirs {
-            if is_tracked(skills_dir, &rel) {
-                continue; // already backed up: warn only, never untrack
-            }
-            lines.push(format!("/{}/", gitignore_escape(&rel)));
-            if let Some(id) = id_by_path.get(&rel) {
-                lines.push(format!("/.skills-manager/skills/{}.json", gitignore_escape(id)));
-            }
-            log::info!(
-                "backup size: excluding oversized skill '{rel}' ({} MB) from backup",
-                bytes / (1024 * 1024)
-            );
-            excluded.push(rel);
+    }
+    let mut lines = Vec::new();
+    for rel in excluded {
+        lines.push(format!("/{}/", gitignore_escape(rel)));
+        if let Some(id) = id_by_path.get(rel) {
+            lines.push(format!("/.skills-manager/skills/{}.json", gitignore_escape(id)));
         }
     }
+    Ok(lines)
+}
 
-    rewrite_gitignore_section(skills_dir, &lines)?;
-    Ok(excluded)
+/// The root `.gitignore` that a restore leaves when the snapshot's holds
+/// `snapshot_rules`: the app's own lines put back, then the oversized section
+/// rebuilt from `section_lines`, as the restore does it (sm-clv).
+pub(crate) fn root_gitignore_after_restore(snapshot_rules: &str, section_lines: &[String]) -> String {
+    with_oversized_section(&with_standard_ignores(snapshot_rules), section_lines)
 }
 
 /// Idempotently rewrite the managed oversized section of `.gitignore`
@@ -2291,10 +2368,21 @@ fn rewrite_gitignore_section(skills_dir: &Path, section_lines: &[String]) -> Res
     } else {
         String::new()
     };
+    let updated = with_oversized_section(&existing, section_lines);
+    // Each auto-backup round runs this, and the file watcher takes any write
+    // for a change that re-arms the next round (sm-vy4).
+    if updated != existing {
+        std::fs::write(&gitignore, updated)?;
+    }
+    Ok(())
+}
+
+/// `rules` with the managed oversized section rebuilt from `section_lines`.
+fn with_oversized_section(rules: &str, section_lines: &[String]) -> String {
     let mut kept: Vec<String> = Vec::new();
     let mut in_section = false;
     let mut had_section = false;
-    for line in existing.lines() {
+    for line in rules.lines() {
         if line.trim() == OVERSIZED_SECTION_BEGIN {
             in_section = true;
             had_section = true;
@@ -2310,7 +2398,7 @@ fn rewrite_gitignore_section(skills_dir: &Path, section_lines: &[String]) -> Res
     }
     if section_lines.is_empty() {
         if !had_section {
-            return Ok(()); // nothing to add, nothing to remove
+            return rules.to_string(); // nothing to add, nothing to remove
         }
     } else {
         while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
@@ -2321,13 +2409,7 @@ fn rewrite_gitignore_section(skills_dir: &Path, section_lines: &[String]) -> Res
         kept.extend(section_lines.iter().cloned());
         kept.push(OVERSIZED_SECTION_END.to_string());
     }
-    let updated = format!("{}\n", kept.join("\n").trim_end_matches('\n'));
-    // Each auto-backup round runs this, and the file watcher takes any write
-    // for a change that re-arms the next round (sm-vy4).
-    if updated != existing {
-        std::fs::write(&gitignore, updated)?;
-    }
-    Ok(())
+    format!("{}\n", kept.join("\n").trim_end_matches('\n'))
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -2432,14 +2514,18 @@ pub(crate) const STANDARD_IGNORES: [&str; 8] = [
 
 fn ensure_gitignore(skills_dir: &Path) -> Result<()> {
     let gitignore = skills_dir.join(".gitignore");
-    let mut lines: Vec<String> = if gitignore.exists() {
+    let existing = if gitignore.exists() {
         std::fs::read_to_string(&gitignore)?
-            .lines()
-            .map(ToOwned::to_owned)
-            .collect()
     } else {
-        Vec::new()
+        String::new()
     };
+    std::fs::write(&gitignore, with_standard_ignores(&existing))?;
+    Ok(())
+}
+
+/// `rules` with each of [`STANDARD_IGNORES`] that they lack added at the end.
+fn with_standard_ignores(rules: &str) -> String {
+    let mut lines: Vec<String> = rules.lines().map(ToOwned::to_owned).collect();
     let existing: std::collections::HashSet<String> =
         lines.iter().map(|line| line.trim().to_string()).collect();
     for line in STANDARD_IGNORES {
@@ -2447,8 +2533,7 @@ fn ensure_gitignore(skills_dir: &Path) -> Result<()> {
             lines.push(line.to_string());
         }
     }
-    std::fs::write(&gitignore, format!("{}\n", lines.join("\n")))?;
-    Ok(())
+    format!("{}\n", lines.join("\n"))
 }
 
 /// Drop compiled-Python artifacts that were committed before they were ignored.

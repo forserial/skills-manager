@@ -1,0 +1,124 @@
+//! Ignore rules laid out apart from the library, for Git to match.
+//!
+//! Git's own `.gitignore` files decide what a backup leaves out, and only Git
+//! matches them exactly: folder rules, `!` negations, a folder that keeps its
+//! files out whatever a later rule says. To ask what rules that are not on
+//! disk yet would match, this module writes them into a throwaway repository,
+//! each at its path in the library, and asks `git check-ignore` there. The
+//! files asked about get empty folders for their parents and nothing else, so
+//! no byte of them leaves the library.
+
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::Path;
+use std::process::Stdio;
+
+use anyhow::{Context, Result, bail};
+use tempfile::TempDir;
+
+use crate::core::git_command::git_command;
+
+pub(super) struct IgnoreRules {
+    dir: TempDir,
+    /// `-c` settings that make Git match names as it does in the library.
+    settings: Vec<String>,
+}
+
+impl IgnoreRules {
+    /// A repository with no rules written in yet, which matches names as the
+    /// library does and takes the library's `.git/info/exclude` and the
+    /// user's `core.excludesFile`.
+    pub(super) fn new(skills_dir: &Path) -> Result<Self> {
+        let dir = tempfile::tempdir().context("failed to create a folder for ignore rules")?;
+        let initialized = git_command()
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .output()
+            .context("failed to run git")?;
+        if !initialized.status.success() {
+            bail!("git init failed: {}", String::from_utf8_lossy(&initialized.stderr).trim());
+        }
+
+        let mut settings = Vec::new();
+        for name in ["core.ignorecase", "core.precomposeunicode"] {
+            settings.push(format!("{name}={}", library_setting(skills_dir, name, false)?
+                .unwrap_or_else(|| "false".to_string())));
+        }
+        if let Ok(rules) = std::fs::read(skills_dir.join(".git/info/exclude")) {
+            std::fs::write(dir.path().join(".git/info/exclude"), rules)?;
+        }
+        if let Some(file) = library_setting(skills_dir, "core.excludesFile", true)? {
+            settings.push(format!("core.excludesFile={file}"));
+        }
+        Ok(Self { dir, settings })
+    }
+
+    /// Writes `rules` as the ignore file at `path` in the library.
+    pub(super) fn write(&self, path: &str, rules: &[u8]) -> Result<()> {
+        let file = self.dir.path().join(path);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&file, rules).with_context(|| format!("failed to lay out {path}"))
+    }
+
+    /// The paths of `files` that the rules keep out of a commit. A rule for
+    /// folders only matches a parent folder, never one of the files.
+    pub(super) fn ignored(&self, files: &[String]) -> Result<HashSet<String>> {
+        if files.is_empty() {
+            return Ok(HashSet::new());
+        }
+        for file in files {
+            if let Some(parent) = Path::new(file).parent() {
+                std::fs::create_dir_all(self.dir.path().join(parent))
+                    .with_context(|| format!("failed to lay out the folders of {file}"))?;
+            }
+        }
+
+        let mut command = git_command();
+        for setting in &self.settings {
+            command.args(["-c", setting]);
+        }
+        let mut child = command
+            .arg("-C")
+            .arg(self.dir.path())
+            .args(["check-ignore", "--no-index", "-z", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to run git")?;
+        let listing: Vec<u8> = files.iter().flat_map(|file| file.bytes().chain([0])).collect();
+        let mut stdin = child.stdin.take().context("git check-ignore has no input")?;
+        let written = stdin.write_all(&listing);
+        drop(stdin);
+        let output = child.wait_with_output()?;
+        written?;
+        // 1: none of them is ignored.
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            bail!("git check-ignore failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+}
+
+/// The library's value for the setting `name`, as Git reads it there.
+fn library_setting(skills_dir: &Path, name: &str, is_path: bool) -> Result<Option<String>> {
+    let mut command = git_command();
+    command.arg("-C").arg(skills_dir).arg("config");
+    if is_path {
+        command.arg("--path");
+    }
+    let output = command.args(["--get", name]).output().context("failed to run git")?;
+    match output.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&output.stdout).trim().to_string())),
+        // 1: the setting is not set.
+        Some(1) => Ok(None),
+        _ => bail!("git config failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
+    }
+}
