@@ -211,16 +211,11 @@ pub async fn delete_preset(
 
 pub fn delete_preset_internal(store: &SkillStore, id: &str) -> Result<(), AppError> {
     scenario_service::ensure_scenario_exists(store, id)?;
-    let was_active = store
-        .get_active_scenario_id()
-        .map_err(AppError::db)?
-        .as_deref()
-        == Some(id);
-
+    // The active mark's foreign key clears it along with the preset's row, and
+    // only while it still names this preset. Deciding that from a read made
+    // before the lock cleared the mark of a preset another client applied
+    // meanwhile (sm-n9q).
     sync_metadata::with_repo_lock("delete preset", || {
-        if was_active {
-            store.clear_active_scenario()?;
-        }
         store.delete_scenario(id)?;
         sync_metadata::write_preset_edit_unlocked(store, PresetEdit::Deleted(id))
     })
@@ -468,6 +463,7 @@ mod tests {
         collect_scenario_sync_targets, sync_desired_targets, sync_scenario_skills,
         unsync_obsolete_scenario_targets,
     };
+    use crate::core::repo_lock::RepoLock;
     use crate::core::skill_store::SkillRecord;
     use crate::core::tool_adapters::{self, CustomToolDef};
     use std::fs;
@@ -475,6 +471,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::sync::MutexGuard;
+    use std::time::Duration;
     use tempfile::tempdir;
     use tempfile::TempDir;
 
@@ -725,6 +722,50 @@ mod tests {
             delete_preset_internal(store, "active").unwrap();
             assert_eq!(deployed.snapshot(), before, "{sync_mode}: after delete");
         }
+    }
+
+    /// Deleting the active preset with no other client about still leaves no
+    /// preset active, now through the mark's foreign key, and no deployment
+    /// changes (sm-n9q).
+    #[test]
+    fn deleting_the_active_preset_leaves_none_active_and_deployments_alone() {
+        let deployed = deployed_active_preset("copy");
+        let store = &deployed.repo.store;
+        let before = deployed.snapshot();
+
+        delete_preset_internal(store, "active").unwrap();
+
+        assert_eq!(store.get_active_scenario_id().unwrap(), None);
+        assert_eq!(deployed.snapshot(), before);
+    }
+
+    /// A delete used to read whether its preset was active before it waited
+    /// for the repository lock, and then clear the mark whatever it named. A
+    /// preset another client applied in that wait lost its mark (sm-n9q).
+    #[test]
+    fn deleting_a_preset_keeps_the_one_another_client_applied_meanwhile() {
+        let deployed = deployed_active_preset("copy");
+        let store = &deployed.repo.store;
+        let other_client = RepoLock::acquire_foreground("apply another preset").unwrap();
+
+        std::thread::scope(|scope| {
+            let delete = scope.spawn(|| delete_preset_internal(store, "active"));
+            // Ample time for the delete to read the library and reach the lock.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!delete.is_finished(), "the delete did not wait for the lock");
+
+            scenario_service::apply_scenario_to_default(store, "remaining").unwrap();
+            let applied = deployed.snapshot();
+            drop(other_client);
+            delete.join().unwrap().unwrap();
+
+            assert_eq!(
+                store.get_active_scenario_id().unwrap().as_deref(),
+                Some("remaining")
+            );
+            assert_eq!(deployed.snapshot(), applied);
+        });
+        assert!(store.get_all_scenarios().unwrap().iter().all(|preset| preset.id != "active"));
     }
 
     /// Every CLI command first runs `ensure_cli_scenario_state`, so this is the
