@@ -13,7 +13,8 @@
 //! `skills update --all` is the CLI's unattended path and is tested here.
 //!
 //! sm-69q.26: `skills watch add --revision` takes an abbreviated or uppercase
-//! commit id for the commit it names, and `watch list --check` agrees.
+//! commit id for the commit it names, and `watch list --check` agrees. An
+//! abbreviation that several branch or tag heads start with is refused.
 
 use super::*;
 use app_lib::core::baseline;
@@ -392,6 +393,19 @@ fn watch_add(store: &SkillStore, up: &Upstream, subpath: Option<&str>, revision:
     watch(store, add).unwrap();
 }
 
+/// `watch add mine <git_url> --revision <revision>`, failing with its message.
+fn try_watch_add(store: &SkillStore, git_url: &str, revision: &str) -> Result<(), String> {
+    let add = WatchCommand::Add {
+        reference: "mine".to_string(),
+        git_url: git_url.to_string(),
+        subpath: None,
+        branch: None,
+        revision: Some(revision.to_string()),
+        note: None,
+    };
+    watch(store, add).map_err(|err| err.to_string())
+}
+
 /// `watch list mine --check`, then the watches as it stored them, by subpath.
 fn checked_watches(store: &SkillStore, skill_id: &str) -> BTreeMap<String, (String, bool)> {
     let list = WatchCommand::List {
@@ -482,17 +496,7 @@ fn unexpandable_revision_probe() {
     let skill_id = resolve_skill(&store, "mine").unwrap().id;
     let (theirs, head) = upstream_with_lib(&root);
     let first = git_in(&theirs.dir, &["rev-list", "--max-parents=0", "HEAD"]);
-    let add = |git_url: &str, revision: &str| {
-        let command = WatchCommand::Add {
-            reference: "mine".to_string(),
-            git_url: git_url.to_string(),
-            subpath: None,
-            branch: None,
-            revision: Some(revision.to_string()),
-            note: None,
-        };
-        watch(&store, command).map_err(|err| err.to_string())
-    };
+    let add = |git_url: &str, revision: &str| try_watch_add(&store, git_url, revision);
 
     // An older commit no branch or tag points at is named only in full.
     let err = add(&theirs.url, &first[..7]).unwrap_err();
@@ -506,6 +510,58 @@ fn unexpandable_revision_probe() {
     add(unreachable, &head.to_uppercase()).unwrap();
     let stored = watched_upstreams::list(&skill_id).unwrap();
     assert_eq!(stored[0].last_seen_revision.as_deref(), Some(head.as_str()));
+}
+
+/// Messages of two commits whose ids share their first seven characters,
+/// `TWINS_SHARE`, and differ in the eighth. Found by trying numbers until two
+/// ids of the commit `branch_at_fixed_commit` writes collided.
+const TWIN_MESSAGES: [&str; 2] = ["twin 2153", "twin 5140"];
+const TWINS_SHARE: &str = "865d197";
+
+/// Writes a commit of the empty tree with `message` and a fixed author and
+/// date, so its id is the same on every machine, and points branch `branch`
+/// of `up` at it. Returns the id.
+fn branch_at_fixed_commit(up: &Upstream, branch: &str, message: &str) -> String {
+    let empty_tree = git_in(&up.dir, &["mktree"]);
+    let commit = format!(
+        "tree {empty_tree}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\n{message}\n"
+    );
+    let file = up.dir.with_file_name(format!("{branch}.commit"));
+    fs::write(&file, commit).unwrap();
+    let id = git_in(&up.dir, &["hash-object", "-t", "commit", "-w", &file.to_string_lossy()]);
+    git_in(&up.dir, &["branch", branch, &id]);
+    id
+}
+
+#[test]
+fn watch_add_refuses_an_abbreviated_revision_two_heads_start_with() {
+    run_probe("ambiguous_revision_probe");
+}
+
+#[test]
+#[ignore = "run by watch_add_refuses_an_abbreviated_revision_two_heads_start_with in a child process"]
+fn ambiguous_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let theirs = Upstream::new(&root, "theirs");
+    let twins = [
+        branch_at_fixed_commit(&theirs, "twin-a", TWIN_MESSAGES[0]),
+        branch_at_fixed_commit(&theirs, "twin-b", TWIN_MESSAGES[1]),
+    ];
+    assert!(twins.iter().all(|twin| twin.starts_with(TWINS_SHARE)), "{twins:?}");
+
+    let err = try_watch_add(&store, &theirs.url, TWINS_SHARE).unwrap_err();
+    assert!(err.contains(&format!("The commit id {TWINS_SHARE} is ambiguous")), "{err}");
+    assert!(err.contains("2 commits start with it"), "{err}");
+    assert!(watched_upstreams::list(&skill_id).unwrap().is_empty());
+
+    // One more character tells them apart.
+    let longer = &twins[1][..TWINS_SHARE.len() + 1];
+    try_watch_add(&store, &theirs.url, longer).unwrap();
+    let stored = watched_upstreams::list(&skill_id).unwrap();
+    assert_eq!(stored[0].last_seen_revision.as_deref(), Some(twins[1].as_str()));
 }
 
 #[test]
