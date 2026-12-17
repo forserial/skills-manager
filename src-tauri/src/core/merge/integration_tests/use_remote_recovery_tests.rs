@@ -711,6 +711,36 @@ fn a_start_that_cannot_lock_the_library_leaves_an_interrupted_use_remote_for_the
     assert_local_version_kept(&a, shape, &record_before);
 }
 
+// ── Codex #19: the database follows a resolution that landed ──
+
+/// The resolution landed but kept the local copy: the database and the audit
+/// log say so, and the message says where the copy is kept.
+#[test]
+fn a_use_remote_that_kept_the_local_copy_still_updates_the_database_and_the_audit_log() {
+    let env = setup();
+    let a = conflict(&env, Shape::Elsewhere);
+
+    let hook = use_remote_hooks::on("use_remote.after_check", |parked| {
+        std::fs::write(parked.join("late.md"), LATE).unwrap();
+    });
+    let resolved = crate::commands::git_backup::resolve_conflict_blocking(
+        &a.store,
+        &a.skills,
+        "skill-1",
+        ResolveAction::UseRemote,
+    );
+    drop(hook);
+
+    let message = format!("{:#}", resolved.unwrap_err());
+    assert!(message.contains("kept at"), "{message}");
+    let skills = a.store.get_all_skills().unwrap();
+    let skill = skills.iter().find(|skill| skill.id == "skill-1").unwrap();
+    assert!(Path::new(&skill.central_path).ends_with("beta"), "{skill:?}");
+    assert!(a.store.list_pending_conflicts().unwrap().is_empty());
+    let audit = a.store.list_audit(None).unwrap();
+    assert!(audit.iter().any(|entry| entry.action == "resolve_conflict"), "{audit:?}");
+}
+
 // ── Codex #26: a commit refused by a hook ──
 
 /// A pre-commit hook refuses the resolution commit after its changes were

@@ -708,25 +708,37 @@ pub async fn git_backup_resolve_conflict(
     let store = store.inner().clone();
     let skills_dir = central_repo::skills_dir();
     tokio::task::spawn_blocking(move || {
-        git_backup::with_repo_lock("resolve conflict", || {
-            // Before the safety tag, as the reindex after would (sm-2eo.7 R10).
-            crate::core::reindex_guard::ensure_old_library_in()?;
-            apply_device_identity(&store, &skills_dir);
-            let safety_tag = merge::resolve::resolve_conflict_unlocked(
-                &store, &skills_dir, &skill_id, action,
-            )?;
-            reconcile_skills_index_unlocked(&store)?;
-            store.log_audit(
-                crate::core::audit_log::AuditDraft::new("resolve_conflict")
-                    .skill(skill_id.clone(), skill_id.clone())
-                    .detail(format!("action={action:?}"))
-                    .ok(),
-            );
-            Ok(safety_tag)
-        })
-        .map_err(classify_git_chain)
+        resolve_conflict_blocking(&store, &skills_dir, &skill_id, action).map_err(classify_git_chain)
     })
     .await?
+}
+
+/// The work of [`git_backup_resolve_conflict`]. A resolution that landed is
+/// reindexed and audited even when it kept a copy set aside: the message
+/// that says where follows them (Codex #19).
+pub(crate) fn resolve_conflict_blocking(
+    store: &SkillStore,
+    skills_dir: &Path,
+    skill_id: &str,
+    action: merge::resolve::ResolveAction,
+) -> anyhow::Result<String> {
+    git_backup::with_repo_lock("resolve conflict", || {
+        // Before the safety tag, as the reindex after would (sm-2eo.7 R10).
+        crate::core::reindex_guard::ensure_old_library_in()?;
+        apply_device_identity(store, skills_dir);
+        let outcome = merge::resolve::resolve_conflict_outcome_unlocked(store, skills_dir, skill_id, action)?;
+        reconcile_skills_index_unlocked(store)?;
+        store.log_audit(
+            crate::core::audit_log::AuditDraft::new("resolve_conflict")
+                .skill(skill_id, skill_id)
+                .detail(format!("action={action:?}"))
+                .ok(),
+        );
+        match outcome.kept {
+            Some(kept) => Err(kept),
+            None => Ok(outcome.safety_tag),
+        }
+    })
 }
 
 /// Clone the remote into the skills directory. Local skills that differ from

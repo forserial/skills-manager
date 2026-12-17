@@ -36,8 +36,18 @@ impl ResolveAction {
     }
 }
 
+/// What a resolution that landed leaves behind.
+pub struct ResolveOutcome {
+    /// The safety snapshot taken before any change.
+    pub safety_tag: String,
+    /// Where a copy that "Use remote" set aside is kept, when it could not be
+    /// deleted after the commit.
+    pub kept: Option<anyhow::Error>,
+}
+
 /// Resolve one pending conflict. Returns the safety snapshot tag taken
-/// before any change. Caller holds the repo lock and reconciles the DB
+/// before any change, or where a copy set aside is kept although the
+/// resolution landed. Caller holds the repo lock and reconciles the DB
 /// afterwards.
 pub fn resolve_conflict_unlocked(
     store: &SkillStore,
@@ -45,6 +55,22 @@ pub fn resolve_conflict_unlocked(
     skill_id: &str,
     action: ResolveAction,
 ) -> Result<String> {
+    let outcome = resolve_conflict_outcome_unlocked(store, skills_dir, skill_id, action)?;
+    match outcome.kept {
+        Some(kept) => Err(kept),
+        None => Ok(outcome.safety_tag),
+    }
+}
+
+/// [`resolve_conflict_unlocked`] with a resolution that landed, but kept a
+/// copy set aside, told apart from one that failed: the DB follows the
+/// library after the first (Codex #19).
+pub fn resolve_conflict_outcome_unlocked(
+    store: &SkillStore,
+    skills_dir: &Path,
+    skill_id: &str,
+    action: ResolveAction,
+) -> Result<ResolveOutcome> {
     git_backup::ensure_no_interrupted_git_operation(skills_dir)?;
 
     // Protect the current state: flush the DB projection, commit anything
@@ -117,10 +143,8 @@ pub fn resolve_conflict_unlocked(
     rebuild_pending_projection(&repo, store)?;
     log::info!("conflict resolution: {skill_id} → {action_label} (safety point {safety_tag})");
     // The local copy set aside goes only now (sm-wm7).
-    if let Some(use_remote) = use_remote {
-        use_remote.finish()?;
-    }
-    Ok(safety_tag)
+    let kept = use_remote.and_then(|use_remote| use_remote.finish().err());
+    Ok(ResolveOutcome { safety_tag, kept })
 }
 
 /// Replace the local version with the pinned theirs version: set the local
