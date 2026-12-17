@@ -907,19 +907,114 @@ impl SkillStore {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let stored = if SENSITIVE_KEYS.contains(&key) {
-            crypto::encrypt(&self.secret_key, value)?
-        } else if key == super::auto_backup::SETTING_LAST_ERROR {
-            super::backup_health::sanitize(value)
-        } else {
-            value.to_string()
-        };
+        let stored = self.stored_setting_value(key, value)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
             params![key, stored],
         )?;
         Ok(())
+    }
+
+    /// Read one setting, let `change` decide its new value, and write that
+    /// value as one write (sm-1pg.4), so no writer can change the value
+    /// between this read and this write.
+    ///
+    /// On its own it is a `BEGIN IMMEDIATE` transaction: a writer on another
+    /// connection, in this process or another, waits for it (up to the busy
+    /// timeout), and this connection's lock holds off other threads. Inside a
+    /// transaction already open on this connection (a reindex's savepoint,
+    /// which releases the lock between its steps), it is a savepoint in that
+    /// one, as in [`Self::in_write_transaction`], since SQLite cannot begin a
+    /// transaction within a transaction. Its write then lands when that
+    /// transaction commits and is undone if it rolls back.
+    ///
+    /// `change` receives the value as [`Self::get_setting`] would return it
+    /// and returns the value to store, or `None` to leave the stored one as
+    /// it is, together with the caller's result. It runs while the database
+    /// is locked, so it must not use the store or do I/O. When `change`
+    /// fails, nothing is written and its error is the inner one; the outer
+    /// error is a database failure.
+    pub fn update_setting<T, E>(
+        &self,
+        key: &str,
+        change: impl FnOnce(Option<String>) -> std::result::Result<(Option<String>, T), E>,
+    ) -> Result<std::result::Result<T, E>> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+        if conn.is_autocommit() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome = self.change_setting(&tx, key, change)?;
+            tx.commit()?;
+            Ok(outcome)
+        } else {
+            let savepoint = conn.savepoint_with_name("sm_setting")?;
+            let outcome = self.change_setting(&savepoint, key, change)?;
+            savepoint.commit()?;
+            Ok(outcome)
+        }
+    }
+
+    /// The read, change and write of [`Self::update_setting`], inside the
+    /// transaction it opened. A refused or empty change writes nothing, so
+    /// committing that transaction leaves the setting as it was.
+    fn change_setting<T, E>(
+        &self,
+        conn: &Connection,
+        key: &str,
+        change: impl FnOnce(Option<String>) -> std::result::Result<(Option<String>, T), E>,
+    ) -> Result<std::result::Result<T, E>> {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = stored
+            .map(|value| self.readable_setting_value(key, value))
+            .transpose()?;
+
+        let (new_value, outcome) = match change(current) {
+            Ok(changed) => changed,
+            Err(err) => return Ok(Err(err)),
+        };
+        if let Some(new_value) = new_value {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![key, self.stored_setting_value(key, &new_value)?],
+            )?;
+        }
+        Ok(Ok(outcome))
+    }
+
+    /// The form a setting is kept in: encrypted when it is sensitive, with
+    /// credentials scrubbed when it is the last backup error, as given
+    /// otherwise.
+    fn stored_setting_value(&self, key: &str, value: &str) -> Result<String> {
+        Ok(if SENSITIVE_KEYS.contains(&key) {
+            crypto::encrypt(&self.secret_key, value)?
+        } else if key == super::auto_backup::SETTING_LAST_ERROR {
+            super::backup_health::sanitize(value)
+        } else {
+            value.to_string()
+        })
+    }
+
+    /// A stored value as [`Self::get_setting`] returns it, without its
+    /// write-backs: a sensitive value decrypted (a legacy plaintext one is
+    /// returned as it is, and the next write encrypts it), the last backup
+    /// error scrubbed.
+    fn readable_setting_value(&self, key: &str, stored: String) -> Result<String> {
+        if SENSITIVE_KEYS.contains(&key) && crypto::is_encrypted(&stored) {
+            return crypto::decrypt(&self.secret_key, &stored);
+        }
+        if key == super::auto_backup::SETTING_LAST_ERROR {
+            return Ok(super::backup_health::sanitize(&stored));
+        }
+        Ok(stored)
     }
 
     pub fn remap_tool_key_references(&self, old_key: &str, new_key: &str) -> Result<()> {
@@ -1677,6 +1772,75 @@ mod audit_log_tests {
         assert_eq!(entries.len(), 2);
         // Newest first — latest detail is "4".
         assert_eq!(entries[0].detail.as_deref(), Some("4"));
+    }
+}
+
+#[cfg(test)]
+mod setting_update_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// `update_setting` uses the forms `get_setting` and `set_setting` use: a
+    /// sensitive value reaches the change decrypted and is stored encrypted.
+    #[test]
+    fn an_update_sees_a_sensitive_setting_decrypted_and_stores_it_encrypted() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+        store.set_setting("proxy_url", "http://old.example:8080").unwrap();
+
+        let seen = store
+            .update_setting("proxy_url", |current| {
+                let new_value = Some("http://new.example:8080".to_string());
+                Ok::<_, std::convert::Infallible>((new_value, current))
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(seen.as_deref(), Some("http://old.example:8080"));
+        assert_eq!(
+            store.get_setting("proxy_url").unwrap().as_deref(),
+            Some("http://new.example:8080")
+        );
+        let stored: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM settings WHERE key = 'proxy_url'", [], |row| row.get(0))
+            .unwrap();
+        assert!(crypto::is_encrypted(&stored));
+    }
+
+    #[test]
+    fn a_failed_update_writes_nothing_and_frees_the_connection() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let outcome = store
+            .update_setting("sync_mode", |_| Err::<(Option<String>, ()), _>("refused"))
+            .unwrap();
+
+        assert_eq!(outcome, Err("refused"));
+        assert_eq!(store.get_setting("sync_mode").unwrap().as_deref(), Some("copy"));
+        store.set_setting("sync_mode", "symlink").unwrap();
+        assert_eq!(store.get_setting("sync_mode").unwrap().as_deref(), Some("symlink"));
+    }
+
+    #[test]
+    fn an_update_with_no_new_value_leaves_the_stored_one() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let seen = store
+            .update_setting("sync_mode", |current| {
+                Ok::<_, std::convert::Infallible>((None, current))
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(seen.as_deref(), Some("copy"));
+        assert_eq!(store.get_setting("sync_mode").unwrap().as_deref(), Some("copy"));
     }
 }
 

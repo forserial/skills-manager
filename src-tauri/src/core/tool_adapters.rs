@@ -47,7 +47,7 @@ pub struct ToolAdapter {
 }
 
 /// Serializable custom tool definition stored in settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CustomToolDef {
     pub key: String,
     pub display_name: String,
@@ -56,6 +56,10 @@ pub struct CustomToolDef {
     pub project_relative_skills_dir: Option<String>,
     #[serde(default)]
     pub category: ToolCategory,
+    /// Key into the bundled agent icon set (see `src/lib/agentIcons.ts`),
+    /// e.g. "cursor". `None` falls back to the generic globe icon.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 impl ToolAdapter {
@@ -1089,7 +1093,7 @@ pub fn enabled_installed_adapters(
 #[cfg(test)]
 mod tests {
     use super::{
-        CustomToolDef, ToolCategory, all_tool_adapters, default_tool_adapters,
+        CustomToolDef, ToolCategory, all_tool_adapters, custom_tools, default_tool_adapters,
         find_adapter_with_store,
     };
     use crate::core::skill_store::SkillStore;
@@ -1215,6 +1219,7 @@ mod tests {
                 skills_dir: tmp.path().join("legacy-skills").to_string_lossy().into_owned(),
                 project_relative_skills_dir: Some(".legacy/skills".to_string()),
                 category: ToolCategory::Lobster,
+                icon: None,
             },
             CustomToolDef {
                 key: "custom_agent".to_string(),
@@ -1222,6 +1227,7 @@ mod tests {
                 skills_dir: custom_skills.to_string_lossy().into_owned(),
                 project_relative_skills_dir: Some(custom_project_path.to_string()),
                 category: ToolCategory::Lobster,
+                icon: None,
             },
         ];
         store
@@ -1260,6 +1266,39 @@ mod tests {
         assert_eq!(found.relative_skills_dir, ".omp/agent/skills");
         assert_eq!(found.relative_detect_dir, ".omp/agent");
         assert_eq!(found.project_relative_skills_dir(), ".omp/skills");
+    }
+
+    /// `custom_tools` drops the whole list when the setting fails to parse, so
+    /// a definition saved before `icon` existed must still load (sm-1pg.4).
+    #[test]
+    fn custom_agent_saved_before_icons_loads_with_no_icon() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+        let saved_before_icons = r#"[
+            {"key":"my_agent","display_name":"My Agent","skills_dir":"/agents/my/skills",
+             "project_relative_skills_dir":".my/skills","category":"lobster"},
+            {"key":"plain_agent","display_name":"Plain Agent","skills_dir":"/agents/plain/skills",
+             "project_relative_skills_dir":null,"category":"coding"}
+        ]"#;
+        store.set_setting("custom_tools", saved_before_icons).unwrap();
+
+        let loaded = custom_tools(&store);
+
+        assert_eq!(loaded.len(), 2);
+        let my_agent = &loaded[0];
+        assert_eq!(my_agent.key, "my_agent");
+        assert_eq!(my_agent.display_name, "My Agent");
+        assert_eq!(my_agent.skills_dir, "/agents/my/skills");
+        assert_eq!(my_agent.project_relative_skills_dir.as_deref(), Some(".my/skills"));
+        assert_eq!(my_agent.category, ToolCategory::Lobster);
+        assert_eq!(my_agent.icon, None);
+        let plain_agent = &loaded[1];
+        assert_eq!(plain_agent.key, "plain_agent");
+        assert_eq!(plain_agent.display_name, "Plain Agent");
+        assert_eq!(plain_agent.skills_dir, "/agents/plain/skills");
+        assert_eq!(plain_agent.project_relative_skills_dir, None);
+        assert_eq!(plain_agent.category, ToolCategory::Coding);
+        assert_eq!(plain_agent.icon, None);
     }
 
     /// Paths verified against the harness source rather than its README:
