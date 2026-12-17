@@ -1992,22 +1992,21 @@ fn skill_meta(
 /// a remote deletion of it for a conflict (9d54a1c, sm-vy4).
 ///
 /// What the folder would say is known only once its SKILL.md is read
-/// (sm-1pg.3 A2). While the folder or its SKILL.md cannot be read (an
-/// unmounted drive, a link leading nowhere), the record keeps the name, so
-/// that a reindex once SKILL.md is back does not take the name it gives.
-/// Without a SKILL.md, a name that is the folder's is kept only where the
-/// record at `existing_record` keeps it already.
+/// (sm-1pg.3 A2), and it is read once: the name compared is the one in the
+/// bytes read. While the folder or its SKILL.md cannot be read (an unmounted
+/// drive, a link leading nowhere, a SKILL.md that is a link), the record
+/// keeps the name, so that a reindex once SKILL.md is back does not take
+/// the name it gives. Without a SKILL.md, a name that is the folder's is
+/// kept only where the record at `existing_record` keeps it already.
 fn name_to_record(skill: &SkillRecord, existing_record: Option<&Path>) -> Option<String> {
     if skill.name.trim().is_empty() {
         return None;
     }
     let dir = Path::new(&skill.central_path);
-    let is_custom = match skill_md_state(dir) {
-        SkillMdState::Readable => {
-            skill.name != name_from_folder(dir, skill_metadata::parse_skill_md(dir).name)
-        }
-        SkillMdState::Unreadable => true,
-        SkillMdState::Missing => {
+    let is_custom = match read_skill_md_name(dir) {
+        SkillMdName::Read(parsed) => skill.name != name_from_folder(dir, parsed),
+        SkillMdName::Unreadable => true,
+        SkillMdName::Missing => {
             skill.name != name_from_folder(dir, None)
                 || existing_record
                     .and_then(|file| read_record::<SkillMetaFile>(file).ok().flatten())
@@ -2017,29 +2016,51 @@ fn name_to_record(skill: &SkillRecord, existing_record: Option<&Path>) -> Option
     is_custom.then(|| skill.name.clone())
 }
 
-/// Whether the SKILL.md of a skill folder can be read now.
-enum SkillMdState {
-    Readable,
+/// What the SKILL.md of a skill folder says of its name now.
+enum SkillMdName {
+    /// The name the file read gives, if any.
+    Read(Option<String>),
     /// The folder is readable and holds no SKILL.md.
     Missing,
-    /// The folder, or the SKILL.md it lists, cannot be read.
+    /// The folder, or its SKILL.md, cannot be read as the parser reads it.
     Unreadable,
 }
 
-fn skill_md_state(dir: &Path) -> SkillMdState {
-    if !dir.is_dir() || fs::read_dir(dir).is_err() {
-        return SkillMdState::Unreadable;
-    }
-    for candidate in ["SKILL.md", "skill.md"] {
-        let file = dir.join(candidate);
-        match fs::symlink_metadata(&file) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return SkillMdState::Unreadable,
-            Ok(_) if fs::read_to_string(&file).is_err() => return SkillMdState::Unreadable,
-            Ok(_) => return SkillMdState::Readable,
+/// Reads the name in `dir`'s SKILL.md once, choosing the file as
+/// [`skill_metadata::parse_skill_md`] does: `SKILL.md`, else `skill.md`, as
+/// a regular file listed in the folder. A marker that is a link or a folder,
+/// or a folder whose listing cannot be read whole, is unreadable rather
+/// than skipped: the parser would skip it, and a reindex take the name from
+/// elsewhere.
+fn read_skill_md_name(dir: &Path) -> SkillMdName {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return SkillMdName::Unreadable;
+    };
+    let (mut upper, mut lower) = (None, None);
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return SkillMdName::Unreadable;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return SkillMdName::Unreadable;
+        };
+        let slot = match entry.file_name().to_str() {
+            Some("SKILL.md") => &mut upper,
+            Some("skill.md") => &mut lower,
+            _ => continue,
+        };
+        if !file_type.is_file() {
+            return SkillMdName::Unreadable;
         }
+        *slot = Some(entry.path());
     }
-    SkillMdState::Missing
+    let Some(marker) = upper.or(lower) else {
+        return SkillMdName::Missing;
+    };
+    match fs::read_to_string(marker) {
+        Ok(text) => SkillMdName::Read(skill_metadata::parse_frontmatter(&text).name),
+        Err(_) => SkillMdName::Unreadable,
+    }
 }
 
 /// The source of `skill`, as its record holds it: a local skill's folder is
@@ -3378,6 +3399,43 @@ mod tests {
         write_all_from_db(&repo.store).unwrap();
         assert_eq!(record_json("notes")["name"], "team-notes");
         assert!(record_json("bare").get("name").is_none());
+    }
+
+    /// A SKILL.md that is a link is one the parser does not read, so what a
+    /// restore reads there can differ from what the writer saw: the name a
+    /// skill was installed under is recorded, and a restore once the same
+    /// bytes are a file keeps it. A readable skill beside it is left as
+    /// written (sm-1pg.3 A2).
+    #[test]
+    fn a_name_beside_a_linked_skill_md_survives_a_restore() {
+        let repo = test_repo();
+        let guide = central_repo::skills_dir().join("team-guide");
+        fs::create_dir_all(&guide).unwrap();
+        let upstream_text = "---\nname: upstream-guide\n---\n";
+        let upstream = repo._tmp.path().join("upstream-SKILL.md");
+        fs::write(&upstream, upstream_text).unwrap();
+        let skill_md = guide.join("SKILL.md");
+        if !link_file(&upstream, &skill_md) {
+            eprintln!("skipped: this system refused to make a symbolic link");
+            return;
+        }
+        let skill = SkillRecord { name: "team-guide".to_string(), ..sample_skill("guide", &guide) };
+        repo.store.insert_skill(&skill).unwrap();
+        let named = write_skill_dir("named");
+        repo.store.insert_skill(&sample_skill("named", &named)).unwrap();
+
+        write_all_from_db(&repo.store).unwrap();
+        assert_eq!(record_json("guide")["name"], "team-guide");
+        assert!(record_json("named").get("name").is_none());
+        let before = backdate_metadata();
+        write_all_from_db(&repo.store).unwrap();
+        assert_eq!(rewritten_since(&before), Vec::<PathBuf>::new());
+
+        fs::remove_file(&skill_md).unwrap();
+        fs::write(&skill_md, upstream_text).unwrap();
+        let restored = SkillStore::new(&central_repo::base_dir().join("restored.db")).unwrap();
+        reindex_from_metadata_unlocked(&restored).unwrap();
+        assert_eq!(name_of(&restored, "guide"), "team-guide");
     }
 
     /// Only a name a reindex would not infer is recorded: an ordinary
