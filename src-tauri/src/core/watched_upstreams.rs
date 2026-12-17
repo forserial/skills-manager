@@ -192,7 +192,8 @@ pub fn add(
             git_fetcher::resolve_remote_revision(&git_url, branch.as_deref(), proxy_url).map_err(
                 |err| {
                     AppError::network(format!(
-                        "Could not resolve {git_url}: {err}. Pass --revision to add it without a lookup."
+                        "Could not resolve {}: {err}. Pass --revision to add it without a lookup.",
+                        shown_url(&git_url)
                     ))
                 },
             )?,
@@ -228,28 +229,44 @@ fn full_revision(url: &str, revision: &str, proxy_url: Option<&str>) -> Result<S
     if is_full_sha1_or_sha256 {
         return Ok(revision);
     }
+    expand_revision(url, &revision, git_fetcher::list_remote_refs(url, proxy_url))
+}
 
-    let refs = git_fetcher::list_remote_refs(url, proxy_url).map_err(|err| {
+/// The one commit that `refs`, as `url` listed them, point at and that starts
+/// with the lowercase abbreviation `revision`; otherwise the error to show.
+/// The messages name `url` as [`shown_url`] gives it.
+fn expand_revision(
+    url: &str,
+    revision: &str,
+    refs: anyhow::Result<Vec<git_fetcher::RemoteRef>>,
+) -> Result<String, AppError> {
+    let shown = shown_url(url);
+    let refs = refs.map_err(|err| {
         AppError::network(format!(
-            "Could not resolve {url} to expand the commit id {revision}: {err}. \
+            "Could not resolve {shown} to expand the commit id {revision}: {err}. \
              Pass the full commit id to add it without a lookup."
         ))
     })?;
-    let matching: BTreeSet<String> = advertised_commits(&refs)
-        .filter(|commit| commit.starts_with(&revision))
-        .collect();
-    match Vec::from_iter(matching).as_slice() {
+    match commits_starting_with(&refs, revision).as_slice() {
         [commit] => Ok(commit.clone()),
         [] => Err(AppError::invalid_input(format!(
-            "No branch or tag of {url} is at a commit starting with {revision}. \
+            "No branch or tag of {shown} is at a commit starting with {revision}. \
              Pass the full commit id: `git rev-parse {revision}` in a clone prints it."
         ))),
         several => Err(AppError::invalid_input(format!(
-            "The commit id {revision} is ambiguous in {url}: {} commits start with it. \
+            "The commit id {revision} is ambiguous in {shown}: {} commits start with it. \
              Pass more of it, or the full commit id.",
             several.len()
         ))),
     }
+}
+
+/// The distinct commits `refs` point at that start with `prefix`, sorted.
+fn commits_starting_with(refs: &[git_fetcher::RemoteRef], prefix: &str) -> Vec<String> {
+    let matching: BTreeSet<String> = advertised_commits(refs)
+        .filter(|commit| commit.starts_with(prefix))
+        .collect();
+    matching.into_iter().collect()
 }
 
 /// The commits `refs` point at, lowercase. An annotated tag is listed twice,
@@ -314,7 +331,7 @@ pub fn mark_seen(
             None => {
                 return Err(AppError::network(format!(
                     "Could not resolve {}: {err}",
-                    watch.git_url
+                    shown_url(&watch.git_url)
                 )));
             }
         },
@@ -682,7 +699,10 @@ fn normalize_location(
     }
     // Reaches `git ls-remote` as an argument: never let it read as an option.
     if url.starts_with('-') {
-        return Err(AppError::invalid_input(format!("Invalid git URL: {url}")));
+        return Err(AppError::invalid_input(format!(
+            "Invalid git URL: {}",
+            shown_url(url)
+        )));
     }
     let subpath = clean(subpath).map(|s| s.replace('\\', "/").trim_matches('/').to_string());
     if subpath
@@ -704,8 +724,16 @@ fn normalize_location(
         return Ok((url.to_string(), branch, subpath.filter(|s| !s.is_empty())));
     }
     Err(AppError::invalid_input(format!(
-        "Not a git location: {url}. Use https, ssh, git@, owner/repo, file:// or a local repository path."
+        "Not a git location: {}. Use https, ssh, git@, owner/repo, file:// or a local repository path.",
+        shown_url(url)
     )))
+}
+
+/// `url` as a message may show it: without its user part, query or fragment,
+/// any of which can carry a token. Every message here that names a location
+/// names it so.
+fn shown_url(url: &str) -> String {
+    git_fetcher::addresses_shown(url)
 }
 
 fn is_local_repo(path: &Path) -> bool {
@@ -746,7 +774,7 @@ fn same_location(a: &WatchedUpstream, b: &WatchedUpstream) -> bool {
 }
 
 fn describe_location(watch: &WatchedUpstream) -> String {
-    let mut out = watch.git_url.clone();
+    let mut out = shown_url(&watch.git_url);
     if let Some(branch) = &watch.branch {
         out.push_str(&format!(" ({branch})"));
     }
@@ -779,3 +807,69 @@ pub mod batch;
 
 #[cfg(test)]
 mod tests;
+
+/// No message here shows a secret of the location it names (sm-69q.26).
+#[cfg(test)]
+mod shown_url_tests {
+    use super::*;
+
+    /// A location with a made-up secret in each part of a URL that can hold one.
+    const URL: &str = "https://oauth2:SYNTHETIC_TOKEN_PLACEHOLDER@127.0.0.1:1/org/repo.git\
+                       ?access_token=SYNTHETIC_QUERY_PLACEHOLDER#SYNTHETIC_FRAGMENT_PLACEHOLDER";
+
+    fn assert_names_only_the_repository(message: &str) {
+        assert!(message.contains("127.0.0.1:1/org/repo.git"), "{message}");
+        for secret in [
+            "oauth2",
+            "SYNTHETIC_TOKEN_PLACEHOLDER",
+            "SYNTHETIC_QUERY_PLACEHOLDER",
+            "SYNTHETIC_FRAGMENT_PLACEHOLDER",
+        ] {
+            assert!(!message.contains(secret), "{secret} shown in: {message}");
+        }
+    }
+
+    fn branch_at(name: &str, commit: &str) -> git_fetcher::RemoteRef {
+        git_fetcher::RemoteRef {
+            name: format!("refs/heads/{name}"),
+            oid: commit.to_string(),
+        }
+    }
+
+    #[test]
+    fn revision_lookup_messages_name_the_location_without_its_secrets() {
+        let twins = vec![
+            branch_at("a", "865d197787a97d2fffdaf1f51d1ff33678b75a03"),
+            branch_at("b", "865d1972801de304eaa850c8921585fdef327673"),
+        ];
+        let unreachable = Err(anyhow::anyhow!("connection refused"));
+        let refusals = [
+            ("Could not resolve", expand_revision(URL, "865d197", unreachable)),
+            ("No branch or tag", expand_revision(URL, "abcdef1", Ok(twins.clone()))),
+            ("is ambiguous", expand_revision(URL, "865d197", Ok(twins))),
+        ];
+
+        for (expected, refusal) in refusals {
+            let message = refusal.unwrap_err().to_string();
+            assert!(message.contains(expected), "{message}");
+            assert_names_only_the_repository(&message);
+        }
+    }
+
+    #[test]
+    fn location_messages_name_the_location_without_its_secrets() {
+        let option_like = normalize_location(&format!("-{URL}"), None, None).unwrap_err();
+        let unsupported_scheme = URL.replacen("https", "ftp", 1);
+        let unsupported = normalize_location(&unsupported_scheme, None, None).unwrap_err();
+        let stored = serde_json::json!({ "id": "w", "git_url": URL, "added_at": 1 });
+        let watch: WatchedUpstream = serde_json::from_value(stored).unwrap();
+
+        for message in [
+            option_like.to_string(),
+            unsupported.to_string(),
+            describe_location(&watch),
+        ] {
+            assert_names_only_the_repository(&message);
+        }
+    }
+}
