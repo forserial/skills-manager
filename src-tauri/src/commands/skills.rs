@@ -195,10 +195,13 @@ pub(crate) fn pending_removals_for(
         if target.mode != "copy" {
             continue;
         }
-        for path in
-            crate::core::removals::removed_paths(Path::new(&target.target_path), effective_new)
-                .map_err(AppError::io)?
-        {
+        let target_path = Path::new(&target.target_path);
+        let mut removed = crate::core::removals::removed_paths(target_path, effective_new)
+            .map_err(AppError::io)?;
+        if let Some(staged) = staged {
+            removed.extend(replaced_target_ignore_files(library, target_path, staged)?);
+        }
+        for path in removed {
             pending.push(PendingRemoval {
                 location: target.tool.clone(),
                 path,
@@ -206,6 +209,37 @@ pub(crate) fn pending_removals_for(
         }
     }
     Ok(pending)
+}
+
+/// The `.gitignore` files of a deployed copy at `target` that were edited
+/// there (they differ from the library's) and that rewriting the copy from
+/// `staged` would replace with different rules (sm-21g). One `staged` lacks
+/// is a removal already.
+fn replaced_target_ignore_files(
+    library: &Path,
+    target: &Path,
+    staged: &Path,
+) -> Result<Vec<String>, AppError> {
+    use crate::core::baseline::ignore_manifest_of;
+    if !target.is_dir() {
+        return Ok(Vec::new());
+    }
+    let index = |dir: &Path| -> Result<HashMap<String, String>, AppError> {
+        Ok(ignore_manifest_of(dir)
+            .map_err(AppError::io)?
+            .into_iter()
+            .map(|file| (file.path, file.sha256))
+            .collect())
+    };
+    let (library, staged) = (index(library)?, index(staged)?);
+    let mut replaced: Vec<String> = index(target)?
+        .into_iter()
+        .filter(|(path, sha)| library.get(path) != Some(sha))
+        .filter(|(path, sha)| staged.get(path).is_some_and(|new| new != sha))
+        .map(|(path, _)| path)
+        .collect();
+    replaced.sort();
+    Ok(replaced)
 }
 
 /// A stable name for one exact set of removals at one exact revision.
@@ -239,6 +273,42 @@ fn held_approval_token(
         path: o.path.clone(),
     }));
     removal_approval_token(revision, &rows)
+}
+
+/// Stop `action`, which is about to swap the staged tree at `staged` in for
+/// `skill`'s library copy, when that would drop ignore rules of the copy or
+/// replace a file that no backup holds (sm-21g). With `removals_listed`, a
+/// file the staged tree lacks is left to the removal list, which asks first;
+/// otherwise deleting one stops it too.
+fn ensure_replacement_keeps_local_only(
+    action: &str,
+    skill: &SkillRecord,
+    staged: &Path,
+    removals_listed: bool,
+) -> Result<(), AppError> {
+    use crate::core::skill_update_merge::exposure::{self, CheckFiles};
+    let library = Path::new(&skill.central_path);
+    let record = crate::core::baseline::load_record(&skill.id).ok().flatten();
+    let untouched = skill.content_hash.is_some()
+        && crate::core::content_hash::hash_directory(library).ok() == skill.content_hash;
+    let check = match (untouched, removals_listed) {
+        (true, _) => CheckFiles::None,
+        (false, true) => CheckFiles::Replaced,
+        (false, false) => CheckFiles::ReplacedOrDeleted,
+    };
+    exposure::ensure_replacement_keeps_local_only(
+        action,
+        library,
+        staged,
+        record
+            .as_ref()
+            .and_then(|record| record.gitignores.as_deref()),
+        record
+            .as_ref()
+            .map(|record| record.baseline.files.as_slice()),
+        check,
+    )
+    .map_err(|err| AppError::invalid_input(err.to_string()))
 }
 
 /// Owns all temporary files for a replacement, including the installer's
@@ -2233,6 +2303,7 @@ fn relink_local_skill_internal(
             &staged_path,
         )
         .map_err(AppError::io)?;
+        ensure_replacement_keeps_local_only("Relink", &skill, &staged_path, true)?;
 
         // Picking a new source says which source to follow. It does not say
         // to discard whatever has accumulated in the library since — same
@@ -2937,7 +3008,12 @@ fn apply_git_skill_update(
 
         let new_hash =
             crate::core::content_hash::hash_directory(&skill_dir).map_err(AppError::io)?;
-        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str());
+        let library = Path::new(&skill.central_path);
+        // sm-21g: the content hash leaves `.gitignore` out, so upstream
+        // changing only its ignore rules is a change too.
+        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str())
+            || !crate::core::baseline::same_ignore_files(library, &skill_dir)
+                .map_err(AppError::io)?;
         let source_subpath = git_fetcher::relative_subpath(temp_dir, &skill_dir);
         // sm-69q.6: off the lock, merge local changes onto the new tree.
         let prepared = match merge {
@@ -2950,7 +3026,11 @@ fn apply_git_skill_update(
         merge_report = prepared.as_ref().map(|p| p.report.clone());
         let content_changed = prepared.as_ref().map_or(content_changed, |p| p.changes_library());
         // sm-69q.11: upstream still matches the baseline; the differences are all local.
-        let upstream_unchanged = prepared.is_none() && content_changed && crate::core::baseline::upstream_unchanged_since_baseline(store, skill, &new_hash);
+        let upstream_unchanged = prepared.is_none()
+            && content_changed
+            && crate::core::baseline::upstream_unchanged_since_baseline(
+                store, skill, &new_hash, &skill_dir,
+            );
         let content_changed = content_changed && !upstream_unchanged;
         let staged_source = prepared.as_ref().map_or(skill_dir.as_path(), |p| p.merged_dir());
         held_lock = Some(RepoLock::acquire_foreground("update installed skill").map_err(AppError::db)?);
@@ -2962,6 +3042,39 @@ fn apply_git_skill_update(
         answered = Some(binding.answered(store, skill_id)?);
         if let Some(prepared) = &prepared {
             prepared.verify_library_unchanged().map_err(AppError::internal)?;
+        }
+        // sm-21g: before the library is written or a held merge keeps copies
+        // of its files, nothing it would write may replace or uncover a file
+        // that no backup holds.
+        if prepared.is_some() || content_changed {
+            use crate::core::skill_update_merge::exposure::{self, Written};
+            let held_copies = prepared
+                .as_ref()
+                .map(|p| p.conflict_paths())
+                .unwrap_or_default();
+            let (upstream_tree, written) = match &prepared {
+                Some(prepared) if prepared.is_held() => {
+                    (prepared.upstream_dir(), Written::HeldCopies(&held_copies))
+                }
+                Some(prepared) => (
+                    prepared.upstream_dir(),
+                    Written::Tree(prepared.merged_dir()),
+                ),
+                None => (skill_dir.as_path(), Written::Tree(&skill_dir)),
+            };
+            let baseline_files = crate::core::baseline::load(skill_id)
+                .ok()
+                .flatten()
+                .map(|b| b.files);
+            exposure::ensure_update_keeps_local_only(
+                library,
+                upstream_tree,
+                written,
+                baseline_files.as_deref(),
+            )
+            .map_err(|err| AppError::invalid_input(err.to_string()))?;
+        }
+        if let Some(prepared) = &prepared {
             if prepared.is_held() {
                 let held = UpdateSkillResult {
                     merge: merge_report.clone(),
@@ -3048,6 +3161,8 @@ fn apply_git_skill_update(
                 content_hash: install_result.content_hash.clone(),
             };
             decided = Some(reserve_audit_row(store, &applied, Some(lands))?);
+            let ignore_files_before =
+                crate::core::baseline::ignore_manifest_of(library).map_err(AppError::io)?;
             swap_skill_directory(&stage.contents(), Path::new(&skill.central_path))?;
             // Its row is true from here, whatever replaces the folder later.
             if let Some(decided) = &decided {
@@ -3073,7 +3188,7 @@ fn apply_git_skill_update(
                     "up_to_date",
                 )
                 .map_err(AppError::db)?;
-            resync_copy_targets(store, &skill.id)?;
+            resync_copy_targets_after_update(store, &skill.id, library, &ignore_files_before)?;
             // sm-2eo.7 R11: accepting a revision is no choice of source.
             let fetched = SkillEdit::FetchedUpdate { before: skill };
             sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
@@ -3315,7 +3430,13 @@ pub fn set_git_source_internal(
 
         let new_hash =
             crate::core::content_hash::hash_directory(&skill_dir).map_err(AppError::io)?;
-        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str());
+        // sm-21g: other ignore rules are other content, which only --force replaces.
+        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str())
+            || !crate::core::baseline::same_ignore_files(
+                Path::new(&skill.central_path),
+                &skill_dir,
+            )
+            .map_err(AppError::io)?;
 
         // Report before refusing: inspecting a skill whose content differs is
         // exactly what --dry-run is for, so it must not need --force to run.
@@ -3366,6 +3487,7 @@ pub fn set_git_source_internal(
             let install_result =
                 installer::install_skill_dir_to_destination(&skill_dir, &skill.name, &staged_path)
                     .map_err(AppError::io)?;
+            ensure_replacement_keeps_local_only("Re-point", &skill, &staged_path, false)?;
             swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
             install_result.description
         } else {
@@ -3662,6 +3784,7 @@ fn attempt_reimport(
         let install_result =
             installer::install_from_local_to_destination(&path, Some(&skill.name), &staged_path)
                 .map_err(AppError::io)?;
+        ensure_replacement_keeps_local_only("Re-import", &skill, &staged_path, true)?;
 
         // Same replacement, same guard. Re-importing is explicit about the
         // *source*, not about discarding whatever has accumulated in the
@@ -4511,8 +4634,40 @@ pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), App
     resync_stale_copies(store, skill_id).map(|_| ())
 }
 
+/// [`resync_copy_targets`] after an update that replaced the library copy,
+/// whose `.gitignore` files were `ignore_files_before` (sm-21g). The content
+/// hash leaves them out, so a copy that is current by the hash still gets
+/// the library's new ones when it holds exactly the old ones. A copy whose
+/// `.gitignore` files differ from those was edited where it is deployed, and
+/// keeps them.
+fn resync_copy_targets_after_update(
+    store: &SkillStore,
+    skill_id: &str,
+    library: &Path,
+    ignore_files_before: &[crate::core::baseline::BaselineFile],
+) -> Result<(), AppError> {
+    use crate::core::baseline::ignore_manifest_of;
+    if ignore_manifest_of(library).map_err(AppError::io)? == ignore_files_before {
+        return resync_copy_targets(store, skill_id);
+    }
+    resync_copies_where(store, skill_id, |target| {
+        ignore_manifest_of(target).is_ok_and(|rules| rules == ignore_files_before)
+    })
+    .map(|_| ())
+}
+
 /// [`resync_copy_targets`], returning how many deployed copies it rewrote.
 fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppError> {
+    resync_copies_where(store, skill_id, |_| false)
+}
+
+/// Rewrite the deployed copies of `skill_id` that are not current, and those
+/// `outdated_rules` names although they are current by the content hash.
+fn resync_copies_where(
+    store: &SkillStore,
+    skill_id: &str,
+    outdated_rules: impl Fn(&Path) -> bool,
+) -> Result<usize, AppError> {
     let skill = store
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
@@ -4534,7 +4689,8 @@ fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppE
             Path::new(&target.target_path),
             sync_engine::SyncMode::Copy,
             skill.content_hash.as_deref(),
-        ) {
+        ) && !outdated_rules(Path::new(&target.target_path))
+        {
             continue;
         }
 
@@ -5143,6 +5299,39 @@ mod tests {
             reimport_local_skill_internal(&repo.store, "skill-1", Some(&approved)).unwrap();
         assert!(third.pending_removals.is_empty());
         assert!(!central.join("mine.txt").exists(), "the approved removal applies");
+    }
+
+    /// sm-21g: a re-import from a source without the rules the library
+    /// copy's `.gitignore` gained stops before writing anything, naming the
+    /// file and nothing of what its rules keep out of the backup.
+    #[test]
+    fn a_reimport_that_would_drop_added_ignore_rules_stops() {
+        let repo = test_repo();
+        let source = repo._tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "---\nname: gen\n---\n").unwrap();
+        fs::write(source.join(".gitignore"), "dist/\n").unwrap();
+
+        let central = write_skill_dir("gen");
+        fs::write(central.join(".gitignore"), "dist/\nprivate.md\n").unwrap();
+        fs::write(central.join("private.md"), "TOP_SECRET_PRIVATE_SENTINEL").unwrap();
+        let mut record = sample_skill("skill-1", "gen", &central);
+        record.source_ref = Some(source.to_string_lossy().to_string());
+        repo.store.insert_skill(&record).unwrap();
+
+        let err = reimport_local_skill_internal(&repo.store, "skill-1", None).unwrap_err();
+        assert!(
+            err.message.starts_with("Re-import stopped"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains(".gitignore"), "{}", err.message);
+        assert!(!err.message.contains("TOP_SECRET"), "{}", err.message);
+        assert_eq!(
+            fs::read_to_string(central.join(".gitignore")).unwrap(),
+            "dist/\nprivate.md\n"
+        );
+        assert!(central.join("private.md").is_file());
     }
 
     fn write_skill_at(root: &Path, rel: &str) -> PathBuf {

@@ -26,8 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use super::{
-    base_store_has_tree, base_store_path, fetch_revision, is_git_source, load, manifest_of,
-    with_staged, Baseline, BaselineFile, FetchError,
+    base_store_has_tree, base_store_path, fetch_revision, ignore_files_of, ignore_manifest_of,
+    is_git_source, load, load_record, manifest_of, with_staged, Baseline, BaselineFile,
+    BaselineRecord, FetchError, IgnoreFile,
 };
 use crate::commands::skills::{build_source_diff_entries, SkillSourceDiffEntryDto};
 use crate::core::content_hash;
@@ -185,14 +186,14 @@ fn local_changes_with(skill: &SkillRecord, pending: &HashSet<String>) -> Result<
     if !is_git_source(&skill.source_type) {
         return Ok(LocalChanges::new(&skill.id, LocalState::Untracked, None));
     }
-    let baseline = match load(&skill.id) {
-        Ok(baseline) => baseline,
+    let record = match load_record(&skill.id) {
+        Ok(record) => record,
         Err(err) => {
             log::warn!("unreadable baseline for {}: {err:#}", skill.id);
             None
         }
     };
-    let revision = baseline.as_ref().map(|b| b.revision.clone());
+    let revision = record.as_ref().map(|r| r.baseline.revision.clone());
     if pending.contains(&skill.id) {
         return Ok(LocalChanges::new(
             &skill.id,
@@ -200,14 +201,42 @@ fn local_changes_with(skill: &SkillRecord, pending: &HashSet<String>) -> Result<
             revision,
         ));
     }
-    match baseline {
+    match record {
         None => Ok(LocalChanges::new(
             &skill.id,
             LocalState::BaselineUnknown,
             None,
         )),
-        Some(baseline) => compare(skill, &baseline),
+        Some(record) => {
+            let changes = compare(skill, &record.baseline)?;
+            with_ignore_file_changes(changes, skill, &record)
+        }
     }
+}
+
+/// Add the skill's `.gitignore` edits to `changes` (sm-21g). They are left
+/// out of the content hash, so they are compared here on every call rather
+/// than cached with it. A baseline that did not record them reports none:
+/// it cannot tell an edit from upstream's own file.
+fn with_ignore_file_changes(
+    mut changes: LocalChanges,
+    skill: &SkillRecord,
+    record: &BaselineRecord,
+) -> Result<LocalChanges> {
+    let Some(recorded) = record.ignore_manifest() else {
+        return Ok(changes);
+    };
+    let edits = file_changes(
+        &recorded,
+        &ignore_manifest_of(Path::new(&skill.central_path))?,
+    );
+    if edits.is_empty() {
+        return Ok(changes);
+    }
+    changes.files.extend(edits);
+    changes.files.sort_by(|a, b| a.path.cmp(&b.path));
+    changes.state = LocalState::Changed;
+    Ok(changes)
 }
 
 struct CacheEntry {
@@ -543,6 +572,19 @@ pub(crate) fn with_baseline_content<T>(
     }
     let value = with_fetched_base(skill, baseline, proxy_url, validate_url, &f)?;
     Ok((BaseSource::Fetch, value))
+}
+
+/// The `.gitignore` files upstream shipped at the baseline's revision,
+/// fetched by SHA (sm-21g): the merge base for a baseline from before they
+/// were recorded. The local base store holds content files only, so it
+/// cannot answer this. Fetching is a network round trip: run it off the
+/// repo lock.
+pub(crate) fn fetched_ignore_files(
+    skill: &SkillRecord,
+    baseline: &Baseline,
+    proxy_url: Option<&str>,
+) -> Result<Vec<IgnoreFile>> {
+    with_fetched_base(skill, baseline, proxy_url, true, ignore_files_of)
 }
 
 #[cfg(test)]

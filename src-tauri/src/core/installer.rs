@@ -172,6 +172,7 @@ pub fn install_skill_dir_to_destination(
     }
 
     sync_engine::ensure_dst_not_inside_src(source, destination)?;
+    ensure_reinstall_keeps_local_only(source, destination)?;
 
     // Copy and hash a staged folder beside `destination`, then move it into
     // place: a failed copy no longer leaves a partial skill, and an existing
@@ -189,6 +190,28 @@ pub fn install_skill_dir_to_destination(
         content_hash: hash,
         created_folder,
     })
+}
+
+/// Stop a reinstall over a folder whose `.gitignore` files keep files out of
+/// the library backup when the new copy would drop those rules or replace or
+/// remove such a file (sm-21g): nothing else holds them. A folder without a
+/// `.gitignore` of its own is replaced as before.
+fn ensure_reinstall_keeps_local_only(source: &Path, destination: &Path) -> Result<()> {
+    use super::skill_update_merge::exposure::{self, CheckFiles};
+    let is_real_dir = destination
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_dir());
+    if !is_real_dir || super::baseline::ignore_file_paths(destination)?.is_empty() {
+        return Ok(());
+    }
+    exposure::ensure_replacement_keeps_local_only(
+        "Reinstall",
+        destination,
+        source,
+        None,
+        None,
+        CheckFiles::ReplacedOrDeleted,
+    )
 }
 
 /// Whether `path` names an archive an install from a local source extracts:

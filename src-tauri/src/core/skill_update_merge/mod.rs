@@ -33,6 +33,8 @@
 
 mod build;
 pub mod cleanup;
+pub mod exposure;
+mod ignore_files;
 pub mod pending;
 mod plan;
 
@@ -154,14 +156,24 @@ pub(crate) fn raw_sha256(content: &[u8]) -> String {
     hex::encode(Sha256::digest(content))
 }
 
-/// Raw SHA-256 of every content file under `dir`.
+/// Raw SHA-256 of every content file under `dir`, and of every `.gitignore`
+/// file (sm-21g), which the content scope leaves out.
 fn raw_manifest(dir: &Path) -> Result<BTreeMap<String, String>> {
-    content_hash::list_content_files_strict(dir)?
-        .iter()
-        .map(|entry| {
-            let bytes = std::fs::read(&entry.path)
-                .with_context(|| format!("failed to read {}", entry.path.display()))?;
-            Ok((entry.relative_path.clone(), raw_sha256(&bytes)))
+    let content = content_hash::list_content_files_strict(dir)?
+        .into_iter()
+        .map(|entry| (entry.relative_path, entry.path));
+    let ignore_files = baseline::ignore_file_paths(dir)?
+        .into_iter()
+        .map(|relative| {
+            let path = dir.join(&relative);
+            (relative, path)
+        });
+    content
+        .chain(ignore_files)
+        .map(|(relative, path)| {
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            Ok((relative, raw_sha256(&bytes)))
         })
         .collect()
 }
@@ -175,6 +187,8 @@ pub struct Prepared {
     library: PathBuf,
     library_snapshot: BTreeMap<String, String>,
     base: BaseContent,
+    /// The `.gitignore` texts the baseline recorded, the base of a held one.
+    ignore_base: HashMap<String, Vec<u8>>,
     changes_library: bool,
     /// Every conflict, resolved or not: the record keeps all their choices.
     all_conflicts: Vec<MergeConflict>,
@@ -191,6 +205,19 @@ impl Prepared {
     /// The merged tree: the source the update stages in place of upstream's.
     pub fn merged_dir(&self) -> &Path {
         &self.merged
+    }
+
+    /// Upstream's tree as staged for the merge.
+    pub fn upstream_dir(&self) -> &Path {
+        &self.upstream
+    }
+
+    /// The conflicted files a hold keeps copies of, resolved or not.
+    pub fn conflict_paths(&self) -> Vec<String> {
+        self.all_conflicts
+            .iter()
+            .map(|conflict| conflict.path.clone())
+            .collect()
     }
 
     /// Whether applying would change any content file of the library.
@@ -230,11 +257,16 @@ impl Prepared {
             &self.report.merged,
             &self.all_conflicts,
             |conflict| {
+                let content_base = match &self.base {
+                    BaseContent::Files(files) => files.get(&conflict.path).cloned(),
+                    _ => None,
+                };
                 Ok(pending::Versions {
-                    base: match &self.base {
-                        BaseContent::Files(files) => files.get(&conflict.path).cloned(),
-                        _ => None,
-                    },
+                    base: self
+                        .ignore_base
+                        .get(&conflict.path)
+                        .cloned()
+                        .or(content_base),
                     mine: read(&self.library, &conflict.path),
                     theirs: read(&self.upstream, &conflict.path),
                 })
@@ -247,8 +279,11 @@ impl Prepared {
 /// upstream skill directory `checkout_skill_dir` at `target_revision`.
 ///
 /// `None` when there is nothing to merge: no local changes, or a baseline
-/// that is unknown or suspect (Rule A), which is never merged. Errors when
-/// a tree cannot be read or written; nothing in the library is touched.
+/// that is unknown or suspect (Rule A), which is never merged. A baseline
+/// that did not record the `.gitignore` files merges when one differs from
+/// upstream's, against upstream's files fetched at its revision (sm-21g).
+/// Errors when a tree cannot be read or written; nothing in the library is
+/// touched.
 pub fn prepare(
     store: &SkillStore,
     skill: &SkillRecord,
@@ -257,21 +292,43 @@ pub fn prepare(
     proxy_url: Option<&str>,
 ) -> Result<Option<Prepared>> {
     let changes = baseline::local_changes(store, skill)?;
-    if changes.state != LocalState::Changed {
-        return Ok(None);
-    }
-    let Some(baseline) = baseline::load(&skill.id)? else {
+    let Some(record) = baseline::load_record(&skill.id)? else {
         return Ok(None);
     };
+    let library = PathBuf::from(&skill.central_path);
+    let unrecorded_differ = ignore_files::unrecorded_differ(
+        record.gitignores.as_deref(),
+        &library,
+        checkout_skill_dir,
+    )?;
+    let needs_merge = match changes.state {
+        LocalState::Changed => true,
+        LocalState::Clean => unrecorded_differ,
+        _ => false,
+    };
+    if !needs_merge {
+        return Ok(None);
+    }
+    let baseline = &record.baseline;
+    // A baseline from before sm-21g: upstream's files at its revision are the
+    // base. Without them, `ignore_files` falls back to comparing rules.
+    let fetched_ignores = if unrecorded_differ {
+        baseline::fetched_ignore_files(skill, baseline, proxy_url)
+            .map_err(|err| log::warn!("no .gitignore base for {}: {err:#}", skill.id))
+            .ok()
+    } else {
+        None
+    };
+    let recorded_ignores = record.gitignores.as_deref().or(fetched_ignores.as_deref());
 
     let root = std::env::temp_dir().join(format!("skills-manager-merge-{}", uuid::Uuid::new_v4()));
-    let library = PathBuf::from(&skill.central_path);
     let mut prepared = Prepared {
         upstream: root.join("upstream"),
         merged: root.join("merged"),
         root,
         library_snapshot: BTreeMap::new(),
         base: BaseContent::none_needed(),
+        ignore_base: ignore_files::recorded_texts(recorded_ignores),
         changes_library: false,
         all_conflicts: Vec::new(),
         report: MergeReport {
@@ -292,7 +349,7 @@ pub fn prepare(
     let plan = plan::plan(&baseline.files, &prepared.library, &prepared.upstream)?;
     let needed = plan.paths_with(FileAction::Merge);
     if !needed.is_empty() {
-        let (base, source, message) = base_content(skill, &baseline, &needed, proxy_url);
+        let (base, source, message) = base_content(skill, baseline, &needed, proxy_url);
         prepared.base = base;
         prepared.report.base_source = source;
         prepared.report.base_message = message;
@@ -304,8 +361,18 @@ pub fn prepare(
         &prepared.upstream,
         &prepared.merged,
     )?;
+    let ignores = ignore_files::merge(
+        recorded_ignores,
+        &prepared.library,
+        &prepared.upstream,
+        &prepared.merged,
+    )?;
     prepared.report.merged = result.merged;
+    prepared.report.merged.extend(ignores.merged);
     prepared.report.kept_local = plan.paths_with(FileAction::KeepLocal);
+    prepared.report.kept_local.extend(ignores.kept_local);
+    let mut conflicts = result.conflicts;
+    conflicts.extend(ignores.conflicts);
 
     let record = pending::load(&skill.id).unwrap_or_else(|err| {
         log::warn!(
@@ -314,8 +381,8 @@ pub fn prepare(
         );
         None
     });
-    prepared.all_conflicts = result.conflicts.clone();
-    for conflict in result.conflicts {
+    prepared.all_conflicts = conflicts.clone();
+    for conflict in conflicts {
         let choice = record
             .as_ref()
             .and_then(|r| r.resolution_for(&baseline.revision, &conflict));
