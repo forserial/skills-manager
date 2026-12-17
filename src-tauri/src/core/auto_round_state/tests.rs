@@ -117,12 +117,13 @@ fn installed_from(store: &SkillStore, id: &str, url: &str) {
 }
 
 /// A repository on a local port nothing listens on, so the connection is
-/// refused.
+/// refused. Port 1 is outside the ephemeral range: no other test's server can
+/// take it, as one could a port bound and released (sm-7rw). Each call names
+/// another repository.
 fn closed_port_url() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    format!("http://127.0.0.1:{port}/owner/skills.git")
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    format!("http://127.0.0.1:1/unreachable-{call}/skills.git")
 }
 
 /// A local HTTP host for one repository. It answers every request with

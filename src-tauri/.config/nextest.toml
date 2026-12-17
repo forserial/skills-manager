@@ -8,9 +8,9 @@
 # overrides, the keyring mock, environment variables) is never shared between
 # two tests. The audit behind this file (Beads sm-2y3) found no test that needs
 # a test group once every test process uses the keyring mock. The one
-# machine-wide resource tests share is the pool of local TCP ports: the
-# `closed_port_url` fixtures release the port they name, and another test can
-# take it (sm-7rw).
+# machine-wide resource tests share is the pool of local TCP ports: a test's
+# server binds port 0, and a repository meant to be unreachable names port 1,
+# which is outside the ephemeral range, so no server takes it (sm-7rw).
 
 # Warns, without failing, when an older nextest reads this file.
 nextest-version = { recommended = "0.9.154" }
