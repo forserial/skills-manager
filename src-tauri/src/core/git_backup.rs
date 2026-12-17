@@ -2276,7 +2276,12 @@ fn rewrite_gitignore_section(skills_dir: &Path, section_lines: &[String]) -> Res
         kept.extend(section_lines.iter().cloned());
         kept.push(OVERSIZED_SECTION_END.to_string());
     }
-    std::fs::write(&gitignore, format!("{}\n", kept.join("\n").trim_end_matches('\n')))?;
+    let updated = format!("{}\n", kept.join("\n").trim_end_matches('\n'));
+    // Each auto-backup round runs this, and the file watcher takes any write
+    // for a change that re-arms the next round (sm-vy4).
+    if updated != existing {
+        std::fs::write(&gitignore, updated)?;
+    }
     Ok(())
 }
 
@@ -3097,6 +3102,28 @@ mod tests {
         let after = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
         assert!(!after.contains("/huge/"), "shrunk skill re-enters backup: {after}");
         assert!(!after.contains("oversized"), "empty section is removed: {after}");
+    }
+
+    /// sm-vy4: an exclusion already there leaves `.gitignore` untouched, so
+    /// the round that checks it does not re-arm the next one.
+    #[test]
+    fn an_unchanged_oversized_section_leaves_gitignore_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        init_repo_unlocked(dir, "Device A").unwrap();
+        std::fs::create_dir_all(dir.join("huge")).unwrap();
+        std::fs::write(dir.join("huge/SKILL.md"), vec![b'x'; 64]).unwrap();
+        apply_oversized_exclusions(dir, 32).unwrap();
+        let gitignore = dir.join(".gitignore");
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let file = std::fs::File::options().write(true).open(&gitignore).unwrap();
+        file.set_modified(long_ago).unwrap();
+        drop(file);
+
+        apply_oversized_exclusions(dir, 32).unwrap();
+
+        let modified = std::fs::metadata(&gitignore).unwrap().modified().unwrap();
+        assert_eq!(modified, long_ago);
     }
 
     #[test]
