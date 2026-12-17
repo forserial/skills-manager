@@ -73,6 +73,8 @@ pub fn pull_and_reindex(
 pub fn restore_and_reindex(store: &SkillStore, skills_dir: &Path, tag: &str) -> Result<String> {
     let _lock = RepoLock::acquire_foreground("git restore snapshot")?;
     ensure_old_library_in()?;
+    // The safety-point and restore commits are made by this device (24f74cd).
+    crate::commands::git_backup::apply_device_identity(store, skills_dir);
     let safety_tag = git_backup::restore_snapshot_version_unlocked(skills_dir, tag)?;
     reconcile(store)?;
     Ok(safety_tag)
@@ -80,6 +82,7 @@ pub fn restore_and_reindex(store: &SkillStore, skills_dir: &Path, tag: &str) -> 
 
 /// CLI `git clone`: as the app's `git_backup_clone`. `strict` refuses a
 /// populated target that is not a repository (`git_backup::clone_into_strict`).
+/// Its credential handling is the caller's (`commands::git_backup::clone_backup`).
 pub fn clone_and_reindex(store: &SkillStore, skills_dir: &Path, url: &str, strict: bool) -> Result<()> {
     let _lock = RepoLock::acquire_foreground("git clone")?;
     ensure_old_library_in()?;
@@ -87,6 +90,8 @@ pub fn clone_and_reindex(store: &SkillStore, skills_dir: &Path, url: &str, stric
         git_backup::ensure_clean_clone_target(skills_dir)?;
     }
     git_backup::clone_into_unlocked(skills_dir, url, &[])?;
+    // Later commits in the clone are made by this device (24f74cd).
+    crate::commands::git_backup::apply_device_identity(store, skills_dir);
     reconcile(store)
 }
 
@@ -343,15 +348,36 @@ fn case_folded(skills_root: &Path, rel: &str) -> Option<PathBuf> {
 
 /// The row for a skill whose folder is a dangling link: the previous row with
 /// what the record file says, or, with no previous row, what can be known
-/// without reading the folder.
+/// without reading the folder. The name the record keeps is the skill's
+/// either way (9d54a1c). A record without one keeps the previous row's name
+/// only while that row names this same folder (sm-1pg.3 A3); a moved skill
+/// is named by its link.
 pub(crate) fn unreachable_record(
     meta: &SkillMetaFile,
     link: &Path,
     previous: Option<&SkillRecord>,
     now: i64,
 ) -> SkillRecord {
+    let link_name = || {
+        link.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "unknown-skill".to_string())
+    };
+    let name = meta
+        .installed_name()
+        .map(str::to_string)
+        .or_else(|| {
+            previous
+                .filter(|prev| {
+                    sync_metadata::is_same_skill_folder(Path::new(&prev.central_path), link)
+                })
+                .map(|prev| prev.name.clone())
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or_else(link_name);
     let from_meta = |base: SkillRecord| {
         let record = SkillRecord {
+            name,
             source_type: meta.source.source_type.clone(),
             source_subpath: meta.source.subpath.clone(),
             source_branch: meta.source.branch.clone(),
@@ -365,10 +391,7 @@ pub(crate) fn unreachable_record(
         Some(prev) => from_meta(prev.clone()),
         None => from_meta(SkillRecord {
             id: meta.skill_id.clone(),
-            name: link
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "unknown-skill".to_string()),
+            name: String::new(),
             description: None,
             source_type: String::new(),
             source_ref: None,

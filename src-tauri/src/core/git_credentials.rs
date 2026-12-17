@@ -100,12 +100,16 @@ pub fn https_host(url: &str) -> Option<String> {
 ///
 /// Every way a remote URL is set up (the desktop app, the CLI's `git
 /// set-remote` and `git clone`) passes through here, so no `.git/config`
-/// receives a secret (sm-2eo.6). A URL whose secret cannot be taken out is
-/// refused instead of being saved as it is: a fragment, a query parameter
-/// that names a credential, a password in a URL other than http(s), or an
-/// http(s) credential the keychain cannot take (e.g. Linux without a secret
-/// service). An SSH user name and a query that only routes the request stay:
-/// the transport needs them, and they are left out wherever the URL is shown.
+/// receives a secret (sm-2eo.6). The CLI's commands come through
+/// `commands::git_backup::with_url_credentials`, which also puts the host's
+/// previous credential back when the command fails (24f74cd). A URL whose
+/// secret cannot be taken out is refused instead of being saved as it is: a
+/// fragment, a query parameter that names a credential, a password in a URL
+/// other than http(s), a `file://` URI with a user name, a query or a
+/// fragment, or an http(s) credential the keychain cannot take (e.g. Linux
+/// without a secret service). An SSH user name and a query that
+/// only routes the request stay: the transport needs them, and they are left
+/// out wherever the URL is shown.
 pub fn move_url_credentials_to_keychain(url: &str) -> Result<String> {
     move_url_credentials_with(url, store_credential)
 }
@@ -116,7 +120,11 @@ pub(crate) fn move_url_credentials_with(
 ) -> Result<String> {
     let url = url.trim();
     let lower = url.to_ascii_lowercase();
-    if lower.contains("://") && !lower.starts_with("file://") {
+    if lower.starts_with("file://") {
+        refuse_file_uri_extras(url)?;
+        return Ok(url.to_string());
+    }
+    if lower.contains("://") {
         if url.contains('#') {
             anyhow::bail!(
                 "Remote URLs with a fragment (#...) are not supported: it can carry a secret \
@@ -159,6 +167,35 @@ pub(crate) fn move_url_credentials_with(
         )
     })?;
     Ok(sanitized)
+}
+
+/// Refuses a `file://` URI with a user name, a query or a fragment. Git reads
+/// the folder it names directly and has no use for any of them, so each can
+/// only be a secret that `.git/config` and the settings would keep in plain
+/// text (sm-1pg.3 A4). `file:///C:/...`, `file:///tmp/...`,
+/// `file://localhost/...` and `file://server/share/...` stay as they are.
+fn refuse_file_uri_extras(url: &str) -> Result<()> {
+    let rest = &url["file://".len()..];
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        anyhow::bail!(
+            "This file:// remote URL names a user or a password, which would be saved in plain \
+             text. Remove the part before '@'."
+        );
+    }
+    if url.contains('?') {
+        anyhow::bail!(
+            "file:// remote URLs with a query (?...) are not supported: it can carry a secret \
+             that would be saved in plain text. Remove that part."
+        );
+    }
+    if url.contains('#') {
+        anyhow::bail!(
+            "file:// remote URLs with a fragment (#...) are not supported: it can carry a \
+             secret that would be saved in plain text. Remove that part."
+        );
+    }
+    Ok(())
 }
 
 /// Whether one `name=value` part of a URL query looks like it carries a
@@ -227,6 +264,33 @@ pub fn delete_credential(host: &str) -> Result<()> {
             Ok(())
         }
         Err(e) => Err(e).with_context(|| format!("Failed to delete git credential for {host}")),
+    }
+}
+
+/// The keychain calls that moving a URL's credential makes and undoes. A
+/// trait so a test can see what was stored and put back: keyring's mock
+/// keeps nothing between entries.
+pub(crate) trait Keychain {
+    fn load(&self, host: &str) -> Result<Option<RemoteCredential>>;
+    fn store(&self, host: &str, cred: &RemoteCredential) -> Result<()>;
+    fn delete(&self, host: &str) -> Result<()>;
+}
+
+/// The OS keychain, through [`load_credential`], [`store_credential`] and
+/// [`delete_credential`].
+pub(crate) struct SystemKeychain;
+
+impl Keychain for SystemKeychain {
+    fn load(&self, host: &str) -> Result<Option<RemoteCredential>> {
+        load_credential(host)
+    }
+
+    fn store(&self, host: &str, cred: &RemoteCredential) -> Result<()> {
+        store_credential(host, cred)
+    }
+
+    fn delete(&self, host: &str) -> Result<()> {
+        delete_credential(host)
     }
 }
 

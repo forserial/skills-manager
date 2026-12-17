@@ -4374,8 +4374,9 @@ fn resolve_install_target(
 
 /// The library directory a record names, for an operation about to replace
 /// or delete it. A record that points outside the library (possible before
-/// skill ids were checked, #422) is refused, never followed.
-pub(crate) fn library_dir(central_path: &str) -> Result<PathBuf, AppError> {
+/// skill ids were checked, #422) is refused, never followed. The CLI's
+/// `skills remove --dry-run` refuses it the same way (sm-1pg.3 A7).
+pub fn library_dir(central_path: &str) -> Result<PathBuf, AppError> {
     let path = PathBuf::from(central_path);
     if central_repo::is_strictly_inside(&path, &central_repo::skills_dir()) {
         Ok(path)

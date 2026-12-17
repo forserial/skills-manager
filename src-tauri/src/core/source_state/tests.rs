@@ -927,6 +927,7 @@ fn another_device_takes_a_kept_local_skill_as_local() {
     let meta = sync_metadata::SkillMetaFile {
         schema_version: 1,
         skill_id: "a".to_string(),
+        name: None,
         path: "a".to_string(),
         path_key: "a".to_string(),
         enabled: true,

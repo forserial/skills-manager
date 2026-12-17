@@ -196,6 +196,117 @@ fn git_clone_probe() {
     assert!(app_store().get_skill_by_id("from-a").unwrap().is_some());
 }
 
+// ── a failed reindex after git restore or git clone (sm-1pg.3) ──
+//
+// The CLI's clone and restore take the app's steps (24f74cd) but stay inside
+// the reindex guard: a reindex that fails leaves its marker beside the
+// database, and while it is there a metadata write deletes no record.
+
+/// The marker `reindex_guard` leaves beside the database.
+fn reindex_failed_marker() -> PathBuf {
+    central_repo::base_dir().join(".skills-manager.reindex-failed")
+}
+
+fn scenario_file(id: &str) -> PathBuf {
+    central_repo::skills_dir()
+        .join(".skills-manager")
+        .join("scenarios")
+        .join(format!("{id}.json"))
+}
+
+/// Two presets named "Review" in the metadata, as two devices that each made
+/// one leave them. `scenarios.name` is UNIQUE, so a reindex fails on them.
+fn write_clashing_presets(store: &SkillStore) {
+    store
+        .insert_scenario(&app_lib::core::skill_store::ScenarioRecord {
+            id: "review-a".to_string(),
+            name: "Review".to_string(),
+            description: None,
+            icon: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+    sync_metadata::write_all_from_db(store).unwrap();
+    let first = fs::read_to_string(scenario_file("review-a")).unwrap();
+    fs::write(scenario_file("review-b"), first.replace("review-a", "review-b")).unwrap();
+}
+
+fn run_git_command(command: GitCommand, store: &SkillStore) -> anyhow::Result<()> {
+    run_git(GitArgs { command }, store, false, true)
+}
+
+#[test]
+fn a_failed_reindex_after_git_restore_keeps_the_records() {
+    run_probe("failed_restore_reindex_probe");
+}
+
+#[test]
+#[ignore = "run by a_failed_reindex_after_git_restore_keeps_the_records in a child process"]
+fn failed_restore_reindex_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root, "lib");
+    git(GitCommand::Init, &store);
+    add_skill(&store, "kept");
+    add_skill(&store, "returning");
+    write_clashing_presets(&store);
+    let skills = central_repo::skills_dir();
+    // Committed as is: `git commit` would write the metadata from the
+    // database first and drop the second preset.
+    git_backup::commit_all(&skills, "a snapshot the reindex cannot take in").unwrap();
+    let tag = git_backup::create_snapshot_tag(&skills).unwrap();
+
+    fs::remove_dir_all(skills.join("returning")).unwrap();
+    store.delete_skill("returning").unwrap();
+    store.delete_scenario("review-a").unwrap();
+    sync_metadata::write_all_from_db(&store).unwrap();
+    git_backup::commit_all(&skills, "removed").unwrap();
+    assert!(!record_file("returning").exists());
+
+    let err = run_git_command(GitCommand::Restore { tag }, &store).unwrap_err();
+    assert!(format!("{err:#}").contains("UNIQUE"), "{err:#}");
+    assert!(reindex_failed_marker().is_file(), "the failed reindex left no marker");
+    assert!(skills.join("returning").join("SKILL.md").is_file());
+
+    sync_metadata::write_all_from_db(&app_store()).unwrap();
+    assert!(
+        record_file("returning").is_file(),
+        "a metadata write deleted a restored record while the reindex had failed"
+    );
+    assert!(scenario_file("review-b").is_file());
+}
+
+#[test]
+fn a_failed_reindex_after_git_clone_keeps_the_records() {
+    run_probe("failed_clone_reindex_probe");
+}
+
+#[test]
+#[ignore = "run by a_failed_reindex_after_git_clone_keeps_the_records in a child process"]
+fn failed_clone_reindex_probe() {
+    let Some(root) = probe_root() else { return };
+    let (a, remote) = library_with_remote(&root, "a", &["from-a"]);
+    write_clashing_presets(&a);
+    let a_skills = central_repo::skills_dir();
+    git_backup::commit_all(&a_skills, "clashing presets").unwrap();
+    git_in(&a_skills, &["push", "-q", "origin", "HEAD:main"]);
+
+    let b = open_library(&root, "b");
+    let url = remote.to_string_lossy().to_string();
+    let err = run_git_command(GitCommand::Clone { url }, &b).unwrap_err();
+    assert!(format!("{err:#}").contains("UNIQUE"), "{err:#}");
+    assert!(reindex_failed_marker().is_file(), "the failed reindex left no marker");
+    assert!(record_file("from-a").is_file());
+
+    sync_metadata::write_all_from_db(&app_store()).unwrap();
+    assert!(
+        record_file("from-a").is_file(),
+        "a metadata write deleted a cloned record while the reindex had failed"
+    );
+    assert!(scenario_file("review-a").is_file() && scenario_file("review-b").is_file());
+}
+
 // ── git pull ──
 
 #[test]
@@ -239,4 +350,65 @@ fn git_pull_probe() {
 
     sync_metadata::write_all_from_db(&app_store()).unwrap();
     assert!(record_file("second").is_file());
+}
+
+// ── the name a skill was installed under (9d54a1c) ──
+
+/// `skills install --name` keeps its name through the CLI's backup: `git
+/// commit` records it, and `git clone` on another device and `git restore`
+/// of a deleted skill, where no row of it remains to ask, give it back, as
+/// does the app's next write.
+#[test]
+fn an_installed_name_survives_git_clone_and_restore() {
+    run_probe("installed_name_probe");
+}
+
+#[test]
+#[ignore = "run by an_installed_name_survives_git_clone_and_restore in a child process"]
+fn installed_name_probe() {
+    let Some(root) = probe_root() else { return };
+    let source = root.join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("SKILL.md"), "---\nname: upstream-name\n---\nbody\n").unwrap();
+    let (a, remote) = library_with_remote(&root, "a", &["plain"]);
+    run_install(
+        &a,
+        &source.to_string_lossy(),
+        Some("my-custom-name"),
+        InstallKind::Local,
+        SyncTarget::None,
+    )
+    .unwrap();
+    let installed = a.get_all_skills().unwrap();
+    let custom = installed.iter().find(|skill| skill.name == "my-custom-name").unwrap();
+    let custom_id = custom.id.clone();
+    git(GitCommand::Commit { message: "custom name".to_string() }, &a);
+    let skills = central_repo::skills_dir();
+    let tag = git_in(&skills, &["tag", "--points-at", "HEAD"]);
+    git_in(&skills, &["push", "-q", "origin", "HEAD:main"]);
+    let recorded = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(record_file(id)).unwrap()).unwrap()
+    };
+    assert_eq!(recorded(&custom_id)["name"], "my-custom-name");
+    assert!(recorded("plain").get("name").is_none());
+
+    // Device B has no row of it: the record alone names it.
+    let b = open_library(&root, "b");
+    git(GitCommand::Clone { url: remote.to_string_lossy().to_string() }, &b);
+    assert_eq!(b.get_skill_by_id(&custom_id).unwrap().unwrap().name, "my-custom-name");
+    sync_metadata::write_all_from_db(&app_store()).unwrap();
+    assert_eq!(recorded(&custom_id)["name"], "my-custom-name");
+
+    // Device A deletes it, backs that up, then restores the snapshot.
+    let _ = open_library(&root, "a");
+    fs::remove_dir_all(PathBuf::from(&custom.central_path)).unwrap();
+    a.delete_skill(&custom_id).unwrap();
+    sync_metadata::write_all_from_db(&a).unwrap();
+    git_backup::commit_all(&skills, "removed").unwrap();
+    assert!(!record_file(&custom_id).exists());
+
+    git(GitCommand::Restore { tag }, &a);
+    assert_eq!(a.get_skill_by_id(&custom_id).unwrap().unwrap().name, "my-custom-name");
+    sync_metadata::write_all_from_db(&app_store()).unwrap();
+    assert_eq!(recorded(&custom_id)["name"], "my-custom-name");
 }

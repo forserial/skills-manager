@@ -98,16 +98,41 @@ Internally, presets are still stored as scenarios for backward-compatible Git Ba
 # From skills.sh marketplace
 "$SM" skills install vercel-labs/agent-skills@react-best-practices
 
-# Any git URL (use /tree/branch/subpath form when the skill lives in a sub-directory)
-"$SM" skills install https://github.com/anthropics/skills.git
-"$SM" skills install https://github.com/foo/bar/tree/main/skills/baz
+# Any git URL. A repository whose root is the skill installs as is;
+# point at the skill's folder with the /tree/branch/subpath form otherwise
+"$SM" skills install https://github.com/foo/single-skill.git
+"$SM" skills install https://github.com/anthropics/skills/tree/main/skills/pdf
 
-# Local folder
+# Local folder (the skill itself, or a folder holding exactly one skill)
 "$SM" skills install ./my-skill
+
+# Local .zip or .skill archive holding exactly one skill
+"$SM" skills install ./my-skill.zip
 
 # Force a source type when the ref is ambiguous
 "$SM" skills install foo/bar --skillssh
 "$SM" skills install ./looks-like/owner-repo --local
+```
+
+`skills install` takes exactly one skill, from a Git repository, a local
+folder or a local `.zip`/`.skill` archive alike. It looks where the app's
+installer looks: the folder a tree URL or local path points at, otherwise the
+repository root, else its `skills/` folder; an archive from its root. When
+that place holds several skills — a repository that groups them under
+`skills/`, a folder or archive of skills — it is refused with
+`code: "MULTIPLE_SKILLS_FOUND"`, and nothing is installed.
+`details.candidates` lists each one as `{path, name}`, `path` relative to the
+repository root (or the given folder, or the archive's root). Show the user the
+names, then install the chosen ones one at a time: on GitHub,
+`<repo>/tree/<branch>/<path>`; locally, `<folder>/<path>`; from an archive,
+the chosen folder once extracted. A source with no `SKILL.md` anywhere is
+refused with `code: "SKILL_NOT_FOUND"`, `--name` or not.
+
+```json
+{"ok": false, "code": "MULTIPLE_SKILLS_FOUND",
+ "message": "the source holds 2 skills; install one at a time …",
+ "details": {"candidates": [{"path": "skills/pdf", "name": "pdf"},
+                            {"path": "skills/xlsx", "name": "xlsx"}]}}
 ```
 
 **Default is library-only** — the skill enters the DB but doesn't appear in any agent yet. Prefer an explicit follow-up deployment so scope is unambiguous:
@@ -523,6 +548,8 @@ Never edit or delete these files by hand; removing a skill removes them.
 ```
 
 Remove deletes the central-library copy, all synced targets across agents, and the DB row. It's not reversible without re-installing.
+
+`--dry-run` fails where the real run fails: a ref that matches no skill, or more than one, makes the preview exit non-zero too, naming each ref it could not resolve.
 
 ## Deploy / Undeploy
 
@@ -1072,7 +1099,7 @@ Report each skill's `outcome`, including on exit `3`. Leave pins in place unless
 - **Install succeeded but skill doesn't appear in the agent** → install defaults to library-only. Use `skills deploy <skill> --agent <key>`.
 - **Preset membership changed but agent files did not** → membership is organization only. Follow with `presets deploy` or `skills deploy` when the user also asked to make it visible.
 - **No active preset** only affects legacy `skills sync` / `presets apply`; additive deploy commands do not require one.
-- **Adopted skills can't be `update`d from git** → `npx skills add` and manual `git clone` don't leave source metadata, so adopt has to treat them as `local`. Re-point them with `skills set-source`. Do **not** reach for `adopt --git-url` here: adopt only ever creates new library entries, and it fails *late* — `--dry-run` returns `ok: true` with the skill sitting in `skipped`, and only the real run errors with `--git-url requires exactly one adoptable skill, found 0`. Do **not** remove-then-reinstall either — that drops the skill id, and with it the tags, preset membership and every per-agent deployment.
+- **Adopted skills can't be `update`d from git** → `npx skills add` and manual `git clone` don't leave source metadata, so adopt has to treat them as `local`. Re-point them with `skills set-source`. Do **not** reach for `adopt --git-url` here: adopt only ever creates new library entries, so on an already-adopted skill it refuses with `--git-url requires exactly one adoptable skill, found 0` (the `--dry-run` refuses the same way). Do **not** remove-then-reinstall either — that drops the skill id, and with it the tags, preset membership and every per-agent deployment.
 - **Deployed into a project but `skills status` does not show it** → expected. Project deployments are read with `projects show`.
 - **`projects ...` says "project not registered"** → run `projects add <path>` only if the user wants that folder managed.
 - Use `--dry-run` before bulk remove, tag delete, preset delete, deploy, or undeploy operations, including the `projects` ones. Use `check` before `update`.
