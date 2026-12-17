@@ -2843,12 +2843,7 @@ impl std::error::Error for SkillSelectionError {}
 /// container of skills into the library as one broken skill. `root` bounds the
 /// search and is what reported paths are relative to.
 fn single_skill_dir(root: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
-    let mut found: Vec<PathBuf> = cmd::collect_git_skill_dirs(dir)
-        .into_iter()
-        // The scan follows directory links; one that leaves the source is not
-        // part of it.
-        .filter(|candidate| path_guard::is_path_safe(root, candidate))
-        .collect();
+    let mut found = source_skill_dirs(root, dir);
     if found.len() == 1 {
         return Ok(found.remove(0));
     }
@@ -2886,6 +2881,56 @@ fn single_skill_dir(root: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
         candidates,
     }
     .into())
+}
+
+/// Folders a source's skills are never looked for in, as the library's
+/// scanner skips them.
+const SKIPPED_SOURCE_DIRS: &[&str] = &[".hub", ".git", "node_modules"];
+
+/// The skill folders at `dir`, in path order: `dir` itself when it holds a
+/// SKILL.md, otherwise each folder below it that does (skills do not nest).
+/// A folder outside `root`, or a link to one, is neither entered nor
+/// returned (sm-1pg.3 A9).
+fn source_skill_dirs(root: &Path, dir: &Path) -> Vec<PathBuf> {
+    if !path_guard::is_path_safe(root, dir) {
+        return Vec::new();
+    }
+    if skill_metadata::is_valid_skill_dir(dir) {
+        return vec![dir.to_path_buf()];
+    }
+    let mut found = Vec::new();
+    collect_source_skill_dirs(root, dir, &mut std::collections::HashSet::new(), &mut found);
+    found.sort();
+    found
+}
+
+/// Walks `dir` for [`source_skill_dirs`]. Each folder is entered once, by
+/// where it is on disk (`visited`), so a link cycle ends.
+fn collect_source_skill_dirs(
+    root: &Path,
+    dir: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) {
+    let on_disk = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(on_disk) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_skipped = SKIPPED_SOURCE_DIRS.iter().any(|skipped| entry.file_name() == *skipped);
+        if !path.is_dir() || is_skipped || !path_guard::is_path_safe(root, &path) {
+            continue;
+        }
+        if skill_metadata::is_valid_skill_dir(&path) {
+            found.push(path);
+        } else {
+            collect_source_skill_dirs(root, &path, visited, found);
+        }
+    }
 }
 
 fn install_local_action(

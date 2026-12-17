@@ -127,9 +127,25 @@ fn a_source_with_one_skill_resolves_to_it() {
     );
 }
 
+/// Makes `link` a link to the folder `target`: a symbolic link, or a
+/// junction where Windows refuses one. False when the system refuses both.
+fn link_folder(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(target, link).is_ok()
+        || Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|out| out.status.success());
+    made
+}
+
 /// The scan follows directory links, so a link to a skill elsewhere on
-/// disk must not count as one of the source's skills.
-#[cfg(unix)]
+/// disk (a symbolic link, or a junction on Windows) must not count as one
+/// of the source's skills.
 #[test]
 fn a_linked_skill_outside_the_source_is_not_a_candidate() {
     let outside = tempdir().unwrap();
@@ -137,13 +153,44 @@ fn a_linked_skill_outside_the_source_is_not_a_candidate() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     write_skill(&root.join("skills/inside"), "inside");
-    std::os::unix::fs::symlink(outside.path().join("elsewhere"), root.join("skills/linked"))
-        .unwrap();
+    if !link_folder(&outside.path().join("elsewhere"), &root.join("skills/linked")) {
+        eprintln!("skipped: cannot create a directory link here");
+        return;
+    }
 
     assert_eq!(
         single_skill_dir(root, &root.join("skills")).unwrap(),
         root.join("skills/inside")
     );
+}
+
+/// Nor is a linked folder outside the source walked: its folders, the
+/// skills deep inside it included, are neither entered nor returned
+/// (sm-1pg.3 A9).
+#[test]
+fn the_walk_never_enters_a_folder_linked_from_outside_the_source() {
+    let outside = tempdir().unwrap();
+    write_skill(&outside.path().join("deep/nested/external"), "external");
+    fs::create_dir_all(outside.path().join("deep/other/more")).unwrap();
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    write_skill(&root.join("skills/inside"), "inside");
+    if !link_folder(outside.path(), &root.join("skills/linked")) {
+        eprintln!("skipped: cannot create a directory link here");
+        return;
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    collect_source_skill_dirs(root, root, &mut visited, &mut found);
+
+    let outside_on_disk = fs::canonicalize(outside.path()).unwrap();
+    let entered_outside: Vec<_> =
+        visited.iter().filter(|dir| dir.starts_with(&outside_on_disk)).collect();
+    assert!(entered_outside.is_empty(), "the walk entered {entered_outside:?}");
+    assert!(visited.len() >= 2, "the walk did not run: {visited:?}");
+    assert_eq!(found, vec![root.join("skills/inside")]);
+    assert_eq!(single_skill_dir(root, root).unwrap(), root.join("skills/inside"));
 }
 
 #[test]
