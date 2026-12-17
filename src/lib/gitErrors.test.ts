@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import { describe, expect, it } from "vitest";
-import { mapGitErrorMessage } from "./gitErrors";
+import { gitErrorToast, mapGitErrorMessage } from "./gitErrors";
 
 const t = ((key: string) => key) as unknown as TFunction;
 
@@ -25,9 +25,63 @@ describe("an operation that stopped for local-only files", () => {
     expect(mapGitErrorMessage({ kind: "git", message: "CONFLICT in a file" }, t)).toBe(
       "settings.gitErrorConflict",
     );
-    expect(mapGitErrorMessage({ kind: "git", message: "sync blocked: a.md" }, t)).toBe(
-      "settings.gitErrorGeneric (sync blocked: a.md)",
+  });
+});
+
+// The backend's own words: src-tauri/src/core/merge/apply.rs.
+const blockedByFiles = (paths: string[]) =>
+  `sync blocked: untracked or ignored files are in the way of incoming skills: ${paths.join(", ")} — move or delete them and sync again`;
+const blockedByMarkers = (paths: string[]) =>
+  `sync blocked: conflict markers found in local (written by an old version): ${paths.join(", ")}`;
+
+/** Paths holding the phrases that mark a conflict, a missing upstream and a
+ *  network failure. */
+const pathsWithTriggerWords = ["CONFLICT-notes/SKILL.md", "no upstream/README.md", "Failed to connect/.env"];
+
+describe("a sync that stopped on paths in its way", () => {
+  it("shows every blocked path, whatever words a path contains", () => {
+    for (const message of [blockedByFiles(pathsWithTriggerWords), blockedByMarkers(pathsWithTriggerWords)]) {
+      expect(mapGitErrorMessage({ kind: "git", message }, t)).toBe(message);
+    }
+  });
+
+  it("shows them as well when the backend took a path for a network error", () => {
+    const message = blockedByFiles(pathsWithTriggerWords);
+    expect(mapGitErrorMessage({ kind: "network", message }, t)).toBe(message);
+  });
+});
+
+describe("a backup error as a toast", () => {
+  const sevenPaths = ["s/1.md", "s/2.md", "s/3.md", "s/4.md", "s/5.md", "s/6.md", "s/7.md"];
+
+  it("stays up longer when it names paths", () => {
+    for (const message of [
+      restoreStopped,
+      blockedByFiles(["a.md"]),
+      "cloned, with the previous .git history kept at /home/me/.skills-manager/skills.git-old: checkout failed",
+    ]) {
+      expect(gitErrorToast({ kind: "git", message }, t).options).toEqual({ duration: 12000 });
+    }
+  });
+
+  it("keeps the default duration for a routine error", () => {
+    expect(gitErrorToast({ kind: "git", message: "fatal: Authentication failed for 'x'" }, t)).toEqual({
+      message: "settings.gitErrorAuth",
+    });
+  });
+
+  it("names the first five paths a sync stopped on and counts the rest", () => {
+    expect(gitErrorToast({ kind: "git", message: blockedByFiles(sevenPaths) }, t).message).toBe(
+      "sync blocked: untracked or ignored files are in the way of incoming skills: s/1.md, s/2.md, s/3.md, s/4.md, s/5.md and 2 more — move or delete them and sync again",
     );
+    expect(gitErrorToast({ kind: "git", message: blockedByMarkers(sevenPaths) }, t).message).toBe(
+      "sync blocked: conflict markers found in local (written by an old version): s/1.md, s/2.md, s/3.md, s/4.md, s/5.md and 2 more",
+    );
+  });
+
+  it("names all of them when there are five or fewer", () => {
+    const message = blockedByFiles(sevenPaths.slice(0, 5));
+    expect(gitErrorToast({ kind: "git", message }, t).message).toBe(message);
   });
 });
 
