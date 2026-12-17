@@ -17,6 +17,9 @@ vi.mock("../lib/tauri", () => ({
   getSourceSkillDocument: vi.fn(() => new Promise(() => {})),
   getSkillSourceDiff: vi.fn(() => new Promise(() => {})),
 }));
+// AgentIcon reads custom-agent icons from the app context; loading the real
+// module would also start i18n, which reads settings through the tauri mock.
+vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
 vi.mock("./SkillMarkdown", () => ({ SkillMarkdown: () => null }));
 // These sections make their own backend requests. Keep their placement covered
 // without involving evaluation, baseline or watch services in the toggle tests.
