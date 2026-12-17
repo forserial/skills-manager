@@ -1582,6 +1582,123 @@ mod tests {
         assert!(keychain.is_empty());
     }
 
+    // ── reconciling what a clone or restore brought (sm-1pg.3 A6) ──
+
+    fn skill_folder(env: &TestEnv, name: &str) -> std::path::PathBuf {
+        let dir = env.skills_dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), format!("---\nname: {name}\n---\n")).unwrap();
+        dir
+    }
+
+    fn skill_row(id: &str, central_path: &Path) -> crate::core::skill_store::SkillRecord {
+        crate::core::skill_store::SkillRecord {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: None,
+            source_type: "import".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: central_path.to_string_lossy().to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        }
+    }
+
+    /// Each row's id, name and folder, in id order.
+    fn rows(store: &SkillStore) -> Vec<(String, String, String)> {
+        let mut rows: Vec<_> = store
+            .get_all_skills()
+            .unwrap()
+            .into_iter()
+            .map(|skill| (skill.id, skill.name, skill.central_path))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn reindex_failed_marker() -> std::path::PathBuf {
+        central_repo::base_dir().join(".skills-manager.reindex-failed")
+    }
+
+    /// A snapshot only partly there (skill records without the schema, or
+    /// presets alone) fails closed: the rows stay as they were, no folder is
+    /// taken in under a fresh id, and the failure marker is left. This
+    /// device's identity files alone are no snapshot: that library is one
+    /// backed up before metadata existed, and its folders are taken in.
+    #[test]
+    fn a_partial_snapshot_fails_closed_and_leaves_the_failure_marker() {
+        let env = test_env();
+        let kept = skill_folder(&env, "kept");
+        env.store.insert_skill(&skill_row("kept-id", &kept)).unwrap();
+        sync_metadata::write_all_from_db_unlocked(&env.store).unwrap();
+        skill_folder(&env, "arrived");
+        let meta = sync_metadata::metadata_dir();
+        std::fs::remove_file(meta.join("schema.json")).unwrap();
+        assert!(meta.join("skills").join("kept-id.json").is_file());
+        let before = rows(&env.store);
+
+        reconcile_skills_index_unlocked(&env.store).unwrap_err();
+        assert_eq!(rows(&env.store), before);
+        assert!(reindex_failed_marker().is_file());
+
+        std::fs::remove_file(reindex_failed_marker()).unwrap();
+        std::fs::remove_dir_all(&meta).unwrap();
+        std::fs::create_dir_all(meta.join("presets")).unwrap();
+        reconcile_skills_index_unlocked(&env.store).unwrap_err();
+        assert_eq!(rows(&env.store), before);
+        assert!(reindex_failed_marker().is_file());
+
+        std::fs::remove_file(reindex_failed_marker()).unwrap();
+        std::fs::remove_dir_all(&meta).unwrap();
+        std::fs::create_dir_all(meta.join("devices")).unwrap();
+        std::fs::write(meta.join("device.json"), "{}").unwrap();
+        reconcile_skills_index_unlocked(&env.store).unwrap();
+        let names: Vec<String> = rows(&env.store).into_iter().map(|(_, name, _)| name).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"kept-id".to_string()) && names.contains(&"arrived".to_string()));
+        assert!(sync_metadata::has_complete_skill_snapshot());
+        assert!(!reindex_failed_marker().exists());
+    }
+
+    /// A library backed up before metadata existed is taken in as one
+    /// transaction: a failure after its first row change leaves every row
+    /// as it was and the failure marker, and the next try takes it in.
+    #[test]
+    fn a_failed_pre_metadata_reconcile_changes_no_row() {
+        let env = test_env();
+        let kept = skill_folder(&env, "kept");
+        env.store.insert_skill(&skill_row("kept-id", &kept)).unwrap();
+        let gone = env.skills_dir.join("gone");
+        env.store.insert_skill(&skill_row("gone-id", &gone)).unwrap();
+        skill_folder(&env, "arrived");
+        let before = rows(&env.store);
+
+        {
+            let _armed = crate::core::fail_points::arm("reconcile.row_written");
+            reconcile_skills_index_unlocked(&env.store).unwrap_err();
+        }
+        assert_eq!(rows(&env.store), before);
+        assert!(reindex_failed_marker().is_file());
+        assert!(!sync_metadata::metadata_exists());
+
+        reconcile_skills_index_unlocked(&env.store).unwrap();
+        let names: Vec<String> = rows(&env.store).into_iter().map(|(_, name, _)| name).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"kept-id".to_string()) && names.contains(&"arrived".to_string()));
+        assert!(sync_metadata::has_complete_skill_snapshot());
+    }
+
     const CREDENTIAL_PROBE_ENV: &str = "SKILLS_MANAGER_GIT_CMD_CREDENTIAL_PROBE";
     const URL_SECRET: &str = "sm-cli-url-secret-4c1e";
 
@@ -1708,24 +1825,61 @@ pub(crate) fn reconcile_skills_index_unlocked(store: &SkillStore) -> anyhow::Res
     // (sm-2eo.7 R9).
     crate::core::reindex_guard::ensure_old_library_in()?;
     sync_metadata::cleanup_temporary_files()?;
-    if sync_metadata::has_complete_skill_snapshot() {
-        sync_metadata::reindex_from_metadata_unlocked(store)?;
-        return Ok(());
+    // Any part of a snapshot is read as one: a part alone fails, keeping the
+    // rows and leaving the failure marker, rather than having its skills
+    // found again under fresh ids (sm-1pg.3 A6).
+    if sync_metadata::has_metadata_artifact() {
+        if let Err(err) = sync_metadata::ensure_complete_skill_snapshot() {
+            let result = Err(err);
+            crate::core::reindex_guard::record_reindex_outcome(&result);
+            return result;
+        }
+        return sync_metadata::reindex_from_metadata_unlocked(store);
     }
+    let result = reconcile_pre_metadata_library(store);
+    if result.is_err() {
+        crate::core::reindex_guard::record_reindex_outcome(&result);
+    }
+    result
+}
 
+/// Reconciles a library backed up before metadata existed: rows whose folder
+/// is gone go, and each skill folder without a row gets one. Every folder is
+/// read and hashed before the first write, and the row writes are one
+/// transaction, so a failure leaves the rows as they were (sm-1pg.3 A6).
+fn reconcile_pre_metadata_library(store: &SkillStore) -> anyhow::Result<()> {
     let skills_dir = central_repo::skills_dir();
     std::fs::create_dir_all(&skills_dir)?;
 
-    // Remove stale DB records whose central directories no longer exist.
-    let existing = store.get_all_skills()?;
-    for skill in existing {
-        if !std::path::Path::new(&skill.central_path).exists() {
-            store.delete_skill(&skill.id)?;
-        }
-    }
+    let stale: Vec<String> = store
+        .get_all_skills()?
+        .into_iter()
+        .filter(|skill| !Path::new(&skill.central_path).exists())
+        .map(|skill| skill.id)
+        .collect();
+    let found = unrecorded_skill_folders(store, &skills_dir)?;
 
-    // Add missing DB records for directories present in central repo.
-    for entry in WalkDir::new(&skills_dir)
+    let transaction = crate::core::reindex_guard::ReindexTransaction::begin(store)?;
+    for id in &stale {
+        store.delete_skill(id)?;
+        crate::core::fail_points::hit("reconcile.row_written")?;
+    }
+    for record in &found {
+        store.insert_skill(record)?;
+        crate::core::fail_points::hit("reconcile.row_written")?;
+    }
+    transaction.commit()?;
+
+    sync_metadata::write_all_from_db_unlocked(store)
+}
+
+/// A new row for each skill folder in `skills_dir` that has none.
+fn unrecorded_skill_folders(
+    store: &SkillStore,
+    skills_dir: &Path,
+) -> anyhow::Result<Vec<crate::core::skill_store::SkillRecord>> {
+    let mut found = Vec::new();
+    for entry in WalkDir::new(skills_dir)
         .min_depth(1)
         .max_depth(6)
         .into_iter()
@@ -1753,7 +1907,7 @@ pub(crate) fn reconcile_skills_index_unlocked(store: &SkillStore) -> anyhow::Res
             .unwrap_or(inferred_name);
         let now = chrono::Utc::now().timestamp_millis();
 
-        let record = crate::core::skill_store::SkillRecord {
+        found.push(crate::core::skill_store::SkillRecord {
             id: uuid::Uuid::new_v4().to_string(),
             name,
             description: meta.description,
@@ -1773,10 +1927,7 @@ pub(crate) fn reconcile_skills_index_unlocked(store: &SkillStore) -> anyhow::Res
             update_status: "local_only".to_string(),
             last_checked_at: Some(now),
             last_check_error: None,
-        };
-
-        store.insert_skill(&record)?;
+        });
     }
-
-    sync_metadata::write_all_from_db_unlocked(store)
+    Ok(found)
 }

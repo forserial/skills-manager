@@ -123,6 +123,18 @@ pub fn metadata_exists() -> bool {
         .any(|part| metadata_dir().join(part).exists())
 }
 
+/// Whether `.skills-manager` holds any part of a sync snapshot: a part
+/// [`metadata_exists`] reads, or `presets` or `tags.json`, which other
+/// versions of the app keep. A library with none of them was backed up
+/// before metadata existed; this device's own files there (`fork-*`, its
+/// identity) say nothing of that (sm-1pg.3 A6).
+pub(crate) fn has_metadata_artifact() -> bool {
+    metadata_exists()
+        || ["presets", "tags.json"]
+            .iter()
+            .any(|part| metadata_dir().join(part).exists())
+}
+
 pub fn has_complete_skill_snapshot() -> bool {
     metadata_dir().join("schema.json").is_file() && metadata_dir().join("skills").is_dir()
 }
