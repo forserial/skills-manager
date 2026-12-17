@@ -20,6 +20,11 @@
 //!   file the staged tree would change is held, with the reason named: not
 //!   yet backfilled, unrecoverable (the revision is gone upstream), or
 //!   suspect.
+//! - `.gitignore` files count like content files (sm-21g): an owner's rule
+//!   in one keeps a private file out of the backup, even before that file
+//!   exists. A baseline from before they were recorded cannot tell an edit
+//!   from upstream's own file, so a `.gitignore` the update would replace
+//!   is held there, its local state unknown.
 //!
 //! Nothing here writes anything: it only reads the staged tree, the library
 //! and the baseline file.
@@ -29,7 +34,10 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
-use super::{is_object_id, local_changes, manifest_of, FileChangeState, LocalState};
+use super::{
+    ignore_file_paths, ignore_manifest_of, is_object_id, load_record, local_changes, manifest_of,
+    FileChangeState, LocalState,
+};
 use crate::core::git_fetcher;
 use crate::core::skill_store::{SkillRecord, SkillStore};
 
@@ -95,19 +103,42 @@ impl OverwriteCheck {
 }
 
 /// Paths the staged tree has whose content differs from the library's,
-/// including those the library lacks. Sorted.
+/// including those the library lacks, `.gitignore` files among them. Sorted.
 fn replaced_paths(staged: &Path, library: &Path) -> Result<Vec<String>> {
-    let library: HashMap<String, String> = manifest_of(library)?
+    let tracked = |dir: &Path| -> Result<Vec<super::BaselineFile>> {
+        let mut files = manifest_of(dir)?;
+        files.extend(ignore_manifest_of(dir)?);
+        Ok(files)
+    };
+    let library: HashMap<String, String> = tracked(library)?
         .into_iter()
         .map(|f| (f.path, f.sha256))
         .collect();
-    let mut paths: Vec<String> = manifest_of(staged)?
+    let mut paths: Vec<String> = tracked(staged)?
         .into_iter()
         .filter(|f| library.get(&f.path) != Some(&f.sha256))
         .map(|f| f.path)
         .collect();
     paths.sort();
     Ok(paths)
+}
+
+/// The `.gitignore` files among `replaced` that the library has, when the
+/// skill's baseline did not record its `.gitignore` files (sm-21g). Such a
+/// baseline cannot tell them from upstream's, so they may be edited: an
+/// update replacing one may drop an owner's rule.
+fn unrecorded_ignore_edits(skill: &SkillRecord, replaced: &[String]) -> Result<Vec<String>> {
+    let recorded = load_record(&skill.id)?.is_some_and(|record| record.gitignores.is_some());
+    if recorded {
+        return Ok(Vec::new());
+    }
+    let library = Path::new(&skill.central_path);
+    Ok(replaced
+        .iter()
+        .filter(|path| path.rsplit('/').next() == Some(super::GITIGNORE))
+        .filter(|path| library.join(path).is_file())
+        .cloned()
+        .collect())
 }
 
 /// The files an update of `skill` to the tree at `staged` would overwrite
@@ -124,19 +155,24 @@ pub fn pending_overwrites(
     }
     let changes = local_changes(store, skill)?;
     let (reason, files) = match changes.state {
-        LocalState::Clean | LocalState::Untracked => return Ok(OverwriteCheck::default()),
-        LocalState::Changed => {
-            let local: BTreeMap<&str, FileChangeState> = changes
+        LocalState::Untracked => return Ok(OverwriteCheck::default()),
+        LocalState::Clean | LocalState::Changed => {
+            let mut local: BTreeMap<&str, Option<FileChangeState>> = changes
                 .files
                 .iter()
-                .map(|f| (f.path.as_str(), f.state))
+                .map(|f| (f.path.as_str(), Some(f.state)))
                 .collect();
+            // Whether they were edited cannot be told.
+            let unrecorded = unrecorded_ignore_edits(skill, &replaced)?;
+            for path in &unrecorded {
+                local.insert(path.as_str(), None);
+            }
             let files: Vec<PendingOverwrite> = replaced
                 .iter()
                 .filter_map(|path| {
                     local
                         .get(path.as_str())
-                        .map(|state| overwrite(path, Some(*state)))
+                        .map(|state| overwrite(path, *state))
                 })
                 .collect();
             (OverwriteReason::LocalChanges, files)
@@ -198,21 +234,41 @@ pub fn refine_unknown_reason(check: &mut OverwriteCheck, skill: &SkillRecord, pr
 /// A content-hash match is proof (design §11.3). A mismatch, a missing hash,
 /// an unreadable baseline, or a baseline that is unknown or suspect (Rule A)
 /// answers false, and the update goes on to the usual overwrite check.
+///
+/// Upstream's `.gitignore` files, in `upstream_dir`, must also be the ones
+/// the baseline recorded (sm-21g); a change to them alone is a change. A
+/// baseline from before they were recorded cannot tell, since the content
+/// hash leaves `.gitignore` files out: it answers true only when neither the
+/// library nor upstream has one.
 pub fn upstream_unchanged_since_baseline(
     store: &SkillStore,
     skill: &SkillRecord,
     upstream_hash: &str,
+    upstream_dir: &Path,
 ) -> bool {
-    let Ok(Some(baseline)) = super::load(&skill.id) else {
+    let Ok(Some(record)) = load_record(&skill.id) else {
         return false;
     };
-    if baseline.content_hash.as_deref() != Some(upstream_hash) {
+    if record.baseline.content_hash.as_deref() != Some(upstream_hash) {
+        return false;
+    }
+    let same_ignore_files = match record.ignore_manifest() {
+        Some(recorded) => ignore_manifest_of(upstream_dir).ok() == Some(recorded),
+        None => {
+            has_no_ignore_files(Path::new(&skill.central_path)) && has_no_ignore_files(upstream_dir)
+        }
+    };
+    if !same_ignore_files {
         return false;
     }
     matches!(
         local_changes(store, skill).map(|changes| changes.state),
         Ok(LocalState::Changed)
     )
+}
+
+fn has_no_ignore_files(dir: &Path) -> bool {
+    ignore_file_paths(dir).is_ok_and(|paths| paths.is_empty())
 }
 
 /// The log line unattended callers write for a skill held over overwrites.

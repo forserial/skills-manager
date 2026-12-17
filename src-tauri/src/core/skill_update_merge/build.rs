@@ -2,9 +2,9 @@
 //! the library.
 //!
 //! The staging directory starts as a copy of the staged upstream tree (so
-//! files outside the content scope, such as `.gitignore`, come from upstream
-//! exactly as a plain update would bring them), and the plan then decides
-//! every content path:
+//! files outside the content scope come from upstream exactly as a plain
+//! update would bring them; `ignore_files` then decides the `.gitignore`
+//! files, sm-21g), and the plan decides every content path:
 //! - kept and locally changed files are the library's bytes;
 //! - upstream's files stay as upstream staged them;
 //! - text changed differently on both sides goes through

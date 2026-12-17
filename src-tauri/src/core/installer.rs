@@ -172,6 +172,7 @@ pub fn install_skill_dir_to_destination(
     }
 
     sync_engine::ensure_dst_not_inside_src(source, destination)?;
+    ensure_reinstall_keeps_local_only(source, destination)?;
 
     // Copy and hash a staged folder beside `destination`, then move it into
     // place: a failed copy no longer leaves a partial skill, and an existing
@@ -189,6 +190,39 @@ pub fn install_skill_dir_to_destination(
         content_hash: hash,
         created_folder,
     })
+}
+
+/// Stop a reinstall over a skill folder of the library when the new copy
+/// would drop ignore rules of the folder that keep files out of the library
+/// backup, or replace or remove such a file (sm-21g): nothing else holds
+/// them. Every folder is checked, as rules above it count too (Codex #10).
+/// The skill's baseline, when it has one, tells upstream's own `.gitignore`
+/// files, which a new version may change, from the owner's (AGY MINOR-4).
+fn ensure_reinstall_keeps_local_only(source: &Path, destination: &Path) -> Result<()> {
+    use super::skill_update_merge::exposure::{self, CheckFiles};
+    let is_real_dir = destination
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_dir());
+    let in_library = || {
+        central_repo::relative_below(destination, &central_repo::skills_dir())
+            .is_some_and(|relative| !relative.as_os_str().is_empty())
+    };
+    if !is_real_dir || !in_library() {
+        return Ok(());
+    }
+    let record = super::baseline::record_for_folder(destination);
+    exposure::ensure_replacement_keeps_local_only(
+        "Reinstall",
+        destination,
+        source,
+        record
+            .as_ref()
+            .and_then(|record| record.gitignores.as_deref()),
+        record
+            .as_ref()
+            .map(|record| record.baseline.files.as_slice()),
+        CheckFiles::ReplacedOrDeleted,
+    )
 }
 
 /// Whether `path` names an archive an install from a local source extracts:

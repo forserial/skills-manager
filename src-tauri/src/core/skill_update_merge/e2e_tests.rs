@@ -18,6 +18,8 @@ use std::process::Command;
 use std::sync::MutexGuard;
 use tempfile::{tempdir, TempDir};
 
+mod gitignore;
+
 const PROBE_ENV: &str = "SKILLS_MANAGER_MERGE_PROBE";
 const ROW_ENV: &str = "SKILLS_MANAGER_MERGE_ROW";
 const FAKE_HOST: &str = "https://merge-test.invalid/";

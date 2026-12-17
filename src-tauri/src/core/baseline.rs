@@ -23,6 +23,9 @@
 //! `content_hash` match proves "no local changes"; a mismatch proves nothing.
 //! A `tree_id` missing from the local base store means "fetch the base".
 //!
+//! The same file records the staged tree's `.gitignore` files, which the
+//! content scope leaves out (sm-21g, `ignore_files`).
+//!
 //! Recording never fails the operation that put content into the library:
 //! the content is already there. A baseline that cannot be recorded is
 //! forgotten instead, which leaves the skill "baseline unknown". That is
@@ -218,6 +221,20 @@ pub fn build(
 
 // ── record / load / forget ──
 
+/// [`build`] with the staged tree's `.gitignore` files (sm-21g): what a
+/// baseline file holds.
+fn build_record(
+    skill_id: &str,
+    revision: &str,
+    origin: Origin,
+    staged_dir: &Path,
+) -> Result<BaselineRecord> {
+    Ok(BaselineRecord {
+        baseline: build(skill_id, revision, origin, staged_dir)?,
+        gitignores: Some(ignore_files_of(staged_dir)?),
+    })
+}
+
 /// Record a baseline from a staged directory. Takes the repo lock only for
 /// the file write; the hashing and the base store run outside it.
 pub fn record(
@@ -226,9 +243,9 @@ pub fn record(
     origin: Origin,
     staged_dir: &Path,
 ) -> Result<Baseline> {
-    let baseline = build(skill_id, revision, origin, staged_dir)?;
-    fork_files::write(ForkConcern::Baseline, skill_id, &baseline)?;
-    Ok(baseline)
+    let record = build_record(skill_id, revision, origin, staged_dir)?;
+    fork_files::write(ForkConcern::Baseline, skill_id, &record)?;
+    Ok(record.baseline)
 }
 
 /// [`record`] for callers that already hold the repo lock.
@@ -238,9 +255,9 @@ pub fn record_unlocked(
     origin: Origin,
     staged_dir: &Path,
 ) -> Result<Baseline> {
-    let baseline = build(skill_id, revision, origin, staged_dir)?;
-    fork_files::write_unlocked(ForkConcern::Baseline, skill_id, &baseline)?;
-    Ok(baseline)
+    let record = build_record(skill_id, revision, origin, staged_dir)?;
+    fork_files::write_unlocked(ForkConcern::Baseline, skill_id, &record)?;
+    Ok(record.baseline)
 }
 
 /// The skill's baseline, or `None` when it has none ("baseline unknown").
@@ -684,7 +701,7 @@ fn rebuild_skill(
             );
         }
     };
-    let built = (|| -> Result<Baseline> {
+    let built = (|| -> Result<BaselineRecord> {
         let skill_dir = crate::commands::skills::resolve_skill_dir(
             &checkout,
             source.subpath.as_deref(),
@@ -692,12 +709,12 @@ fn rebuild_skill(
         )
         .map_err(|e| anyhow::anyhow!(e.message))?;
         with_staged(&skill_dir, &skill.name, |staged| {
-            build(&skill.id, &revision, Origin::Backfill, staged)
+            build_record(&skill.id, &revision, Origin::Backfill, staged)
         })
     })();
     let _ = std::fs::remove_dir_all(&checkout);
-    let baseline = match built {
-        Ok(baseline) => baseline,
+    let record = match built {
+        Ok(record) => record,
         Err(err) => return entry(skill, RebuildStatus::Failed, Some(format!("{err:#}"))),
     };
 
@@ -710,12 +727,13 @@ fn rebuild_skill(
         if current.source_revision.as_deref() != Some(revision.as_str()) {
             bail!("skill changed while rebuilding its baseline; run it again");
         }
-        fork_files::write_unlocked(ForkConcern::Baseline, &skill.id, &baseline)
+        fork_files::write_unlocked(ForkConcern::Baseline, &skill.id, &record)
     })();
     if let Err(err) = written {
         return entry(skill, RebuildStatus::Failed, Some(format!("{err:#}")));
     }
 
+    let baseline = &record.baseline;
     let differing = manifest_of(Path::new(&skill.central_path))
         .map(|library| differing_paths(&baseline.files, &library).len())
         .ok();
@@ -898,6 +916,14 @@ impl TreeNode {
         Ok(builder.write()?)
     }
 }
+
+// `.gitignore` files beside the content manifest (sm-21g).
+mod ignore_files;
+pub use ignore_files::*;
+
+// Deployed copies an update's new `.gitignore` files have not reached (sm-21g).
+mod copy_refresh;
+pub use copy_refresh::*;
 
 // Local-change detection (sm-69q.3).
 mod local_changes;

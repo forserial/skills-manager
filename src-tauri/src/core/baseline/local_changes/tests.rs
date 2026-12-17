@@ -337,6 +337,87 @@ fn local_diff_without_base_content_lists_the_changed_paths() {
     assert!(diff.message.unwrap().contains("baseline content unavailable"));
 }
 
+/// Codex #24: an edit to `.gitignore` files alone makes the skill changed,
+/// and the diff shows each against the text the baseline recorded, without
+/// needing the base content.
+#[test]
+fn local_diff_shows_gitignore_edits_against_the_recorded_text() {
+    let repo = test_repo();
+    let skill = baselined_skill(
+        &repo,
+        "demo",
+        &[
+            ("SKILL.md", "v1\n"),
+            (".gitignore", "dist/\n"),
+            ("refs/.gitignore", "tmp/\n"),
+        ],
+    );
+    let dir = Path::new(&skill.central_path);
+    fs::write(dir.join(".gitignore"), "dist/\r\nprivate.md\r\n").unwrap();
+    fs::remove_file(dir.join("refs/.gitignore")).unwrap();
+    write_files(dir, &[("notes/.gitignore", "*.log\n")]);
+    fs::remove_dir_all(base_store_path()).unwrap();
+
+    let diff = local_diff_inner(&repo.store, &skill, None, false).unwrap();
+    assert_eq!(diff.changes.state, LocalState::Changed);
+    assert_eq!(
+        diff.changes.files,
+        vec![
+            changed(".gitignore", FileChangeState::Modified),
+            changed("notes/.gitignore", FileChangeState::Added),
+            changed("refs/.gitignore", FileChangeState::Deleted),
+        ]
+    );
+    let entries = diff.entries.expect("a diff");
+    let shown: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.relative_path.as_str(),
+                entry.status.as_str(),
+                entry.original_text.as_deref(),
+                entry.updated_text.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            (
+                ".gitignore",
+                "modified",
+                Some("dist/\n"),
+                Some("dist/\nprivate.md\n")
+            ),
+            ("notes/.gitignore", "added", None, Some("*.log\n")),
+            ("refs/.gitignore", "removed", Some("tmp/\n"), None),
+        ]
+    );
+}
+
+#[test]
+fn local_diff_lists_gitignore_edits_beside_content_edits() {
+    let repo = test_repo();
+    let skill = baselined_skill(
+        &repo,
+        "demo",
+        &[("SKILL.md", "v1\n"), (".gitignore", "dist/\n")],
+    );
+    let dir = Path::new(&skill.central_path);
+    fs::write(dir.join("SKILL.md"), "mine\n").unwrap();
+    fs::write(dir.join(".gitignore"), "dist/\nprivate.md\n").unwrap();
+
+    let diff = local_diff(&repo.store, &skill, None).unwrap();
+    assert_eq!(diff.base_source, Some(BaseSource::BaseStore));
+    let entries = diff.entries.expect("a diff");
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.relative_path.as_str())
+        .collect();
+    assert_eq!(paths, [".gitignore", "SKILL.md"]);
+    assert_eq!(entries[0].original_text.as_deref(), Some("dist/\n"));
+}
+
 #[test]
 fn local_diff_reports_why_there_is_no_diff() {
     let repo = test_repo();

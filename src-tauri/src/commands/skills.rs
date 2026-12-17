@@ -187,6 +187,13 @@ pub(crate) fn pending_removals_for(
         }
     }
 
+    // The `.gitignore` files a copy holds when nobody edited them there: the
+    // library's before this update or, on the retry of an update that stopped
+    // after the library took the new version, those it replaced (Codex #22).
+    let unedited_rules = match staged {
+        Some(_) => vec![crate::core::baseline::ignore_manifest_of(library).map_err(AppError::io)?],
+        None => crate::core::baseline::replaced_ignore_files(&skill.id).map_err(AppError::io)?,
+    };
     let effective_new = staged.unwrap_or(library);
     for target in store
         .get_targets_for_skill(&skill.id)
@@ -195,10 +202,26 @@ pub(crate) fn pending_removals_for(
         if target.mode != "copy" {
             continue;
         }
-        for path in
-            crate::core::removals::removed_paths(Path::new(&target.target_path), effective_new)
-                .map_err(AppError::io)?
-        {
+        let target_path = Path::new(&target.target_path);
+        let mut removed = crate::core::removals::removed_paths(target_path, effective_new)
+            .map_err(AppError::io)?;
+        // With no new version, only the copies that are behind are rewritten.
+        let is_rewritten = staged.is_some()
+            || !scenario_service::recorded_target_is_current(
+                Some(&target),
+                library,
+                target_path,
+                sync_engine::SyncMode::Copy,
+                skill.content_hash.as_deref(),
+            );
+        if is_rewritten {
+            removed.extend(replaced_target_ignore_files(
+                target_path,
+                effective_new,
+                &unedited_rules,
+            )?);
+        }
+        for path in removed {
             pending.push(PendingRemoval {
                 location: target.tool.clone(),
                 path,
@@ -206,6 +229,42 @@ pub(crate) fn pending_removals_for(
         }
     }
     Ok(pending)
+}
+
+/// The `.gitignore` files of a deployed copy at `target` that were edited
+/// there (the copy's file, or its lack of one, matches none of `unedited`)
+/// and that rewriting the copy from `new` would replace or bring back
+/// (sm-21g, Codex #22). One `new` lacks is a removal already, so only the
+/// paths `new` has can be listed. Sorted.
+fn replaced_target_ignore_files(
+    target: &Path,
+    new: &Path,
+    unedited: &[crate::core::baseline::IgnoreManifest],
+) -> Result<Vec<String>, AppError> {
+    use crate::core::baseline::{ignore_manifest_of, BaselineFile};
+    fn sha_at<'a>(files: &'a [BaselineFile], path: &str) -> Option<&'a str> {
+        files
+            .iter()
+            .find(|file| file.path == path)
+            .map(|file| file.sha256.as_str())
+    }
+    if !target.is_dir() {
+        return Ok(Vec::new());
+    }
+    let deployed = ignore_manifest_of(target).map_err(AppError::io)?;
+    let replaced = ignore_manifest_of(new)
+        .map_err(AppError::io)?
+        .into_iter()
+        .filter(|file| {
+            let held = sha_at(&deployed, &file.path);
+            held != Some(file.sha256.as_str())
+                && unedited
+                    .iter()
+                    .all(|rules| sha_at(rules, &file.path) != held)
+        })
+        .map(|file| file.path)
+        .collect();
+    Ok(replaced)
 }
 
 /// A stable name for one exact set of removals at one exact revision.
@@ -241,6 +300,44 @@ fn held_approval_token(
     removal_approval_token(revision, &rows)
 }
 
+/// Stop `action`, which is about to swap the staged tree at `staged` in for
+/// `skill`'s library copy, when that would drop ignore rules of the copy or
+/// replace a file that no backup holds (sm-21g). With `removals_listed`, a
+/// file the staged tree lacks is left to the removal list, which asks first;
+/// otherwise deleting one stops it too.
+///
+/// The library copy is always checked: its content hash counts the files
+/// the rules ignore, and a reindex or merged update records it with them
+/// in, so a matching hash says nothing about them (AGY BLOCKER-1).
+fn ensure_replacement_keeps_local_only(
+    action: &str,
+    skill: &SkillRecord,
+    staged: &Path,
+    removals_listed: bool,
+) -> Result<(), AppError> {
+    use crate::core::skill_update_merge::exposure::{self, CheckFiles};
+    let library = Path::new(&skill.central_path);
+    let record = crate::core::baseline::load_record(&skill.id).ok().flatten();
+    let check = if removals_listed {
+        CheckFiles::Replaced
+    } else {
+        CheckFiles::ReplacedOrDeleted
+    };
+    exposure::ensure_replacement_keeps_local_only(
+        action,
+        library,
+        staged,
+        record
+            .as_ref()
+            .and_then(|record| record.gitignores.as_deref()),
+        record
+            .as_ref()
+            .map(|record| record.baseline.files.as_slice()),
+        check,
+    )
+    .map_err(|err| AppError::invalid_input(err.to_string()))
+}
+
 /// Owns all temporary files for a replacement, including the installer's
 /// partial copy. Dropping the guard removes both, even during unwinding.
 struct StagedSkill {
@@ -253,13 +350,28 @@ impl StagedSkill {
         if let Some(parent) = root.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::create_dir(&root)?;
+        create_owner_only_dir(&root)?;
         Ok(Self { root })
     }
 
     fn contents(&self) -> PathBuf {
         self.root.join("skill")
     }
+}
+
+/// Create the folder a replacement is staged in. It gets copies of the
+/// skill's private files too, so on Unix only this user may open it,
+/// whatever the skill folder allows (Codex #11). What is swapped in out of
+/// it takes the skill folder's own mode ([`keep_folder_mode`]).
+#[cfg(unix)]
+fn create_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dir)
 }
 
 impl Drop for StagedSkill {
@@ -2233,6 +2345,7 @@ fn relink_local_skill_internal(
             &staged_path,
         )
         .map_err(AppError::io)?;
+        ensure_replacement_keeps_local_only("Relink", &skill, &staged_path, true)?;
 
         // Picking a new source says which source to follow. It does not say
         // to discard whatever has accumulated in the library since — same
@@ -2721,7 +2834,7 @@ fn record_unreachable_unlocked(
     let mut unreachable = decided_result(store, &skill.id, binding, remote_revision)?;
     unreachable.skill.update_status = source_state::SOURCE_UNREACHABLE.to_string();
     unreachable.skill.last_check_error = Some(err.message.clone());
-    let decided = reserve_audit_row(store, &unreachable, None)?;
+    let decided = reserve_audit_row(store, &unreachable)?;
     let recorded = (|| -> Result<ManagedSkillDto, AppError> {
         source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
         store
@@ -2784,16 +2897,30 @@ fn decided_result(
 
 /// Settle the audit hold of the skill an attempt decided `decided` for, and
 /// reserve the row that outcome deserves, before the attempt changes
-/// anything for it ([`audit_policy::reserve`]); `applied` is what an update
-/// that replaces the skill's folder puts there. An error stops the attempt
+/// anything for it ([`audit_policy::reserve`]). An error stops the attempt
 /// there (sm-2eo.2).
 fn reserve_audit_row(
     store: &SkillStore,
     decided: &UpdateSkillResult,
-    applied: Option<crate::core::audit_log::AppliedUpdate>,
 ) -> Result<DecidedAt, AppError> {
     let row = audit_policy::update_entry("git", decided);
-    audit_policy::reserve(store, &decided.skill.id, row, applied).map_err(AppError::db)
+    audit_policy::reserve(store, &decided.skill.id, row, None).map_err(AppError::db)
+}
+
+/// [`reserve_audit_row`] for an update that replaces the skill's folder with
+/// `lands`, whose `.gitignore` files are `ignore_files`: its row is true only
+/// once the folder has both its content and those (sm-21g).
+fn reserve_applied_audit_row(
+    store: &SkillStore,
+    decided: &UpdateSkillResult,
+    lands: crate::core::audit_log::AppliedUpdate,
+    ignore_files: &[crate::core::baseline::BaselineFile],
+) -> Result<DecidedAt, AppError> {
+    let row = audit_policy::update_entry("git", decided).map(|row| AuditDraft {
+        lands_ignore_files: Some(crate::core::baseline::ignore_manifest_digest(ignore_files)),
+        ..row
+    });
+    audit_policy::reserve(store, &decided.skill.id, row, Some(lands)).map_err(AppError::db)
 }
 
 /// An update of `skill` failed with `err` before it changed anything, without
@@ -2929,7 +3056,7 @@ fn apply_git_skill_update(
                 let mut gone = decided_result()?;
                 gone.skill.update_status = source_state::SOURCE_GONE.to_string();
                 gone.skill.last_check_error = None;
-                decided = Some(reserve_audit_row(store, &gone, None)?);
+                decided = Some(reserve_audit_row(store, &gone)?);
                 return record_source_gone_unlocked(store, skill, remote_revision);
             }
             Err(err) => return Err(err),
@@ -2937,7 +3064,12 @@ fn apply_git_skill_update(
 
         let new_hash =
             crate::core::content_hash::hash_directory(&skill_dir).map_err(AppError::io)?;
-        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str());
+        let library = Path::new(&skill.central_path);
+        // sm-21g: the content hash leaves `.gitignore` out, so upstream
+        // changing only its ignore rules is a change too.
+        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str())
+            || !crate::core::baseline::same_ignore_files(library, &skill_dir)
+                .map_err(AppError::io)?;
         let source_subpath = git_fetcher::relative_subpath(temp_dir, &skill_dir);
         // sm-69q.6: off the lock, merge local changes onto the new tree.
         let prepared = match merge {
@@ -2950,7 +3082,11 @@ fn apply_git_skill_update(
         merge_report = prepared.as_ref().map(|p| p.report.clone());
         let content_changed = prepared.as_ref().map_or(content_changed, |p| p.changes_library());
         // sm-69q.11: upstream still matches the baseline; the differences are all local.
-        let upstream_unchanged = prepared.is_none() && content_changed && crate::core::baseline::upstream_unchanged_since_baseline(store, skill, &new_hash);
+        let upstream_unchanged = prepared.is_none()
+            && content_changed
+            && crate::core::baseline::upstream_unchanged_since_baseline(
+                store, skill, &new_hash, &skill_dir,
+            );
         let content_changed = content_changed && !upstream_unchanged;
         let staged_source = prepared.as_ref().map_or(skill_dir.as_path(), |p| p.merged_dir());
         held_lock = Some(RepoLock::acquire_foreground("update installed skill").map_err(AppError::db)?);
@@ -2962,12 +3098,45 @@ fn apply_git_skill_update(
         answered = Some(binding.answered(store, skill_id)?);
         if let Some(prepared) = &prepared {
             prepared.verify_library_unchanged().map_err(AppError::internal)?;
+        }
+        // sm-21g: before the library is written or a held merge keeps copies
+        // of its files, nothing it would write may replace or uncover a file
+        // that no backup holds.
+        if prepared.is_some() || content_changed {
+            use crate::core::skill_update_merge::exposure::{self, Written};
+            let held_copies = prepared
+                .as_ref()
+                .map(|p| p.conflict_paths())
+                .unwrap_or_default();
+            let (upstream_tree, written) = match &prepared {
+                Some(prepared) if prepared.is_held() => {
+                    (prepared.upstream_dir(), Written::HeldCopies(&held_copies))
+                }
+                Some(prepared) => (
+                    prepared.upstream_dir(),
+                    Written::Tree(prepared.merged_dir()),
+                ),
+                None => (skill_dir.as_path(), Written::Tree(&skill_dir)),
+            };
+            let baseline_files = crate::core::baseline::load(skill_id)
+                .ok()
+                .flatten()
+                .map(|b| b.files);
+            exposure::ensure_update_keeps_local_only(
+                library,
+                upstream_tree,
+                written,
+                baseline_files.as_deref(),
+            )
+            .map_err(|err| AppError::invalid_input(err.to_string()))?;
+        }
+        if let Some(prepared) = &prepared {
             if prepared.is_held() {
                 let held = UpdateSkillResult {
                     merge: merge_report.clone(),
                     ..decided_result()?
                 };
-                decided = Some(reserve_audit_row(store, &held, None)?);
+                decided = Some(reserve_audit_row(store, &held)?);
                 prepared.save_pending(skill).map_err(AppError::internal)?;
                 store
                     .update_skill_check_state(&skill.id, Some(remote_revision), "update_available", None)
@@ -3023,7 +3192,7 @@ fn apply_git_skill_update(
                 merge: merge_report.clone(),
                 ..decided_result()?
             };
-            decided = Some(reserve_audit_row(store, &held, None)?);
+            decided = Some(reserve_audit_row(store, &held)?);
             store
                 .update_skill_check_state(
                     &skill.id,
@@ -3047,7 +3216,26 @@ fn apply_git_skill_update(
                 skill_dir: skill.central_path.clone(),
                 content_hash: install_result.content_hash.clone(),
             };
-            decided = Some(reserve_audit_row(store, &applied, Some(lands))?);
+            let ignore_files_before =
+                crate::core::baseline::ignore_manifest_of(library).map_err(AppError::io)?;
+            let ignore_files_after = crate::core::baseline::ignore_manifest_of(&stage.contents())
+                .map_err(AppError::io)?;
+            decided = Some(reserve_applied_audit_row(
+                store,
+                &applied,
+                lands,
+                &ignore_files_after,
+            )?);
+            // sm-21g: until every copy has the new `.gitignore` files, even
+            // past a failure below, the old ones mark the copies behind.
+            if ignore_files_after != ignore_files_before {
+                crate::core::baseline::remember_replaced_ignore_files(
+                    skill_id,
+                    &ignore_files_before,
+                    &ignore_files_after,
+                )
+                .map_err(AppError::io)?;
+            }
             swap_skill_directory(&stage.contents(), Path::new(&skill.central_path))?;
             // Its row is true from here, whatever replaces the folder later.
             if let Some(decided) = &decided {
@@ -3073,7 +3261,7 @@ fn apply_git_skill_update(
                     "up_to_date",
                 )
                 .map_err(AppError::db)?;
-            resync_copy_targets(store, &skill.id)?;
+            resync_copies_after_update(store, &skill.id, library)?;
             // sm-2eo.7 R11: accepting a revision is no choice of source.
             let fetched = SkillEdit::FetchedUpdate { before: skill };
             sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
@@ -3083,7 +3271,7 @@ fn apply_git_skill_update(
                 merge: merge_report.clone(),
                 ..decided_result()?
             };
-            decided = Some(reserve_audit_row(store, &unchanged, None)?);
+            decided = Some(reserve_audit_row(store, &unchanged)?);
             store
                 .update_skill_source_metadata(
                     &skill.id,
@@ -3096,7 +3284,7 @@ fn apply_git_skill_update(
             store
                 .update_skill_check_state(&skill.id, Some(remote_revision), "up_to_date", None)
                 .map_err(AppError::db)?;
-            resync_copy_targets(store, &skill.id)?;
+            resync_copies_after_update(store, &skill.id, library)?;
             let fetched = SkillEdit::FetchedUpdate { before: skill };
             sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
                 .map_err(AppError::db)?;
@@ -3315,7 +3503,13 @@ pub fn set_git_source_internal(
 
         let new_hash =
             crate::core::content_hash::hash_directory(&skill_dir).map_err(AppError::io)?;
-        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str());
+        // sm-21g: other ignore rules are other content, which only --force replaces.
+        let content_changed = skill.content_hash.as_deref() != Some(new_hash.as_str())
+            || !crate::core::baseline::same_ignore_files(
+                Path::new(&skill.central_path),
+                &skill_dir,
+            )
+            .map_err(AppError::io)?;
 
         // Report before refusing: inspecting a skill whose content differs is
         // exactly what --dry-run is for, so it must not need --force to run.
@@ -3366,6 +3560,7 @@ pub fn set_git_source_internal(
             let install_result =
                 installer::install_skill_dir_to_destination(&skill_dir, &skill.name, &staged_path)
                     .map_err(AppError::io)?;
+            ensure_replacement_keeps_local_only("Re-point", &skill, &staged_path, false)?;
             swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
             install_result.description
         } else {
@@ -3662,6 +3857,7 @@ fn attempt_reimport(
         let install_result =
             installer::install_from_local_to_destination(&path, Some(&skill.name), &staged_path)
                 .map_err(AppError::io)?;
+        ensure_replacement_keeps_local_only("Re-import", &skill, &staged_path, true)?;
 
         // Same replacement, same guard. Re-importing is explicit about the
         // *source*, not about discarding whatever has accumulated in the
@@ -4404,6 +4600,10 @@ pub fn swap_skill_directory(staged_path: &Path, current_path: &Path) -> Result<(
         uuid::Uuid::new_v4()
     ));
 
+    if let Err(err) = keep_folder_mode(current_path, staged_path) {
+        let _ = remove_path_if_exists(staged_path);
+        return Err(err.into());
+    }
     if current_path.exists() {
         std::fs::rename(current_path, &backup_path)?;
     }
@@ -4433,6 +4633,24 @@ pub fn swap_skill_directory(staged_path: &Path, current_path: &Path) -> Result<(
             err
         );
     }
+    Ok(())
+}
+
+/// Give the folder at `staged` the permission bits of the skill folder at
+/// `current` it is about to replace, so a swap never opens up a folder its
+/// owner closed (Codex #11). A `current` that is no folder has none to keep.
+#[cfg(unix)]
+fn keep_folder_mode(current: &Path, staged: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(current) {
+        Ok(meta) if meta.is_dir() => std::fs::set_permissions(staged, meta.permissions()),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn keep_folder_mode(_current: &Path, _staged: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -4511,8 +4729,71 @@ pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), App
     resync_stale_copies(store, skill_id).map(|_| ())
 }
 
+/// [`resync_copy_targets`] after an update of the library copy at `library`
+/// (sm-21g). The content hash leaves `.gitignore` files out, so a copy that
+/// is current by the hash still gets the library's when it holds ones an
+/// update replaced and that copies are still behind on
+/// ([`replaced_ignore_files`](crate::core::baseline::replaced_ignore_files)),
+/// also when that update stopped part way and this is its retry. A copy with
+/// any other `.gitignore` files was edited where it is deployed, and keeps
+/// them. The record of replaced files is kept until every copy could be
+/// read and checked or rewritten (Codex #21).
+fn resync_copies_after_update(
+    store: &SkillStore,
+    skill_id: &str,
+    library: &Path,
+) -> Result<(), AppError> {
+    use crate::core::baseline::{
+        forget_replaced_ignore_files, ignore_manifest_of, replaced_ignore_files,
+    };
+    let replaced = replaced_ignore_files(skill_id).map_err(AppError::io)?;
+    if replaced.is_empty() {
+        return resync_copy_targets(store, skill_id);
+    }
+    let current = ignore_manifest_of(library).map_err(AppError::io)?;
+    resync_copies_where(store, skill_id, |target| {
+        Ok(copy_ignore_manifest(target)?
+            .is_some_and(|rules| rules != current && replaced.contains(&rules)))
+    })?;
+    forget_replaced_ignore_files(skill_id).map_err(AppError::io)
+}
+
+/// The `.gitignore` files of the deployed copy at `target`, `None` when they
+/// are gone since it was found current.
+fn copy_ignore_manifest(
+    target: &Path,
+) -> Result<Option<crate::core::baseline::IgnoreManifest>, AppError> {
+    let read = crate::core::fail_points::hit("resync.read_copy_rules")
+        .map_err(anyhow::Error::from)
+        .and_then(|()| crate::core::baseline::ignore_manifest_of(target));
+    match read {
+        Ok(rules) => Ok(Some(rules)),
+        Err(err) if is_not_found(&err) => Ok(None),
+        Err(err) => Err(AppError::io(err)),
+    }
+}
+
+/// Whether `err` comes from a file or folder that is not there.
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// [`resync_copy_targets`], returning how many deployed copies it rewrote.
 fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppError> {
+    resync_copies_where(store, skill_id, |_| Ok(false))
+}
+
+/// Rewrite the deployed copies of `skill_id` that are not current, and those
+/// `outdated_rules` names although they are current by the content hash.
+fn resync_copies_where(
+    store: &SkillStore,
+    skill_id: &str,
+    outdated_rules: impl Fn(&Path) -> Result<bool, AppError>,
+) -> Result<usize, AppError> {
     let skill = store
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
@@ -4534,7 +4815,8 @@ fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppE
             Path::new(&target.target_path),
             sync_engine::SyncMode::Copy,
             skill.content_hash.as_deref(),
-        ) {
+        ) && !outdated_rules(Path::new(&target.target_path))?
+        {
             continue;
         }
 
@@ -5143,6 +5425,267 @@ mod tests {
             reimport_local_skill_internal(&repo.store, "skill-1", Some(&approved)).unwrap();
         assert!(third.pending_removals.is_empty());
         assert!(!central.join("mine.txt").exists(), "the approved removal applies");
+    }
+
+    /// sm-21g: a re-import from a source without the rules the library
+    /// copy's `.gitignore` gained stops before writing anything, naming the
+    /// file and nothing of what its rules keep out of the backup.
+    #[test]
+    fn a_reimport_that_would_drop_added_ignore_rules_stops() {
+        let repo = test_repo();
+        let source = repo._tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "---\nname: gen\n---\n").unwrap();
+        fs::write(source.join(".gitignore"), "dist/\n").unwrap();
+
+        let central = write_skill_dir("gen");
+        fs::write(central.join(".gitignore"), "dist/\nprivate.md\n").unwrap();
+        fs::write(central.join("private.md"), "TOP_SECRET_PRIVATE_SENTINEL").unwrap();
+        let mut record = sample_skill("skill-1", "gen", &central);
+        record.source_ref = Some(source.to_string_lossy().to_string());
+        repo.store.insert_skill(&record).unwrap();
+
+        let err = reimport_local_skill_internal(&repo.store, "skill-1", None).unwrap_err();
+        assert!(
+            err.message.starts_with("Re-import stopped"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains(".gitignore"), "{}", err.message);
+        assert!(!err.message.contains("TOP_SECRET"), "{}", err.message);
+        assert_eq!(
+            fs::read_to_string(central.join(".gitignore")).unwrap(),
+            "dist/\nprivate.md\n"
+        );
+        assert!(central.join("private.md").is_file());
+    }
+
+    /// A local skill `gen` whose library copy keeps `private.md` out of the
+    /// backup, recorded with the content hash a reindex gives it, which
+    /// counts the ignored file; and its source folder holding `source_files`.
+    fn reindexed_private_skill(repo: &TestRepo, source_files: &[(&str, &str)]) -> PathBuf {
+        let source = repo._tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("SKILL.md"), "---\nname: gen\n---\n").unwrap();
+        for (path, body) in source_files {
+            fs::write(source.join(path), body).unwrap();
+        }
+        let central = write_skill_dir("gen");
+        fs::write(central.join(".gitignore"), "private.md\n").unwrap();
+        fs::write(central.join("private.md"), "TOP_SECRET_PRIVATE_SENTINEL").unwrap();
+        let mut record = sample_skill("skill-1", "gen", &central);
+        record.source_ref = Some(source.to_string_lossy().to_string());
+        record.content_hash = Some(crate::core::content_hash::hash_directory(&central).unwrap());
+        repo.store.insert_skill(&record).unwrap();
+        central
+    }
+
+    /// AGY BLOCKER-1: a content hash that matches the folder says nothing
+    /// about the files the rules ignore, so it skips no check.
+    #[test]
+    fn a_reimport_or_relink_over_a_reindexed_private_file_stops() {
+        let repo = test_repo();
+        let central = reindexed_private_skill(
+            &repo,
+            &[
+                (".gitignore", "private.md\n"),
+                ("private.md", "the source's own notes"),
+            ],
+        );
+        let source = repo._tmp.path().join("source");
+
+        let reimport = reimport_local_skill_internal(&repo.store, "skill-1", None).unwrap_err();
+        let relink =
+            relink_local_skill_internal(&repo.store, "skill-1", &source.to_string_lossy(), None)
+                .unwrap_err();
+        for (action, err) in [("Re-import", reimport), ("Relink", relink)] {
+            assert!(
+                err.message.starts_with(&format!("{action} stopped")),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message
+                    .contains("replace files that no backup holds: private.md"),
+                "{}",
+                err.message
+            );
+            assert!(!err.message.contains("TOP_SECRET"), "{}", err.message);
+        }
+        assert_eq!(
+            fs::read_to_string(central.join("private.md")).unwrap(),
+            "TOP_SECRET_PRIVATE_SENTINEL"
+        );
+    }
+
+    /// Codex #12, AGY MINOR-6: without a recorded baseline every rule of the
+    /// library copy is the owner's, and an exception that cancels one drops it,
+    /// before the file it protects exists.
+    #[test]
+    fn a_reimport_whose_exception_cancels_an_added_rule_stops() {
+        for incoming in ["private.md\n!private.md\n", "private.md\n!*.md\n"] {
+            let repo = test_repo();
+            let central = reindexed_private_skill(&repo, &[(".gitignore", incoming)]);
+            fs::remove_file(central.join("private.md")).unwrap();
+
+            let err = reimport_local_skill_internal(&repo.store, "skill-1", None).unwrap_err();
+            assert!(
+                err.message.starts_with("Re-import stopped") && err.message.contains(".gitignore"),
+                "{incoming:?}: {}",
+                err.message
+            );
+            assert_eq!(
+                fs::read_to_string(central.join(".gitignore")).unwrap(),
+                "private.md\n"
+            );
+        }
+    }
+
+    /// Codex #23: an update that changes only `.gitignore` files puts in
+    /// place a folder whose content hash is there already. When the app stops
+    /// after the update reserved its row, the next store logs it as applied
+    /// only if the new rules are on disk.
+    #[test]
+    fn an_ignore_only_update_the_app_stopped_in_is_applied_only_once_its_rules_landed() {
+        let repo = test_repo();
+        let dir = write_skill_dir("rules");
+        fs::write(dir.join(".gitignore"), "dist/\n").unwrap();
+        let content_hash = crate::core::content_hash::hash_directory(&dir).unwrap();
+        let skill = SkillRecord {
+            content_hash: Some(content_hash.clone()),
+            ..sample_skill("rules", "rules", &dir)
+        };
+        repo.store.upsert_skill(&skill).unwrap();
+        let db = central_repo::base_dir().join("test.db");
+        let new_rules = [crate::core::baseline::BaselineFile {
+            path: ".gitignore".to_string(),
+            sha256: crate::core::baseline::folded_sha256(b"dist/\nbuild/\n"),
+        }];
+        // The update decides and reserves its row in a store that then stops.
+        let stopped_after_reserving = || {
+            let app = SkillStore::new(&db).unwrap();
+            let decided = UpdateSkillResult {
+                skill: managed_skill_by_id(&app, "rules").unwrap(),
+                content_changed: true,
+                pending_removals: Vec::new(),
+                removal_approval: None,
+                pending_overwrites: Vec::new(),
+                overwrite_reason: None,
+                merge: None,
+                attempted: AttemptedSource::default(),
+            };
+            let lands = crate::core::audit_log::AppliedUpdate {
+                skill_dir: skill.central_path.clone(),
+                content_hash: content_hash.clone(),
+            };
+            reserve_applied_audit_row(&app, &decided, lands, &new_rules).unwrap();
+        };
+        let update_rows_once_reopened = || {
+            let reopened = SkillStore::new(&db).unwrap();
+            let rows = reopened.list_audit(None).unwrap();
+            rows.into_iter()
+                .filter(|row| row.action == "update")
+                .count()
+        };
+
+        stopped_after_reserving();
+        assert_eq!(update_rows_once_reopened(), 0, "stopped before the swap");
+
+        stopped_after_reserving();
+        fs::write(dir.join(".gitignore"), "dist/\nbuild/\n").unwrap();
+        assert_eq!(update_rows_once_reopened(), 1, "stopped after the swap");
+    }
+
+    /// Codex #21: a copy whose `.gitignore` files cannot be read was neither
+    /// checked nor rewritten, so the record of the rules an update replaced
+    /// stays for the retry that can read them.
+    #[test]
+    fn a_copy_whose_rules_cannot_be_read_keeps_the_replaced_rules_record() {
+        use crate::core::baseline::{
+            ignore_manifest_of, remember_replaced_ignore_files, replaced_ignore_files,
+        };
+        let repo = test_repo();
+        let central = write_skill_dir("rules");
+        fs::write(central.join(".gitignore"), "dist/\nbuild/\n").unwrap();
+        let content_hash = crate::core::content_hash::hash_directory(&central).unwrap();
+        repo.store
+            .insert_skill(&SkillRecord {
+                content_hash: Some(content_hash.clone()),
+                ..sample_skill("skill-1", "rules", &central)
+            })
+            .unwrap();
+        // Deployed before the update: current by the hash, behind on rules.
+        let copy = repo._tmp.path().join("agent/rules");
+        fs::create_dir_all(&copy).unwrap();
+        fs::copy(central.join("SKILL.md"), copy.join("SKILL.md")).unwrap();
+        fs::write(copy.join(".gitignore"), "dist/\n").unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t1".to_string(),
+                skill_id: "skill-1".to_string(),
+                tool: "cursor".to_string(),
+                target_path: copy.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some(content_hash),
+            })
+            .unwrap();
+        let replaced = ignore_manifest_of(&copy).unwrap();
+        remember_replaced_ignore_files(
+            "skill-1",
+            &replaced,
+            &ignore_manifest_of(&central).unwrap(),
+        )
+        .unwrap();
+
+        {
+            let _unreadable = crate::core::fail_points::arm("resync.read_copy_rules");
+            resync_copies_after_update(&repo.store, "skill-1", &central).unwrap_err();
+        }
+        assert_eq!(replaced_ignore_files("skill-1").unwrap(), vec![replaced]);
+        assert_eq!(
+            fs::read_to_string(copy.join(".gitignore")).unwrap(),
+            "dist/\n"
+        );
+
+        resync_copies_after_update(&repo.store, "skill-1", &central).unwrap();
+        assert_eq!(
+            fs::read_to_string(copy.join(".gitignore")).unwrap(),
+            "dist/\nbuild/\n"
+        );
+        assert!(replaced_ignore_files("skill-1").unwrap().is_empty());
+    }
+
+    /// Codex #11: updating an owner-only skill folder copies its private
+    /// note once more, into a staging folder only this user can open, and
+    /// the folder it swaps in is no more open than the one it replaces.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_keeps_an_owner_only_skill_folder_owner_only() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let _repo = test_repo();
+        let central = write_skill_dir("owner-only");
+        fs::write(central.join(".gitignore"), "private.md\n").unwrap();
+        fs::write(central.join("private.md"), "mine").unwrap();
+        fs::set_permissions(central.join("private.md"), Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&central, Permissions::from_mode(0o700)).unwrap();
+
+        // The update's own steps: stage the new version, then swap it in.
+        let stage = StagedSkill::new(&central.to_string_lossy()).unwrap();
+        installer::install_skill_dir_to_destination(&central, "owner-only", &stage.contents())
+            .unwrap();
+        assert_eq!(mode_of(&stage.root), 0o700, "the staging folder");
+        swap_skill_directory(&stage.contents(), &central).unwrap();
+
+        assert_eq!(mode_of(&central), 0o700, "the skill folder");
+        assert_eq!(
+            fs::read_to_string(central.join("private.md")).unwrap(),
+            "mine"
+        );
     }
 
     fn write_skill_at(root: &Path, rel: &str) -> PathBuf {
