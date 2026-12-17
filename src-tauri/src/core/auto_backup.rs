@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime};
 
+use super::backup_commit::{self, CommitOutcome};
 use super::central_repo;
 use super::git_backup;
 use super::merge;
@@ -263,26 +264,13 @@ pub(crate) fn run_round_blocking(store: &SkillStore) -> Outcome {
         log::debug!("auto backup: exclusion scan failed (continuing): {e:#}");
     }
 
-    let mut committed = false;
-    match git_backup::has_uncommitted_changes(&skills_dir) {
-        Ok(true) => match git_backup::commit_all_unlocked(&skills_dir, AUTO_COMMIT_MESSAGE) {
-            Ok(()) => committed = true,
-            // With `core.autocrlf=true` (Git for Windows' default) a checkout
-            // leaves metadata in CRLF and the projection above rewrites it in
-            // LF: status reports it modified until `git add` normalizes it back
-            // and finds nothing to commit. Same case as the pre-merge step in
-            // `merge::apply` (#681). A clean tree after staging is not a failure.
-            Err(e) => match git_backup::has_uncommitted_changes(&skills_dir) {
-                Ok(false) => {
-                    log::info!("auto backup: changes were line endings only; nothing to commit")
-                }
-                Ok(true) => return Outcome::Failed(format!("{e:#}")),
-                Err(e) => return Outcome::Failed(format!("{e:#}")),
-            },
-        },
-        Ok(false) => {}
+    // Changes in line endings only stage to nothing and come back `Unchanged`;
+    // a commit that Git or a hook refuses is a failure even when the hook left
+    // the tree clean (sm-qce).
+    let committed = match backup_commit::commit_pending_unlocked(&skills_dir, AUTO_COMMIT_MESSAGE) {
+        Ok(outcome) => outcome == CommitOutcome::Committed,
         Err(e) => return Outcome::Failed(format!("{e:#}")),
-    }
+    };
 
     if status.behind > 0 {
         // The system engine never line-merges in the background — the local
@@ -517,6 +505,37 @@ mod tests {
 
         assert_eq!(run_round_blocking(&env.store), Outcome::UpToDate);
         assert_eq!(env.store.get_setting(SETTING_LAST_ERROR).unwrap(), None);
+    }
+
+    /// A commit that a hook refuses fails the round, also when the hook put the
+    /// committed content back and left the tree clean (sm-qce).
+    #[test]
+    fn a_refused_commit_fails_the_round_whatever_the_tree_looks_like() {
+        use crate::core::merge::apply::test_hooks::{
+            REFUSING_HOOK, UNDOING_HOOK, install_pre_commit_hook,
+        };
+
+        let env = test_env();
+        std::fs::create_dir_all(env.skills_dir.join("skill-a")).unwrap();
+        std::fs::write(env.skills_dir.join("skill-a/SKILL.md"), "content").unwrap();
+        assert_eq!(run_round_blocking(&env.store), Outcome::BackedUp);
+        let head_before = git_out(&env.skills_dir, &["rev-parse", "HEAD"]);
+
+        for (hook, leaves_clean_tree) in [(UNDOING_HOOK, true), (REFUSING_HOOK, false)] {
+            install_pre_commit_hook(&env.skills_dir, hook);
+            std::fs::write(env.skills_dir.join("skill-a/SKILL.md"), "local edit").unwrap();
+
+            match run_round_blocking(&env.store) {
+                Outcome::Failed(msg) => assert!(msg.contains("refused by policy"), "{msg}"),
+                other => panic!("expected the refused commit to fail the round, got {other:?}"),
+            }
+            assert_eq!(
+                !git_backup::has_uncommitted_changes(&env.skills_dir).unwrap(),
+                leaves_clean_tree
+            );
+            assert_eq!(git_out(&env.skills_dir, &["rev-parse", "HEAD"]), head_before);
+            assert_eq!(git_out(&env.remote, &["rev-parse", "main"]), head_before);
+        }
     }
 
     #[test]
