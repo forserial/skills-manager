@@ -53,6 +53,11 @@ pub fn resolve_conflict_unlocked(
     let safety_tag = git_backup::create_snapshot_tag_unlocked(skills_dir)?;
 
     let repo = Repository::open(skills_dir).context("failed to open skills repository")?;
+    // sm-awi: what the safety snapshot holds, whatever later happens to its tag.
+    let safety_tree = repo
+        .find_reference(&format!("refs/tags/{safety_tag}"))?
+        .peel_to_tree()?
+        .id();
     let theirs_commit = pending::ref_target(&repo, &conflict_ref(skill_id))
         .or_else(|| {
             store
@@ -68,7 +73,7 @@ pub fn resolve_conflict_unlocked(
         ResolveAction::UseRemote => {
             let theirs_commit = theirs_commit
                 .context("remote version of this conflict is no longer available")?;
-            apply_use_remote(&repo, skills_dir, skill_id, theirs_commit)?;
+            apply_use_remote(&repo, skills_dir, skill_id, theirs_commit, safety_tree)?;
         }
         ResolveAction::KeepBoth => {
             let theirs_commit = theirs_commit
@@ -105,6 +110,7 @@ fn apply_use_remote(
     skills_dir: &Path,
     skill_id: &str,
     theirs_commit: Oid,
+    safety_tree: Oid,
 ) -> Result<()> {
     let theirs_tree = repo.find_commit(theirs_commit)?.tree()?;
     let theirs_snap = snapshot::read_snapshot(repo, &theirs_tree)
@@ -114,7 +120,7 @@ fn apply_use_remote(
     let meta_file = worktree_meta_path(skills_dir, skill_id);
     // Every path below removes the local folder (sm-tw2).
     if let Some(meta) = &local_meta {
-        local_only_files::ensure_use_remote_loses_nothing(skills_dir, &meta.path)?;
+        local_only_files::ensure_use_remote_loses_nothing(skills_dir, safety_tree, &meta.path)?;
     }
 
     let Some(theirs_skill) = theirs_snap.skills.get(skill_id) else {

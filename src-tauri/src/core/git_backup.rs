@@ -1503,10 +1503,9 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
     if !tag.starts_with("sm-v-") {
         anyhow::bail!("Invalid snapshot tag");
     }
-    run_git_checked(
-        skills_dir,
-        &["rev-parse", "-q", "--verify", &format!("refs/tags/{tag}")],
-    )?;
+    // sm-awi: every step below takes the trees by id, so a tag that moves or
+    // goes away meanwhile changes neither the restore nor its rollback.
+    let target = tree_of(skills_dir, &format!("refs/tags/{tag}"))?;
 
     log::info!("git restore: switching skills library to {tag}");
 
@@ -1515,12 +1514,19 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
     // to from the backup history. This is what makes restore always undoable.
     backup_commit::commit_pending_unlocked(skills_dir, "backup before restore")?;
     let safety_tag = create_snapshot_tag_unlocked(skills_dir)?;
-    local_only_files::ensure_restore_loses_nothing(skills_dir, tag)?; // sm-tw2
+    let safety = tree_of(skills_dir, &format!("refs/tags/{safety_tag}"))?;
+    local_only_files::ensure_restore_loses_nothing(skills_dir, oid(&safety)?, oid(&target)?)?; // sm-tw2
+    // Git checks the whole checkout before it writes a file. When it refuses
+    // there, the tree is as it was, and no rollback runs over it (sm-awi).
+    crate::core::fail_points::hit("restore.check_checkout")
+        .map_err(anyhow::Error::from)
+        .and_then(|()| run_git_checked(skills_dir, &["read-tree", "--reset", "-u", "-n", &target]))
+        .context("Restore stopped before it changed any file")?;
 
     let restore_result: Result<()> = (|| {
         // Align working tree + index to snapshot tree exactly (including deletions),
         // then commit as a forward change.
-        run_git_checked(skills_dir, &["read-tree", "--reset", "-u", tag])?;
+        run_git_checked(skills_dir, &["read-tree", "--reset", "-u", &target])?;
 
         // Sticky protocol marker (§6): a pre-protocol snapshot self-heals on
         // the restore commit instead of resurrecting a marker-less tree.
@@ -1555,16 +1561,49 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
             log::info!("git restore: completed restore to {tag} (safety point {safety_tag})");
             Ok(safety_tag)
         }
-        Err(err) => {
-            // Best-effort rollback to the safety point (pre-restore HEAD). First
-            // forget what `add -A` staged: the snapshot can lack a rule for a
-            // local-only file, and the rollback would delete it (sm-tw2).
-            let _ = run_git_checked(skills_dir, &["read-tree", "--reset", tag]);
-            let _ = run_git_checked(skills_dir, &["read-tree", "--reset", "-u", &safety_tag]);
-            Err(err)
-                .context("Restore failed after mutating working tree; attempted automatic rollback")
-        }
+        Err(err) => Err(roll_back_restore(skills_dir, &target, &safety, &safety_tag, err)),
     }
+}
+
+/// Put the library back at the safety snapshot after a restore failed part
+/// way, and return `failure` with what the rollback did.
+///
+/// First the index forgets what the restore staged: a file that only the
+/// restore put into the index would otherwise be deleted from disk (sm-tw2).
+/// When that fails, the working files stay as they are (sm-awi).
+fn roll_back_restore(
+    skills_dir: &Path,
+    target: &str,
+    safety: &str,
+    safety_tag: &str,
+    failure: anyhow::Error,
+) -> anyhow::Error {
+    let index_reset = crate::core::fail_points::hit("restore.rollback_index")
+        .map_err(anyhow::Error::from)
+        .and_then(|()| run_git_checked(skills_dir, &["read-tree", "--reset", target]));
+    if let Err(e) = index_reset {
+        return failure.context(format!(
+            "Restore failed part way, and its automatic rollback left the files as they are: \
+             resetting the index failed ({e:#}). The state before the restore is the \
+             snapshot {safety_tag}"
+        ));
+    }
+    if let Err(e) = run_git_checked(skills_dir, &["read-tree", "--reset", "-u", safety]) {
+        return failure.context(format!(
+            "Restore failed part way, and its automatic rollback failed too ({e:#}). The state \
+             before the restore is the snapshot {safety_tag}"
+        ));
+    }
+    failure.context("Restore failed after mutating working tree; attempted automatic rollback")
+}
+
+/// The id of the tree at `revision`.
+fn tree_of(skills_dir: &Path, revision: &str) -> Result<String> {
+    run_git(skills_dir, &["rev-parse", "-q", "--verify", &format!("{revision}^{{tree}}")])
+}
+
+fn oid(id: &str) -> Result<git2::Oid> {
+    git2::Oid::from_str(id).with_context(|| format!("not an object id: {id}"))
 }
 
 /// Clone variant that refuses to merge a populated non-git directory into the

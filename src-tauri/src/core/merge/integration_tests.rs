@@ -19,6 +19,7 @@ use crate::core::sync_metadata::{self, SkillMetaFile, SourceMeta};
 use crate::core::{central_repo, git_backup};
 
 mod commit_step_tests; // sm-m4g
+mod hidden_edit_tests; // sm-awi
 mod local_only_files_tests; // sm-tw2
 
 struct Device {

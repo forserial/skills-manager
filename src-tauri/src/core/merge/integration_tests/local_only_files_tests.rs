@@ -8,19 +8,19 @@ use super::commit_step_tests::{
 };
 use super::*;
 
-fn write_file(device: &Device, path: &str, content: &str) {
+pub(super) fn write_file(device: &Device, path: &str, content: &str) {
     let file = device.skills.join(path);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(file, content).unwrap();
 }
 
-fn read_file(device: &Device, path: &str) -> String {
+pub(super) fn read_file(device: &Device, path: &str) -> String {
     std::fs::read_to_string(device.skills.join(path)).unwrap()
 }
 
 /// Every file of the library with its content. Line endings are left out of the
 /// comparison: the commit step normalizes them in the files that the app writes.
-fn library_files(device: &Device) -> BTreeMap<String, String> {
+pub(super) fn library_files(device: &Device) -> BTreeMap<String, String> {
     walkdir::WalkDir::new(&device.skills)
         .into_iter()
         .filter_entry(|entry| entry.path() != device.skills.join(".git"))
@@ -45,7 +45,7 @@ fn add_repository(device: &Device, path: &str) {
     git(&repository, &["commit", "-q", "-m", "nested"]);
 }
 
-fn files_in_head(device: &Device) -> Vec<String> {
+pub(super) fn files_in_head(device: &Device) -> Vec<String> {
     git(&device.skills, &["ls-tree", "-r", "--name-only", "HEAD"])
         .lines()
         .map(ToOwned::to_owned)
@@ -81,7 +81,7 @@ fn device_with_files_taken_out_of_the_backup(
 
 /// Restores `tag`, checks that nothing in the library changed and that no commit
 /// was made, and returns the error.
-fn stopped_restore(device: &Device, tag: &str) -> String {
+pub(super) fn stopped_restore(device: &Device, tag: &str) -> String {
     let files_before = library_files(device);
     let head_before = commit_of(device, "HEAD");
 
@@ -305,11 +305,11 @@ fn a_restore_that_fails_and_is_undone_keeps_a_local_only_file() {
 
 /// The private file of each device below, kept out of the backup by an ignore
 /// file inside the skill.
-const PRIVATE: &str = "alpha/private.md";
+pub(super) const PRIVATE: &str = "alpha/private.md";
 
 /// A and B changed the same skill and A pulled, so A has one conflict waiting
 /// for a decision. A's copy of the skill is in "alpha".
-fn device_with_a_conflict(env: &Env, change_on_b: impl Fn(&Device)) -> Device {
+pub(super) fn device_with_a_conflict(env: &Env, change_on_b: impl Fn(&Device)) -> Device {
     let (a, b) = seeded_pair(env);
     b.activate();
     change_on_b(&b);
@@ -325,25 +325,25 @@ fn device_with_a_conflict(env: &Env, change_on_b: impl Fn(&Device)) -> Device {
     a
 }
 
-fn edit_on_b(b: &Device) {
+pub(super) fn edit_on_b(b: &Device) {
     b.write_skill("skill-1", "alpha", "edited on B");
 }
 
-fn delete_on_b(b: &Device) {
+pub(super) fn delete_on_b(b: &Device) {
     b.remove_skill("skill-1", "alpha");
 }
 
-fn move_and_edit_on_b(b: &Device) {
+pub(super) fn move_and_edit_on_b(b: &Device) {
     std::fs::rename(b.skills.join("alpha"), b.skills.join("beta")).unwrap();
     b.write_skill("skill-1", "beta", "edited on B");
 }
 
-fn resolve(device: &Device, action: ResolveAction) -> anyhow::Result<String> {
+pub(super) fn resolve(device: &Device, action: ResolveAction) -> anyhow::Result<String> {
     resolve_conflict_unlocked(&device.store, &device.skills, "skill-1", action)
 }
 
 /// What the database and the repository say about the skill and its conflict.
-fn records_of(device: &Device) -> String {
+pub(super) fn records_of(device: &Device) -> String {
     let skills = device.store.get_all_skills().unwrap();
     let conflicts = device.store.list_pending_conflicts().unwrap();
     let pinned = git(&device.skills, &["rev-parse", &conflict_ref("skill-1")]);
@@ -352,7 +352,7 @@ fn records_of(device: &Device) -> String {
 
 /// Chooses "Use remote", checks that the library, the conflict and the database
 /// are as they were, and returns the error.
-fn stopped_use_remote(device: &Device) -> String {
+pub(super) fn stopped_use_remote(device: &Device) -> String {
     let files_before = library_files(device);
     let records_before = records_of(device);
     let head_before = commit_of(device, "HEAD");

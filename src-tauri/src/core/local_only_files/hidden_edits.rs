@@ -1,0 +1,147 @@
+//! sm-awi: edits to tracked files that the safety snapshot missed.
+//!
+//! The safety commit stages what `git add -A` sees as changed. A file marked
+//! `--assume-unchanged` or `--skip-worktree` is never looked at, and Git can
+//! take a same-size edit with an unchanged mtime for no edit at all. Such a
+//! file is tracked, so it looks backed up, yet its bytes are in no commit.
+//! A restore's `read-tree --reset -u` overwrites it without a word, and so does
+//! the removal of a skill folder by "Use remote". This module reads the file
+//! itself and compares it with the snapshot.
+
+use std::collections::BTreeSet;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context, Result};
+use git2::{ObjectType, Oid};
+
+use super::git_records;
+use crate::core::git_command::git_command;
+
+/// A file of the safety snapshot: its path, as Git writes it, and its blob.
+#[derive(Debug, Clone)]
+pub(super) struct TrackedFile {
+    pub(super) path: String,
+    pub(super) blob: Oid,
+}
+
+/// What is on disk in place of tracked files that the snapshot does not hold.
+#[derive(Debug, Default)]
+pub(super) struct Edits {
+    /// Files whose bytes differ from the snapshot, or that could not be read.
+    pub(super) changed: BTreeSet<String>,
+    /// Folders where the snapshot holds a file. What they hold is local-only.
+    pub(super) folders: BTreeSet<PathBuf>,
+}
+
+/// The tracked files that Git does not compare with the disk at all: marked
+/// `--assume-unchanged`, alone or with `--skip-worktree`. A restore's
+/// `read-tree --reset -u` rewrites any of them whose size or time changed,
+/// even when the restored snapshot holds the same file.
+pub(super) fn assumed_unchanged(skills_dir: &Path) -> Result<Vec<String>> {
+    // `ls-files -v` writes a lower-case tag for such a file.
+    Ok(git_records(skills_dir, &["ls-files", "-z", "-v"])?
+        .into_iter()
+        .filter_map(|record| {
+            let (tag, path) = record.split_once(' ')?;
+            tag.chars()
+                .all(|c| c.is_ascii_lowercase())
+                .then(|| path.to_string())
+        })
+        .collect())
+}
+
+/// The files of `tracked` whose bytes on disk the snapshot does not hold. A
+/// file that is not on disk is safe: nothing of it would be lost. That
+/// includes a sparse entry left out of the checkout on purpose.
+pub(super) fn find(skills_dir: &Path, tracked: &[TrackedFile]) -> Result<Edits> {
+    let mut edits = Edits::default();
+    let mut unsure = Vec::new();
+    for file in tracked {
+        let on_disk = skills_dir.join(&file.path);
+        let found = match std::fs::symlink_metadata(&on_disk) {
+            Ok(found) => found,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => {
+                edits.changed.insert(file.path.clone());
+                continue;
+            }
+        };
+        if found.is_dir() {
+            edits.folders.insert(PathBuf::from(&file.path));
+        } else if found.is_symlink() {
+            if link_blob(&on_disk).ok() != Some(file.blob) {
+                edits.changed.insert(file.path.clone());
+            }
+        } else if Oid::hash_file(ObjectType::Blob, &on_disk).ok() != Some(file.blob) {
+            unsure.push(file);
+        }
+    }
+
+    // Git may store a file other than its bytes on disk: line endings and
+    // filters. It is held when Git would store it as the snapshot's blob.
+    for (file, blob) in unsure.iter().zip(clean_blobs(skills_dir, &unsure)) {
+        if blob != Some(file.blob) {
+            edits.changed.insert(file.path.clone());
+        }
+    }
+    Ok(edits)
+}
+
+/// The blob Git stores for a symbolic link: the path it points to.
+fn link_blob(link: &Path) -> Result<Oid> {
+    let target = std::fs::read_link(link)?.to_string_lossy().replace('\\', "/");
+    Ok(Oid::hash_object(ObjectType::Blob, target.as_bytes())?)
+}
+
+/// The blob `git add` would make of each file, through the line-ending
+/// conversion and the filters its attributes name. `None` for a file Git
+/// cannot read or convert: it counts as changed.
+fn clean_blobs(skills_dir: &Path, files: &[&TrackedFile]) -> Vec<Option<Oid>> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    // A path with a line break cannot be passed one per line.
+    let listable = files.iter().all(|file| !file.path.contains(['\n', '\r']));
+    if listable {
+        if let Ok(blobs) = hash_listed(skills_dir, files) {
+            return blobs;
+        }
+    }
+    // One file broke the whole list: hash them one by one.
+    files
+        .iter()
+        .map(|file| {
+            git_records(skills_dir, &["hash-object", "--", &file.path])
+                .ok()
+                .and_then(|out| out.first().and_then(|line| Oid::from_str(line.trim()).ok()))
+        })
+        .collect()
+}
+
+fn hash_listed(skills_dir: &Path, files: &[&TrackedFile]) -> Result<Vec<Option<Oid>>> {
+    let mut child = git_command()
+        .arg("-C")
+        .arg(skills_dir)
+        .args(["hash-object", "--stdin-paths"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to run git")?;
+    let listing: String = files.iter().map(|file| format!("{}\n", file.path)).collect();
+    let mut stdin = child.stdin.take().context("git hash-object has no input")?;
+    let written = stdin.write_all(listing.as_bytes());
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    written?;
+    anyhow::ensure!(output.status.success(), "git hash-object failed");
+
+    let blobs: Vec<Option<Oid>> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| Oid::from_str(line.trim()).ok())
+        .collect();
+    anyhow::ensure!(blobs.len() == files.len(), "git hash-object skipped a file");
+    Ok(blobs)
+}
