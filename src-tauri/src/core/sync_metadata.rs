@@ -1001,7 +1001,7 @@ pub(crate) fn ensure_skill_metadata_unlocked(store: &SkillStore, skill_id: &str)
         )
     })?;
     let tags = store.get_tags_map()?.remove(skill_id).unwrap_or_default();
-    write_skill_record(&file, &skill_meta(&skill, &tags)?)
+    write_skill_record(&file, &skill_meta(&skill, &tags, Some(&file))?)
 }
 
 /// What the owner changed of one skill, as [`note_skill_edit_unlocked`]
@@ -1367,7 +1367,8 @@ fn write_skill_records_from_db(
         };
         let waits_for_its_own = rewrite == Rewrite::KeepExisting && kept_edits.edits_skill(&skill.id);
         if rewrite.may_write(&path, held) && !waits_for_its_own {
-            let meta = skill_meta(&skill, &tags.remove(&skill.id).unwrap_or_default())?;
+            let meta =
+                skill_meta(&skill, &tags.remove(&skill.id).unwrap_or_default(), Some(&path))?;
             written.push((path.clone(), meta));
         }
         kept.insert(skill.id, path);
@@ -1494,8 +1495,9 @@ fn write_while_deferred(store: &SkillStore, mut deferral: Deferral) -> Result<()
             if !matches!(records.standing(&skill.id, &key)?, RecordStanding::Unrecorded) {
                 continue;
             }
-            let meta = skill_meta(&skill, &tags.remove(&skill.id).unwrap_or_default())?;
-            write_skill_record(&skill_record_path(&skill.id), &meta)?;
+            let file = skill_record_path(&skill.id);
+            let meta = skill_meta(&skill, &tags.remove(&skill.id).unwrap_or_default(), Some(&file))?;
+            write_skill_record(&file, &meta)?;
             records.add(meta);
         }
     }
@@ -1659,8 +1661,9 @@ fn write_missing_skill_records_unlocked(store: &SkillStore, ids: &[String]) -> R
             // before that arrives. It waits for that record (sm-2eo.7 R16).
             RecordStanding::Unrecorded if edits.edits_skill(id) => {}
             RecordStanding::Unrecorded => {
-                let meta = skill_meta(&skill, &tags.remove(id).unwrap_or_default())?;
-                write_skill_record(&skill_record_path(id), &meta)?;
+                let file = skill_record_path(id);
+                let meta = skill_meta(&skill, &tags.remove(id).unwrap_or_default(), Some(&file))?;
+                write_skill_record(&file, &meta)?;
                 records.add(meta);
                 settled.push(id.clone());
             }
@@ -1885,13 +1888,18 @@ pub(crate) fn with_device_source(
     }
 }
 
-/// The record of `skill`, with `tags`.
-fn skill_meta(skill: &SkillRecord, tags: &[String]) -> Result<SkillMetaFile> {
+/// The record of `skill`, with `tags`, to be written over the one at
+/// `existing_record` (if any).
+fn skill_meta(
+    skill: &SkillRecord,
+    tags: &[String],
+    existing_record: Option<&Path>,
+) -> Result<SkillMetaFile> {
     let path = relative_skill_path(&skill.central_path)?;
     let meta = SkillMetaFile {
         schema_version: SCHEMA_VERSION,
         skill_id: skill.id.clone(),
-        name: name_to_record(skill),
+        name: name_to_record(skill, existing_record),
         path_key: path_key(&path),
         path,
         enabled: skill.enabled,
@@ -1905,11 +1913,56 @@ fn skill_meta(skill: &SkillRecord, tags: &[String]) -> Result<SkillMetaFile> {
 /// infer it from the folder. An ordinary skill's record stays the bytes it
 /// was, which a three-way backup merge would otherwise take for an edit, and
 /// a remote deletion of it for a conflict (9d54a1c, sm-vy4).
-fn name_to_record(skill: &SkillRecord) -> Option<String> {
+///
+/// What the folder would say is known only once its SKILL.md is read
+/// (sm-1pg.3 A2). While the folder or its SKILL.md cannot be read (an
+/// unmounted drive, a link leading nowhere), the record keeps the name, so
+/// that a reindex once SKILL.md is back does not take the name it gives.
+/// Without a SKILL.md, a name that is the folder's is kept only where the
+/// record at `existing_record` keeps it already.
+fn name_to_record(skill: &SkillRecord, existing_record: Option<&Path>) -> Option<String> {
+    if skill.name.trim().is_empty() {
+        return None;
+    }
     let dir = Path::new(&skill.central_path);
-    let inferred = name_from_folder(dir, skill_metadata::parse_skill_md(dir).name);
-    let is_custom = skill.name != inferred && !skill.name.trim().is_empty();
+    let is_custom = match skill_md_state(dir) {
+        SkillMdState::Readable => {
+            skill.name != name_from_folder(dir, skill_metadata::parse_skill_md(dir).name)
+        }
+        SkillMdState::Unreadable => true,
+        SkillMdState::Missing => {
+            skill.name != name_from_folder(dir, None)
+                || existing_record
+                    .and_then(|file| read_record::<SkillMetaFile>(file).ok().flatten())
+                    .is_some_and(|record| record.installed_name() == Some(skill.name.as_str()))
+        }
+    };
     is_custom.then(|| skill.name.clone())
+}
+
+/// Whether the SKILL.md of a skill folder can be read now.
+enum SkillMdState {
+    Readable,
+    /// The folder is readable and holds no SKILL.md.
+    Missing,
+    /// The folder, or the SKILL.md it lists, cannot be read.
+    Unreadable,
+}
+
+fn skill_md_state(dir: &Path) -> SkillMdState {
+    if !dir.is_dir() || fs::read_dir(dir).is_err() {
+        return SkillMdState::Unreadable;
+    }
+    for candidate in ["SKILL.md", "skill.md"] {
+        let file = dir.join(candidate);
+        match fs::symlink_metadata(&file) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return SkillMdState::Unreadable,
+            Ok(_) if fs::read_to_string(&file).is_err() => return SkillMdState::Unreadable,
+            Ok(_) => return SkillMdState::Readable,
+        }
+    }
+    SkillMdState::Missing
 }
 
 /// The source of `skill`, as its record holds it: a local skill's folder is
@@ -2824,7 +2877,7 @@ mod tests {
         repo.store.insert_skill(&skill).unwrap();
         write_all_from_db(&repo.store).unwrap();
         let canonical = skill_record_path("known");
-        let incoming = skill_meta(&skill, &["from-device".into()]).unwrap();
+        let incoming = skill_meta(&skill, &["from-device".into()], None).unwrap();
         fs::write(&canonical, b"{").unwrap();
 
         // Pause the full writer before its stale sweep. It allocates no
@@ -2850,7 +2903,7 @@ mod tests {
         write_all_from_db(&repo.store).unwrap();
         reindex_from_metadata(&repo.store).unwrap();
         let canonical = skill_record_path("known");
-        let incoming = skill_meta(&skill, &["delivered".into()]).unwrap();
+        let incoming = skill_meta(&skill, &["delivered".into()], None).unwrap();
         fs::write(&canonical, b"{").unwrap();
         write_all_from_db(&repo.store).unwrap();
         atomic_write_json(&canonical, &incoming).unwrap();
@@ -3108,6 +3161,105 @@ mod tests {
         write_all_from_db_unlocked(&repo.store).unwrap();
         reindex_from_metadata_unlocked(&restored).unwrap();
         assert_eq!(name_of(&restored, "skill-1"), "my-custom-name");
+    }
+
+    /// Makes `link` a link to the folder `target` (a junction where Windows
+    /// refuses a symbolic link), or answers false when the system refuses.
+    fn link_folder(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(target, link).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|out| out.status.success());
+        made
+    }
+
+    /// A skill installed under its folder's name, whose SKILL.md names it
+    /// otherwise: a record written while the folder is a link leading
+    /// nowhere keeps the name, and a restore once the folder is back gives
+    /// the skill that name, not SKILL.md's (sm-1pg.3 A2).
+    #[test]
+    fn a_name_written_while_the_folder_is_out_of_reach_survives_a_restore() {
+        let repo = test_repo();
+        let drive = repo._tmp.path().join("drive");
+        let target = drive.join("team-guide");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("SKILL.md"), "---\nname: upstream-guide\n---\n").unwrap();
+        let link = central_repo::skills_dir().join("team-guide");
+        if !link_folder(&target, &link) {
+            eprintln!("skipped: cannot create a directory link here");
+            return;
+        }
+        let skill = SkillRecord { name: "team-guide".to_string(), ..sample_skill("guide", &link) };
+        repo.store.insert_skill(&skill).unwrap();
+
+        let unmounted = repo._tmp.path().join("drive-unmounted");
+        fs::rename(&drive, &unmounted).unwrap();
+        assert!(!link.is_dir());
+        write_all_from_db(&repo.store).unwrap();
+        assert_eq!(record_json("guide")["name"], "team-guide");
+
+        fs::rename(&unmounted, &drive).unwrap();
+        let restored = SkillStore::new(&central_repo::base_dir().join("restored.db")).unwrap();
+        reindex_from_metadata_unlocked(&restored).unwrap();
+        assert_eq!(name_of(&restored, "guide"), "team-guide");
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        assert_eq!(name_of(&repo.store, "guide"), "team-guide");
+    }
+
+    /// The same, for a folder in reach whose SKILL.md cannot be read: held
+    /// open by another program on Windows, a link leading nowhere elsewhere.
+    /// Without a SKILL.md, a name that is the folder's stays in a record
+    /// that keeps it and is not added to one that does not.
+    #[test]
+    fn a_name_written_while_skill_md_cannot_be_read_survives_a_restore() {
+        let repo = test_repo();
+        let notes = central_repo::skills_dir().join("team-notes");
+        fs::create_dir_all(&notes).unwrap();
+        let skill_md = notes.join("SKILL.md");
+        fs::write(&skill_md, "---\nname: upstream-notes\n---\n").unwrap();
+        let skill = SkillRecord { name: "team-notes".to_string(), ..sample_skill("notes", &notes) };
+        repo.store.insert_skill(&skill).unwrap();
+
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(0).open(&skill_md).unwrap()
+        };
+        #[cfg(unix)]
+        let held = {
+            let away = repo._tmp.path().join("SKILL.md.away");
+            fs::rename(&skill_md, &away).unwrap();
+            std::os::unix::fs::symlink(repo._tmp.path().join("nowhere"), &skill_md).unwrap();
+            away
+        };
+        assert!(fs::read_to_string(&skill_md).is_err());
+        write_all_from_db(&repo.store).unwrap();
+        assert_eq!(record_json("notes")["name"], "team-notes");
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        {
+            fs::remove_file(&skill_md).unwrap();
+            fs::rename(&held, &skill_md).unwrap();
+        }
+
+        let restored = SkillStore::new(&central_repo::base_dir().join("restored.db")).unwrap();
+        reindex_from_metadata_unlocked(&restored).unwrap();
+        assert_eq!(name_of(&restored, "notes"), "team-notes");
+
+        fs::remove_file(&skill_md).unwrap();
+        let bare = central_repo::skills_dir().join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        repo.store.insert_skill(&sample_skill("bare", &bare)).unwrap();
+        write_all_from_db(&repo.store).unwrap();
+        assert_eq!(record_json("notes")["name"], "team-notes");
+        assert!(record_json("bare").get("name").is_none());
     }
 
     /// Only a name a reindex would not infer is recorded: an ordinary
