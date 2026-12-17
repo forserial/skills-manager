@@ -89,13 +89,15 @@ fn a_git_path_keeps_every_byte() {
     assert_eq!(name_paths(&[text].into()), "alpha/caf\\xe9.md");
 }
 
-#[cfg(unix)]
+/// macOS (APFS) refuses a name that is not UTF-8 with EILSEQ, so no such
+/// file can be made there.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn write_by_bytes(dir: &std::path::Path, name: &[u8], content: &str) {
     use std::os::unix::ffi::OsStrExt;
     std::fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), content).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_file_whose_name_is_not_utf8_is_read_by_its_bytes() {
     let library = library();
@@ -226,4 +228,43 @@ fn a_checked_removal_keeps_a_file_that_arrived_after_it_looked() {
 
     assert!(why.contains("docs"), "{why}");
     assert_eq!(std::fs::read_to_string(copy.join("docs/late.md")).unwrap(), "saved late");
+}
+
+/// Makes a named pipe at `path`: opening it to read waits for a writer.
+#[cfg(unix)]
+fn make_pipe(path: &std::path::Path) {
+    let status = std::process::Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success());
+}
+
+/// Codex Reg #2: a pipe in a copy set aside is never opened, so the check
+/// never waits on it. The copy is kept instead.
+#[cfg(unix)]
+#[test]
+fn a_checked_removal_never_opens_a_pipe() {
+    let (_dir, copy) = copy_set_aside();
+    make_pipe(&copy.join("docs/pipe"));
+    let folder = copy.clone();
+
+    let looked = within_a_minute(move || checked_removal::look(&folder).map(drop).map_err(|e| format!("{e:#}")));
+
+    let why = looked.unwrap_err();
+    assert!(why.contains("is not a file, a folder or a link"), "{why}");
+    assert!(copy.join("docs/pipe").exists());
+    assert!(copy.join("SKILL.md").exists());
+}
+
+/// Nor is a pipe put in the place of a file that the check read.
+#[cfg(unix)]
+#[test]
+fn a_checked_removal_never_opens_a_pipe_put_in_place_of_a_file() {
+    let (_dir, copy) = copy_set_aside();
+    let seen = checked_removal::look(&copy).unwrap();
+    std::fs::remove_file(copy.join("docs/notes.md")).unwrap();
+    make_pipe(&copy.join("docs/notes.md"));
+
+    let why = within_a_minute(move || seen.delete().unwrap_err());
+
+    assert!(why.contains("notes.md changed"), "{why}");
+    assert!(copy.join("docs/notes.md").exists());
 }

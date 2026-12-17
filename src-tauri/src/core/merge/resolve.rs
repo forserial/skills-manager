@@ -127,8 +127,8 @@ pub fn resolve_conflict_outcome_unlocked(
         .and_then(|()| git_backup::commit_resolution_unlocked(skills_dir, &message));
     if let Err(e) = committed {
         let Some(use_remote) = use_remote else { return Err(e) };
-        // The local version is back: the baseline set for the remote one
-        // would be wrong (sm-wm7).
+        // The baseline set for the remote version goes, and the undo puts
+        // back the local one's: never the remote one's (sm-wm7, Codex #26).
         if let Err(err) = crate::core::baseline::forget_unlocked(skill_id) {
             log::warn!("could not forget the baseline of {skill_id}: {err:#}");
         }

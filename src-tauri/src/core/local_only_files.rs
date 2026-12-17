@@ -30,7 +30,7 @@ mod ignore_rules;
 mod tests;
 mod use_remote_recovery;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -110,17 +110,44 @@ pub(crate) fn ensure_restore_lets_nothing_in(skills_dir: &Path, app_files: &[&st
     Ok(())
 }
 
+/// The bytes a restore wrote to its own files, by their paths in the library.
+#[derive(Default)]
+pub(crate) struct WrittenFiles(BTreeMap<String, Vec<u8>>);
+
+impl WrittenFiles {
+    /// Notes what the restore just wrote to `path`. A file it left absent is
+    /// not noted.
+    pub(crate) fn note(&mut self, skills_dir: &Path, path: &str) -> Result<()> {
+        match std::fs::read(skills_dir.join(path)) {
+            Ok(bytes) => {
+                self.0.insert(path.to_string(), bytes);
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.0.remove(path);
+            }
+            Err(e) => return Err(e).with_context(|| format!("failed to read {path}")),
+        }
+        Ok(())
+    }
+
+    /// Whether `path` still holds what the restore wrote to it.
+    fn is_unchanged(&self, skills_dir: &Path, path: &str) -> bool {
+        self.0.get(path).is_some_and(|written| std::fs::read(skills_dir.join(path)).ok().as_ref() == Some(written))
+    }
+}
+
 /// Stops the rollback of a failed restore from the tree `target_tree`, which
 /// the index holds, to the safety snapshot `safety_tree` that would overwrite
 /// or delete a file neither tree holds: one saved while the restore ran
 /// (Codex #7). `read-tree --reset -u` writes every path the trees differ at
 /// and every tracked file that differs from the index, and clears what is in
-/// the way of either. The restore rewrites `app_files` itself.
+/// the way of either. Of the files the restore wrote itself, only those that
+/// still hold what it wrote may go.
 pub(crate) fn ensure_rollback_loses_nothing(
     skills_dir: &Path,
     safety_tree: Oid,
     target_tree: Oid,
-    app_files: &[&str],
+    written: &WrittenFiles,
 ) -> Result<()> {
     let repo = open_repository(skills_dir)?;
     let (safety_tree, target_tree) = (repo.find_tree(safety_tree)?, repo.find_tree(target_tree)?);
@@ -135,7 +162,7 @@ pub(crate) fn ensure_rollback_loses_nothing(
     rewritten.extend(hidden_edits::assumed_unchanged(skills_dir)?);
 
     let mut saved = BTreeSet::new();
-    for path in rewritten.iter().filter(|path| !app_files.contains(&path.as_str())) {
+    for path in rewritten.iter().filter(|path| !written.is_unchanged(skills_dir, path)) {
         files_at_and_in_the_way(skills_dir, path, &mut saved)?;
     }
     for tree in [&target_tree, &safety_tree] {

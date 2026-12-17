@@ -282,6 +282,29 @@ fn a_rollback_keeps_a_file_saved_over_one_the_restore_left_alone() {
     assert_the_rollback_keeps_the_late_notes(&a, &older);
 }
 
+/// A pre-commit hook that saves a rule into the root `.gitignore`, which the
+/// restore wrote itself, and refuses the restore commit.
+const IGNORE_RULE_SAVING_REFUSING_HOOK: &str =
+    "#!/bin/sh\nprintf '/late-rule\\n' >> .gitignore\necho 'refused by policy' >&2\nexit 1\n";
+
+/// Codex #7: the rollback overwrites a file the restore wrote itself only
+/// while it holds what the restore wrote. A rule saved into it since stays.
+#[test]
+fn a_rollback_keeps_a_rule_saved_into_the_gitignore_while_the_restore_ran() {
+    let env = setup();
+    let (a, older) = device_with_an_older_snapshot(&env, no_notes, no_notes);
+    install_pre_commit_hook(&a, IGNORE_RULE_SAVING_REFUSING_HOOK);
+    let head_before = commit_of(&a, "HEAD");
+
+    let message = failed_restore(&a, &older);
+
+    assert!(message.contains("refused by policy"), "{message}");
+    assert!(message.contains("left the files as they are"), "{message}");
+    assert!(message.contains("files that no backup holds were saved while it ran: .gitignore"), "{message}");
+    assert!(read_file(&a, ".gitignore").ends_with("/late-rule\n"), "{}", read_file(&a, ".gitignore"));
+    assert_eq!(commit_of(&a, "HEAD"), head_before);
+}
+
 #[test]
 fn a_checkout_that_git_refuses_is_not_rolled_back() {
     let env = setup();

@@ -13,7 +13,9 @@ use std::time::Duration;
 use super::commit_step_tests::{REFUSING_HOOK, install_pre_commit_hook};
 use super::local_only_files_tests::{library_files, records_of, resolve};
 use super::*;
+use crate::core::baseline::{self, Origin};
 use crate::core::fail_points;
+use crate::core::fork_files::{self, ForkConcern};
 use crate::core::local_only_files::{recover_use_remote_unlocked, recover_use_remote_waiting, use_remote_hooks};
 use crate::core::repo_lock::RepoLock;
 
@@ -675,6 +677,54 @@ fn the_next_start_finishes_a_use_remote_whose_commit_landed_before_it_stopped() 
     }
 }
 
+/// A remote version with a link in it, at the local path: the link is
+/// committed as Git stores one, a blob of its target under the link mode.
+fn conflict_over_a_link(env: &Env) -> Device {
+    let a = env.device_a();
+    a.write_skill("skill-1", "alpha", "base content");
+    a.commit("seed");
+    a.push();
+
+    let b = env.device_b();
+    b.activate();
+    b.write_skill("skill-1", "alpha", "edited on B");
+    git(&b.skills, &["config", "core.symlinks", "false"]);
+    std::fs::write(b.skills.join("alpha/link"), "SKILL.md").unwrap();
+    let blob = git(&b.skills, &["hash-object", "-w", "alpha/link"]);
+    git(&b.skills, &["update-index", "--add", "--cacheinfo", &format!("120000,{blob},alpha/link")]);
+    b.commit("change on B");
+    assert!(git(&b.skills, &["ls-tree", "HEAD", "alpha/link"]).starts_with("120000"));
+    b.push();
+
+    a.activate();
+    a.write_skill("skill-1", "alpha", "edited on A");
+    a.commit("edit on A");
+    a.pull();
+    assert_eq!(a.store.list_pending_conflicts().unwrap().len(), 1);
+    a
+}
+
+/// The remote copy is extracted with its link as a file that holds the
+/// target, so the commit holds the link's blob under another mode. Stopped
+/// right after that commit, before it could note it, the next start still
+/// finds the commit and finishes.
+#[test]
+fn the_next_start_finishes_a_use_remote_of_a_link_whose_commit_landed_before_it_stopped() {
+    let env = setup();
+    let a = conflict_over_a_link(&env);
+    let crash = fail_points::arm("resolve.after_commit");
+    let crashed = catch_unwind(AssertUnwindSafe(|| resolve(&a, ResolveAction::UseRemote)));
+    drop(crash);
+    assert!(crashed.is_err());
+
+    assert!(recover_use_remote_unlocked(&a.skills));
+
+    assert!(!recovery_root(&a).exists());
+    assert_eq!(a.skill_md("alpha"), "edited on B");
+    assert_eq!(std::fs::read_to_string(a.skills.join("alpha/link")).unwrap(), "SKILL.md");
+    assert!(!library_files(&a).values().any(|content| content == "edited on A"));
+}
+
 // ── Codex #17: a start that cannot settle it ──
 
 /// While another holds the repo lock, a start leaves the resolution as it is,
@@ -744,12 +794,14 @@ fn a_use_remote_that_kept_the_local_copy_still_updates_the_database_and_the_audi
 // ── Codex #26: a commit refused by a hook ──
 
 /// A pre-commit hook refuses the resolution commit after its changes were
-/// staged: the undo puts the index back as well as the files.
+/// staged: the undo puts the index back as well as the files, the skill's
+/// baseline and automatic hold included, which the resolution had changed.
 #[test]
 fn a_use_remote_whose_commit_a_hook_refuses_leaves_the_index_as_it_was() {
     for shape in SHAPES {
         let env = setup();
         let a = conflict(&env, shape);
+        let fork_files_before = with_a_baseline_and_a_hold(&a);
         let (record_before, records_before) = (record_bytes(&a), records_of(&a));
         let head_before = git(&a.skills, &["rev-parse", "HEAD"]);
 
@@ -768,5 +820,31 @@ fn a_use_remote_whose_commit_a_hook_refuses_leaves_the_index_as_it_was() {
         assert_local_version_kept(&a, shape, &record_before);
         git(&a.skills, &["diff", "--cached", "--quiet", "HEAD"]);
         assert_eq!(records_of(&a), records_before, "{shape:?}");
+        assert_eq!(fork_files_of(&a), fork_files_before, "{shape:?}");
     }
+}
+
+/// Commits a baseline and an automatic hold for the skill, as an install and
+/// an automatic update leave them, and returns their bytes. The library copy
+/// differs from the installed one, or the reindex would forget the hold.
+fn with_a_baseline_and_a_hold(a: &Device) -> [Option<Vec<u8>>; 2] {
+    let installed = a.base.join("installed");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(installed.join("SKILL.md"), "installed content").unwrap();
+    baseline::record_unlocked("skill-1", "installed-revision", Origin::Install, &installed).unwrap();
+    let hold = serde_json::json!({
+        "remote_revision": "held-revision",
+        "outcome": "held_removals",
+        "held_at": 0,
+    });
+    fork_files::write_unlocked(ForkConcern::AutoHold, "skill-1", &hold).unwrap();
+    a.commit("baseline and hold");
+    let fork_files = fork_files_of(a);
+    assert_eq!(fork_files.each_ref().map(Option::is_some), [true, true], "the baseline, the hold");
+    fork_files
+}
+
+fn fork_files_of(device: &Device) -> [Option<Vec<u8>>; 2] {
+    ["fork-baseline", "fork-auto-hold"]
+        .map(|stem| std::fs::read(device.skills.join(format!(".skills-manager/{stem}.skill-1.json"))).ok())
 }

@@ -1523,6 +1523,9 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
         .and_then(|()| run_git_checked(skills_dir, &["read-tree", "--reset", "-u", "-n", &target]))
         .context("Restore stopped before it changed any file")?;
 
+    // Codex #7: what the restore writes to its own files, noted as each is
+    // written. The rollback overwrites one only while it still holds that.
+    let mut written = local_only_files::WrittenFiles::default();
     let restore_result: Result<()> = (|| {
         // Align working tree + index to snapshot tree exactly (including deletions),
         // then commit as a forward change.
@@ -1531,6 +1534,7 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
         // sm-clv: an older snapshot can predate the app's own ignore lines
         // and its cleanup of compiled Python, as a backup commit does.
         ensure_gitignore(skills_dir)?;
+        written.note(skills_dir, ".gitignore")?;
         if let Err(e) = untrack_python_artifacts(skills_dir) {
             log::warn!("restore: could not untrack compiled-Python artifacts (continuing): {e:#}");
         }
@@ -1538,12 +1542,14 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
         // Sticky protocol marker (§6): a pre-protocol snapshot self-heals on
         // the restore commit instead of resurrecting a marker-less tree.
         protocol::ensure_protocol_file(skills_dir)?;
+        written.note(skills_dir, protocol::PROTOCOL_FILE_REL)?;
         // The snapshot's .gitignore predates the managed oversized section —
         // rebuild it before staging, or a locally-kept oversized skill would
         // ride into the restore commit. Without it nothing says which files
         // stay local, so the restore stops (sm-clv).
         apply_oversized_exclusions(skills_dir, skill_size_limit())
             .context("could not work out which oversized skills stay out of the backup")?;
+        written.note(skills_dir, ".gitignore")?;
         stage_restore(skills_dir)?;
 
         if has_staged_changes(skills_dir)? {
@@ -1567,7 +1573,7 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
             log::info!("git restore: completed restore to {tag} (safety point {safety_tag})");
             Ok(safety_tag)
         }
-        Err(err) => Err(roll_back_restore(skills_dir, &target, &safety, &safety_tag, err)),
+        Err(err) => Err(roll_back_restore(skills_dir, &target, &safety, &safety_tag, &written, err)),
     }
 }
 
@@ -1617,12 +1623,14 @@ fn has_staged_changes(skills_dir: &Path) -> Result<bool> {
 /// First the index forgets what the restore staged: a file that only the
 /// restore put into the index would otherwise be deleted from disk (sm-tw2).
 /// When that fails, the working files stay as they are (sm-awi), and so they
-/// do when a file saved while the restore ran would be overwritten (Codex #7).
+/// do when a file saved while the restore ran would be overwritten: one of
+/// the files the restore wrote itself, changed since, included (Codex #7).
 fn roll_back_restore(
     skills_dir: &Path,
     target: &str,
     safety: &str,
     safety_tag: &str,
+    written: &local_only_files::WrittenFiles,
     failure: anyhow::Error,
 ) -> anyhow::Error {
     let index_reset = crate::core::fail_points::hit("restore.rollback_index")
@@ -1636,7 +1644,7 @@ fn roll_back_restore(
         ));
     }
     let loses_nothing = oid(safety).and_then(|safety| {
-        local_only_files::ensure_rollback_loses_nothing(skills_dir, safety, oid(target)?, &RESTORE_APP_FILES)
+        local_only_files::ensure_rollback_loses_nothing(skills_dir, safety, oid(target)?, written)
     });
     if let Err(e) = loses_nothing {
         return failure.context(format!(

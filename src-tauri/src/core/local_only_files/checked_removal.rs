@@ -15,7 +15,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 /// A folder as [`look`] found it.
@@ -80,12 +80,16 @@ impl Seen {
             for entry in entries {
                 self.add(&entry?.path())?;
             }
-        } else {
+        } else if found.is_file() {
             let read = File::open(path).and_then(|mut file| {
                 let stamp = Stamp::of(&file.metadata()?);
                 Ok(Content::File { stamp, digest: digest_of(&mut file)? })
             });
             self.files.push((path.to_path_buf(), read.with_context(|| format!("failed to read {}", path.display()))?));
+        } else {
+            // A pipe, a socket or a device: opening a pipe waits for a writer
+            // that may never come (Codex Reg #2). The folder is kept instead.
+            bail!("{} is not a file, a folder or a link", path.display());
         }
         Ok(())
     }
@@ -131,6 +135,14 @@ fn delete_unchanged_link(path: &Path, target: &Path) -> Result<(), String> {
 }
 
 fn delete_unchanged_file(path: &Path, stamp: &Stamp, digest: &[u8]) -> Result<(), String> {
+    // Never opened unless still a file: a pipe put in its place would hold
+    // the open up (Codex Reg #2).
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() => {}
+        Ok(_) => return Err("changed".into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not be read ({e})")),
+    }
     let mut file = match open_for_deleting(path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),

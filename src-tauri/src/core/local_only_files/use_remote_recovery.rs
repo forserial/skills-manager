@@ -22,13 +22,13 @@
 //! up by the one after. A start touches only the folders whose record names
 //! its own library, and keeps the reindex off the library while one is left.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use git2::{Commit, ObjectType, Oid, TreeWalkMode, TreeWalkResult};
+use git2::{Commit, ObjectType, Oid, Repository, Tree, TreeWalkMode, TreeWalkResult};
 use serde::{Deserialize, Serialize};
 
 use super::checked_removal;
@@ -36,6 +36,7 @@ use super::hidden_edits::{self, TrackedFile};
 use super::ignore_rules::IgnoreRules;
 use super::{LOST_FILES, SafetySnapshot, collect_files, git_path_text, name_paths, open_repository, with_slashes};
 use crate::core::central_repo;
+use crate::core::fork_files::{self, ForkConcern};
 use crate::core::git_command::git_command;
 use crate::core::merge::protocol::{self, TRAILER_RESOLVED};
 use crate::core::repo_lock::{self, RepoLock};
@@ -52,6 +53,10 @@ const COMMITTED: &str = "committed.json";
 const PARKED: &str = "parked";
 /// The remote copy taken back out of the library, below its path there.
 const PLACED: &str = "placed";
+/// The skill's files beside its record that the resolution rewrites or
+/// removes, with the names of their copies as they were before it.
+const FORK_FILES: [(ForkConcern, &str); 2] =
+    [(ForkConcern::Baseline, "prior-baseline.json"), (ForkConcern::AutoHold, "prior-auto-hold.json")];
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +67,8 @@ struct Record {
     record_file: PathBuf,
     /// Whether that file was there. `prior-record.json` holds it if so.
     had_record: bool,
+    /// The skill's baseline and automatic hold as they were (Codex #26).
+    fork_files: Vec<PriorFile>,
     /// Where the local skill folder is in the library.
     local_path: Option<String>,
     /// None when the remote side deleted the skill.
@@ -92,6 +99,15 @@ impl Record {
             _ => false,
         }
     }
+}
+
+/// A file that the resolution may change, and the name of its copy here.
+/// `None` when it was not there.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PriorFile {
+    path: PathBuf,
+    copy: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -171,6 +187,7 @@ impl UseRemoteRecovery {
                 skill_id: skill_id.to_string(),
                 record_file: record_file.to_path_buf(),
                 had_record: false,
+                fork_files: Vec::new(),
                 local_path: local_path.map(str::to_string),
                 remote: remote.map(|(path, content, staged)| RemoteCopy {
                     path: path.to_string(),
@@ -187,7 +204,7 @@ impl UseRemoteRecovery {
         };
         // A start never touches a folder without its record (Codex #3), and
         // the record appears whole, by a rename, once the folder is ready.
-        if let Err(e) = recovery.save_prior_record() {
+        if let Err(e) = recovery.save_prior_files() {
             if let Err(err) = recovery.remove() {
                 log::warn!("\"Use remote\": could not remove {}: {err:#}", recovery.dir.display());
             }
@@ -196,18 +213,12 @@ impl UseRemoteRecovery {
         Ok(recovery)
     }
 
-    fn save_prior_record(&mut self) -> Result<()> {
-        match std::fs::read(&self.record.record_file) {
-            Ok(bytes) => {
-                std::fs::write(self.dir.join(PRIOR_RECORD), bytes)?;
-                self.record.had_record = true;
-            }
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("failed to read {}", self.record.record_file.display())
-                });
-            }
+    fn save_prior_files(&mut self) -> Result<()> {
+        self.record.had_record = save_copy(&self.record.record_file, &self.dir.join(PRIOR_RECORD))?;
+        for (concern, copy) in FORK_FILES {
+            let path = fork_files::path_for(concern, &self.record.skill_id)?;
+            let was_there = save_copy(&path, &self.dir.join(copy))?;
+            self.record.fork_files.push(PriorFile { path, copy: was_there.then(|| copy.to_string()) });
         }
         self.save()
     }
@@ -343,6 +354,7 @@ impl UseRemoteRecovery {
                 self.dir.join(PRIOR_RECORD).display()
             ));
         }
+        kept.extend(self.put_back_fork_files());
         if let Err(e) = self.put_back_local_folder() {
             let parked = self.parked_folder().unwrap_or_else(|| self.dir.clone());
             kept.push(format!(
@@ -421,7 +433,13 @@ impl UseRemoteRecovery {
         let library = &self.record.library;
         let record_file = with_slashes(self.record.record_file.strip_prefix(library)?);
         let remote_path = self.record.remote.as_ref().map(|remote| &remote.path);
-        let paths = self.record.local_path.iter().chain(remote_path).chain([&record_file]);
+        let fork_files: Vec<String> = self
+            .record
+            .fork_files
+            .iter()
+            .filter_map(|file| Some(with_slashes(file.path.strip_prefix(library).ok()?)))
+            .collect();
+        let paths = self.record.local_path.iter().chain(remote_path).chain([&record_file]).chain(&fork_files);
 
         let mut command = git_command();
         command.arg("-C").arg(library).args(["reset", "-q", "HEAD", "--"]);
@@ -450,23 +468,29 @@ impl UseRemoteRecovery {
     }
 
     fn put_back_record_file(&self) -> Result<()> {
-        let record_file = &self.record.record_file;
-        if !self.record.had_record {
-            return match std::fs::remove_file(record_file) {
-                Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-                _ => Ok(()),
-            };
+        let copy = self.record.had_record.then(|| self.dir.join(PRIOR_RECORD));
+        put_back(&self.record.record_file, copy.as_deref())
+    }
+
+    /// Puts the skill's baseline and automatic hold back as they were: the
+    /// resolution set them for the remote version (Codex #26). Says where
+    /// the copy of each that could not go back is kept.
+    fn put_back_fork_files(&self) -> Vec<String> {
+        let mut kept = Vec::new();
+        for file in &self.record.fork_files {
+            let copy = file.copy.as_ref().map(|copy| self.dir.join(copy));
+            if let Err(e) = put_back(&file.path, copy.as_deref()) {
+                kept.push(match copy {
+                    Some(copy) => format!(
+                        "{} could not go back ({e:#}); its copy is kept at {}",
+                        file.path.display(),
+                        copy.display()
+                    ),
+                    None => format!("{} could not be removed ({e:#})", file.path.display()),
+                });
+            }
         }
-        let bytes = std::fs::read(self.dir.join(PRIOR_RECORD))?;
-        // Through a temporary name, as the resolution writes it: `.tmp.` names
-        // are swept and never committed (sm-69q.20).
-        let temporary = record_file.with_extension(format!("json.tmp.{}", uuid::Uuid::now_v7()));
-        std::fs::write(&temporary, bytes)?;
-        if let Err(e) = std::fs::rename(&temporary, record_file) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(e.into());
-        }
-        Ok(())
+        kept
     }
 
     fn put_back_local_folder(&self) -> Result<()> {
@@ -536,23 +560,29 @@ impl UseRemoteRecovery {
         since.push_head()?;
         since.hide(Oid::from_str(&self.record.head_before)?)?;
         for commit in since {
-            if self.is_the_resolution(&repo.find_commit(commit?)?)? {
+            if self.is_the_resolution(&repo, &repo.find_commit(commit?)?)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn is_the_resolution(&self, commit: &Commit) -> Result<bool> {
+    fn is_the_resolution(&self, repo: &Repository, commit: &Commit) -> Result<bool> {
         let message = String::from_utf8_lossy(commit.message_bytes());
         if !protocol::parse_trailer_ids(&message, TRAILER_RESOLVED).contains(&self.record.skill_id) {
             return Ok(false);
         }
         let tree = commit.tree()?;
         Ok(match &self.record.remote {
-            Some(remote) => tree
-                .get_path(Path::new(&remote.path))
-                .is_ok_and(|entry| entry.id().to_string() == remote.content),
+            // The remote copy is extracted with each link as a file that holds
+            // its target: the commit holds the same blobs, under other modes.
+            Some(remote) => match tree.get_path(Path::new(&remote.path)) {
+                Ok(entry) if entry.kind() == Some(ObjectType::Tree) => {
+                    let pinned = repo.find_tree(Oid::from_str(&remote.content)?)?;
+                    blobs_by_path(&repo.find_tree(entry.id())?)? == blobs_by_path(&pinned)?
+                }
+                _ => false,
+            },
             None => self
                 .record
                 .local_path
@@ -606,6 +636,7 @@ impl UseRemoteRecovery {
                 Some(PARKED | PLACED) => remove_empty_folders(&path)?,
                 Some(RECORD) => {}
                 Some(PRIOR_RECORD | COMMITTED) => std::fs::remove_file(&path)?,
+                Some(name) if FORK_FILES.iter().any(|(_, copy)| *copy == name) => std::fs::remove_file(&path)?,
                 Some(name) if is_written_atomically(name) => std::fs::remove_file(&path)?,
                 _ => bail!("{} is not the app's", path.display()),
             }
@@ -821,6 +852,51 @@ fn unaccounted(
 
     let disposable = IgnoreRules::standard(skills_dir)?.ignored(&unaccounted)?;
     Ok(unaccounted.into_iter().filter(|path| !disposable.contains(path)).collect())
+}
+
+/// Copies `file` to `copy`, and says whether it was there to copy.
+fn save_copy(file: &Path, copy: &Path) -> Result<bool> {
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            std::fs::write(copy, bytes).with_context(|| format!("failed to write {}", copy.display()))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("failed to read {}", file.display())),
+    }
+}
+
+/// Puts `file` back as `copy` holds it, or removes it when there was no copy
+/// because it was not there.
+fn put_back(file: &Path, copy: Option<&Path>) -> Result<()> {
+    let Some(copy) = copy else {
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    };
+    let bytes = std::fs::read(copy)?;
+    // Through a temporary name, as the app writes these files: `.tmp.` names
+    // are swept and never committed (sm-69q.20).
+    let temporary = file.with_extension(format!("json.tmp.{}", uuid::Uuid::now_v7()));
+    std::fs::write(&temporary, bytes)?;
+    if let Err(e) = std::fs::rename(&temporary, file) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// The blobs in `tree` by their paths in it, whatever their modes.
+fn blobs_by_path(tree: &Tree) -> Result<BTreeMap<String, Oid>> {
+    let mut blobs = BTreeMap::new();
+    tree.walk(TreeWalkMode::PreOrder, |folder, entry| {
+        if entry.kind() == Some(ObjectType::Blob) {
+            blobs.insert(format!("{folder}{}", git_path_text(entry.name_bytes())), entry.id());
+        }
+        TreeWalkResult::Ok
+    })?;
+    Ok(blobs)
 }
 
 fn is_there(path: &Path) -> bool {
