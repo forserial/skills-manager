@@ -3,12 +3,19 @@
 //! through a handle still open after it, and not while a failure is undone.
 //! Every test runs over each shape the local and the remote path can take.
 
+use std::cell::{Cell, RefCell};
+use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 
+use super::commit_step_tests::{REFUSING_HOOK, install_pre_commit_hook};
 use super::local_only_files_tests::{library_files, records_of, resolve};
 use super::*;
 use crate::core::fail_points;
-use crate::core::local_only_files::{recover_use_remote_unlocked, use_remote_hooks};
+use crate::core::local_only_files::{recover_use_remote_unlocked, recover_use_remote_waiting, use_remote_hooks};
+use crate::core::repo_lock::RepoLock;
 
 const RECOVERY_ROOT: &str = ".sm-use-remote-recovery";
 const LATE: &str = "saved late";
@@ -21,16 +28,24 @@ enum Shape {
     SamePath,
     /// The remote folder is inside the local one's path.
     RemoteInside,
+    /// Deeper inside it, below a folder that neither side has.
+    DeepInside,
     /// The local folder is inside the remote one's path, which is taken here,
     /// so the remote copy goes to a free path beside it.
     LocalInside,
     Elsewhere,
 }
 
-const SHAPES: [Shape; 5] =
-    [Shape::Deleted, Shape::SamePath, Shape::RemoteInside, Shape::LocalInside, Shape::Elsewhere];
-const SHAPES_WITH_A_REMOTE_COPY: [Shape; 4] =
-    [Shape::SamePath, Shape::RemoteInside, Shape::LocalInside, Shape::Elsewhere];
+const SHAPES: [Shape; 6] = [
+    Shape::Deleted,
+    Shape::SamePath,
+    Shape::RemoteInside,
+    Shape::DeepInside,
+    Shape::LocalInside,
+    Shape::Elsewhere,
+];
+const SHAPES_WITH_A_REMOTE_COPY: [Shape; 5] =
+    [Shape::SamePath, Shape::RemoteInside, Shape::DeepInside, Shape::LocalInside, Shape::Elsewhere];
 
 impl Shape {
     fn local(self) -> &'static str {
@@ -45,6 +60,7 @@ impl Shape {
             Shape::Deleted => None,
             Shape::SamePath => Some("alpha"),
             Shape::RemoteInside => Some("alpha/beta"),
+            Shape::DeepInside => Some("alpha/beta/gamma"),
             Shape::LocalInside => Some("alpha"),
             Shape::Elsewhere => Some("beta"),
         }
@@ -102,6 +118,10 @@ fn recovery_root(device: &Device) -> PathBuf {
 /// and the conflict pending.
 fn assert_local_version_kept(a: &Device, shape: Shape, record_before: &[u8]) {
     assert_eq!(a.skill_md(shape.local()), "edited on A", "{shape:?}");
+    // Codex #18: the folders made for the remote copy are gone too.
+    if shape == Shape::DeepInside {
+        assert!(!a.skills.join("alpha/beta").exists(), "{shape:?}: a folder made for the remote copy is left");
+    }
     assert_eq!(record_bytes(a), record_before, "{shape:?}: the record was not put back");
     assert!(
         !library_files(a).values().any(|content| content == "edited on B"),
@@ -420,4 +440,303 @@ fn the_next_start_finishes_a_use_remote_stopped_after_its_commit() {
 
 fn files_in_head_contain(device: &Device, part: &str) -> bool {
     git(&device.skills, &["ls-tree", "-r", "--name-only", "HEAD"]).contains(part)
+}
+
+/// Stops "Use remote" just before the remote copy moves in, with the record
+/// naming it, and returns the record as it was before.
+fn stop_before_the_remote_copy_moves_in(a: &Device) -> Vec<u8> {
+    let record_before = record_bytes(a);
+    let crash = fail_points::arm("resolve.before_place");
+    let crashed = catch_unwind(AssertUnwindSafe(|| resolve(a, ResolveAction::UseRemote)));
+    drop(crash);
+    assert!(crashed.is_err());
+    assert_eq!(recorded_path(&a.skills), "beta");
+    record_before
+}
+
+// ── Codex #1: an undo stopped part way, and stopped again ──
+
+/// The undo stops right after it took the remote copy, with a file written
+/// into it, out of the library; the next start stops right after it marked
+/// that copy as kept. The start after that puts the local version back and
+/// keeps the remote copy with the file, and the one after leaves both alone.
+#[test]
+fn an_undo_stopped_twice_keeps_the_local_version_and_the_remote_copy_written_into() {
+    for shape in SHAPES_WITH_A_REMOTE_COPY {
+        let env = setup();
+        let a = conflict(&env, shape);
+        let record_before = record_bytes(&a);
+
+        let failure = fail_points::arm("resolve.commit");
+        let write = use_remote_hooks::on("use_remote.before_roll_back", |skills_dir| {
+            let folder = skills_dir.join(recorded_path(skills_dir));
+            std::fs::write(folder.join("new.md"), LATE).unwrap();
+        });
+        let stop = use_remote_hooks::on("use_remote.after_take_out", |_| panic!("the app stopped"));
+        let crashed = catch_unwind(AssertUnwindSafe(|| resolve(&a, ResolveAction::UseRemote)));
+        drop((failure, write, stop));
+        assert!(crashed.is_err(), "{shape:?}");
+
+        let stop = use_remote_hooks::on("use_remote.kept", |_| panic!("the app stopped again"));
+        let crashed = catch_unwind(AssertUnwindSafe(|| recover_use_remote_unlocked(&a.skills)));
+        drop(stop);
+        assert!(crashed.is_err(), "{shape:?}: the remote copy was never marked as kept");
+
+        assert!(!recover_use_remote_unlocked(&a.skills), "{shape:?}: kept files were not reported");
+        let kept = recovery_root(&a);
+        assert!(holds(&kept, "new.md", LATE), "{shape:?}: the file written into the remote copy is lost");
+        assert!(holds(&kept, "SKILL.md", "edited on B"), "{shape:?}");
+        assert_eq!(a.skill_md(shape.local()), "edited on A", "{shape:?}");
+        assert_eq!(record_bytes(&a), record_before, "{shape:?}");
+        assert!(!library_files(&a).values().any(|content| content == "edited on B"), "{shape:?}");
+        assert_eq!(a.store.list_pending_conflicts().unwrap().len(), 1, "{shape:?}");
+
+        assert!(recover_use_remote_unlocked(&a.skills), "{shape:?}");
+        assert!(holds(&kept, "new.md", LATE), "{shape:?}: a later start removed a kept copy");
+        assert_eq!(a.skill_md(shape.local()), "edited on A", "{shape:?}");
+    }
+}
+
+/// AGY MINOR-2: with the local folder gone before it could be set aside, an
+/// undo still takes the remote copy out of the library.
+#[test]
+fn an_undone_use_remote_takes_out_the_remote_copy_when_the_local_folder_was_gone() {
+    for shape in [Shape::SamePath, Shape::RemoteInside, Shape::DeepInside] {
+        let env = setup();
+        let a = conflict(&env, shape);
+        let record_before = record_bytes(&a);
+
+        let moved_away = a.base.join("moved-away");
+        let failure = fail_points::arm("resolve.commit");
+        let hook = use_remote_hooks::on("use_remote.before_park", move |folder| {
+            std::fs::rename(folder, &moved_away).unwrap();
+        });
+        let message = format!("{:#}", resolve(&a, ResolveAction::UseRemote).unwrap_err());
+        drop((failure, hook));
+
+        assert!(message.contains("injected failure: resolve.commit"), "{shape:?}: {message}");
+        assert!(!library_files(&a).values().any(|content| content == "edited on B"), "{shape:?}");
+        assert!(!a.skills.join(shape.local()).exists(), "{shape:?}");
+        assert_eq!(record_bytes(&a), record_before, "{shape:?}");
+        assert!(!recovery_root(&a).exists(), "{shape:?}");
+    }
+}
+
+// ── Codex #2: a file written while the copy is deleted ──
+
+/// A program still holds a file of the local copy open for writing, and
+/// writes to it after the check, while the copy is deleted: the file and
+/// what was written are kept, and the message says where.
+#[test]
+fn use_remote_keeps_a_file_of_the_local_copy_written_while_it_is_deleted() {
+    for shape in SHAPES {
+        let env = setup();
+        let a = conflict(&env, shape);
+
+        let writer: Rc<RefCell<Option<std::fs::File>>> = Rc::default();
+        let opened = use_remote_hooks::on("use_remote.after_check", {
+            let writer = Rc::clone(&writer);
+            move |parked| *writer.borrow_mut() = Some(open_for_writing(&parked.join("SKILL.md")))
+        });
+        let written = use_remote_hooks::on("use_remote.before_delete", {
+            let writer = Rc::clone(&writer);
+            move |_| writer.borrow().as_ref().unwrap().write_all(b" and saved late").unwrap()
+        });
+        let message = format!("{:#}", resolve(&a, ResolveAction::UseRemote).unwrap_err());
+        drop((opened, written));
+        writer.borrow_mut().take();
+
+        assert!(message.contains("files that no backup holds"), "{shape:?}: {message}");
+        let kept = kept_at(&message);
+        assert_eq!(
+            std::fs::read_to_string(kept.join("SKILL.md")).unwrap(),
+            "edited on A and saved late",
+            "{shape:?}: {message}"
+        );
+        assert_remote_version_in_place(&a, shape);
+    }
+}
+
+/// Open for writing as an editor holds a file: others may read, write and
+/// delete it meanwhile.
+fn open_for_writing(path: &Path) -> std::fs::File {
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    options.open(path).unwrap()
+}
+
+// ── Codex #3: what else is in the recovery folder ──
+
+/// A folder that no "Use remote" wrote is never removed.
+#[test]
+fn the_next_start_leaves_a_folder_it_did_not_write_in_the_recovery_folder() {
+    let env = setup();
+    let a = conflict(&env, Shape::Elsewhere);
+    let notes = recovery_root(&a).join("manual-notes/important.txt");
+    std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    std::fs::write(&notes, "mine").unwrap();
+    let record_before = stop_before_the_remote_copy_moves_in(&a);
+
+    assert!(recover_use_remote_unlocked(&a.skills));
+
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine");
+    assert_eq!(a.skill_md("alpha"), "edited on A");
+    assert_eq!(record_bytes(&a), record_before);
+}
+
+/// Two libraries in one folder share the recovery folder. Each start touches
+/// only the folders whose record names its own library: never another's,
+/// one being written now, or one whose record cannot be read.
+#[test]
+fn the_next_start_touches_only_its_own_library_s_folders() {
+    let env = setup();
+    let a = conflict(&env, Shape::Elsewhere);
+    let record_before = stop_before_the_remote_copy_moves_in(&a);
+    let root = recovery_root(&a);
+    let own = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+
+    let sibling = a.base.join("sibling-library");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&std::fs::read(own.join("record.json")).unwrap()).unwrap();
+    record["library"] = serde_json::json!(sibling);
+    let others = [
+        ("sibling-in-progress", serde_json::to_vec(&record).unwrap(), "record.json"),
+        ("unreadable", b"{ not a record".to_vec(), "record.json"),
+        ("being-written", Vec::new(), "record.json.tmp"),
+    ];
+    for (name, bytes, file) in &others {
+        let folder = root.join(name);
+        std::fs::create_dir_all(folder.join("parked/alpha")).unwrap();
+        std::fs::write(folder.join("parked/alpha/SKILL.md"), "another's work").unwrap();
+        std::fs::write(folder.join(file), bytes).unwrap();
+    }
+    let assert_others_untouched = || {
+        for (name, _, _) in &others {
+            let file = root.join(name).join("parked/alpha/SKILL.md");
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "another's work", "{name}");
+        }
+    };
+
+    recover_use_remote_unlocked(&sibling);
+    assert_others_untouched();
+    assert!(own.join("record.json").exists(), "the sibling's start touched this library's resolution");
+    assert_eq!(recorded_path(&a.skills), "beta");
+
+    recover_use_remote_unlocked(&a.skills);
+    assert_others_untouched();
+    assert!(!own.exists());
+    assert_eq!(a.skill_md("alpha"), "edited on A");
+    assert_eq!(record_bytes(&a), record_before);
+}
+
+// ── Codex #4: which commit landed ──
+
+/// Stopped before its commit, with a commit made since by another client or
+/// with Git: the next start still undoes the resolution.
+#[test]
+fn the_next_start_undoes_a_use_remote_stopped_before_its_commit_whatever_was_committed_since() {
+    let env = setup();
+    let shape = Shape::Elsewhere;
+    let a = conflict(&env, shape);
+    let record_before = stop_before_the_remote_copy_moves_in(&a);
+    git(&a.skills, &["commit", "--allow-empty", "-m", "made meanwhile"]);
+
+    assert!(recover_use_remote_unlocked(&a.skills));
+
+    assert_local_version_kept(&a, shape, &record_before);
+}
+
+/// Stopped right after its commit, before it could note it, and with a
+/// commit made since: the next start finds the commit and finishes.
+#[test]
+fn the_next_start_finishes_a_use_remote_whose_commit_landed_before_it_stopped() {
+    for shape in [Shape::SamePath, Shape::DeepInside, Shape::Elsewhere] {
+        let env = setup();
+        let a = conflict(&env, shape);
+        let crash = fail_points::arm("resolve.after_commit");
+        let crashed = catch_unwind(AssertUnwindSafe(|| resolve(&a, ResolveAction::UseRemote)));
+        drop(crash);
+        assert!(crashed.is_err(), "{shape:?}");
+        git(&a.skills, &["commit", "--allow-empty", "-m", "made meanwhile"]);
+
+        assert!(recover_use_remote_unlocked(&a.skills), "{shape:?}");
+
+        assert!(!recovery_root(&a).exists(), "{shape:?}");
+        a.reindex();
+        let meta = a.meta_of("skill-1").unwrap();
+        assert_eq!(a.skill_md(&meta.path), "edited on B", "{shape:?}");
+        assert!(!library_files(&a).values().any(|content| content == "edited on A"), "{shape:?}");
+    }
+}
+
+// ── Codex #17: a start that cannot settle it ──
+
+/// While another holds the repo lock, a start leaves the resolution as it is,
+/// says so and answers `false`, which keeps the reindex off the library. The
+/// next start settles it.
+#[test]
+fn a_start_that_cannot_lock_the_library_leaves_an_interrupted_use_remote_for_the_next() {
+    let env = setup();
+    let shape = Shape::Elsewhere;
+    let a = conflict(&env, shape);
+    let record_before = stop_before_the_remote_copy_moves_in(&a);
+    central_repo::take_startup_errors();
+
+    let (locked, release) = (mpsc::channel(), mpsc::channel::<()>());
+    let holder = std::thread::spawn(move || {
+        let _lock = RepoLock::acquire("hold the library").unwrap();
+        locked.0.send(()).unwrap();
+        release.1.recv().unwrap();
+    });
+    locked.1.recv().unwrap();
+    let settled = recover_use_remote_waiting(&a.skills, Duration::from_millis(200));
+    release.0.send(()).unwrap();
+    holder.join().unwrap();
+
+    assert!(!settled);
+    let errors = central_repo::take_startup_errors();
+    assert!(
+        errors.iter().any(|error| error.contains("left an interrupted \"Use remote\" for the next start")),
+        "{errors:?}"
+    );
+    assert_eq!(recorded_path(&a.skills), "beta");
+
+    assert!(recover_use_remote_waiting(&a.skills, Duration::from_secs(10)));
+    assert_local_version_kept(&a, shape, &record_before);
+}
+
+// ── Codex #26: a commit refused by a hook ──
+
+/// A pre-commit hook refuses the resolution commit after its changes were
+/// staged: the undo puts the index back as well as the files.
+#[test]
+fn a_use_remote_whose_commit_a_hook_refuses_leaves_the_index_as_it_was() {
+    for shape in SHAPES {
+        let env = setup();
+        let a = conflict(&env, shape);
+        let (record_before, records_before) = (record_bytes(&a), records_of(&a));
+        let head_before = git(&a.skills, &["rev-parse", "HEAD"]);
+
+        install_pre_commit_hook(&a, REFUSING_HOOK);
+        let undone = Rc::new(Cell::new(false));
+        let hook = use_remote_hooks::on("use_remote.before_roll_back", {
+            let undone = Rc::clone(&undone);
+            move |_| undone.set(true)
+        });
+        let message = format!("{:#}", resolve(&a, ResolveAction::UseRemote).unwrap_err());
+        drop(hook);
+
+        assert!(message.contains("refused by policy"), "{shape:?}: {message}");
+        assert!(undone.get(), "{shape:?}: the hook refused an earlier commit: {message}");
+        assert_eq!(git(&a.skills, &["rev-parse", "HEAD"]), head_before, "{shape:?}");
+        assert_local_version_kept(&a, shape, &record_before);
+        git(&a.skills, &["diff", "--cached", "--quiet", "HEAD"]);
+        assert_eq!(records_of(&a), records_before, "{shape:?}");
+    }
 }

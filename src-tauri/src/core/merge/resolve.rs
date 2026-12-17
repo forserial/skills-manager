@@ -108,6 +108,10 @@ pub fn resolve_conflict_unlocked(
         }
         return Err(use_remote.roll_back(e));
     }
+    if let Some(use_remote) = &use_remote {
+        crate::core::fail_points::crash("resolve.after_commit");
+        use_remote.committed();
+    }
 
     pending::delete_ref(&repo, &conflict_ref(skill_id));
     rebuild_pending_projection(&repo, store)?;
@@ -183,7 +187,7 @@ fn apply_use_remote(
         source: theirs_skill.meta.source.clone(),
     };
     let remote = Some((target_path.as_str(), content, staged.as_path()));
-    let recovery = match UseRemoteRecovery::begin(skills_dir, skill_id, safety_tree, &meta_file, local_path, remote) {
+    let mut recovery = match UseRemoteRecovery::begin(skills_dir, skill_id, safety_tree, &meta_file, local_path, remote) {
         Ok(recovery) => recovery,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staged);
@@ -197,11 +201,13 @@ fn apply_use_remote(
         recovery
             .park()
             .and_then(|()| write_worktree_meta(skills_dir, &meta))
+            .and_then(|()| recovery.make_room_for_remote_copy())
             .and_then(|()| place_staged(&staged, skills_dir, &target_path))
     } else {
         // Disjoint paths: the record names the new folder before the folder
         // is there (sm-1pg.3 A1).
         write_worktree_meta(skills_dir, &meta)
+            .and_then(|()| recovery.make_room_for_remote_copy())
             .and_then(|()| {
                 crate::core::fail_points::crash("resolve.before_place");
                 place_staged(&staged, skills_dir, &target_path)

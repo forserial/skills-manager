@@ -23,6 +23,7 @@
 //! "Use remote" moves the local skill folder aside rather than deleting it,
 //! so that a file saved after its check is not lost either (sm-wm7).
 
+mod checked_removal;
 mod hidden_edits;
 mod ignore_rules;
 #[cfg(test)]
@@ -44,7 +45,10 @@ use super::git_command::git_command;
 use hidden_edits::TrackedFile;
 use ignore_rules::IgnoreRules;
 #[cfg(test)]
-pub(crate) use use_remote_recovery::{hooks as use_remote_hooks, recover_unlocked as recover_use_remote_unlocked};
+pub(crate) use use_remote_recovery::{
+    hooks as use_remote_hooks, recover_unlocked as recover_use_remote_unlocked,
+    recover_waiting as recover_use_remote_waiting,
+};
 pub(crate) use use_remote_recovery::{UseRemoteRecovery, recover_at_startup as recover_use_remote_at_startup};
 
 /// Part of both messages. `src/lib/gitErrors.ts` looks for these words, to show

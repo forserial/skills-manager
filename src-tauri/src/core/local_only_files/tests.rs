@@ -1,13 +1,17 @@
 //! The helpers that read files by their Git paths and ask Git about many paths
-//! at once: every byte of a path counts, and no list is too long.
+//! at once: every byte of a path counts, and no list is too long. And the ones
+//! that move and delete copies set aside: nothing written since is replaced or
+//! deleted.
 
 use std::sync::mpsc;
 use std::time::Duration;
 
 use git2::{ObjectType, Oid};
 
+use super::checked_removal;
 use super::hidden_edits::{self, TrackedFile};
 use super::ignore_rules::IgnoreRules;
+use super::use_remote_recovery::move_no_replace;
 use super::{git_path_bytes, git_path_text, name_paths};
 
 /// More paths, and longer ones, than a pipe holds either way.
@@ -155,4 +159,71 @@ fn ignore_rules_never_match_a_name_that_is_not_utf8() {
     let ignored = IgnoreRules::standard(library.path()).unwrap().ignored(&files).unwrap();
 
     assert_eq!(ignored, [files[1].clone()].into());
+}
+
+// ── moving and deleting a copy set aside ──
+
+/// Codex #18: a move never replaces what is at its destination, an empty
+/// folder included.
+#[test]
+fn a_move_never_replaces_an_empty_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("SKILL.md"), "moved").unwrap();
+    std::fs::create_dir(&to).unwrap();
+
+    assert!(move_no_replace(&from, &to).is_err());
+    assert_eq!(std::fs::read_to_string(from.join("SKILL.md")).unwrap(), "moved");
+    assert!(std::fs::read_dir(&to).unwrap().next().is_none());
+
+    std::fs::remove_dir(&to).unwrap();
+    move_no_replace(&from, &to).unwrap();
+    assert_eq!(std::fs::read_to_string(to.join("SKILL.md")).unwrap(), "moved");
+}
+
+/// A folder with a file in a folder in it, as a copy set aside has.
+fn copy_set_aside() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("alpha");
+    std::fs::create_dir_all(copy.join("docs")).unwrap();
+    std::fs::write(copy.join("SKILL.md"), "the skill").unwrap();
+    std::fs::write(copy.join("docs/notes.md"), "the notes").unwrap();
+    (dir, copy)
+}
+
+#[test]
+fn a_checked_removal_deletes_what_it_read() {
+    let (_dir, copy) = copy_set_aside();
+
+    checked_removal::look(&copy).unwrap().delete().unwrap();
+
+    assert!(!copy.exists());
+}
+
+/// Codex #2: a file written after the check, even to the same length, stops
+/// the deletion, and stays as written.
+#[test]
+fn a_checked_removal_keeps_a_file_written_after_it_was_read() {
+    let (_dir, copy) = copy_set_aside();
+    let seen = checked_removal::look(&copy).unwrap();
+    std::fs::write(copy.join("docs/notes.md"), "new notes").unwrap();
+
+    let why = seen.delete().unwrap_err();
+
+    assert!(why.contains("notes.md"), "{why}");
+    assert_eq!(std::fs::read_to_string(copy.join("docs/notes.md")).unwrap(), "new notes");
+}
+
+/// A file that arrived after the check stops the folder it is in from going.
+#[test]
+fn a_checked_removal_keeps_a_file_that_arrived_after_it_looked() {
+    let (_dir, copy) = copy_set_aside();
+    let seen = checked_removal::look(&copy).unwrap();
+    std::fs::write(copy.join("docs/late.md"), "saved late").unwrap();
+
+    let why = seen.delete().unwrap_err();
+
+    assert!(why.contains("docs"), "{why}");
+    assert_eq!(std::fs::read_to_string(copy.join("docs/late.md")).unwrap(), "saved late");
 }
