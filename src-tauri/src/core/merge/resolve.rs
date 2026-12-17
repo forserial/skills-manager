@@ -15,7 +15,8 @@ use super::protocol::{self, TRAILER_RESOLVED};
 use super::snapshot;
 use crate::core::skill_store::SkillStore;
 use crate::core::sync_metadata::{self, SkillMetaFile, path_key};
-use crate::core::{backup_commit, git_backup, local_only_files, skill_metadata};
+use crate::core::local_only_files::{self, UseRemoteRecovery};
+use crate::core::{backup_commit, git_backup, skill_metadata};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveAction {
@@ -35,8 +36,18 @@ impl ResolveAction {
     }
 }
 
+/// What a resolution that landed leaves behind.
+pub struct ResolveOutcome {
+    /// The safety snapshot taken before any change.
+    pub safety_tag: String,
+    /// Where a copy that "Use remote" set aside is kept, when it could not be
+    /// deleted after the commit.
+    pub kept: Option<anyhow::Error>,
+}
+
 /// Resolve one pending conflict. Returns the safety snapshot tag taken
-/// before any change. Caller holds the repo lock and reconciles the DB
+/// before any change, or where a copy set aside is kept although the
+/// resolution landed. Caller holds the repo lock and reconciles the DB
 /// afterwards.
 pub fn resolve_conflict_unlocked(
     store: &SkillStore,
@@ -44,6 +55,22 @@ pub fn resolve_conflict_unlocked(
     skill_id: &str,
     action: ResolveAction,
 ) -> Result<String> {
+    let outcome = resolve_conflict_outcome_unlocked(store, skills_dir, skill_id, action)?;
+    match outcome.kept {
+        Some(kept) => Err(kept),
+        None => Ok(outcome.safety_tag),
+    }
+}
+
+/// [`resolve_conflict_unlocked`] with a resolution that landed, but kept a
+/// copy set aside, told apart from one that failed: the DB follows the
+/// library after the first (Codex #19).
+pub fn resolve_conflict_outcome_unlocked(
+    store: &SkillStore,
+    skills_dir: &Path,
+    skill_id: &str,
+    action: ResolveAction,
+) -> Result<ResolveOutcome> {
     git_backup::ensure_no_interrupted_git_operation(skills_dir)?;
 
     // Protect the current state: flush the DB projection, commit anything
@@ -53,6 +80,11 @@ pub fn resolve_conflict_unlocked(
     let safety_tag = git_backup::create_snapshot_tag_unlocked(skills_dir)?;
 
     let repo = Repository::open(skills_dir).context("failed to open skills repository")?;
+    // sm-awi: what the safety snapshot holds, whatever later happens to its tag.
+    let safety_tree = repo
+        .find_reference(&format!("refs/tags/{safety_tag}"))?
+        .peel_to_tree()?
+        .id();
     let theirs_commit = pending::ref_target(&repo, &conflict_ref(skill_id))
         .or_else(|| {
             store
@@ -63,12 +95,13 @@ pub fn resolve_conflict_unlocked(
                 .and_then(|r| Oid::from_str(&r.theirs_commit).ok())
         });
 
+    let mut use_remote = None;
     match action {
         ResolveAction::KeepLocal => {}
         ResolveAction::UseRemote => {
             let theirs_commit = theirs_commit
                 .context("remote version of this conflict is no longer available")?;
-            apply_use_remote(&repo, skills_dir, skill_id, theirs_commit)?;
+            use_remote = Some(apply_use_remote(&repo, skills_dir, skill_id, theirs_commit, safety_tree)?);
         }
         ResolveAction::KeepBoth => {
             let theirs_commit = theirs_commit
@@ -89,47 +122,64 @@ pub fn resolve_conflict_unlocked(
         TRAILER_RESOLVED,
         skill_id
     );
-    git_backup::commit_resolution_unlocked(skills_dir, &message)?;
+    let committed = crate::core::fail_points::hit("resolve.commit")
+        .map_err(anyhow::Error::from)
+        .and_then(|()| git_backup::commit_resolution_unlocked(skills_dir, &message));
+    if let Err(e) = committed {
+        let Some(use_remote) = use_remote else { return Err(e) };
+        // The baseline set for the remote version goes, and the undo puts
+        // back the local one's: never the remote one's (sm-wm7, Codex #26).
+        if let Err(err) = crate::core::baseline::forget_unlocked(skill_id) {
+            log::warn!("could not forget the baseline of {skill_id}: {err:#}");
+        }
+        return Err(use_remote.roll_back(e));
+    }
+    if let Some(use_remote) = &use_remote {
+        crate::core::fail_points::crash("resolve.after_commit");
+        use_remote.committed();
+    }
 
     pending::delete_ref(&repo, &conflict_ref(skill_id));
     rebuild_pending_projection(&repo, store)?;
     log::info!("conflict resolution: {skill_id} → {action_label} (safety point {safety_tag})");
-    Ok(safety_tag)
+    // The local copy set aside goes only now (sm-wm7).
+    let kept = use_remote.and_then(|use_remote| use_remote.finish().err());
+    Ok(ResolveOutcome { safety_tag, kept })
 }
 
-/// Replace the local version with the pinned theirs version: remove the
-/// local content dir + metadata, extract theirs content at theirs path
-/// (collision-adjusted against the other local skills), rebuild metadata.
+/// Replace the local version with the pinned theirs version: set the local
+/// content dir aside (sm-wm7) and drop its metadata, extract theirs content
+/// at theirs path (collision-adjusted against the other local skills),
+/// rebuild metadata. Returns what deletes the local copy once the resolution
+/// commit has landed, or undoes the change when it fails.
 fn apply_use_remote(
     repo: &Repository,
     skills_dir: &Path,
     skill_id: &str,
     theirs_commit: Oid,
-) -> Result<()> {
+    safety_tree: Oid,
+) -> Result<UseRemoteRecovery> {
     let theirs_tree = repo.find_commit(theirs_commit)?.tree()?;
     let theirs_snap = snapshot::read_snapshot(repo, &theirs_tree)
         .context("failed to read the pinned remote version")?;
 
     let local_meta = read_worktree_meta(skills_dir, skill_id)?;
     let meta_file = worktree_meta_path(skills_dir, skill_id);
-    // Every path below removes the local folder (sm-tw2).
-    if let Some(meta) = &local_meta {
-        local_only_files::ensure_use_remote_loses_nothing(skills_dir, &meta.path)?;
+    let local_path = local_meta.as_ref().map(|meta| meta.path.as_str());
+    // Every path below moves the local folder out of the library (sm-tw2).
+    if let Some(local) = local_path {
+        local_only_files::ensure_use_remote_loses_nothing(skills_dir, safety_tree, local)?;
     }
 
     let Some(theirs_skill) = theirs_snap.skills.get(skill_id) else {
         // The remote side of this conflict was a deletion — adopting it means
         // deleting locally.
-        if let Some(meta) = &local_meta {
-            let dir = skills_dir.join(&meta.path);
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir)?;
-            }
-        }
-        if meta_file.exists() {
-            std::fs::remove_file(&meta_file)?;
-        }
-        return Ok(());
+        let recovery =
+            UseRemoteRecovery::begin(skills_dir, skill_id, safety_tree, &meta_file, local_path, None)?;
+        return match recovery.park().and_then(|()| remove_record_file(&meta_file)) {
+            Ok(()) => Ok(recovery),
+            Err(e) => Err(recovery.roll_back(e)),
+        };
     };
     let content = theirs_skill
         .content
@@ -141,12 +191,10 @@ fn apply_use_remote(
     let target_path = free_path_for(skills_dir, &theirs_skill.meta.path, skill_id)?;
     let staged = stage_skill_extract(repo, content, skills_dir)?;
     // Overlapping paths (equal, or one nested inside the other — e.g. local
-    // `alpha` vs remote `alpha/beta`) must remove the local dir FIRST, or the
-    // removal would take the freshly placed remote content with it. The
-    // staged copy outside the library keeps the remote version safe either
-    // way; only for fully disjoint paths is the local dir kept until the new
-    // content has landed.
-    let local_path = local_meta.as_ref().map(|meta| meta.path.as_str());
+    // `alpha` vs remote `alpha/beta`) must move the local dir out FIRST, or
+    // the move would take the freshly placed remote content with it. Only for
+    // fully disjoint paths is the local dir kept until the new content has
+    // landed.
     let overlaps = local_path.map(|local| {
         local == target_path
             || target_path.starts_with(&format!("{local}/"))
@@ -162,50 +210,45 @@ fn apply_use_remote(
         tags: theirs_skill.meta.tags.clone(),
         source: theirs_skill.meta.source.clone(),
     };
+    let remote = Some((target_path.as_str(), content, staged.as_path()));
+    let mut recovery = match UseRemoteRecovery::begin(skills_dir, skill_id, safety_tree, &meta_file, local_path, remote) {
+        Ok(recovery) => recovery,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+    };
     // The metadata file is written before the folder it names could be left
     // without one (sm-69q.20): a failure after the move no longer strands the
     // remote copy as a folder with no record.
-    if overlaps == Some(true) {
-        if let Some(meta) = &local_meta {
-            let dir = skills_dir.join(&meta.path);
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir)?;
-            }
-        }
-        if let Err(e) = write_worktree_meta(skills_dir, &meta) {
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(e);
-        }
-        place_staged(&staged, skills_dir, &target_path)?;
+    let applied = if overlaps == Some(true) {
+        recovery
+            .park()
+            .and_then(|()| write_worktree_meta(skills_dir, &meta))
+            .and_then(|()| recovery.make_room_for_remote_copy())
+            .and_then(|()| place_staged(&staged, skills_dir, &target_path))
     } else {
         // Disjoint paths: the record names the new folder before the folder
-        // is there (sm-1pg.3 A1). Each failure puts the record back as it was
-        // and leaves the local folder where it is.
-        let prior_record = read_worktree_meta_bytes(&meta_file)?;
-        if let Err(e) = write_worktree_meta(skills_dir, &meta) {
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(e);
-        }
-        crate::core::fail_points::crash("resolve.before_place");
-        if let Err(e) = place_staged(&staged, skills_dir, &target_path) {
-            restore_worktree_meta(&meta_file, prior_record.as_deref());
-            return Err(e);
-        }
-        if let Some(old) = &local_meta {
-            let dir = skills_dir.join(&old.path);
-            if dir.exists() {
-                if let Err(e) = std::fs::remove_dir_all(&dir) {
-                    // Back to the local version: its record, then its folder.
-                    restore_worktree_meta(&meta_file, prior_record.as_deref());
-                    let _ = std::fs::remove_dir_all(skills_dir.join(&target_path));
-                    return Err(e).with_context(|| {
-                        format!("failed to remove local skill {}", dir.display())
-                    });
-                }
-            }
-        }
+        // is there (sm-1pg.3 A1).
+        write_worktree_meta(skills_dir, &meta)
+            .and_then(|()| recovery.make_room_for_remote_copy())
+            .and_then(|()| {
+                crate::core::fail_points::crash("resolve.before_place");
+                place_staged(&staged, skills_dir, &target_path)
+            })
+            .and_then(|()| recovery.park())
+    };
+    if let Err(e) = applied {
+        return Err(recovery.roll_back(e));
     }
-    Ok(())
+    Ok(recovery)
+}
+
+fn remove_record_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 /// Keep the local version and add the theirs version as a new skill with a
@@ -304,31 +347,6 @@ fn write_meta_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(e.into());
     }
     Ok(())
-}
-
-/// The bytes of the record file at `path`; `None` when there is none.
-fn read_worktree_meta_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow::Error::from(e).context(format!("failed to read {}", path.display()))),
-    }
-}
-
-/// Put the record file at `path` back as `prior` held it, or remove it when
-/// there was none. Best effort: it runs on the way out of a failure.
-fn restore_worktree_meta(path: &Path, prior: Option<&[u8]>) {
-    let restored = match prior {
-        Some(bytes) => write_meta_bytes(path, bytes),
-        None => std::fs::remove_file(path).or_else(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Ok(()),
-            _ => Err(e),
-        })
-        .map_err(anyhow::Error::from),
-    };
-    if let Err(e) = restored {
-        log::warn!("conflict resolution: could not put back {}: {e:#}", path.display());
-    }
 }
 
 /// First free variant of `wanted` (folded-key comparison against all other

@@ -198,19 +198,24 @@ fn initialize_store_inner(
         .context("Failed to initialize the default preset")?;
 
     super::swap_leftovers::recover_at_startup(&store); // sm-69q.23: before the reindex looks for folders
+    // sm-wm7: likewise. A "Use remote" left part way leaves the library part
+    // changed, and the reindex waits for a start that settles it (Codex #17).
+    let use_remote_settled = super::local_only_files::recover_use_remote_at_startup();
     if sync_metadata::metadata_exists() {
         // Until a reindex reads the metadata, no write replaces or deletes a
         // record (sm-2eo.7).
-        if let Err(put_off) = super::reindex_guard::ensure_old_library_in() {
-            central_repo::record_startup_error(format!("{put_off:#}"));
+        let old_library_in = super::reindex_guard::ensure_old_library_in()
+            .map_err(|put_off| central_repo::record_startup_error(format!("{put_off:#}")))
+            .is_ok();
+        if old_library_in && use_remote_settled {
+            let step = Instant::now();
+            reindex_or_rebuild_metadata(&store)?;
+            timings.reindex_from_metadata_ms = Some(step.elapsed().as_millis());
+        } else {
             // As the reindex would: a snapshot part synced opens nothing, and
             // nothing a skill taken in waits for is settled on it (R9).
             sync_metadata::ensure_complete_skill_snapshot()
                 .context("Failed to reindex from sync metadata")?;
-        } else {
-            let step = Instant::now();
-            reindex_or_rebuild_metadata(&store)?;
-            timings.reindex_from_metadata_ms = Some(step.elapsed().as_millis());
         }
     }
 
