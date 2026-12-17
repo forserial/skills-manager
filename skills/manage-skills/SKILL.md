@@ -478,6 +478,12 @@ change the skill's own source.
 - Without `--revision`, `watch add` counts the current head as seen. With
   `--subpath`, only commits that change that directory count as movement. An
   unreachable upstream is reported in its entry's `check_error`.
+- `--revision` is stored as the full lowercase commit id. A full id (40 or 64
+  hex characters, any case) needs no lookup, so it also works while the
+  upstream is unreachable. An abbreviated id is expanded against the commits
+  the upstream's branches and tags point at, and refused when it names none of
+  them or several: for an older commit pass the full id (`git rev-parse <sha>`
+  in a clone prints it).
 - `skills check` carries `watched_moved` for every skill (and `watched` when it
   watches something), so one `skills check --all` covers updates and borrowed
   sources.

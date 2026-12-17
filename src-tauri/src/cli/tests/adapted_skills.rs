@@ -11,6 +11,9 @@
 //! driven from here; scenario 4's unattended round is covered in
 //! `core::baseline::overwrites` and `core::skill_update_merge` (never merges).
 //! `skills update --all` is the CLI's unattended path and is tested here.
+//!
+//! sm-69q.26: `skills watch add --revision` takes an abbreviated or uppercase
+//! commit id for the commit it names, and `watch list --check` agrees.
 
 use super::*;
 use app_lib::core::baseline;
@@ -369,4 +372,175 @@ fn scenario_4_probe() {
         assert_nothing_to_do(&rows[name]);
     }
     assert!(baseline::load(&resolve_skill(&store, "edited").unwrap().id).unwrap().is_some());
+}
+
+// ── sm-69q.26: watch add --revision with an abbreviated or uppercase id ──
+
+fn watch(store: &SkillStore, command: WatchCommand) -> anyhow::Result<()> {
+    run_watch(WatchArgs { command }, store, true)
+}
+
+fn watch_add(store: &SkillStore, up: &Upstream, subpath: Option<&str>, revision: &str) {
+    let add = WatchCommand::Add {
+        reference: "mine".to_string(),
+        git_url: up.url.clone(),
+        subpath: subpath.map(str::to_string),
+        branch: None,
+        revision: Some(revision.to_string()),
+        note: None,
+    };
+    watch(store, add).unwrap();
+}
+
+/// `watch list mine --check`, then the watches as it stored them, by subpath.
+fn checked_watches(store: &SkillStore, skill_id: &str) -> BTreeMap<String, (String, bool)> {
+    let list = WatchCommand::List {
+        reference: "mine".to_string(),
+        check: true,
+    };
+    watch(store, list).unwrap();
+    watched_upstreams::list(skill_id)
+        .unwrap()
+        .into_iter()
+        .map(|w| {
+            let seen = w.last_seen_revision.unwrap_or_default();
+            (w.subpath.unwrap_or_default(), (seen, w.moved))
+        })
+        .collect()
+}
+
+fn remove_watches(store: &SkillStore, skill_id: &str) {
+    for w in watched_upstreams::list(skill_id).unwrap() {
+        let remove = WatchCommand::Remove {
+            reference: "mine".to_string(),
+            id: w.id,
+        };
+        watch(store, remove).unwrap();
+    }
+}
+
+/// An upstream whose folder `lib` holds one file, as of its head.
+fn upstream_with_lib(root: &Path) -> (Upstream, String) {
+    let theirs = Upstream::new(root, "theirs");
+    fs::create_dir_all(theirs.dir.join("lib")).unwrap();
+    let head = theirs.commit(&[("lib/part.md", "a part\n")]);
+    (theirs, head)
+}
+
+#[test]
+fn watch_add_takes_an_abbreviated_or_uppercase_revision_for_its_commit() {
+    run_probe("watch_revision_probe");
+}
+
+#[test]
+#[ignore = "run by watch_add_takes_an_abbreviated_or_uppercase_revision_for_its_commit in a child process"]
+fn watch_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let (theirs, head) = upstream_with_lib(&root);
+    let unmoved = |subpath: &str| (subpath.to_string(), (head.clone(), false));
+
+    // The owner's report: a 7-character id of the head read as moved.
+    watch_add(&store, &theirs, None, &head[..7]);
+    watch_add(&store, &theirs, Some("lib"), &head[..7]);
+    assert_eq!(
+        checked_watches(&store, &skill_id),
+        BTreeMap::from([unmoved(""), unmoved("lib")])
+    );
+
+    remove_watches(&store, &skill_id);
+    watch_add(&store, &theirs, None, &head.to_uppercase());
+    watch_add(&store, &theirs, Some("lib"), &head.to_uppercase());
+    assert_eq!(
+        checked_watches(&store, &skill_id),
+        BTreeMap::from([unmoved(""), unmoved("lib")])
+    );
+
+    // Still a real comparison: a commit outside `lib` moves only the
+    // repository, one inside it moves both.
+    theirs.commit(&[("notes.md", "notes v2\n")]);
+    let moved = checked_watches(&store, &skill_id);
+    assert_eq!((moved[""].1, moved["lib"].1), (true, false), "{moved:?}");
+    theirs.commit(&[("lib/part.md", "a changed part\n")]);
+    let moved = checked_watches(&store, &skill_id);
+    assert_eq!((moved[""].1, moved["lib"].1), (true, true), "{moved:?}");
+}
+
+#[test]
+fn watch_add_refuses_an_abbreviated_revision_it_cannot_expand() {
+    run_probe("unexpandable_revision_probe");
+}
+
+#[test]
+#[ignore = "run by watch_add_refuses_an_abbreviated_revision_it_cannot_expand in a child process"]
+fn unexpandable_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let (theirs, head) = upstream_with_lib(&root);
+    let first = git_in(&theirs.dir, &["rev-list", "--max-parents=0", "HEAD"]);
+    let add = |git_url: &str, revision: &str| {
+        let command = WatchCommand::Add {
+            reference: "mine".to_string(),
+            git_url: git_url.to_string(),
+            subpath: None,
+            branch: None,
+            revision: Some(revision.to_string()),
+            note: None,
+        };
+        watch(&store, command).map_err(|err| err.to_string())
+    };
+
+    // An older commit no branch or tag points at is named only in full.
+    let err = add(&theirs.url, &first[..7]).unwrap_err();
+    assert!(err.contains("Pass the full commit id"), "{err}");
+    let unreachable = "https://127.0.0.1:1/owner/repo.git";
+    let err = add(unreachable, &head[..7]).unwrap_err();
+    assert!(err.contains("Pass the full commit id to add it without a lookup"), "{err}");
+    assert!(watched_upstreams::list(&skill_id).unwrap().is_empty());
+
+    // A full id needs no lookup, as before, and is kept in lowercase.
+    add(unreachable, &head.to_uppercase()).unwrap();
+    let stored = watched_upstreams::list(&skill_id).unwrap();
+    assert_eq!(stored[0].last_seen_revision.as_deref(), Some(head.as_str()));
+}
+
+#[test]
+fn a_stored_abbreviated_or_uppercase_revision_compares_as_its_commit() {
+    run_probe("stored_revision_probe");
+}
+
+/// Watch files written before `add` expanded revisions may hold one as
+/// given; the check compares it with the head as the commit it names.
+#[test]
+#[ignore = "run by a_stored_abbreviated_or_uppercase_revision_compares_as_its_commit in a child process"]
+fn stored_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let (theirs, head) = upstream_with_lib(&root);
+    let stored = |id: &str, subpath: Option<&str>, revision: &str| {
+        serde_json::json!({
+            "id": id,
+            "git_url": theirs.url,
+            "subpath": subpath,
+            "last_seen_revision": revision,
+            "added_at": 1,
+        })
+    };
+    let file = serde_json::json!({
+        "version": 1,
+        "upstreams": [
+            stored("short", None, &head[..7]),
+            stored("upper", Some("lib"), &head.to_uppercase()),
+        ],
+    });
+    fs::write(fork_file(&root, "watch", &skill_id), file.to_string()).unwrap();
+
+    let checked = checked_watches(&store, &skill_id);
+    assert_eq!((checked[""].1, checked["lib"].1), (false, false), "{checked:?}");
 }

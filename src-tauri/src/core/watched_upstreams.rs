@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::central_repo;
@@ -37,6 +37,9 @@ use super::skill_store::SkillStore;
 use crate::commands::skills as skill_cmd;
 
 const WATCH_FILE_VERSION: u32 = 1;
+
+/// The shortest abbreviation of a commit id git accepts.
+const MIN_ABBREVIATED_ID: usize = 4;
 
 /// One git location a skill borrowed from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,7 +175,8 @@ fn require_skill(store: &SkillStore, skill_id: &str) -> Result<(), AppError> {
 // ── add / remove / seen ───────────────────────────────────────────────────
 
 /// Add a watched upstream. Without `revision`, the remote's current head is
-/// resolved (off the lock) and recorded as seen: "watch from now on".
+/// resolved (off the lock) and recorded as seen: "watch from now on". A given
+/// revision is stored as the full lowercase commit id; see [`full_revision`].
 pub fn add(
     store: &SkillStore,
     skill_id: &str,
@@ -183,10 +187,7 @@ pub fn add(
     let (git_url, branch, subpath) =
         normalize_location(&input.git_url, input.branch, input.subpath)?;
     let revision = match clean(input.revision) {
-        Some(revision) => {
-            validate_revision(&revision)?;
-            Some(revision)
-        }
+        Some(revision) => Some(full_revision(&git_url, &revision, proxy_url)?),
         None => Some(
             git_fetcher::resolve_remote_revision(&git_url, branch.as_deref(), proxy_url).map_err(
                 |err| {
@@ -213,6 +214,55 @@ pub fn add(
         extra: Map::new(),
     };
     add_unresolved(skill_id, watch)
+}
+
+/// `revision` as the full lowercase commit id the checks compare with the
+/// remote's head, which git reports in full and in lowercase (sm-69q.26). A
+/// full id, in any case, needs no lookup. An abbreviation is expanded against
+/// the commits the branches and tags of `url` point at, and refused when it
+/// starts none of them or several: only a full id names an older commit.
+fn full_revision(url: &str, revision: &str, proxy_url: Option<&str>) -> Result<String, AppError> {
+    validate_revision(revision)?;
+    let revision = revision.to_ascii_lowercase();
+    let is_full_sha1_or_sha256 = matches!(revision.len(), 40 | 64);
+    if is_full_sha1_or_sha256 {
+        return Ok(revision);
+    }
+
+    let refs = git_fetcher::list_remote_refs(url, proxy_url).map_err(|err| {
+        AppError::network(format!(
+            "Could not resolve {url} to expand the commit id {revision}: {err}. \
+             Pass the full commit id to add it without a lookup."
+        ))
+    })?;
+    let matching: BTreeSet<String> = advertised_commits(&refs)
+        .filter(|commit| commit.starts_with(&revision))
+        .collect();
+    match Vec::from_iter(matching).as_slice() {
+        [commit] => Ok(commit.clone()),
+        [] => Err(AppError::invalid_input(format!(
+            "No branch or tag of {url} is at a commit starting with {revision}. \
+             Pass the full commit id: `git rev-parse {revision}` in a clone prints it."
+        ))),
+        several => Err(AppError::invalid_input(format!(
+            "The commit id {revision} is ambiguous in {url}: {} commits start with it. \
+             Pass more of it, or the full commit id.",
+            several.len()
+        ))),
+    }
+}
+
+/// The commits `refs` point at, lowercase. An annotated tag is listed twice,
+/// as its tag object and as `<tag>^{}` at the commit it peels to; only the
+/// commit is taken.
+fn advertised_commits(refs: &[git_fetcher::RemoteRef]) -> impl Iterator<Item = String> + '_ {
+    let peeled_tags: HashSet<&str> = refs
+        .iter()
+        .filter_map(|remote_ref| remote_ref.name.strip_suffix("^{}"))
+        .collect();
+    refs.iter()
+        .filter(move |remote_ref| !peeled_tags.contains(remote_ref.name.as_str()))
+        .map(|remote_ref| remote_ref.oid.to_ascii_lowercase())
 }
 
 /// Store `watch` with a fresh id, refusing a duplicate location.
@@ -384,13 +434,13 @@ fn resolve_movement(
         // Never known: report it, so the owner looks once and marks it seen.
         return Ok((head, true));
     };
-    if seen == head {
+    if names_commit(seen, &head) {
         return Ok((head, false));
     }
     let Some(subpath) = watch.subpath.as_deref().filter(|s| !s.is_empty()) else {
         return Ok((head, true));
     };
-    let pair = (seen.to_string(), subpath.to_string());
+    let pair = (seen.to_ascii_lowercase(), subpath.to_string());
     let installed: HashSet<(String, String)> = [pair.clone()].into_iter().collect();
     // A failed comparison reads as moved: a false "look at this" is cheaper
     // than a missed change.
@@ -662,8 +712,18 @@ fn is_local_repo(path: &Path) -> bool {
     path.is_absolute() && path.is_dir()
 }
 
+/// Whether `seen` names the commit `head`: the same id in any case, or an
+/// abbreviation of it. A watch added before `add` expanded its revision may
+/// hold either (sm-69q.26).
+fn names_commit(seen: &str, head: &str) -> bool {
+    seen.len() >= MIN_ABBREVIATED_ID
+        && head
+            .get(..seen.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(seen))
+}
+
 fn validate_revision(revision: &str) -> Result<(), AppError> {
-    if revision.len() >= 4
+    if revision.len() >= MIN_ABBREVIATED_ID
         && revision.len() <= 64
         && revision.bytes().all(|b| b.is_ascii_hexdigit())
     {

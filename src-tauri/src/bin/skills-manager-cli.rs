@@ -528,7 +528,8 @@ enum WatchCommand {
         subpath: Option<String>,
         #[arg(long)]
         branch: Option<String>,
-        /// Commit to treat as already seen.
+        /// Commit to treat as already seen. An abbreviated id must name the head
+        /// of a branch or tag; pass an older commit's full id.
         #[arg(long)]
         revision: Option<String>,
         #[arg(long)]
