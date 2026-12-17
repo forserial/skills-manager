@@ -2202,6 +2202,13 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let bytes = canonical_json_bytes(value)?;
+    // A file holding these bytes already is left alone. Rewriting every record
+    // on each full write made each auto-backup round touch the whole metadata
+    // folder, and the file watcher took that for a change that re-armed the
+    // next round (sm-vy4).
+    if is_regular_file_holding(path, &bytes) {
+        return Ok(());
+    }
     let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::now_v7()));
     {
         let mut file = fs::File::create(&tmp)?;
@@ -2211,6 +2218,21 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     fs::rename(&tmp, path)?;
     sync_parent_dir(path)?;
     Ok(())
+}
+
+/// Whether `path` is a regular file whose bytes are exactly `bytes`. A
+/// symlink never is, whatever its target holds: a write replaces the link
+/// itself with a file. Any doubt (a file missing or unreadable) answers no,
+/// so the write goes ahead as it always did.
+fn is_regular_file_holding(path: &Path, bytes: &[u8]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    // The length first, so a file of another size is never read.
+    if !meta.file_type().is_file() || meta.len() != bytes.len() as u64 {
+        return false;
+    }
+    fs::read(path).is_ok_and(|held| held == bytes)
 }
 
 fn sync_parent_dir(path: &Path) -> Result<()> {
@@ -2249,6 +2271,7 @@ mod tests {
     use super::*;
     use crate::core::{central_repo, skill_store::SkillStore};
     use std::sync::MutexGuard;
+    use std::time::{Duration, SystemTime};
     use tempfile::{TempDir, tempdir};
 
     struct TestRepo {
@@ -2761,5 +2784,152 @@ mod tests {
 
         reindex_from_metadata(&repo.store).expect("read the completed canonical delivery");
         assert_eq!(repo.store.get_tags_map().unwrap()["known"], ["delivered"]);
+    }
+
+    // ── Unchanged records are not rewritten (sm-vy4) ──
+
+    /// A library whose metadata a full write has made: two skills, one of
+    /// them tagged, and a preset holding both.
+    fn library_with_metadata(repo: &TestRepo) {
+        for skill_id in ["skill-1", "skill-2"] {
+            let dir = write_skill_dir(skill_id);
+            repo.store.insert_skill(&sample_skill(skill_id, &dir)).unwrap();
+        }
+        repo.store.set_tags_for_skill("skill-1", &["tag-a".to_string()]).unwrap();
+        insert_preset_with_member(&repo.store, "p1", "skill-1");
+        repo.store.add_skill_to_scenario("p1", "skill-2").unwrap();
+        write_all_from_db(&repo.store).unwrap();
+    }
+
+    /// Each file under the metadata folder, with its modification time.
+    fn metadata_mtimes() -> BTreeMap<PathBuf, SystemTime> {
+        WalkDir::new(metadata_dir())
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                let modified = entry.metadata().unwrap().modified().unwrap();
+                (entry.into_path(), modified)
+            })
+            .collect()
+    }
+
+    /// Moves every metadata file's modification time far into the past, so a
+    /// rewrite shows however coarse the filesystem's clock is.
+    fn backdate_metadata() -> BTreeMap<PathBuf, SystemTime> {
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        for path in metadata_mtimes().keys() {
+            set_mtime(path, long_ago);
+        }
+        metadata_mtimes()
+    }
+
+    /// The metadata files made or rewritten since `before` was taken.
+    fn rewritten_since(before: &BTreeMap<PathBuf, SystemTime>) -> Vec<PathBuf> {
+        metadata_mtimes()
+            .into_iter()
+            .filter(|(path, modified)| before.get(path) != Some(modified))
+            .map(|(path, _)| path)
+            .collect()
+    }
+
+    #[test]
+    fn a_full_write_with_nothing_changed_rewrites_no_file() {
+        let repo = test_repo();
+        library_with_metadata(&repo);
+        let before = backdate_metadata();
+        let every_kind = [
+            metadata_dir().join("schema.json"),
+            skill_record_path("skill-1"),
+            skill_record_path("skill-2"),
+            scenario_record_path("p1"),
+            membership_record_path("p1", "skill-1"),
+            membership_record_path("p1", "skill-2"),
+        ];
+        for path in &every_kind {
+            assert!(before.contains_key(path), "{} was never written", path.display());
+        }
+
+        write_all_from_db(&repo.store).unwrap();
+
+        assert_eq!(rewritten_since(&before), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_full_write_rewrites_only_the_skill_whose_tags_changed() {
+        let repo = test_repo();
+        library_with_metadata(&repo);
+        let before = backdate_metadata();
+
+        repo.store.set_tags_for_skill("skill-1", &["tag-b".to_string()]).unwrap();
+        write_all_from_db(&repo.store).unwrap();
+
+        assert_eq!(rewritten_since(&before), vec![skill_record_path("skill-1")]);
+        let record = read_record::<SkillMetaFile>(&skill_record_path("skill-1")).unwrap();
+        assert_eq!(record.unwrap().tags, ["tag-b"]);
+    }
+
+    #[test]
+    fn a_full_write_rewrites_only_the_member_whose_toggle_changed() {
+        let repo = test_repo();
+        library_with_metadata(&repo);
+        let before = backdate_metadata();
+
+        repo.store
+            .set_scenario_skill_tool_enabled("p1", "skill-2", "claude_code", false)
+            .unwrap();
+        write_all_from_db(&repo.store).unwrap();
+
+        assert_eq!(rewritten_since(&before), vec![membership_record_path("p1", "skill-2")]);
+    }
+
+    /// The byte comparison, not the length check before it, catches this.
+    #[test]
+    fn a_record_of_the_same_length_with_other_bytes_is_rewritten() {
+        let repo = test_repo();
+        library_with_metadata(&repo);
+        let path = skill_record_path("skill-1");
+        let written = fs::read_to_string(&path).unwrap();
+        let altered = written.replace("tag-a", "tag-z");
+        assert_eq!(altered.len(), written.len());
+        fs::write(&path, altered).unwrap();
+
+        write_all_from_db(&repo.store).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), written);
+    }
+
+    /// Makes `link` a symbolic link to the file `target`, or answers false
+    /// when the system refuses: Windows allows one only in Developer Mode or
+    /// from an elevated process.
+    fn link_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        made.is_ok()
+    }
+
+    #[test]
+    fn a_symlink_to_the_same_bytes_is_still_replaced_by_a_file() {
+        let repo = test_repo();
+        write_all_from_db(&repo.store).unwrap();
+        let schema = metadata_dir().join("schema.json");
+        let bytes = fs::read(&schema).unwrap();
+        let elsewhere = tempdir().unwrap();
+        let target = elsewhere.path().join("schema.json");
+        fs::write(&target, &bytes).unwrap();
+        fs::remove_file(&schema).unwrap();
+        if !link_file(&target, &schema) {
+            eprintln!("skipped: this system refused to make a symbolic link");
+            return;
+        }
+
+        write_all_from_db(&repo.store).unwrap();
+
+        let kind = fs::symlink_metadata(&schema).unwrap().file_type();
+        assert!(kind.is_file() && !kind.is_symlink(), "the link was left in place");
+        assert_eq!(fs::read(&schema).unwrap(), bytes);
+        assert_eq!(fs::read(&target).unwrap(), bytes, "the link's target was changed");
     }
 }
