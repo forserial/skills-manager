@@ -13,10 +13,10 @@ use crate::core::sync_engine;
 use crate::core::timing::should_log_first_or_slow;
 use crate::core::tool_adapters::{self, CustomToolDef, ToolCategory};
 use crate::core::tool_service::{
-    self, get_custom_tool_paths, get_custom_tool_project_paths, get_custom_tools,
-    get_disabled_tools, get_tool_order, normalize_project_relative_skills_dir_input,
-    normalize_skills_dir_input, set_custom_tool_paths, set_custom_tool_project_paths,
-    set_custom_tools, set_disabled_tools, set_tool_order, ToolInfo,
+    self, get_custom_tool_paths, get_custom_tool_project_paths, get_disabled_tools,
+    get_tool_order, normalize_project_relative_skills_dir_input, normalize_skills_dir_input,
+    set_custom_tool_paths, set_custom_tool_project_paths, set_disabled_tools, set_tool_order,
+    update_custom_tools, ToolInfo,
 };
 
 #[derive(Debug, Serialize)]
@@ -254,17 +254,20 @@ pub(crate) fn apply_tool_skills_dir(
     // whose key later became a built-in one otherwise stores the new path on a
     // definition nothing reads, and the save reports success while the
     // displayed path never moves (#378).
-    let mut customs = get_custom_tools(store);
-    match customs.iter_mut().find(|c| c.key == key) {
-        Some(custom) if !is_builtin_key(&key) => {
-            custom.skills_dir = path;
-            set_custom_tools(store, &customs)?;
-        }
-        _ => {
-            let mut paths = get_custom_tool_paths(store);
-            paths.insert(key.clone(), path);
-            set_custom_tool_paths(store, &paths)?;
-        }
+    let stored_on_definition = !is_builtin_key(&key)
+        && update_custom_tools(store, |customs| {
+            Ok(match customs.iter_mut().find(|c| c.key == key) {
+                Some(custom) => {
+                    custom.skills_dir = path.clone();
+                    true
+                }
+                None => false,
+            })
+        })?;
+    if !stored_on_definition {
+        let mut paths = get_custom_tool_paths(store);
+        paths.insert(key.clone(), path);
+        set_custom_tool_paths(store, &paths)?;
     }
 
     let new_adapter = tool_adapters::find_adapter_with_store(store, &key)
@@ -341,13 +344,14 @@ pub(crate) fn apply_tool_project_skills_dir(
         // Custom tools store the project path on their definition; clearing it
         // (None) drops project-workspace support for that agent.
         None => {
-            let mut customs = get_custom_tools(store);
-            let custom = customs
-                .iter_mut()
-                .find(|c| c.key == key)
-                .ok_or_else(|| AppError::not_found(format!("Unknown tool: {key}")))?;
-            custom.project_relative_skills_dir = normalized;
-            return set_custom_tools(store, &customs);
+            return update_custom_tools(store, |customs| {
+                let custom = customs
+                    .iter_mut()
+                    .find(|c| c.key == key)
+                    .ok_or_else(|| AppError::not_found(format!("Unknown tool: {key}")))?;
+                custom.project_relative_skills_dir = normalized;
+                Ok(())
+            });
         }
     };
     let mut project_paths = get_custom_tool_project_paths(store);
@@ -445,23 +449,26 @@ pub fn add_custom_tool_internal(
         ));
     }
 
-    // Validate key uniqueness
-    let all = tool_adapters::all_tool_adapters(store);
-    if all.iter().any(|a| a.key == key) {
-        return Err(AppError::invalid_input(format!(
-            "Agent key \"{key}\" already exists"
-        )));
+    // The custom keys are checked inside the write, so two adds of one key
+    // cannot both pass.
+    let key_taken = || AppError::invalid_input(format!("Agent key \"{key}\" already exists"));
+    if is_builtin_key(&key) {
+        return Err(key_taken());
     }
-    let mut customs = get_custom_tools(store);
-    customs.push(CustomToolDef {
-        key: key.clone(),
-        display_name,
-        skills_dir,
-        project_relative_skills_dir,
-        category: Default::default(),
-        icon,
-    });
-    set_custom_tools(store, &customs)?;
+    update_custom_tools(store, |customs| {
+        if customs.iter().any(|c| c.key == key) {
+            return Err(key_taken());
+        }
+        customs.push(CustomToolDef {
+            key: key.clone(),
+            display_name,
+            skills_dir,
+            project_relative_skills_dir,
+            category: Default::default(),
+            icon,
+        });
+        Ok(())
+    })?;
     reconcile_tool_sync_after_path_change(store, &key);
     Ok(())
 }
@@ -488,23 +495,26 @@ pub async fn remove_custom_tool(
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<(), AppError> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        // Remove synced targets for this tool
-        unsync_all_for_tool(&store, &key);
-        // Remove from custom_tools list
-        let mut customs = get_custom_tools(&store);
+    tauri::async_runtime::spawn_blocking(move || remove_custom_tool_internal(&store, &key)).await?
+}
+
+/// Store side of [`remove_custom_tool`], separated so it can be tested
+/// against a real store without a Tauri runtime.
+pub(crate) fn remove_custom_tool_internal(store: &SkillStore, key: &str) -> Result<(), AppError> {
+    // Remove synced targets for this tool
+    unsync_all_for_tool(store, key);
+    update_custom_tools(store, |customs| {
         customs.retain(|c| c.key != key);
-        set_custom_tools(&store, &customs)?;
-        // Remove any stale override for this key.
-        let mut custom_paths = get_custom_tool_paths(&store);
-        custom_paths.remove(&key);
-        set_custom_tool_paths(&store, &custom_paths)?;
-        // Also remove from disabled_tools if present
-        let mut disabled = get_disabled_tools(&store);
-        disabled.retain(|k| k != &key);
-        set_disabled_tools(&store, &disabled)
-    })
-    .await?
+        Ok(())
+    })?;
+    // Remove any stale override for this key.
+    let mut custom_paths = get_custom_tool_paths(store);
+    custom_paths.remove(key);
+    set_custom_tool_paths(store, &custom_paths)?;
+    // Also remove from disabled_tools if present
+    let mut disabled = get_disabled_tools(store);
+    disabled.retain(|k| k != key);
+    set_disabled_tools(store, &disabled)
 }
 
 pub fn migrate_legacy_tool_keys(store: &SkillStore) -> Result<(), AppError> {
@@ -515,8 +525,13 @@ pub fn migrate_legacy_tool_keys(store: &SkillStore) -> Result<(), AppError> {
 mod tests {
     use super::*;
     use crate::core::central_repo;
+    use crate::core::error::ErrorKind;
     use crate::core::skill_store::{ScenarioRecord, SkillRecord, SkillTargetRecord};
+    use crate::core::tool_service::{get_custom_tools, set_custom_tool_icon, set_custom_tools};
     use std::fs;
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     /// #378: a user names a custom agent after one that later ships built-in.
@@ -1202,6 +1217,159 @@ mod tests {
                 "library v2",
                 "{name} did not deliver the library change"
             );
+        }
+    }
+
+    // sm-1pg.4: every writer of `custom_tools` reads and writes the list as
+    // one transaction, so writers on two connections to one database (the app
+    // and the CLI) cannot work from the same read.
+
+    fn agent(dir: &Path, key: &str) -> CustomToolDef {
+        CustomToolDef {
+            key: key.to_string(),
+            display_name: key.to_string(),
+            skills_dir: dir.join(key).to_string_lossy().into_owned(),
+            project_relative_skills_dir: None,
+            category: ToolCategory::Coding,
+            icon: None,
+        }
+    }
+
+    fn give_both_agents_no_icon(store: &SkillStore, dir: &Path) {
+        set_custom_tools(store, &[agent(dir, "agent_a"), agent(dir, "agent_b")]).unwrap();
+    }
+
+    /// Two stores on one database, as the app and the CLI open it, holding
+    /// the custom agents `agent_a` and `agent_b`.
+    fn two_connections_with_two_agents(dir: &Path) -> (SkillStore, SkillStore) {
+        let db = dir.join("skills.db");
+        let first = SkillStore::new(&db).unwrap();
+        give_both_agents_no_icon(&first, dir);
+        let second = SkillStore::new(&db).unwrap();
+        (first, second)
+    }
+
+    fn icons(store: &SkillStore) -> Vec<(String, Option<String>)> {
+        get_custom_tools(store)
+            .into_iter()
+            .map(|custom| (custom.key, custom.icon))
+            .collect()
+    }
+
+    fn agent_keys(store: &SkillStore) -> Vec<String> {
+        get_custom_tools(store).into_iter().map(|custom| custom.key).collect()
+    }
+
+    fn pair(key: &str, icon: &str) -> (String, Option<String>) {
+        (key.to_string(), Some(icon.to_string()))
+    }
+
+    #[test]
+    fn an_icon_edit_waits_for_another_connections_change_and_keeps_it() {
+        let tmp = tempdir().unwrap();
+        let (first, second) = two_connections_with_two_agents(tmp.path());
+        let first_has_read = Barrier::new(2);
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                update_custom_tools(&first, |customs| {
+                    first_has_read.wait();
+                    // Hold the write while the other connection edits.
+                    thread::sleep(Duration::from_millis(200));
+                    let agent_a = customs.iter_mut().find(|c| c.key == "agent_a").unwrap();
+                    agent_a.icon = Some("cursor".to_string());
+                    Ok(())
+                })
+                .unwrap();
+            });
+            first_has_read.wait();
+            set_custom_tool_icon(&second, "agent_b", Some("claude_code".to_string())).unwrap();
+        });
+
+        assert_eq!(
+            icons(&first),
+            vec![pair("agent_a", "cursor"), pair("agent_b", "claude_code")]
+        );
+    }
+
+    #[test]
+    fn concurrent_icon_edits_on_two_connections_keep_both() {
+        let tmp = tempdir().unwrap();
+        let (first, second) = two_connections_with_two_agents(tmp.path());
+
+        for round in 0..20 {
+            let (icon_a, icon_b) = (format!("a{round}"), format!("b{round}"));
+            let start = Barrier::new(2);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    set_custom_tool_icon(&first, "agent_a", Some(icon_a.clone())).unwrap();
+                });
+                start.wait();
+                set_custom_tool_icon(&second, "agent_b", Some(icon_b.clone())).unwrap();
+            });
+
+            assert_eq!(
+                icons(&first),
+                vec![pair("agent_a", &icon_a), pair("agent_b", &icon_b)],
+                "round {round}"
+            );
+        }
+    }
+
+    /// The race that could bring an agent back: an icon edit reads the list
+    /// while a removal on another connection is writing it. The edit waits
+    /// for the removal and then finds no agent to edit.
+    #[test]
+    fn an_icon_edit_during_a_removal_on_another_connection_finds_the_agent_gone() {
+        let tmp = tempdir().unwrap();
+        let (first, second) = two_connections_with_two_agents(tmp.path());
+        let removal_has_read = Barrier::new(2);
+
+        let edit = thread::scope(|scope| {
+            scope.spawn(|| {
+                // The list change `remove_custom_tool_internal` makes.
+                update_custom_tools(&first, |customs| {
+                    removal_has_read.wait();
+                    // Hold the write while the other connection edits.
+                    thread::sleep(Duration::from_millis(200));
+                    customs.retain(|c| c.key != "agent_a");
+                    Ok(())
+                })
+                .unwrap();
+            });
+            removal_has_read.wait();
+            set_custom_tool_icon(&second, "agent_a", Some("claude_code".to_string()))
+        });
+
+        assert_eq!(edit.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(agent_keys(&first), vec!["agent_b"]);
+    }
+
+    #[test]
+    fn a_removal_racing_an_icon_edit_on_two_connections_never_brings_the_agent_back() {
+        let tmp = tempdir().unwrap();
+        let (first, second) = two_connections_with_two_agents(tmp.path());
+
+        for round in 0..20 {
+            give_both_agents_no_icon(&first, tmp.path());
+            let start = Barrier::new(2);
+            let edit = thread::scope(|scope| {
+                let edit = scope.spawn(|| {
+                    start.wait();
+                    set_custom_tool_icon(&second, "agent_a", Some("claude_code".to_string()))
+                });
+                start.wait();
+                remove_custom_tool_internal(&first, "agent_a").unwrap();
+                edit.join().unwrap()
+            });
+
+            // The edit either committed first, and the removal then took the
+            // agent with its icon, or it found the agent already removed.
+            if let Err(err) = edit {
+                assert_eq!(err.kind, ErrorKind::NotFound, "round {round}");
+            }
+            assert_eq!(agent_keys(&first), vec!["agent_b"], "round {round}");
         }
     }
 }

@@ -202,18 +202,55 @@ pub fn set_custom_tools(store: &SkillStore, custom_tools: &[CustomToolDef]) -> R
         .map_err(AppError::db)
 }
 
+/// Change the custom agent definitions as one write
+/// ([`SkillStore::update_setting`]), so two edits never start from the same
+/// list and an edit cannot bring back an agent removed after it read the list
+/// (sm-1pg.4). `change` runs with the database locked: it must only edit the
+/// list. When it fails, the stored list is left as it was.
+///
+/// A stored list that does not parse fails the change instead of being
+/// replaced. Reading treats such a list as no agents
+/// ([`tool_adapters::custom_tools`]), so writing over it would drop every
+/// definition it holds.
+pub fn update_custom_tools<T>(
+    store: &SkillStore,
+    change: impl FnOnce(&mut Vec<CustomToolDef>) -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    store
+        .update_setting("custom_tools", |stored| {
+            let mut custom_tools = parse_stored_custom_tools(stored.as_deref())?;
+            let outcome = change(&mut custom_tools)?;
+            let json = serde_json::to_string(&custom_tools)
+                .map_err(|e| AppError::internal(format!("Failed to serialize: {e}")))?;
+            Ok((json, outcome))
+        })
+        .map_err(AppError::db)?
+}
+
+fn parse_stored_custom_tools(stored: Option<&str>) -> Result<Vec<CustomToolDef>, AppError> {
+    match stored {
+        Some(json) if !json.trim().is_empty() => serde_json::from_str(json).map_err(|e| {
+            AppError::internal(format!(
+                "The saved custom agents cannot be read, so they were left unchanged: {e}"
+            ))
+        }),
+        _ => Ok(Vec::new()),
+    }
+}
+
 pub fn set_custom_tool_icon(
     store: &SkillStore,
     key: &str,
     icon: Option<String>,
 ) -> Result<(), AppError> {
-    let mut customs = get_custom_tools(store);
-    let tool = customs
-        .iter_mut()
-        .find(|ct| ct.key == key)
-        .ok_or_else(|| AppError::not_found(format!("Unknown custom agent: {key}")))?;
-    tool.icon = icon;
-    set_custom_tools(store, &customs)
+    update_custom_tools(store, |customs| {
+        let tool = customs
+            .iter_mut()
+            .find(|ct| ct.key == key)
+            .ok_or_else(|| AppError::not_found(format!("Unknown custom agent: {key}")))?;
+        tool.icon = icon;
+        Ok(())
+    })
 }
 
 pub fn normalize_skills_dir_input(path: &str) -> Result<String, AppError> {
@@ -661,6 +698,25 @@ mod tests {
         assert_eq!(
             icons_by_agent(&store),
             vec![("first".to_string(), None), ("second".to_string(), None)]
+        );
+    }
+
+    /// A stored list that does not parse reads as no agents, so a change must
+    /// fail instead of writing a list without them (sm-1pg.4).
+    #[test]
+    fn an_unreadable_custom_agent_list_is_not_written_over() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+        let unreadable = r#"[{"key":"cut_off","display_name":"#;
+        store.set_setting("custom_tools", unreadable).unwrap();
+
+        let refused = set_custom_tool_icon(&store, "cut_off", Some("cursor".to_string()))
+            .unwrap_err();
+
+        assert_eq!(refused.kind, crate::core::error::ErrorKind::Internal);
+        assert_eq!(
+            store.get_setting("custom_tools").unwrap().as_deref(),
+            Some(unreadable)
         );
     }
 }
