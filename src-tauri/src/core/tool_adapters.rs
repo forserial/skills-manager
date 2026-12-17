@@ -47,7 +47,7 @@ pub struct ToolAdapter {
 }
 
 /// Serializable custom tool definition stored in settings.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CustomToolDef {
     pub key: String,
     pub display_name: String,

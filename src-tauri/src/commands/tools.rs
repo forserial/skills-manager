@@ -526,6 +526,7 @@ mod tests {
     use super::*;
     use crate::core::central_repo;
     use crate::core::error::ErrorKind;
+    use crate::core::reindex_guard::ReindexTransaction;
     use crate::core::skill_store::{ScenarioRecord, SkillRecord, SkillTargetRecord};
     use crate::core::tool_service::{get_custom_tools, set_custom_tool_icon, set_custom_tools};
     use std::fs;
@@ -1371,5 +1372,37 @@ mod tests {
             }
             assert_eq!(agent_keys(&first), vec!["agent_b"], "round {round}");
         }
+    }
+
+    /// The desktop app shares one connection, and a reindex keeps a savepoint
+    /// open on it while it releases the connection between its steps. An
+    /// icon edit in that gap joins the reindex's transaction instead of
+    /// failing to begin one of its own, and a refused edit leaves that
+    /// transaction whole.
+    #[test]
+    fn an_icon_edit_during_a_reindex_on_the_same_connection_commits_with_it() {
+        let tmp = tempdir().unwrap();
+        let db = tmp.path().join("skills.db");
+        let store = SkillStore::new(&db).unwrap();
+        give_both_agents_no_icon(&store, tmp.path());
+
+        let reindex = ReindexTransaction::begin(&store).unwrap();
+        store.set_setting("written_by_the_reindex", "kept").unwrap();
+        let edit = set_custom_tool_icon(&store, "agent_a", Some("cursor".to_string()));
+        let refused = set_custom_tool_icon(&store, "missing", Some("cursor".to_string()));
+        let committed = reindex.commit();
+
+        edit.unwrap();
+        assert_eq!(refused.unwrap_err().kind, ErrorKind::NotFound);
+        committed.unwrap();
+        let reopened = SkillStore::new(&db).unwrap();
+        assert_eq!(
+            icons(&reopened),
+            vec![pair("agent_a", "cursor"), ("agent_b".to_string(), None)]
+        );
+        assert_eq!(
+            reopened.get_setting("written_by_the_reindex").unwrap().as_deref(),
+            Some("kept")
+        );
     }
 }

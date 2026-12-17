@@ -917,28 +917,56 @@ impl SkillStore {
     }
 
     /// Read one setting, let `change` decide its new value, and write that
-    /// value, all in one `BEGIN IMMEDIATE` transaction (sm-1pg.4). A writer
-    /// on another connection, in this process or another, waits for it (up
-    /// to the busy timeout), and this connection's lock holds off other
-    /// threads, so no writer can change the value between this read and this
-    /// write.
+    /// value as one write (sm-1pg.4), so no writer can change the value
+    /// between this read and this write.
+    ///
+    /// On its own it is a `BEGIN IMMEDIATE` transaction: a writer on another
+    /// connection, in this process or another, waits for it (up to the busy
+    /// timeout), and this connection's lock holds off other threads. Inside a
+    /// transaction already open on this connection (a reindex's savepoint,
+    /// which releases the lock between its steps), it is a savepoint in that
+    /// one, as in [`Self::in_write_transaction`], since SQLite cannot begin a
+    /// transaction within a transaction. Its write then lands when that
+    /// transaction commits and is undone if it rolls back.
     ///
     /// `change` receives the value as [`Self::get_setting`] would return it
-    /// and returns the value to store together with the caller's result. It
-    /// runs while the database is locked, so it must not use the store or do
-    /// I/O. When `change` fails, nothing is written and its error is the
-    /// inner one; the outer error is a database failure.
+    /// and returns the value to store, or `None` to leave the stored one as
+    /// it is, together with the caller's result. It runs while the database
+    /// is locked, so it must not use the store or do I/O. When `change`
+    /// fails, nothing is written and its error is the inner one; the outer
+    /// error is a database failure.
     pub fn update_setting<T, E>(
         &self,
         key: &str,
-        change: impl FnOnce(Option<String>) -> std::result::Result<(String, T), E>,
+        change: impl FnOnce(Option<String>) -> std::result::Result<(Option<String>, T), E>,
     ) -> Result<std::result::Result<T, E>> {
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let stored: Option<String> = tx
+        if conn.is_autocommit() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let outcome = self.change_setting(&tx, key, change)?;
+            tx.commit()?;
+            Ok(outcome)
+        } else {
+            let savepoint = conn.savepoint_with_name("sm_setting")?;
+            let outcome = self.change_setting(&savepoint, key, change)?;
+            savepoint.commit()?;
+            Ok(outcome)
+        }
+    }
+
+    /// The read, change and write of [`Self::update_setting`], inside the
+    /// transaction it opened. A refused or empty change writes nothing, so
+    /// committing that transaction leaves the setting as it was.
+    fn change_setting<T, E>(
+        &self,
+        conn: &Connection,
+        key: &str,
+        change: impl FnOnce(Option<String>) -> std::result::Result<(Option<String>, T), E>,
+    ) -> Result<std::result::Result<T, E>> {
+        let stored: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 params![key],
@@ -951,16 +979,14 @@ impl SkillStore {
 
         let (new_value, outcome) = match change(current) {
             Ok(changed) => changed,
-            Err(err) => {
-                tx.rollback()?;
-                return Ok(Err(err));
-            }
+            Err(err) => return Ok(Err(err)),
         };
-        tx.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
-            params![key, self.stored_setting_value(key, &new_value)?],
-        )?;
-        tx.commit()?;
+        if let Some(new_value) = new_value {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
+                params![key, self.stored_setting_value(key, &new_value)?],
+            )?;
+        }
         Ok(Ok(outcome))
     }
 
@@ -1764,7 +1790,8 @@ mod setting_update_tests {
 
         let seen = store
             .update_setting("proxy_url", |current| {
-                Ok::<_, std::convert::Infallible>(("http://new.example:8080".to_string(), current))
+                let new_value = Some("http://new.example:8080".to_string());
+                Ok::<_, std::convert::Infallible>((new_value, current))
             })
             .unwrap()
             .unwrap();
@@ -1790,13 +1817,30 @@ mod setting_update_tests {
         store.set_setting("sync_mode", "copy").unwrap();
 
         let outcome = store
-            .update_setting("sync_mode", |_| Err::<(String, ()), _>("refused"))
+            .update_setting("sync_mode", |_| Err::<(Option<String>, ()), _>("refused"))
             .unwrap();
 
         assert_eq!(outcome, Err("refused"));
         assert_eq!(store.get_setting("sync_mode").unwrap().as_deref(), Some("copy"));
         store.set_setting("sync_mode", "symlink").unwrap();
         assert_eq!(store.get_setting("sync_mode").unwrap().as_deref(), Some("symlink"));
+    }
+
+    #[test]
+    fn an_update_with_no_new_value_leaves_the_stored_one() {
+        let tmp = tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let seen = store
+            .update_setting("sync_mode", |current| {
+                Ok::<_, std::convert::Infallible>((None, current))
+            })
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(seen.as_deref(), Some("copy"));
+        assert_eq!(store.get_setting("sync_mode").unwrap().as_deref(), Some("copy"));
     }
 }
 
