@@ -137,11 +137,21 @@ fn with_url_credentials<T>(
     with_url_credentials_in(&git_credentials::SystemKeychain, url, op)
 }
 
+/// Held by every command that moves a URL's credential into the keychain,
+/// from reading the host's credential to putting it back (sm-1pg.3 A5). The
+/// keychain holds one credential per host: without it, a failing command
+/// could put back what it read before a sibling stored its own, undoing that
+/// sibling's success. Lock order: this lock, then the repository lock
+/// ([`git_backup::with_repo_lock`]), then `.legacy-adoption.lock`, then
+/// SQLite; it is never taken while the repository lock is held.
+static CREDENTIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn with_url_credentials_in<T>(
     keychain: &impl git_credentials::Keychain,
     url: &str,
     op: impl FnOnce(&str) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    let _credentials = CREDENTIAL_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let url = url.trim();
     let store_in_keychain = |host: &str, cred: &git_credentials::RemoteCredential| {
         keychain.store(host, cred)
@@ -235,11 +245,38 @@ pub fn clone_backup(store: &SkillStore, url: &str, strict_target: bool) -> anyho
 /// credential-free URL, which is returned. A local remote is accepted, as by
 /// [`clone_backup`].
 pub fn set_backup_remote(store: &SkillStore, url: &str) -> anyhow::Result<String> {
+    set_backup_remote_in(&git_credentials::SystemKeychain, store, url, |clean| {
+        store.set_setting("git_backup_remote_url", clean)
+    })
+}
+
+/// [`set_backup_remote`], with the keychain and the save of the setting
+/// given. Origin and the setting change under one repository lock: when the
+/// setting cannot be saved, origin is put back as it was (or removed, where
+/// there was none) before the lock is let go, and the error puts the host's
+/// previous credential back (sm-1pg.3 A5).
+fn set_backup_remote_in(
+    keychain: &impl git_credentials::Keychain,
+    store: &SkillStore,
+    url: &str,
+    save_setting: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
     sync_engine_pref(store);
-    with_url_credentials(url, |clean| {
-        git_backup::set_remote(&central_repo::skills_dir(), clean)?;
-        store.set_setting("git_backup_remote_url", clean)?;
-        Ok(clean.to_string())
+    let skills_dir = central_repo::skills_dir();
+    with_url_credentials_in(keychain, url, |clean| {
+        git_backup::with_repo_lock("git set remote", || {
+            let prior = git_backup::configured_remote_url(&skills_dir);
+            let published = git_backup::set_remote_unlocked(&skills_dir, clean)
+                .and_then(|()| save_setting(clean));
+            if let Err(e) = published {
+                let restored = git_backup::restore_remote_url_unlocked(&skills_dir, prior.as_deref());
+                if let Err(undo) = restored {
+                    log::warn!("git set remote: could not put the previous origin back: {undo:#}");
+                }
+                return Err(e);
+            }
+            Ok(clean.to_string())
+        })
     })
 }
 
@@ -1236,24 +1273,30 @@ mod tests {
 
     // ── Entry points shared with the CLI (sm-1pg.3, 24f74cd) ──
 
-    /// A keychain whose entries a test can read back.
+    /// A keychain whose entries a test can read back, from any thread.
     #[derive(Default)]
     struct RecordingKeychain(
-        std::cell::RefCell<std::collections::BTreeMap<String, RemoteCredential>>,
+        std::sync::Mutex<std::collections::BTreeMap<String, RemoteCredential>>,
     );
+
+    impl RecordingKeychain {
+        fn is_empty(&self) -> bool {
+            self.0.lock().unwrap().is_empty()
+        }
+    }
 
     impl Keychain for RecordingKeychain {
         fn load(&self, host: &str) -> anyhow::Result<Option<RemoteCredential>> {
-            Ok(self.0.borrow().get(host).cloned())
+            Ok(self.0.lock().unwrap().get(host).cloned())
         }
 
         fn store(&self, host: &str, cred: &RemoteCredential) -> anyhow::Result<()> {
-            self.0.borrow_mut().insert(host.to_string(), cred.clone());
+            self.0.lock().unwrap().insert(host.to_string(), cred.clone());
             Ok(())
         }
 
         fn delete(&self, host: &str) -> anyhow::Result<()> {
-            self.0.borrow_mut().remove(host);
+            self.0.lock().unwrap().remove(host);
             Ok(())
         }
     }
@@ -1313,7 +1356,7 @@ mod tests {
             assert!(!ran, "{url} reached the command");
             assert!(!format!("{err:#}").contains("sm-hidden"), "{err:#}");
         }
-        assert!(keychain.0.borrow().is_empty());
+        assert!(keychain.is_empty());
     }
 
     /// A refused set-remote (no repo yet) changes neither the setting nor the
@@ -1326,6 +1369,79 @@ mod tests {
         assert!(set_backup_remote(&env.store, token_url).is_err());
         assert_eq!(env.store.get_setting("git_backup_remote_url").unwrap(), None);
         assert!(!env.skills_dir.join(".git").exists());
+    }
+
+    /// Two commands with credentials for one host at once: the one that
+    /// fails never puts back what it read over the credential the other
+    /// stored and succeeded with, nor takes that credential out while the
+    /// other is using it (sm-1pg.3 A5).
+    #[test]
+    fn a_failing_command_never_undoes_a_sibling_credential() {
+        let host = "git.example.com";
+        let winner = "https://bot:winner-secret@git.example.com/acme/backup.git";
+        let loser = "https://bot:loser-secret@git.example.com/acme/backup.git";
+        for round in 0..8 {
+            let keychain = RecordingKeychain::default();
+            let start = std::sync::Barrier::new(2);
+            let pause = std::time::Duration::from_millis(if round % 2 == 0 { 20 } else { 1 });
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    start.wait();
+                    with_url_credentials_in(&keychain, loser, |_| -> anyhow::Result<()> {
+                        std::thread::sleep(pause);
+                        anyhow::bail!("refused by the remote")
+                    })
+                    .unwrap_err();
+                });
+                threads.spawn(|| {
+                    start.wait();
+                    with_url_credentials_in(&keychain, winner, |_| {
+                        std::thread::sleep(pause);
+                        let held = keychain.load(host).unwrap();
+                        assert_eq!(held, Some(credential("bot", "winner-secret")));
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            });
+            assert_eq!(
+                keychain.load(host).unwrap(),
+                Some(credential("bot", "winner-secret")),
+                "round {round}: the failing command undid its sibling's credential"
+            );
+        }
+    }
+
+    /// A set-remote whose setting cannot be saved leaves origin, the
+    /// setting and the host's credential as they were, with or without an
+    /// origin before it (sm-1pg.3 A5).
+    #[test]
+    fn a_set_remote_whose_setting_cannot_be_saved_changes_nothing() {
+        let env = test_env();
+        init_backup_repo(&env.store).unwrap();
+        let host = "127.0.0.1:1";
+        let token_url = "https://bot:new-secret@127.0.0.1:1/acme/backup.git";
+        let keychain = RecordingKeychain::default();
+        let unsaved = |_: &str| -> anyhow::Result<()> { anyhow::bail!("the settings are read-only") };
+        let setting = || env.store.get_setting("git_backup_remote_url").unwrap();
+
+        let err = set_backup_remote_in(&keychain, &env.store, token_url, unsaved).unwrap_err();
+        assert_eq!(format!("{err:#}"), "the settings are read-only");
+        assert_eq!(origin_url(&env.skills_dir), "");
+        assert_eq!(setting(), None);
+        assert!(keychain.is_empty());
+
+        let prior = "https://127.0.0.1:1/acme/old.git";
+        keychain.store(host, &credential("owner", "old-secret")).unwrap();
+        let saved = |clean: &str| env.store.set_setting("git_backup_remote_url", clean);
+        set_backup_remote_in(&keychain, &env.store, prior, saved).unwrap();
+
+        set_backup_remote_in(&keychain, &env.store, token_url, unsaved).unwrap_err();
+        assert_eq!(origin_url(&env.skills_dir), prior);
+        assert_eq!(setting().as_deref(), Some(prior));
+        assert_eq!(keychain.load(host).unwrap(), Some(credential("owner", "old-secret")));
+        let config = std::fs::read_to_string(env.skills_dir.join(".git/config")).unwrap();
+        assert!(!config.contains("new-secret"), "{config}");
     }
 
     /// The CLI's `git init` skipped writing the metadata, so the first
@@ -1463,7 +1579,7 @@ mod tests {
             assert!(!ran, "{url} reached the command");
             assert!(!format!("{err:#}").contains("sm-hidden"), "{err:#}");
         }
-        assert!(keychain.0.borrow().is_empty());
+        assert!(keychain.is_empty());
     }
 
     const CREDENTIAL_PROBE_ENV: &str = "SKILLS_MANAGER_GIT_CMD_CREDENTIAL_PROBE";
