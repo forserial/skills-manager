@@ -5,6 +5,25 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.49.0] - 2026-12-17
+
+### 发布概览
+- 新增「健康状态」页面，把技能库、部署和 Git 备份诊断集中到同一处并提供引导恢复操作；自动备份不再每五分钟重复写入内容未变的元数据；自定义 Agent 支持图标选择器和键盘可访问的拖拽手柄；CLI 统一了单技能选择契约、`--dry-run` 校验、受保护的 Git 备份命令以及自定义安装名称的持久化。
+
+### 用户可见更新
+
+- **统一健康状态视图与如实报告** — 新增 `/health` 页面（及对应的 `health` CLI 命令），把技能更新暂缓、部署问题和 Git 备份状态汇总到同一视图，并结合如实记录的操作历史、经过验证的分支与远端证据以及设备身份进行展示。自动更新轮次会跳过无法推进的技能并退避，不再每轮反复重试；遇到锁冲突时会安全延后重建索引和旧版迁移；需要处理的条目直接提供引导恢复操作（「保留为本地 Skill」、「重新指向」和重试）。
+- **静默跳过未变化的自动备份元数据** — 当生成的技能 JSON 记录和 `.gitignore` 字节内容未发生变化时，自动备份会跳过写入，消除每五分钟自我触发空备份的循环。
+- **自定义 Agent 图标与无障碍拖拽手柄** — 在设置中新增或编辑自定义 Agent 时，可从 34 个内置图标中选择（支持深色模式反色）；「我的 Skills」与「设置」中的拖拽手柄现在具备正确的可排序语义，支持键盘排序（`Space` 与方向键）。
+- **统一的 CLI 安装、移除、纳管与 Git 备份契约** — 文件夹、压缩包（`.zip`/`.skill`）和 Git 安装共用同一套单技能选择规则，无法定位到唯一技能时稳定返回 `SKILL_NOT_FOUND` 或 `MULTIPLE_SKILLS_FOUND` 及 `details.candidates`。`skills remove --dry-run` 和 `skills adopt --git-url --dry-run` 与实际执行保持相同的拒绝校验。CLI 的 `git` 备份命令统一走受保护路径，失败时回滚系统钥匙串写入，并支持克隆包含零个技能的空备份仓库。
+- **持久化自定义安装技能名称** — 使用自定义名称安装技能时，该名称会写入同步元数据（`SkillMetaFile.name`），并在重建索引、Git 备份/恢复以及合并解决冲突后继续保留。
+
+### 开发者与治理更新
+- 统一健康视图与如实健康报告（`sm-2eo.2`、`sm-2eo.3`、`sm-2eo.7`、`sm-2eo.8`）：新增 `core::health_report`、`/health` React 页面和 CLI `health [--check]`；按决策顺序收敛审计暂缓记录并跳过无变更操作；自动更新轮次在无变化可取时退避；备份待推送计数绑定到经过验证的跟踪引用与分支证据。
+- 静默自动备份元数据（`sm-vy4`）：在自动备份轮次中跳过字节完全一致的元数据 JSON 与 `.gitignore` 写入。
+- 上游移植 Wave 5（`sm-1pg.3`、`sm-1pg.4`）：移植自定义 Agent 图标持久化（`core::skill_store` 与 `core::tool_service` 中基于 `BEGIN IMMEDIATE` / savepoint 的事务性设置写入）、`MySkills.tsx` 与 `Settings.tsx` 的无障碍拖拽手柄、`core::installer` 与 `skills-manager-cli` 的单技能选择及 `--dry-run` 拒绝一致性、`commands::git_backup` 与 `core::git_credentials` 中带凭据回滚的共享受保护 CLI `git` 备份命令，以及跨 `core::sync_metadata`、`core::reindex_guard` 与 `core::merge` 的 `SkillMetaFile.name` 保留。无数据库迁移（`LATEST_VERSION` 仍为 9）。
+- 测试与环境隔离加固（`sm-2y3`、`sm-bcw`、`sm-7rw`、`sm-ksf`、`sm-bcm`）：新增沙箱并行 `cargo-nextest` 运行器（`scripts/test-rust.mjs`）、阻止 `--lib` 测试在未设置覆盖时触碰真实用户目录或配置目录的保护、测试模式模拟钥匙串隔离，以及完全独立的合并测试夹具。
+
 ## [1.48.2] - 2026-12-12
 
 ### 发布概览
