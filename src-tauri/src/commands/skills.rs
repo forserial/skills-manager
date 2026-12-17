@@ -2795,7 +2795,7 @@ fn record_unreachable_unlocked(
     let mut unreachable = decided_result(store, &skill.id, binding, remote_revision)?;
     unreachable.skill.update_status = source_state::SOURCE_UNREACHABLE.to_string();
     unreachable.skill.last_check_error = Some(err.message.clone());
-    let decided = reserve_audit_row(store, &unreachable, None)?;
+    let decided = reserve_audit_row(store, &unreachable)?;
     let recorded = (|| -> Result<ManagedSkillDto, AppError> {
         source_state::generation::advance(store, &skill.id).map_err(AppError::db)?;
         store
@@ -2858,16 +2858,30 @@ fn decided_result(
 
 /// Settle the audit hold of the skill an attempt decided `decided` for, and
 /// reserve the row that outcome deserves, before the attempt changes
-/// anything for it ([`audit_policy::reserve`]); `applied` is what an update
-/// that replaces the skill's folder puts there. An error stops the attempt
+/// anything for it ([`audit_policy::reserve`]). An error stops the attempt
 /// there (sm-2eo.2).
 fn reserve_audit_row(
     store: &SkillStore,
     decided: &UpdateSkillResult,
-    applied: Option<crate::core::audit_log::AppliedUpdate>,
 ) -> Result<DecidedAt, AppError> {
     let row = audit_policy::update_entry("git", decided);
-    audit_policy::reserve(store, &decided.skill.id, row, applied).map_err(AppError::db)
+    audit_policy::reserve(store, &decided.skill.id, row, None).map_err(AppError::db)
+}
+
+/// [`reserve_audit_row`] for an update that replaces the skill's folder with
+/// `lands`, whose `.gitignore` files are `ignore_files`: its row is true only
+/// once the folder has both its content and those (sm-21g).
+fn reserve_applied_audit_row(
+    store: &SkillStore,
+    decided: &UpdateSkillResult,
+    lands: crate::core::audit_log::AppliedUpdate,
+    ignore_files: &[crate::core::baseline::BaselineFile],
+) -> Result<DecidedAt, AppError> {
+    let row = audit_policy::update_entry("git", decided).map(|row| AuditDraft {
+        lands_ignore_files: Some(crate::core::baseline::ignore_manifest_digest(ignore_files)),
+        ..row
+    });
+    audit_policy::reserve(store, &decided.skill.id, row, Some(lands)).map_err(AppError::db)
 }
 
 /// An update of `skill` failed with `err` before it changed anything, without
@@ -3003,7 +3017,7 @@ fn apply_git_skill_update(
                 let mut gone = decided_result()?;
                 gone.skill.update_status = source_state::SOURCE_GONE.to_string();
                 gone.skill.last_check_error = None;
-                decided = Some(reserve_audit_row(store, &gone, None)?);
+                decided = Some(reserve_audit_row(store, &gone)?);
                 return record_source_gone_unlocked(store, skill, remote_revision);
             }
             Err(err) => return Err(err),
@@ -3083,7 +3097,7 @@ fn apply_git_skill_update(
                     merge: merge_report.clone(),
                     ..decided_result()?
                 };
-                decided = Some(reserve_audit_row(store, &held, None)?);
+                decided = Some(reserve_audit_row(store, &held)?);
                 prepared.save_pending(skill).map_err(AppError::internal)?;
                 store
                     .update_skill_check_state(&skill.id, Some(remote_revision), "update_available", None)
@@ -3139,7 +3153,7 @@ fn apply_git_skill_update(
                 merge: merge_report.clone(),
                 ..decided_result()?
             };
-            decided = Some(reserve_audit_row(store, &held, None)?);
+            decided = Some(reserve_audit_row(store, &held)?);
             store
                 .update_skill_check_state(
                     &skill.id,
@@ -3163,13 +3177,18 @@ fn apply_git_skill_update(
                 skill_dir: skill.central_path.clone(),
                 content_hash: install_result.content_hash.clone(),
             };
-            decided = Some(reserve_audit_row(store, &applied, Some(lands))?);
-            // sm-21g: until every copy has the new `.gitignore` files, even
-            // past a failure below, the old ones mark the copies behind.
             let ignore_files_before =
                 crate::core::baseline::ignore_manifest_of(library).map_err(AppError::io)?;
             let ignore_files_after = crate::core::baseline::ignore_manifest_of(&stage.contents())
                 .map_err(AppError::io)?;
+            decided = Some(reserve_applied_audit_row(
+                store,
+                &applied,
+                lands,
+                &ignore_files_after,
+            )?);
+            // sm-21g: until every copy has the new `.gitignore` files, even
+            // past a failure below, the old ones mark the copies behind.
             if ignore_files_after != ignore_files_before {
                 crate::core::baseline::remember_replaced_ignore_files(
                     skill_id,
@@ -3213,7 +3232,7 @@ fn apply_git_skill_update(
                 merge: merge_report.clone(),
                 ..decided_result()?
             };
-            decided = Some(reserve_audit_row(store, &unchanged, None)?);
+            decided = Some(reserve_audit_row(store, &unchanged)?);
             store
                 .update_skill_source_metadata(
                     &skill.id,
@@ -5433,6 +5452,61 @@ mod tests {
                 "private.md\n"
             );
         }
+    }
+
+    /// Codex #23: an update that changes only `.gitignore` files puts in
+    /// place a folder whose content hash is there already. When the app stops
+    /// after the update reserved its row, the next store logs it as applied
+    /// only if the new rules are on disk.
+    #[test]
+    fn an_ignore_only_update_the_app_stopped_in_is_applied_only_once_its_rules_landed() {
+        let repo = test_repo();
+        let dir = write_skill_dir("rules");
+        fs::write(dir.join(".gitignore"), "dist/\n").unwrap();
+        let content_hash = crate::core::content_hash::hash_directory(&dir).unwrap();
+        let skill = SkillRecord {
+            content_hash: Some(content_hash.clone()),
+            ..sample_skill("rules", "rules", &dir)
+        };
+        repo.store.upsert_skill(&skill).unwrap();
+        let db = central_repo::base_dir().join("test.db");
+        let new_rules = [crate::core::baseline::BaselineFile {
+            path: ".gitignore".to_string(),
+            sha256: crate::core::baseline::folded_sha256(b"dist/\nbuild/\n"),
+        }];
+        // The update decides and reserves its row in a store that then stops.
+        let stopped_after_reserving = || {
+            let app = SkillStore::new(&db).unwrap();
+            let decided = UpdateSkillResult {
+                skill: managed_skill_by_id(&app, "rules").unwrap(),
+                content_changed: true,
+                pending_removals: Vec::new(),
+                removal_approval: None,
+                pending_overwrites: Vec::new(),
+                overwrite_reason: None,
+                merge: None,
+                attempted: AttemptedSource::default(),
+            };
+            let lands = crate::core::audit_log::AppliedUpdate {
+                skill_dir: skill.central_path.clone(),
+                content_hash: content_hash.clone(),
+            };
+            reserve_applied_audit_row(&app, &decided, lands, &new_rules).unwrap();
+        };
+        let update_rows_once_reopened = || {
+            let reopened = SkillStore::new(&db).unwrap();
+            let rows = reopened.list_audit(None).unwrap();
+            rows.into_iter()
+                .filter(|row| row.action == "update")
+                .count()
+        };
+
+        stopped_after_reserving();
+        assert_eq!(update_rows_once_reopened(), 0, "stopped before the swap");
+
+        stopped_after_reserving();
+        fs::write(dir.join(".gitignore"), "dist/\nbuild/\n").unwrap();
+        assert_eq!(update_rows_once_reopened(), 1, "stopped after the swap");
     }
 
     fn write_skill_at(root: &Path, rel: &str) -> PathBuf {

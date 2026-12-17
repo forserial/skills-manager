@@ -23,6 +23,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -138,6 +139,24 @@ pub fn ignore_manifest_of(dir: &Path) -> Result<Vec<BaselineFile>> {
         .iter()
         .map(IgnoreFile::manifest_entry)
         .collect())
+}
+
+/// One digest of the `.gitignore` files under `dir`: their paths and
+/// contents, line endings aside.
+pub fn ignore_files_digest(dir: &Path) -> Result<String> {
+    Ok(ignore_manifest_digest(&ignore_manifest_of(dir)?))
+}
+
+/// [`ignore_files_digest`] of a folder whose manifest is `files`.
+pub fn ignore_manifest_digest(files: &[BaselineFile]) -> String {
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update(file.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(file.sha256.as_bytes());
+        hasher.update([b'\n']);
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// Whether two trees hold the same `.gitignore` files, line endings aside.

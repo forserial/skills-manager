@@ -61,6 +61,12 @@ pub struct AuditDraft {
     /// When the update attempt the entry reports decided, or `None` for an
     /// entry about something that happens as it is written (sm-2eo.2).
     pub decided_at: Option<DecidedAt>,
+    /// For the row of an update that replaces its skill's folder
+    /// ([`AppliedUpdate`]): the digest of the `.gitignore` files that folder
+    /// has ([`super::baseline::ignore_files_digest`]), which its content hash
+    /// leaves out (sm-21g). Kept with the intent, never in the row.
+    #[serde(skip)]
+    pub lands_ignore_files: Option<String>,
 }
 
 /// What an entry says about its skill's hold. A held update is one hold
@@ -592,6 +598,11 @@ struct Intent {
     draft: AuditDraft,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied: Option<AppliedUpdate>,
+    /// The digest of the `.gitignore` files of the folder its `applied`
+    /// update puts in place (sm-21g). For an update that changes only those,
+    /// the folder has the content hash it expects before it is swapped in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_gitignore_digest: Option<String>,
     /// The hold episode its row begins, if it begins one: written in its
     /// place, that row is settled as the episode's ([`Intent::reserved_row`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -614,9 +625,21 @@ impl Intent {
     /// reports stands.
     fn is_true(&self, recorded_hash: Option<&str>, settling: Settling) -> bool {
         match &self.applied {
-            Some(applied) => self.landed || applied.landed(recorded_hash),
+            Some(applied) => self.landed || self.folder_landed(applied, recorded_hash),
             None => settling == Settling::StoreClosed,
         }
+    }
+
+    /// Whether the folder its `applied` update puts in place has landed: by
+    /// its content hash ([`AppliedUpdate::landed`]) and, as that leaves them
+    /// out, by its `.gitignore` files on disk when the intent names them.
+    fn folder_landed(&self, applied: &AppliedUpdate, recorded_hash: Option<&str>) -> bool {
+        let expected = self.expected_gitignore_digest.as_deref();
+        let ignore_files_landed = expected.is_none_or(|expected| {
+            super::baseline::ignore_files_digest(Path::new(&applied.skill_dir))
+                .is_ok_and(|digest| digest == expected)
+        });
+        applied.landed(recorded_hash) && ignore_files_landed
     }
 
     /// Its reserved row, as written in its place when its attempt leaves
@@ -697,11 +720,13 @@ pub(crate) fn insert_intent(
     draft.detail = draft
         .detail
         .map(|detail| super::audit_policy::sanitize_detail(&detail));
+    let expected_gitignore_digest = draft.lands_ignore_files.take();
     let intent = Intent {
         owner: owner.to_string(),
         ts: now_seconds(),
         draft: settled(draft),
         applied,
+        expected_gitignore_digest,
         opens,
         landed: false,
         superseded_by: None,
@@ -784,7 +809,7 @@ pub(crate) fn latch_landed(
             continue;
         }
         let recorded = recorded_hash(conn, intent.draft.skill_id.as_deref())?;
-        if applied.landed(recorded.as_deref()) {
+        if intent.folder_landed(applied, recorded.as_deref()) {
             intent.landed = true;
             rewrite_intent(conn, &key, &intent)?;
         }
