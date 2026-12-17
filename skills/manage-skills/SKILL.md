@@ -142,6 +142,8 @@ refused with `code: "SKILL_NOT_FOUND"`, `--name` or not.
 ```
 
 `--sync` and `--sync-preset` remain legacy shortcuts for the exclusive active-preset workflow.
+`--sync` needs an active preset: with none it fails before installing anything
+and asks for `--sync-preset <preset>` instead.
 
 **Ref resolution** is deterministic, no path-existence guessing:
 1. Starts with `./`, `../`, `/`, or `~/` → local path
@@ -1098,7 +1100,7 @@ Report each skill's `outcome`, including on exit `3`. Leave pins in place unless
 
 - **Install succeeded but skill doesn't appear in the agent** → install defaults to library-only. Use `skills deploy <skill> --agent <key>`.
 - **Preset membership changed but agent files did not** → membership is organization only. Follow with `presets deploy` or `skills deploy` when the user also asked to make it visible.
-- **No active preset** only affects legacy `skills sync` / `presets apply`; additive deploy commands do not require one.
+- **No active preset** only affects legacy `skills sync` without `--preset` and `skills install --sync`, which fail and name the flag that takes a preset; additive deploy commands do not require one. An active mark that names a deleted preset counts as none in `presets current`, `repo status` and every command.
 - **Adopted skills can't be `update`d from git** → `npx skills add` and manual `git clone` don't leave source metadata, so adopt has to treat them as `local`. Re-point them with `skills set-source`. Do **not** reach for `adopt --git-url` here: adopt only ever creates new library entries, so on an already-adopted skill it refuses with `--git-url requires exactly one adoptable skill, found 0` (the `--dry-run` refuses the same way). Do **not** remove-then-reinstall either — that drops the skill id, and with it the tags, preset membership and every per-agent deployment.
 - **Deployed into a project but `skills status` does not show it** → expected. Project deployments are read with `projects show`.
 - **`projects ...` says "project not registered"** → run `projects add <path>` only if the user wants that folder managed.

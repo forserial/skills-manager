@@ -166,7 +166,7 @@ enum SkillsCommand {
         skillssh: bool,
         #[arg(long)]
         name: Option<String>,
-        /// Add to current active preset and sync agents
+        /// Add to the active preset and sync agents; fails when no preset is active
         #[arg(long, conflicts_with = "sync_preset")]
         sync: bool,
         /// Add to given preset (by id or name) and sync agents
@@ -1220,7 +1220,7 @@ fn repo_status(store: &SkillStore) -> RepoStatus {
         metadata_dir: sync_metadata::metadata_dir().to_string_lossy().to_string(),
         skill_count: store.get_all_skills().unwrap_or_default().len(),
         preset_count: store.get_all_scenarios().unwrap_or_default().len(),
-        active_preset_id: store.get_active_scenario_id().unwrap_or(None),
+        active_preset_id: current_preset(store).ok().flatten().map(|preset| preset.id),
         pending_base_dir: central_repo::pending_base_dir()
             .map(|path| path.to_string_lossy().to_string()),
     }
@@ -2770,10 +2770,18 @@ fn classify_ref(
     )
 }
 
+/// The preset an install adds the skill to, if any. An explicit `--sync` with
+/// no preset active is refused before anything is installed: an install that
+/// reported success but synced nothing would read as deployed (sm-7ez).
 fn resolve_sync_target(store: &SkillStore, target: &SyncTarget) -> anyhow::Result<Option<String>> {
     match target {
         SyncTarget::None => Ok(None),
-        SyncTarget::Active => Ok(store.get_active_scenario_id()?),
+        SyncTarget::Active => {
+            let active = current_preset(store)?.ok_or_else(|| {
+                anyhow!("no active preset; pass --sync-preset <preset> instead of --sync")
+            })?;
+            Ok(Some(active.id))
+        }
         SyncTarget::Specific(ref_) => {
             let scenario = resolve_scenario(store, ref_)?;
             Ok(Some(scenario.id))
@@ -3422,13 +3430,12 @@ fn run_sync(
     let preset = match preset_ref {
         Some(s) => resolve_scenario(store, s)?,
         None => {
-            let active = store
-                .get_active_scenario_id()?
+            let active = current_preset(store)?
                 .ok_or_else(|| anyhow!("no active preset; pass --preset"))?;
             store
                 .get_all_scenarios()?
                 .into_iter()
-                .find(|s| s.id == active)
+                .find(|s| s.id == active.id)
                 .ok_or_else(|| anyhow!("active preset not found"))?
         }
     };
@@ -3988,7 +3995,7 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
         }
         PresetCommand::Deactivate { reference } => {
             let preset = resolve_scenario(store, &reference)?;
-            let active = store.get_active_scenario_id()?;
+            let active = current_preset(store)?.map(|active| active.id);
             let is_active = active.as_deref() == Some(preset.id.as_str());
             let count_before = count_synced_targets_for_preset(store, &preset.id)?;
 
@@ -4389,6 +4396,10 @@ fn list_presets(store: &SkillStore) -> anyhow::Result<Vec<PresetInfo>> {
         .collect())
 }
 
+/// The active preset, and the one place every command asks for it (sm-7ez).
+/// A mark naming a preset the library no longer has counts as none: only a
+/// write made with foreign keys off, by another tool or an old version, leaves
+/// one.
 fn current_preset(store: &SkillStore) -> anyhow::Result<Option<PresetInfo>> {
     let scenarios = list_presets(store)?;
     Ok(scenarios.into_iter().find(|s| s.active))
@@ -4419,12 +4430,10 @@ fn resolve_scenario(
 ) -> anyhow::Result<app_lib::core::skill_store::ScenarioRecord> {
     let scenarios = store.get_all_scenarios()?;
     if reference == "current" {
-        let active = store
-            .get_active_scenario_id()?
-            .ok_or_else(|| anyhow!("no active preset"))?;
+        let active = current_preset(store)?.ok_or_else(|| anyhow!("no active preset"))?;
         return scenarios
             .into_iter()
-            .find(|scenario| scenario.id == active)
+            .find(|scenario| scenario.id == active.id)
             .ok_or_else(|| anyhow!("active preset not found"));
     }
     let matches: Vec<_> = scenarios
