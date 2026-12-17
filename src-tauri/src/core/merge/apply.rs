@@ -17,7 +17,7 @@ use super::treebuild::{TreeEdit, apply_tree_edits};
 use super::validate::{self, validate_merged_tree};
 use crate::core::skill_store::{PendingConflictRow, SkillStore};
 use crate::core::sync_metadata;
-use crate::core::{git_backup, repo_lock::RepoLock};
+use crate::core::{backup_commit, git_backup, repo_lock::RepoLock};
 
 /// Human-readable outcome of a sync merge (§4.5/§8). Returned to the
 /// frontend by the pull command; commit messages only carry the count line.
@@ -60,21 +60,10 @@ pub fn object_merge_pull_unlocked(store: &SkillStore, skills_dir: &Path) -> Resu
     git_backup::ensure_no_interrupted_git_operation(skills_dir)?;
 
     // P1: project the DB to metadata files, then commit anything dirty.
+    // Changes in line endings only stage to nothing, which P1 accepts; a commit
+    // that Git or a hook refuses stops the sync before it fetches (sm-qce).
     sync_metadata::write_all_from_db_unlocked(store)?;
-    if git_backup::has_uncommitted_changes(skills_dir)? {
-        if let Err(e) = git_backup::commit_all_unlocked(skills_dir, "backup") {
-            // With `core.autocrlf=true` (Git for Windows' default) a checkout
-            // leaves metadata in CRLF; the projection above rewrites it in
-            // LF, so status reports it modified until `git add` normalizes it
-            // back and finds nothing to commit. A clean tree after staging is
-            // exactly what P1 wants. Anything still dirty is a real failure,
-            // and P2 below refuses to merge over it either way.
-            if git_backup::has_uncommitted_changes(skills_dir)? {
-                return Err(e);
-            }
-            log::info!("sync: pre-merge changes were line endings only; nothing to commit");
-        }
-    }
+    backup_commit::commit_pending_unlocked(skills_dir, "backup")?;
     // P2: the tree must now be clean (gitignored files aside — porcelain
     // does not list them).
     if git_backup::has_uncommitted_changes(skills_dir)? {
@@ -209,7 +198,7 @@ pub fn object_merge_pull_unlocked(store: &SkillStore, skills_dir: &Path) -> Resu
     if !blockers.is_empty() {
         bail!(
             "sync blocked: untracked or ignored files are in the way of incoming skills: {} — move or delete them and sync again",
-            blockers.join(", ")
+            path_list(&blockers)
         );
     }
 
@@ -360,7 +349,7 @@ fn apply_fast_forward(
     if !blockers.is_empty() {
         bail!(
             "sync blocked: untracked or ignored files are in the way of incoming skills: {} — move or delete them and sync again",
-            blockers.join(", ")
+            path_list(&blockers)
         );
     }
 
@@ -478,7 +467,7 @@ fn check_old_client_writes(
             bail!(
                 "sync blocked: conflict markers found in {} (written by an old version): {}",
                 label,
-                markers.join(", ")
+                path_list(&markers)
             );
         }
     }
@@ -755,6 +744,23 @@ fn blocking_workdir_paths(
         }
     }
     Ok(blockers)
+}
+
+/// `paths` for a "sync blocked:" message, separated by ", ". A path that holds
+/// ", " itself, or begins with a quote, is written quoted, so the Backup page
+/// can still tell where each path ends when it shortens a long list.
+fn path_list(paths: &[String]) -> String {
+    let shown: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            if path.contains(", ") || path.starts_with('"') {
+                format!("{path:?}")
+            } else {
+                path.clone()
+            }
+        })
+        .collect();
+    shown.join(", ")
 }
 
 // ── pending projection (§4 SQLite 投影) ──
@@ -1052,4 +1058,162 @@ fn worktree_matches_tree(
         }
     }
     Ok(true)
+}
+
+/// Pre-commit hooks that refuse a backup commit, shared with the automatic
+/// backup round's tests (sm-qce).
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::path::Path;
+    use std::process::Command;
+
+    /// Refuses every commit and leaves the change staged.
+    pub(crate) const REFUSING_HOOK: &str = "#!/bin/sh\necho 'refused by policy' >&2\nexit 1\n";
+    /// Restores the committed content, stages it and refuses the commit, so the
+    /// tree is clean afterwards. A caller that judges the failure by looking at
+    /// the tree would take it for success.
+    pub(crate) const UNDOING_HOOK: &str =
+        "#!/bin/sh\ngit reset -q --hard\necho 'refused by policy' >&2\nexit 1\n";
+
+    pub(crate) fn install_pre_commit_hook(repo: &Path, script: &str) {
+        let hooks = repo.join(".git/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A global `core.hooksPath` would otherwise bypass `.git/hooks`.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["config", "core.hooksPath"])
+            .arg(&hooks)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::test_hooks::{REFUSING_HOOK, UNDOING_HOOK, install_pre_commit_hook};
+    use super::{object_merge_pull_unlocked, path_list};
+    use crate::core::skill_store::SkillStore;
+    use crate::core::{central_repo, git_backup};
+
+    struct Env {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        tmp: tempfile::TempDir,
+        store: SkillStore,
+        skills_dir: PathBuf,
+        remote: PathBuf,
+    }
+
+    impl Drop for Env {
+        fn drop(&mut self) {
+            central_repo::set_test_base_dir_override(None);
+            central_repo::set_test_home_dir_override(None);
+            central_repo::set_test_config_path_override(None);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=test@example.com", "-c", "user.name=Raw Git"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A backed-up library holding `alpha/SKILL.md`, in step with its remote.
+    fn setup() -> Env {
+        let guard = central_repo::test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        central_repo::set_test_base_dir_override(Some(base.clone()));
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(tmp.path().join("config/repo.json")));
+        let skills_dir = central_repo::skills_dir();
+        std::fs::create_dir_all(skills_dir.join("alpha")).unwrap();
+        let store = SkillStore::new(&base.join("test.db")).unwrap();
+
+        let remote = tmp.path().join("remote.git");
+        git(tmp.path(), &["init", "-q", "--bare", "--initial-branch=main", remote.to_str().unwrap()]);
+        git_backup::init_repo_unlocked(&skills_dir, "Test Device").unwrap();
+        git_backup::set_remote_unlocked(&skills_dir, remote.to_str().unwrap()).unwrap();
+        std::fs::write(skills_dir.join("alpha/SKILL.md"), "base content").unwrap();
+        crate::core::sync_metadata::write_all_from_db_unlocked(&store).unwrap();
+        git_backup::commit_all_unlocked(&skills_dir, "seed").unwrap();
+        git_backup::push_unlocked(&skills_dir).unwrap();
+
+        Env { _guard: guard, tmp, store, skills_dir, remote }
+    }
+
+    /// Another device pushes a commit, so a fetch would move `origin/main`.
+    fn push_from_another_device(env: &Env) {
+        let other = env.tmp.path().join("other");
+        git(env.tmp.path(), &["clone", "-q", env.remote.to_str().unwrap(), other.to_str().unwrap()]);
+        std::fs::write(other.join("from-other.md"), "other").unwrap();
+        git(&other, &["add", "-A"]);
+        git(&other, &["commit", "-q", "-m", "from another device"]);
+        git(&other, &["push", "-q", "origin", "main"]);
+    }
+
+    /// Ordinary paths read as before; only a path the separator could split,
+    /// or one that looks quoted already, is quoted (sm-0su).
+    #[test]
+    fn a_path_list_quotes_only_the_paths_that_hold_its_separator() {
+        let paths = ["a/one.md", "a/hello, world.md", "\"quoted\".md", "b/two, three", "b/x,y.md"]
+            .map(String::from);
+
+        assert_eq!(
+            path_list(&paths),
+            r#"a/one.md, "a/hello, world.md", "\"quoted\".md", "b/two, three", b/x,y.md"#
+        );
+        assert_eq!(path_list(&paths[..1]), "a/one.md");
+    }
+
+    /// P1's commit is judged by Git's answer, not by the tree it leaves: under
+    /// either hook the pull fails with the hook's message and fetches nothing.
+    #[test]
+    fn pull_fails_before_fetching_when_a_hook_refuses_the_pre_merge_commit() {
+        let env = setup();
+        push_from_another_device(&env);
+        let head_before = git(&env.skills_dir, &["rev-parse", "HEAD"]);
+        let tracking_before = git(&env.skills_dir, &["rev-parse", "refs/remotes/origin/main"]);
+
+        for (hook, leaves_clean_tree) in [(UNDOING_HOOK, true), (REFUSING_HOOK, false)] {
+            install_pre_commit_hook(&env.skills_dir, hook);
+            std::fs::write(env.skills_dir.join("alpha/SKILL.md"), "local edit").unwrap();
+
+            let error = object_merge_pull_unlocked(&env.store, &env.skills_dir).unwrap_err();
+
+            let message = format!("{error:#}");
+            assert!(message.contains("refused by policy"), "{message}");
+            assert_eq!(
+                !git_backup::has_uncommitted_changes(&env.skills_dir).unwrap(),
+                leaves_clean_tree
+            );
+            assert_eq!(git(&env.skills_dir, &["rev-parse", "HEAD"]), head_before);
+            assert_eq!(
+                git(&env.skills_dir, &["rev-parse", "refs/remotes/origin/main"]),
+                tracking_before,
+                "the pull fetched after its commit was refused"
+            );
+        }
+    }
 }

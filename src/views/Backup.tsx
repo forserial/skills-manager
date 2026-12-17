@@ -31,7 +31,7 @@ import { GitRecoveryDialog } from "../components/GitRecoveryDialog";
 import { GitSetupDialog } from "../components/GitSetupDialog";
 import { useApp } from "../context/AppContext";
 import { getErrorKind, getErrorMessage } from "../lib/error";
-import { mapGitErrorMessage } from "../lib/gitErrors";
+import { gitErrorToast, isPathBearingGitError, mapGitErrorMessage } from "../lib/gitErrors";
 import { useSetAsideOffer } from "../hooks/useSetAsideOffer";
 import * as api from "../lib/tauri";
 import type {
@@ -132,18 +132,34 @@ export function Backup() {
     (error: unknown) => mapGitErrorMessage(error, t),
     [t],
   );
-  const storedError = gitStatus?.last_push_error || gitStatus?.last_auto_error;
-  const backupError = storedError ? mapGitError(storedError) : operationError;
-  const backupErrorRaw = storedError || operationErrorRaw;
+  const storedError = gitStatus?.last_push_error || gitStatus?.last_auto_error || "";
+  // The sync this page last ran comes first: a stored error can describe an
+  // older push or automatic round, and a sync's toast leaves the full list of
+  // its blocked paths to this card. A later automatic round clears it.
+  const backupError = operationError ?? (storedError ? mapGitError(storedError) : null);
+  const backupErrorRaw = operationError === null ? storedError : operationErrorRaw;
 
   useEffect(() => onBackupStatusChanged(setGitStatus), []);
 
+  const toastGitError = (error: unknown) => {
+    const { message, options } = gitErrorToast(error, t);
+    toast.error(message, options);
+  };
+
+  // The checks below never apply to an error that names paths: a path can
+  // contain any of the phrases they look for.
+  const isBlockedOnBothDevicesError = (error: unknown) =>
+    !isPathBearingGitError(error)
+    && getErrorMessage(error, "").includes("pending on both devices");
+
   const isSyncConflictError = (error: unknown) => {
+    if (isPathBearingGitError(error)) return false;
     const message = getErrorMessage(error, "");
     return message.includes("SYNC_CONFLICT") || message.includes("CONFLICT");
   };
 
   const isRecoverableSetupError = (error: unknown) => {
+    if (isPathBearingGitError(error)) return false;
     const message = getErrorMessage(error, "");
     return (
       message.includes("unrelated histories")
@@ -373,7 +389,7 @@ export function Backup() {
       toast.success(t("settings.gitConfigSaved"));
       await refreshGitStatus();
     } catch (error) {
-      toast.error(mapGitError(error));
+      toastGitError(error);
     } finally {
       setLoading(null);
     }
@@ -405,7 +421,7 @@ export function Backup() {
       toast.success(t("settings.gitInitSuccess"));
       await Promise.all([refreshGitStatus(true), refreshVersions()]);
     } catch (error) {
-      toast.error(mapGitError(error));
+      toastGitError(error);
       throw error;
     } finally {
       setLoading(null);
@@ -495,19 +511,18 @@ export function Backup() {
       await Promise.all([refreshGitStatus(true), refreshVersions()]);
     } catch (error) {
       const latest = await refreshGitStatus();
-      setBackupError(latest?.last_push_error ? null : mapGitError(error));
-      setBackupErrorRaw(latest?.last_push_error ? "" : getErrorMessage(error, ""));
-      const message = getErrorMessage(error, "");
-      if (message.includes("pending on both devices")) {
+      setBackupError(mapGitError(error));
+      setBackupErrorRaw(getErrorMessage(error, ""));
+      if (isBlockedOnBothDevicesError(error)) {
         // Object-merge block (§4 双侧声明): the fix is resolving the pending
         // conflict on one device — reclone/recovery would be wrong advice.
         toast.error(t("backup.conflicts.blockedBothDevices"), { duration: 12000 });
       } else if (isRecoverableSetupError(error)) {
-        toast.error(mapGitError(error));
+        toastGitError(error);
         setRecoveryReason(isSyncConflictError(error) ? "conflict" : (latest?.upstream_health ?? "unrelated_histories"));
         setRecoveryOpen(true);
       } else {
-        toast.error(mapGitError(error));
+        toastGitError(error);
       }
     } finally {
       setLoading(null);
@@ -534,7 +549,7 @@ export function Backup() {
         refreshPresets(),
       ]);
     } catch (error) {
-      toast.error(mapGitError(error));
+      toastGitError(error);
     } finally {
       setResolvingConflict(null);
     }
@@ -683,7 +698,7 @@ export function Backup() {
       await Promise.all([refreshGitStatus(), refreshVersions(), refreshManagedSkills(), refreshPresets()]);
       setRestoreVersionTag(null);
     } catch (error) {
-      toast.error(mapGitError(error));
+      toastGitError(error);
     } finally {
       setRestoringVersionTag(null);
     }
