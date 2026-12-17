@@ -178,9 +178,17 @@ fn apply_use_remote(
         }
         place_staged(&staged, skills_dir, &target_path)?;
     } else {
-        place_staged(&staged, skills_dir, &target_path)?;
+        // Disjoint paths: the record names the new folder before the folder
+        // is there (sm-1pg.3 A1). Each failure puts the record back as it was
+        // and leaves the local folder where it is.
+        let prior_record = read_worktree_meta_bytes(&meta_file)?;
         if let Err(e) = write_worktree_meta(skills_dir, &meta) {
-            let _ = std::fs::remove_dir_all(skills_dir.join(&target_path));
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+        crate::core::fail_points::crash("resolve.before_place");
+        if let Err(e) = place_staged(&staged, skills_dir, &target_path) {
+            restore_worktree_meta(&meta_file, prior_record.as_deref());
             return Err(e);
         }
         if let Some(old) = &local_meta {
@@ -188,7 +196,7 @@ fn apply_use_remote(
             if dir.exists() {
                 if let Err(e) = std::fs::remove_dir_all(&dir) {
                     // Back to the local version: its record, then its folder.
-                    let _ = write_worktree_meta(skills_dir, old);
+                    restore_worktree_meta(&meta_file, prior_record.as_deref());
                     let _ = std::fs::remove_dir_all(skills_dir.join(&target_path));
                     return Err(e).with_context(|| {
                         format!("failed to remove local skill {}", dir.display())
@@ -278,20 +286,49 @@ fn read_worktree_meta(skills_dir: &Path, skill_id: &str) -> Result<Option<SkillM
 
 fn write_worktree_meta(skills_dir: &Path, meta: &SkillMetaFile) -> Result<()> {
     let path = worktree_meta_path(skills_dir, &meta.skill_id);
+    crate::core::fail_points::hit("resolve.write_meta")?;
+    write_meta_bytes(&path, &sync_metadata::canonical_json_bytes(meta)?)
+}
+
+/// Write `bytes` to the record file at `path` through a temp name and a
+/// rename, so a crash cannot leave a truncated file that stops the reindex
+/// (sm-69q.20). `.tmp.` names are swept and never committed.
+fn write_meta_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    crate::core::fail_points::hit("resolve.write_meta")?;
-    // Through a temp name and a rename, so a crash cannot leave a truncated
-    // file that stops the reindex (sm-69q.20). `.tmp.` names are swept and
-    // never committed.
     let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::now_v7()));
-    std::fs::write(&tmp, sync_metadata::canonical_json_bytes(meta)?)?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
     Ok(())
+}
+
+/// The bytes of the record file at `path`; `None` when there is none.
+fn read_worktree_meta_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e).context(format!("failed to read {}", path.display()))),
+    }
+}
+
+/// Put the record file at `path` back as `prior` held it, or remove it when
+/// there was none. Best effort: it runs on the way out of a failure.
+fn restore_worktree_meta(path: &Path, prior: Option<&[u8]>) {
+    let restored = match prior {
+        Some(bytes) => write_meta_bytes(path, bytes),
+        None => std::fs::remove_file(path).or_else(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        })
+        .map_err(anyhow::Error::from),
+    };
+    if let Err(e) = restored {
+        log::warn!("conflict resolution: could not put back {}: {e:#}", path.display());
+    }
 }
 
 /// First free variant of `wanted` (folded-key comparison against all other
@@ -364,7 +401,9 @@ fn place_staged(staged: &Path, skills_dir: &Path, target_rel: &str) -> Result<()
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if let Err(e) = std::fs::rename(staged, &target) {
+    let placed = crate::core::fail_points::hit("resolve.place")
+        .and_then(|()| std::fs::rename(staged, &target));
+    if let Err(e) = placed {
         let _ = std::fs::remove_dir_all(staged);
         return Err(anyhow::Error::from(e)
             .context(format!("failed to move resolved skill into {}", target.display())));

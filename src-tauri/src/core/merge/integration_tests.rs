@@ -551,13 +551,11 @@ fn resolve_keep_both_that_cannot_write_metadata_leaves_no_folder() {
     assert_eq!(a.store.list_pending_conflicts().unwrap().len(), 1);
 }
 
-/// sm-69q.20 kept with 9d54a1c: taking the remote copy under another
-/// folder, a record that cannot be written leaves no folder without one, and
-/// the retry brings the remote's installed name with it.
-#[test]
-fn resolve_use_remote_that_cannot_write_metadata_leaves_no_folder() {
-    let env = setup();
-    let (a, b) = seeded_pair(&env);
+/// A pending conflict on A over skill-1: A edited `alpha`, B renamed it to
+/// `beta`, edited it and gave its record an installed name. Use Remote then
+/// moves the skill to a folder disjoint from the local one.
+fn disjoint_use_remote_conflict(env: &Env) -> Device {
+    let (a, b) = seeded_pair(env);
     b.activate();
     std::fs::rename(b.skills.join("alpha"), b.skills.join("beta")).unwrap();
     b.write_skill("skill-1", "beta", "edited on B");
@@ -568,17 +566,66 @@ fn resolve_use_remote_that_cannot_write_metadata_leaves_no_folder() {
     a.write_skill("skill-1", "alpha", "edited on A");
     a.commit("edit on A");
     a.pull();
-
     a.activate();
+    assert_eq!(a.store.list_pending_conflicts().unwrap().len(), 1);
+    a
+}
+
+fn record_bytes(device: &Device, id: &str) -> Vec<u8> {
+    std::fs::read(device.skills.join(format!(".skills-manager/skills/{id}.json"))).unwrap()
+}
+
+/// What a failed Use Remote over disjoint paths must leave: the local
+/// folder and its record as they were, no remote folder, no staged copy, and
+/// the conflict still pending.
+fn assert_local_version_kept(a: &Device, record_before: &[u8]) {
+    assert!(!a.skills.join("beta").exists(), "no folder without a record");
+    assert_eq!(a.skill_md("alpha"), "edited on A");
+    assert_eq!(record_bytes(a, "skill-1"), record_before, "the local record was not put back");
+    let leftovers: Vec<_> = std::fs::read_dir(a.base.as_path())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".sm-resolve-"))
+        .collect();
+    assert!(leftovers.is_empty(), "the staged copy is cleaned up");
+    assert_eq!(a.store.list_pending_conflicts().unwrap().len(), 1);
+}
+
+/// sm-1pg.3 A1: Use Remote names the new folder in its record before the
+/// folder appears. Stopped between the two, the record already holds the
+/// remote version, installed name included, and no folder is there for it.
+#[test]
+fn resolve_use_remote_writes_the_record_before_the_folder_appears() {
+    let env = setup();
+    let a = disjoint_use_remote_conflict(&env);
+
+    let armed = crate::core::fail_points::arm("resolve.before_place");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        resolve_conflict_unlocked(&a.store, &a.skills, "skill-1", ResolveAction::UseRemote)
+    }));
+    drop(armed);
+
+    assert!(crashed.is_err(), "the resolution was not stopped before the folder moved");
+    let meta = a.meta_of("skill-1").unwrap();
+    assert_eq!((meta.path.as_str(), meta.name.as_deref()), ("beta", Some("custom-installed-name")));
+    assert!(!a.skills.join("beta").exists(), "the folder appeared before its record");
+    assert_eq!(a.skill_md("alpha"), "edited on A");
+}
+
+/// sm-69q.20 kept with 9d54a1c: a record that cannot be written leaves no
+/// folder, and the retry brings the remote's installed name with it.
+#[test]
+fn resolve_use_remote_that_cannot_write_metadata_leaves_no_folder() {
+    let env = setup();
+    let a = disjoint_use_remote_conflict(&env);
+    let record_before = record_bytes(&a, "skill-1");
+
     let armed = crate::core::fail_points::arm("resolve.write_meta");
     let err = resolve_conflict_unlocked(&a.store, &a.skills, "skill-1", ResolveAction::UseRemote);
     drop(armed);
 
     assert!(err.is_err());
-    assert!(!a.skills.join("beta").exists(), "no folder without a record");
-    assert_eq!(a.skill_md("alpha"), "edited on A");
-    assert_eq!(a.meta_of("skill-1").unwrap().path, "alpha");
-    assert_eq!(a.store.list_pending_conflicts().unwrap().len(), 1);
+    assert_local_version_kept(&a, &record_before);
 
     resolve_conflict_unlocked(&a.store, &a.skills, "skill-1", ResolveAction::UseRemote).unwrap();
     a.reindex();
@@ -588,6 +635,22 @@ fn resolve_use_remote_that_cannot_write_metadata_leaves_no_folder() {
     assert_eq!((meta.path.as_str(), meta.name.as_deref()), ("beta", Some("custom-installed-name")));
     let row = a.store.get_skill_by_id("skill-1").unwrap().unwrap();
     assert_eq!(row.name, "custom-installed-name");
+}
+
+/// sm-1pg.3 A1: a folder that cannot be moved in after its record was
+/// written puts the local record back.
+#[test]
+fn resolve_use_remote_that_cannot_place_the_folder_puts_the_record_back() {
+    let env = setup();
+    let a = disjoint_use_remote_conflict(&env);
+    let record_before = record_bytes(&a, "skill-1");
+
+    let armed = crate::core::fail_points::arm("resolve.place");
+    let err = resolve_conflict_unlocked(&a.store, &a.skills, "skill-1", ResolveAction::UseRemote);
+    drop(armed);
+
+    assert!(err.is_err());
+    assert_local_version_kept(&a, &record_before);
 }
 
 // ── deletion propagation ──
