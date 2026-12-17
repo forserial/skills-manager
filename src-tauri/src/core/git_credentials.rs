@@ -100,12 +100,15 @@ pub fn https_host(url: &str) -> Option<String> {
 ///
 /// Every way a remote URL is set up (the desktop app, the CLI's `git
 /// set-remote` and `git clone`) passes through here, so no `.git/config`
-/// receives a secret (sm-2eo.6). A URL whose secret cannot be taken out is
-/// refused instead of being saved as it is: a fragment, a query parameter
-/// that names a credential, a password in a URL other than http(s), or an
-/// http(s) credential the keychain cannot take (e.g. Linux without a secret
-/// service). An SSH user name and a query that only routes the request stay:
-/// the transport needs them, and they are left out wherever the URL is shown.
+/// receives a secret (sm-2eo.6). The CLI's commands come through
+/// `commands::git_backup::with_url_credentials`, which also puts the host's
+/// previous credential back when the command fails (24f74cd). A URL whose
+/// secret cannot be taken out is refused instead of being saved as it is: a
+/// fragment, a query parameter that names a credential, a password in a URL
+/// other than http(s), or an http(s) credential the keychain cannot take
+/// (e.g. Linux without a secret service). An SSH user name and a query that
+/// only routes the request stay: the transport needs them, and they are left
+/// out wherever the URL is shown.
 pub fn move_url_credentials_to_keychain(url: &str) -> Result<String> {
     move_url_credentials_with(url, store_credential)
 }
@@ -227,6 +230,33 @@ pub fn delete_credential(host: &str) -> Result<()> {
             Ok(())
         }
         Err(e) => Err(e).with_context(|| format!("Failed to delete git credential for {host}")),
+    }
+}
+
+/// The keychain calls that moving a URL's credential makes and undoes. A
+/// trait so a test can see what was stored and put back: keyring's mock
+/// keeps nothing between entries.
+pub(crate) trait Keychain {
+    fn load(&self, host: &str) -> Result<Option<RemoteCredential>>;
+    fn store(&self, host: &str, cred: &RemoteCredential) -> Result<()>;
+    fn delete(&self, host: &str) -> Result<()>;
+}
+
+/// The OS keychain, through [`load_credential`], [`store_credential`] and
+/// [`delete_credential`].
+pub(crate) struct SystemKeychain;
+
+impl Keychain for SystemKeychain {
+    fn load(&self, host: &str) -> Result<Option<RemoteCredential>> {
+        load_credential(host)
+    }
+
+    fn store(&self, host: &str, cred: &RemoteCredential) -> Result<()> {
+        store_credential(host, cred)
+    }
+
+    fn delete(&self, host: &str) -> Result<()> {
+        delete_credential(host)
     }
 }
 

@@ -23,8 +23,8 @@ fn classify_git_chain(e: anyhow::Error) -> AppError {
 
 /// Push the persisted engine choice (`git_backup_engine` = "git2" | "system")
 /// and proxy setting into the core layer, which has no store access. Called
-/// at the entry of every command that can touch the network.
-pub(crate) fn sync_engine_pref(store: &SkillStore) {
+/// at the entry of every command that can touch the network, the CLI's too.
+pub fn sync_engine_pref(store: &SkillStore) {
     let git2_enabled = store
         .get_setting("git_backup_engine")
         .ok()
@@ -113,15 +113,7 @@ pub async fn git_backup_status(
 #[tauri::command]
 pub async fn git_backup_init(store: State<'_, Arc<SkillStore>>) -> Result<(), AppError> {
     let store = store.inner().clone();
-    let skills_dir = central_repo::skills_dir();
-    tokio::task::spawn_blocking(move || {
-        git_backup::with_repo_lock("git init", || {
-            sync_metadata::write_all_from_db_unlocked(&store)?;
-            git_backup::init_repo_unlocked(&skills_dir, &effective_device_name(&store))
-        })
-        .map_err(AppError::git)
-    })
-    .await?
+    tokio::task::spawn_blocking(move || init_backup_repo(&store).map_err(AppError::git)).await?
 }
 
 /// Move credentials embedded in `url` into the OS keychain and return the
@@ -129,6 +121,126 @@ pub async fn git_backup_init(store: State<'_, Arc<SkillStore>>) -> Result<(), Ap
 /// the same guard (see [`git_credentials::move_url_credentials_to_keychain`]).
 fn sanitize_url_to_keychain(url: &str) -> anyhow::Result<String> {
     git_credentials::move_url_credentials_to_keychain(url)
+}
+
+/// Run `op` with the URL's credentials moved into the keychain; `op` gets the
+/// credential-free URL. What may be moved is the fork's guard's call
+/// ([`git_credentials::move_url_credentials_to_keychain`]): a URL whose secret
+/// cannot be taken out, or that the keychain will not take, runs nothing. The
+/// keychain holds one credential per host, so when `op` fails — a refused
+/// target, a wrong token — whatever was there before is put back instead of
+/// leaving a working credential replaced (24f74cd).
+fn with_url_credentials<T>(
+    url: &str,
+    op: impl FnOnce(&str) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    with_url_credentials_in(&git_credentials::SystemKeychain, url, op)
+}
+
+fn with_url_credentials_in<T>(
+    keychain: &impl git_credentials::Keychain,
+    url: &str,
+    op: impl FnOnce(&str) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let url = url.trim();
+    let store_in_keychain = |host: &str, cred: &git_credentials::RemoteCredential| {
+        keychain.store(host, cred)
+    };
+    let host = git_credentials::split_credentials_from_url(url)
+        .and_then(|(_, clean)| git_credentials::https_host(&clean));
+    let Some(host) = host else {
+        // Nothing is stored, so nothing needs putting back.
+        let clean = git_credentials::move_url_credentials_with(url, store_in_keychain)?;
+        return op(&clean);
+    };
+
+    let previous = keychain
+        .load(&host)
+        .context("could not read the system keychain, so nothing was changed")?;
+    let clean = git_credentials::move_url_credentials_with(url, store_in_keychain)?;
+    let result = op(&clean);
+    if result.is_err() {
+        let restored = match &previous {
+            Some(previous) => keychain.store(&host, previous),
+            None => keychain.delete(&host),
+        };
+        if let Err(e) = restored {
+            log::warn!("git credentials: failed to restore the previous credential: {e:#}");
+        }
+    }
+    result
+}
+
+// ── Shared with the CLI ──
+// The CLI is its own crate and has no Tauri state. These take the steps the
+// commands in this file take, so a backup an agent drives through the CLI
+// ends up like one made in the app (24f74cd). The CLI's `git clone`,
+// `git restore` and `git pull` change the disk and reindex under one lock
+// through `reindex_guard` (sm-69q.18).
+
+/// Initialize the backup repo. The library's metadata (tags, presets,
+/// sources) is written first, so the first snapshot carries it.
+pub fn init_backup_repo(store: &SkillStore) -> anyhow::Result<()> {
+    let skills_dir = central_repo::skills_dir();
+    git_backup::with_repo_lock("git init", || {
+        sync_metadata::write_all_from_db_unlocked(store)?;
+        git_backup::init_repo_unlocked(&skills_dir, &effective_device_name(store))
+    })
+}
+
+fn commit_with_metadata_unlocked(
+    store: &SkillStore,
+    skills_dir: &Path,
+    message: &str,
+) -> anyhow::Result<()> {
+    apply_device_identity(store, skills_dir);
+    sync_metadata::write_all_from_db_unlocked(store)?;
+    git_backup::commit_all_unlocked(skills_dir, message)
+}
+
+/// Commit the library as the app's commit does (device identity, metadata
+/// written first) and tag it as a snapshot, all under one lock. Returns the
+/// snapshot tag.
+pub fn commit_backup_snapshot(store: &SkillStore, message: &str) -> anyhow::Result<String> {
+    let skills_dir = central_repo::skills_dir();
+    git_backup::with_repo_lock("git commit", || {
+        commit_with_metadata_unlocked(store, &skills_dir, message)?;
+        git_backup::create_snapshot_tag_unlocked(&skills_dir)
+    })
+}
+
+/// Clone a backup into the library with the saved git engine. Credentials in
+/// the URL go to the keychain, and a failed clone puts the host's previous
+/// credential back. The clone and the reindex of what arrived run under one
+/// lock ([`reindex_guard::clone_and_reindex`]), so a failed reindex leaves its
+/// marker and metadata deletions stay blocked. `strict_target` also refuses a
+/// populated folder that is not a repo (the CLI's `--skills-root`).
+///
+/// Unlike the app, a local path or `file://` remote is not refused: a backup
+/// on a local or mounted disk is the CLI user's to choose.
+///
+/// [`reindex_guard::clone_and_reindex`]: crate::core::reindex_guard::clone_and_reindex
+pub fn clone_backup(store: &SkillStore, url: &str, strict_target: bool) -> anyhow::Result<()> {
+    sync_engine_pref(store);
+    let skills_dir = central_repo::skills_dir();
+    with_url_credentials(url, |clean| {
+        crate::core::reindex_guard::clone_and_reindex(store, &skills_dir, clean, strict_target)
+    })
+}
+
+/// Point the backup at a remote, as the app's backup settings do: the saved
+/// git engine applies, credentials in the URL go to the keychain (or the call
+/// fails; they never reach `.git/config`, and a failure puts the host's
+/// previous credential back), and the remote setting is saved with the
+/// credential-free URL, which is returned. A local remote is accepted, as by
+/// [`clone_backup`].
+pub fn set_backup_remote(store: &SkillStore, url: &str) -> anyhow::Result<String> {
+    sync_engine_pref(store);
+    with_url_credentials(url, |clean| {
+        git_backup::set_remote(&central_repo::skills_dir(), clean)?;
+        store.set_setting("git_backup_remote_url", clean)?;
+        Ok(clean.to_string())
+    })
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -338,9 +450,7 @@ pub async fn git_backup_commit(
     let skills_dir = central_repo::skills_dir();
     tokio::task::spawn_blocking(move || {
         git_backup::with_repo_lock("git commit", || {
-            apply_device_identity(&store, &skills_dir);
-            sync_metadata::write_all_from_db_unlocked(&store)?;
-            git_backup::commit_all_unlocked(&skills_dir, &message)
+            commit_with_metadata_unlocked(&store, &skills_dir, &message)
         })
         .map_err(AppError::git)
     })
@@ -868,6 +978,7 @@ fn migrate_embedded_credentials_unlocked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git_credentials::{Keychain, RemoteCredential};
 
     struct TestEnv {
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -1121,6 +1232,264 @@ mod tests {
             env.store.get_setting("git_backup_remote_url").unwrap().as_deref(),
             Some(token_url)
         );
+    }
+
+    // ── Entry points shared with the CLI (sm-1pg.3, 24f74cd) ──
+
+    /// A keychain whose entries a test can read back.
+    #[derive(Default)]
+    struct RecordingKeychain(
+        std::cell::RefCell<std::collections::BTreeMap<String, RemoteCredential>>,
+    );
+
+    impl Keychain for RecordingKeychain {
+        fn load(&self, host: &str) -> anyhow::Result<Option<RemoteCredential>> {
+            Ok(self.0.borrow().get(host).cloned())
+        }
+
+        fn store(&self, host: &str, cred: &RemoteCredential) -> anyhow::Result<()> {
+            self.0.borrow_mut().insert(host.to_string(), cred.clone());
+            Ok(())
+        }
+
+        fn delete(&self, host: &str) -> anyhow::Result<()> {
+            self.0.borrow_mut().remove(host);
+            Ok(())
+        }
+    }
+
+    fn credential(username: &str, password: &str) -> RemoteCredential {
+        RemoteCredential {
+            username: username.to_string(),
+            password: password.to_string(),
+        }
+    }
+
+    /// The keychain holds one credential per host: a CLI command that fails
+    /// with a new one must not leave the working one replaced.
+    #[test]
+    fn a_failed_command_puts_the_hosts_previous_credential_back() {
+        let host = "git.example.com";
+        let url = "https://bot:new-secret@git.example.com/acme/backup.git";
+        let keychain = RecordingKeychain::default();
+        keychain.store(host, &credential("owner", "old-secret")).unwrap();
+
+        let err = with_url_credentials_in(&keychain, url, |clean| -> anyhow::Result<()> {
+            assert_eq!(clean, "https://git.example.com/acme/backup.git");
+            assert_eq!(keychain.load(host).unwrap(), Some(credential("bot", "new-secret")));
+            anyhow::bail!("refused by the remote")
+        })
+        .unwrap_err();
+        assert_eq!(format!("{err:#}"), "refused by the remote");
+        assert_eq!(keychain.load(host).unwrap(), Some(credential("owner", "old-secret")));
+
+        let empty = RecordingKeychain::default();
+        with_url_credentials_in(&empty, url, |_| -> anyhow::Result<()> {
+            anyhow::bail!("refused by the remote")
+        })
+        .unwrap_err();
+        assert_eq!(empty.load(host).unwrap(), None, "a failure left the new credential");
+
+        with_url_credentials_in(&keychain, url, |_| Ok(())).unwrap();
+        assert_eq!(keychain.load(host).unwrap(), Some(credential("bot", "new-secret")));
+    }
+
+    /// The fork's guard still decides what may be moved: a URL that hides a
+    /// secret where the keychain cannot take it runs nothing and stores
+    /// nothing.
+    #[test]
+    fn a_url_the_guard_refuses_runs_nothing() {
+        let keychain = RecordingKeychain::default();
+        for url in [
+            "https://bot:sm-hidden-1@git.example.com/r.git#sm-hidden-2",
+            "https://git.example.com/r.git?access_token=sm-hidden-3",
+        ] {
+            let mut ran = false;
+            let err = with_url_credentials_in(&keychain, url, |_| {
+                ran = true;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(!ran, "{url} reached the command");
+            assert!(!format!("{err:#}").contains("sm-hidden"), "{err:#}");
+        }
+        assert!(keychain.0.borrow().is_empty());
+    }
+
+    /// A refused set-remote (no repo yet) changes neither the setting nor the
+    /// origin.
+    #[test]
+    fn a_refused_set_backup_remote_changes_nothing() {
+        let env = test_env();
+        let token_url = "https://user:sometok@127.0.0.1:1/acme/repo.git";
+
+        assert!(set_backup_remote(&env.store, token_url).is_err());
+        assert_eq!(env.store.get_setting("git_backup_remote_url").unwrap(), None);
+        assert!(!env.skills_dir.join(".git").exists());
+    }
+
+    /// The CLI's `git init` skipped writing the metadata, so the first
+    /// snapshot of a library whose presets had never been written out did not
+    /// carry them.
+    #[test]
+    fn init_backup_repo_puts_the_metadata_in_the_first_snapshot() {
+        let env = test_env();
+        env.store
+            .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                id: "p1".to_string(),
+                name: "Work".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        assert!(!sync_metadata::metadata_dir().exists());
+
+        init_backup_repo(&env.store).unwrap();
+
+        let tracked = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&env.skills_dir)
+            .args(["ls-files", ".skills-manager/scenarios"])
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&tracked.stdout).trim().is_empty(),
+            "the preset's metadata is not in the first commit"
+        );
+    }
+
+    /// The CLI's `git clone` left the index as it was. A backup made before
+    /// metadata existed holds only skill folders, which nothing at startup
+    /// indexes, so the cloned skills stayed invisible.
+    #[test]
+    fn clone_backup_indexes_what_it_cloned() {
+        let env = test_env();
+        let source = env._tmp.path().join("source");
+        std::fs::create_dir_all(source.join("foo")).unwrap();
+        std::fs::write(source.join("foo/SKILL.md"), "---\nname: foo\n---\n").unwrap();
+        git(&source, &["init", "-b", "main"]);
+        git(&source, &["add", "-A"]);
+        git(
+            &source,
+            &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-m", "old backup"],
+        );
+        let remote = env._tmp.path().join("remote.git");
+        assert!(std::process::Command::new("git")
+            .args(["clone", "--bare"])
+            .arg(&source)
+            .arg(&remote)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        clone_backup(&env.store, remote.to_str().unwrap(), false).unwrap();
+
+        let names: Vec<String> = env
+            .store
+            .get_all_skills()
+            .unwrap()
+            .into_iter()
+            .map(|skill| skill.name)
+            .collect();
+        assert_eq!(names, vec!["foo".to_string()]);
+    }
+
+    const CREDENTIAL_PROBE_ENV: &str = "SKILLS_MANAGER_GIT_CMD_CREDENTIAL_PROBE";
+    const URL_SECRET: &str = "sm-cli-url-secret-4c1e";
+
+    struct CapturedLogs(std::sync::Mutex<String>);
+
+    impl log::Log for CapturedLogs {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            let mut text = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            text.push_str(&format!("{}\n", record.args()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOGS: CapturedLogs = CapturedLogs(std::sync::Mutex::new(String::new()));
+
+    /// A credential typed into the CLI's `git clone` or `git set-remote` URL
+    /// goes to the keychain and reaches no `.git/config`, no setting, nothing
+    /// the CLI prints and no log line. The probe runs in a child process: it
+    /// installs the process's one logger.
+    #[test]
+    fn a_url_credential_reaches_no_config_output_or_log() {
+        let name = concat!(module_path!(), "::url_credential_probe")
+            .split_once("::")
+            .unwrap()
+            .1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(CREDENTIAL_PROBE_ENV, "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{stderr}"
+        );
+        assert!(!stdout.contains(URL_SECRET), "the credential reached stdout");
+        assert!(!stderr.contains(URL_SECRET), "the credential reached stderr");
+    }
+
+    #[test]
+    #[ignore = "run by a_url_credential_reaches_no_config_output_or_log in a child process"]
+    fn url_credential_probe() {
+        if std::env::var_os(CREDENTIAL_PROBE_ENV).is_none() {
+            return;
+        }
+        log::set_logger(&LOGS).expect("only this test runs in the probe process");
+        log::set_max_level(log::LevelFilter::Trace);
+        let env = test_env();
+        let token_url = format!("https://bot:{URL_SECRET}@127.0.0.1:1/acme/backup.git");
+        let clean_url = "https://127.0.0.1:1/acme/backup.git";
+        let printed_status = || {
+            serde_json::to_string(&git_backup::get_status(&env.skills_dir).unwrap()).unwrap()
+        };
+
+        // `git clone`: nothing listens there, so the clone fails, and the
+        // credential it stored is taken out again.
+        let err = clone_backup(&env.store, &token_url, true).unwrap_err();
+        assert!(!format!("{err:#}").contains(URL_SECRET), "{err:#}");
+        assert!(!env.skills_dir.join(".git").exists());
+        assert!(!printed_status().contains(URL_SECRET));
+
+        // `git init`, then `git set-remote`: the fetch fails, which
+        // set-remote tolerates, and the remote is saved without the secret.
+        init_backup_repo(&env.store).unwrap();
+        assert_eq!(set_backup_remote(&env.store, &token_url).unwrap(), clean_url);
+        assert_eq!(origin_url(&env.skills_dir), clean_url);
+        let config = std::fs::read_to_string(env.skills_dir.join(".git/config")).unwrap();
+        assert!(!config.contains(URL_SECRET), "{config}");
+        assert_eq!(
+            env.store.get_setting("git_backup_remote_url").unwrap().as_deref(),
+            Some(clean_url)
+        );
+        assert!(!printed_status().contains(URL_SECRET));
+
+        let logs = LOGS.0.lock().unwrap().clone();
+        assert_eq!(
+            logs.matches("stored credential for 127.0.0.1:1").count(),
+            2,
+            "both commands store the credential through the keychain: {logs}"
+        );
+        assert!(
+            logs.contains("removed credential for 127.0.0.1:1"),
+            "the failed clone kept its credential: {logs}"
+        );
+        assert!(!logs.contains(URL_SECRET), "a credential reached the logs: {logs}");
     }
 }
 

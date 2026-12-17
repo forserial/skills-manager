@@ -1476,13 +1476,8 @@ pub fn list_snapshot_versions(
 }
 
 /// Restore skills files to a snapshot tag by creating a new restore commit.
-/// Returns the safety-point tag capturing the pre-restore state.
-#[allow(dead_code)]
-pub fn restore_snapshot_version(skills_dir: &Path, tag: &str) -> Result<String> {
-    let _lock = RepoLock::acquire_foreground("git restore snapshot")?;
-    restore_snapshot_version_unlocked(skills_dir, tag)
-}
-
+/// Returns the safety-point tag capturing the pre-restore state. Callers hold
+/// the repo lock and reindex after it (`reindex_guard::restore_and_reindex`).
 pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) -> Result<String> {
     ensure_repo(skills_dir)?;
 
@@ -1551,14 +1546,6 @@ pub(crate) fn restore_snapshot_version_unlocked(skills_dir: &Path, tag: &str) ->
                 .context("Restore failed after mutating working tree; attempted automatic rollback")
         }
     }
-}
-
-/// Clone a remote repository into the skills directory.
-/// The skills directory must be empty or non-existent.
-#[allow(dead_code)]
-pub fn clone_into(skills_dir: &Path, url: &str) -> Result<()> {
-    let _lock = RepoLock::acquire_foreground("git clone")?;
-    clone_into_unlocked(skills_dir, url, &[]).map(|_| ())
 }
 
 /// Clone variant that refuses to merge a populated non-git directory into the

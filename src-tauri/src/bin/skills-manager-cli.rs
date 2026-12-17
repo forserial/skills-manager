@@ -4,13 +4,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use app_lib::commands::{
-    pinning as pin_cmd, presets as preset_cmd, projects as project_cmd,
+    git_backup as git_cmd, pinning as pin_cmd, presets as preset_cmd, projects as project_cmd,
     skill_update_merge as merge_cmd, skills as cmd, tools as tool_cmd,
 };
 use app_lib::core::{
     agent_runner, app_state, audit_log::AuditDraft, central_repo, error::AppError, evaluation,
     git_backup, git_fetcher,
-    installer, repo_lock::RepoLock, scenario_service, skill_metadata,
+    installer, path_guard, repo_lock::RepoLock, scenario_service, skill_metadata,
     skill_store::SkillStore, skillssh_api, sync_engine, sync_metadata, tool_adapters, tool_service,
     well_known,
 };
@@ -2812,15 +2812,95 @@ fn run_install(
     })
 }
 
+/// A source with no skill, or several, where `skills install` takes exactly
+/// one. It has its own envelope codes so an agent can tell "pick one of these"
+/// from a failed command, and the candidates ride along in `details` (24f74cd).
+#[derive(Debug)]
+struct SkillSelectionError {
+    code: &'static str,
+    message: String,
+    candidates: Vec<SkillCandidate>,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillCandidate {
+    /// The skill's folder relative to the repository root (or the given
+    /// folder), with `/` separators; `.` when that root is the skill.
+    path: String,
+    name: String,
+}
+
+impl std::fmt::Display for SkillSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SkillSelectionError {}
+
+/// The one skill folder at `dir`: `dir` itself when it holds a SKILL.md,
+/// otherwise its single nested skill. Installing anything else would copy a
+/// container of skills into the library as one broken skill. `root` bounds the
+/// search and is what reported paths are relative to.
+fn single_skill_dir(root: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    let mut found: Vec<PathBuf> = cmd::collect_git_skill_dirs(dir)
+        .into_iter()
+        // The scan follows directory links; one that leaves the source is not
+        // part of it.
+        .filter(|candidate| path_guard::is_path_safe(root, candidate))
+        .collect();
+    if found.len() == 1 {
+        return Ok(found.remove(0));
+    }
+    if found.is_empty() {
+        return Err(SkillSelectionError {
+            code: "SKILL_NOT_FOUND",
+            message: "no skill found: the source has no folder containing a SKILL.md".to_string(),
+            candidates: Vec::new(),
+        }
+        .into());
+    }
+
+    let candidates: Vec<SkillCandidate> = found
+        .iter()
+        .map(|path| SkillCandidate {
+            path: git_fetcher::relative_subpath(root, path)
+                .map(|p| p.replace('\\', "/"))
+                .unwrap_or_else(|| ".".to_string()),
+            name: skill_metadata::parse_skill_md(path).name.unwrap_or_else(|| {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            }),
+        })
+        .collect();
+    let listed: Vec<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
+    Err(SkillSelectionError {
+        code: "MULTIPLE_SKILLS_FOUND",
+        message: format!(
+            "the source holds {} skills; install one at a time by pointing at its folder \
+             (on GitHub: https://github.com/<owner>/<repo>/tree/<branch>/<path>): {}",
+            candidates.len(),
+            listed.join(", ")
+        ),
+        candidates,
+    }
+    .into())
+}
+
 fn install_local_action(
     store: &SkillStore,
     reference: &str,
     name: Option<&str>,
     active_scenario: Option<&str>,
 ) -> anyhow::Result<(String, String, String, String)> {
-    let path = expand_path(reference)?;
+    let mut path = expand_path(reference)?;
     if !path.exists() {
         bail!("local path does not exist: {}", path.display());
+    }
+    // Archives keep the installer's own handling; a folder must be one skill.
+    if path.is_dir() {
+        path = single_skill_dir(&path, &path)?;
     }
 
     let _lock = RepoLock::acquire_foreground("cli install local")?;
@@ -2862,8 +2942,9 @@ fn install_git_action(
     )?;
     let result = (|| -> anyhow::Result<(String, String, String)> {
         let _lock = RepoLock::acquire_foreground("cli install git")?;
-        let skill_dir = cmd::resolve_skill_dir(&temp_dir, parsed.subpath.as_deref(), None)
+        let resolved = cmd::resolve_skill_dir(&temp_dir, parsed.subpath.as_deref(), None)
             .map_err(map_app_err)?;
+        let skill_dir = single_skill_dir(&temp_dir, &resolved)?;
         let revision = git_fetcher::get_head_revision(&temp_dir)?;
         let install_result = installer::install_from_git_dir(&skill_dir, name)?;
         let metadata = cmd::InstallSourceMetadata {
@@ -3220,6 +3301,11 @@ fn run_remove(
         }
     }
 
+    // Before the dry run returns: a preview must fail exactly where the real
+    // run would (24f74cd).
+    if !failed.is_empty() {
+        bail!("could not resolve every skill: {}", failed.join("; "));
+    }
     if dry_run {
         return Ok(RemoveReport {
             ok: true,
@@ -3227,9 +3313,6 @@ fn run_remove(
             failed,
             dry_run: true,
         });
-    }
-    if !failed.is_empty() {
-        bail!("could not resolve every skill: {}", failed.join("; "));
     }
     if !yes {
         bail!("refusing to delete {} skill(s) without --yes", ids.len());
@@ -3542,6 +3625,15 @@ fn run_adopt(
         }
     }
 
+    // Checked before the dry run returns, so a preview never promises an
+    // adoption the real run would refuse (24f74cd).
+    if git_url.is_some() && candidates.len() != 1 {
+        bail!(
+            "--git-url requires exactly one adoptable skill, found {}",
+            candidates.len()
+        );
+    }
+
     if dry_run {
         return Ok(AdoptReport {
             ok: true,
@@ -3550,13 +3642,6 @@ fn run_adopt(
             candidates,
             skipped,
         });
-    }
-
-    if git_url.is_some() && candidates.len() != 1 {
-        bail!(
-            "--git-url requires exactly one adoptable skill, found {}",
-            candidates.len()
-        );
     }
 
     let mut adopted = Vec::new();
@@ -4833,29 +4918,28 @@ fn run_git(
     has_skills_root: bool,
     json: bool,
 ) -> anyhow::Result<()> {
+    // The app applies the saved git engine (git2 / system) and proxy before
+    // anything that can reach the network; the CLI does the same (24f74cd).
+    git_cmd::sync_engine_pref(store);
     match args.command {
         GitCommand::Status => {
             println!("{}", backup_status::render(&central_repo::skills_dir(), json)?);
         }
         GitCommand::Init => {
-            // No settings store on this path; the hostname default matches
-            // what the GUI derives, and the GUI reconciles the repo identity
-            // on its next backup anyway.
-            git_backup::init_repo(
-                &central_repo::skills_dir(),
-                &git_backup::default_device_name(),
-            )?;
+            git_cmd::init_backup_repo(store)?;
             print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
         }
         GitCommand::Clone { url } => {
-            let target = central_repo::skills_dir();
-            // sm-69q.18: reindex under the clone's lock, or the running app's
-            // next metadata write deletes the cloned skills' records.
-            reindex_guard::clone_and_reindex(store, &target, &url, has_skills_root)?;
-            print_json(&git_backup::get_status(&target)?, json);
+            // sm-69q.18: reindex under the clone's lock
+            // (reindex_guard::clone_and_reindex), or the running app's next
+            // metadata write deletes the cloned skills' records. `--skills-root`
+            // may point anywhere, so there a populated folder that is not a
+            // repo is refused rather than merged into the clone.
+            git_cmd::clone_backup(store, &url, has_skills_root)?;
+            print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
         }
         GitCommand::SetRemote { url } => {
-            git_backup::set_remote(&central_repo::skills_dir(), &url)?;
+            git_cmd::set_backup_remote(store, &url)?;
             print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
         }
         GitCommand::Pull => {
@@ -4880,8 +4964,7 @@ fn run_git(
             print_json(&git_backup::get_status(&central_repo::skills_dir())?, json);
         }
         GitCommand::Commit { message } => {
-            git_backup::commit_all(&central_repo::skills_dir(), &message)?;
-            let tag = git_backup::create_snapshot_tag(&central_repo::skills_dir())?;
+            let tag = git_cmd::commit_backup_snapshot(store, &message)?;
             print_json(&serde_json::json!({"ok": true, "tag": tag}), json);
         }
         GitCommand::Versions { limit } => print_json(
@@ -4914,6 +4997,18 @@ fn run_git(
 /// an agent can say which directory is blocking and offer the way out (#363).
 fn error_envelope(err: &anyhow::Error) -> serde_json::Value {
     let message = format!("{err:#}");
+    if let Some(selection) = err.downcast_ref::<SkillSelectionError>() {
+        let mut value = serde_json::json!({
+            "ok": false,
+            "code": selection.code,
+            "message": message.clone(),
+            "error": message,
+        });
+        if !selection.candidates.is_empty() {
+            value["details"] = serde_json::json!({ "candidates": selection.candidates });
+        }
+        return value;
+    }
     match err.downcast_ref::<AppError>() {
         Some(app_err) if app_err.details.is_some() => {
             let mut value = serde_json::to_value(app_err).unwrap();
@@ -6126,6 +6221,11 @@ mod sync_mode_deploy_tests;
 #[cfg(test)]
 #[path = "../cli/tests/health.rs"]
 mod health_tests;
+
+// sm-1pg.3: one skill per install, and dry runs that fail like the real run.
+#[cfg(test)]
+#[path = "../cli/tests/cli_contracts.rs"]
+mod cli_contracts_tests;
 
 #[cfg(test)]
 mod project_tests {
