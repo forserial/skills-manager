@@ -11,6 +11,12 @@
 //! driven from here; scenario 4's unattended round is covered in
 //! `core::baseline::overwrites` and `core::skill_update_merge` (never merges).
 //! `skills update --all` is the CLI's unattended path and is tested here.
+//!
+//! sm-69q.26: `skills watch add --revision` takes an abbreviated or uppercase
+//! commit id for the commit it names, and `watch list --check` agrees. An
+//! abbreviation that several branch or tag heads start with is refused. One
+//! an older version stored names a commit only when exactly one head starts
+//! with it; otherwise the watch reads as moved.
 
 use super::*;
 use app_lib::core::baseline;
@@ -369,4 +375,371 @@ fn scenario_4_probe() {
         assert_nothing_to_do(&rows[name]);
     }
     assert!(baseline::load(&resolve_skill(&store, "edited").unwrap().id).unwrap().is_some());
+}
+
+// ── sm-69q.26: watch add --revision with an abbreviated or uppercase id ──
+
+fn watch(store: &SkillStore, command: WatchCommand) -> anyhow::Result<()> {
+    run_watch(WatchArgs { command }, store, true)
+}
+
+fn watch_add(store: &SkillStore, up: &Upstream, subpath: Option<&str>, revision: &str) {
+    let add = WatchCommand::Add {
+        reference: "mine".to_string(),
+        git_url: up.url.clone(),
+        subpath: subpath.map(str::to_string),
+        branch: None,
+        revision: Some(revision.to_string()),
+        note: None,
+    };
+    watch(store, add).unwrap();
+}
+
+/// `watch add mine <git_url> --revision <revision>`, failing with its message.
+fn try_watch_add(store: &SkillStore, git_url: &str, revision: &str) -> Result<(), String> {
+    let add = WatchCommand::Add {
+        reference: "mine".to_string(),
+        git_url: git_url.to_string(),
+        subpath: None,
+        branch: None,
+        revision: Some(revision.to_string()),
+        note: None,
+    };
+    watch(store, add).map_err(|err| err.to_string())
+}
+
+/// `watch list mine --check`.
+fn check_watches(store: &SkillStore) {
+    let list = WatchCommand::List {
+        reference: "mine".to_string(),
+        check: true,
+    };
+    watch(store, list).unwrap();
+}
+
+/// `watch list mine --check`, then the watches as it stored them, by subpath.
+fn checked_watches(store: &SkillStore, skill_id: &str) -> BTreeMap<String, (String, bool)> {
+    check_watches(store);
+    watched_upstreams::list(skill_id)
+        .unwrap()
+        .into_iter()
+        .map(|w| {
+            let seen = w.last_seen_revision.unwrap_or_default();
+            (w.subpath.unwrap_or_default(), (seen, w.moved))
+        })
+        .collect()
+}
+
+fn remove_watches(store: &SkillStore, skill_id: &str) {
+    for w in watched_upstreams::list(skill_id).unwrap() {
+        let remove = WatchCommand::Remove {
+            reference: "mine".to_string(),
+            id: w.id,
+        };
+        watch(store, remove).unwrap();
+    }
+}
+
+/// An upstream whose folder `lib` holds one file, as of its head.
+fn upstream_with_lib(root: &Path) -> (Upstream, String) {
+    let theirs = Upstream::new(root, "theirs");
+    fs::create_dir_all(theirs.dir.join("lib")).unwrap();
+    let head = theirs.commit(&[("lib/part.md", "a part\n")]);
+    (theirs, head)
+}
+
+#[test]
+fn watch_add_takes_an_abbreviated_or_uppercase_revision_for_its_commit() {
+    run_probe("watch_revision_probe");
+}
+
+#[test]
+#[ignore = "run by watch_add_takes_an_abbreviated_or_uppercase_revision_for_its_commit in a child process"]
+fn watch_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let (theirs, head) = upstream_with_lib(&root);
+    let unmoved = |subpath: &str| (subpath.to_string(), (head.clone(), false));
+
+    // The owner's report: a 7-character id of the head read as moved.
+    watch_add(&store, &theirs, None, &head[..7]);
+    watch_add(&store, &theirs, Some("lib"), &head[..7]);
+    assert_eq!(
+        checked_watches(&store, &skill_id),
+        BTreeMap::from([unmoved(""), unmoved("lib")])
+    );
+
+    remove_watches(&store, &skill_id);
+    watch_add(&store, &theirs, None, &head.to_uppercase());
+    watch_add(&store, &theirs, Some("lib"), &head.to_uppercase());
+    assert_eq!(
+        checked_watches(&store, &skill_id),
+        BTreeMap::from([unmoved(""), unmoved("lib")])
+    );
+
+    // Still a real comparison: a commit outside `lib` moves only the
+    // repository, one inside it moves both.
+    theirs.commit(&[("notes.md", "notes v2\n")]);
+    let moved = checked_watches(&store, &skill_id);
+    assert_eq!((moved[""].1, moved["lib"].1), (true, false), "{moved:?}");
+    theirs.commit(&[("lib/part.md", "a changed part\n")]);
+    let moved = checked_watches(&store, &skill_id);
+    assert_eq!((moved[""].1, moved["lib"].1), (true, true), "{moved:?}");
+}
+
+#[test]
+fn watch_add_refuses_an_abbreviated_revision_it_cannot_expand() {
+    run_probe("unexpandable_revision_probe");
+}
+
+#[test]
+#[ignore = "run by watch_add_refuses_an_abbreviated_revision_it_cannot_expand in a child process"]
+fn unexpandable_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let (theirs, head) = upstream_with_lib(&root);
+    let first = git_in(&theirs.dir, &["rev-list", "--max-parents=0", "HEAD"]);
+    let add = |git_url: &str, revision: &str| try_watch_add(&store, git_url, revision);
+
+    // An older commit no branch or tag points at is named only in full.
+    let err = add(&theirs.url, &first[..7]).unwrap_err();
+    assert!(err.contains("Pass the full commit id"), "{err}");
+    let unreachable = "https://127.0.0.1:1/owner/repo.git";
+    let err = add(unreachable, &head[..7]).unwrap_err();
+    assert!(err.contains("Pass the full commit id to add it without a lookup"), "{err}");
+    assert!(watched_upstreams::list(&skill_id).unwrap().is_empty());
+
+    // A full id needs no lookup, as before, and is kept in lowercase.
+    add(unreachable, &head.to_uppercase()).unwrap();
+    let stored = watched_upstreams::list(&skill_id).unwrap();
+    assert_eq!(stored[0].last_seen_revision.as_deref(), Some(head.as_str()));
+}
+
+/// One of two commits whose ids share their first seven characters,
+/// `TWINS_SHARE`, and differ in the eighth: the text of its `lib/part.md`, and
+/// its message. Both hold `same/part.md` with the same text. The messages
+/// were found by trying numbers until the ids `write_twin` gives collided.
+struct Twin {
+    lib: &'static str,
+    message: &'static str,
+}
+
+const TWINS: [Twin; 2] = [
+    Twin {
+        lib: "a part\n",
+        message: "twin a 134948",
+    },
+    Twin {
+        lib: "a changed part\n",
+        message: "twin b 5249",
+    },
+];
+const TWINS_SHARE: &str = "77b9daa";
+
+/// `git_in` with `input` on standard input.
+fn git_with_input(dir: &Path, args: &[&str], input: &str) -> String {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut git = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("git must be runnable");
+    git.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = git.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Writes `twin` into `up` as a commit with no parent and a fixed author and
+/// date, object by object, so its id is the same on every machine. Returns
+/// the id.
+fn write_twin(up: &Upstream, twin: &Twin) -> String {
+    let blob = |text: &str| git_with_input(&up.dir, &["hash-object", "-w", "--stdin"], text);
+    let tree = |entries: String| git_with_input(&up.dir, &["mktree"], &entries);
+    let lib = tree(format!("100644 blob {}\tpart.md\n", blob(twin.lib)));
+    let same = tree(format!("100644 blob {}\tpart.md\n", blob("same\n")));
+    let root = tree(format!("040000 tree {lib}\tlib\n040000 tree {same}\tsame\n"));
+    let commit = format!(
+        "tree {root}\nauthor t <t@t> 0 +0000\ncommitter t <t@t> 0 +0000\n\n{}\n",
+        twin.message
+    );
+    git_with_input(&up.dir, &["hash-object", "-t", "commit", "-w", "--stdin"], &commit)
+}
+
+fn write_twins(up: &Upstream) -> [String; 2] {
+    let twins = [write_twin(up, &TWINS[0]), write_twin(up, &TWINS[1])];
+    assert!(twins.iter().all(|twin| twin.starts_with(TWINS_SHARE)), "{twins:?}");
+    twins
+}
+
+/// An upstream whose `main` is at the second twin, with the first tagged
+/// `looked-at`. Returns it and the twins.
+fn upstream_at_second_twin(root: &Path) -> (Upstream, [String; 2]) {
+    let theirs = Upstream::new(root, "theirs");
+    let twins = write_twins(&theirs);
+    git_in(&theirs.dir, &["tag", "looked-at", &twins[0]]);
+    git_in(&theirs.dir, &["update-ref", "refs/heads/main", &twins[1]]);
+    (theirs, twins)
+}
+
+/// Writes the skill's watch file as a version before `add` expanded
+/// revisions could leave it: one watch of `url` per `(id, subpath,
+/// revision)`, the revision stored as given.
+fn write_old_watch_file(
+    root: &Path,
+    skill_id: &str,
+    url: &str,
+    watches: &[(&str, Option<&str>, &str)],
+) {
+    let upstreams: Vec<Value> = watches
+        .iter()
+        .map(|(id, subpath, revision)| {
+            serde_json::json!({
+                "id": id,
+                "git_url": url,
+                "subpath": subpath,
+                "last_seen_revision": revision,
+                "added_at": 1,
+            })
+        })
+        .collect();
+    let file = serde_json::json!({ "version": 1, "upstreams": upstreams });
+    fs::write(fork_file(root, "watch", skill_id), file.to_string()).unwrap();
+}
+
+/// `watch list mine --check`, then whether each watch moved, by id. Every
+/// watch must have been checked.
+fn moved_by_id(store: &SkillStore, skill_id: &str) -> BTreeMap<String, bool> {
+    check_watches(store);
+    watched_upstreams::list(skill_id)
+        .unwrap()
+        .into_iter()
+        .map(|w| {
+            assert_eq!(w.check_error, None, "{}", w.id);
+            (w.id, w.moved)
+        })
+        .collect()
+}
+
+#[test]
+fn watch_add_refuses_an_abbreviated_revision_two_heads_start_with() {
+    run_probe("ambiguous_revision_probe");
+}
+
+#[test]
+#[ignore = "run by watch_add_refuses_an_abbreviated_revision_two_heads_start_with in a child process"]
+fn ambiguous_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let theirs = Upstream::new(&root, "theirs");
+    let twins = write_twins(&theirs);
+    git_in(&theirs.dir, &["branch", "twin-a", &twins[0]]);
+    git_in(&theirs.dir, &["branch", "twin-b", &twins[1]]);
+
+    let err = try_watch_add(&store, &theirs.url, TWINS_SHARE).unwrap_err();
+    assert!(err.contains(&format!("The commit id {TWINS_SHARE} is ambiguous")), "{err}");
+    assert!(err.contains("2 commits start with it"), "{err}");
+    assert!(watched_upstreams::list(&skill_id).unwrap().is_empty());
+
+    // One more character tells them apart.
+    let longer = &twins[1][..TWINS_SHARE.len() + 1];
+    try_watch_add(&store, &theirs.url, longer).unwrap();
+    let stored = watched_upstreams::list(&skill_id).unwrap();
+    assert_eq!(stored[0].last_seen_revision.as_deref(), Some(twins[1].as_str()));
+}
+
+#[test]
+fn a_stored_abbreviated_or_uppercase_revision_compares_as_its_commit() {
+    run_probe("stored_revision_probe");
+}
+
+/// Watch files written before `add` expanded revisions may hold one as
+/// given; the check compares it with the head as the commit it names.
+#[test]
+#[ignore = "run by a_stored_abbreviated_or_uppercase_revision_compares_as_its_commit in a child process"]
+fn stored_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let (theirs, head) = upstream_with_lib(&root);
+    let upper = head.to_uppercase();
+    let watches = [("short", None, &head[..7]), ("upper", Some("lib"), upper.as_str())];
+    write_old_watch_file(&root, &skill_id, &theirs.url, &watches);
+
+    let checked = checked_watches(&store, &skill_id);
+    assert_eq!((checked[""].1, checked["lib"].1), (false, false), "{checked:?}");
+}
+
+/// Wave 6 review: a stored abbreviation that the head and another branch or
+/// tag head both start with names neither for sure, so the watch reads as
+/// moved instead of taking it for the head. One only the head starts with
+/// still reads as unmoved.
+#[test]
+fn a_stored_abbreviation_two_heads_start_with_reads_as_moved() {
+    run_probe("ambiguous_stored_revision_probe");
+}
+
+#[test]
+#[ignore = "run by a_stored_abbreviation_two_heads_start_with_reads_as_moved in a child process"]
+fn ambiguous_stored_revision_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let (theirs, [_, head]) = upstream_at_second_twin(&root);
+    let only_the_head = &head[..TWINS_SHARE.len() + 1];
+    let watches = [("shared", None, TWINS_SHARE), ("unique", None, only_the_head)];
+    write_old_watch_file(&root, &skill_id, &theirs.url, &watches);
+
+    let expected = BTreeMap::from([("shared".to_string(), true), ("unique".to_string(), false)]);
+    assert_eq!(moved_by_id(&store, &skill_id), expected);
+}
+
+/// A stored abbreviation never stands in for the head's commit on a subpath
+/// either: shared with another head, it reads as moved. One that names an
+/// older commit alone gets that commit's subpath compared with the head's,
+/// as a full id does: `lib` changed between the twins, `same` did not.
+#[test]
+fn a_stored_abbreviation_compares_the_subpath_of_the_commit_it_names() {
+    run_probe("stored_revision_subpath_probe");
+}
+
+#[test]
+#[ignore = "run by a_stored_abbreviation_compares_the_subpath_of_the_commit_it_names in a child process"]
+fn stored_revision_subpath_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    install(&store, &Upstream::new(&root, "mine"), "mine");
+    let skill_id = resolve_skill(&store, "mine").unwrap().id;
+    let (theirs, [looked_at, _]) = upstream_at_second_twin(&root);
+    let only_the_older = &looked_at[..TWINS_SHARE.len() + 1];
+    let watches = [
+        ("shared-lib", Some("lib"), TWINS_SHARE),
+        ("changed-lib", Some("lib"), only_the_older),
+        ("unchanged-same", Some("same"), only_the_older),
+    ];
+    write_old_watch_file(&root, &skill_id, &theirs.url, &watches);
+
+    let expected = BTreeMap::from([
+        ("changed-lib".to_string(), true),
+        ("shared-lib".to_string(), true),
+        ("unchanged-same".to_string(), false),
+    ]);
+    assert_eq!(moved_by_id(&store, &skill_id), expected);
 }

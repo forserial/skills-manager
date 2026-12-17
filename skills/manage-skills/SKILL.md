@@ -142,6 +142,8 @@ refused with `code: "SKILL_NOT_FOUND"`, `--name` or not.
 ```
 
 `--sync` and `--sync-preset` remain legacy shortcuts for the exclusive active-preset workflow.
+`--sync` needs an active preset: with none it fails before installing anything
+and asks for `--sync-preset <preset>` instead.
 
 **Ref resolution** is deterministic, no path-existence guessing:
 1. Starts with `./`, `../`, `/`, or `~/` → local path
@@ -476,6 +478,12 @@ change the skill's own source.
 - Without `--revision`, `watch add` counts the current head as seen. With
   `--subpath`, only commits that change that directory count as movement. An
   unreachable upstream is reported in its entry's `check_error`.
+- `--revision` is stored as the full lowercase commit id. A full id (40 or 64
+  hex characters, any case) needs no lookup, so it also works while the
+  upstream is unreachable. An abbreviated id is expanded against the commits
+  the upstream's branches and tags point at, and refused when it names none of
+  them or several: for an older commit pass the full id (`git rev-parse <sha>`
+  in a clone prints it).
 - `skills check` carries `watched_moved` for every skill (and `watched` when it
   watches something), so one `skills check --all` covers updates and borrowed
   sources.
@@ -779,7 +787,7 @@ Evaluate an update before applying it: `skills evaluate <skill> --incoming` judg
 "$SM" --json presets status <preset>
 ```
 
-`deploy/undeploy` are additive and match the app's Preset pills. Explicit `presets apply/deactivate` commands remain for the legacy exclusive active-preset model; do not use them for normal "turn this preset on/off" requests.
+`deploy/undeploy` are additive and match the app's Preset pills. Explicit `presets apply/deactivate` commands remain for the legacy exclusive active-preset model; do not use them for normal "turn this preset on/off" requests. `presets deactivate <preset>` removes that preset's deployments. Closing the active preset leaves no preset active (`active_preset_id` and `active_preset_name` are null in its report), however many other presets exist; it never activates or deploys another preset.
 
 The no-`--agent` defaults intentionally differ: deploy targets all installed, enabled coding agents; undeploy discovers the preset's actual target rows and removes them even when an agent is now disabled, uninstalled, or no longer registered. Use the no-agent undeploy for "turn this preset off everywhere."
 
@@ -1098,7 +1106,7 @@ Report each skill's `outcome`, including on exit `3`. Leave pins in place unless
 
 - **Install succeeded but skill doesn't appear in the agent** → install defaults to library-only. Use `skills deploy <skill> --agent <key>`.
 - **Preset membership changed but agent files did not** → membership is organization only. Follow with `presets deploy` or `skills deploy` when the user also asked to make it visible.
-- **No active preset** only affects legacy `skills sync` / `presets apply`; additive deploy commands do not require one.
+- **No active preset** only affects legacy `skills sync` without `--preset` and `skills install --sync`, which fail and name the flag that takes a preset; additive deploy commands do not require one. An active mark that names a deleted preset counts as none in `presets current`, `repo status` and every command. Deleting or deactivating the active preset leaves none active.
 - **Adopted skills can't be `update`d from git** → `npx skills add` and manual `git clone` don't leave source metadata, so adopt has to treat them as `local`. Re-point them with `skills set-source`. Do **not** reach for `adopt --git-url` here: adopt only ever creates new library entries, so on an already-adopted skill it refuses with `--git-url requires exactly one adoptable skill, found 0` (the `--dry-run` refuses the same way). Do **not** remove-then-reinstall either — that drops the skill id, and with it the tags, preset membership and every per-agent deployment.
 - **Deployed into a project but `skills status` does not show it** → expected. Project deployments are read with `projects show`.
 - **`projects ...` says "project not registered"** → run `projects add <path>` only if the user wants that folder managed.

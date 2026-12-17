@@ -23,7 +23,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::central_repo;
@@ -37,6 +37,9 @@ use super::skill_store::SkillStore;
 use crate::commands::skills as skill_cmd;
 
 const WATCH_FILE_VERSION: u32 = 1;
+
+/// The shortest abbreviation of a commit id git accepts.
+const MIN_ABBREVIATED_ID: usize = 4;
 
 /// One git location a skill borrowed from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -172,7 +175,8 @@ fn require_skill(store: &SkillStore, skill_id: &str) -> Result<(), AppError> {
 // ── add / remove / seen ───────────────────────────────────────────────────
 
 /// Add a watched upstream. Without `revision`, the remote's current head is
-/// resolved (off the lock) and recorded as seen: "watch from now on".
+/// resolved (off the lock) and recorded as seen: "watch from now on". A given
+/// revision is stored as the full lowercase commit id; see [`full_revision`].
 pub fn add(
     store: &SkillStore,
     skill_id: &str,
@@ -183,15 +187,13 @@ pub fn add(
     let (git_url, branch, subpath) =
         normalize_location(&input.git_url, input.branch, input.subpath)?;
     let revision = match clean(input.revision) {
-        Some(revision) => {
-            validate_revision(&revision)?;
-            Some(revision)
-        }
+        Some(revision) => Some(full_revision(&git_url, &revision, proxy_url)?),
         None => Some(
             git_fetcher::resolve_remote_revision(&git_url, branch.as_deref(), proxy_url).map_err(
                 |err| {
                     AppError::network(format!(
-                        "Could not resolve {git_url}: {err}. Pass --revision to add it without a lookup."
+                        "Could not resolve {}: {err}. Pass --revision to add it without a lookup.",
+                        shown_url(&git_url)
                     ))
                 },
             )?,
@@ -213,6 +215,70 @@ pub fn add(
         extra: Map::new(),
     };
     add_unresolved(skill_id, watch)
+}
+
+/// `revision` as the full lowercase commit id the checks compare with the
+/// remote's head, which git reports in full and in lowercase (sm-69q.26). A
+/// full id, in any case, needs no lookup. An abbreviation is expanded against
+/// the commits the branches and tags of `url` point at, and refused when it
+/// starts none of them or several: only a full id names an older commit.
+fn full_revision(url: &str, revision: &str, proxy_url: Option<&str>) -> Result<String, AppError> {
+    validate_revision(revision)?;
+    let revision = revision.to_ascii_lowercase();
+    if is_full_commit_id(&revision) {
+        return Ok(revision);
+    }
+    expand_revision(url, &revision, git_fetcher::list_remote_refs(url, proxy_url))
+}
+
+/// The one commit that `refs`, as `url` listed them, point at and that starts
+/// with the lowercase abbreviation `revision`; otherwise the error to show.
+/// The messages name `url` as [`shown_url`] gives it.
+fn expand_revision(
+    url: &str,
+    revision: &str,
+    refs: anyhow::Result<Vec<git_fetcher::RemoteRef>>,
+) -> Result<String, AppError> {
+    let shown = shown_url(url);
+    let refs = refs.map_err(|err| {
+        AppError::network(format!(
+            "Could not resolve {shown} to expand the commit id {revision}: {err}. \
+             Pass the full commit id to add it without a lookup."
+        ))
+    })?;
+    match commits_starting_with(&refs, revision).as_slice() {
+        [commit] => Ok(commit.clone()),
+        [] => Err(AppError::invalid_input(format!(
+            "No branch or tag of {shown} is at a commit starting with {revision}. \
+             Pass the full commit id: `git rev-parse {revision}` in a clone prints it."
+        ))),
+        several => Err(AppError::invalid_input(format!(
+            "The commit id {revision} is ambiguous in {shown}: {} commits start with it. \
+             Pass more of it, or the full commit id.",
+            several.len()
+        ))),
+    }
+}
+
+/// The distinct commits `refs` point at that start with `prefix`, sorted.
+fn commits_starting_with(refs: &[git_fetcher::RemoteRef], prefix: &str) -> Vec<String> {
+    let matching: BTreeSet<String> = advertised_commits(refs)
+        .filter(|commit| commit.starts_with(prefix))
+        .collect();
+    matching.into_iter().collect()
+}
+
+/// The commits `refs` point at, lowercase. An annotated tag is listed twice,
+/// as its tag object and as `<tag>^{}` at the commit it peels to; only the
+/// commit is taken.
+fn advertised_commits(refs: &[git_fetcher::RemoteRef]) -> impl Iterator<Item = String> + '_ {
+    let peeled_tags: HashSet<&str> = refs
+        .iter()
+        .filter_map(|remote_ref| remote_ref.name.strip_suffix("^{}"))
+        .collect();
+    refs.iter()
+        .filter(move |remote_ref| !peeled_tags.contains(remote_ref.name.as_str()))
+        .map(|remote_ref| remote_ref.oid.to_ascii_lowercase())
 }
 
 /// Store `watch` with a fresh id, refusing a duplicate location.
@@ -264,7 +330,7 @@ pub fn mark_seen(
             None => {
                 return Err(AppError::network(format!(
                     "Could not resolve {}: {err}",
-                    watch.git_url
+                    shown_url(&watch.git_url)
                 )));
             }
         },
@@ -384,13 +450,16 @@ fn resolve_movement(
         // Never known: report it, so the owner looks once and marks it seen.
         return Ok((head, true));
     };
-    if seen == head {
+    let Some(seen) = seen_commit(&watch.git_url, seen, proxy_url) else {
+        return Ok((head, true));
+    };
+    if seen.eq_ignore_ascii_case(&head) {
         return Ok((head, false));
     }
     let Some(subpath) = watch.subpath.as_deref().filter(|s| !s.is_empty()) else {
         return Ok((head, true));
     };
-    let pair = (seen.to_string(), subpath.to_string());
+    let pair = (seen, subpath.to_string());
     let installed: HashSet<(String, String)> = [pair.clone()].into_iter().collect();
     // A failed comparison reads as moved: a false "look at this" is cheaper
     // than a missed change.
@@ -398,6 +467,31 @@ fn resolve_movement(
         .map(|set| set.contains(&pair))
         .unwrap_or(false);
     Ok((head, !unchanged))
+}
+
+/// The full lowercase id of the commit the stored `seen` names, or `None`
+/// when that cannot be told and the watch reads as moved.
+///
+/// `add` stores full ids, but a watch file written before may hold an
+/// abbreviation (sm-69q.26). Of the commits it could name, only those a
+/// branch or tag of `url` points at can be looked up, so it names one only
+/// when exactly one of those starts with it. When several do, it names none:
+/// telling which one the owner saw takes their tree, and trusting the
+/// abbreviation would hide a move between twins. When none does, or the
+/// remote cannot be listed, nothing is known either. A commit no ref points
+/// at any more can still share the abbreviation with the head; `watch seen`
+/// stores the full id and settles that.
+fn seen_commit(url: &str, seen: &str, proxy_url: Option<&str>) -> Option<String> {
+    let seen = seen.to_ascii_lowercase();
+    if is_full_commit_id(&seen) {
+        return Some(seen);
+    }
+    validate_revision(&seen).ok()?;
+    let refs = git_fetcher::list_remote_refs(url, proxy_url).ok()?;
+    match commits_starting_with(&refs, &seen).as_slice() {
+        [commit] => Some(commit.clone()),
+        _ => None,
+    }
 }
 
 // ── fork ──────────────────────────────────────────────────────────────────
@@ -632,7 +726,10 @@ fn normalize_location(
     }
     // Reaches `git ls-remote` as an argument: never let it read as an option.
     if url.starts_with('-') {
-        return Err(AppError::invalid_input(format!("Invalid git URL: {url}")));
+        return Err(AppError::invalid_input(format!(
+            "Invalid git URL: {}",
+            shown_url(url)
+        )));
     }
     let subpath = clean(subpath).map(|s| s.replace('\\', "/").trim_matches('/').to_string());
     if subpath
@@ -654,16 +751,30 @@ fn normalize_location(
         return Ok((url.to_string(), branch, subpath.filter(|s| !s.is_empty())));
     }
     Err(AppError::invalid_input(format!(
-        "Not a git location: {url}. Use https, ssh, git@, owner/repo, file:// or a local repository path."
+        "Not a git location: {}. Use https, ssh, git@, owner/repo, file:// or a local repository path.",
+        shown_url(url)
     )))
+}
+
+/// `url` as a message may show it: without its user part, query or fragment,
+/// any of which can carry a token. Every message here that names a location
+/// names it so.
+fn shown_url(url: &str) -> String {
+    git_fetcher::addresses_shown(url)
 }
 
 fn is_local_repo(path: &Path) -> bool {
     path.is_absolute() && path.is_dir()
 }
 
+/// Whether `revision` is as long as a whole commit id: 40 hex digits for
+/// SHA-1, 64 for SHA-256. Anything shorter is an abbreviation.
+fn is_full_commit_id(revision: &str) -> bool {
+    matches!(revision.len(), 40 | 64)
+}
+
 fn validate_revision(revision: &str) -> Result<(), AppError> {
-    if revision.len() >= 4
+    if revision.len() >= MIN_ABBREVIATED_ID
         && revision.len() <= 64
         && revision.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -686,7 +797,7 @@ fn same_location(a: &WatchedUpstream, b: &WatchedUpstream) -> bool {
 }
 
 fn describe_location(watch: &WatchedUpstream) -> String {
-    let mut out = watch.git_url.clone();
+    let mut out = shown_url(&watch.git_url);
     if let Some(branch) = &watch.branch {
         out.push_str(&format!(" ({branch})"));
     }
@@ -719,3 +830,69 @@ pub mod batch;
 
 #[cfg(test)]
 mod tests;
+
+/// No message here shows a secret of the location it names (sm-69q.26).
+#[cfg(test)]
+mod shown_url_tests {
+    use super::*;
+
+    /// A location with a made-up secret in each part of a URL that can hold one.
+    const URL: &str = "https://oauth2:SYNTHETIC_TOKEN_PLACEHOLDER@127.0.0.1:1/org/repo.git\
+                       ?access_token=SYNTHETIC_QUERY_PLACEHOLDER#SYNTHETIC_FRAGMENT_PLACEHOLDER";
+
+    fn assert_names_only_the_repository(message: &str) {
+        assert!(message.contains("127.0.0.1:1/org/repo.git"), "{message}");
+        for secret in [
+            "oauth2",
+            "SYNTHETIC_TOKEN_PLACEHOLDER",
+            "SYNTHETIC_QUERY_PLACEHOLDER",
+            "SYNTHETIC_FRAGMENT_PLACEHOLDER",
+        ] {
+            assert!(!message.contains(secret), "{secret} shown in: {message}");
+        }
+    }
+
+    fn branch_at(name: &str, commit: &str) -> git_fetcher::RemoteRef {
+        git_fetcher::RemoteRef {
+            name: format!("refs/heads/{name}"),
+            oid: commit.to_string(),
+        }
+    }
+
+    #[test]
+    fn revision_lookup_messages_name_the_location_without_its_secrets() {
+        let twins = vec![
+            branch_at("a", "865d197787a97d2fffdaf1f51d1ff33678b75a03"),
+            branch_at("b", "865d1972801de304eaa850c8921585fdef327673"),
+        ];
+        let unreachable = Err(anyhow::anyhow!("connection refused"));
+        let refusals = [
+            ("Could not resolve", expand_revision(URL, "865d197", unreachable)),
+            ("No branch or tag", expand_revision(URL, "abcdef1", Ok(twins.clone()))),
+            ("is ambiguous", expand_revision(URL, "865d197", Ok(twins))),
+        ];
+
+        for (expected, refusal) in refusals {
+            let message = refusal.unwrap_err().to_string();
+            assert!(message.contains(expected), "{message}");
+            assert_names_only_the_repository(&message);
+        }
+    }
+
+    #[test]
+    fn location_messages_name_the_location_without_its_secrets() {
+        let option_like = normalize_location(&format!("-{URL}"), None, None).unwrap_err();
+        let unsupported_scheme = URL.replacen("https", "ftp", 1);
+        let unsupported = normalize_location(&unsupported_scheme, None, None).unwrap_err();
+        let stored = serde_json::json!({ "id": "w", "git_url": URL, "added_at": 1 });
+        let watch: WatchedUpstream = serde_json::from_value(stored).unwrap();
+
+        for message in [
+            option_like.to_string(),
+            unsupported.to_string(),
+            describe_location(&watch),
+        ] {
+            assert_names_only_the_repository(&message);
+        }
+    }
+}

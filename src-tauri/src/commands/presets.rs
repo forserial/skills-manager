@@ -106,14 +106,26 @@ pub async fn create_preset(
 ) -> Result<PresetDto, AppError> {
     let store = store.inner().clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        create_preset_internal(&store, &name, description.as_deref(), icon.as_deref())
-            .map(|scenario| preset_dto(&store, scenario))
+        create_preset_blocking(&store, &name, description.as_deref(), icon.as_deref())
     })
     .await?;
     if result.is_ok() {
         refresh_tray_menu_best_effort(&app);
     }
     result
+}
+
+/// All the `create_preset` command does besides refreshing the tray. Tests
+/// call this rather than [`create_preset_internal`], so a command that starts
+/// activating a preset or changing deployments again fails them (sm-1me).
+fn create_preset_blocking(
+    store: &SkillStore,
+    name: &str,
+    description: Option<&str>,
+    icon: Option<&str>,
+) -> Result<PresetDto, AppError> {
+    create_preset_internal(store, name, description, icon)
+        .map(|scenario| preset_dto(store, scenario))
 }
 
 pub fn create_preset_internal(
@@ -202,25 +214,26 @@ pub async fn delete_preset(
 ) -> Result<(), AppError> {
     let store = store.inner().clone();
     let result =
-        tauri::async_runtime::spawn_blocking(move || delete_preset_internal(&store, &id)).await?;
+        tauri::async_runtime::spawn_blocking(move || delete_preset_blocking(&store, &id)).await?;
     if result.is_ok() {
         refresh_tray_menu_best_effort(&app);
     }
     result
 }
 
+/// All the `delete_preset` command does besides refreshing the tray; tested
+/// for the same reason as [`create_preset_blocking`].
+fn delete_preset_blocking(store: &SkillStore, id: &str) -> Result<(), AppError> {
+    delete_preset_internal(store, id)
+}
+
 pub fn delete_preset_internal(store: &SkillStore, id: &str) -> Result<(), AppError> {
     scenario_service::ensure_scenario_exists(store, id)?;
-    let was_active = store
-        .get_active_scenario_id()
-        .map_err(AppError::db)?
-        .as_deref()
-        == Some(id);
-
+    // The active mark's foreign key clears it along with the preset's row, and
+    // only while it still names this preset. Deciding that from a read made
+    // before the lock cleared the mark of a preset another client applied
+    // meanwhile (sm-n9q).
     sync_metadata::with_repo_lock("delete preset", || {
-        if was_active {
-            store.clear_active_scenario()?;
-        }
         store.delete_scenario(id)?;
         sync_metadata::write_preset_edit_unlocked(store, PresetEdit::Deleted(id))
     })
@@ -464,17 +477,21 @@ pub async fn apply_preset_to_coding_agents(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::repo_lock::RepoLock;
+    use crate::core::scenario_service::sync_scenario_skills;
+    #[cfg(unix)]
     use crate::core::scenario_service::{
-        collect_scenario_sync_targets, sync_desired_targets, sync_scenario_skills,
-        unsync_obsolete_scenario_targets,
+        collect_scenario_sync_targets, sync_desired_targets, unsync_obsolete_scenario_targets,
     };
     use crate::core::skill_store::SkillRecord;
+    use crate::core::sync_engine::{self, EntryKind};
     use crate::core::tool_adapters::{self, CustomToolDef};
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::MutexGuard;
+    use std::time::{Duration, SystemTime};
     use tempfile::tempdir;
     use tempfile::TempDir;
 
@@ -583,7 +600,7 @@ mod tests {
         repo.store.set_active_scenario("current").unwrap();
 
         let created =
-            create_preset_internal(&repo.store, "  Web Dev  ", Some(" Frontend work "), None)
+            create_preset_blocking(&repo.store, "  Web Dev  ", Some(" Frontend work "), None)
                 .unwrap();
         assert_eq!(created.name, "Web Dev");
         assert_eq!(created.description.as_deref(), Some("Frontend work"));
@@ -593,20 +610,21 @@ mod tests {
         );
         assert!(repo.store.get_all_targets().unwrap().is_empty());
 
-        delete_preset_internal(&repo.store, &created.id).unwrap();
+        delete_preset_blocking(&repo.store, &created.id).unwrap();
         assert_eq!(
             repo.store.get_active_scenario_id().unwrap().as_deref(),
             Some("current")
         );
 
-        delete_preset_internal(&repo.store, "current").unwrap();
+        delete_preset_blocking(&repo.store, "current").unwrap();
         assert_eq!(repo.store.get_active_scenario_id().unwrap(), None);
         assert!(repo.store.get_all_targets().unwrap().is_empty());
     }
 
     /// The desktop app's create/delete used to undeploy the active preset's
     /// skills. Both now share the CLI's organization-only functions, so a
-    /// skill already deployed from the active preset must stay deployed.
+    /// skill already deployed from the active preset must stay deployed. The
+    /// tests after [`deployment_for_crud`] check the same on every platform.
     #[cfg(unix)]
     #[test]
     fn organization_crud_keeps_existing_deployments() {
@@ -631,11 +649,11 @@ mod tests {
         let target = target_base.join("deployed");
         assert_eq!(fs::read_link(&target).unwrap(), skill_dir);
 
-        create_preset_internal(&repo.store, "Web Dev", None, None).unwrap();
+        create_preset_blocking(&repo.store, "Web Dev", None, None).unwrap();
         assert_eq!(fs::read_link(&target).unwrap(), skill_dir);
         assert_eq!(repo.store.get_all_targets().unwrap().len(), 1);
 
-        delete_preset_internal(&repo.store, "current").unwrap();
+        delete_preset_blocking(&repo.store, "current").unwrap();
         assert_eq!(fs::read_link(&target).unwrap(), skill_dir);
         assert_eq!(repo.store.get_all_targets().unwrap().len(), 1);
     }
@@ -679,52 +697,207 @@ mod tests {
     #[derive(Debug, PartialEq)]
     struct DeploymentSnapshot {
         records: serde_json::Value,
-        /// Name, link destination (`None` for a copy) and `SKILL.md` content of
-        /// each entry in the agent's skills folder.
-        folders: Vec<(String, Option<PathBuf>, String)>,
+        entries: Vec<DeployedEntry>,
     }
 
-    impl DeployedPreset {
-        fn snapshot(&self) -> DeploymentSnapshot {
-            let mut folders: Vec<_> = fs::read_dir(&self.agent_dir)
-                .unwrap()
-                .map(|entry| {
-                    let entry = entry.unwrap();
-                    let path = entry.path();
-                    (
-                        entry.file_name().to_string_lossy().into_owned(),
-                        fs::read_link(&path).ok(),
-                        fs::read_to_string(path.join("SKILL.md")).unwrap(),
-                    )
-                })
-                .collect();
-            folders.sort();
+    /// One entry of the agent's skills folder.
+    #[derive(Debug, PartialEq)]
+    struct DeployedEntry {
+        name: String,
+        /// `None` for a copy.
+        link: Option<PathBuf>,
+        skill_md: String,
+        /// The file only the agent's copy holds. Through a link the library's
+        /// folder shows, which has none.
+        agent_notes: Option<String>,
+        identity: EntryIdentity,
+    }
 
-            DeploymentSnapshot {
-                records: serde_json::to_value(self.repo.store.get_all_targets().unwrap()).unwrap(),
-                folders,
+    /// What an entry removed and written again would not keep, even with the
+    /// same content: its times and, on unix, its inode.
+    #[derive(Debug, PartialEq)]
+    struct EntryIdentity {
+        modified: SystemTime,
+        created: Option<SystemTime>,
+        #[cfg(unix)]
+        inode: u64,
+    }
+
+    impl EntryIdentity {
+        fn of(path: &Path) -> Self {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            Self {
+                modified: metadata.modified().unwrap(),
+                created: metadata.created().ok(),
+                #[cfg(unix)]
+                inode: metadata.ino(),
             }
         }
     }
 
-    /// Counterpart of the unix-only test above for every platform and for copy
-    /// deployments. Deleting the active preset also used to deploy the first
-    /// remaining one, so that preset has a skill here that must stay undeployed.
+    impl DeployedPreset {
+        fn snapshot(&self) -> DeploymentSnapshot {
+            let mut entries: Vec<DeployedEntry> = fs::read_dir(&self.agent_dir)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    DeployedEntry {
+                        name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                        link: fs::read_link(&path).ok(),
+                        skill_md: fs::read_to_string(path.join("SKILL.md")).unwrap(),
+                        agent_notes: fs::read_to_string(path.join(AGENT_NOTES_FILE)).ok(),
+                        identity: EntryIdentity::of(&path),
+                    }
+                })
+                .collect();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+            DeploymentSnapshot {
+                records: serde_json::to_value(self.repo.store.get_all_targets().unwrap()).unwrap(),
+                entries,
+            }
+        }
+    }
+
+    const AGENT_NOTES_FILE: &str = "agent-notes.md";
+    const AGENT_NOTES: &str = "kept by the agent, not the library\n";
+
+    /// [`deployed_active_preset`], checked to have made the kind of deployment
+    /// this platform makes for `sync_mode`, with a file in the agent's copy
+    /// that the library's copy does not have. On Windows a link is a junction:
+    /// the symlink privilege is withheld, so every machine takes that fallback.
+    fn deployment_for_crud(sync_mode: &str) -> DeployedPreset {
+        #[cfg(windows)]
+        let _junctions_only = sync_engine::withhold_symlink_privilege();
+        let deployed = deployed_active_preset(sync_mode);
+        let target = deployed.agent_dir.join("deployed");
+
+        let expected_kind = match sync_mode {
+            "copy" => EntryKind::Other,
+            _ if cfg!(windows) => EntryKind::Junction,
+            _ => EntryKind::Symlink,
+        };
+        assert_eq!(
+            sync_engine::entry_kind(&target).unwrap(),
+            expected_kind,
+            "{sync_mode}"
+        );
+        let records = deployed.repo.store.get_all_targets().unwrap();
+        let recorded_modes: Vec<String> = records.into_iter().map(|record| record.mode).collect();
+        // A junction is recorded as a symlink.
+        assert_eq!(recorded_modes, [sync_mode]);
+
+        if expected_kind == EntryKind::Other {
+            fs::write(target.join(AGENT_NOTES_FILE), AGENT_NOTES).unwrap();
+        }
+        // File times are only as fine as the clock's tick, about 16 ms on
+        // Windows: past it, an entry written again carries a time of its own.
+        std::thread::sleep(Duration::from_millis(50));
+        deployed
+    }
+
+    /// Creating a preset in the app used to undeploy the active preset's
+    /// skills and make the new preset active (before v1.48.1). The test calls
+    /// the command's own body, so a command that does that again fails it
+    /// (sm-1me).
     #[test]
-    fn creating_and_deleting_presets_leaves_deployments_as_they_were() {
+    fn the_create_command_switches_no_preset_and_changes_no_deployment() {
         for sync_mode in ["symlink", "copy"] {
-            let deployed = deployed_active_preset(sync_mode);
+            let deployed = deployment_for_crud(sync_mode);
             let store = &deployed.repo.store;
             let before = deployed.snapshot();
-            assert_eq!(before.folders.len(), 1, "{sync_mode}: {before:?}");
-            assert_eq!(before.folders[0].0, "deployed", "{sync_mode}");
+            let has_agent_notes = before.entries[0].agent_notes.is_some();
+            assert_eq!(has_agent_notes, sync_mode == "copy", "{before:?}");
 
-            create_preset_internal(store, "Web Dev", None, None).unwrap();
-            assert_eq!(deployed.snapshot(), before, "{sync_mode}: after create");
+            create_preset_blocking(store, "Web Dev", None, None).unwrap();
 
-            delete_preset_internal(store, "active").unwrap();
-            assert_eq!(deployed.snapshot(), before, "{sync_mode}: after delete");
+            assert_eq!(
+                store.get_active_scenario_id().unwrap().as_deref(),
+                Some("active"),
+                "{sync_mode}"
+            );
+            assert_eq!(deployed.snapshot(), before, "{sync_mode}");
         }
+    }
+
+    /// Deleting the active preset in the app used to undeploy its skills, then
+    /// activate and deploy the first remaining preset, whose skill is not
+    /// deployed here (before v1.48.1). Tested like the create command
+    /// (sm-1me).
+    #[test]
+    fn the_delete_command_switches_no_preset_and_changes_no_deployment() {
+        for sync_mode in ["symlink", "copy"] {
+            let deployed = deployment_for_crud(sync_mode);
+            let store = &deployed.repo.store;
+            let before = deployed.snapshot();
+            let has_agent_notes = before.entries[0].agent_notes.is_some();
+            assert_eq!(has_agent_notes, sync_mode == "copy", "{before:?}");
+            let spare = create_preset_internal(store, "Spare", None, None).unwrap();
+
+            delete_preset_blocking(store, &spare.id).unwrap();
+            assert_eq!(
+                store.get_active_scenario_id().unwrap().as_deref(),
+                Some("active"),
+                "{sync_mode}: after deleting another preset"
+            );
+            assert_eq!(
+                deployed.snapshot(),
+                before,
+                "{sync_mode}: after deleting another preset"
+            );
+
+            delete_preset_blocking(store, "active").unwrap();
+            assert_eq!(store.get_active_scenario_id().unwrap(), None, "{sync_mode}");
+            assert_eq!(
+                deployed.snapshot(),
+                before,
+                "{sync_mode}: after deleting the active one"
+            );
+        }
+    }
+
+    /// Deleting the active preset with no other client about still leaves no
+    /// preset active, now through the mark's foreign key, and no deployment
+    /// changes (sm-n9q).
+    #[test]
+    fn deleting_the_active_preset_leaves_none_active_and_deployments_alone() {
+        let deployed = deployed_active_preset("copy");
+        let store = &deployed.repo.store;
+        let before = deployed.snapshot();
+
+        delete_preset_internal(store, "active").unwrap();
+
+        assert_eq!(store.get_active_scenario_id().unwrap(), None);
+        assert_eq!(deployed.snapshot(), before);
+    }
+
+    /// A delete used to read whether its preset was active before it waited
+    /// for the repository lock, and then clear the mark whatever it named. A
+    /// preset another client applied in that wait lost its mark (sm-n9q).
+    #[test]
+    fn deleting_a_preset_keeps_the_one_another_client_applied_meanwhile() {
+        let deployed = deployed_active_preset("copy");
+        let store = &deployed.repo.store;
+        let other_client = RepoLock::acquire_foreground("apply another preset").unwrap();
+
+        std::thread::scope(|scope| {
+            let delete = scope.spawn(|| delete_preset_internal(store, "active"));
+            // Ample time for the delete to read the library and reach the lock.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!delete.is_finished(), "the delete did not wait for the lock");
+
+            scenario_service::apply_scenario_to_default(store, "remaining").unwrap();
+            let applied = deployed.snapshot();
+            drop(other_client);
+            delete.join().unwrap().unwrap();
+
+            assert_eq!(
+                store.get_active_scenario_id().unwrap().as_deref(),
+                Some("remaining")
+            );
+            assert_eq!(deployed.snapshot(), applied);
+        });
+        assert!(store.get_all_scenarios().unwrap().iter().all(|preset| preset.id != "active"));
     }
 
     /// Every CLI command first runs `ensure_cli_scenario_state`, so this is the
