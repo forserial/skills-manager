@@ -225,8 +225,7 @@ pub fn add(
 fn full_revision(url: &str, revision: &str, proxy_url: Option<&str>) -> Result<String, AppError> {
     validate_revision(revision)?;
     let revision = revision.to_ascii_lowercase();
-    let is_full_sha1_or_sha256 = matches!(revision.len(), 40 | 64);
-    if is_full_sha1_or_sha256 {
+    if is_full_commit_id(&revision) {
         return Ok(revision);
     }
     expand_revision(url, &revision, git_fetcher::list_remote_refs(url, proxy_url))
@@ -451,13 +450,16 @@ fn resolve_movement(
         // Never known: report it, so the owner looks once and marks it seen.
         return Ok((head, true));
     };
-    if names_commit(seen, &head) {
+    let Some(seen) = seen_commit(&watch.git_url, seen, proxy_url) else {
+        return Ok((head, true));
+    };
+    if seen.eq_ignore_ascii_case(&head) {
         return Ok((head, false));
     }
     let Some(subpath) = watch.subpath.as_deref().filter(|s| !s.is_empty()) else {
         return Ok((head, true));
     };
-    let pair = (seen.to_ascii_lowercase(), subpath.to_string());
+    let pair = (seen, subpath.to_string());
     let installed: HashSet<(String, String)> = [pair.clone()].into_iter().collect();
     // A failed comparison reads as moved: a false "look at this" is cheaper
     // than a missed change.
@@ -465,6 +467,31 @@ fn resolve_movement(
         .map(|set| set.contains(&pair))
         .unwrap_or(false);
     Ok((head, !unchanged))
+}
+
+/// The full lowercase id of the commit the stored `seen` names, or `None`
+/// when that cannot be told and the watch reads as moved.
+///
+/// `add` stores full ids, but a watch file written before may hold an
+/// abbreviation (sm-69q.26). Of the commits it could name, only those a
+/// branch or tag of `url` points at can be looked up, so it names one only
+/// when exactly one of those starts with it. When several do, it names none:
+/// telling which one the owner saw takes their tree, and trusting the
+/// abbreviation would hide a move between twins. When none does, or the
+/// remote cannot be listed, nothing is known either. A commit no ref points
+/// at any more can still share the abbreviation with the head; `watch seen`
+/// stores the full id and settles that.
+fn seen_commit(url: &str, seen: &str, proxy_url: Option<&str>) -> Option<String> {
+    let seen = seen.to_ascii_lowercase();
+    if is_full_commit_id(&seen) {
+        return Some(seen);
+    }
+    validate_revision(&seen).ok()?;
+    let refs = git_fetcher::list_remote_refs(url, proxy_url).ok()?;
+    match commits_starting_with(&refs, &seen).as_slice() {
+        [commit] => Some(commit.clone()),
+        _ => None,
+    }
 }
 
 // ── fork ──────────────────────────────────────────────────────────────────
@@ -740,14 +767,10 @@ fn is_local_repo(path: &Path) -> bool {
     path.is_absolute() && path.is_dir()
 }
 
-/// Whether `seen` names the commit `head`: the same id in any case, or an
-/// abbreviation of it. A watch added before `add` expanded its revision may
-/// hold either (sm-69q.26).
-fn names_commit(seen: &str, head: &str) -> bool {
-    seen.len() >= MIN_ABBREVIATED_ID
-        && head
-            .get(..seen.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(seen))
+/// Whether `revision` is as long as a whole commit id: 40 hex digits for
+/// SHA-1, 64 for SHA-256. Anything shorter is an abbreviation.
+fn is_full_commit_id(revision: &str) -> bool {
+    matches!(revision.len(), 40 | 64)
 }
 
 fn validate_revision(revision: &str) -> Result<(), AppError> {
