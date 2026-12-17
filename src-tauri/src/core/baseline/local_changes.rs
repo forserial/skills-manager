@@ -21,14 +21,14 @@ use anyhow::{bail, Context, Result};
 use git2::{ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use super::{
     base_store_has_tree, base_store_path, fetch_revision, ignore_files_of, ignore_manifest_of,
-    is_git_source, load, load_record, manifest_of, with_staged, Baseline, BaselineFile,
-    BaselineRecord, FetchError, IgnoreFile,
+    is_git_source, load_record, manifest_of, with_staged, Baseline, BaselineFile, BaselineRecord,
+    FetchError, IgnoreFile,
 };
 use crate::commands::skills::{build_source_diff_entries, SkillSourceDiffEntryDto};
 use crate::core::content_hash;
@@ -419,9 +419,28 @@ fn local_diff_inner(
             ))
         }
     }
-    let baseline = load(&skill.id)?.context("the baseline vanished while diffing")?;
+    let record = load_record(&skill.id)?.context("the baseline vanished while diffing")?;
+    let baseline = &record.baseline;
     let wanted: HashSet<String> = changes.files.iter().map(|f| f.path.clone()).collect();
     let library = PathBuf::from(&skill.central_path);
+    let ignore_files = ignore_file_entries(&record, &library)?;
+    let ignore_paths: HashSet<&str> = ignore_files
+        .iter()
+        .map(|entry| entry.relative_path.as_str())
+        .collect();
+    // Their base is in the baseline file: no base content is needed.
+    if changes
+        .files
+        .iter()
+        .all(|file| ignore_paths.contains(file.path.as_str()))
+    {
+        return Ok(LocalDiff {
+            changes,
+            base_source: None,
+            entries: Some(ignore_files),
+            message: None,
+        });
+    }
     let diff = |base: &Path| Ok(diff_entries(base, &library, &wanted));
 
     if let Some(tree_id) = baseline.tree_id.as_deref().filter(|t| base_store_has_tree(t)) {
@@ -430,18 +449,18 @@ fn local_diff_inner(
                 return Ok(LocalDiff {
                     changes,
                     base_source: Some(BaseSource::BaseStore),
-                    entries: Some(entries),
+                    entries: Some(with_ignore_file_entries(entries, ignore_files)),
                     message: None,
                 })
             }
             Err(err) => log::warn!("base store export for {} failed: {err:#}", skill.id),
         }
     }
-    match with_fetched_base(skill, &baseline, proxy_url, validate_url, diff) {
+    match with_fetched_base(skill, baseline, proxy_url, validate_url, diff) {
         Ok(entries) => Ok(LocalDiff {
             changes,
             base_source: Some(BaseSource::Fetch),
-            entries: Some(entries),
+            entries: Some(with_ignore_file_entries(entries, ignore_files)),
             message: None,
         }),
         Err(err) => Ok(LocalDiff {
@@ -477,6 +496,70 @@ fn diff_entries(
             entry
         })
         .collect()
+}
+
+/// Diff entries for the `.gitignore` files of the library copy at `library`
+/// that differ from those `record` holds, with the recorded text as
+/// `original` (sm-21g, Codex #24). The content diff leaves them out, as the
+/// content hash does, and the base store holds content files only. A
+/// baseline that did not record them reports none, as [`local_changes`]
+/// does.
+fn ignore_file_entries(
+    record: &BaselineRecord,
+    library: &Path,
+) -> Result<Vec<SkillSourceDiffEntryDto>> {
+    let Some(recorded) = &record.gitignores else {
+        return Ok(Vec::new());
+    };
+    let current = ignore_files_of(library)?;
+    let by_path = |files: &[IgnoreFile]| -> BTreeMap<String, IgnoreFile> {
+        files
+            .iter()
+            .map(|file| (file.path.clone(), file.clone()))
+            .collect()
+    };
+    let (recorded, current) = (by_path(recorded), by_path(&current));
+    let paths: BTreeSet<&String> = recorded.keys().chain(current.keys()).collect();
+
+    let mut entries = Vec::new();
+    for path in paths {
+        let (before, after) = (recorded.get(path), current.get(path));
+        let status = match (before, after) {
+            (Some(base), Some(now)) if base.sha256 == now.sha256 => continue,
+            (Some(_), Some(_)) => "modified",
+            (None, _) => "added",
+            (_, None) => "removed",
+        };
+        let is_text = [before, after]
+            .into_iter()
+            .flatten()
+            .all(|file| file.text.is_some());
+        let text = |file: Option<&IgnoreFile>| {
+            file.filter(|_| is_text)
+                .and_then(|file| file.text.as_deref())
+                .map(|text| text.replace("\r\n", "\n"))
+        };
+        entries.push(SkillSourceDiffEntryDto {
+            relative_path: path.clone(),
+            status: status.to_string(),
+            content_kind: if is_text { "text" } else { "binary" }.to_string(),
+            original_text: text(before),
+            updated_text: text(after),
+            executable_before: false,
+            executable_after: false,
+        });
+    }
+    Ok(entries)
+}
+
+/// `entries` with the `.gitignore` entries added, sorted by path.
+fn with_ignore_file_entries(
+    mut entries: Vec<SkillSourceDiffEntryDto>,
+    ignore_files: Vec<SkillSourceDiffEntryDto>,
+) -> Vec<SkillSourceDiffEntryDto> {
+    entries.extend(ignore_files);
+    entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    entries
 }
 
 /// Write a base-store tree into a fresh temp directory, hand it to `f`, and
