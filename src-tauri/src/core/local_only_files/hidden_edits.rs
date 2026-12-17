@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 use git2::{ObjectType, Oid};
@@ -56,10 +56,17 @@ pub(super) fn assumed_unchanged(skills_dir: &Path) -> Result<Vec<String>> {
 /// file that is not on disk is safe: nothing of it would be lost. That
 /// includes a sparse entry left out of the checkout on purpose.
 pub(super) fn find(skills_dir: &Path, tracked: &[TrackedFile]) -> Result<Edits> {
+    find_under(skills_dir, skills_dir, tracked)
+}
+
+/// [`find`] for files laid out under `root` by their paths in the library at
+/// `skills_dir`, such as a skill folder set aside (sm-wm7). Git reads them
+/// with the library's settings.
+pub(super) fn find_under(root: &Path, skills_dir: &Path, tracked: &[TrackedFile]) -> Result<Edits> {
     let mut edits = Edits::default();
     let mut unsure = Vec::new();
     for file in tracked {
-        let on_disk = skills_dir.join(&file.path);
+        let on_disk = root.join(&file.path);
         let found = match std::fs::symlink_metadata(&on_disk) {
             Ok(found) => found,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
@@ -81,7 +88,7 @@ pub(super) fn find(skills_dir: &Path, tracked: &[TrackedFile]) -> Result<Edits> 
 
     // Git may store a file other than its bytes on disk: line endings and
     // filters. It is held when Git would store it as the snapshot's blob.
-    for (file, blob) in unsure.iter().zip(clean_blobs(skills_dir, &unsure)) {
+    for (file, blob) in unsure.iter().zip(clean_blobs(root, skills_dir, &unsure)) {
         if blob != Some(file.blob) {
             edits.changed.insert(file.path.clone());
         }
@@ -98,14 +105,14 @@ fn link_blob(link: &Path) -> Result<Oid> {
 /// The blob `git add` would make of each file, through the line-ending
 /// conversion and the filters its attributes name. `None` for a file Git
 /// cannot read or convert: it counts as changed.
-fn clean_blobs(skills_dir: &Path, files: &[&TrackedFile]) -> Vec<Option<Oid>> {
+fn clean_blobs(root: &Path, skills_dir: &Path, files: &[&TrackedFile]) -> Vec<Option<Oid>> {
     if files.is_empty() {
         return Vec::new();
     }
     // A path with a line break cannot be passed one per line.
     let listable = files.iter().all(|file| !file.path.contains(['\n', '\r']));
     if listable {
-        if let Ok(blobs) = hash_listed(skills_dir, files) {
+        if let Ok(blobs) = hash_listed(root, skills_dir, files) {
             return blobs;
         }
     }
@@ -113,18 +120,29 @@ fn clean_blobs(skills_dir: &Path, files: &[&TrackedFile]) -> Vec<Option<Oid>> {
     files
         .iter()
         .map(|file| {
-            git_records(skills_dir, &["hash-object", "--", &file.path])
-                .ok()
-                .and_then(|out| out.first().and_then(|line| Oid::from_str(line.trim()).ok()))
+            let output = hash_object(root, skills_dir).args(["--", &file.path]).output().ok()?;
+            output.status.success().then_some(())?;
+            Oid::from_str(String::from_utf8_lossy(&output.stdout).trim()).ok()
         })
         .collect()
 }
 
-fn hash_listed(skills_dir: &Path, files: &[&TrackedFile]) -> Result<Vec<Option<Oid>>> {
-    let mut child = git_command()
-        .arg("-C")
-        .arg(skills_dir)
-        .args(["hash-object", "--stdin-paths"])
+/// `git hash-object` for paths under `root`. Elsewhere than the library, Git
+/// takes `root` for the library's work tree, so that a file's path picks the
+/// same filters and attributes there.
+fn hash_object(root: &Path, skills_dir: &Path) -> Command {
+    let mut command = git_command();
+    command.arg("-C").arg(root);
+    if root != skills_dir {
+        command.arg("--git-dir").arg(skills_dir.join(".git")).arg("--work-tree").arg(root);
+    }
+    command.arg("hash-object");
+    command
+}
+
+fn hash_listed(root: &Path, skills_dir: &Path, files: &[&TrackedFile]) -> Result<Vec<Option<Oid>>> {
+    let mut child = hash_object(root, skills_dir)
+        .arg("--stdin-paths")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

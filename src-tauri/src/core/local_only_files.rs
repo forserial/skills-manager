@@ -19,9 +19,13 @@
 //! A restore also brings back the snapshot's ignore files. A file that only a
 //! rule added since keeps out of the backup would then be committed and
 //! pushed, so the restore stops for it too (sm-clv).
+//!
+//! "Use remote" moves the local skill folder aside rather than deleting it,
+//! so that a file saved after its check is not lost either (sm-wm7).
 
 mod hidden_edits;
 mod ignore_rules;
+mod use_remote_recovery;
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
@@ -35,6 +39,9 @@ use super::git_backup::{self, STANDARD_IGNORES};
 use super::git_command::git_command;
 use hidden_edits::TrackedFile;
 use ignore_rules::IgnoreRules;
+#[cfg(test)]
+pub(crate) use use_remote_recovery::{hooks as use_remote_hooks, recover_unlocked as recover_use_remote_unlocked};
+pub(crate) use use_remote_recovery::{UseRemoteRecovery, recover_at_startup as recover_use_remote_at_startup};
 
 /// Part of both messages. `src/lib/gitErrors.ts` looks for these words, to show
 /// such a message as it is.

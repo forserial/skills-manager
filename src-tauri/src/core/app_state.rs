@@ -198,6 +198,7 @@ fn initialize_store_inner(
         .context("Failed to initialize the default preset")?;
 
     super::swap_leftovers::recover_at_startup(&store); // sm-69q.23: before the reindex looks for folders
+    super::local_only_files::recover_use_remote_at_startup(); // sm-wm7: likewise
     if sync_metadata::metadata_exists() {
         // Until a reindex reads the metadata, no write replaces or deletes a
         // record (sm-2eo.7).

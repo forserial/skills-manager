@@ -16,6 +16,7 @@ use std::process::Stdio;
 use anyhow::{Context, Result, bail};
 use tempfile::TempDir;
 
+use crate::core::git_backup::STANDARD_IGNORES;
 use crate::core::git_command::git_command;
 
 pub(super) struct IgnoreRules {
@@ -29,6 +30,30 @@ impl IgnoreRules {
     /// library does and takes the library's `.git/info/exclude` and the
     /// user's `core.excludesFile`.
     pub(super) fn new(skills_dir: &Path) -> Result<Self> {
+        let mut rules = Self::without_rules(skills_dir)?;
+        if let Ok(exclude) = std::fs::read(skills_dir.join(".git/info/exclude")) {
+            rules.write(".git/info/exclude", &exclude)?;
+        }
+        if let Some(file) = library_setting(skills_dir, "core.excludesFile", true)? {
+            rules.settings.push(format!("core.excludesFile={file}"));
+        }
+        Ok(rules)
+    }
+
+    /// A repository with the app's standard ignore lines at its root and no
+    /// other rule, the user's own neither: what makes a file disposable
+    /// (sm-wm7).
+    pub(super) fn standard(skills_dir: &Path) -> Result<Self> {
+        let mut rules = Self::without_rules(skills_dir)?;
+        rules.write(".git/info/exclude", b"")?;
+        let no_rules = rules.dir.path().join(".git/no-rules");
+        rules.write(".git/no-rules", b"")?;
+        rules.settings.push(format!("core.excludesFile={}", no_rules.display()));
+        rules.write(".gitignore", format!("{}\n", STANDARD_IGNORES.join("\n")).as_bytes())?;
+        Ok(rules)
+    }
+
+    fn without_rules(skills_dir: &Path) -> Result<Self> {
         let dir = tempfile::tempdir().context("failed to create a folder for ignore rules")?;
         let initialized = git_command()
             .args(["init", "-q"])
@@ -43,12 +68,6 @@ impl IgnoreRules {
         for name in ["core.ignorecase", "core.precomposeunicode"] {
             settings.push(format!("{name}={}", library_setting(skills_dir, name, false)?
                 .unwrap_or_else(|| "false".to_string())));
-        }
-        if let Ok(rules) = std::fs::read(skills_dir.join(".git/info/exclude")) {
-            std::fs::write(dir.path().join(".git/info/exclude"), rules)?;
-        }
-        if let Some(file) = library_setting(skills_dir, "core.excludesFile", true)? {
-            settings.push(format!("core.excludesFile={file}"));
         }
         Ok(Self { dir, settings })
     }
