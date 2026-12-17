@@ -106,21 +106,27 @@ Internally, presets are still stored as scenarios for backward-compatible Git Ba
 # Local folder (the skill itself, or a folder holding exactly one skill)
 "$SM" skills install ./my-skill
 
+# Local .zip or .skill archive holding exactly one skill
+"$SM" skills install ./my-skill.zip
+
 # Force a source type when the ref is ambiguous
 "$SM" skills install foo/bar --skillssh
 "$SM" skills install ./looks-like/owner-repo --local
 ```
 
-`skills install` takes exactly one skill. It looks where the app's installer
-looks: the folder a tree URL or local path points at, otherwise the
-repository root, else its `skills/` folder. When that place holds several
-skills — a repository that groups them under `skills/`, a folder of skills —
-it is refused with `code: "MULTIPLE_SKILLS_FOUND"`, and nothing is installed.
+`skills install` takes exactly one skill, from a Git repository, a local
+folder or a local `.zip`/`.skill` archive alike. It looks where the app's
+installer looks: the folder a tree URL or local path points at, otherwise the
+repository root, else its `skills/` folder; an archive from its root. When
+that place holds several skills — a repository that groups them under
+`skills/`, a folder or archive of skills — it is refused with
+`code: "MULTIPLE_SKILLS_FOUND"`, and nothing is installed.
 `details.candidates` lists each one as `{path, name}`, `path` relative to the
-repository root (or the given folder). Show the user the names, then install the
-chosen ones one at a time: on GitHub, `<repo>/tree/<branch>/<path>`; locally,
-`<folder>/<path>`. A source with no `SKILL.md` anywhere is refused with
-`code: "SKILL_NOT_FOUND"`.
+repository root (or the given folder, or the archive's root). Show the user the
+names, then install the chosen ones one at a time: on GitHub,
+`<repo>/tree/<branch>/<path>`; locally, `<folder>/<path>`; from an archive,
+the chosen folder once extracted. A source with no `SKILL.md` anywhere is
+refused with `code: "SKILL_NOT_FOUND"`, `--name` or not.
 
 ```json
 {"ok": false, "code": "MULTIPLE_SKILLS_FOUND",

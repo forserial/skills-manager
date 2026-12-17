@@ -44,9 +44,7 @@ impl PreparedSource {
         }
 
         let temp_dir = tempfile::tempdir()?;
-        let file = std::fs::File::open(source)?;
-        let mut archive = zip::ZipArchive::new(file)?;
-        safe_extract(&mut archive, temp_dir.path())?;
+        extract_archive(source, temp_dir.path())?;
 
         // Find supported skill markers for local/archive import flows.
         let mut found = Vec::new();
@@ -201,6 +199,15 @@ pub fn install_skill_dir_to_destination(
         content_hash: hash,
         created_folder,
     })
+}
+
+/// Extract the `.zip` or `.skill` archive at `source` into `dest`, as an
+/// install from it does: an entry whose path would leave `dest` is skipped.
+/// The CLI chooses the one skill in what is extracted (sm-1pg.3 A8).
+pub fn extract_archive(source: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(source)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    safe_extract(&mut archive, dest)
 }
 
 /// Extract a ZIP archive into `dest`, skipping any entry whose path would

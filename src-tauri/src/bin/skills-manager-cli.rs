@@ -2933,26 +2933,56 @@ fn collect_source_skill_dirs(
     }
 }
 
+/// Whether `path` is an archive `skills install --local` extracts: a `.zip`
+/// or `.skill` file, whatever the case of its extension.
+fn is_skill_archive(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+    path.is_file() && matches!(extension.as_deref(), Some("zip" | "skill"))
+}
+
+/// The one skill in the archive at `archive`, extracted into a staging
+/// folder that is removed when the returned guard is dropped. An archive
+/// holds exactly one skill, as a folder must, with the same refusals and
+/// candidate paths relative to its root (sm-1pg.3 A8).
+fn single_archive_skill(archive: &Path) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let staging = tempfile::tempdir().context("failed to create a folder to extract the archive in")?;
+    installer::extract_archive(archive, staging.path())
+        .with_context(|| format!("failed to extract {}", archive.display()))?;
+    let skill_dir = single_skill_dir(staging.path(), staging.path())?;
+    Ok((staging, skill_dir))
+}
+
 fn install_local_action(
     store: &SkillStore,
     reference: &str,
     name: Option<&str>,
     active_scenario: Option<&str>,
 ) -> anyhow::Result<(String, String, String, String)> {
-    let mut path = expand_path(reference)?;
+    let path = expand_path(reference)?;
     if !path.exists() {
         bail!("local path does not exist: {}", path.display());
     }
-    // Archives keep the installer's own handling; a folder must be one skill.
-    if path.is_dir() {
-        path = single_skill_dir(&path, &path)?;
-    }
+    // A folder or an archive must be one skill. The skill's record names the
+    // folder chosen, or the archive (its staging folder goes when this does).
+    let mut _staging = None;
+    let (skill_dir, source) = if is_skill_archive(&path) {
+        let (staging, skill_dir) = single_archive_skill(&path)?;
+        _staging = Some(staging);
+        (skill_dir, path)
+    } else if path.is_dir() {
+        let skill_dir = single_skill_dir(&path, &path)?;
+        (skill_dir.clone(), skill_dir)
+    } else {
+        (path.clone(), path)
+    };
 
     let _lock = RepoLock::acquire_foreground("cli install local")?;
-    let result = installer::install_from_local(&path, name)?;
+    let result = installer::install_from_local(&skill_dir, name)?;
     let metadata = cmd::InstallSourceMetadata {
         source_type: "local".to_string(),
-        source_ref: Some(path.to_string_lossy().to_string()),
+        source_ref: Some(source.to_string_lossy().to_string()),
         source_ref_resolved: None,
         source_subpath: None,
         source_branch: None,
