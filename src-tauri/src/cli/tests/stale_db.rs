@@ -351,3 +351,64 @@ fn git_pull_probe() {
     sync_metadata::write_all_from_db(&app_store()).unwrap();
     assert!(record_file("second").is_file());
 }
+
+// ── the name a skill was installed under (9d54a1c) ──
+
+/// `skills install --name` keeps its name through the CLI's backup: `git
+/// commit` records it, and `git clone` on another device and `git restore`
+/// of a deleted skill, where no row of it remains to ask, give it back, as
+/// does the app's next write.
+#[test]
+fn an_installed_name_survives_git_clone_and_restore() {
+    run_probe("installed_name_probe");
+}
+
+#[test]
+#[ignore = "run by an_installed_name_survives_git_clone_and_restore in a child process"]
+fn installed_name_probe() {
+    let Some(root) = probe_root() else { return };
+    let source = root.join("source");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("SKILL.md"), "---\nname: upstream-name\n---\nbody\n").unwrap();
+    let (a, remote) = library_with_remote(&root, "a", &["plain"]);
+    run_install(
+        &a,
+        &source.to_string_lossy(),
+        Some("my-custom-name"),
+        InstallKind::Local,
+        SyncTarget::None,
+    )
+    .unwrap();
+    let installed = a.get_all_skills().unwrap();
+    let custom = installed.iter().find(|skill| skill.name == "my-custom-name").unwrap();
+    let custom_id = custom.id.clone();
+    git(GitCommand::Commit { message: "custom name".to_string() }, &a);
+    let skills = central_repo::skills_dir();
+    let tag = git_in(&skills, &["tag", "--points-at", "HEAD"]);
+    git_in(&skills, &["push", "-q", "origin", "HEAD:main"]);
+    let recorded = |id: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(record_file(id)).unwrap()).unwrap()
+    };
+    assert_eq!(recorded(&custom_id)["name"], "my-custom-name");
+    assert!(recorded("plain").get("name").is_none());
+
+    // Device B has no row of it: the record alone names it.
+    let b = open_library(&root, "b");
+    git(GitCommand::Clone { url: remote.to_string_lossy().to_string() }, &b);
+    assert_eq!(b.get_skill_by_id(&custom_id).unwrap().unwrap().name, "my-custom-name");
+    sync_metadata::write_all_from_db(&app_store()).unwrap();
+    assert_eq!(recorded(&custom_id)["name"], "my-custom-name");
+
+    // Device A deletes it, backs that up, then restores the snapshot.
+    let _ = open_library(&root, "a");
+    fs::remove_dir_all(PathBuf::from(&custom.central_path)).unwrap();
+    a.delete_skill(&custom_id).unwrap();
+    sync_metadata::write_all_from_db(&a).unwrap();
+    git_backup::commit_all(&skills, "removed").unwrap();
+    assert!(!record_file(&custom_id).exists());
+
+    git(GitCommand::Restore { tag }, &a);
+    assert_eq!(a.get_skill_by_id(&custom_id).unwrap().unwrap().name, "my-custom-name");
+    sync_metadata::write_all_from_db(&app_store()).unwrap();
+    assert_eq!(recorded(&custom_id)["name"], "my-custom-name");
+}

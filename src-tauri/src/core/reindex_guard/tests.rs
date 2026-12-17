@@ -85,6 +85,7 @@ fn write_record_file(id: &str, path: &str) {
     let meta = SkillMetaFile {
         schema_version: 1,
         skill_id: id.to_string(),
+        name: None,
         path: path.to_string(),
         path_key: sync_metadata::path_key(path),
         enabled: true,
@@ -587,4 +588,37 @@ fn every_route_that_pulls_ends_the_hold_of_the_skill_it_changed_only() {
         assert!(!held(&b.store, "y"), "{route}: the hold of y stayed");
     }
     central_repo::set_test_base_dir_override(None);
+}
+
+/// A skill whose folder is out of reach takes the name its record keeps,
+/// with or without a row of it here; without one, the row's name, or the
+/// link's (9d54a1c).
+#[test]
+fn an_unreachable_skill_takes_the_name_its_record_keeps() {
+    let link = PathBuf::from("skills").join("linked");
+    let mut meta = SkillMetaFile {
+        schema_version: 1,
+        skill_id: "linked".to_string(),
+        name: Some("my-custom-name".to_string()),
+        path: "linked".to_string(),
+        path_key: sync_metadata::path_key("linked"),
+        enabled: true,
+        tags: Vec::new(),
+        source: SourceMeta {
+            source_type: "local".to_string(),
+            ref_: None,
+            subpath: None,
+            branch: None,
+        },
+    };
+    let previous = SkillRecord { name: "row-name".to_string(), ..record("linked", &link) };
+    let name_with = |meta: &SkillMetaFile, previous: Option<&SkillRecord>| {
+        super::unreachable_record(meta, &link, previous, 7).name
+    };
+
+    assert_eq!(name_with(&meta, None), "my-custom-name");
+    assert_eq!(name_with(&meta, Some(&previous)), "my-custom-name");
+    meta.name = None;
+    assert_eq!(name_with(&meta, None), "linked");
+    assert_eq!(name_with(&meta, Some(&previous)), "row-name");
 }

@@ -348,7 +348,8 @@ fn case_folded(skills_root: &Path, rel: &str) -> Option<PathBuf> {
 
 /// The row for a skill whose folder is a dangling link: the previous row with
 /// what the record file says, or, with no previous row, what can be known
-/// without reading the folder.
+/// without reading the folder. The name the record keeps is the skill's
+/// either way (9d54a1c).
 pub(crate) fn unreachable_record(
     meta: &SkillMetaFile,
     link: &Path,
@@ -357,6 +358,7 @@ pub(crate) fn unreachable_record(
 ) -> SkillRecord {
     let from_meta = |base: SkillRecord| {
         let record = SkillRecord {
+            name: meta.installed_name().map(str::to_string).unwrap_or(base.name),
             source_type: meta.source.source_type.clone(),
             source_subpath: meta.source.subpath.clone(),
             source_branch: meta.source.branch.clone(),

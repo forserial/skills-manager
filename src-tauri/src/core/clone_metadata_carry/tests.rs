@@ -193,6 +193,7 @@ fn skill_meta(id: &str, path: &str) -> Vec<u8> {
     sync_metadata::canonical_json_bytes(&SkillMetaFile {
         schema_version: 1,
         skill_id: id.to_string(),
+        name: None,
         path: path.to_string(),
         path_key: sync_metadata::path_key(path),
         enabled: true,

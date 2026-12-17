@@ -43,6 +43,12 @@ pub struct SourceMeta {
 pub struct SkillMetaFile {
     pub schema_version: u32,
     pub skill_id: String,
+    /// The name the skill was installed under, kept only where it is not
+    /// the one a reindex infers from the folder: its SKILL.md's name, else
+    /// the folder's. Records written before names were kept have none
+    /// (9d54a1c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub path: String,
     pub path_key: String,
     pub enabled: bool,
@@ -67,6 +73,25 @@ pub struct ScenarioSkillMetaFile {
     pub skill_id: String,
     pub sort_order: i32,
     pub tools: BTreeMap<String, bool>,
+}
+
+impl SkillMetaFile {
+    /// The name the record keeps for its skill, if any (9d54a1c).
+    pub(crate) fn installed_name(&self) -> Option<&str> {
+        self.name.as_deref().filter(|name| !name.trim().is_empty())
+    }
+}
+
+/// The name of the skill in `dir` when nothing else names it: its SKILL.md's
+/// (`parsed_name`), else its folder's.
+fn name_from_folder(dir: &Path, parsed_name: Option<String>) -> String {
+    parsed_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            dir.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "unknown-skill".to_string())
+        })
 }
 
 /// Reindex refused: the metadata lists no skills while the central repo has
@@ -749,15 +774,21 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
         awaited.ensure_kept(&meta.skill_id, &skill_dir)?;
 
         let parsed = skill_metadata::parse_skill_md(&skill_dir);
-        let inferred_name = skill_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "unknown-skill".to_string());
-        let name = parsed
-            .name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(inferred_name);
         let previous = existing_by_id.get(&meta.skill_id);
+        // The name the record keeps (9d54a1c). A record written before names
+        // were kept has none: this device's row keeps the name it was
+        // installed under, while its folder has not moved. A folder a
+        // snapshot moved is named by what it holds.
+        let name = meta
+            .installed_name()
+            .map(str::to_string)
+            .or_else(|| {
+                previous
+                    .filter(|prev| Path::new(&prev.central_path) == skill_dir)
+                    .map(|prev| prev.name.clone())
+                    .filter(|name| !name.trim().is_empty())
+            })
+            .unwrap_or_else(|| name_from_folder(&skill_dir, parsed.name));
         let central_path = skill_dir.to_string_lossy().to_string();
 
         let cached = previous
@@ -1859,6 +1890,7 @@ fn skill_meta(skill: &SkillRecord, tags: &[String]) -> Result<SkillMetaFile> {
     let meta = SkillMetaFile {
         schema_version: SCHEMA_VERSION,
         skill_id: skill.id.clone(),
+        name: name_to_record(skill),
         path_key: path_key(&path),
         path,
         enabled: skill.enabled,
@@ -1866,6 +1898,17 @@ fn skill_meta(skill: &SkillRecord, tags: &[String]) -> Result<SkillMetaFile> {
         source: source_meta(skill),
     };
     Ok(meta)
+}
+
+/// The name `skill`'s record keeps: its own, only where a reindex would not
+/// infer it from the folder. An ordinary skill's record stays the bytes it
+/// was, which a three-way backup merge would otherwise take for an edit, and
+/// a remote deletion of it for a conflict (9d54a1c, sm-vy4).
+fn name_to_record(skill: &SkillRecord) -> Option<String> {
+    let dir = Path::new(&skill.central_path);
+    let inferred = name_from_folder(dir, skill_metadata::parse_skill_md(dir).name);
+    let is_custom = skill.name != inferred && !skill.name.trim().is_empty();
+    is_custom.then(|| skill.name.clone())
 }
 
 /// The source of `skill`, as its record holds it: a local skill's folder is
@@ -2931,5 +2974,213 @@ mod tests {
         assert!(kind.is_file() && !kind.is_symlink(), "the link was left in place");
         assert_eq!(fs::read(&schema).unwrap(), bytes);
         assert_eq!(fs::read(&target).unwrap(), bytes, "the link's target was changed");
+    }
+
+    // ── The name a skill was installed under (9d54a1c) ──
+
+    fn name_of(store: &SkillStore, id: &str) -> String {
+        store.get_skill_by_id(id).unwrap().unwrap().name
+    }
+
+    fn record_json(id: &str) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(skill_record_path(id)).unwrap()).unwrap()
+    }
+
+    /// A skill whose SKILL.md says `upstream-name`, in a folder of that name,
+    /// installed as `name`.
+    fn skill_named(repo: &TestRepo, id: &str, name: &str) {
+        let dir = write_skill_dir("upstream-name");
+        let skill = SkillRecord { name: name.to_string(), ..sample_skill(id, &dir) };
+        repo.store.insert_skill(&skill).unwrap();
+    }
+
+    #[test]
+    fn installed_name_survives_reindex_update_and_restore() {
+        let repo = test_repo();
+        let source = repo._tmp.path().join("source");
+        fs::create_dir_all(&source).unwrap();
+        let original = "---\nname: upstream-name\ndescription: original\n---\n";
+        fs::write(source.join("SKILL.md"), original).unwrap();
+        let installed =
+            super::super::installer::install_from_local(&source, Some("my-custom-name")).unwrap();
+        let mut record = sample_skill("skill-1", &installed.central_path);
+        record.name = installed.name;
+        record.source_ref = Some(source.to_string_lossy().to_string());
+        repo.store.insert_skill(&record).unwrap();
+        write_all_from_db_unlocked(&repo.store).unwrap();
+
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        assert_eq!(
+            name_of(&repo.store, "skill-1"),
+            "my-custom-name",
+            "restart must preserve the installed name"
+        );
+        assert_eq!(
+            fs::read_to_string(installed.central_path.join("SKILL.md")).unwrap(),
+            original
+        );
+
+        crate::commands::git_backup::init_backup_repo(&repo.store).unwrap();
+        let snapshot = super::super::git_backup::create_snapshot_tag(&central_repo::skills_dir())
+            .unwrap();
+
+        // Updates replace content while retaining the installed name.
+        fs::write(
+            source.join("SKILL.md"),
+            "---\nname: new-upstream-name\ndescription: updated\n---\n",
+        )
+        .unwrap();
+        let result =
+            crate::commands::skills::reimport_local_skill_internal(&repo.store, "skill-1", None)
+                .unwrap();
+        assert!(result.pending_removals.is_empty());
+        assert_eq!(result.skill.name, "my-custom-name");
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        let updated = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
+        assert_eq!(updated.name, "my-custom-name");
+        assert_eq!(updated.description.as_deref(), Some("updated"));
+
+        let restored = SkillStore::new(&central_repo::base_dir().join("restored.db")).unwrap();
+        reindex_from_metadata_unlocked(&restored).unwrap();
+        assert_eq!(name_of(&restored, "skill-1"), "my-custom-name");
+
+        // The fork restores and reindexes under one lock (sm-69q.18).
+        let skills_dir = central_repo::skills_dir();
+        crate::core::reindex_guard::restore_and_reindex(&repo.store, &skills_dir, &snapshot)
+            .unwrap();
+        let after_restore = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
+        assert_eq!(after_restore.name, "my-custom-name");
+        assert_eq!(after_restore.description.as_deref(), Some("original"));
+        assert_eq!(
+            fs::read_to_string(installed.central_path.join("SKILL.md")).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn legacy_metadata_preserves_existing_name_and_infers_for_fresh_restore() {
+        let repo = test_repo();
+        skill_named(&repo, "skill-1", "my-custom-name");
+        write_all_from_db_unlocked(&repo.store).unwrap();
+        let path = metadata_dir().join("skills/skill-1.json");
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("name");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        reindex_from_metadata_unlocked(&repo.store).unwrap();
+        assert_eq!(name_of(&repo.store, "skill-1"), "my-custom-name");
+        let restored = SkillStore::new(&central_repo::base_dir().join("restored.db")).unwrap();
+        reindex_from_metadata_unlocked(&restored).unwrap();
+        assert_eq!(name_of(&restored, "skill-1"), "upstream-name");
+
+        // The next metadata write upgrades legacy snapshots for future restores.
+        write_all_from_db_unlocked(&repo.store).unwrap();
+        reindex_from_metadata_unlocked(&restored).unwrap();
+        assert_eq!(name_of(&restored, "skill-1"), "my-custom-name");
+    }
+
+    /// Only a name a reindex would not infer is recorded: an ordinary
+    /// skill's record is the bytes it was before names were kept, and no
+    /// record, named or not, is rewritten by a second write (sm-vy4).
+    #[test]
+    fn only_a_custom_name_is_recorded_and_a_second_write_rewrites_nothing() {
+        let repo = test_repo();
+        let named = write_skill_dir("named");
+        repo.store.insert_skill(&sample_skill("named", &named)).unwrap();
+        let unnamed = central_repo::skills_dir().join("unnamed");
+        fs::create_dir_all(&unnamed).unwrap();
+        fs::write(unnamed.join("SKILL.md"), "no front matter\n").unwrap();
+        repo.store.insert_skill(&sample_skill("unnamed", &unnamed)).unwrap();
+        skill_named(&repo, "custom", "my-custom-name");
+        write_all_from_db(&repo.store).unwrap();
+
+        let ordinary = "{\n  \"schema_version\": 1,\n  \"skill_id\": \"named\",\n  \
+            \"path\": \"named\",\n  \"path_key\": \"named\",\n  \"enabled\": true,\n  \
+            \"tags\": [],\n  \"source\": {\n    \"type\": \"import\",\n    \"ref\": null,\n    \
+            \"subpath\": null,\n    \"branch\": null\n  }\n}\n";
+        assert_eq!(fs::read_to_string(skill_record_path("named")).unwrap(), ordinary);
+        assert!(record_json("unnamed").get("name").is_none());
+        assert_eq!(record_json("custom")["name"], "my-custom-name");
+
+        let before = backdate_metadata();
+        write_all_from_db(&repo.store).unwrap();
+        assert_eq!(rewritten_since(&before), Vec::<PathBuf>::new());
+    }
+
+    /// Each write of one field of a record (tags set, renamed or deleted, a
+    /// source changed) keeps the name it holds, and the reindex reads it.
+    #[test]
+    fn a_custom_name_survives_each_edit_of_its_record() {
+        use crate::commands::skills::{
+            delete_tag_internal, rename_tag_internal, set_skill_tags_internal,
+        };
+        let repo = test_repo();
+        skill_named(&repo, "skill-1", "my-custom-name");
+        write_all_from_db(&repo.store).unwrap();
+
+        set_skill_tags_internal(&repo.store, "skill-1", &["a".into(), "b".into()]).unwrap();
+        rename_tag_internal(&repo.store, "a", "c").unwrap();
+        delete_tag_internal(&repo.store, "b").unwrap();
+        let skill = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
+        let moved = SkillRecord { source_branch: Some("next".into()), ..skill };
+        repo.store.upsert_skill(&moved).unwrap();
+        with_repo_lock("source edit", || write_source_edit_unlocked(&repo.store, "skill-1"))
+            .unwrap();
+
+        let held = record_json("skill-1");
+        assert_eq!(held["tags"], serde_json::json!(["c"]));
+        assert_eq!(held["source"]["branch"], "next");
+        assert_eq!(held["name"], "my-custom-name");
+        reindex_from_metadata(&repo.store).unwrap();
+        assert_eq!(name_of(&repo.store, "skill-1"), "my-custom-name");
+    }
+
+    /// While the reindex is put off, the owner's edits are laid over a
+    /// record field by field, and kept for the reindex to lay again: a name
+    /// another device gave the record, not read yet, stays, and the reindex
+    /// reads it. A skill with no record gets its own whole, with its name
+    /// (sm-2eo.7 with 9d54a1c).
+    #[test]
+    fn a_custom_name_survives_the_edits_kept_while_the_reindex_is_put_off() {
+        use crate::commands::skills::set_skill_tags_internal;
+        let repo = test_repo();
+        skill_named(&repo, "skill-1", "upstream-name");
+        write_all_from_db(&repo.store).unwrap();
+        assert!(record_json("skill-1").get("name").is_none());
+        let mut theirs = record_json("skill-1");
+        theirs["name"] = serde_json::json!("their-name");
+        fs::write(skill_record_path("skill-1"), theirs.to_string()).unwrap();
+        crate::core::reindex_guard::record_reindex_deferred("their record not read yet");
+
+        set_skill_tags_internal(&repo.store, "skill-1", &["owner-tag".into()]).unwrap();
+        let skill = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
+        let moved = SkillRecord { source_branch: Some("next".into()), ..skill };
+        repo.store.upsert_skill(&moved).unwrap();
+        with_repo_lock("source edit", || {
+            write_skill_edit_unlocked(&repo.store, "skill-1", SkillEdit::Source)
+        })
+        .unwrap();
+        let other = central_repo::skills_dir().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("SKILL.md"), "---\nname: other\n---\n").unwrap();
+        let named_other = SkillRecord { name: "my-other".into(), ..sample_skill("other", &other) };
+        repo.store.insert_skill(&named_other).unwrap();
+        write_all_from_db(&repo.store).unwrap();
+
+        let held = record_json("skill-1");
+        assert_eq!(held["name"], "their-name");
+        assert_eq!(held["tags"], serde_json::json!(["owner-tag"]));
+        assert_eq!(held["source"]["branch"], "next");
+        assert_eq!(record_json("other")["name"], "my-other");
+
+        reindex_from_metadata(&repo.store).unwrap();
+        let read = repo.store.get_skill_by_id("skill-1").unwrap().unwrap();
+        assert_eq!(read.name, "their-name");
+        assert_eq!(read.source_branch.as_deref(), Some("next"));
+        assert_eq!(repo.store.get_tags_map().unwrap()["skill-1"], ["owner-tag"]);
+        assert_eq!(name_of(&repo.store, "other"), "my-other");
+        write_all_from_db(&repo.store).unwrap();
+        assert_eq!(record_json("skill-1")["name"], "their-name");
     }
 }
