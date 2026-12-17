@@ -34,6 +34,7 @@ import {
 import {
   DndContext,
   closestCenter,
+  KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
@@ -44,6 +45,7 @@ import {
   useSortable,
   arrayMove,
   rectSortingStrategy,
+  sortableKeyboardCoordinates,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useTranslation } from "react-i18next";
@@ -102,13 +104,16 @@ function SortableAgentCard({ agentKey, dragLabel, children }: SortableAgentCardP
     opacity: isDragging ? 0.5 : undefined,
   };
 
+  // The handle, not the card, carries the sortable role and keyboard sorting,
+  // so the buttons inside the card are not nested in another button (#609).
   const handle = (
     <button
       type="button"
       ref={setActivatorNodeRef}
+      {...attributes}
       {...listeners}
       onClick={(e) => e.stopPropagation()}
-      className="mt-0.5 flex shrink-0 cursor-grab items-center justify-center rounded-md text-faint outline-none transition-colors hover:text-muted active:cursor-grabbing"
+      className="mt-0.5 flex shrink-0 cursor-grab items-center justify-center rounded-md text-faint outline-none transition-colors hover:text-muted focus-visible:ring-2 focus-visible:ring-accent active:cursor-grabbing"
       title={dragLabel}
       aria-label={dragLabel}
     >
@@ -117,7 +122,7 @@ function SortableAgentCard({ agentKey, dragLabel, children }: SortableAgentCardP
   );
 
   return (
-    <div ref={setNodeRef} style={style} {...attributes} className="h-full">
+    <div ref={setNodeRef} style={style} className="h-full">
       {children(handle)}
     </div>
   );
@@ -872,7 +877,10 @@ export function Settings() {
     [builtInTools]
   );
 
-  const dragSensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+  const dragSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
 
   const handleAgentDragEnd = useCallback(
     async (event: DragEndEvent, groupKeys: string[]) => {
@@ -938,6 +946,7 @@ export function Settings() {
                 <AgentIconPicker
                   value={agent.icon}
                   onChange={(icon) => void handleChangeAgentIcon(agent.key, icon)}
+                  noneLabel={t("settings.noIcon")}
                 />
               </div>
             )}

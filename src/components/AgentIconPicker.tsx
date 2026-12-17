@@ -19,6 +19,7 @@ export function AgentIconPicker({
   noneLabel,
   className,
 }: AgentIconPickerProps) {
+  const noneText = noneLabel ?? "No icon";
   return (
     <div className={className}>
       {label && <label className="text-[12px] text-muted mb-1 block">{label}</label>}
@@ -26,7 +27,8 @@ export function AgentIconPicker({
         <button
           type="button"
           onClick={() => onChange(null)}
-          title={noneLabel ?? "No icon"}
+          title={noneText}
+          aria-label={noneText}
           className={cn(
             "flex h-8 items-center justify-center rounded-md border transition-all outline-none",
             value === null
@@ -45,6 +47,7 @@ export function AgentIconPicker({
               type="button"
               onClick={() => onChange(key)}
               title={key}
+              aria-label={key}
               className={cn(
                 "flex h-8 items-center justify-center overflow-hidden rounded-md border bg-surface p-1 transition-all outline-none",
                 selected
