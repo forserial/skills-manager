@@ -1,9 +1,10 @@
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use walkdir::WalkDir;
 
 use super::central_repo;
 use super::content_hash;
+use super::path_guard;
 use super::skill_metadata::{self, sanitize_skill_name};
 use super::sync_engine;
 
@@ -35,34 +36,23 @@ impl PreparedSource {
     }
 
     fn from_archive(source: &Path) -> Result<Self> {
-        let ext = source
-            .extension()
-            .map(|e| e.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if ext != "zip" && ext != "skill" {
+        if !is_skill_archive_path(source) {
+            let ext = source
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_default();
             bail!("Unsupported archive format: {}", ext);
         }
 
         let temp_dir = tempfile::tempdir()?;
         extract_archive(source, temp_dir.path())?;
 
-        // Find supported skill markers for local/archive import flows.
-        let mut found = Vec::new();
-        for entry in WalkDir::new(temp_dir.path()).max_depth(4) {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy();
-            if name == "SKILL.md" || name == "skill.md" {
-                if let Some(parent) = entry.path().parent() {
-                    found.push(parent.to_path_buf());
-                }
-            }
-        }
-
-        found.dedup();
-
+        // The skill an install from the archive chose, so a check or a
+        // reimport of it reads that one (sm-1pg.3 A8).
+        let mut found = source_skill_dirs(temp_dir.path(), temp_dir.path());
         let skill_dir = match found.len() {
             0 => temp_dir.path().to_path_buf(),
-            1 => found.into_iter().next().unwrap(),
+            1 => found.remove(0),
             _ => bail!("Multiple skill directories found in archive"),
         };
 
@@ -199,6 +189,66 @@ pub fn install_skill_dir_to_destination(
         content_hash: hash,
         created_folder,
     })
+}
+
+/// Whether `path` names an archive an install from a local source extracts:
+/// a `.zip` or `.skill` file, whatever the case of its extension.
+pub fn is_skill_archive_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("skill"))
+}
+
+/// Folders a source's skills are never looked for in, as the library's
+/// scanner skips them.
+const SKIPPED_SOURCE_DIRS: &[&str] = &[".hub", ".git", "node_modules"];
+
+/// The skill folders at `dir`, in path order: `dir` itself when it holds a
+/// SKILL.md, otherwise each folder below it that does, at any depth (skills
+/// do not nest). A folder outside `root`, or a link to one, is neither
+/// entered nor returned (sm-1pg.3 A9). An install from a folder or an
+/// archive and a later check or reimport of the archive all choose from
+/// these (A8).
+pub fn source_skill_dirs(root: &Path, dir: &Path) -> Vec<PathBuf> {
+    if !path_guard::is_path_safe(root, dir) {
+        return Vec::new();
+    }
+    if skill_metadata::is_valid_skill_dir(dir) {
+        return vec![dir.to_path_buf()];
+    }
+    let mut found = Vec::new();
+    collect_source_skill_dirs(root, dir, &mut HashSet::new(), &mut found);
+    found.sort();
+    found
+}
+
+/// Walks `dir` for [`source_skill_dirs`]. Each folder is entered once, by
+/// where it is on disk (`visited`), so a link cycle ends.
+pub fn collect_source_skill_dirs(
+    root: &Path,
+    dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    found: &mut Vec<PathBuf>,
+) {
+    let on_disk = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(on_disk) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_skipped = SKIPPED_SOURCE_DIRS.iter().any(|skipped| entry.file_name() == *skipped);
+        if !path.is_dir() || is_skipped || !path_guard::is_path_safe(root, &path) {
+            continue;
+        }
+        if skill_metadata::is_valid_skill_dir(&path) {
+            found.push(path);
+        } else {
+            collect_source_skill_dirs(root, &path, visited, found);
+        }
+    }
 }
 
 /// Extract the `.zip` or `.skill` archive at `source` into `dest`, as an

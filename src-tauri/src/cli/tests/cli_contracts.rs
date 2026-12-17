@@ -189,7 +189,7 @@ fn the_walk_never_enters_a_folder_linked_from_outside_the_source() {
 
     let mut visited = std::collections::HashSet::new();
     let mut found = Vec::new();
-    collect_source_skill_dirs(root, root, &mut visited, &mut found);
+    installer::collect_source_skill_dirs(root, root, &mut visited, &mut found);
 
     let outside_on_disk = fs::canonicalize(outside.path()).unwrap();
     let entered_outside: Vec<_> =
@@ -323,6 +323,71 @@ fn archive_probe() {
     assert!(central.join("SKILL.md").is_file() && central.join("notes.md").is_file());
     assert!(!central.join("README.md").exists());
     assert_eq!(staging_left(), 0, "an installed archive left its staging folder");
+}
+
+#[test]
+fn a_check_and_an_update_read_the_skill_an_archive_installed() {
+    run_probe("archive_source_probe");
+}
+
+/// `skills check` and `skills update` of a skill installed from an archive
+/// read the skill the install chose: in an archive whose extension is in
+/// capitals, and one nested deeper than any fixed search depth. An archive
+/// unchanged is up to date, and an edit of the skill inside it is what the
+/// update brings in, without the folders wrapping it (sm-1pg.3 A8).
+#[test]
+#[ignore = "run by a_check_and_an_update_read_the_skill_an_archive_installed in a child process"]
+fn archive_source_probe() {
+    let Some(root) = probe_root() else { return };
+    let store = open_library(&root);
+    let sources = root.join("sources");
+    fs::create_dir_all(&sources).unwrap();
+    let install_archive = |archive: &Path| {
+        let reference = archive.to_string_lossy();
+        run_install(&store, &reference, None, InstallKind::Local, SyncTarget::None).unwrap()
+    };
+    let check = |skill_id: &str| run_check(&store, Some(skill_id), false, false).unwrap().remove(0);
+    let update = |skill_id: &str| run_update(&store, Some(skill_id), false).unwrap().remove(0);
+
+    let capitals = sources.join("capitals.SKILL");
+    write_archive(
+        &capitals,
+        &[("capitals/SKILL.md", "---\nname: capitals\n---\n"), ("capitals/notes.md", "kept\n")],
+    );
+    let installed = install_archive(&capitals);
+    let before = store.get_skill_by_id(&installed.skill_id).unwrap().unwrap();
+    let checked = check(&installed.skill_id);
+    assert_eq!(checked.update_status, "up_to_date", "{:?}", checked.last_check_error);
+    assert_eq!(checked.last_check_error, None);
+    let updated = update(&installed.skill_id);
+    assert_eq!(updated.error, None);
+    assert!(!updated.refreshed, "an unchanged archive was brought in again");
+    let after = store.get_skill_by_id(&installed.skill_id).unwrap().unwrap();
+    assert_eq!((after.name, after.content_hash), (before.name, before.content_hash));
+
+    let deep = sources.join("deep.zip");
+    let skill_md = "a/b/c/d/e/f/SKILL.md";
+    let deep_files = |skill_text: &'static str| {
+        [(skill_md, skill_text), ("a/b/c/d/e/f/body.md", "body\n"), ("a/README.md", "wrapper\n")]
+    };
+    write_archive(&deep, &deep_files("---\nname: deep\n---\n"));
+    let installed = install_archive(&deep);
+    assert_eq!(installed.name, "deep");
+    let checked = check(&installed.skill_id);
+    assert_eq!(checked.update_status, "up_to_date", "{:?}", checked.last_check_error);
+
+    write_archive(&deep, &deep_files("---\nname: deep\n---\nedited\n"));
+    assert_eq!(check(&installed.skill_id).update_status, "update_available");
+    let updated = update(&installed.skill_id);
+    assert_eq!(updated.error, None);
+    assert!(updated.refreshed, "the edit of the skill was not brought in");
+    let row = store.get_skill_by_id(&installed.skill_id).unwrap().unwrap();
+    assert_eq!(row.name, "deep");
+    let central = Path::new(&row.central_path);
+    assert_eq!(fs::read_to_string(central.join("SKILL.md")).unwrap(), "---\nname: deep\n---\nedited\n");
+    assert!(central.join("body.md").is_file());
+    assert!(!central.join("README.md").exists() && !central.join("b").exists());
+    assert_eq!(check(&installed.skill_id).update_status, "up_to_date");
 }
 
 // ── a dry run fails where the real run fails ──
