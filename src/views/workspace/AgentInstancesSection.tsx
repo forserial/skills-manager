@@ -1,0 +1,455 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  Compass,
+  Inbox,
+  Link2,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Server,
+} from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
+import { cn, compactHomePath } from "../../utils";
+import { getErrorMessage } from "../../lib/error";
+import { ToggleSwitch } from "../../components/ToggleSwitch";
+import {
+  discoverHermesProfiles,
+  isWslUncPath,
+  linkIdenticalForTarget,
+  listDeploymentTargets,
+  scanAllDeploymentTargets,
+  scanDeploymentTarget,
+  setDeploymentTargetEnabled,
+  setTargetAutoLinkIdentical,
+  type DeploymentTargetRecord,
+} from "../../lib/targetSyncApi";
+import { notifySyncInboxChanged, openSyncInbox } from "../../components/sync-inbox/inboxEvents";
+import { AddInstanceDialog } from "./AddInstanceDialog";
+
+interface AgentInstancesSectionProps {
+  /** Optional agent key filter (e.g. `"hermes"` on the Hermes detail view). */
+  agentKeyFilter?: string | null;
+}
+
+export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesSectionProps) {
+  const { t } = useTranslation();
+  const [targets, setTargets] = useState<DeploymentTargetRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showHidden, setShowHidden] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  const loadTargets = useCallback(async () => {
+    setLoading(true);
+    try {
+      const list = await listDeploymentTargets({
+        kind: "agent_instance",
+        includeHidden: showHidden,
+      });
+      const filtered = agentKeyFilter
+        ? list.filter((item) => item.agent_key === agentKeyFilter)
+        : list;
+      setTargets(filtered);
+    } catch {
+      // Non-fatal: keep existing targets list if backend is unavailable.
+      setTargets([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [agentKeyFilter, showHidden]);
+
+  useEffect(() => {
+    void loadTargets();
+  }, [loadTargets]);
+
+  const handleDiscoverAndScan = async () => {
+    setDiscovering(true);
+    try {
+      const discovered = await discoverHermesProfiles();
+      const summaries = await scanAllDeploymentTargets({ includeHidden: showHidden });
+      const scannedCount = summaries.filter((s) => !s.skipped_offline).length;
+      const offlineCount = summaries.filter((s) => s.skipped_offline).length;
+      toast.success(
+        offlineCount > 0
+          ? t("workspaceInstances.discoverScanSummaryWithOffline", {
+              defaultValue:
+                "Discovered {{profiles}} Hermes profile(s), scanned {{scanned}} target(s) ({{offline}} offline skipped)",
+              profiles: discovered.length,
+              scanned: scannedCount,
+              offline: offlineCount,
+            })
+          : t("workspaceInstances.discoverScanSummary", {
+              defaultValue:
+                "Discovered {{profiles}} Hermes profile(s) and scanned {{scanned}} target(s)",
+              profiles: discovered.length,
+              scanned: scannedCount,
+            })
+      );
+      await loadTargets();
+      notifySyncInboxChanged();
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setDiscovering(false);
+    }
+  };
+
+  const handleToggleEnabled = async (target: DeploymentTargetRecord) => {
+    setBusyKey(`enable:${target.id}`);
+    try {
+      const updated = await setDeploymentTargetEnabled(target.id, !target.enabled);
+      setTargets((prev) => prev.map((item) => (item.id === target.id ? updated : item)));
+      toast.success(
+        updated.enabled
+          ? t("workspaceInstances.enabledToast", {
+              defaultValue: "Enabled {{name}}",
+              name: updated.display_name,
+            })
+          : t("workspaceInstances.pausedToast", {
+              defaultValue: "Paused {{name}}",
+              name: updated.display_name,
+            })
+      );
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleToggleAutoLink = async (target: DeploymentTargetRecord) => {
+    setBusyKey(`autolink:${target.id}`);
+    try {
+      const updated = await setTargetAutoLinkIdentical(target.id, !target.auto_link_identical);
+      setTargets((prev) => prev.map((item) => (item.id === target.id ? updated : item)));
+      toast.success(
+        updated.auto_link_identical
+          ? t("workspaceInstances.autoLinkOnToast", {
+              defaultValue: "Auto-link identical enabled for {{name}}",
+              name: updated.display_name,
+            })
+          : t("workspaceInstances.autoLinkOffToast", {
+              defaultValue: "Auto-link identical disabled for {{name}}",
+              name: updated.display_name,
+            })
+      );
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleLinkIdentical = async (target: DeploymentTargetRecord) => {
+    setBusyKey(`link:${target.id}`);
+    try {
+      const report = await linkIdenticalForTarget(target.id);
+      const linked = report.linked.length;
+      const skippedProtected = report.skipped_bundled_or_hub.length;
+      const skippedDiverged = report.skipped_diverged.length;
+      const skippedUnsupported = report.skipped_unsupported_target.length;
+      const skippedTotal = skippedProtected + skippedDiverged + skippedUnsupported;
+      const failed = report.failed.length;
+
+      if (failed > 0) {
+        toast.warning(
+          t("workspaceInstances.linkIdenticalPartial", {
+            defaultValue:
+              "Linked {{linked}} identical copy(ies); skipped {{skipped}}, failed {{failed}}",
+            linked,
+            skipped: skippedTotal,
+            failed,
+          })
+        );
+      } else if (linked > 0) {
+        toast.success(
+          t("workspaceInstances.linkIdenticalDone", {
+            defaultValue: "Linked {{linked}} identical copy(ies) ({{skipped}} skipped/protected)",
+            linked,
+            skipped: skippedTotal,
+          })
+        );
+      } else {
+        toast.info(
+          t("workspaceInstances.linkIdenticalNone", {
+            defaultValue: "No identical copies to link ({{skipped}} skipped/protected)",
+            skipped: skippedTotal,
+          })
+        );
+      }
+      notifySyncInboxChanged();
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleScanTarget = async (target: DeploymentTargetRecord) => {
+    setBusyKey(`scan:${target.id}`);
+    try {
+      const summary = await scanDeploymentTarget(target.id);
+      if (summary.skipped_offline) {
+        toast.warning(
+          t("workspaceInstances.scanOfflineToast", {
+            defaultValue: "{{name}} is offline and was skipped",
+            name: summary.display_name,
+          })
+        );
+      } else {
+        const inboxNew =
+          summary.agent_authored_count +
+          summary.vendor_bundled_edited_count +
+          summary.library_diverged_count;
+        toast.success(
+          t("workspaceInstances.scanDoneToast", {
+            defaultValue: "Scanned {{name}}: {{tracked}} tracked, {{inbox}} in inbox",
+            name: summary.display_name,
+            tracked: summary.tracked_deployments,
+            inbox: inboxNew,
+          })
+        );
+      }
+      notifySyncInboxChanged();
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  return (
+    <section
+      data-testid="agent-instances-section"
+      className="space-y-3 pt-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="min-w-0">
+          <h2 className="flex items-center gap-2 text-[14px] font-semibold text-primary">
+            <Server className="h-4 w-4 text-accent" />
+            {t("workspaceInstances.title", {
+              defaultValue: "Hermes Profiles & Agent Instances",
+            })}
+            <span className="app-badge tabular-nums">{targets.length}</span>
+          </h2>
+          <p className="mt-0.5 text-[12px] text-muted">
+            {t("workspaceInstances.subtitle", {
+              defaultValue:
+                "Observe-first copy-safe profiles and WSL instances. Stopped WSL distros are never woken during scans.",
+            })}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-2.5 py-1.5 text-[12px] text-secondary">
+            <input
+              type="checkbox"
+              checked={showHidden}
+              onChange={(e) => setShowHidden(e.target.checked)}
+              className="h-3.5 w-3.5 accent-emerald-600"
+            />
+            <span>
+              {t("workspaceInstances.showHidden", { defaultValue: "Show hidden profiles" })}
+            </span>
+          </label>
+
+          <button
+            type="button"
+            onClick={() => void handleDiscoverAndScan()}
+            disabled={discovering}
+            className="app-toolbar-button app-toolbar-button-secondary h-8 px-2.5 text-[12px]"
+          >
+            {discovering ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Compass className="h-3.5 w-3.5" />
+            )}
+            {t("workspaceInstances.discoverAndScan", {
+              defaultValue: "Discover Hermes Profiles & Scan",
+            })}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAddOpen(true)}
+            className="app-toolbar-button app-toolbar-button-primary h-8 px-2.5 text-[12px]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {t("workspaceInstances.addInstance", { defaultValue: "Add Instance / WSL Path" })}
+          </button>
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="flex items-center gap-2 py-4 text-[13px] text-muted">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          {t("common.loading")}
+        </div>
+      ) : targets.length === 0 ? (
+        <div className="app-panel flex flex-col items-center justify-center px-4 py-8 text-center">
+          <p className="text-[13px] font-medium text-secondary">
+            {t("workspaceInstances.emptyTitle", {
+              defaultValue: "No agent instances or Hermes profiles discovered yet",
+            })}
+          </p>
+          <p className="mt-1 max-w-md text-[12px] text-muted">
+            {t("workspaceInstances.emptyHint", {
+              defaultValue:
+                "Click Discover Hermes Profiles & Scan to detect local Hermes profiles, or add a WSL/custom instance path manually.",
+            })}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {targets.map((target) => {
+            const isWsl = isWslUncPath(target.skills_dir);
+            const enabling = busyKey === `enable:${target.id}`;
+            const togglingAutoLink = busyKey === `autolink:${target.id}`;
+            const linking = busyKey === `link:${target.id}`;
+            const scanning = busyKey === `scan:${target.id}`;
+
+            return (
+              <div
+                key={target.id}
+                data-instance-target={target.id}
+                className={cn(
+                  "app-panel flex flex-col gap-3 p-3.5 transition-colors",
+                  !target.enabled && "opacity-75"
+                )}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="truncate text-[14px] font-semibold text-primary">
+                        {target.display_name}
+                      </h3>
+                      {target.instance_key && (
+                        <span className="rounded-full border border-border-subtle bg-bg-secondary px-2 py-0.5 font-mono text-[11px] text-muted">
+                          {target.instance_key}
+                        </span>
+                      )}
+                      {isWsl && (
+                        <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                          WSL
+                        </span>
+                      )}
+                      {target.hidden && (
+                        <span className="rounded-full border border-border-subtle bg-surface-hover px-2 py-0.5 text-[11px] font-medium text-muted">
+                          {t("workspaceInstances.badgeHidden", { defaultValue: "Hidden" })}
+                        </span>
+                      )}
+                      {!target.enabled && (
+                        <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {t("workspaceInstances.badgePaused", { defaultValue: "Paused" })}
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className="mt-1 truncate font-mono text-[12px] text-muted"
+                      title={target.skills_dir}
+                    >
+                      {compactHomePath(target.skills_dir)}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={linking || !target.enabled || isWsl}
+                      onClick={() => void handleLinkIdentical(target)}
+                      title={
+                        isWsl
+                          ? t("workspaceInstances.wslCannotSymlink", {
+                              defaultValue: "WSL UNC targets stay in copy mode",
+                            })
+                          : undefined
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-2.5 py-1.5 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {linking ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Link2 className="h-3.5 w-3.5" />
+                      )}
+                      {t("workspaceInstances.linkIdentical", {
+                        defaultValue: "Link Identical Copies",
+                      })}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={scanning || !target.enabled}
+                      onClick={() => void handleScanTarget(target)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-2.5 py-1.5 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
+                      {t("workspaceInstances.scan", { defaultValue: "Scan" })}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => openSyncInbox({ targetId: target.id })}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-dark px-2.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-accent"
+                    >
+                      <Inbox className="h-3.5 w-3.5" />
+                      {t("workspaceInstances.openInbox", { defaultValue: "Open Inbox" })}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border-faint pt-2.5 text-[12px]">
+                  <div className="flex items-center gap-2 text-secondary">
+                    <ToggleSwitch
+                      checked={target.enabled}
+                      loading={enabling}
+                      onChange={() => void handleToggleEnabled(target)}
+                      title={
+                        target.enabled
+                          ? t("workspaceInstances.pauseTarget", { defaultValue: "Pause target" })
+                          : t("workspaceInstances.enableTarget", { defaultValue: "Enable target" })
+                      }
+                    />
+                    <span>
+                      {target.enabled
+                        ? t("workspaceInstances.targetEnabled", { defaultValue: "Active" })
+                        : t("workspaceInstances.targetPaused", { defaultValue: "Paused" })}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2 text-secondary">
+                    <ToggleSwitch
+                      checked={target.auto_link_identical}
+                      loading={togglingAutoLink}
+                      disabled={isWsl || !target.enabled}
+                      onChange={() => void handleToggleAutoLink(target)}
+                      title={t("workspaceInstances.autoLinkToggle", {
+                        defaultValue: "Auto-link identical skills",
+                      })}
+                    />
+                    <span className={cn((isWsl || !target.enabled) && "text-muted")}>
+                      {t("workspaceInstances.autoLinkToggle", {
+                        defaultValue: "Auto-link identical skills",
+                      })}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <AddInstanceDialog
+        open={addOpen}
+        defaultAgentKey={agentKeyFilter || "hermes"}
+        onClose={() => setAddOpen(false)}
+        onRegistered={async () => {
+          await loadTargets();
+          notifySyncInboxChanged();
+        }}
+      />
+    </section>
+  );
+}

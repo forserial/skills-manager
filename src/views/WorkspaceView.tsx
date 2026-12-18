@@ -5,6 +5,7 @@ import {
   Download,
   FileText,
   Globe,
+  Inbox,
   LayoutGrid,
   List,
   Loader2,
@@ -37,6 +38,8 @@ import { getTagActiveColor, getTagColor, pruneStaleTagFilters, UNTAGGED_FILTER }
 import { AddSkillsSheet } from "../components/AddSkillsSheet";
 import { useMultiSelect } from "../hooks/useMultiSelect";
 import { MultiSelectToolbar } from "../components/MultiSelectToolbar";
+import { openSyncInbox } from "../components/sync-inbox/inboxEvents";
+import { AgentInstancesSection } from "./workspace/AgentInstancesSection";
 import type { WorkspaceConfig } from "./workspaceConfigs";
 
 interface WorkspaceSkillCardTag {
@@ -821,6 +824,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             {t(config.i18nKeys.noAgentsHint)}
           </p>
         </div>
+        <AgentInstancesSection />
       </div>
     );
   }
@@ -837,6 +841,14 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
                 <span className="app-badge">{installedTools.length}</span>
               </h1>
             </div>
+            <button
+              type="button"
+              onClick={() => openSyncInbox()}
+              className="app-toolbar-button app-toolbar-button-secondary px-3"
+            >
+              <Inbox className="h-3.5 w-3.5" />
+              {t("workspaceInstances.openInbox", { defaultValue: "Open Inbox" })}
+            </button>
           </div>
 
           {presets.length > 0 && (
@@ -875,6 +887,8 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             );
           })}
         </div>
+
+        <AgentInstancesSection />
       </div>
     );
   }
@@ -963,6 +977,15 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
                 {isMultiSelect ? t("globalWorkspace.cancelSelect") : t("globalWorkspace.selectMode")}
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => openSyncInbox()}
+              className="app-toolbar-button app-toolbar-button-secondary px-2.5"
+            >
+              <Inbox className="h-3.5 w-3.5" />
+              {t("workspaceInstances.openInbox", { defaultValue: "Open Inbox" })}
+            </button>
 
             <button
               onClick={() => setAddDialogOpen(true)}
@@ -1147,6 +1170,10 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           })}
         </div>
         </>
+      )}
+
+      {currentTool.key === "hermes" && (
+        <AgentInstancesSection agentKeyFilter={currentTool.key} />
       )}
 
       {currentTool && (

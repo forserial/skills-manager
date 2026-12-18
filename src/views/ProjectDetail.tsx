@@ -21,6 +21,9 @@ import {
   CircleSlash,
   CheckCircle2,
   Circle,
+  GitMerge,
+  Inbox,
+  Link2,
   Tag,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -43,6 +46,30 @@ import { enabledInstalledAgentKeys, getDefaultExportAgents } from "../lib/export
 import { cn } from "../utils";
 import * as api from "../lib/tauri";
 import type { ProjectSkill, ManagedSkill, ProjectAgentTarget } from "../lib/tauri";
+import {
+  convertCopyToSymlink,
+  getProjectDetail,
+  listDeploymentTargets,
+  mergeWithTarget,
+  pullFromTarget,
+  pushToTarget,
+  scanDeploymentTarget,
+  type DeploymentOverlapDto,
+  type NameCollisionDto,
+  type ProjectSkillWithSync,
+  type TargetFileResolution,
+  type TargetSyncState,
+} from "../lib/targetSyncApi";
+import { notifySyncInboxChanged, openSyncInbox } from "../components/sync-inbox/inboxEvents";
+import { ProjectDiagnosticsBanner } from "./project-detail/ProjectDiagnosticsBanner";
+import { MergeConflictDialog, type MergeConflictState } from "./project-detail/MergeConflictDialog";
+import {
+  canConvertProjectVariantToSymlink,
+  getExactSyncBadgeMeta,
+  getSkillDiagnosticsFlags,
+  pickPrimarySyncVariant,
+  resolveGroupExactSyncState,
+} from "./project-detail/projectSyncHelpers";
 import { getErrorMessage } from "../lib/error";
 import { normalizeSkillSearch, skillSearchMatches } from "../lib/skillSearch";
 import { useRevealProjectFolder } from "../hooks/useRevealProjectFolder";
@@ -57,11 +84,13 @@ interface ProjectSkillGroup {
   relative_path: string;
   description: string | null;
   files: string[];
-  variants: ProjectSkill[];
+  variants: ProjectSkillWithSync[];
   enabledCount: number;
   totalCount: number;
-  primaryVariant: ProjectSkill;
+  primaryVariant: ProjectSkillWithSync;
   status: ProjectSkill["sync_status"];
+  exactSyncState: TargetSyncState | null;
+  primarySyncVariant: ProjectSkillWithSync | null;
   tags: string[];
   centerSkillIds: string[];
 }
@@ -134,7 +163,18 @@ export function ProjectDetail() {
   const { t } = useTranslation();
   const { label: revealLabel, reveal: revealProjectFolder } = useRevealProjectFolder();
   const { projects, presets, managedSkills, refreshManagedSkills, refreshPresets, refreshProjects } = useApp();
-  const [skills, setSkills] = useState<ProjectSkill[]>([]);
+  const [skills, setSkills] = useState<ProjectSkillWithSync[]>([]);
+  const [overlaps, setOverlaps] = useState<DeploymentOverlapDto[]>([]);
+  const [nameCollisions, setNameCollisions] = useState<NameCollisionDto[]>([]);
+  const [removingOverlapKey, setRemovingOverlapKey] = useState<string | null>(null);
+  const [exactSyncBusyKey, setExactSyncBusyKey] = useState<string | null>(null);
+  const [mergeConflictState, setMergeConflictState] = useState<MergeConflictState | null>(null);
+  const [submittingMerge, setSubmittingMerge] = useState(false);
+  const [forceConfirm, setForceConfirm] = useState<{
+    mode: "pull" | "push";
+    deploymentId: string;
+    skillName: string;
+  } | null>(null);
   const [projectAgentTargets, setProjectAgentTargets] = useState<ProjectAgentTarget[]>([]);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useSkillViewMode();
@@ -194,10 +234,34 @@ export function ProjectDetail() {
     const requestId = ++skillsRequestRef.current;
     setLoading(true);
     try {
-      const result = await api.getProjectSkills(id);
-      if (skillsRequestRef.current === requestId) setSkills(result);
+      const detail = await getProjectDetail(id);
+      if (skillsRequestRef.current !== requestId) return;
+      if (detail && Array.isArray(detail.skills)) {
+        setSkills(detail.skills);
+        setOverlaps(Array.isArray(detail.overlaps) ? detail.overlaps : []);
+        setNameCollisions(Array.isArray(detail.name_collisions) ? detail.name_collisions : []);
+        if (Array.isArray(detail.agents) && detail.agents.length > 0) {
+          setProjectAgentTargets(detail.agents);
+        }
+        return;
+      }
+      const fallback = await api.getProjectSkills(id);
+      if (skillsRequestRef.current === requestId) {
+        setSkills(fallback);
+        setOverlaps([]);
+        setNameCollisions([]);
+      }
     } catch (e) {
-      console.error("Failed to load project skills:", e);
+      try {
+        const fallback = await api.getProjectSkills(id);
+        if (skillsRequestRef.current === requestId) {
+          setSkills(fallback);
+          setOverlaps([]);
+          setNameCollisions([]);
+        }
+      } catch {
+        console.error("Failed to load project skills:", e);
+      }
     } finally {
       if (skillsRequestRef.current === requestId) setLoading(false);
     }
@@ -273,17 +337,26 @@ export function ProjectDetail() {
         totalCount: 1,
         primaryVariant: skill,
         status: skill.sync_status,
+        exactSyncState: skill.exact_sync_state ?? null,
+        primarySyncVariant: skill.deployment_id ? skill : null,
         tags: [...skill.tags].sort((a, b) => a.localeCompare(b)),
         centerSkillIds: skill.center_skill_id ? [skill.center_skill_id] : [],
       });
     }
     return Array.from(groups.values())
-      .map((group) => ({
-        ...group,
-        variants: [...group.variants].sort((a, b) => a.agent_display_name.localeCompare(b.agent_display_name)),
-        primaryVariant: [...group.variants].sort((a, b) => a.agent_display_name.localeCompare(b.agent_display_name))[0],
-        status: getGroupStatus(group.variants),
-      }))
+      .map((group) => {
+        const sortedVariants = [...group.variants].sort((a, b) =>
+          a.agent_display_name.localeCompare(b.agent_display_name)
+        );
+        return {
+          ...group,
+          variants: sortedVariants,
+          primaryVariant: sortedVariants[0],
+          status: getGroupStatus(sortedVariants),
+          exactSyncState: resolveGroupExactSyncState(sortedVariants),
+          primarySyncVariant: pickPrimarySyncVariant(sortedVariants),
+        };
+      })
       .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
   }, [skills]);
 
@@ -961,7 +1034,446 @@ export function ProjectDetail() {
     await Promise.all([loadSkills(), refreshProjects()]);
   }, [loadSkills, refreshProjects]);
 
+  const handleRemoveOverlap = async (overlap: DeploymentOverlapDto) => {
+    if (!id) return;
+    const key = `${overlap.agent_key}:${overlap.project_agent_group}:${overlap.project_relative_path}`;
+    setRemovingOverlapKey(key);
+    try {
+      await api.deleteProjectSkill(
+        id,
+        overlap.project_relative_path,
+        overlap.project_agent_group
+      );
+      toast.success(
+        t("project.diagnostics.removedOverlapToast", {
+          defaultValue: "Removed redundant project copy of {{name}}",
+          name: overlap.frontmatter_name,
+        })
+      );
+      await Promise.all([loadSkills(), refreshProjects()]);
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setRemovingOverlapKey(null);
+    }
+  };
+
+  const handlePullDeployment = async (
+    deploymentId: string,
+    skillName: string,
+    force = false
+  ) => {
+    setExactSyncBusyKey(`pull:${deploymentId}`);
+    try {
+      await pullFromTarget(deploymentId, { force });
+      toast.success(
+        t("project.exactSync.pulledToast", {
+          defaultValue: "Pulled {{name}} into library",
+          name: skillName,
+        })
+      );
+      await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setExactSyncBusyKey(null);
+    }
+  };
+
+  const handlePushDeployment = async (
+    deploymentId: string,
+    skillName: string,
+    force = false
+  ) => {
+    setExactSyncBusyKey(`push:${deploymentId}`);
+    try {
+      await pushToTarget(deploymentId, { force });
+      toast.success(
+        t("project.exactSync.pushedToast", {
+          defaultValue: "Pushed {{name}} to project",
+          name: skillName,
+        })
+      );
+      await Promise.all([loadSkills(), refreshProjects()]);
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setExactSyncBusyKey(null);
+    }
+  };
+
+  const handleMergeDeployment = async (deploymentId: string, skillName: string) => {
+    setExactSyncBusyKey(`merge:${deploymentId}`);
+    try {
+      const outcome = await mergeWithTarget(deploymentId);
+      if (outcome.status === "conflicts") {
+        setMergeConflictState({
+          deploymentId: outcome.deployment_id,
+          skillName: outcome.skill_name || skillName,
+          autoMergedFiles: outcome.auto_merged_files,
+          conflicts: outcome.conflicts,
+        });
+        return;
+      }
+      toast.success(
+        t("project.exactSync.mergedToast", {
+          defaultValue: "Merged {{name}} cleanly between library and project",
+          name: outcome.skill_name || skillName,
+        })
+      );
+      await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setExactSyncBusyKey(null);
+    }
+  };
+
+  const handleSubmitMergeResolutions = async (resolutions: TargetFileResolution[]) => {
+    if (!mergeConflictState) return;
+    setSubmittingMerge(true);
+    try {
+      const outcome = await mergeWithTarget(mergeConflictState.deploymentId, {
+        resolutions,
+      });
+      if (outcome.status === "conflicts") {
+        setMergeConflictState({
+          deploymentId: outcome.deployment_id,
+          skillName: outcome.skill_name,
+          autoMergedFiles: outcome.auto_merged_files,
+          conflicts: outcome.conflicts,
+        });
+        toast.warning(
+          t("project.mergeDialog.remainingConflicts", {
+            defaultValue: "{{count}} conflict(s) still require resolution",
+            count: outcome.conflicts.length,
+          })
+        );
+        return;
+      }
+      const mergedName = outcome.skill_name || mergeConflictState.skillName;
+      setMergeConflictState(null);
+      toast.success(
+        t("project.exactSync.mergedToast", {
+          defaultValue: "Merged {{name}} cleanly between library and project",
+          name: mergedName,
+        })
+      );
+      await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setSubmittingMerge(false);
+    }
+  };
+
+  const handleConvertToSymlink = async (deploymentId: string, skillName: string) => {
+    setExactSyncBusyKey(`link:${deploymentId}`);
+    try {
+      await convertCopyToSymlink(deploymentId);
+      toast.success(
+        t("project.exactSync.convertedToSymlinkToast", {
+          defaultValue: "Converted {{name}} to symlink",
+          name: skillName,
+        })
+      );
+      await Promise.all([loadSkills(), refreshProjects()]);
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setExactSyncBusyKey(null);
+    }
+  };
+
+  const handleAdoptUntrackedProjectSkill = async (skill: ProjectSkillGroup) => {
+    if (!id) return;
+    setExactSyncBusyKey(`adopt:${getSkillKey(skill)}`);
+    try {
+      const projectTargets = await listDeploymentTargets({
+        kind: "project_dir",
+        includeHidden: true,
+      }).catch(() => []);
+      const matchingTarget =
+        projectTargets.find(
+          (target) =>
+            target.project_id === id &&
+            target.agent_key === skill.primaryVariant.agent
+        ) ?? projectTargets.find((target) => target.project_id === id) ?? null;
+
+      if (matchingTarget) {
+        await scanDeploymentTarget(matchingTarget.id).catch(() => {});
+        notifySyncInboxChanged();
+        openSyncInbox({ targetId: matchingTarget.id });
+      } else {
+        openSyncInbox();
+      }
+    } finally {
+      setExactSyncBusyKey(null);
+    }
+  };
+
   if (!project) return null;
+
+  const renderExactOrLegacySyncActions = (
+    skill: ProjectSkillGroup,
+    mode: "grid" | "list"
+  ) => {
+    const skillKey = getSkillKey(skill);
+    const btnClass =
+      mode === "grid"
+        ? "rounded-md px-2 py-1 text-[13px] font-medium text-muted transition-colors outline-none hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
+        : "rounded-md p-0.5 text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50";
+
+    const syncVariant = skill.primarySyncVariant;
+    const exactState = skill.exactSyncState;
+
+    if (syncVariant?.deployment_id && exactState) {
+      const deploymentId = syncVariant.deployment_id;
+      const pulling = exactSyncBusyKey === `pull:${deploymentId}`;
+      const pushing = exactSyncBusyKey === `push:${deploymentId}`;
+      const merging = exactSyncBusyKey === `merge:${deploymentId}`;
+      const converting = exactSyncBusyKey === `link:${deploymentId}`;
+      const anyBusy = pulling || pushing || merging || converting;
+
+      return (
+        <>
+          {exactState === "target_edited" && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handlePullDeployment(deploymentId, skill.name);
+              }}
+              disabled={anyBusy}
+              className={btnClass}
+              title={t("project.exactSync.pullToLibrary", {
+                defaultValue: "Pull to Library",
+              })}
+              aria-label={t("project.exactSync.pullToLibrary", {
+                defaultValue: "Pull to Library",
+              })}
+            >
+              {pulling ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+
+          {exactState === "library_ahead" && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handlePushDeployment(deploymentId, skill.name);
+              }}
+              disabled={anyBusy}
+              className={btnClass}
+              title={t("project.exactSync.pushToProject", {
+                defaultValue: "Push to Project",
+              })}
+              aria-label={t("project.exactSync.pushToProject", {
+                defaultValue: "Push to Project",
+              })}
+            >
+              {pushing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+
+          {exactState === "diverged" && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleMergeDeployment(deploymentId, skill.name);
+              }}
+              disabled={anyBusy}
+              className={btnClass}
+              title={t("project.exactSync.threeWayMerge", {
+                defaultValue: "3-Way Merge",
+              })}
+              aria-label={t("project.exactSync.threeWayMerge", {
+                defaultValue: "3-Way Merge",
+              })}
+            >
+              {merging ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <GitMerge className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+
+          {exactState === "diverged_no_base" && (
+            <>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setForceConfirm({
+                    mode: "pull",
+                    deploymentId,
+                    skillName: skill.name,
+                  });
+                }}
+                disabled={anyBusy}
+                className={btnClass}
+                title={t("project.exactSync.forcePull", {
+                  defaultValue: "Pull Target -> Library",
+                })}
+                aria-label={t("project.exactSync.forcePull", {
+                  defaultValue: "Pull Target -> Library",
+                })}
+              >
+                {pulling ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setForceConfirm({
+                    mode: "push",
+                    deploymentId,
+                    skillName: skill.name,
+                  });
+                }}
+                disabled={anyBusy}
+                className={btnClass}
+                title={t("project.exactSync.forcePush", {
+                  defaultValue: "Push Library -> Project",
+                })}
+                aria-label={t("project.exactSync.forcePush", {
+                  defaultValue: "Push Library -> Project",
+                })}
+              >
+                {pushing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </>
+          )}
+
+          {canConvertProjectVariantToSymlink(syncVariant, project.path) && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleConvertToSymlink(deploymentId, skill.name);
+              }}
+              disabled={anyBusy}
+              className={btnClass}
+              title={t("project.exactSync.convertToSymlink", {
+                defaultValue: "Convert to Symlink",
+              })}
+              aria-label={t("project.exactSync.convertToSymlink", {
+                defaultValue: "Convert to Symlink",
+              })}
+            >
+              {converting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Link2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+        </>
+      );
+    }
+
+    if (!skill.primaryVariant.in_center) {
+      const adopting = exactSyncBusyKey === `adopt:${skillKey}`;
+      return (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleAdoptUntrackedProjectSkill(skill);
+          }}
+          disabled={adopting}
+          className={btnClass}
+          title={t("project.exactSync.adoptIntoLibrary", {
+            defaultValue: "Adopt into Library",
+          })}
+          aria-label={t("project.exactSync.adoptIntoLibrary", {
+            defaultValue: "Adopt into Library",
+          })}
+        >
+          {adopting ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Inbox className="h-3.5 w-3.5" />
+          )}
+        </button>
+      );
+    }
+
+    const isUpdatingCenter = updatingCenterSkill === skillKey;
+    const isUpdatingProject = updatingProjectSkill === skillKey;
+    const canUpdateCenter =
+      skill.status === "project_only" ||
+      skill.status === "project_newer" ||
+      skill.status === "diverged";
+    const canUpdateProject =
+      skill.status === "project_newer" ||
+      skill.status === "center_newer" ||
+      skill.status === "diverged";
+
+    return (
+      <>
+        {canUpdateCenter && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleUpdateCenter(skill);
+            }}
+            disabled={isUpdatingCenter || isUpdatingProject}
+            className={btnClass}
+            title={t("project.updateCenter")}
+          >
+            {isUpdatingCenter ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+        {canUpdateProject && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleUpdateProject(skill);
+            }}
+            disabled={isUpdatingCenter || isUpdatingProject}
+            className={btnClass}
+            title={
+              skill.status === "project_newer"
+                ? t("project.resetFromCenter")
+                : t("project.updateProject")
+            }
+          >
+            {isUpdatingProject ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : skill.status === "project_newer" ? (
+              <RotateCcw className="h-3.5 w-3.5" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+      </>
+    );
+  };
 
   return (
     <div className="app-page">
@@ -1166,6 +1678,13 @@ export function ProjectDetail() {
         )}
       </div>
 
+      <ProjectDiagnosticsBanner
+        overlaps={overlaps}
+        nameCollisions={nameCollisions}
+        removingKey={removingOverlapKey}
+        onRemoveOverlap={handleRemoveOverlap}
+      />
+
       {isMultiSelect && (
         <MultiSelectToolbar
           selectedCount={selectedIds.size}
@@ -1272,18 +1791,15 @@ export function ProjectDetail() {
           {filtered.map((skill) => {
             const skillKey = getSkillKey(skill);
             const isSelected = selectedIds.has(skillKey);
-            const isUpdatingCenter = updatingCenterSkill === skillKey;
-            const isUpdatingProject = updatingProjectSkill === skillKey;
             const isToggling = togglingSkill === skillKey;
-            const canUpdateCenter =
-              skill.status === "project_only" ||
-              skill.status === "project_newer" ||
-              skill.status === "diverged";
-            const canUpdateProject =
-              skill.status === "project_newer" ||
-              skill.status === "center_newer" ||
-              skill.status === "diverged";
-            const statusMeta = getSyncStatusMeta(t, skill.status);
+            const statusMeta = skill.exactSyncState
+              ? getExactSyncBadgeMeta(t, skill.exactSyncState)
+              : getSyncStatusMeta(t, skill.status);
+            const { hasOverlap, hasCollision } = getSkillDiagnosticsFlags(
+              skill.variants,
+              overlaps,
+              nameCollisions
+            );
             const assignedAgents = getAssignedAgents(skill.variants);
 
             if (viewMode === "grid") {
@@ -1355,10 +1871,20 @@ export function ProjectDetail() {
                   </div>
 
                   <div className="mt-auto flex items-center justify-between gap-2 border-t border-border-faint px-3.5 py-2.5">
-                    <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", statusMeta.className)}>
                         {statusMeta.label}
                       </span>
+                      {hasOverlap && (
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {t("project.diagnostics.badgeOverlap", { defaultValue: "Overlap" })}
+                        </span>
+                      )}
+                      {hasCollision && (
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {t("project.diagnostics.badgeCollision", { defaultValue: "Collision" })}
+                        </span>
+                      )}
                       {skill.enabledCount === 0 && (
                         <span className="rounded-full bg-red-500/10 px-2 py-0.5 text-[12px] font-medium text-red-600 dark:text-red-300">
                           {t("project.disabled")}
@@ -1379,40 +1905,7 @@ export function ProjectDetail() {
                               : null
                           }
                         />
-                        {canUpdateCenter && (
-                          <button
-                            onClick={(e) => { e.stopPropagation(); handleUpdateCenter(skill); }}
-                            disabled={isUpdatingCenter || isUpdatingProject}
-                            className="rounded-md px-2 py-1 text-[13px] font-medium text-muted transition-colors outline-none hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-                            title={t("project.updateCenter")}
-                          >
-                            {isUpdatingCenter ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Upload className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        )}
-                        {canUpdateProject && (
-                          <button
-                            onClick={(e) => { e.stopPropagation(); handleUpdateProject(skill); }}
-                            disabled={isUpdatingCenter || isUpdatingProject}
-                            className="rounded-md px-2 py-1 text-[13px] font-medium text-muted transition-colors outline-none hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-                            title={
-                              skill.status === "project_newer"
-                                ? t("project.resetFromCenter")
-                                : t("project.updateProject")
-                            }
-                          >
-                            {isUpdatingProject ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : skill.status === "project_newer" ? (
-                              <RotateCcw className="h-3.5 w-3.5" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        )}
+                        {renderExactOrLegacySyncActions(skill, "grid")}
                         {project.supports_skill_toggle ? (
                           <ToggleSwitch
                             checked={skill.enabledCount === skill.totalCount}
@@ -1501,6 +1994,16 @@ export function ProjectDetail() {
                   <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", statusMeta.className)}>
                     {statusMeta.label}
                   </span>
+                  {hasOverlap && (
+                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      {t("project.diagnostics.badgeOverlap", { defaultValue: "Overlap" })}
+                    </span>
+                  )}
+                  {hasCollision && (
+                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      {t("project.diagnostics.badgeCollision", { defaultValue: "Collision" })}
+                    </span>
+                  )}
                   {skill.enabledCount === 0 && (
                     <span className="rounded-full bg-red-500/10 px-2 py-0.5 text-[12px] font-medium text-red-600 dark:text-red-300">
                       {t("project.disabled")}
@@ -1533,40 +2036,7 @@ export function ProjectDetail() {
                 {!isMultiSelect && (
                   <>
                     <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                      {canUpdateCenter && (
-                        <button
-                          onClick={(e) => { e.stopPropagation(); handleUpdateCenter(skill); }}
-                          disabled={isUpdatingCenter || isUpdatingProject}
-                          className="rounded-md p-0.5 text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-                          title={t("project.updateCenter")}
-                        >
-                          {isUpdatingCenter ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Upload className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      )}
-                      {canUpdateProject && (
-                        <button
-                          onClick={(e) => { e.stopPropagation(); handleUpdateProject(skill); }}
-                          disabled={isUpdatingCenter || isUpdatingProject}
-                          className="rounded-md p-0.5 text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-                          title={
-                            skill.status === "project_newer"
-                              ? t("project.resetFromCenter")
-                              : t("project.updateProject")
-                          }
-                        >
-                          {isUpdatingProject ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : skill.status === "project_newer" ? (
-                            <RotateCcw className="h-3.5 w-3.5" />
-                          ) : (
-                            <Download className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      )}
+                      {renderExactOrLegacySyncActions(skill, "list")}
                     </div>
                     {project.supports_skill_toggle ? (
                       <ToggleSwitch
@@ -1613,6 +2083,54 @@ export function ProjectDetail() {
           onClose={() => setDetailSkill(null)}
         />
       )}
+
+      <MergeConflictDialog
+        state={mergeConflictState}
+        submitting={submittingMerge}
+        onClose={() => setMergeConflictState(null)}
+        onSubmitResolutions={handleSubmitMergeResolutions}
+      />
+
+      <ConfirmDialog
+        open={!!forceConfirm}
+        title={
+          forceConfirm?.mode === "pull"
+            ? t("project.exactSync.forcePullConfirmTitle", {
+                defaultValue: "Pull Target -> Library (No Base)",
+              })
+            : t("project.exactSync.forcePushConfirmTitle", {
+                defaultValue: "Push Library -> Project (No Base)",
+              })
+        }
+        message={
+          forceConfirm?.mode === "pull"
+            ? t("project.exactSync.forcePullConfirmMessage", {
+                defaultValue:
+                  "No common base tree exists for {{name}}. Overwrite the library copy with the project copy and stamp a new sync base?",
+                name: forceConfirm?.skillName ?? "",
+              })
+            : t("project.exactSync.forcePushConfirmMessage", {
+                defaultValue:
+                  "No common base tree exists for {{name}}. Overwrite the project copy with the library copy and stamp a new sync base?",
+                name: forceConfirm?.skillName ?? "",
+              })
+        }
+        tone="warning"
+        confirmLabel={
+          forceConfirm?.mode === "pull"
+            ? t("project.exactSync.forcePull", { defaultValue: "Pull Target -> Library" })
+            : t("project.exactSync.forcePush", { defaultValue: "Push Library -> Project" })
+        }
+        onClose={() => setForceConfirm(null)}
+        onConfirm={async () => {
+          if (!forceConfirm) return;
+          if (forceConfirm.mode === "pull") {
+            await handlePullDeployment(forceConfirm.deploymentId, forceConfirm.skillName, true);
+          } else {
+            await handlePushDeployment(forceConfirm.deploymentId, forceConfirm.skillName, true);
+          }
+        }}
+      />
 
       {/* Delete Confirm Dialog */}
       <ConfirmDialog

@@ -5,12 +5,16 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, useApp } from "../context/AppContext";
 import type { Preset } from "../lib/tauri";
 import { cleanup, mount } from "../test-utils/mount";
+import { notifySyncInboxChanged, onOpenSyncInbox } from "./sync-inbox/inboxEvents";
 import { Sidebar } from "./Sidebar";
 
 const mocks = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock("react-i18next", () => {
+  const t = (key: string) => key;
+  return { useTranslation: () => ({ t }) };
+});
 vi.mock("../i18n", () => ({ default: { t: (key: string) => key } }));
 
 const preset = (id: string, name: string): Preset => ({
@@ -20,11 +24,15 @@ const preset = (id: string, name: string): Preset => ({
 
 // Stands in for the Rust commands: creating leaves the active preset alone, and
 // deleting the active one leaves no preset active.
-let backend: { presets: Preset[]; activeId: string | null };
+let backend: { presets: Preset[]; activeId: string | null; inboxPending: number };
 
 beforeEach(() => {
   localStorage.clear();
-  backend = { presets: [preset("work", "Work"), preset("home", "Home")], activeId: "work" };
+  backend = {
+    presets: [preset("work", "Work"), preset("home", "Home")],
+    activeId: "work",
+    inboxPending: 0,
+  };
   mocks.invoke.mockReset();
   mocks.invoke.mockImplementation(async (cmd: string, args?: { id?: string; name?: string }) => {
     switch (cmd) {
@@ -45,6 +53,17 @@ beforeEach(() => {
         return null;
       case "check_app_update":
         return { has_update: false };
+      case "list_inbox_items":
+        return {
+          items: [],
+          total_items: backend.inboxPending,
+          library_match_count: 0,
+          vendor_bundled_count: 0,
+          third_party_count: 0,
+          ignored_count: 0,
+          external_owned_count: 0,
+          targets: [],
+        };
       default:
         return [];
     }
@@ -130,4 +149,30 @@ it("opens a new preset without making it the active one", async () => {
   expect(presetNames(node)).toEqual(["Work", "Home", "Web Dev"]);
   expect(presetState(node)).toBe("viewed=Web Dev active=Work");
   expect(deploymentCalls()).toEqual([]);
+});
+
+it("shows a non-alarming pending badge when inbox has items and opens Sync Inbox on click", async () => {
+  backend.inboxPending = 3;
+  const onOpen = vi.fn();
+  const unsub = onOpenSyncInbox(onOpen);
+
+  const node = await renderSidebar();
+
+  const badge = node.querySelector('[data-testid="sidebar-inbox-badge"]');
+  expect(badge?.textContent).toBe("3");
+  expect(badge?.className).not.toContain("red-");
+
+  const trigger = Array.from(node.querySelectorAll("button")).find((btn) =>
+    btn.textContent?.includes("sidebar.syncInbox")
+  )!;
+  await click(trigger);
+  expect(onOpen).toHaveBeenCalledWith({ targetId: null });
+
+  backend.inboxPending = 0;
+  await act(async () => {
+    notifySyncInboxChanged();
+  });
+  expect(node.querySelector('[data-testid="sidebar-inbox-badge"]')).toBeNull();
+
+  unsub();
 });
