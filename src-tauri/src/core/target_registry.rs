@@ -1588,12 +1588,18 @@ pub(crate) fn delete_deployment_target_in_conn(
     };
     if kind == TargetKind::GlobalAgent.as_str() {
         // Scope legacy `skill_targets` deletion strictly to registrations owned
-        // by this target so deleting one volume's target never wipes sibling
-        // `global_agent` targets for the same tool on other volumes (M5).
+        // by this target so deleting one target never wipes sibling `global_agent`
+        // targets for the same tool (including nested/enclosing roots, M5).
         conn.execute(
             "DELETE FROM skill_targets
              WHERE tool = ?1
-               AND skill_id IN (SELECT skill_id FROM deployments WHERE target_id = ?2)",
+               AND skill_id IN (SELECT skill_id FROM deployments WHERE target_id = ?2)
+               AND skill_id NOT IN (
+                   SELECT d.skill_id
+                   FROM deployments d
+                   INNER JOIN deployment_targets t ON t.id = d.target_id
+                   WHERE t.kind = 'global_agent' AND t.agent_key = ?1 AND t.id != ?2
+               )",
             params![agent_key, id],
         )?;
 
@@ -1610,9 +1616,17 @@ pub(crate) fn delete_deployment_target_in_conn(
             conn.execute("DELETE FROM skill_targets WHERE tool = ?1", params![agent_key])?;
         } else if !skills_dir.trim().is_empty() {
             let scoped_ids: Vec<String> = {
-                let mut stmt =
-                    conn.prepare("SELECT id, target_path FROM skill_targets WHERE tool = ?1")?;
-                let rows = stmt.query_map(params![agent_key], |row| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, target_path FROM skill_targets
+                     WHERE tool = ?1
+                       AND skill_id NOT IN (
+                           SELECT d.skill_id
+                           FROM deployments d
+                           INNER JOIN deployment_targets t ON t.id = d.target_id
+                           WHERE t.kind = 'global_agent' AND t.agent_key = ?1 AND t.id != ?2
+                       )",
+                )?;
+                let rows = stmt.query_map(params![agent_key, id], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -3500,6 +3514,81 @@ mod tests {
         assert!(same_platform_path(
             &remaining_legacy[0].target_path,
             "D:/new/skills/two"
+        ));
+    }
+
+    #[test]
+    fn r2_signoff_m5_deleting_enclosing_secondary_target_preserves_surviving_primary_legacy_row() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("m5-enclosing-delete.db");
+        let seed = SkillStore::new(&db_path).unwrap();
+        drop(seed);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA foreign_keys=OFF;
+                DROP TABLE target_entries;
+                DROP TABLE deployments;
+                DROP TABLE deployment_targets;
+                PRAGMA user_version = 9;
+                PRAGMA foreign_keys=ON;
+
+                INSERT INTO settings (key, value)
+                VALUES ('custom_tool_paths', '{"claude_code":"C:/agents/skills"}');
+
+                INSERT INTO skills (id, name, source_type, central_path, enabled, created_at, updated_at, status)
+                VALUES
+                    ('s-one', 'one', 'local', 'C:\center\one', 1, 10, 10, 'ok'),
+                    ('s-two', 'two', 'local', 'C:\center\two', 1, 10, 10, 'ok');
+
+                INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at)
+                VALUES
+                    ('t-1', 's-one', 'claude_code', 'C:/agents/skills/one', 'symlink', 'ok', 100),
+                    ('t-2', 's-two', 'claude_code', 'C:/agents/two', 'symlink', 'ok', 200);
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Migration binds `s-one` to primary (`C:/agents/skills`) and `s-two` to an
+        // enclosing secondary target (`global:claude_code:legacy:*` rooted at `C:/agents`).
+        let store = SkillStore::new(&db_path).unwrap();
+        let targets = store
+            .list_deployment_targets_by_kind(TargetKind::GlobalAgent)
+            .unwrap();
+        let secondary = targets
+            .iter()
+            .find(|t| t.agent_key == "claude_code" && t.id.starts_with("global:claude_code:legacy:"))
+            .expect("enclosing secondary target must exist");
+        assert!(same_platform_path(&secondary.skills_dir, "C:/agents"));
+
+        // Deleting only the enclosing secondary target must remove `s-two` from both
+        // representations while preserving `s-one` in BOTH unified and legacy tables.
+        assert!(store.delete_deployment_target(&secondary.id).unwrap());
+
+        assert!(
+            store.list_deployments_for_skill("s-two").unwrap().is_empty(),
+            "deleted secondary skill must have 0 unified deployments"
+        );
+        assert!(
+            store.get_targets_for_skill("s-two").unwrap().is_empty(),
+            "deleted secondary skill must have 0 legacy skill_targets rows"
+        );
+        assert_eq!(
+            store.list_deployments_for_skill("s-one").unwrap().len(),
+            1,
+            "surviving primary skill must retain 1 unified deployment"
+        );
+        let surviving_legacy = store.get_targets_for_skill("s-one").unwrap();
+        assert_eq!(
+            surviving_legacy.len(),
+            1,
+            "deleting enclosing secondary target must preserve surviving primary legacy row"
+        );
+        assert!(same_platform_path(
+            &surviving_legacy[0].target_path,
+            "C:/agents/skills/one"
         ));
     }
 }
