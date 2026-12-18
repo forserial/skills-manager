@@ -986,12 +986,12 @@ struct PathEvidence {
     memo: HashMap<PathBuf, PathBuf>,
     /// `(skill_id, tool, mode)` of every row, by the directory entry it names.
     rows: HashMap<PathBuf, Vec<(String, String, String)>>,
-    /// What this run itself wrote, as `(skill_id, mode)`. It outranks the
-    /// rows: they describe the previous deployment, this describes what is on
-    /// disk right now, and preferring them would make the second agent on a
+    /// What this run itself wrote, as `(skill_id, mode, deployed)`. It outranks
+    /// the rows: they describe the previous deployment, this describes what is
+    /// on disk right now, and preferring them would make the second agent on a
     /// shared path refuse the directory the first one just created after a
     /// mode change.
-    written: HashMap<PathBuf, (String, sync_engine::SyncMode)>,
+    written: HashMap<PathBuf, (String, sync_engine::SyncMode, Option<sync_engine::Deployment>)>,
     /// The tools this run deploys to each directory entry. Agents sharing a
     /// directory read one deployment, so its link fallback has to serve all of
     /// them (see [`PathEvidence::link_fallback`]).
@@ -1050,7 +1050,7 @@ impl PathEvidence {
 
     fn judge(&mut self, skill_id: &str, tool: &str, target: &Path) -> Evidence {
         let key = ownership_key(target, &mut self.memo);
-        if let Some((writer, mode)) = self.written.get(&key) {
+        if let Some((writer, mode, _)) = self.written.get(&key) {
             return if writer == skill_id {
                 Evidence::Own(mode.as_str().to_string())
             } else {
@@ -1078,7 +1078,19 @@ impl PathEvidence {
 
     fn wrote(&mut self, skill_id: &str, target: &Path, mode: sync_engine::SyncMode) {
         let key = ownership_key(target, &mut self.memo);
-        self.written.insert(key, (skill_id.to_string(), mode));
+        self.written
+            .insert(key, (skill_id.to_string(), mode, None));
+    }
+
+    fn wrote_deployment(
+        &mut self,
+        skill_id: &str,
+        target: &Path,
+        deployed: sync_engine::Deployment,
+    ) {
+        let key = ownership_key(target, &mut self.memo);
+        self.written
+            .insert(key, (skill_id.to_string(), deployed.mode, Some(deployed)));
     }
 
     /// The mode `skill_id` was written in at `target` earlier in this run. A
@@ -1088,8 +1100,23 @@ impl PathEvidence {
         let key = ownership_key(target, &mut self.memo);
         self.written
             .get(&key)
-            .filter(|(writer, _)| writer == skill_id)
-            .map(|(_, mode)| *mode)
+            .filter(|(writer, _, _)| writer == skill_id)
+            .map(|(_, mode, _)| *mode)
+    }
+
+    /// The full [`sync_engine::Deployment`] (including `written_tree_oid`)
+    /// recorded when `skill_id` was deployed to the physical directory matching
+    /// `target` via `ownership_key` earlier in this batch (`R2-06`).
+    fn written_deployment(
+        &mut self,
+        skill_id: &str,
+        target: &Path,
+    ) -> Option<sync_engine::Deployment> {
+        let key = ownership_key(target, &mut self.memo);
+        self.written
+            .get(&key)
+            .filter(|(writer, _, _)| writer == skill_id)
+            .and_then(|(_, _, dep)| dep.clone())
     }
 
     fn plan(&mut self, tool: &str, target: &Path) {
@@ -1143,7 +1170,7 @@ impl PathEvidence {
         let key = ownership_key(target, &mut self.memo);
         self.written
             .get(&key)
-            .is_some_and(|(writer, _)| writer != skill_id)
+            .is_some_and(|(writer, _, _)| writer != skill_id)
     }
 }
 
@@ -1566,7 +1593,8 @@ pub fn sync_desired_targets(
         }
         if let Some(written) = shared_write {
             // Another agent sharing this directory was written earlier in
-            // this run: record that deployment rather than write it again.
+            // this run: record that deployment (including copy base pin) rather
+            // than write it again (`R2-06`).
             let record = adopted_target_record(
                 &desired.skill_id,
                 &desired.tool,
@@ -1574,7 +1602,12 @@ pub fn sync_desired_targets(
                 written.as_str().to_string(),
                 desired.source_hash.clone(),
             );
-            if let Err(e) = store.insert_target(&record) {
+            let persist_res = match evidence.written_deployment(&desired.skill_id, &desired.target)
+            {
+                Some(dep) => persist_global_target_with_base(store, &record, &dep),
+                None => store.insert_target(&record).map_err(AppError::db),
+            };
+            if let Err(e) = persist_res {
                 log::warn!(
                     "Failed to insert shared target for skill {}: {e}",
                     desired.skill_id
@@ -1621,7 +1654,7 @@ pub fn sync_desired_targets(
         ) {
             Ok(deployed) => {
                 let actual_mode = deployed.mode;
-                evidence.wrote(&desired.skill_id, &desired.target, actual_mode);
+                evidence.wrote_deployment(&desired.skill_id, &desired.target, deployed.clone());
                 journal_written_copy(
                     store,
                     &mut evidence,
@@ -1938,7 +1971,8 @@ pub fn sync_skill_to_active_scenario(
 
                 let mode = sync_engine::sync_mode_for_tool(&adapter.key, configured_mode.as_deref());
                 if let Some(written) = evidence.written_mode(skill_id, &target) {
-                    // As in `sync_desired_targets`: one write per directory.
+                    // As in `sync_desired_targets`: one write per directory,
+                    // preserving the copy base pin via `ownership_key` (`R2-06`).
                     let record = adopted_target_record(
                         skill_id,
                         &adapter.key,
@@ -1946,7 +1980,11 @@ pub fn sync_skill_to_active_scenario(
                         written.as_str().to_string(),
                         skill.content_hash.clone(),
                     );
-                    if let Err(e) = store.insert_target(&record) {
+                    let persist_res = match evidence.written_deployment(skill_id, &target) {
+                        Some(dep) => persist_global_target_with_base(store, &record, &dep),
+                        None => store.insert_target(&record).map_err(AppError::db),
+                    };
+                    if let Err(e) = persist_res {
                         log::warn!("Failed to insert shared target for skill {skill_id}: {e}");
                     }
                     continue;
@@ -1997,7 +2035,7 @@ pub fn sync_skill_to_active_scenario(
                 ) {
                     Ok(deployed) => {
                         let actual_mode = deployed.mode;
-                        evidence.wrote(skill_id, &target, actual_mode);
+                        evidence.wrote_deployment(skill_id, &target, deployed.clone());
                         journal_written_copy(
                             store,
                             &mut evidence,
@@ -2674,8 +2712,6 @@ fn apply_add(
     let mut failed = 0usize;
     let mut left = 0usize;
     let mut snapshot_errors: Vec<String> = Vec::new();
-    let mut batch_deployments: HashMap<(String, PathBuf), sync_engine::Deployment> =
-        HashMap::new();
     for pair in &plan {
         let PlannedPair {
             skill,
@@ -2685,9 +2721,10 @@ fn apply_add(
             mode,
         } = pair;
         let skill_id = &skill.id;
-        // Several tools can resolve to one skills directory, so two pairs of
-        // this batch may name the same path. It is written once, for all of
-        // them, and every later pair records that write (including base OID).
+        // Several tools can resolve to one skills directory (even under
+        // different path spellings such as `root` vs `root/child/..`), so two
+        // pairs of this batch may share an `ownership_key`. It is written once,
+        // and every later pair records that write with its copy base OID (`R2-06`).
         if let Some(written) = evidence.written_mode(skill_id, target) {
             let record = adopted_target_record(
                 skill_id,
@@ -2696,8 +2733,8 @@ fn apply_add(
                 written.as_str().to_string(),
                 skill.content_hash.clone(),
             );
-            let persist_res = match batch_deployments.get(&(skill_id.clone(), target.clone())) {
-                Some(dep) => persist_global_target_with_base(store, &record, dep),
+            let persist_res = match evidence.written_deployment(skill_id, target) {
+                Some(dep) => persist_global_target_with_base(store, &record, &dep),
                 None => store.insert_target(&record).map_err(AppError::db),
             };
             match persist_res {
@@ -2710,6 +2747,11 @@ fn apply_add(
                     log::warn!(
                         "apply_skills_to_tools: failed to insert shared target for skill {skill_id} / {tool_key}: {e}"
                     );
+                    if e.message.contains("baseline tree")
+                        || e.message.contains("pin deployment base tree")
+                    {
+                        snapshot_errors.push(format!("{tool_key} ({}): {e}", target.display()));
+                    }
                 }
             }
             continue;
@@ -2739,8 +2781,7 @@ fn apply_add(
         match sync_engine::deploy_skill_with_fallback(source, target, *mode, policy, fallback) {
             Ok(deployed) => {
                 let actual_mode = deployed.mode;
-                evidence.wrote(skill_id, target, actual_mode);
-                batch_deployments.insert((skill_id.clone(), target.clone()), deployed.clone());
+                evidence.wrote_deployment(skill_id, target, deployed.clone());
                 journal_written_copy(
                     store,
                     &mut evidence,
@@ -3445,6 +3486,113 @@ mod sync_desired_targets_tests {
         );
 
         central_repo::set_test_base_dir_override(None);
+    }
+
+    #[test]
+    fn signoff_global_shared_dir_different_spellings_pins_both_readers() {
+        struct OverrideGuard;
+        impl Drop for OverrideGuard {
+            fn drop(&mut self) {
+                central_repo::set_test_base_dir_override(None);
+                central_repo::set_test_home_dir_override(None);
+                central_repo::set_test_config_path_override(None);
+            }
+        }
+
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempdir().unwrap();
+        let base = tmp.path().join("repo");
+        central_repo::set_test_base_dir_override(Some(base.clone()));
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(tmp.path().join("config.json")));
+        let _overrides = OverrideGuard;
+
+        fs::create_dir_all(central_repo::skills_dir()).unwrap();
+        let store = SkillStore::new(&base.join("test.db")).unwrap();
+
+        let shared_root = tmp.path().join("shared-global-skills");
+        let child_dir = shared_root.join("child");
+        fs::create_dir_all(&child_dir).unwrap();
+        let aliased_root = child_dir.join("..");
+
+        let overrides = serde_json::json!({
+            "codex": shared_root.to_string_lossy().to_string(),
+            "hermes": aliased_root.to_string_lossy().to_string(),
+        });
+        store
+            .set_setting("custom_tool_paths", &overrides.to_string())
+            .unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let central = central_repo::skills_dir().join("shared-spell-skill");
+        fs::create_dir_all(&central).unwrap();
+        fs::write(
+            central.join("SKILL.md"),
+            "---\nname: shared-spell-skill\ndescription: test\n---\n# body\n",
+        )
+        .unwrap();
+        let hash = super::content_hash::hash_directory(&central).unwrap();
+        let skill_id = "s-shared-spell";
+        store
+            .insert_skill(&SkillRecord {
+                id: skill_id.to_string(),
+                name: "shared-spell-skill".to_string(),
+                description: Some("test".to_string()),
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: central.to_string_lossy().to_string(),
+                content_hash: Some(hash),
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        let written = add_skills_to_tools(
+            &store,
+            &[skill_id.to_string()],
+            &["codex".to_string(), "hermes".to_string()],
+        )
+        .unwrap();
+        assert!(written.contains(&(skill_id.to_string(), "codex".to_string())));
+        assert!(written.contains(&(skill_id.to_string(), "hermes".to_string())));
+
+        let deps = store.list_deployments_for_skill(skill_id).unwrap();
+        assert_eq!(
+            deps.len(),
+            2,
+            "both sharing global readers must have deployment records"
+        );
+        let first_oid = deps[0]
+            .deployed_tree_oid
+            .as_deref()
+            .expect("first global reader must have deployed_tree_oid");
+        for dep in &deps {
+            assert_eq!(
+                dep.deployed_tree_oid.as_deref(),
+                Some(first_oid),
+                "shared global reader ({}) must persist matching deployed_tree_oid",
+                dep.target_id
+            );
+            assert_eq!(
+                crate::core::baseline::pinned_deployment_tree_oid(&dep.id)
+                    .unwrap()
+                    .as_deref(),
+                Some(first_oid),
+                "shared global reader ({}) must have a verified Git ref pin",
+                dep.target_id
+            );
+        }
+        drop(store);
     }
 }
 

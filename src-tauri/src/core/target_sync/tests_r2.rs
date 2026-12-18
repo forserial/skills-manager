@@ -851,16 +851,93 @@ fn review_r2_merge_keeps_shipped_file_in_shared_tree() {
     );
 }
 
+#[test]
+fn signoff_sweep_preserves_valid_oid_on_transient_ref_lock_contention() {
+    let fx = Fixture::new();
+    let skill = fx.create_skill("s-r204c", "r204c-skill", "local", &[("SKILL.md", "# v1\n")]);
+    let target_root = fx.scratch.path().join("hermes-r204c");
+    let target = fx.create_target(
+        "t-r204c",
+        TargetKind::AgentInstance,
+        "hermes",
+        &target_root,
+        Some("copy"),
+        false,
+    );
+    let dep = fx.deploy_copy("dep-r204c", &skill, &target, "r204c-skill");
+    let orig_oid = dep.deployed_tree_oid.clone().unwrap();
+
+    // Remove the ref while keeping the valid tree object in `baselines.git`,
+    // then hold a `.lock` file to simulate transient libgit2 ref contention (`R2-04`).
+    baseline::forget_deployment_tree(&dep.id);
+    assert!(baseline::pinned_deployment_tree_oid(&dep.id).unwrap().is_none());
+
+    let lock_path = central_repo::cache_dir()
+        .join("baselines.git")
+        .join("refs")
+        .join("deployments")
+        .join(format!("{}.lock", dep.id));
+    fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    fs::write(&lock_path, "locked").unwrap();
+
+    let err = baseline::sweep_deployment_refs_detailed(&fx.store)
+        .expect_err("transient ref lock contention during pin repair must return Err");
+    assert!(
+        err.to_string().contains(&dep.id),
+        "sweep error should identify deployment {}: {err:#}",
+        dep.id
+    );
+    assert_eq!(
+        fx.store
+            .get_deployment(&dep.id)
+            .unwrap()
+            .unwrap()
+            .deployed_tree_oid
+            .as_deref(),
+        Some(orig_oid.as_str()),
+        "valid recorded deployed_tree_oid must NOT be cleared on transient ref write failure"
+    );
+
+    // Once contention clears, a subsequent sweep repairs the missing pin cleanly.
+    fs::remove_file(&lock_path).unwrap();
+    let report = baseline::sweep_deployment_refs_detailed(&fx.store).unwrap();
+    assert_eq!(report.repaired, 1);
+    assert_eq!(report.pruned, 0);
+    assert!(report.irrecoverable.is_empty());
+    assert_eq!(
+        baseline::pinned_deployment_tree_oid(&dep.id).unwrap().as_deref(),
+        Some(orig_oid.as_str())
+    );
+    assert_eq!(
+        fx.store
+            .get_deployment(&dep.id)
+            .unwrap()
+            .unwrap()
+            .deployed_tree_oid
+            .as_deref(),
+        Some(orig_oid.as_str())
+    );
+}
+
 // ── R2-12: Unix permission mode computation (all OS) & physical publication (Unix) ──
 
 #[test]
 fn review_r2_unix_mode_computation_preserves_restrictive_permissions() {
+    // Unchanged executable status: exact observed bits preserved verbatim (including asymmetric modes).
     assert_eq!(safety::compute_file_unix_mode(Some(0o600), false), 0o600);
-    assert_eq!(safety::compute_file_unix_mode(Some(0o700), true), 0o700);
     assert_eq!(safety::compute_file_unix_mode(Some(0o640), false), 0o640);
+    assert_eq!(safety::compute_file_unix_mode(Some(0o700), true), 0o700);
+    assert_eq!(safety::compute_file_unix_mode(Some(0o744), true), 0o744);
+    assert_eq!(safety::compute_file_unix_mode(Some(0o750), true), 0o750);
+    assert_eq!(safety::compute_file_unix_mode(Some(0o711), true), 0o711);
+
+    // Executable status toggled: derive or strip execute bits without widening unread scopes.
     assert_eq!(safety::compute_file_unix_mode(Some(0o600), true), 0o700);
     assert_eq!(safety::compute_file_unix_mode(Some(0o640), true), 0o750);
     assert_eq!(safety::compute_file_unix_mode(Some(0o700), false), 0o600);
+    assert_eq!(safety::compute_file_unix_mode(Some(0o744), false), 0o644);
+
+    // No observed source mode: fall back to standard defaults.
     assert_eq!(safety::compute_file_unix_mode(None, false), 0o644);
     assert_eq!(safety::compute_file_unix_mode(None, true), 0o755);
 }
@@ -879,11 +956,17 @@ fn review_r2_unix_publication_preserves_0600_and_0700_modes() {
             ("SKILL.md", "# v1\n"),
             ("secret.conf", "token=1\n"),
             ("run.sh", "#!/bin/sh\necho ok\n"),
+            ("owner-exec.sh", "#!/bin/sh\necho owner\n"),
         ],
     );
     let central_dir = PathBuf::from(&skill.central_path);
     fs::set_permissions(central_dir.join("secret.conf"), fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(central_dir.join("run.sh"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        central_dir.join("owner-exec.sh"),
+        fs::Permissions::from_mode(0o744),
+    )
+    .unwrap();
 
     let target_root = fx.scratch.path().join("hermes-r212");
     let target = fx.create_target(
@@ -897,7 +980,7 @@ fn review_r2_unix_publication_preserves_0600_and_0700_modes() {
     let dep = fx.deploy_copy("dep-r212", &skill, &target, "r212-skill");
     let target_dir = PathBuf::from(&dep.target_path);
 
-    // Push library update -> target MUST preserve 0600 and 0700 verbatim!
+    // Push library update -> target MUST preserve 0600, 0700, and asymmetric 0744 verbatim!
     fs::write(central_dir.join("secret.conf"), "token=2\n").unwrap();
     fs::set_permissions(central_dir.join("secret.conf"), fs::Permissions::from_mode(0o600)).unwrap();
     push_to_target(&fx.store, &dep.id, false, false).unwrap();
@@ -910,8 +993,16 @@ fn review_r2_unix_publication_preserves_0600_and_0700_modes() {
         fs::metadata(target_dir.join("run.sh")).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    assert_eq!(
+        fs::metadata(target_dir.join("owner-exec.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o744
+    );
 
-    // Pull target update -> central MUST preserve 0600 and 0700 verbatim!
+    // Pull target update -> central MUST preserve 0600, 0700, and asymmetric 0744 verbatim!
     fs::write(target_dir.join("run.sh"), "#!/bin/sh\necho v2\n").unwrap();
     fs::set_permissions(target_dir.join("run.sh"), fs::Permissions::from_mode(0o700)).unwrap();
     pull_from_target(&fx.store, &dep.id, false, false).unwrap();
@@ -923,5 +1014,38 @@ fn review_r2_unix_publication_preserves_0600_and_0700_modes() {
     assert_eq!(
         fs::metadata(central_dir.join("run.sh")).unwrap().permissions().mode() & 0o777,
         0o700
+    );
+    assert_eq!(
+        fs::metadata(central_dir.join("owner-exec.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o744
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn signoff_unix_preview_tempdirs_are_owner_only_0700() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let staged = safety::StagedTargetSync::new_preview_temp().unwrap();
+    assert_eq!(
+        fs::metadata(&staged.root).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "preview staging tempdir must have 0700 permissions on Unix"
+    );
+
+    let private_dir =
+        crate::core::skill_store::create_private_tempdir("skills-manager-ro-test-").unwrap();
+    assert_eq!(
+        fs::metadata(private_dir.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700,
+        "read-only snapshot tempdir helper must have 0700 permissions on Unix"
     );
 }

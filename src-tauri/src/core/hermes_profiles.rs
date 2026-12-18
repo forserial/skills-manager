@@ -1143,8 +1143,10 @@ impl HubLockIndex {
             return true;
         }
         if self.case_insensitive {
-            let folded = candidate.to_lowercase();
-            return set.iter().any(|entry| entry.to_lowercase() == folded);
+            let folded = crate::core::target_registry::fold_relative_path_for_fs(candidate, true);
+            return set.iter().any(|entry| {
+                crate::core::target_registry::fold_relative_path_for_fs(entry, true) == folded
+            });
         }
         false
     }
@@ -1570,12 +1572,29 @@ not valid json
         );
 
         let posix_skills_dir = Path::new("/home/alice/.hermes/skills");
-        let posix_idx = HubLockIndex::parse(bom_raw, posix_skills_dir);
-        assert!(posix_idx.is_hub_installed("Community/Hub-Alpha", None, "other"));
-        assert!(
-            !posix_idx.is_hub_installed("community/hub-alpha", None, "other"),
-            "POSIX skills_dir must keep case-sensitive matching"
-        );
+        {
+            let _cs_guard =
+                crate::core::target_registry::set_test_case_insensitive_override(|_| Some(false));
+            let posix_cs_idx = HubLockIndex::parse(bom_raw, posix_skills_dir);
+            assert!(posix_cs_idx.is_hub_installed("Community/Hub-Alpha", None, "other"));
+            assert!(
+                !posix_cs_idx.is_hub_installed("community/hub-alpha", None, "other"),
+                "case-sensitive POSIX skills_dir must keep case-sensitive matching"
+            );
+        }
+        {
+            let _ci_guard =
+                crate::core::target_registry::set_test_case_insensitive_override(|_| Some(true));
+            let posix_ci_idx = HubLockIndex::parse(bom_raw, posix_skills_dir);
+            assert!(
+                posix_ci_idx.is_hub_installed("community/hub-alpha", None, "other"),
+                "case-insensitive POSIX skills_dir (e.g. macOS APFS) must match case-insensitively"
+            );
+            assert!(
+                posix_ci_idx.is_hub_installed("anywhere", Some("hub-alpha"), "dir"),
+                "case-insensitive POSIX skills_dir must match Hub key case-insensitively"
+            );
+        }
     }
 
     #[test]

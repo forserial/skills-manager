@@ -911,21 +911,14 @@ fn probe_posix_case_insensitivity(path: &std::path::Path) -> bool {
 
     #[cfg(unix)]
     {
-        let mut cursor = Some(existing_dir);
-        while let Some(cur) = cursor {
-            if let (Some(parent), Some(name)) =
-                (cur.parent(), cur.file_name().and_then(|n| n.to_str()))
-            {
-                if let Some(toggled) = toggle_first_ascii_alpha(name) {
-                    let alt = parent.join(toggled);
-                    if let Some(same) = paths_share_unix_inode(cur, &alt) {
-                        return same;
-                    }
-                }
-            }
-            cursor = cur.parent();
-        }
+        use std::os::unix::fs::MetadataExt;
+        let existing_dev = std::fs::symlink_metadata(existing_dir)
+            .ok()
+            .map(|meta| meta.dev());
 
+        // Probe children inside `existing_dir` first so a bare mountpoint root
+        // (e.g. a case-sensitive volume mounted under case-insensitive `/Volumes`)
+        // tests its own filesystem before walking upward.
         if let Ok(entries) = std::fs::read_dir(existing_dir) {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
@@ -937,6 +930,30 @@ fn probe_posix_case_insensitivity(path: &std::path::Path) -> bool {
                     }
                 }
             }
+        }
+
+        let mut cursor = Some(existing_dir);
+        while let Some(cur) = cursor {
+            if let (Some(parent), Some(name)) =
+                (cur.parent(), cur.file_name().and_then(|n| n.to_str()))
+            {
+                // Stop before crossing a mountpoint boundary onto a parent volume
+                // with a different device ID.
+                if let (Some(dev), Ok(parent_meta)) =
+                    (existing_dev, std::fs::symlink_metadata(parent))
+                {
+                    if parent_meta.dev() != dev {
+                        break;
+                    }
+                }
+                if let Some(toggled) = toggle_first_ascii_alpha(name) {
+                    let alt = parent.join(toggled);
+                    if let Some(same) = paths_share_unix_inode(cur, &alt) {
+                        return same;
+                    }
+                }
+            }
+            cursor = cur.parent();
         }
     }
 
@@ -1311,14 +1328,24 @@ pub(crate) fn delete_global_target_deployment(
     Ok(())
 }
 
-fn same_relative_path(a: &str, b: &str, case_insensitive: bool) -> bool {
+/// Canonical lookup key for a skill's relative path under a target root (`R2-03`).
+///
+/// Normalizes `\` to `/` and trims surrounding slashes. When `case_insensitive`
+/// is `true`, applies Unicode NFC normalization followed by Unicode case folding
+/// (`caseless::default_case_fold_str`), matching `merge_plan::fold_merge_path`.
+pub(crate) fn fold_relative_path_for_fs(rel: &str, case_insensitive: bool) -> String {
+    let normalized = normalize_relative_path(rel);
     if case_insensitive {
-        let a_nfc: String = a.nfc().collect();
-        let b_nfc: String = b.nfc().collect();
-        a_nfc.to_lowercase() == b_nfc.to_lowercase()
+        let nfc: String = normalized.nfc().collect();
+        caseless::default_case_fold_str(&nfc)
     } else {
-        a == b
+        normalized
     }
+}
+
+fn same_relative_path(a: &str, b: &str, case_insensitive: bool) -> bool {
+    fold_relative_path_for_fs(a, case_insensitive)
+        == fold_relative_path_for_fs(b, case_insensitive)
 }
 
 fn delete_non_matching_deployments_in_target(

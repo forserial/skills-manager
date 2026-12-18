@@ -1,11 +1,187 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::audit_log::{AuditDraft, AuditEntry};
 use super::crypto;
+
+/// Create an OS temporary directory with owner-only (`0o700`) permissions on
+/// Unix before any files are written inside (`R2-14` security fix).
+pub(crate) fn create_private_tempdir(prefix: &str) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder
+        .tempdir()
+        .with_context(|| format!("failed to create private temporary directory ({prefix})"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .with_context(|| {
+                format!(
+                    "failed to enforce 0700 permissions on temporary directory {}",
+                    dir.path().display()
+                )
+            })?;
+    }
+    Ok(dir)
+}
+
+#[cfg(test)]
+type AfterRoMainCopyHook = Box<dyn FnMut(&Path) -> Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_RO_MAIN_COPY_HOOK: std::cell::RefCell<Option<AfterRoMainCopyHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct AfterRoMainCopyGuard(());
+
+#[cfg(test)]
+impl Drop for AfterRoMainCopyGuard {
+    fn drop(&mut self) {
+        AFTER_RO_MAIN_COPY_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn on_after_ro_main_copy(
+    hook: impl FnMut(&Path) -> Result<()> + 'static,
+) -> AfterRoMainCopyGuard {
+    AFTER_RO_MAIN_COPY_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    AfterRoMainCopyGuard(())
+}
+
+#[cfg(test)]
+fn invoke_after_ro_main_copy_hook(db_path: &Path) -> Result<()> {
+    AFTER_RO_MAIN_COPY_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(db_path)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn read_file_slice(path: &Path, offset: u64, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
+    match file.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DbSnapshotFingerprint {
+    db_len: u64,
+    db_modified: Option<std::time::SystemTime>,
+    /// SQLite database header bytes 24..28 (file change counter) + 92..96 (version-valid-for).
+    db_header_counters: Option<[u8; 8]>,
+    wal_exists: bool,
+    wal_len: u64,
+    wal_modified: Option<std::time::SystemTime>,
+    /// First 32 bytes of `-wal` (magic, format, page size, checkpoint seq, salt-1, salt-2, checksums).
+    wal_header: Option<[u8; 32]>,
+    shm_exists: bool,
+}
+
+fn read_db_snapshot_fingerprint(
+    db_path: &Path,
+    wal_path: &Path,
+    shm_path: &Path,
+) -> Result<DbSnapshotFingerprint> {
+    let db_meta = std::fs::metadata(db_path)
+        .with_context(|| format!("failed to stat {}", db_path.display()))?;
+    let mut change_counter = [0u8; 4];
+    let mut version_valid_for = [0u8; 4];
+    let db_header_counters = if read_file_slice(db_path, 24, &mut change_counter)?
+        && read_file_slice(db_path, 92, &mut version_valid_for)?
+    {
+        let mut combined = [0u8; 8];
+        combined[..4].copy_from_slice(&change_counter);
+        combined[4..].copy_from_slice(&version_valid_for);
+        Some(combined)
+    } else {
+        None
+    };
+
+    let (wal_exists, wal_len, wal_modified, wal_header) = match std::fs::metadata(wal_path) {
+        Ok(meta) => {
+            let mut hdr = [0u8; 32];
+            let wal_header = read_file_slice(wal_path, 0, &mut hdr)?.then_some(hdr);
+            (true, meta.len(), meta.modified().ok(), wal_header)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, 0, None, None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to stat {}", wal_path.display()))
+        }
+    };
+
+    Ok(DbSnapshotFingerprint {
+        db_len: db_meta.len(),
+        db_modified: db_meta.modified().ok(),
+        db_header_counters,
+        wal_exists,
+        wal_len,
+        wal_modified,
+        wal_header,
+        shm_exists: shm_path.exists(),
+    })
+}
+
+fn clear_snapshot_files(snapshot_db: &Path) {
+    let _ = std::fs::remove_file(snapshot_db);
+    let _ = std::fs::remove_file(sidecar_path(snapshot_db, "-wal"));
+    let _ = std::fs::remove_file(sidecar_path(snapshot_db, "-shm"));
+}
+
+/// Capture an ACID-consistent standalone SQLite copy of an active database into
+/// `snapshot_db` via `VACUUM INTO` using a strictly read-only source handle.
+///
+/// Only called when `-shm` already exists so opening `db_path` never creates a
+/// new sidecar in the live library (`R2-14`).
+fn snapshot_active_db_vacuum_into(db_path: &Path, snapshot_db: &Path) -> Result<()> {
+    clear_snapshot_files(snapshot_db);
+    let dst = snapshot_db
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 snapshot path: {}", snapshot_db.display()))?;
+    let src_conn =
+        Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    src_conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    src_conn
+        .execute("VACUUM INTO ?1", params![dst])
+        .with_context(|| {
+            format!(
+                "failed to create consistent read-only snapshot of {}",
+                db_path.display()
+            )
+        })?;
+    Ok(())
+}
 
 /// Settings keys whose values are encrypted at rest with AES-256-GCM.
 const SENSITIVE_KEYS: &[&str] = &["proxy_url", "git_backup_remote_url"];
@@ -240,28 +416,78 @@ impl SkillStore {
     /// migrations, WAL pragmas, `.secret.key` creation, audit recovery, or
     /// creating `-shm` sidecars in the live library (`CODEX-W2-24`, `R2-14`).
     ///
-    /// Copies the database file (and any `-wal`/`-shm` sidecars) into an
-    /// auto-deleted temp directory and enforces `PRAGMA query_only = ON` so
-    /// committed WAL frames are readable while the real `--skills-root`
-    /// directory gains zero files.
+    /// - When `-shm` already exists (an active WAL session is open), takes an
+    ///   ACID-consistent snapshot via `VACUUM INTO` over a read-only connection
+    ///   into a `0700` private temp directory so concurrent checkpoints cannot
+    ///   lose committed WAL frames.
+    /// - When `-shm` does not exist (quiescent DB or WAL-without-SHM backup),
+    ///   copies `.db` + optional `.db-wal` into the `0700` private temp
+    ///   directory inside a bounded fingerprint-verification loop so a mid-copy
+    ///   WAL checkpoint triggers a consistent retry (or active-DB fallback)
+    ///   while quiescent previews create zero `-shm` files in `--skills-root`.
     pub fn open_read_only(db_path: &Path) -> Result<Self> {
-        let snapshot_dir = tempfile::Builder::new()
-            .prefix("skills-manager-ro-")
-            .tempdir()?;
+        const MAX_SNAPSHOT_ATTEMPTS: usize = 8;
+
+        let snapshot_dir = create_private_tempdir("skills-manager-ro-")?;
         let db_file_name = db_path
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("invalid database path: {}", db_path.display()))?;
         let snapshot_db = snapshot_dir.path().join(db_file_name);
-        std::fs::copy(db_path, &snapshot_db)?;
+        let snapshot_wal = sidecar_path(&snapshot_db, "-wal");
+        let wal_path = sidecar_path(db_path, "-wal");
+        let shm_path = sidecar_path(db_path, "-shm");
 
-        for suffix in ["-wal", "-shm"] {
-            let mut src_os = db_path.as_os_str().to_os_string();
-            src_os.push(suffix);
-            let src_sidecar = PathBuf::from(src_os);
-            if src_sidecar.exists() {
-                let mut dst_os = snapshot_db.as_os_str().to_os_string();
-                dst_os.push(suffix);
-                std::fs::copy(&src_sidecar, PathBuf::from(dst_os))?;
+        let mut snapshot_ready = false;
+        for attempt in 0..MAX_SNAPSHOT_ATTEMPTS {
+            if shm_path.exists() {
+                snapshot_active_db_vacuum_into(db_path, &snapshot_db)?;
+                snapshot_ready = true;
+                break;
+            }
+
+            clear_snapshot_files(&snapshot_db);
+            let fp_before = read_db_snapshot_fingerprint(db_path, &wal_path, &shm_path)?;
+            if fp_before.shm_exists {
+                snapshot_active_db_vacuum_into(db_path, &snapshot_db)?;
+                snapshot_ready = true;
+                break;
+            }
+
+            std::fs::copy(db_path, &snapshot_db)?;
+
+            #[cfg(test)]
+            invoke_after_ro_main_copy_hook(db_path)?;
+
+            let mut sidecar_vanished = false;
+            if fp_before.wal_exists || wal_path.exists() {
+                match std::fs::copy(&wal_path, &snapshot_wal) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        sidecar_vanished = true;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+
+            let fp_after = read_db_snapshot_fingerprint(db_path, &wal_path, &shm_path)?;
+            if !sidecar_vanished && !fp_after.shm_exists && fp_before == fp_after {
+                snapshot_ready = true;
+                break;
+            }
+
+            if attempt + 1 < MAX_SNAPSHOT_ATTEMPTS {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if !snapshot_ready {
+            if shm_path.exists() {
+                snapshot_active_db_vacuum_into(db_path, &snapshot_db)?;
+            } else {
+                anyhow::bail!(
+                    "could not capture a consistent read-only snapshot of {} after {} attempts",
+                    db_path.display(),
+                    MAX_SNAPSHOT_ATTEMPTS
+                );
             }
         }
 
@@ -2372,5 +2598,115 @@ mod active_scenario_tests {
 
         store.clear_active_scenario_if("applied").unwrap();
         assert_eq!(store.get_active_scenario_id().unwrap(), None);
+    }
+
+    #[test]
+    fn signoff_open_read_only_survives_mid_copy_wal_checkpoint_and_keeps_zero_shm_when_quiescent() {
+        let tmp = tempdir().unwrap();
+
+        // Build a WAL DB with a committed marker kept in `-wal` (uncheckpointed).
+        let live_dir = tmp.path().join("live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let live_db = live_dir.join("skills-manager.db");
+        let live_store = SkillStore::new(&live_db).unwrap();
+        let reader_conn = Connection::open(&live_db).unwrap();
+        reader_conn
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM settings;")
+            .unwrap();
+        live_store
+            .set_setting("signoff_r214_marker", "committed_in_wal")
+            .unwrap();
+        let live_wal = sidecar_path(&live_db, "-wal");
+        let live_shm = sidecar_path(&live_db, "-shm");
+        assert!(live_wal.exists() && std::fs::metadata(&live_wal).unwrap().len() > 0);
+        assert!(live_shm.exists(), "active WAL session should hold -shm");
+
+        // (a) Active WAL DB (`-shm` exists): `open_read_only` uses `VACUUM INTO`
+        //     and reads the committed WAL marker cleanly.
+        {
+            let ro_active = SkillStore::open_read_only(&live_db).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = ro_active
+                    ._ro_snapshot_dir
+                    .as_ref()
+                    .expect("open_read_only must own private snapshot tempdir");
+                assert_eq!(
+                    std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+                    0o700,
+                    "read-only snapshot tempdir must be 0700 on Unix"
+                );
+            }
+            assert_eq!(
+                ro_active
+                    .get_setting("signoff_r214_marker")
+                    .unwrap()
+                    .as_deref(),
+                Some("committed_in_wal"),
+                "active WAL open_read_only must observe WAL-committed marker"
+            );
+        }
+
+        // Snapshot ONLY `.db` + `.db-wal` (NO `.db-shm`) into two clean directories.
+        let checkpoint_dir = tmp.path().join("mid-copy-checkpoint");
+        let quiescent_dir = tmp.path().join("quiescent-wal-only");
+        std::fs::create_dir_all(&checkpoint_dir).unwrap();
+        std::fs::create_dir_all(&quiescent_dir).unwrap();
+        for dir in [&checkpoint_dir, &quiescent_dir] {
+            std::fs::copy(&live_db, dir.join("skills-manager.db")).unwrap();
+            std::fs::copy(&live_wal, dir.join("skills-manager.db-wal")).unwrap();
+        }
+        let _ = reader_conn.execute_batch("ROLLBACK;");
+        drop(reader_conn);
+        drop(live_store);
+
+        // (b) Inject a SQLite WAL checkpoint (`PRAGMA wal_checkpoint(TRUNCATE)`)
+        //     right after the first `.db` copy and before `.db-wal` copy:
+        //     `open_read_only` must detect the mid-copy checkpoint, retry, and
+        //     still observe the pre-existing committed marker!
+        let checkpoint_db = checkpoint_dir.join("skills-manager.db");
+        assert!(!sidecar_path(&checkpoint_db, "-shm").exists());
+        let mut fired = false;
+        {
+            let _hook = on_after_ro_main_copy(move |path| {
+                if !fired {
+                    fired = true;
+                    let ckpt_conn = Connection::open(path)?;
+                    ckpt_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                    drop(ckpt_conn);
+                }
+                Ok(())
+            });
+            let ro_after_ckpt = SkillStore::open_read_only(&checkpoint_db).unwrap();
+            assert_eq!(
+                ro_after_ckpt
+                    .get_setting("signoff_r214_marker")
+                    .unwrap()
+                    .as_deref(),
+                Some("committed_in_wal"),
+                "open_read_only must survive a WAL checkpoint between main-file and WAL copy"
+            );
+        }
+
+        // (c) Quiescent WAL-only DB (`.db` + `.db-wal`, no `.db-shm`):
+        //     reads the WAL-committed marker while creating ZERO `-shm` sidecar!
+        let quiescent_db = quiescent_dir.join("skills-manager.db");
+        assert!(!sidecar_path(&quiescent_db, "-shm").exists());
+        {
+            let ro_quiescent = SkillStore::open_read_only(&quiescent_db).unwrap();
+            assert_eq!(
+                ro_quiescent
+                    .get_setting("signoff_r214_marker")
+                    .unwrap()
+                    .as_deref(),
+                Some("committed_in_wal"),
+                "quiescent WAL-only open_read_only must read WAL-committed marker"
+            );
+        }
+        assert!(
+            !sidecar_path(&quiescent_db, "-shm").exists(),
+            "quiescent WAL-only open_read_only must not create -shm in --skills-root"
+        );
     }
 }

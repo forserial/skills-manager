@@ -278,12 +278,7 @@ pub fn forget_deployment_locked(
 }
 
 fn rel_path_key(rel: &str, case_insensitive: bool) -> String {
-    let norm = target_registry::normalize_relative_path(rel);
-    if case_insensitive {
-        norm.to_lowercase()
-    } else {
-        norm
-    }
+    target_registry::fold_relative_path_for_fs(rel, case_insensitive)
 }
 
 fn ensure_target_wsl_running(target: &DeploymentTargetRecord, target_path: &str) -> Result<()> {

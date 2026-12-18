@@ -3066,6 +3066,11 @@ pub fn apply_project_deploy(
     store: &SkillStore,
     plan: &[ProjectDeployTarget],
 ) -> Result<(), AppError> {
+    // Serialize project deployment, reconciliation, ref pinning, and SQLite
+    // persistence under `RepoLock` so a concurrent `sweep_deployment_refs`
+    // cannot observe a freshly pinned ref before `deployed_tree_oid` is
+    // committed (`R2-04`).
+    let _repo_lock = RepoLock::acquire_foreground("apply project deploy").map_err(AppError::io)?;
     let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
     // Two agents can resolve to the same project skills root; write it once.
     let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -3163,6 +3168,18 @@ pub fn apply_project_deploy(
                 }
             };
             dep.deployed_tree_oid = Some(tree_oid.clone());
+            #[cfg(test)]
+            if let Err(err) = crate::core::target_sync::safety::invoke_before_db_commit_hook() {
+                let rb_note = match ref_pin.rollback() {
+                    Ok(()) => String::new(),
+                    Err(rb_err) => format!(" (ref rollback failed: {rb_err:#})"),
+                };
+                reader_errors.push(format!(
+                    "deployment {} (target {}): failed before persist: {err:#}{rb_note}",
+                    dep.id, dep.target_id
+                ));
+                continue;
+            }
             if let Err(err) = store.upsert_deployment(&dep) {
                 let rb_note = match ref_pin.rollback() {
                     Ok(()) => String::new(),
@@ -5722,5 +5739,73 @@ mod project_plan_tests {
                 dep.id
             );
         }
+    }
+
+    #[test]
+    fn signoff_project_deploy_serializes_with_concurrent_sweep() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = central_repo::skills_dir().join("sweep-race-skill");
+        write_skill(&skill_dir, "sweep-race-skill", "# project sweep race");
+        let skill = make_library_record("s-sweep-race", "sweep-race-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let proj_id = fx.project_id.clone();
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let plan = plan_project_deploy(
+            &fx.store,
+            &proj_id,
+            &[skill.id.clone()],
+            &["claude_code".to_string()],
+        )
+        .unwrap();
+
+        let db_path = fx._tmp.path().join("skills.db");
+        let sweep_handle: std::sync::Arc<
+            std::sync::Mutex<Option<std::thread::JoinHandle<baseline::DeploymentRefSweepReport>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sweep_handle_hook = std::sync::Arc::clone(&sweep_handle);
+
+        {
+            let _hook = crate::core::target_sync::safety::on_before_db_commit(move || {
+                let db_for_thread = db_path.clone();
+                let handle = std::thread::spawn(move || {
+                    let second_store = SkillStore::new(&db_for_thread).unwrap();
+                    baseline::sweep_deployment_refs_detailed(&second_store).unwrap()
+                });
+                // Give the sweep thread a head-start to hit `RepoLock` before SQLite writes.
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                *sweep_handle_hook.lock().unwrap() = Some(handle);
+                Ok(())
+            });
+            apply_project_deploy(&fx.store, &plan).unwrap();
+        }
+
+        let report = sweep_handle
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook should have spawned concurrent sweep thread")
+            .join()
+            .unwrap();
+        assert_eq!(
+            report.pruned, 0,
+            "concurrent sweep must wait for apply_project_deploy's RepoLock and never prune its pin"
+        );
+        assert!(report.irrecoverable.is_empty());
+
+        let deps = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert_eq!(deps.len(), 1);
+        let committed_oid = deps[0]
+            .deployed_tree_oid
+            .as_deref()
+            .expect("project deployment must persist deployed_tree_oid");
+        assert_eq!(
+            baseline::pinned_deployment_tree_oid(&deps[0].id)
+                .unwrap()
+                .as_deref(),
+            Some(committed_oid),
+            "project deployment ref pin must survive concurrent sweep"
+        );
     }
 }

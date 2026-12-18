@@ -1545,6 +1545,7 @@ pub(crate) fn sweep_deployment_refs_unlocked(
 
     let base_store = BaseStore { repo };
     let mut report = DeploymentRefSweepReport::default();
+    let mut repair_errors: Vec<String> = Vec::new();
 
     for dep_id in all_dep_ids {
         // Re-read the live row under RepoLock before mutating/deleting its ref (`R2-04`).
@@ -1582,10 +1583,21 @@ pub(crate) fn sweep_deployment_refs_unlocked(
                 });
 
                 if let Some(oid) = valid_tree_oid {
-                    if base_store.pin_deployment_tree(&dep_id, oid).is_ok() {
-                        report.repaired += 1;
-                        continue;
+                    match base_store.pin_deployment_tree(&dep_id, oid) {
+                        Ok(()) => {
+                            report.repaired += 1;
+                        }
+                        Err(err) => {
+                            // Valid readable tree object in `baselines.git`, but writing
+                            // the ref failed (e.g. transient ref-lock contention): keep
+                            // the valid recorded OID in SQLite and report the failure so
+                            // a subsequent sweep can retry pin repair cleanly (`R2-04`).
+                            repair_errors.push(format!(
+                                "deployment {dep_id} (tree {expected_oid}): {err:#}"
+                            ));
+                        }
                     }
+                    continue;
                 }
 
                 // Recorded tree OID is missing or corrupt in `baselines.git`:
@@ -1599,6 +1611,14 @@ pub(crate) fn sweep_deployment_refs_unlocked(
                 report.irrecoverable.push(dep_id);
             }
         }
+    }
+
+    if !repair_errors.is_empty() {
+        bail!(
+            "failed to repair {} deployment ref pin(s) while retaining valid recorded OIDs: {}",
+            repair_errors.len(),
+            repair_errors.join("; ")
+        );
     }
 
     Ok(report)

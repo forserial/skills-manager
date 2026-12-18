@@ -265,12 +265,7 @@ fn is_link_kind(kind: EntryKind) -> bool {
 }
 
 fn rel_key(rel: &str, case_insensitive: bool) -> String {
-    let normalized = target_registry::normalize_relative_path(rel);
-    if case_insensitive {
-        normalized.to_lowercase()
-    } else {
-        normalized
-    }
+    target_registry::fold_relative_path_for_fs(rel, case_insensitive)
 }
 
 fn walk_target_root_readonly(skills_root: &Path, recursive: bool) -> WalkOutcome {
@@ -5258,5 +5253,66 @@ mod tests {
         assert_eq!(new_lower.user_disposition, UserDisposition::Inbox);
         let sib = entries.iter().find(|e| e.relative_path == "Sibling").unwrap();
         assert_eq!(sib.user_disposition, UserDisposition::Inbox);
+    }
+
+    #[test]
+    fn signoff_nfc_nfd_rename_preserves_ignored_disposition() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("signoff-nfc-nfd.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let nfc_name = "caf\u{00e9}";
+        let nfd_name = "cafe\u{0301}";
+        let root = scratch.path().join("hermes-nfc-nfd");
+        write_skill(&root.join(nfc_name), "cafe", "# cafe body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:nfcnfd",
+            "Hermes (nfcnfd)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Force case-insensitive / normalizing volume policy (`R2-03`).
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entries_before = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries_before.len(), 1);
+        let before = entries_before[0].clone();
+        set_inbox_entry_disposition_internal(&store, &before.id, UserDisposition::Ignored).unwrap();
+
+        let tmp_name = root.join("cafe_tmp_rename");
+        fs::rename(root.join(&before.relative_path), &tmp_name).unwrap();
+        fs::rename(&tmp_name, root.join(nfd_name)).unwrap();
+
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        assert!(scan_deployment_target_internal(&fresh_store, &target.id).unwrap().complete);
+
+        let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(
+            entries_after.len(),
+            1,
+            "NFC -> NFD rename on an insensitive volume must update the single row in place, got: {:?}",
+            entries_after
+                .iter()
+                .map(|e| (&e.relative_path, e.user_disposition))
+                .collect::<Vec<_>>()
+        );
+        let after = &entries_after[0];
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.first_seen_at, before.first_seen_at);
+        assert_eq!(after.user_disposition, UserDisposition::Ignored);
+        assert_eq!(
+            target_registry::fold_relative_path_for_fs(&after.relative_path, true),
+            target_registry::fold_relative_path_for_fs(nfc_name, true)
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(after.relative_path, nfd_name);
     }
 }

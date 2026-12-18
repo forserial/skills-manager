@@ -1101,10 +1101,9 @@ pub(crate) struct StagedTargetSync {
 
 impl StagedTargetSync {
     pub(crate) fn new_preview_temp() -> Result<Self> {
-        let temp_dir = tempfile::Builder::new()
-            .prefix("skills-manager-preview-")
-            .tempdir()
-            .context("failed to create temporary preview staging directory")?;
+        let temp_dir =
+            crate::core::skill_store::create_private_tempdir("skills-manager-preview-")
+                .context("failed to create temporary preview staging directory")?;
         let root = temp_dir.path().to_path_buf();
         Ok(Self {
             root,
@@ -1262,15 +1261,18 @@ pub(crate) fn preserve_shared_dir_modes(_existing: &Path, _staged: &Path) -> Res
 /// Compute the intended Unix permission bits (`0o777` mask) for a staged file
 /// from an optional observed `source_mode` and target `executable` flag (`R2-12`).
 ///
-/// Preserves restrictive permissions (`0600`, `0700`, `0640`) verbatim without
-/// widening group/other bits when toggling execute permissions.
+/// Preserves observed permissions verbatim whenever executable status is
+/// unchanged (`0600`, `0700`, `0744`, `0750`, `0640`), and only toggles execute
+/// bits when `executable` differs from `(source_mode & 0o111) != 0`.
 pub(crate) fn compute_file_unix_mode(source_mode: Option<u32>, executable: bool) -> u32 {
     match source_mode {
         Some(mode) => {
             let perms = mode & 0o777;
-            if executable {
-                let exec_mask = (perms & 0o444) >> 2;
-                perms | exec_mask | 0o100
+            let was_exec = (perms & 0o111) != 0;
+            if was_exec == executable {
+                perms
+            } else if executable {
+                perms | ((perms & 0o444) >> 2) | 0o100
             } else {
                 perms & !0o111
             }
