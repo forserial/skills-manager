@@ -27,6 +27,9 @@ use app_lib::core::health_report;
 #[path = "../cli/orphans.rs"]
 mod orphans_cli;
 use orphans_cli::{run_orphans, OrphansArgs};
+#[path = "../cli/checkpoints.rs"]
+mod checkpoints_cli;
+use checkpoints_cli::{run_checkpoint, run_revert, CheckpointArgs, RevertArgs};
 use app_lib::core::pinning;
 use app_lib::core::source_state; // sm-2eo.4
 use app_lib::core::update_outcome::UpdateOutcome;
@@ -295,6 +298,11 @@ enum SkillsCommand {
     Tag(TagArgs),
     /// Baselines: what upstream shipped at the revision a git skill came from.
     Baseline(BaselineArgs),
+    /// Accept in-place edits of a local/import skill as a new checkpoint baseline,
+    /// or seed initial checkpoint baselines for legacy untracked local/import skills.
+    Checkpoint(CheckpointArgs),
+    /// Revert a skill (or selected relative paths) back to its recorded baseline.
+    Revert(RevertArgs),
     /// Hold a git skill at its current revision: no update path moves it
     /// until it is unpinned. `skills check` still reports what upstream has.
     Pin {
@@ -1529,6 +1537,8 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             let report = app_lib::core::baseline::rebuild(store, &ids, all, force, proxy.as_deref())?;
             print_json(&report, json);
         }
+        SkillsCommand::Checkpoint(args) => run_checkpoint(store, args, json)?,
+        SkillsCommand::Revert(args) => run_revert(store, args, json)?,
         SkillsCommand::Evaluate {
             reference,
             agent,
@@ -1789,11 +1799,10 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
         skill_file: skill_file.to_string_lossy().to_string(),
         files: collect_files(&skill_dir)?,
         markdown,
-        // As in `skill_status`: a baseline left beside a skill with no git
-        // source is not its own (sm-2eo.4).
-        baseline: matches!(skill.source_type.as_str(), "git" | "skillssh")
-            .then(|| app_lib::core::baseline::summary_for(&skill.id))
-            .flatten(),
+        // Upstream baselines belong to git/skillssh skills; checkpoint baselines
+        // belong to local/import skills. A leftover upstream baseline on a local
+        // skill (sm-2eo.4) is ignored.
+        baseline: app_lib::core::baseline::summary_for_skill(&skill),
     })
 }
 
@@ -1836,11 +1845,10 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
     Ok(SkillStatusReport {
         skill: summary,
         agents,
-        // Only a git or skills.sh skill has a baseline or a pin; a file left
-        // beside any other skill is not its own (sm-2eo.4).
-        baseline: matches!(skill.source_type.as_str(), "git" | "skillssh")
-            .then(|| app_lib::core::baseline::summary_for(&skill.id))
-            .flatten(),
+        // Upstream baselines belong to git/skillssh skills; checkpoint baselines
+        // belong to local/import skills. A leftover upstream baseline on a local
+        // skill (sm-2eo.4) is ignored.
+        baseline: app_lib::core::baseline::summary_for_skill(&skill),
         local_changes: local_changes_report(store, &skill),
         pin: pinning::active_for(&skill.id, &skill.source_type),
     })

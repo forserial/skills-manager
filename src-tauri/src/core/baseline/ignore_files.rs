@@ -55,9 +55,9 @@ impl IgnoreFile {
     }
 }
 
-/// A baseline file as written since sm-21g: the [`Baseline`] fields and the
-/// `.gitignore` files. Not a field of [`Baseline`], whose readers keep
-/// working on every file this writes.
+/// A baseline file as written since sm-21g: the [`Baseline`] fields, the
+/// `.gitignore` files, and any checkpoint note (sm-w5y.2). Not fields of
+/// [`Baseline`], whose readers keep working on every file this writes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaselineRecord {
     #[serde(flatten)]
@@ -65,6 +65,9 @@ pub struct BaselineRecord {
     /// `None` when not recorded (a baseline from before sm-21g).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gitignores: Option<Vec<IgnoreFile>>,
+    /// Optional owner note explaining the current checkpoint (`Origin::Checkpoint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_note: Option<String>,
 }
 
 impl BaselineRecord {
@@ -73,6 +76,13 @@ impl BaselineRecord {
         self.gitignores
             .as_ref()
             .map(|files| files.iter().map(IgnoreFile::manifest_entry).collect())
+    }
+
+    pub fn summary(&self) -> super::BaselineSummary {
+        super::BaselineSummary {
+            checkpoint_note: self.checkpoint_note.clone(),
+            ..self.baseline.summary()
+        }
     }
 }
 

@@ -1149,3 +1149,117 @@ fn source_gone_probe() {
         .unwrap();
     assert_eq!(stored(&repo.store, &b).update_status, "up_to_date");
 }
+
+#[test]
+fn checkpoint_baseline_on_sourceless_local_skill_survives_startup_recovery() {
+    let repo = test_repo();
+    let dir = central_repo::skills_dir().join("hermes-local");
+    write(&dir, "SKILL.md", "---\nname: hermes-local\n---\nv1\n");
+    repo.store
+        .insert_skill(&SkillRecord {
+            id: "hermes-local".to_string(),
+            name: "hermes-local".to_string(),
+            description: None,
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: dir.to_string_lossy().to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        })
+        .unwrap();
+    sync_metadata::write_all_from_db(&repo.store).unwrap();
+
+    // Record an Origin::Checkpoint baseline and also leave a stale pin leftover
+    // to prove `forget_source_files_unlocked` cleans only the pin without
+    // touching the checkpoint JSON or its `baselines.git` tree.
+    baseline::accept_checkpoint(&repo.store, "hermes-local", Some("initial"), false).unwrap();
+    let before = baseline::load("hermes-local")
+        .unwrap()
+        .expect("checkpoint baseline exists");
+    assert_eq!(before.origin, baseline::Origin::Checkpoint);
+    let tree_id = before.tree_id.clone().expect("checkpoint tree in base store");
+    assert!(baseline::base_store_has_tree(&tree_id));
+
+    let stale_pin = fork_files::path_for(ForkConcern::Pin, "hermes-local").unwrap();
+    fs::write(&stale_pin, "{}").unwrap();
+    let leftovers = source_files("hermes-local").unwrap();
+    assert_eq!(leftovers, vec![stale_pin.clone()]);
+
+    recover_at_startup(&repo.store);
+
+    assert!(!stale_pin.exists(), "stale git-only pin leftover should be removed");
+    assert!(source_files("hermes-local").unwrap().is_empty());
+    let after = baseline::load("hermes-local")
+        .unwrap()
+        .expect("checkpoint baseline must survive recover_at_startup");
+    assert_eq!(after, before);
+    assert!(
+        baseline::base_store_has_tree(&tree_id),
+        "checkpoint tree in baselines.git must survive recover_at_startup"
+    );
+
+    // Local-change detection and local diff still work after startup recovery.
+    write(&dir, "SKILL.md", "---\nname: hermes-local\n---\nv2\n");
+    let skill = stored(&repo.store, "hermes-local");
+    let changes = baseline::local_changes(&repo.store, &skill).unwrap();
+    assert_eq!(changes.state, baseline::LocalState::Changed);
+    let diff = baseline::local_diff(&repo.store, &skill, None).unwrap();
+    assert_eq!(diff.base_source, Some(baseline::BaseSource::BaseStore));
+}
+
+#[test]
+fn leftover_upstream_baseline_on_sourceless_local_skill_is_still_cleaned_at_startup() {
+    let repo = test_repo();
+    let dir = central_repo::skills_dir().join("interrupted-local");
+    write(&dir, "SKILL.md", "---\nname: interrupted-local\n---\nv1\n");
+    repo.store
+        .insert_skill(&SkillRecord {
+            id: "interrupted-local".to_string(),
+            name: "interrupted-local".to_string(),
+            description: None,
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: dir.to_string_lossy().to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        })
+        .unwrap();
+    sync_metadata::write_all_from_db(&repo.store).unwrap();
+
+    // Simulate an interrupted keep-local leaving an upstream Origin::Install baseline behind.
+    baseline::record("interrupted-local", REVISION, baseline::Origin::Install, &dir).unwrap();
+    let baseline_path = fork_files::path_for(ForkConcern::Baseline, "interrupted-local").unwrap();
+    assert_eq!(source_files("interrupted-local").unwrap(), vec![baseline_path.clone()]);
+
+    recover_at_startup(&repo.store);
+
+    assert!(!baseline_path.exists());
+    assert_eq!(baseline::load("interrupted-local").unwrap(), None);
+    let base_store = git2::Repository::open_bare(central_repo::cache_dir().join("baselines.git")).unwrap();
+    assert!(
+        base_store.find_reference("refs/baselines/interrupted-local").is_err(),
+        "stale upstream base ref must be deleted"
+    );
+}
