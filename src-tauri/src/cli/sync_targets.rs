@@ -327,9 +327,15 @@ mod tests {
             "{}::probe_sync_cli_end_to_end",
             module_path!().split_once("::").unwrap().1
         );
+        let fake_home = root.path().join("home");
+        let fake_local_appdata = fake_home.join("AppData").join("Local");
+        fs::create_dir_all(&fake_local_appdata).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
             .env(PROBE_ENV, root.path())
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .env("LOCALAPPDATA", &fake_local_appdata)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

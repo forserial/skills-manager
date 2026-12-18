@@ -211,6 +211,63 @@ impl SkillStore {
         Ok(store)
     }
 
+    /// Ephemeral in-memory SQLite store with the full schema initialized and
+    /// zero filesystem side effects (used for CLI `--dry-run` against an
+    /// uninitialized library or nonexistent `--skills-root` — `CODEX-W2-24`).
+    pub fn new_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        super::migrations::run_migrations(&conn)?;
+        super::fork_schema::ensure_fork_schema(&conn)?;
+        super::backup_health::sanitize_legacy_setting(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            secret_key: [0u8; 32],
+            state_dir: PathBuf::new(),
+            audit_owner: Default::default(),
+        })
+    }
+
+    /// Open an existing SQLite database strictly read-only without running
+    /// migrations, WAL pragmas, `.secret.key` creation, or audit recovery so
+    /// `--dry-run` leaves directory entries and DB bytes untouched (`CODEX-W2-24`).
+    pub fn open_read_only(db_path: &Path) -> Result<Self> {
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let has_wal = PathBuf::from(wal_os).exists();
+
+        let conn = if has_wal {
+            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        } else {
+            let uri = sqlite_immutable_ro_uri(db_path);
+            Connection::open_with_flags(
+                uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+            .or_else(|_| {
+                Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            })?
+        };
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+
+        let key_path = db_path
+            .parent()
+            .map(|p| p.join(".secret.key"))
+            .unwrap_or_else(|| PathBuf::from(".secret.key"));
+        let secret_key = if key_path.exists() {
+            crypto::load_or_create_key(&key_path)?
+        } else {
+            [0u8; 32]
+        };
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            secret_key,
+            state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            audit_owner: Default::default(),
+        })
+    }
+
     /// The directory holding the database: the library's base directory, or a
     /// test's own temporary one.
     pub(crate) fn state_dir(&self) -> &Path {
@@ -2144,6 +2201,25 @@ pub(crate) fn skills_in(db_path: &Path) -> Result<Vec<SkillRecord>> {
     let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     all_skills_strict(&conn)
+}
+
+fn sqlite_immutable_ro_uri(db_path: &Path) -> String {
+    let raw = db_path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for ch in raw.chars() {
+        match ch {
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            '%' => encoded.push_str("%25"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
 }
 
 fn map_skill_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {

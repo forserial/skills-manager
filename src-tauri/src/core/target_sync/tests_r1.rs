@@ -967,3 +967,72 @@ fn r1_global_copy_deploy_refresh_and_legacy_junction_projection() {
         "skip_check_mode must accept junction as satisfying Symlink"
     );
 }
+
+#[test]
+fn r1b_forget_deployment_locked_vs_convert_interleaved_leaves_clean_state() {
+    let fx = Fixture::new();
+    let store_b = SkillStore::new(&central_repo::base_dir().join("skills-manager.db")).unwrap();
+    let skill = fx.create_skill(
+        "skill-forget-race",
+        "forget-race",
+        "local",
+        &[("SKILL.md", "---\nname: forget-race\n---\n# shared content\n")],
+    );
+    let profile_root = fx.scratch.path().join("profile-root");
+    let target = fx.create_target(
+        "instance:hermes:profile:forgetrace",
+        TargetKind::AgentInstance,
+        "hermes",
+        &profile_root,
+        Some("copy"),
+        false,
+    );
+    let dep = fx.deploy_copy("dep-forget-race", &skill, &target, "ops/forget-race");
+    let target_dir = PathBuf::from(&dep.target_path);
+
+    // Interleave a concurrent forget (on a second store handle simulating CLI)
+    // right before `convert_copy_to_symlink` commits its SQLite update (`CODEX-W2-17`).
+    let dep_id_for_hook = dep.id.clone();
+    let convert_err = {
+        let _hook = safety::on_before_db_commit(move || {
+            // Simulate concurrent DB-level forget while convert is mid-flight.
+            let removed = store_b.forget_deployment_db_only(&dep_id_for_hook, true)?;
+            assert!(removed.is_some());
+            baseline::forget_deployment_tree(&dep_id_for_hook);
+            Ok(())
+        });
+        convert_copy_to_symlink(&fx.store, &dep.id, false)
+            .expect_err("convert must fail cleanly when deployment was forgotten concurrently")
+    };
+    assert!(
+        format!("{convert_err:#}").contains("no longer exists"),
+        "unexpected error: {convert_err:#}"
+    );
+
+    // Deployment must NOT be resurrected, git ref must be gone, target_entries must hold
+    // ExternalOwned, and disk must be rolled back to a real directory (not a dangling symlink)!
+    assert!(fx.store.get_deployment(&dep.id).unwrap().is_none());
+    assert!(baseline::pinned_deployment_tree_oid(&dep.id).unwrap().is_none());
+    assert_eq!(
+        sync_engine::entry_kind(&target_dir).unwrap(),
+        sync_engine::EntryKind::Other,
+        "failed convert after forget must restore the real copy directory"
+    );
+    let entries = fx.store.list_target_entries(Some(&target.id)).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].user_disposition, UserDisposition::ExternalOwned);
+
+    // Also verify direct `forget_deployment_locked` cleans DB + ref + leaves disk untouched
+    // and serializes cleanly under `TargetMutationLock` against a subsequent convert.
+    let dep2 = fx.deploy_copy("dep-forget-locked", &skill, &target, "ops/forget-locked");
+    assert!(baseline::pinned_deployment_tree_oid(&dep2.id).unwrap().is_some());
+
+    let forgotten = forget_deployment_locked(&fx.store, &dep2.id, true)
+        .unwrap()
+        .expect("forget_deployment_locked should remove existing deployment");
+    assert_eq!(forgotten.id, dep2.id);
+    assert!(fx.store.get_deployment(&dep2.id).unwrap().is_none());
+    assert!(baseline::pinned_deployment_tree_oid(&dep2.id).unwrap().is_none());
+    assert!(Path::new(&dep2.target_path).is_dir());
+    assert!(convert_copy_to_symlink(&fx.store, &dep2.id, false).is_err());
+}

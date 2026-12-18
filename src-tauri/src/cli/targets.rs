@@ -7,8 +7,9 @@
 
 use super::*;
 use app_lib::commands::{inbox as inbox_cmd, target_sync as target_sync_cmd};
-use app_lib::core::baseline;
+use app_lib::core::hermes_profiles;
 use app_lib::core::target_registry::{DeploymentTargetRecord, TargetKind};
+use app_lib::core::target_sync;
 use clap::ValueEnum;
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +74,9 @@ pub(crate) enum TargetsCommand {
         /// Skip Hermes named-profile auto-discovery before scanning.
         #[arg(long)]
         no_discover_hermes: bool,
+        /// Preview discovery and scan counts without writing to SQLite or disk.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Register an explicit agent instance or WSL skills directory target.
     AddInstance {
@@ -91,6 +95,9 @@ pub(crate) enum TargetsCommand {
         /// Optional sync mode override (`copy` or `symlink`).
         #[arg(long)]
         sync_mode: Option<String>,
+        /// Preview the normalized target record without writing to SQLite or disk.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Toggle opt-in auto-linking of byte-identical non-bundled copies for a target.
     AutoLink {
@@ -99,6 +106,9 @@ pub(crate) enum TargetsCommand {
         /// Enable (`on`) or disable (`off`) auto-link-identical for this target.
         #[arg(value_enum)]
         state: OnOffArg,
+        /// Preview the auto-link toggle without writing to SQLite.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Convert eligible byte-identical copy skills into directory symlinks.
     LinkIdentical {
@@ -133,6 +143,13 @@ pub(crate) enum TargetsCommand {
 }
 
 #[derive(Debug, Serialize)]
+pub(crate) struct TargetMutationPreview {
+    pub dry_run: bool,
+    #[serde(flatten)]
+    pub target: DeploymentTargetRecord,
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct ForgetDeploymentReport {
     pub ok: bool,
     pub dry_run: bool,
@@ -145,10 +162,8 @@ pub(crate) struct ForgetDeploymentReport {
     pub marked_external_owned: bool,
 }
 
-/// Resolve a CLI target reference by exact id, `global:<key>`, `instance:<key>`,
-/// `<agent>:<instance>`, or unique case-insensitive instance key / display name.
-pub(crate) fn resolve_target_ref(
-    store: &SkillStore,
+pub(crate) fn resolve_target_ref_in_list(
+    targets: &[DeploymentTargetRecord],
     reference: &str,
 ) -> anyhow::Result<DeploymentTargetRecord> {
     let trimmed = reference.trim();
@@ -156,7 +171,6 @@ pub(crate) fn resolve_target_ref(
         bail!("deployment target reference must not be empty");
     }
 
-    let targets = store.list_deployment_targets()?;
     if let Some(exact) = targets.iter().find(|t| t.id == trimmed) {
         return Ok(exact.clone());
     }
@@ -204,6 +218,16 @@ pub(crate) fn resolve_target_ref(
     }
 
     bail!("deployment target not found: {trimmed}; run `targets list` to see available targets")
+}
+
+/// Resolve a CLI target reference by exact id, `global:<key>`, `instance:<key>`,
+/// `<agent>:<instance>`, or unique case-insensitive instance key / display name.
+pub(crate) fn resolve_target_ref(
+    store: &SkillStore,
+    reference: &str,
+) -> anyhow::Result<DeploymentTargetRecord> {
+    let targets = store.list_deployment_targets()?;
+    resolve_target_ref_in_list(&targets, reference)
 }
 
 fn pick_unique_target(
@@ -298,28 +322,64 @@ pub(crate) fn run_targets(args: TargetsArgs, store: &SkillStore, json: bool) -> 
         TargetsCommand::Scan {
             target,
             no_discover_hermes,
+            dry_run,
         } => {
-            if !no_discover_hermes {
-                let skip_for_non_hermes = target.as_deref().is_some_and(|raw| {
-                    resolve_target_ref(store, raw)
-                        .map(|t| t.agent_key != "hermes")
-                        .unwrap_or(false)
-                });
-                if !skip_for_non_hermes {
-                    inbox_cmd::discover_hermes_profiles_internal(store).map_err(map_app_err)?;
+            if dry_run {
+                let mut preview_discovered = Vec::new();
+                if !no_discover_hermes {
+                    let skip_for_non_hermes = target.as_deref().is_some_and(|raw| {
+                        resolve_target_ref(store, raw)
+                            .map(|t| t.agent_key != "hermes")
+                            .unwrap_or(false)
+                    });
+                    if !skip_for_non_hermes {
+                        preview_discovered = hermes_profiles::preview_hermes_profiles(store)?;
+                    }
                 }
-            }
 
-            if let Some(raw_target) = target {
-                let resolved = resolve_target_ref(store, &raw_target)?;
-                let summary = inbox_cmd::scan_deployment_target_internal(store, &resolved.id)
+                if let Some(raw_target) = target {
+                    let mut all_targets = store.list_deployment_targets()?;
+                    for extra in preview_discovered {
+                        if !all_targets.iter().any(|t| t.id == extra.id) {
+                            all_targets.push(extra);
+                        }
+                    }
+                    let resolved = resolve_target_ref_in_list(&all_targets, &raw_target)?;
+                    let summary =
+                        inbox_cmd::scan_deployment_target_preview_internal(store, &resolved)
+                            .map_err(map_app_err)?;
+                    print_json(&summary, json);
+                } else {
+                    let summaries = inbox_cmd::scan_all_deployment_targets_preview_internal(
+                        store,
+                        false,
+                        &preview_discovered,
+                    )
                     .map_err(map_app_err)?;
-                print_json(&summary, json);
+                    print_json(&summaries, json);
+                }
             } else {
-                let summaries =
-                    inbox_cmd::scan_all_deployment_targets_internal(store, false)
+                if !no_discover_hermes {
+                    let skip_for_non_hermes = target.as_deref().is_some_and(|raw| {
+                        resolve_target_ref(store, raw)
+                            .map(|t| t.agent_key != "hermes")
+                            .unwrap_or(false)
+                    });
+                    if !skip_for_non_hermes {
+                        inbox_cmd::discover_hermes_profiles_internal(store).map_err(map_app_err)?;
+                    }
+                }
+
+                if let Some(raw_target) = target {
+                    let resolved = resolve_target_ref(store, &raw_target)?;
+                    let summary = inbox_cmd::scan_deployment_target_internal(store, &resolved.id)
                         .map_err(map_app_err)?;
-                print_json(&summaries, json);
+                    print_json(&summary, json);
+                } else {
+                    let summaries = inbox_cmd::scan_all_deployment_targets_internal(store, false)
+                        .map_err(map_app_err)?;
+                    print_json(&summaries, json);
+                }
             }
         }
         TargetsCommand::AddInstance {
@@ -328,6 +388,7 @@ pub(crate) fn run_targets(args: TargetsArgs, store: &SkillStore, json: bool) -> 
             path,
             display_name,
             sync_mode,
+            dry_run,
         } => {
             let expanded_path = expand_instance_path(&path)?;
             let label = display_name
@@ -337,24 +398,60 @@ pub(crate) fn run_targets(args: TargetsArgs, store: &SkillStore, json: bool) -> 
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{} ({})", agent.trim(), name.trim()));
             let recursive = agent.trim() == "hermes";
-            let created = inbox_cmd::register_agent_instance_target_internal(
-                store,
-                &agent,
-                &name,
-                &label,
-                &expanded_path,
-                recursive,
-                sync_mode,
-            )
-            .map_err(map_app_err)?;
-            print_json(&created, json);
+            if dry_run {
+                let preview = hermes_profiles::build_agent_instance_target_record(
+                    &agent,
+                    &name,
+                    &label,
+                    &expanded_path,
+                    recursive,
+                    sync_mode,
+                )?;
+                print_json(
+                    &TargetMutationPreview {
+                        dry_run: true,
+                        target: preview,
+                    },
+                    json,
+                );
+            } else {
+                let created = inbox_cmd::register_agent_instance_target_internal(
+                    store,
+                    &agent,
+                    &name,
+                    &label,
+                    &expanded_path,
+                    recursive,
+                    sync_mode,
+                )
+                .map_err(map_app_err)?;
+                print_json(&created, json);
+            }
         }
-        TargetsCommand::AutoLink { target_id, state } => {
-            let target = resolve_target_ref(store, &target_id)?;
-            let updated =
-                inbox_cmd::set_target_auto_link_identical_internal(store, &target.id, state.as_bool())
-                    .map_err(map_app_err)?;
-            print_json(&updated, json);
+        TargetsCommand::AutoLink {
+            target_id,
+            state,
+            dry_run,
+        } => {
+            let mut target = resolve_target_ref(store, &target_id)?;
+            if dry_run {
+                target.auto_link_identical = state.as_bool();
+                print_json(
+                    &TargetMutationPreview {
+                        dry_run: true,
+                        target,
+                    },
+                    json,
+                );
+            } else {
+                let updated = inbox_cmd::set_target_auto_link_identical_internal(
+                    store,
+                    &target.id,
+                    state.as_bool(),
+                )
+                .map_err(map_app_err)?;
+                print_json(&updated, json);
+            }
         }
         TargetsCommand::LinkIdentical { target_id, dry_run } => {
             let resolved_id = match target_id {
@@ -400,8 +497,14 @@ pub(crate) fn run_targets(args: TargetsArgs, store: &SkillStore, json: bool) -> 
                 .ok_or_else(|| anyhow!("deployment not found: {deployment_id}"))?;
             let mark_external_owned = !keep_inbox;
             if !dry_run {
-                store.forget_deployment_db_only(&existing.id, mark_external_owned)?;
-                let _ = baseline::forget_deployment_tree(&existing.id);
+                let removed = target_sync::forget_deployment_locked(
+                    store,
+                    &existing.id,
+                    mark_external_owned,
+                )?;
+                if removed.is_none() {
+                    bail!("deployment not found: {deployment_id}");
+                }
             }
             print_json(
                 &ForgetDeploymentReport {
@@ -425,6 +528,7 @@ pub(crate) fn run_targets(args: TargetsArgs, store: &SkillStore, json: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use app_lib::core::baseline;
     use app_lib::core::skill_store::SkillRecord;
     use app_lib::core::target_registry::{
         DeploymentRecord, OwnershipClass, UserDisposition,
@@ -455,10 +559,11 @@ mod tests {
             }
         ));
         assert!(matches!(
-            parse(&["scan", "--target", "hermes", "--no-discover-hermes"]).unwrap(),
+            parse(&["scan", "--target", "hermes", "--no-discover-hermes", "--dry-run"]).unwrap(),
             TargetsCommand::Scan {
                 target: Some(t),
                 no_discover_hermes: true,
+                dry_run: true,
             } if t == "hermes"
         ));
         assert!(matches!(
@@ -472,6 +577,7 @@ mod tests {
                 "/tmp/hermes-work",
                 "--display-name",
                 "Hermes Work",
+                "--dry-run",
             ])
             .unwrap(),
             TargetsCommand::AddInstance {
@@ -480,13 +586,15 @@ mod tests {
                 path,
                 display_name: Some(label),
                 sync_mode: None,
+                dry_run: true,
             } if agent == "hermes" && name == "profile:work" && path == "/tmp/hermes-work" && label == "Hermes Work"
         ));
         assert!(matches!(
-            parse(&["auto-link", "instance:hermes:profile:work", "on"]).unwrap(),
+            parse(&["auto-link", "instance:hermes:profile:work", "on", "--dry-run"]).unwrap(),
             TargetsCommand::AutoLink {
                 target_id,
                 state: OnOffArg::On,
+                dry_run: true,
             } if target_id == "instance:hermes:profile:work"
         ));
         assert!(matches!(
@@ -542,9 +650,15 @@ mod tests {
             "{}::probe_targets_cli_end_to_end",
             module_path!().split_once("::").unwrap().1
         );
+        let fake_home = root.path().join("home");
+        let fake_local_appdata = fake_home.join("AppData").join("Local");
+        fs::create_dir_all(&fake_local_appdata).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
             .env(PROBE_ENV, root.path())
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .env("LOCALAPPDATA", &fake_local_appdata)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -614,6 +728,7 @@ mod tests {
                     path: profile_skills.to_string_lossy().to_string(),
                     display_name: Some("Hermes QA".to_string()),
                     sync_mode: Some("copy".to_string()),
+                    dry_run: false,
                 },
             },
             &store,
@@ -631,6 +746,7 @@ mod tests {
                 command: TargetsCommand::AutoLink {
                     target_id: "profile:qa".to_string(),
                     state: OnOffArg::On,
+                    dry_run: false,
                 },
             },
             &store,
@@ -649,6 +765,7 @@ mod tests {
                 command: TargetsCommand::Scan {
                     target: Some("profile:qa".to_string()),
                     no_discover_hermes: true,
+                    dry_run: false,
                 },
             },
             &store,
@@ -844,6 +961,190 @@ mod tests {
         assert!(
             err.to_string().contains("link-identical failed for 1 item(s)"),
             "unexpected error: {err}"
+        );
+    }
+
+    const DRY_RUN_PROBE_ENV: &str = "SKILLS_MANAGER_CLI_TARGETS_DRY_RUN_PROBE";
+
+    #[test]
+    fn targets_dry_run_leaves_absent_skills_root_uncreated_and_existing_db_untouched() {
+        let root = tempdir().unwrap();
+        let fake_home = root.path().join("home");
+        let fake_local_appdata = fake_home.join("AppData").join("Local");
+        fs::create_dir_all(&fake_local_appdata).unwrap();
+        let name = format!(
+            "{}::probe_targets_dry_run_zero_footprint",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(DRY_RUN_PROBE_ENV, root.path())
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .env("LOCALAPPDATA", &fake_local_appdata)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "probe: run by targets_dry_run_leaves_absent_skills_root_uncreated_and_existing_db_untouched"]
+    fn probe_targets_dry_run_zero_footprint() {
+        let Some(root) = std::env::var_os(DRY_RUN_PROBE_ENV).map(PathBuf::from) else {
+            return;
+        };
+
+        // 1. Absent `--skills-root`: full CLI `run()` with `--dry-run` must NOT create
+        //    the absent root directory or initialize any SQLite DB on disk (`CODEX-W2-24`).
+        let absent_root = root.join("never-create-me");
+        let profile_dir = root.join("sample-hermes-skills");
+        fs::create_dir_all(&profile_dir).unwrap();
+        assert!(!absent_root.exists());
+
+        let cli_add = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "--skills-root",
+            absent_root.to_str().unwrap(),
+            "targets",
+            "add-instance",
+            "--agent",
+            "hermes",
+            "--name",
+            "profile:dry",
+            "--path",
+            profile_dir.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .unwrap();
+        run(cli_add).unwrap();
+        assert!(
+            !absent_root.exists(),
+            "targets add-instance --dry-run must NOT create absent --skills-root"
+        );
+
+        let cli_scan = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "--skills-root",
+            absent_root.to_str().unwrap(),
+            "targets",
+            "scan",
+            "--no-discover-hermes",
+            "--dry-run",
+        ])
+        .unwrap();
+        run(cli_scan).unwrap();
+        assert!(
+            !absent_root.exists(),
+            "targets scan --dry-run must NOT create absent --skills-root"
+        );
+
+        // 2. Existing library DB: snapshot directory entries & exact SQLite DB bytes
+        //    before and after `targets add-instance --dry-run`, `targets auto-link --dry-run`,
+        //    and `targets scan --dry-run` via full `run()` dispatch.
+        let existing_skills_root = root.join("existing-root");
+        fs::create_dir_all(&existing_skills_root).unwrap();
+        let profile_skill = profile_dir.join("dry-skill");
+        fs::create_dir_all(&profile_skill).unwrap();
+        fs::write(
+            profile_skill.join("SKILL.md"),
+            "---\nname: dry-skill\n---\nhello\n",
+        )
+        .unwrap();
+
+        // Real registration first to seed the existing DB cleanly.
+        let cli_real_add = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "--skills-root",
+            existing_skills_root.to_str().unwrap(),
+            "targets",
+            "add-instance",
+            "--agent",
+            "hermes",
+            "--name",
+            "profile:seeded",
+            "--path",
+            profile_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        run(cli_real_add).unwrap();
+
+        let db_path = central_repo::db_path();
+        let base_dir = central_repo::base_dir();
+        assert!(db_path.is_file());
+
+        let snapshot_dir = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let entries_before = snapshot_dir(&base_dir);
+        let db_bytes_before = fs::read(&db_path).unwrap();
+
+        for argv in [
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                existing_skills_root.to_str().unwrap(),
+                "targets",
+                "add-instance",
+                "--agent",
+                "hermes",
+                "--name",
+                "profile:second",
+                "--path",
+                profile_dir.to_str().unwrap(),
+                "--dry-run",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                existing_skills_root.to_str().unwrap(),
+                "targets",
+                "auto-link",
+                "profile:seeded",
+                "on",
+                "--dry-run",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                existing_skills_root.to_str().unwrap(),
+                "targets",
+                "scan",
+                "--target",
+                "profile:seeded",
+                "--no-discover-hermes",
+                "--dry-run",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            run(parsed).unwrap();
+        }
+
+        let entries_after = snapshot_dir(&base_dir);
+        let db_bytes_after = fs::read(&db_path).unwrap();
+        assert_eq!(
+            entries_after, entries_before,
+            "dry-run verbs must not create or remove files in base_dir"
+        );
+        assert_eq!(
+            db_bytes_after, db_bytes_before,
+            "dry-run verbs must leave SQLite DB bytes 100% unchanged"
         );
     }
 }

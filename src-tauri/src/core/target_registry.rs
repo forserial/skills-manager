@@ -1319,6 +1319,7 @@ pub(crate) fn upsert_deployment_in_conn(
         updated.id = existing_id;
         updated.relative_path = relative_path;
         updated.deployed_tree_oid = tree_oid;
+        bump_target_mutation_epoch_in_conn(conn, &updated.target_id)?;
         return Ok(updated);
     }
 
@@ -1358,6 +1359,7 @@ pub(crate) fn upsert_deployment_in_conn(
     let mut inserted = deployment.clone();
     inserted.id = persisted_id;
     inserted.relative_path = relative_path;
+    bump_target_mutation_epoch_in_conn(conn, &inserted.target_id)?;
     Ok(inserted)
 }
 
@@ -1853,22 +1855,62 @@ pub(crate) fn list_deployments_for_target_in_conn(
     Ok(rows)
 }
 
+const TARGET_MUTATION_EPOCH_PREFIX: &str = "target_mutation_epoch:";
+
+fn target_mutation_epoch_key(target_id: &str) -> String {
+    format!("{TARGET_MUTATION_EPOCH_PREFIX}{target_id}")
+}
+
+/// Read the durable cross-process monotonic mutation epoch for `target_id`
+/// from SQLite `settings` (`AGY-W2-6`, `CODEX-W2-11`).
+pub(crate) fn read_target_mutation_epoch_in_conn(
+    conn: &Connection,
+    target_id: &str,
+) -> rusqlite::Result<u64> {
+    let key = target_mutation_epoch_key(target_id);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0))
+}
+
+/// Increment and persist the durable cross-process mutation epoch for
+/// `target_id` inside the active SQLite write transaction (`AGY-W2-6`, `CODEX-W2-11`).
+pub(crate) fn bump_target_mutation_epoch_in_conn(
+    conn: &Connection,
+    target_id: &str,
+) -> rusqlite::Result<u64> {
+    let current = read_target_mutation_epoch_in_conn(conn, target_id)?;
+    let next = current.saturating_add(1);
+    let key = target_mutation_epoch_key(target_id);
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, next.to_string()],
+    )?;
+    Ok(next)
+}
+
 pub(crate) fn delete_deployment_in_conn(
     conn: &Connection,
     deployment_id: &str,
 ) -> rusqlite::Result<bool> {
-    let existing: Option<(String, String, String)> = conn
+    let existing: Option<(String, String, String, String)> = conn
         .query_row(
-            "SELECT d.skill_id, t.agent_key, t.kind
+            "SELECT d.skill_id, d.target_id, t.agent_key, t.kind
              FROM deployments d
              INNER JOIN deployment_targets t ON t.id = d.target_id
              WHERE d.id = ?1",
             params![deployment_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
-    let Some((skill_id, agent_key, kind)) = existing else {
+    let Some((skill_id, target_id, agent_key, kind)) = existing else {
         return Ok(false);
     };
 
@@ -1879,6 +1921,7 @@ pub(crate) fn delete_deployment_in_conn(
             params![skill_id, agent_key],
         )?;
     }
+    bump_target_mutation_epoch_in_conn(conn, &target_id)?;
     Ok(true)
 }
 
@@ -1908,6 +1951,10 @@ pub(crate) fn list_target_entries_in_conn(
 /// Scanner-side entry upsert: updates observed disk metadata atomically in SQL
 /// while preserving any existing `user_disposition` (`external_owned`, `ignored`),
 /// `first_seen_at`, and `third_party` ownership for externally owned entries.
+///
+/// Updates an existing row in place by `(id, target_id)` first so platform
+/// case-only renames (e.g. `Manual` -> `manual` on Windows, `CODEX-W2-13`)
+/// update `relative_path` without colliding on `PRIMARY KEY (id)`.
 pub(crate) fn upsert_target_entry_observation_in_conn(
     conn: &Connection,
     entry: &TargetEntryRecord,
@@ -1918,6 +1965,56 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
     } else {
         entry.id.clone()
     };
+
+    let existing_by_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM target_entries WHERE id = ?1 AND target_id = ?2",
+            params![persisted_id, entry.target_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(existing_id) = existing_by_id {
+        // If another stale row somehow already occupies the new spelling, drop it
+        // before updating our canonical row in place so `UNIQUE(target_id, relative_path)` holds.
+        conn.execute(
+            "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2 AND id != ?3",
+            params![entry.target_id, relative_path, existing_id],
+        )?;
+        conn.execute(
+            "UPDATE target_entries
+             SET relative_path = ?1,
+                 found_path = ?2,
+                 frontmatter_name = COALESCE(?3, frontmatter_name),
+                 fingerprint = ?4,
+                 ownership_class = CASE
+                     WHEN user_disposition = 'external_owned' THEN ownership_class
+                     ELSE ?5
+                 END,
+                 matched_skill_id = CASE
+                     WHEN user_disposition = 'external_owned' THEN matched_skill_id
+                     ELSE ?6
+                 END,
+                 last_seen_at = ?7
+             WHERE id = ?8",
+            params![
+                relative_path,
+                entry.found_path,
+                entry.frontmatter_name,
+                entry.fingerprint,
+                entry.ownership_class.as_str(),
+                entry.matched_skill_id,
+                entry.last_seen_at,
+                existing_id,
+            ],
+        )?;
+        bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
+        return conn.query_row(
+            &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
+            params![existing_id],
+            map_entry_row,
+        );
+    }
 
     conn.execute(
         "INSERT INTO target_entries (
@@ -1934,7 +2031,11 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
                     THEN target_entries.ownership_class
                 ELSE excluded.ownership_class
             END,
-            matched_skill_id = COALESCE(excluded.matched_skill_id, target_entries.matched_skill_id),
+            matched_skill_id = CASE
+                WHEN target_entries.user_disposition = 'external_owned'
+                    THEN target_entries.matched_skill_id
+                ELSE excluded.matched_skill_id
+            END,
             last_seen_at = excluded.last_seen_at",
         params![
             persisted_id,
@@ -1950,6 +2051,7 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
             entry.last_seen_at,
         ],
     )?;
+    bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
 
     conn.query_row(
         &format!(
@@ -1964,7 +2066,19 @@ pub(crate) fn delete_target_entry_in_conn(
     conn: &Connection,
     entry_id: &str,
 ) -> rusqlite::Result<bool> {
+    let target_id: Option<String> = conn
+        .query_row(
+            "SELECT target_id FROM target_entries WHERE id = ?1",
+            params![entry_id],
+            |row| row.get(0),
+        )
+        .optional()?;
     let changed = conn.execute("DELETE FROM target_entries WHERE id = ?1", params![entry_id])?;
+    if changed > 0 {
+        if let Some(tid) = target_id {
+            bump_target_mutation_epoch_in_conn(conn, &tid)?;
+        }
+    }
     Ok(changed > 0)
 }
 
@@ -1978,6 +2092,9 @@ pub(crate) fn delete_target_entry_by_path_in_conn(
         "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
         params![target_id, normalized],
     )?;
+    if changed > 0 {
+        bump_target_mutation_epoch_in_conn(conn, target_id)?;
+    }
     Ok(changed > 0)
 }
 
@@ -1989,10 +2106,14 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
 ) -> rusqlite::Result<usize> {
     let normalized = normalize_relative_path(relative_path);
     if !case_insensitive {
-        return conn.execute(
+        let changed = conn.execute(
             "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
             params![target_id, normalized],
-        );
+        )?;
+        if changed > 0 {
+            bump_target_mutation_epoch_in_conn(conn, target_id)?;
+        }
+        return Ok(changed);
     }
     let ids: Vec<String> = {
         let mut stmt = conn.prepare(
@@ -2010,6 +2131,9 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
     let mut removed = 0;
     for id in ids {
         removed += conn.execute("DELETE FROM target_entries WHERE id = ?1", params![id])?;
+    }
+    if removed > 0 {
+        bump_target_mutation_epoch_in_conn(conn, target_id)?;
     }
     Ok(removed)
 }
@@ -2149,6 +2273,11 @@ pub(crate) fn remap_global_agent_targets_in_conn(
 }
 
 impl SkillStore {
+    pub(crate) fn read_target_mutation_epoch(&self, target_id: &str) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        Ok(read_target_mutation_epoch_in_conn(&conn, target_id)?)
+    }
+
     pub fn list_deployment_targets(&self) -> Result<Vec<DeploymentTargetRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
@@ -2368,26 +2497,39 @@ impl SkillStore {
     /// Persist a legacy global `skill_targets` row together with its unified
     /// `deployments` row and optional `deployed_tree_oid` in one atomic SQLite
     /// transaction, returning the saved `DeploymentRecord` (`AGY-W2-8`, `CODEX-W2-5`).
+    ///
+    /// Preserves `SkillStore::insert_target`'s `RAISE(FAIL)` trigger contract:
+    /// when `write_legacy` is the very first write in a top-level `BEGIN IMMEDIATE`
+    /// transaction and fails, committing preserves trigger-only side effects without
+    /// writing `skill_targets` or `deployments`, while any failure in unified sync
+    /// rolls back both tables.
     pub(crate) fn insert_target_and_sync_deployment(
         &self,
         target: &SkillTargetRecord,
         deployed_tree_oid: Option<&str>,
         overwrite_tree_oid: bool,
     ) -> Result<DeploymentRecord> {
-        self.in_write_transaction(|conn| {
-            let previous_path: Option<String> = conn
-                .query_row(
-                    "SELECT target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
-                    params![target.skill_id, target.tool],
-                    |row| row.get(0),
-                )
-                .optional()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
 
-            let legacy_mode = if target.mode == "junction" {
-                "symlink"
-            } else {
-                target.mode.as_str()
-            };
+        let read_previous_path = |conn: &Connection| -> rusqlite::Result<Option<String>> {
+            conn.query_row(
+                "SELECT target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                params![target.skill_id, target.tool],
+                |row| row.get(0),
+            )
+            .optional()
+        };
+
+        let legacy_mode = if target.mode == "junction" {
+            "symlink"
+        } else {
+            target.mode.as_str()
+        };
+
+        let write_legacy = |conn: &Connection| -> rusqlite::Result<()> {
             conn.execute(
                 "INSERT OR REPLACE INTO skill_targets (
                     id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
@@ -2405,28 +2547,72 @@ impl SkillStore {
                     target.source_hash,
                 ],
             )?;
+            Ok(())
+        };
 
-            let specs = load_global_tool_specs(conn).map_err(|err| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                    err.to_string(),
-                )))
-            })?;
-            let now = chrono::Utc::now().timestamp_millis();
-            sync_global_target_deployment_with_oid(
-                conn,
-                target,
-                previous_path.as_deref(),
-                &specs,
-                now,
-                deployed_tree_oid,
-                overwrite_tree_oid,
-            )
-            .map_err(|err| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                    err.to_string(),
-                )))
-            })
-        })
+        let sync_unified =
+            |conn: &Connection, previous_path: Option<&str>| -> rusqlite::Result<DeploymentRecord> {
+                let specs = load_global_tool_specs(conn).map_err(|err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })?;
+                let now = chrono::Utc::now().timestamp_millis();
+                sync_global_target_deployment_with_oid(
+                    conn,
+                    target,
+                    previous_path,
+                    &specs,
+                    now,
+                    deployed_tree_oid,
+                    overwrite_tree_oid,
+                )
+                .map_err(|err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })
+            };
+
+        if !conn.is_autocommit() {
+            let savepoint = conn.savepoint_with_name("sm_target_dep")?;
+            let previous_path = read_previous_path(&savepoint)?;
+            write_legacy(&savepoint)?;
+            let saved = sync_unified(&savepoint, previous_path.as_deref())?;
+            savepoint.commit()?;
+            return Ok(saved);
+        }
+
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let previous_path = match read_previous_path(&conn) {
+            Ok(prev) => prev,
+            Err(err) => {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                }
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = write_legacy(&conn) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("COMMIT;");
+            }
+            return Err(err.into());
+        }
+
+        let saved = match sync_unified(&conn, previous_path.as_deref()) {
+            Ok(saved) => saved,
+            Err(err) => {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                }
+                return Err(err.into());
+            }
+        };
+
+        conn.execute_batch("COMMIT;")?;
+        Ok(saved)
     }
 
     /// Clear `deployed_tree_oid` on a deployment row (used to reconcile DB when
@@ -2579,7 +2765,6 @@ impl SkillStore {
     /// Atomically commit an adopted skill (`skills` row if new, `deployments` +
     /// legacy `skill_targets`, and `target_entries` deletion) inside one
     /// `BEGIN IMMEDIATE` transaction (`AGY-W2-1`, `CODEX-W2-1`, `CODEX-W2-17`).
-    #[allow(dead_code)]
     pub(crate) fn commit_adopted_deployment_atomic(
         &self,
         skill: Option<&crate::core::skill_store::SkillRecord>,
@@ -2760,6 +2945,7 @@ impl SkillStore {
                 )?;
             }
 
+            bump_target_mutation_epoch_in_conn(conn, &deployment.target_id)?;
             Ok(Some(deployment))
         })
     }
@@ -2794,6 +2980,9 @@ impl SkillStore {
                  WHERE target_id = ?3 AND relative_path = ?4",
                 params![disposition.as_str(), now, target_id, normalized],
             )?;
+            if changed > 0 {
+                bump_target_mutation_epoch_in_conn(conn, target_id)?;
+            }
             Ok(changed > 0)
         })
     }
@@ -2878,6 +3067,7 @@ impl SkillStore {
                 saved.id = existing_id;
                 saved.relative_path = relative_path;
                 saved.first_seen_at = first_seen_at;
+                bump_target_mutation_epoch_in_conn(conn, &saved.target_id)?;
                 return Ok(saved);
             }
 
@@ -2906,6 +3096,7 @@ impl SkillStore {
                     entry.last_seen_at,
                 ],
             )?;
+            bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
             let mut saved = entry.clone();
             saved.id = persisted_id;
             saved.relative_path = relative_path;
@@ -2946,12 +3137,17 @@ impl SkillStore {
             if changed == 0 {
                 return Ok(None);
             }
-            conn.query_row(
-                &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
-                params![entry_id],
-                map_entry_row,
-            )
-            .optional()
+            let updated = conn
+                .query_row(
+                    &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
+                    params![entry_id],
+                    map_entry_row,
+                )
+                .optional()?;
+            if let Some(ref entry) = updated {
+                bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
+            }
+            Ok(updated)
         })
     }
 

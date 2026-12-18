@@ -72,6 +72,40 @@ pub fn initialize_external_cli_store(requested: &Path) -> Result<Arc<SkillStore>
     initialize_store_inner(false, false, Some(requested)).map(|(store, _)| store)
 }
 
+/// Zero-footprint CLI store opener for Wave 2 `--dry-run` invocations
+/// (`CODEX-W2-24`).
+///
+/// Never creates an absent `--skills-root` or central repo directory, and never
+/// initializes or modifies a SQLite database on disk:
+/// - If the database already exists, opens it strictly read-only.
+/// - Otherwise returns an ephemeral in-memory `SkillStore` with schema ready.
+pub fn initialize_cli_store_dry_run(external_root: Option<&Path>) -> Result<Arc<SkillStore>> {
+    if let Some(requested) = external_root {
+        let resolved = if requested.exists() {
+            dunce::canonicalize(requested)?
+        } else if requested.is_absolute() {
+            requested.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(requested)
+        };
+        central_repo::set_runtime_base_dir_override(Some(central_repo::external_base_dir(
+            &resolved,
+        )));
+        central_repo::set_runtime_skills_dir_override(Some(resolved));
+    }
+
+    let db_path = central_repo::db_path();
+    if db_path.exists() {
+        Ok(Arc::new(
+            SkillStore::open_read_only(&db_path).context("Failed to open database read-only")?,
+        ))
+    } else {
+        Ok(Arc::new(
+            SkillStore::new_in_memory().context("Failed to initialize dry-run store")?,
+        ))
+    }
+}
+
 fn reindex_or_rebuild_metadata(store: &SkillStore) -> Result<()> {
     let Err(err) = sync_metadata::reindex_from_metadata(store) else {
         return Ok(());
@@ -1000,7 +1034,7 @@ fn record_repointed_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::skill_store::{ProjectRecord, SkillRecord, SkillTargetRecord};
+    use crate::core::skill_store::{SkillRecord, SkillTargetRecord};
 
 
     fn skill_at(id: &str, central_path: &Path) -> SkillRecord {

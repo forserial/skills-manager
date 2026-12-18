@@ -1887,10 +1887,15 @@ pub(crate) fn two_phase_swap_dirs_deferred(
 pub(crate) struct CommittedSymlinkSwap {
     dest: PathBuf,
     backup: Option<PathBuf>,
+    link_mode: &'static str,
     finalized: bool,
 }
 
 impl CommittedSymlinkSwap {
+    pub(crate) fn link_mode(&self) -> &'static str {
+        self.link_mode
+    }
+
     pub(crate) fn finalize(mut self) {
         self.finalized = true;
         if let Some(backup) = self.backup.take() {
@@ -2033,9 +2038,15 @@ pub(crate) fn swap_dir_with_symlink_deferred(
         )));
     }
 
+    let link_mode = match sync_engine::entry_kind(dest) {
+        Ok(sync_engine::EntryKind::Junction) => "junction",
+        _ => "symlink",
+    };
+
     Ok(CommittedSymlinkSwap {
         dest: dest.to_path_buf(),
         backup: Some(backup),
+        link_mode,
         finalized: false,
     })
 }

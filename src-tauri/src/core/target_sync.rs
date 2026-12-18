@@ -260,8 +260,7 @@ pub(crate) fn is_deployment_effectively_enabled(
 /// Serialize `forget_deployment` under `TargetMutationLock` (`RepoLock` ->
 /// per-target lock) so concurrent sync/convert/adopt cannot race with forget
 /// or leave orphaned `refs/deployments/<id>` pins (`CODEX-W2-17`).
-#[allow(dead_code)]
-pub(crate) fn forget_deployment_locked(
+pub fn forget_deployment_locked(
     store: &SkillStore,
     deployment_id: &str,
     mark_external_owned: bool,

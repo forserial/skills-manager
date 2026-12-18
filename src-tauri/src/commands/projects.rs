@@ -2057,8 +2057,13 @@ fn enrich_project_skills_with_sync_state(
         });
         if let Some((target, dep)) = matched_deployment {
             skill.deployment_id = Some(dep.id.clone());
+            // Derive exact sync state against the deployment's bound `dep.skill_id`
+            // (falling back to `matched` only if needed) so redirected tracked
+            // symlinks — whose `center_skill_id` was intentionally cleared during
+            // reconciliation — still report `foreign_replaced` (`CODEX-W2-22`).
+            let dep_managed = index.by_id(&dep.skill_id).or(matched);
             skill.exact_sync_state = if dep.enabled {
-                matched
+                dep_managed
                     .and_then(|managed| {
                         target_sync::classify_deployment_sync_records(dep, target, managed).ok()
                     })
@@ -3102,19 +3107,46 @@ pub fn apply_project_deploy(
         let target_str = target_dir.to_string_lossy();
         let targets = store
             .list_deployment_targets_for_project(&project_id)
-            .unwrap_or_default();
+            .map_err(AppError::db)?;
+        let mut matched_dep = None;
         for t in targets {
-            let deps = store.list_deployments_for_target(&t.id).unwrap_or_default();
-            if let Some(mut dep) = deps
+            let deps = store
+                .list_deployments_for_target(&t.id)
+                .map_err(AppError::db)?;
+            if let Some(dep) = deps
                 .into_iter()
                 .find(|d| target_registry::same_platform_path(&d.target_path, &target_str))
             {
-                if baseline::pin_deployment_tree(&dep.id, &tree_oid).is_ok() {
-                    dep.deployed_tree_oid = Some(tree_oid.clone());
-                    let _ = store.upsert_deployment(&dep);
-                }
+                matched_dep = Some(dep);
                 break;
             }
+        }
+        let Some(mut dep) = matched_dep else {
+            return Err(AppError::internal(format!(
+                "Deployed project copy at {} could not be matched to a reconciled deployment record to pin its base tree",
+                target_dir.display()
+            )));
+        };
+
+        // Reconcile and surface errors instead of silently swallowing pin/DB
+        // failures (`CODEX-W2-5`).
+        let prev_commit = baseline::read_deployment_ref_commit(&dep.id);
+        if let Err(err) = baseline::pin_deployment_tree(&dep.id, &tree_oid) {
+            let _ = store.clear_deployment_tree_oid(&dep.id);
+            return Err(AppError::io(format!(
+                "Deployed project copy at {}, but failed to pin deployment base tree {}: {err:#}",
+                target_dir.display(),
+                dep.id
+            )));
+        }
+        dep.deployed_tree_oid = Some(tree_oid.clone());
+        if let Err(err) = store.upsert_deployment(&dep) {
+            baseline::restore_deployment_ref_commit(&dep.id, prev_commit.as_deref());
+            return Err(AppError::db(format!(
+                "Deployed project copy at {}, but failed to persist deployment base tree {}: {err:#}",
+                target_dir.display(),
+                dep.id
+            )));
         }
     }
     Ok(())
@@ -5483,5 +5515,127 @@ mod project_plan_tests {
             last_checked_at: None,
             last_check_error: None,
         }
+    }
+
+    #[test]
+    fn r1b_redirected_project_symlink_retains_foreign_replaced_exact_sync_state() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = central_repo::skills_dir().join("redir-skill");
+        write_skill(&skill_dir, "redir-skill", "# library version");
+        let skill = make_library_record("s-redir", "redir-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let proj_id = fx.project_id.clone();
+
+        // Deploy in symlink mode to `.claude/skills/redir-skill`.
+        fx.store.set_setting("sync_mode", "symlink").unwrap();
+        let plan = plan_project_deploy(
+            &fx.store,
+            &proj_id,
+            &[skill.id.clone()],
+            &["claude_code".to_string()],
+        )
+        .unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+
+        let detail_before = get_project_detail_internal(&fx.store, &proj_id).unwrap();
+        assert_eq!(detail_before.skills.len(), 1);
+        assert_eq!(
+            detail_before.skills[0].exact_sync_state.as_deref(),
+            Some("linked_in_sync")
+        );
+        assert_eq!(
+            detail_before.skills[0].center_skill_id.as_deref(),
+            Some(skill.id.as_str())
+        );
+
+        // Redirect the tracked project symlink to a foreign directory outside central library (`CODEX-W2-22`).
+        let foreign_dir = fx._tmp.path().join("foreign-override");
+        write_skill(&foreign_dir, "redir-skill", "# foreign override");
+        let deployed_link = fx.repo.join(".claude/skills/redir-skill");
+        sync_engine::remove_target(&deployed_link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&foreign_dir, &deployed_link).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&foreign_dir, &deployed_link).is_err() {
+                junction::create(&foreign_dir, &deployed_link).unwrap();
+            }
+        }
+
+        let detail_after = get_project_detail_internal(&fx.store, &proj_id).unwrap();
+        assert_eq!(detail_after.skills.len(), 1);
+        let item = &detail_after.skills[0];
+        assert!(
+            item.center_skill_id.is_none(),
+            "scanner must still clear center_skill_id for redirected foreign link"
+        );
+        assert!(!item.in_center);
+        assert!(
+            item.deployment_id.is_some(),
+            "tracked deployment_id must remain attached"
+        );
+        assert_eq!(
+            item.exact_sync_state.as_deref(),
+            Some("foreign_replaced"),
+            "exact_sync_state must report foreign_replaced using dep.skill_id"
+        );
+    }
+
+    #[test]
+    fn r1b_project_deploy_surfaces_error_and_reconciles_ref_on_db_pin_failure() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = central_repo::skills_dir().join("pin-fail-skill");
+        write_skill(&skill_dir, "pin-fail-skill", "# copy deploy");
+        let skill = make_library_record("s-pinfail", "pin-fail-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let proj_id = fx.project_id.clone();
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let plan = plan_project_deploy(
+            &fx.store,
+            &proj_id,
+            &[skill.id.clone()],
+            &["claude_code".to_string()],
+        )
+        .unwrap();
+
+        // Inject a failure specifically when `apply_project_deploy` tries to persist
+        // `deployed_tree_oid` on the reconciled deployment (`CODEX-W2-5`).
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_dep_oid_update
+                     BEFORE UPDATE OF deployed_tree_oid ON deployments
+                     WHEN NEW.deployed_tree_oid IS NOT NULL
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected deployed_tree_oid persist failure');
+                     END;",
+                )
+            })
+            .unwrap();
+
+        let err = apply_project_deploy(&fx.store, &plan)
+            .expect_err("apply_project_deploy must surface DB pin persistence failure");
+        assert!(
+            err.message
+                .contains("injected deployed_tree_oid persist failure"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let deps = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert!(
+            deps[0].deployed_tree_oid.is_none(),
+            "deployed_tree_oid must remain NULL after failed persist"
+        );
+        assert!(
+            baseline::pinned_deployment_tree_oid(&deps[0].id)
+                .unwrap()
+                .is_none(),
+            "git deployment ref must be restored/cleared when SQLite persist fails"
+        );
     }
 }

@@ -579,15 +579,137 @@ pub fn discover_and_register_hermes_profiles(
     discover_and_register_hermes_profiles_at(store, &hermes_root)
 }
 
-/// Explicitly register a user-specified agent instance target (such as a running
-/// WSL Hermes skills path `\\wsl.localhost\openclaw\home\openclaw\.hermes\skills`
-/// or a custom local Hermes instance).
+/// Build preview records for Hermes named profiles without writing to SQLite
+/// (`CODEX-W2-24`).
+pub fn preview_hermes_profiles(store: &SkillStore) -> Result<Vec<DeploymentTargetRecord>> {
+    let Some(hermes_root) = resolve_hermes_home_root(store) else {
+        return Ok(Vec::new());
+    };
+    let profiles = discover_hermes_profiles_in_root(&hermes_root)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    Ok(profiles
+        .into_iter()
+        .map(|profile| {
+            let instance_key = format!("profile:{}", profile.name);
+            DeploymentTargetRecord {
+                id: agent_instance_target_id("hermes", &instance_key),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some(instance_key),
+                project_id: None,
+                display_name: profile.display_name,
+                skills_dir: profile.skills_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "hermes_profile".to_string(),
+                enabled: true,
+                hidden: profile.hidden,
+                created_at: now,
+                updated_at: now,
+            }
+        })
+        .collect())
+}
+
+/// Normalize a user-supplied instance `skills_dir` at registration time
+/// (`CODEX-W2-15`).
 ///
-/// Forces `sync_mode_override = Some("copy")` automatically for WSL UNC paths
-/// and never probes UNC paths on disk during registration so dormant distros are
-/// never woken.
-pub fn register_agent_instance_target(
-    store: &SkillStore,
+/// - Preserves absolute WSL UNC paths (`\\wsl.localhost\...`, `\\wsl$\...`)
+///   purely lexically without touching the filesystem or waking stopped distros.
+/// - Rejects drive-relative Windows paths (`C:foo`) explicitly.
+/// - Resolves local relative paths (and `.` / `..` segments) against the
+///   current working directory and canonicalizes the path (or its deepest
+///   existing ancestor) via `dunce` so the registered target never drifts when
+///   future invocations run from another working directory.
+pub fn normalize_instance_skills_dir(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!("Invalid skills_dir for agent instance target");
+    }
+
+    if is_wsl_unc_path(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !matches!(bytes.get(2), Some(b'\\') | Some(b'/'))
+    {
+        bail!(
+            "Drive-relative path '{trimmed}' is not supported for agent instance targets; pass a full path"
+        );
+    }
+
+    let path = Path::new(trimmed);
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .context("Failed to resolve current working directory for relative target path")?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let lexical = normalize_lexical_abs(&abs);
+    if let Ok(canon) = dunce::canonicalize(&lexical) {
+        return Ok(canon.to_string_lossy().to_string());
+    }
+
+    // Path does not exist yet: canonicalize the deepest existing ancestor so
+    // symlinks / short 8.3 names / casing are stabilized without creating dirs.
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = lexical.as_path();
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+        if cursor.exists() {
+            if let Ok(mut base) = dunce::canonicalize(cursor) {
+                for segment in tail.into_iter().rev() {
+                    base.push(segment);
+                }
+                return Ok(base.to_string_lossy().to_string());
+            }
+            break;
+        }
+    }
+
+    Ok(lexical.to_string_lossy().to_string())
+}
+
+fn normalize_lexical_abs(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut normal_depth = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                }
+            }
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Validate inputs and construct the `DeploymentTargetRecord` for an explicit
+/// agent instance target without writing to SQLite (shared by registration and
+/// `--dry-run` preview — `CODEX-W2-15`, `CODEX-W2-24`).
+pub fn build_agent_instance_target_record(
     agent_key: &str,
     instance_key: &str,
     display_name: &str,
@@ -598,7 +720,7 @@ pub fn register_agent_instance_target(
     let agent_key = agent_key.trim();
     let instance_key = instance_key.trim();
     let display_name = display_name.trim();
-    let skills_dir = skills_dir.trim();
+    let normalized_skills_dir = normalize_instance_skills_dir(skills_dir)?;
 
     if agent_key.is_empty() || agent_key.chars().any(char::is_control) {
         bail!("Invalid agent_key for agent instance target");
@@ -606,11 +728,8 @@ pub fn register_agent_instance_target(
     if instance_key.is_empty() || instance_key.chars().any(char::is_control) {
         bail!("Invalid instance_key for agent instance target");
     }
-    if skills_dir.is_empty() || skills_dir.contains('\0') {
-        bail!("Invalid skills_dir for agent instance target");
-    }
 
-    let is_wsl = is_wsl_unc_path(skills_dir);
+    let is_wsl = is_wsl_unc_path(&normalized_skills_dir);
     let effective_sync_mode = if is_wsl {
         Some("copy".to_string())
     } else if let Some(mode) = sync_mode_override {
@@ -631,14 +750,14 @@ pub fn register_agent_instance_target(
         display_name.to_string()
     };
 
-    let record = DeploymentTargetRecord {
+    Ok(DeploymentTargetRecord {
         id: agent_instance_target_id(agent_key, instance_key),
         kind: TargetKind::AgentInstance,
         agent_key: agent_key.to_string(),
         instance_key: Some(instance_key.to_string()),
         project_id: None,
         display_name: label,
-        skills_dir: skills_dir.to_string(),
+        skills_dir: normalized_skills_dir,
         disabled_dir: None,
         recursive_scan: recursive_scan || agent_key == "hermes",
         sync_mode_override: effective_sync_mode,
@@ -648,8 +767,33 @@ pub fn register_agent_instance_target(
         hidden: false,
         created_at: now,
         updated_at: now,
-    };
+    })
+}
 
+/// Explicitly register a user-specified agent instance target (such as a running
+/// WSL Hermes skills path `\\wsl.localhost\openclaw\home\openclaw\.hermes\skills`
+/// or a custom local Hermes instance).
+///
+/// Forces `sync_mode_override = Some("copy")` automatically for WSL UNC paths
+/// and never probes UNC paths on disk during registration so dormant distros are
+/// never woken.
+pub fn register_agent_instance_target(
+    store: &SkillStore,
+    agent_key: &str,
+    instance_key: &str,
+    display_name: &str,
+    skills_dir: &str,
+    recursive_scan: bool,
+    sync_mode_override: Option<String>,
+) -> Result<DeploymentTargetRecord> {
+    let record = build_agent_instance_target_record(
+        agent_key,
+        instance_key,
+        display_name,
+        skills_dir,
+        recursive_scan,
+        sync_mode_override,
+    )?;
     store.upsert_deployment_target(&record)
 }
 
