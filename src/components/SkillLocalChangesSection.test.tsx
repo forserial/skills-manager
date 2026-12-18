@@ -13,14 +13,22 @@ const api = vi.hoisted(() => ({
   setSkillChangeNote: vi.fn(),
   exportSkillLocalPatch: vi.fn(),
   getSkillLocalDiff: vi.fn(),
+  acceptSkillCheckpoint: vi.fn(),
+  revertSkillToBaseline: vi.fn(),
+  refreshManagedSkills: vi.fn(async () => {}),
   save: vi.fn(),
 }));
-const messages = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
+const messages = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn() }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("sonner", () => ({ toast: messages }));
+vi.mock("../context/AppContext", () => ({
+  useOptionalApp: () => ({ refreshManagedSkills: api.refreshManagedSkills }),
+}));
 vi.mock("../lib/localChangesApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/localChangesApi")>()),
   getSkillLocalDiff: api.getSkillLocalDiff,
+  acceptSkillCheckpoint: api.acceptSkillCheckpoint,
+  revertSkillToBaseline: api.revertSkillToBaseline,
 }));
 vi.mock("../lib/changeNotesApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/changeNotesApi")>()),
@@ -64,7 +72,8 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
+  api.refreshManagedSkills.mockResolvedValue(undefined);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
   document.body.append(container);
@@ -77,11 +86,13 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const render = async () => {
-  await act(async () => root.render(<SkillLocalChangesSection skill={skill} />));
+const render = async (targetSkill: ManagedSkill = skill) => {
+  await act(async () => root.render(<SkillLocalChangesSection skill={targetSkill} />));
 };
-const button = (label: string) =>
-  [...container.querySelectorAll("button")].find((b) => b.textContent?.includes(label));
+const button = (label: string, scope: ParentNode = container) =>
+  [...scope.querySelectorAll("button")].find((b) => b.textContent?.includes(label));
+const dialogConfirmButton = (label: string) =>
+  [...document.body.querySelectorAll("button")].filter((b) => b.textContent?.includes(label)).at(-1);
 
 describe("SkillLocalChangesSection", () => {
   it("lists each changed file with its state", async () => {
@@ -281,6 +292,207 @@ describe("SkillLocalChangesSection", () => {
     api.exportSkillLocalPatch.mockRejectedValue(new Error("baseline content could not be obtained"));
     await act(async () => button("localChanges.exportPatch")!.click());
     expect(messages.error).toHaveBeenCalled();
+  });
+
+  it("shows Create Checkpoint for an untracked local skill and seeds its checkpoint", async () => {
+    const localSkill: ManagedSkill = { ...skill, id: "local-1", name: "local-1", source_type: "local" };
+    api.getSkillChangeNotes
+      .mockResolvedValueOnce(changes({ skill_id: "local-1", name: "local-1", state: "untracked", baseline_revision: null, files: [] }))
+      .mockResolvedValueOnce(changes({ skill_id: "local-1", name: "local-1", state: "clean", baseline_revision: "checkpoint:abcdef123456", files: [] }));
+    api.acceptSkillCheckpoint.mockResolvedValue({
+      ok: true,
+      dry_run: false,
+      skill_id: "local-1",
+      name: "local-1",
+      previous_state: "untracked",
+      previous_revision: null,
+      revision: "checkpoint:abcdef123456",
+      file_count: 2,
+      accepted_files: [],
+      checkpoint_note: null,
+      content_hash_updated: false,
+    });
+
+    await render(localSkill);
+    expect(container.querySelector('[data-testid="local-changes-checkpoint-untracked"]')).toBeTruthy();
+
+    const createBtn = container.querySelector<HTMLButtonElement>('[data-testid="create-checkpoint-btn"]')!;
+    await act(async () => createBtn.click());
+
+    expect(api.acceptSkillCheckpoint).toHaveBeenCalledWith("local-1", null);
+    expect(api.refreshManagedSkills).toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="local-changes-checkpoint-clean"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="checkpoint-revision"]')?.textContent).toBe("abcdef12");
+    expect(messages.success).toHaveBeenCalledWith("localChanges.checkpoint.createdToast");
+  });
+
+  it("lets a changed local/import skill accept a checkpoint with an inline note", async () => {
+    const importSkill: ManagedSkill = { ...skill, id: "imp-1", name: "imp-1", source_type: "import" };
+    api.getSkillChangeNotes
+      .mockResolvedValueOnce(
+        changes({
+          skill_id: "imp-1",
+          name: "imp-1",
+          state: "changed",
+          baseline_revision: "checkpoint:111122223333",
+          files: [noted("SKILL.md", "modified")],
+        }),
+      )
+      .mockResolvedValueOnce(
+        changes({
+          skill_id: "imp-1",
+          name: "imp-1",
+          state: "clean",
+          baseline_revision: "checkpoint:999988887777",
+          files: [],
+        }),
+      );
+    api.acceptSkillCheckpoint.mockResolvedValue({
+      ok: true,
+      dry_run: false,
+      skill_id: "imp-1",
+      name: "imp-1",
+      previous_state: "changed",
+      previous_revision: "checkpoint:111122223333",
+      revision: "checkpoint:999988887777",
+      file_count: 1,
+      accepted_files: [{ path: "SKILL.md", state: "modified" }],
+      checkpoint_note: "Hermes prompt tuning",
+      content_hash_updated: true,
+    });
+
+    await render(importSkill);
+    expect(container.querySelector('[data-testid="accept-checkpoint-toggle"]')).toBeTruthy();
+
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="accept-checkpoint-toggle"]')!.click(),
+    );
+    const input = container.querySelector<HTMLInputElement>('[data-testid="checkpoint-note-input"]')!;
+    expect(input).toBeTruthy();
+    await typeInto(input, "  Hermes prompt tuning  ");
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="accept-checkpoint-confirm"]')!.click(),
+    );
+
+    expect(api.acceptSkillCheckpoint).toHaveBeenCalledWith("imp-1", "Hermes prompt tuning");
+    expect(api.refreshManagedSkills).toHaveBeenCalled();
+    expect(container.querySelector('[data-testid="local-changes-checkpoint-clean"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="checkpoint-note"]')?.textContent).toBe("Hermes prompt tuning");
+    expect(messages.success).toHaveBeenCalledWith("localChanges.checkpoint.acceptedToast");
+  });
+
+  it("reverts a changed local skill after explicit confirmation and surfaces refusal errors cleanly", async () => {
+    const localSkill: ManagedSkill = { ...skill, id: "local-2", name: "local-2", source_type: "local" };
+    api.getSkillChangeNotes
+      .mockResolvedValueOnce(
+        changes({
+          skill_id: "local-2",
+          name: "local-2",
+          state: "changed",
+          baseline_revision: "checkpoint:aaaa1111bbbb",
+          files: [noted("SKILL.md", "modified"), noted("extra.md", "added")],
+        }),
+      )
+      .mockResolvedValueOnce(
+        changes({
+          skill_id: "local-2",
+          name: "local-2",
+          state: "clean",
+          baseline_revision: "checkpoint:aaaa1111bbbb",
+          files: [],
+        }),
+      );
+    api.revertSkillToBaseline
+      .mockRejectedValueOnce(new Error("local-only file .env would be exposed"))
+      .mockResolvedValueOnce({
+        ok: true,
+        dry_run: false,
+        skill_id: "local-2",
+        name: "local-2",
+        baseline_revision: "checkpoint:aaaa1111bbbb",
+        baseline_origin: "checkpoint",
+        restored_files: ["SKILL.md"],
+        added_files: [],
+        deleted_files: ["extra.md"],
+        skipped_diverged_targets: ["freehand"],
+        local_changes: {
+          skill_id: "local-2",
+          state: "clean",
+          baseline_revision: "checkpoint:aaaa1111bbbb",
+          files: [],
+        },
+        content_hash_updated: true,
+      });
+
+    await render(localSkill);
+
+    // First attempt: error from backend (e.g. local-only exposure refusal).
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="revert-baseline-btn"]')!.click(),
+    );
+    expect(document.body.textContent).toContain("localChanges.checkpoint.revertConfirmTitle");
+    await act(async () => dialogConfirmButton("localChanges.checkpoint.revertAction")!.click());
+    expect(api.revertSkillToBaseline).toHaveBeenCalledWith("local-2", null);
+    expect(messages.error).toHaveBeenCalledWith("local-only file .env would be exposed");
+
+    // Second attempt: succeeds and warns about skipped diverged copy target.
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="revert-baseline-btn"]')!.click(),
+    );
+    await act(async () => dialogConfirmButton("localChanges.checkpoint.revertAction")!.click());
+    expect(api.revertSkillToBaseline).toHaveBeenCalledTimes(2);
+    expect(messages.success).toHaveBeenCalledWith("localChanges.checkpoint.revertedToast");
+    expect(messages.warning).toHaveBeenCalledWith("localChanges.revert.skippedTargetsToast");
+    expect(container.querySelector('[data-testid="local-changes-checkpoint-clean"]')).toBeTruthy();
+  });
+
+  it("supports per-file revert and never shows Accept Checkpoint for git/skillssh skills", async () => {
+    const gitSkill: ManagedSkill = { ...skill, id: "git-1", name: "git-1", source_type: "git" };
+    api.getSkillChangeNotes
+      .mockResolvedValueOnce(
+        changes({
+          skill_id: "git-1",
+          name: "git-1",
+          state: "changed",
+          files: [noted("SKILL.md", "modified"), noted("refs/new.md", "added")],
+        }),
+      )
+      .mockResolvedValueOnce(
+        changes({
+          skill_id: "git-1",
+          name: "git-1",
+          state: "changed",
+          files: [noted("refs/new.md", "added")],
+        }),
+      );
+    api.revertSkillToBaseline.mockResolvedValue({
+      ok: true,
+      dry_run: false,
+      skill_id: "git-1",
+      name: "git-1",
+      baseline_revision: "1".repeat(40),
+      baseline_origin: "install",
+      restored_files: ["SKILL.md"],
+      added_files: [],
+      deleted_files: [],
+      content_hash_updated: true,
+    });
+
+    await render(gitSkill);
+    expect(container.querySelector('[data-testid="accept-checkpoint-toggle"]')).toBeNull();
+    expect(container.querySelector('[data-testid="create-checkpoint-btn"]')).toBeNull();
+    expect(container.querySelector('[data-testid="revert-baseline-btn"]')).toBeTruthy();
+
+    // Per-file revert on SKILL.md.
+    const perFileButtons = container.querySelectorAll<HTMLButtonElement>('[data-testid="revert-file-btn"]');
+    expect(perFileButtons).toHaveLength(2);
+    await act(async () => perFileButtons[0].click());
+    expect(document.body.textContent).toContain("localChanges.revert.confirmTitle");
+    await act(async () => dialogConfirmButton("localChanges.revert.action")!.click());
+
+    expect(api.acceptSkillCheckpoint).not.toHaveBeenCalled();
+    expect(api.revertSkillToBaseline).toHaveBeenCalledWith("git-1", ["SKILL.md"]);
+    expect(messages.success).toHaveBeenCalledWith("localChanges.revert.revertedToast");
   });
 });
 
