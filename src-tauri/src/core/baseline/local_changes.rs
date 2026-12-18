@@ -27,8 +27,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::{
     base_store_has_tree, base_store_path, fetch_revision, ignore_files_of, ignore_manifest_of,
-    is_checkpoint_source, is_git_source, load_record, manifest_of, with_staged, Baseline,
-    BaselineFile, BaselineRecord, FetchError, IgnoreFile, Origin,
+    is_checkpoint_source, is_git_source, load_record_for_skill, manifest_of, with_staged, Baseline,
+    BaselineFile, BaselineRecord, FetchError, IgnoreFile,
 };
 use crate::commands::skills::{build_source_diff_entries, SkillSourceDiffEntryDto};
 use crate::core::content_hash;
@@ -189,23 +189,16 @@ fn local_changes_with(skill: &SkillRecord, pending: &HashSet<String>) -> Result<
         return Ok(LocalChanges::new(&skill.id, LocalState::Untracked, None));
     }
 
-    let record = match load_record(&skill.id) {
-        Ok(record) => record,
+    let (record, unreadable) = match load_record_for_skill(skill) {
+        Ok(record) => (record, false),
         Err(err) => {
             log::warn!("unreadable baseline for {}: {err:#}", skill.id);
-            None
+            (None, true)
         }
-    };
-    // A local/import skill only owns `Origin::Checkpoint` baselines; an old
-    // upstream baseline left behind by an interrupted keep-local is ignored.
-    let record = if is_checkpoint {
-        record.filter(|r| r.baseline.origin == Origin::Checkpoint)
-    } else {
-        record
     };
 
     let revision = record.as_ref().map(|r| r.baseline.revision.clone());
-    if is_checkpoint && record.is_none() {
+    if is_checkpoint && record.is_none() && !unreadable {
         return Ok(LocalChanges::new(&skill.id, LocalState::Untracked, None));
     }
     if pending.contains(&skill.id) {
@@ -434,7 +427,7 @@ fn local_diff_inner(
             return Ok(no_diff(changes, None, message));
         }
     }
-    let record = load_record(&skill.id)?.context("the baseline vanished while diffing")?;
+    let record = load_record_for_skill(skill)?.context("the baseline vanished while diffing")?;
     let baseline = &record.baseline;
     let wanted: HashSet<String> = changes.files.iter().map(|f| f.path.clone()).collect();
     let library = PathBuf::from(&skill.central_path);

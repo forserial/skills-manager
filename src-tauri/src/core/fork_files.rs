@@ -35,6 +35,10 @@ const FILE_SUFFIX: &str = ".json";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ForkConcern {
     Baseline,
+    /// Local/import checkpoint baseline (sm-w5y.2, CODEX-8). Kept separate from
+    /// `Baseline` so older builds whose startup recovery cleans sourceless
+    /// `fork-baseline.<id>.json` files leave synced checkpoints intact.
+    Checkpoint,
     Pin,
     Watch,
     Notes,
@@ -44,8 +48,9 @@ pub enum ForkConcern {
 }
 
 impl ForkConcern {
-    pub const ALL: [ForkConcern; 6] = [
+    pub const ALL: [ForkConcern; 7] = [
         ForkConcern::Baseline,
+        ForkConcern::Checkpoint,
         ForkConcern::Pin,
         ForkConcern::Watch,
         ForkConcern::Notes,
@@ -57,6 +62,7 @@ impl ForkConcern {
     pub fn stem(self) -> &'static str {
         match self {
             ForkConcern::Baseline => "fork-baseline",
+            ForkConcern::Checkpoint => "fork-checkpoint",
             ForkConcern::Pin => "fork-pin",
             ForkConcern::Watch => "fork-watch",
             ForkConcern::Notes => "fork-notes",

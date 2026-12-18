@@ -236,7 +236,10 @@ fn install_hook_records_git_installs_and_forgets_on_a_non_git_reinstall() {
         let _lock = RepoLock::acquire_foreground("test").unwrap();
         cmd::store_installed_skill_unlocked(&repo.store, &result, &local_meta, None).unwrap();
     }
-    let cp = load(&id).unwrap().expect("local reinstall records a checkpoint baseline");
+    assert_eq!(load(&id).unwrap(), None, "local reinstall removes upstream fork-baseline");
+    let cp = load_checkpoint(&id)
+        .unwrap()
+        .expect("local reinstall records a checkpoint baseline");
     assert_eq!(cp.origin, Origin::Checkpoint);
     assert!(cp.revision.starts_with("checkpoint:"));
 
@@ -256,6 +259,7 @@ fn install_hook_records_git_installs_and_forgets_on_a_non_git_reinstall() {
         cmd::store_installed_skill_unlocked(&repo.store, &result, &web_meta, None).unwrap();
     }
     assert_eq!(load(&id).unwrap(), None);
+    assert_eq!(load_checkpoint(&id).unwrap(), None);
 }
 
 #[test]

@@ -3778,7 +3778,8 @@ pub fn keep_skill_as_local_internal(
             skill.name
         )));
     }
-    if !library_dir(&skill.central_path)?.is_dir() {
+    let library = library_dir(&skill.central_path)?;
+    if !library.is_dir() {
         return Err(AppError::not_found(format!(
             "The library copy of {} is missing ({}); there is nothing to keep",
             skill.name, skill.central_path
@@ -3801,11 +3802,22 @@ pub fn keep_skill_as_local_internal(
         return Ok(result);
     }
 
-    let mut source_files = source_state::source_files(&skill.id)?;
+    let source_files = source_state::source_files(&skill.id)?;
     if already_local {
         // A run that stopped before writing the metadata is finished here.
         sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
             .map_err(AppError::db)?;
+        // If a prior keep-local stopped or failed before converting its
+        // upstream baseline into a durable checkpoint (keeping_local marker
+        // still present), finish conversion before deleting source files
+        // (CODEX-7). Always call `convert_to_checkpoint_unlocked` rather than
+        // checking file existence so a blocking/corrupt checkpoint path fails closed.
+        let marker_present = crate::core::skill_update_merge::pending::keeping_local_marker_for(&skill.id)
+            .is_ok_and(|path| std::fs::symlink_metadata(&path).is_ok());
+        if marker_present {
+            crate::core::baseline::convert_to_checkpoint_unlocked(&skill.id, &library)
+                .map_err(AppError::io)?;
+        }
     } else {
         // Noted before the row changes, so a hard stop between the row and
         // the synced metadata leaves the next start a note to finish from;
@@ -3815,32 +3827,12 @@ pub fn keep_skill_as_local_internal(
             source_state::clear_keeping_local(&skill.id);
             return Err(err);
         }
-        // Preserve pre-existing local edits by converting the upstream baseline
-        // into an Origin::Checkpoint before forgetting git-only source files.
-        match crate::core::baseline::convert_to_checkpoint_unlocked(
-            &skill.id,
-            Path::new(&skill.central_path),
-        ) {
-            Ok(_) => {
-                source_files = source_state::source_files(&skill.id).unwrap_or_else(|_| {
-                    let baseline_path = crate::core::fork_files::path_for(
-                        crate::core::fork_files::ForkConcern::Baseline,
-                        &skill.id,
-                    )
-                    .ok();
-                    source_files
-                        .into_iter()
-                        .filter(|path| baseline_path.as_ref() != Some(path))
-                        .collect()
-                });
-            }
-            Err(err) => {
-                log::warn!(
-                    "could not convert baseline of {} to checkpoint during keep-local: {err:#}",
-                    skill.id
-                );
-            }
-        }
+        // Convert the upstream baseline into a durable `fork-checkpoint.<id>.json`
+        // BEFORE deleting `fork-baseline.<id>.json` or clearing the keeping-local
+        // transition marker (CODEX-7/CODEX-8). On error, preserve the upstream
+        // baseline, base ref, and marker so retry or startup recovery can finish it.
+        crate::core::baseline::convert_to_checkpoint_unlocked(&skill.id, &library)
+            .map_err(AppError::io)?;
     }
     source_state::forget_source_files_unlocked(&skill.id, &source_files);
     source_state::clear_keeping_local(&skill.id);
