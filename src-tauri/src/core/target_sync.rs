@@ -1938,7 +1938,7 @@ pub fn link_identical_for_target(
                 .get(&folded)?
                 .iter()
                 .find_map(|(entry_rel, disp)| {
-                    target_registry::same_target_relative_path(
+                    target_registry::exact_or_confirmed_physical_alias(
                         Some(skills_root),
                         entry_rel,
                         &exact,
@@ -2147,7 +2147,7 @@ pub fn link_identical_for_target(
                         .get(&target_registry::fold_relative_path_for_fs(&exact_rel, true))
                         .is_some_and(|dep_rels| {
                             dep_rels.iter().any(|dep_rel| {
-                                target_registry::same_target_relative_path(
+                                target_registry::exact_or_confirmed_physical_alias(
                                     Some(skills_root),
                                     dep_rel,
                                     &exact_rel,

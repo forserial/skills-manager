@@ -335,15 +335,24 @@ where
             continue;
         };
         let record = existing_bucket.remove(0);
+        let old_rel = existing_rel(record);
+        // Only carry an existing row's ID/disposition to a differently-spelled
+        // observation if both spellings physically alias the same entry on disk,
+        // or the prior path genuinely vanished from disk (`NotFound`). A still-present
+        // non-skill directory (e.g. `SKILL.md` renamed to `SKILL.saved`) must retain
+        // its own record rather than transferring identity to a folded sibling.
+        let old_path_vanished = matches!(
+            std::fs::symlink_metadata(skills_root.join(exact_rel_key(old_rel))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
         let mut eligible: Vec<String> = obs_bucket
             .into_iter()
             .filter(|obs_exact| {
-                !exact_reserved.contains(obs_exact)
-                    || target_registry::paths_are_physical_aliases_on_disk(
-                        skills_root,
-                        existing_rel(record),
-                        obs_exact,
-                    )
+                target_registry::paths_are_physical_aliases_on_disk(
+                    skills_root,
+                    old_rel,
+                    obs_exact,
+                ) || (old_path_vanished && !exact_reserved.contains(obs_exact))
             })
             .collect();
         if eligible.len() == 1 {
@@ -5794,5 +5803,485 @@ mod tests {
             2,
             "both Straße and STRASSE deployments must coexist in SQLite"
         );
+    }
+
+    #[test]
+    fn signoff_still_present_non_skill_dir_does_not_transfer_ignored_to_folded_sibling() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("signoff-non-skill-sibling.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let root = scratch.path().join("hermes-non-skill-sibling");
+        write_skill(&root.join(eszett), "strasse-eszett", "# eszett body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:non-skill-sibling",
+            "Hermes (non-skill-sibling)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+        let initial_entries = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(initial_entries.len(), 1);
+        let before_eszett = initial_entries[0].clone();
+        assert_eq!(before_eszett.relative_path, eszett);
+        set_inbox_entry_disposition_internal(&store, &before_eszett.id, UserDisposition::Ignored)
+            .unwrap();
+
+        // Rename `Straße/SKILL.md` -> `Straße/SKILL.saved` so `Straße/` stays on disk
+        // as a non-skill directory, then add a separate valid `STRASSE/SKILL.md`.
+        fs::rename(
+            root.join(eszett).join("SKILL.md"),
+            root.join(eszett).join("SKILL.saved"),
+        )
+        .unwrap();
+        write_skill(&root.join(ss_upper), "strasse-upper", "# upper body");
+
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert_eq!(preview.pruned_entries, 0);
+
+        let rescan = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(rescan.complete);
+        assert_eq!(rescan.pruned_entries, 0);
+
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(
+            entries_after.len(),
+            2,
+            "still-present non-skill Straße must keep its Ignored row while STRASSE gets a new Inbox row, got: {:?}",
+            entries_after
+                .iter()
+                .map(|e| (&e.id, &e.relative_path, e.user_disposition))
+                .collect::<Vec<_>>()
+        );
+
+        let eszett_after = entries_after
+            .iter()
+            .find(|e| e.relative_path == eszett)
+            .expect("Straße row must survive intact");
+        let ss_after = entries_after
+            .iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE row must be created");
+        assert_eq!(eszett_after.id, before_eszett.id);
+        assert_eq!(eszett_after.first_seen_at, before_eszett.first_seen_at);
+        assert_eq!(eszett_after.user_disposition, UserDisposition::Ignored);
+        assert_ne!(ss_after.id, before_eszett.id);
+        assert_eq!(ss_after.user_disposition, UserDisposition::Inbox);
+    }
+
+    #[test]
+    fn signoff_removing_one_folded_deployment_sibling_keeps_survivor_ok_and_marks_removed_missing() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("signoff-folded-dep-remove.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let lib_skill = insert_managed_skill(&store, "strasse-dep-lib", "# shared dep content");
+        let root = scratch.path().join("hermes-folded-dep-remove");
+        write_skill(&root.join(eszett), "strasse-dep-lib", "# shared dep content");
+        write_skill(&root.join(ss_upper), "strasse-dep-lib", "# shared dep content");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:folded-dep-remove",
+            "Hermes (folded-dep-remove)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-surviving".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: eszett.to_string(),
+                target_path: root.join(eszett).to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-removed".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: ss_upper.to_string(),
+                target_path: root.join(ss_upper).to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let initial_deps = store.list_deployments_for_target(&target.id).unwrap();
+        assert_eq!(initial_deps.len(), 2);
+
+        // Remove only `STRASSE` from disk, leaving `Straße/SKILL.md` intact.
+        fs::remove_dir_all(root.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+
+        {
+            let fresh_store = SkillStore::new(&db_path).unwrap();
+            let deps_after_one = fresh_store.list_deployments_for_target(&target.id).unwrap();
+            assert_eq!(
+                deps_after_one.len(),
+                2,
+                "both deployment rows must survive when one folded sibling is removed: {:?}",
+                deps_after_one
+                    .iter()
+                    .map(|d| (&d.id, &d.relative_path, &d.status))
+                    .collect::<Vec<_>>()
+            );
+            let surviving = deps_after_one
+                .iter()
+                .find(|d| d.relative_path == eszett)
+                .expect("Straße deployment must remain");
+            let removed = deps_after_one
+                .iter()
+                .find(|d| d.relative_path == ss_upper)
+                .expect("STRASSE deployment must remain");
+            assert_eq!(surviving.id, "dep-surviving");
+            assert_eq!(surviving.status, "ok");
+            assert_eq!(removed.id, "dep-removed");
+            assert_eq!(removed.status, "missing");
+        }
+
+        // Remove the surviving `Straße` as well; both rows must stay intact and become `missing`.
+        fs::remove_dir_all(root.join(eszett)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+
+        let fresh_store_both = SkillStore::new(&db_path).unwrap();
+        let deps_after_both = fresh_store_both
+            .list_deployments_for_target(&target.id)
+            .unwrap();
+        assert_eq!(
+            deps_after_both.len(),
+            2,
+            "removing both folded deployment siblings must not delete either row"
+        );
+        let surviving_both = deps_after_both
+            .iter()
+            .find(|d| d.relative_path == eszett)
+            .expect("Straße deployment must remain when both are missing");
+        let removed_both = deps_after_both
+            .iter()
+            .find(|d| d.relative_path == ss_upper)
+            .expect("STRASSE deployment must remain when both are missing");
+        assert_eq!(surviving_both.id, "dep-surviving");
+        assert_eq!(surviving_both.status, "missing");
+        assert_eq!(removed_both.id, "dep-removed");
+        assert_eq!(removed_both.status, "missing");
+    }
+
+    #[test]
+    fn signoff_vanished_protected_folded_sibling_survives_and_does_not_block_live_link_or_adopt() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("signoff-vanished-protected-sibling.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let lib_skill = insert_managed_skill(&store, "strasse-vanished-lib", "# vanished test body");
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+
+        // 1. Unmanaged Inbox `Straße` links cleanly while vanished `ExternalOwned` `STRASSE` survives.
+        let root_inbox_link = scratch.path().join("hermes-vanished-inbox-link");
+        write_skill(
+            &root_inbox_link.join(eszett),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        write_skill(
+            &root_inbox_link.join(ss_upper),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        let target_inbox_link = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanished-inbox-link",
+            "Hermes (vanished-inbox-link)",
+            &root_inbox_link.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target_inbox_link.skills_dir
+        ));
+
+        assert!(scan_deployment_target_internal(&store, &target_inbox_link.id).unwrap().complete);
+        let ss_entry_1 = store
+            .list_target_entries(Some(&target_inbox_link.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE entry must exist");
+        set_inbox_entry_disposition_internal(
+            &store,
+            &ss_entry_1.id,
+            UserDisposition::ExternalOwned,
+        )
+        .unwrap();
+        fs::remove_dir_all(root_inbox_link.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_inbox_link.id).unwrap().complete);
+
+        let link_report_1 =
+            target_sync::link_identical_for_target(&store, Some(&target_inbox_link.id), false)
+                .unwrap();
+        assert!(link_report_1.ok, "link_identical failed: {:?}", link_report_1.failed);
+        assert_eq!(link_report_1.linked.len(), 1);
+        assert_eq!(link_report_1.linked[0].relative_path, eszett);
+        assert!(matches!(
+            sync_engine::entry_kind(&root_inbox_link.join(eszett)).unwrap(),
+            sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+        ));
+
+        // 2. Tracked copy deployment `Straße` converts cleanly while vanished `Ignored` `STRASSE` survives.
+        let root_copy_link = scratch.path().join("hermes-vanished-copy-link");
+        write_skill(
+            &root_copy_link.join(eszett),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        write_skill(
+            &root_copy_link.join(ss_upper),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        let target_copy_link = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanished-copy-link",
+            "Hermes (vanished-copy-link)",
+            &root_copy_link.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-live-eszett".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target_copy_link.id.clone(),
+                relative_path: eszett.to_string(),
+                target_path: root_copy_link.join(eszett).to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_copy_link.id).unwrap().complete);
+        let ss_entry_2 = store
+            .list_target_entries(Some(&target_copy_link.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE entry must exist");
+        set_inbox_entry_disposition_internal(&store, &ss_entry_2.id, UserDisposition::Ignored)
+            .unwrap();
+        fs::remove_dir_all(root_copy_link.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_copy_link.id).unwrap().complete);
+
+        let link_report_2 =
+            target_sync::link_identical_for_target(&store, Some(&target_copy_link.id), false)
+                .unwrap();
+        assert!(link_report_2.ok, "link_identical failed: {:?}", link_report_2.failed);
+        assert_eq!(link_report_2.linked.len(), 1);
+        assert_eq!(link_report_2.linked[0].relative_path, eszett);
+        assert!(link_report_2.skipped_diverged.is_empty());
+
+        // 3. Vanished `missing` deployment `STRASSE` does not suppress live unmanaged Inbox `Straße`.
+        let root_vanished_dep = scratch.path().join("hermes-vanished-dep-suppress");
+        write_skill(
+            &root_vanished_dep.join(eszett),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        write_skill(
+            &root_vanished_dep.join(ss_upper),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        let target_vanished_dep = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanished-dep-suppress",
+            "Hermes (vanished-dep-suppress)",
+            &root_vanished_dep.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-vanished-ss".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target_vanished_dep.id.clone(),
+                relative_path: ss_upper.to_string(),
+                target_path: root_vanished_dep
+                    .join(ss_upper)
+                    .to_string_lossy()
+                    .to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_vanished_dep.id).unwrap().complete);
+        fs::remove_dir_all(root_vanished_dep.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_vanished_dep.id).unwrap().complete);
+
+        let link_report_3 =
+            target_sync::link_identical_for_target(&store, Some(&target_vanished_dep.id), false)
+                .unwrap();
+        assert!(link_report_3.ok, "link_identical failed: {:?}", link_report_3.failed);
+        assert_eq!(link_report_3.linked.len(), 1);
+        assert_eq!(link_report_3.linked[0].relative_path, eszett);
+
+        // 4. Adopting live `Straße` succeeds while vanished `Ignored` `STRASSE` survives intact.
+        let root_adopt = scratch.path().join("hermes-vanished-adopt");
+        write_skill(&root_adopt.join(eszett), "adopt-eszett", "# unique adopt body");
+        write_skill(&root_adopt.join(ss_upper), "adopt-upper", "# upper adopt body");
+        let target_adopt = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanished-adopt",
+            "Hermes (vanished-adopt)",
+            &root_adopt.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_adopt.id).unwrap().complete);
+        let adopt_entries = store.list_target_entries(Some(&target_adopt.id)).unwrap();
+        let ss_adopt_entry = adopt_entries
+            .iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE adopt entry must exist")
+            .clone();
+        set_inbox_entry_disposition_internal(&store, &ss_adopt_entry.id, UserDisposition::Ignored)
+            .unwrap();
+        fs::remove_dir_all(root_adopt.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_adopt.id).unwrap().complete);
+
+        let eszett_adopt_entry = store
+            .list_target_entries(Some(&target_adopt.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == eszett)
+            .expect("live Straße Inbox entry must exist");
+        let adopted = adopt_target_entry_internal(
+            &store,
+            &eszett_adopt_entry.id,
+            Some("adopted-strasse-live".to_string()),
+            Some(false),
+            false,
+        )
+        .unwrap();
+        assert!(adopted.skill_id.is_some());
+        assert!(adopted.deployment_id.is_some());
+
+        // Reopen SQLite and verify every preserved vanished row & live deployment survived intact.
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+
+        let entries_1 = fresh_store
+            .list_target_entries(Some(&target_inbox_link.id))
+            .unwrap();
+        assert_eq!(entries_1.len(), 1);
+        assert_eq!(entries_1[0].id, ss_entry_1.id);
+        assert_eq!(entries_1[0].relative_path, ss_upper);
+        assert_eq!(entries_1[0].user_disposition, UserDisposition::ExternalOwned);
+
+        let entries_2 = fresh_store
+            .list_target_entries(Some(&target_copy_link.id))
+            .unwrap();
+        assert_eq!(entries_2.len(), 1);
+        assert_eq!(entries_2[0].id, ss_entry_2.id);
+        assert_eq!(entries_2[0].relative_path, ss_upper);
+        assert_eq!(entries_2[0].user_disposition, UserDisposition::Ignored);
+        let deps_2 = fresh_store
+            .list_deployments_for_target(&target_copy_link.id)
+            .unwrap();
+        assert_eq!(deps_2.len(), 1);
+        assert_eq!(deps_2[0].id, "dep-live-eszett");
+        assert_eq!(deps_2[0].mode, "symlink");
+
+        let deps_3 = fresh_store
+            .list_deployments_for_target(&target_vanished_dep.id)
+            .unwrap();
+        assert_eq!(deps_3.len(), 2);
+        assert!(deps_3
+            .iter()
+            .any(|d| d.id == "dep-vanished-ss" && d.status == "missing"));
+        assert!(deps_3
+            .iter()
+            .any(|d| d.relative_path == eszett && d.mode == "symlink" && d.status == "ok"));
+
+        let entries_4 = fresh_store
+            .list_target_entries(Some(&target_adopt.id))
+            .unwrap();
+        assert_eq!(entries_4.len(), 1);
+        assert_eq!(entries_4[0].id, ss_adopt_entry.id);
+        assert_eq!(entries_4[0].relative_path, ss_upper);
+        assert_eq!(entries_4[0].user_disposition, UserDisposition::Ignored);
+        let deps_4 = fresh_store
+            .list_deployments_for_target(&target_adopt.id)
+            .unwrap();
+        assert_eq!(deps_4.len(), 1);
+        assert_eq!(deps_4[0].relative_path, eszett);
+        assert_eq!(deps_4[0].status, "ok");
     }
 }

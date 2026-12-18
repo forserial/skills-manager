@@ -1344,11 +1344,14 @@ pub(crate) fn fold_relative_path_for_fs(rel: &str, case_insensitive: bool) -> St
     }
 }
 
-/// When both `skills_dir.join(norm_a)` and `skills_dir.join(norm_b)` exist on disk
-/// (`symlink_metadata` succeeds for both), returns `Some(true)` if they refer to the
-/// same physical directory entry and `Some(false)` if they are distinct entries
-/// (e.g. coexisting NTFS `Straße` vs `STRASSE` or NFC `caf\u{e9}` vs NFD `cafe\u{301}`).
-/// Returns `None` when either path does not exist on disk or cannot be resolved.
+/// Compares physical directory identity for two normalized relative paths under `skills_dir`.
+///
+/// - Returns `Some(true)` when `norm_a == norm_b` or both exist on disk and refer to the
+///   same physical directory entry (e.g. `Manual` vs `manual` on NTFS, or NFC vs NFD on APFS).
+/// - Returns `Some(false)` when both exist as distinct entries (e.g. coexisting NTFS `Straße`
+///   vs `STRASSE` or NFC `caf\u{e9}` vs NFD `cafe\u{301}`), OR when one path exists and the
+///   other returns `NotFound` (proving the live volume does not alias the two spellings).
+/// - Returns `None` only when both paths are absent or a non-`NotFound` I/O error occurs.
 fn physical_entry_identity_on_disk(
     skills_dir: &std::path::Path,
     norm_a: &str,
@@ -1360,11 +1363,17 @@ fn physical_entry_identity_on_disk(
 
     let path_a = skills_dir.join(norm_a);
     let path_b = skills_dir.join(norm_b);
-    let (Ok(meta_a), Ok(meta_b)) = (
+    let (meta_a, meta_b) = match (
         std::fs::symlink_metadata(&path_a),
         std::fs::symlink_metadata(&path_b),
-    ) else {
-        return None;
+    ) {
+        (Ok(meta_a), Ok(meta_b)) => (meta_a, meta_b),
+        (Ok(_), Err(err)) | (Err(err), Ok(_))
+            if err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Some(false);
+        }
+        _ => return None,
     };
 
     let is_link = |path: &std::path::Path, meta: &std::fs::Metadata| {
@@ -1438,13 +1447,41 @@ pub(crate) fn paths_are_physical_aliases_on_disk(
     physical_entry_identity_on_disk(skills_dir, &norm_a, &norm_b) == Some(true)
 }
 
+/// Returns `true` when `a` and `b` are exact normalized matches, or (under
+/// `case_insensitive`) share a folded key AND `skills_dir` confirms on disk that
+/// both spellings alias the exact same physical directory entry (`Some(true)`).
+///
+/// Unlike `same_target_relative_path`, this never falls back to `true` when
+/// `skills_dir` is `None` or either path is absent/unreadable, so vanished or
+/// offline differently-spelled siblings never collide.
+pub(crate) fn exact_or_confirmed_physical_alias(
+    skills_dir: Option<&std::path::Path>,
+    a: &str,
+    b: &str,
+    case_insensitive: bool,
+) -> bool {
+    let norm_a = normalize_relative_path(a);
+    let norm_b = normalize_relative_path(b);
+    if norm_a == norm_b {
+        return true;
+    }
+    if !case_insensitive {
+        return false;
+    }
+    if fold_relative_path_for_fs(&norm_a, true) != fold_relative_path_for_fs(&norm_b, true) {
+        return false;
+    }
+    skills_dir
+        .is_some_and(|root| physical_entry_identity_on_disk(root, &norm_a, &norm_b) == Some(true))
+}
+
 /// Returns `true` if `a` and `b` refer to the same skill slot under `skills_dir`.
 ///
 /// Exact normalized paths always match. Under `case_insensitive`, differently-spelled
-/// paths with the same folded key check physical directory identity whenever both
-/// spellings exist on disk so coexisting NTFS/APFS siblings (`Straße` vs `STRASSE`,
-/// NFC `caf\u{e9}` vs NFD `cafe\u{301}`) never collide, falling back to folded
-/// equality only when one spelling is absent on disk.
+/// paths with the same folded key check physical directory identity on disk so
+/// distinct coexisting or one-absent NTFS/APFS siblings (`Straße` vs `STRASSE`,
+/// NFC `caf\u{e9}` vs NFD `cafe\u{301}`) return `false`, falling back to `true`
+/// only when `skills_dir` is unavailable or both paths are absent/unreadable.
 pub(crate) fn same_target_relative_path(
     skills_dir: Option<&std::path::Path>,
     a: &str,
@@ -1548,7 +1585,7 @@ pub(crate) fn upsert_deployment_in_conn(
             )
             .optional()?;
         let skills_root = skills_dir.as_deref().map(std::path::Path::new);
-        let mut candidates: Vec<(String, String, Option<String>)> = {
+        let mut all_rows: Vec<(String, String, Option<String>)> = {
             let mut stmt = conn.prepare(
                 "SELECT id, relative_path, deployed_tree_oid
                  FROM deployments
@@ -1563,24 +1600,37 @@ pub(crate) fn upsert_deployment_in_conn(
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        // Match exact normalized relative_path first, then exact deployment.id within
+        // the same `(skill_id, target_id)`, and fall back to a differently-spelled row
+        // only when disk confirms both spellings alias the same physical directory.
+        let winner_idx = all_rows
+            .iter()
+            .position(|(_, rel, _)| normalize_relative_path(rel) == relative_path)
+            .or_else(|| {
+                (!deployment.id.is_empty())
+                    .then(|| all_rows.iter().position(|(id, _, _)| id == &deployment.id))
+                    .flatten()
+            })
+            .or_else(|| {
+                all_rows.iter().position(|(_, rel, _)| {
+                    exact_or_confirmed_physical_alias(skills_root, rel, &relative_path, true)
+                })
+            });
+
+        if let Some(idx) = winner_idx {
+            let (winner_id, _, winner_oid) = all_rows.remove(idx);
+            let duplicate_ids: Vec<String> = all_rows
                 .into_iter()
                 .filter(|(_, rel, _)| {
-                    same_target_relative_path(skills_root, rel, &relative_path, true)
+                    exact_or_confirmed_physical_alias(skills_root, rel, &relative_path, true)
                 })
-                .collect()
-        };
-        if candidates.is_empty() {
-            None
-        } else {
-            // Prefer exact-case match first, then matching incoming id, else first row.
-            let winner_idx = candidates
-                .iter()
-                .position(|(_, rel, _)| rel == &relative_path)
-                .or_else(|| candidates.iter().position(|(id, _, _)| id == &deployment.id))
-                .unwrap_or(0);
-            let (winner_id, _, winner_oid) = candidates.remove(winner_idx);
-            let duplicate_ids: Vec<String> = candidates.into_iter().map(|(id, _, _)| id).collect();
+                .map(|(id, _, _)| id)
+                .collect();
             Some((winner_id, winner_oid, duplicate_ids))
+        } else {
+            None
         }
     };
 
@@ -2446,7 +2496,7 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .filter(|(_, rel)| same_target_relative_path(skills_dir, rel, &normalized, true))
+            .filter(|(_, rel)| exact_or_confirmed_physical_alias(skills_dir, rel, &normalized, true))
             .map(|(id, _)| id)
             .collect()
     };
@@ -2494,7 +2544,7 @@ pub(crate) fn protected_target_entry_disposition_in_conn(
     }
 
     for (rel, disp_raw) in &rows {
-        if !same_target_relative_path(skills_dir, rel, &normalized, true) {
+        if !exact_or_confirmed_physical_alias(skills_dir, rel, &normalized, true) {
             continue;
         }
         if let Ok(disp) = UserDisposition::parse(disp_raw) {
