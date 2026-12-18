@@ -63,6 +63,7 @@ pub(crate) mod startup_preset; // sm-m4g
 pub mod swap_leftovers; // sm-69q.23
 pub mod sync_metadata;
 pub mod target_registry;
+pub mod target_sync;
 pub mod timing;
 pub mod tool_adapters;
 pub mod tool_service;
