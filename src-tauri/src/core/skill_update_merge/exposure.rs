@@ -254,6 +254,57 @@ pub(crate) fn local_only_files(
     Ok(local_only)
 }
 
+/// Same local-only classification as [`local_only_files`], operating on an
+/// already-captured single-walk list of `(path, folded_sha256)` entries so
+/// callers avoid a second disk walk or TOCTOU drift between observation and
+/// ignore-rule evaluation (`CODEX-W2-2`, `CODEX-W2-6`).
+pub(crate) fn local_only_files_for_observed(
+    dir: &Path,
+    observed_content: &[BaselineFile],
+    has_dir_ignores: bool,
+    baseline_files: Option<&[BaselineFile]>,
+) -> Result<Vec<String>> {
+    if observed_content.is_empty() {
+        return Ok(Vec::new());
+    }
+    let in_library = central_repo::relative_below(dir, &central_repo::skills_dir())
+        .is_some_and(|relative| !relative.as_os_str().is_empty());
+    if !has_dir_ignores && !in_library {
+        return Ok(Vec::new());
+    }
+
+    let shipped: HashMap<&str, &str> = baseline_files
+        .unwrap_or_default()
+        .iter()
+        .map(|file| (file.path.as_str(), file.sha256.as_str()))
+        .collect();
+    let candidate_paths: Vec<String> = observed_content
+        .iter()
+        .filter(|file| {
+            let name = file.path.rsplit('/').next().unwrap_or(&file.path);
+            name != GITIGNORE && !file.path.split('/').any(is_disposable)
+        })
+        .map(|file| file.path.clone())
+        .collect();
+    if candidate_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ignored = IgnoreRules::new(dir, dir)?.ignored(&candidate_paths)?;
+    let mut local_only = Vec::new();
+    for file in observed_content {
+        if !ignored.contains(&file.path) {
+            continue;
+        }
+        if shipped.get(file.path.as_str()) == Some(&file.sha256.as_str()) {
+            continue;
+        }
+        local_only.push(file.path.clone());
+    }
+    local_only.sort();
+    Ok(local_only)
+}
+
 /// The files among `kept` that `candidate` keeps and its `.gitignore` files
 /// would no longer ignore.
 fn uncovered_files(library: &Path, candidate: &Path, kept: &[String]) -> Result<Vec<String>> {

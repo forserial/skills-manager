@@ -587,3 +587,59 @@ fn conflict_kinds_serialize_in_snake_case() {
     );
     assert_eq!(serde_json::to_value(Take::Upstream).unwrap(), "upstream");
 }
+
+#[test]
+fn plan_manifests_with_modes_flags_exec_change_vs_delete_conflict() {
+    let base = manifest(&[("run.sh", b"#!/bin/sh\necho hi\n")]);
+    let local = manifest(&[("run.sh", b"#!/bin/sh\necho hi\n")]);
+    let upstream_deleted: Vec<BaselineFile> = Vec::new();
+
+    let base_exec = BTreeMap::from([("run.sh".to_string(), false)]);
+    let local_exec = BTreeMap::from([("run.sh".to_string(), true)]);
+    let upstream_exec = BTreeMap::new();
+
+    // Library flipped exec=true with identical bytes while target deleted run.sh -> conflict!
+    let p1 = plan_manifests_with_modes(
+        &base,
+        &local,
+        &upstream_deleted,
+        Some(&base_exec),
+        Some(&local_exec),
+        Some(&upstream_exec),
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(
+        p1.action_for("run.sh"),
+        Some(FileAction::Hold(ConflictKind::DeletedUpstream))
+    );
+
+    // Symmetric: target flipped exec=true while library deleted run.sh -> conflict!
+    let p2 = plan_manifests_with_modes(
+        &base,
+        &upstream_deleted,
+        &local,
+        Some(&base_exec),
+        Some(&upstream_exec),
+        Some(&local_exec),
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(
+        p2.action_for("run.sh"),
+        Some(FileAction::Hold(ConflictKind::DeletedLocally))
+    );
+
+    // Unchanged bytes AND unchanged exec -> clean deletion.
+    let p3 = plan_manifests_with_modes(
+        &base,
+        &local,
+        &upstream_deleted,
+        Some(&base_exec),
+        Some(&base_exec),
+        Some(&upstream_exec),
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(p3.action_for("run.sh"), Some(FileAction::Delete));
+}

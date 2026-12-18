@@ -413,20 +413,25 @@ fn push_to_target_enforces_force_dry_run_git_metadata_and_local_only_guards() {
     );
     assert_eq!(fs::read_to_string(&target_secret).unwrap(), "TOKEN=do-not-expose\n");
 
-    // Restore `.gitignore` rule in central -> push succeeds and preserves `secret.env`!
+    // Restore `.gitignore` rule in central -> because `secret.env` is local-only
+    // (gitignored), the target's managed tree matches base (`LibraryAhead`), so an
+    // unforced push succeeds and preserves `secret.env` (`CODEX-W2-2`)!
     fs::write(PathBuf::from(&skill.central_path).join(".gitignore"), "secret.env\n").unwrap();
-    // Target currently has extra `secret.env` so target differs from base (`Diverged`);
-    // push without force refuses, push with force succeeds and preserves `secret.env`.
-    let need_force = push_to_target(&fx.store, &dep.id, false, false).unwrap_err();
-    assert!(format!("{need_force:#}").contains("--force"), "{need_force:#}");
-
-    let pushed = push_to_target(&fx.store, &dep.id, true, false).unwrap();
+    let pushed = push_to_target(&fx.store, &dep.id, false, false).unwrap();
     assert!(pushed.changed);
     assert_eq!(pushed.preserved_local_only, vec!["secret.env"]);
     assert_eq!(
         fs::read_to_string(PathBuf::from(&dep.target_path).join("SKILL.md")).unwrap(),
         "# updated library\n"
     );
+    assert_eq!(fs::read_to_string(&target_secret).unwrap(), "TOKEN=do-not-expose\n");
+
+    // A real tracked target edit (`TargetEdited`) MUST still refuse unforced push and succeed with --force!
+    fs::write(PathBuf::from(&dep.target_path).join("SKILL.md"), "# target edit\n").unwrap();
+    let need_force = push_to_target(&fx.store, &dep.id, false, false).unwrap_err();
+    assert!(format!("{need_force:#}").contains("--force"), "{need_force:#}");
+    let forced = push_to_target(&fx.store, &dep.id, true, false).unwrap();
+    assert!(forced.changed);
     assert_eq!(fs::read_to_string(&target_secret).unwrap(), "TOKEN=do-not-expose\n");
 
     // Missing target with nested category path is recreated cleanly on push without force.
@@ -915,3 +920,6 @@ fn pull_and_commands_wrappers_enforce_central_exposure_and_gitignore_merge() {
     assert!(conv.changed);
     assert_eq!(conv.mode, "symlink");
 }
+
+#[path = "tests_r1.rs"]
+mod tests_r1;

@@ -163,12 +163,19 @@ fn collect_watch_paths(store: &SkillStore) -> Vec<PathBuf> {
         let adapters = tool_adapters::all_tool_adapters(store);
         let mut seen_dirs = std::collections::HashSet::new();
         for project in projects {
+            // Never probe or watch WSL UNC project roots so stopped WSL
+            // distributions are never woken by watcher enumeration.
+            if target_registry::is_wsl_unc_path(&project.path) {
+                continue;
+            }
             if project.workspace_type == "linked" {
                 let skills_dir = PathBuf::from(&project.path);
                 paths.push(skills_dir);
                 if let Some(disabled_path) = project.disabled_path {
-                    let disabled_dir = PathBuf::from(disabled_path);
-                    paths.push(disabled_dir);
+                    if !target_registry::is_wsl_unc_path(&disabled_path) {
+                        let disabled_dir = PathBuf::from(disabled_path);
+                        paths.push(disabled_dir);
+                    }
                 }
                 continue;
             }
@@ -245,9 +252,31 @@ fn watch_target(path: &Path) -> Option<PathBuf> {
 }
 
 fn dir_has_entries(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if target_registry::is_wsl_unc_path(&raw) {
+        return false;
+    }
+    #[cfg(test)]
+    record_watch_dir_probe(path);
     std::fs::read_dir(path)
         .map(|mut iter| iter.next().is_some())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static WATCH_DIR_PROBES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_watch_dir_probe(path: &Path) {
+    WATCH_DIR_PROBES.with(|probes| probes.borrow_mut().push(path.to_path_buf()));
+}
+
+#[cfg(test)]
+fn take_watch_dir_probes() -> Vec<PathBuf> {
+    WATCH_DIR_PROBES.with(|probes| std::mem::take(&mut *probes.borrow_mut()))
 }
 
 fn sync_watch_set(
@@ -683,5 +712,30 @@ mod tests {
             "WSL UNC share must never be watched"
         );
         assert_eq!(watch_target(std::path::Path::new(wsl_unc)), None);
+    }
+
+    #[test]
+    fn project_root_enumeration_skips_wsl_unc_with_zero_read_dir_syscalls() {
+        let _scratch = Scratch::new();
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("watcher-wsl-project.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let wsl_project = std::path::PathBuf::from(r"\\wsl.localhost\stopped-distro\home\alice\repo");
+        insert_non_linked_project(&store, &wsl_project);
+
+        // Drain any prior probes, then collect watch paths.
+        let _ = super::take_watch_dir_probes();
+        let paths = collect_watch_paths(&store);
+        let probes = super::take_watch_dir_probes();
+
+        assert!(
+            !paths.iter().any(|p| p.to_string_lossy().contains("stopped-distro")),
+            "stopped WSL project root must never appear in watched paths"
+        );
+        assert!(
+            !probes.iter().any(|p| p.to_string_lossy().contains("stopped-distro")),
+            "watcher must issue ZERO read_dir probes against WSL UNC project roots: {probes:?}"
+        );
     }
 }

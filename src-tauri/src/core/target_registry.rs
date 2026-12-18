@@ -944,6 +944,27 @@ pub(crate) fn sync_global_target_deployment(
     specs: &HashMap<String, GlobalToolSpec>,
     now: i64,
 ) -> Result<()> {
+    let _ = sync_global_target_deployment_with_oid(
+        conn,
+        target,
+        previous_target_path,
+        specs,
+        now,
+        None,
+        false,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn sync_global_target_deployment_with_oid(
+    conn: &Connection,
+    target: &SkillTargetRecord,
+    previous_target_path: Option<&str>,
+    specs: &HashMap<String, GlobalToolSpec>,
+    now: i64,
+    deployed_tree_oid: Option<&str>,
+    overwrite_tree_oid: bool,
+) -> Result<DeploymentRecord> {
     let spec = specs.get(&target.tool);
     let (target_id, skills_dir) = resolve_global_target_for_path(conn, target, spec, now)?;
     let relative_path = derive_relative_path(&skills_dir, &target.target_path);
@@ -976,7 +997,7 @@ pub(crate) fn sync_global_target_deployment(
         }
     }
 
-    upsert_deployment_in_conn(
+    let saved = upsert_deployment_in_conn(
         conn,
         &DeploymentRecord {
             id: target.id.clone(),
@@ -990,13 +1011,13 @@ pub(crate) fn sync_global_target_deployment(
             synced_at: target.synced_at,
             last_error: target.last_error.clone(),
             source_hash: target.source_hash.clone(),
-            deployed_tree_oid: None,
+            deployed_tree_oid: deployed_tree_oid.map(str::to_string),
         },
-        false,
+        overwrite_tree_oid,
     )?;
 
     prune_empty_secondary_global_targets_in_conn(conn, &target.tool)?;
-    Ok(())
+    Ok(saved)
 }
 
 /// Ensure the logical `global:<tool>` row exists in `deployment_targets`.
@@ -1360,6 +1381,14 @@ pub(crate) fn upsert_deployment_with_legacy_sync_in_conn(
         .optional()?;
 
     if let Some(tool) = global_agent {
+        // Legacy `skill_targets.mode` only models `"symlink"` and `"copy"`;
+        // project `"junction"` -> `"symlink"` while preserving `"junction"` in
+        // unified `deployments.mode` (`AGY-W2-7`).
+        let legacy_mode = if saved.mode == "junction" {
+            "symlink"
+        } else {
+            saved.mode.as_str()
+        };
         conn.execute(
             "INSERT INTO skill_targets (
                 id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
@@ -1377,7 +1406,7 @@ pub(crate) fn upsert_deployment_with_legacy_sync_in_conn(
                 saved.skill_id,
                 tool,
                 saved.target_path,
-                saved.mode,
+                legacy_mode,
                 saved.status,
                 saved.synced_at,
                 saved.last_error,
@@ -1952,6 +1981,66 @@ pub(crate) fn delete_target_entry_by_path_in_conn(
     Ok(changed > 0)
 }
 
+pub(crate) fn delete_target_entry_by_path_platform_in_conn(
+    conn: &Connection,
+    target_id: &str,
+    relative_path: &str,
+    case_insensitive: bool,
+) -> rusqlite::Result<usize> {
+    let normalized = normalize_relative_path(relative_path);
+    if !case_insensitive {
+        return conn.execute(
+            "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
+            params![target_id, normalized],
+        );
+    }
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, relative_path FROM target_entries WHERE target_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![target_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, rel)| same_relative_path(rel, &normalized, true))
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let mut removed = 0;
+    for id in ids {
+        removed += conn.execute("DELETE FROM target_entries WHERE id = ?1", params![id])?;
+    }
+    Ok(removed)
+}
+
+pub(crate) fn protected_target_entry_disposition_in_conn(
+    conn: &Connection,
+    target_id: &str,
+    relative_path: &str,
+    case_insensitive: bool,
+) -> rusqlite::Result<Option<UserDisposition>> {
+    let normalized = normalize_relative_path(relative_path);
+    let mut stmt = conn.prepare(
+        "SELECT relative_path, user_disposition FROM target_entries WHERE target_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![target_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (rel, disp_raw) = row?;
+        if !same_relative_path(&rel, &normalized, case_insensitive) {
+            continue;
+        }
+        if let Ok(disp) = UserDisposition::parse(&disp_raw) {
+            if matches!(disp, UserDisposition::ExternalOwned | UserDisposition::Ignored) {
+                return Ok(Some(disp));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Reconcile `global_agent` rows in `deployment_targets`, `deployments`, and
 /// `target_entries` when remapping `old_key` -> `new_key` inside an active
 /// transaction. Mirrors `skill_targets` winner semantics: when both keys hold a
@@ -2231,6 +2320,15 @@ impl SkillStore {
         Ok(list_deployments_for_target_in_conn(&conn, target_id)?)
     }
 
+    pub(crate) fn list_all_deployment_tree_oids(&self) -> Result<HashMap<String, Option<String>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, deployed_tree_oid FROM deployments")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Fetch every deployment across all skills joined with its target and project
     /// metadata in a single SQLite query (avoids N+1 queries in `get_managed_skills`).
     pub fn list_all_skill_deployment_projections(&self) -> Result<Vec<SkillDeploymentProjection>> {
@@ -2265,6 +2363,324 @@ impl SkillStore {
             upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)
         })?;
         Ok(saved)
+    }
+
+    /// Persist a legacy global `skill_targets` row together with its unified
+    /// `deployments` row and optional `deployed_tree_oid` in one atomic SQLite
+    /// transaction, returning the saved `DeploymentRecord` (`AGY-W2-8`, `CODEX-W2-5`).
+    pub(crate) fn insert_target_and_sync_deployment(
+        &self,
+        target: &SkillTargetRecord,
+        deployed_tree_oid: Option<&str>,
+        overwrite_tree_oid: bool,
+    ) -> Result<DeploymentRecord> {
+        self.in_write_transaction(|conn| {
+            let previous_path: Option<String> = conn
+                .query_row(
+                    "SELECT target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                    params![target.skill_id, target.tool],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            let legacy_mode = if target.mode == "junction" {
+                "symlink"
+            } else {
+                target.mode.as_str()
+            };
+            conn.execute(
+                "INSERT OR REPLACE INTO skill_targets (
+                    id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    target.id,
+                    target.skill_id,
+                    target.tool,
+                    target.target_path,
+                    legacy_mode,
+                    target.status,
+                    target.synced_at,
+                    target.last_error,
+                    target.source_hash,
+                ],
+            )?;
+
+            let specs = load_global_tool_specs(conn).map_err(|err| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    err.to_string(),
+                )))
+            })?;
+            let now = chrono::Utc::now().timestamp_millis();
+            sync_global_target_deployment_with_oid(
+                conn,
+                target,
+                previous_path.as_deref(),
+                &specs,
+                now,
+                deployed_tree_oid,
+                overwrite_tree_oid,
+            )
+            .map_err(|err| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    err.to_string(),
+                )))
+            })
+        })
+    }
+
+    /// Clear `deployed_tree_oid` on a deployment row (used to reconcile DB when
+    /// `baseline::pin_deployment_tree` fails after insert).
+    pub(crate) fn clear_deployment_tree_oid(&self, deployment_id: &str) -> Result<()> {
+        self.in_write_transaction(|conn| {
+            conn.execute(
+                "UPDATE deployments SET deployed_tree_oid = NULL WHERE id = ?1",
+                params![deployment_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Compare-and-swap transactional update of an existing `deployments` row
+    /// plus its legacy `skill_targets` projection (and optional platform-case-aware
+    /// `target_entries` cleanup) inside one `BEGIN IMMEDIATE` transaction
+    /// (`CODEX-W2-17`, `CODEX-W2-20`, `CODEX-W2-23`).
+    ///
+    /// Fails if the deployment row was concurrently forgotten/deleted, if its
+    /// mode changed away from `expected_mode`, or if `forbid_protected_entry_disposition`
+    /// is set and a matching `target_entries` row is marked `external_owned` or `ignored`.
+    pub(crate) fn update_existing_deployment_atomic(
+        &self,
+        deployment: &DeploymentRecord,
+        expected_mode: Option<&str>,
+        delete_matching_target_entry: bool,
+        forbid_protected_entry_disposition: bool,
+    ) -> Result<DeploymentRecord> {
+        self.in_write_transaction(|conn| {
+            let existing: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT d.mode, t.skills_dir
+                     FROM deployments d
+                     INNER JOIN deployment_targets t ON t.id = d.target_id
+                     WHERE d.id = ?1",
+                    params![deployment.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+
+            let Some((current_mode, skills_dir)) = existing else {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "deployment {} no longer exists (it may have been forgotten concurrently)",
+                        deployment.id
+                    )),
+                )));
+            };
+
+            if let Some(expected) = expected_mode {
+                if current_mode != expected {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other(format!(
+                            "deployment {} mode changed concurrently from {expected:?} to {current_mode:?}",
+                            deployment.id
+                        )),
+                    )));
+                }
+            }
+
+            let case_insensitive = path_uses_case_insensitive_segments(&skills_dir);
+            if forbid_protected_entry_disposition {
+                if let Some(disp) = protected_target_entry_disposition_in_conn(
+                    conn,
+                    &deployment.target_id,
+                    &deployment.relative_path,
+                    case_insensitive,
+                )? {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other(format!(
+                            "refusing conversion for {}: target entry is marked {:?}",
+                            deployment.relative_path, disp
+                        )),
+                    )));
+                }
+            }
+
+            let saved = upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)?;
+            if delete_matching_target_entry {
+                delete_target_entry_by_path_platform_in_conn(
+                    conn,
+                    &saved.target_id,
+                    &saved.relative_path,
+                    case_insensitive,
+                )?;
+            }
+            Ok(saved)
+        })
+    }
+
+    /// Atomically promote an `Inbox` `target_entries` row into a linked
+    /// `deployments` row (+ legacy `skill_targets` projection) and delete the
+    /// inbox entry in one `BEGIN IMMEDIATE` transaction (`CODEX-W2-17`).
+    pub(crate) fn commit_linked_inbox_entry_atomic(
+        &self,
+        entry_id: &str,
+        deployment: &DeploymentRecord,
+    ) -> Result<DeploymentRecord> {
+        self.in_write_transaction(|conn| {
+            let entry_disp: Option<String> = conn
+                .query_row(
+                    "SELECT user_disposition FROM target_entries WHERE id = ?1",
+                    params![entry_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            match entry_disp.as_deref() {
+                Some("inbox") => {}
+                Some(other) => {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other(format!(
+                            "target entry {entry_id} disposition changed concurrently to {other:?}"
+                        )),
+                    )));
+                }
+                None => {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other(format!(
+                            "target entry {entry_id} no longer exists"
+                        )),
+                    )));
+                }
+            }
+
+            let skills_dir: Option<String> = conn
+                .query_row(
+                    "SELECT skills_dir FROM deployment_targets WHERE id = ?1",
+                    params![deployment.target_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let case_insensitive = skills_dir
+                .as_deref()
+                .is_some_and(path_uses_case_insensitive_segments);
+
+            let saved = upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)?;
+            delete_target_entry_in_conn(conn, entry_id)?;
+            delete_target_entry_by_path_platform_in_conn(
+                conn,
+                &saved.target_id,
+                &saved.relative_path,
+                case_insensitive,
+            )?;
+            Ok(saved)
+        })
+    }
+
+    /// Atomically commit an adopted skill (`skills` row if new, `deployments` +
+    /// legacy `skill_targets`, and `target_entries` deletion) inside one
+    /// `BEGIN IMMEDIATE` transaction (`AGY-W2-1`, `CODEX-W2-1`, `CODEX-W2-17`).
+    #[allow(dead_code)]
+    pub(crate) fn commit_adopted_deployment_atomic(
+        &self,
+        skill: Option<&crate::core::skill_store::SkillRecord>,
+        deployment: &DeploymentRecord,
+        entry_id: &str,
+        require_adoptable_disposition: bool,
+    ) -> Result<DeploymentRecord> {
+        self.in_write_transaction(|conn| {
+            let entry_disp: Option<String> = conn
+                .query_row(
+                    "SELECT user_disposition FROM target_entries WHERE id = ?1",
+                    params![entry_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(disp_raw) = entry_disp else {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} no longer exists"
+                    )),
+                )));
+            };
+            if require_adoptable_disposition && matches!(disp_raw.as_str(), "external_owned" | "ignored") {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} is marked {disp_raw:?} and cannot be adopted"
+                    )),
+                )));
+            }
+
+            if let Some(skill) = skill {
+                conn.execute(
+                    "INSERT INTO skills (
+                        id, name, description, source_type, source_ref, source_ref_resolved, source_subpath,
+                        source_branch, source_revision, remote_revision, central_path, content_hash, enabled,
+                        created_at, updated_at, status, update_status, last_checked_at, last_check_error
+                     )
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        source_type = excluded.source_type,
+                        source_ref = excluded.source_ref,
+                        source_ref_resolved = excluded.source_ref_resolved,
+                        source_subpath = excluded.source_subpath,
+                        source_branch = excluded.source_branch,
+                        source_revision = excluded.source_revision,
+                        remote_revision = excluded.remote_revision,
+                        central_path = excluded.central_path,
+                        content_hash = excluded.content_hash,
+                        enabled = excluded.enabled,
+                        updated_at = excluded.updated_at,
+                        status = excluded.status,
+                        update_status = excluded.update_status,
+                        last_checked_at = excluded.last_checked_at,
+                        last_check_error = excluded.last_check_error",
+                    params![
+                        skill.id,
+                        skill.name,
+                        skill.description,
+                        skill.source_type,
+                        skill.source_ref,
+                        skill.source_ref_resolved,
+                        skill.source_subpath,
+                        skill.source_branch,
+                        skill.source_revision,
+                        skill.remote_revision,
+                        skill.central_path,
+                        skill.content_hash,
+                        i32::from(skill.enabled),
+                        skill.created_at,
+                        skill.updated_at,
+                        skill.status,
+                        skill.update_status,
+                        skill.last_checked_at,
+                        skill.last_check_error,
+                    ],
+                )?;
+            }
+
+            let skills_dir: Option<String> = conn
+                .query_row(
+                    "SELECT skills_dir FROM deployment_targets WHERE id = ?1",
+                    params![deployment.target_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let case_insensitive = skills_dir
+                .as_deref()
+                .is_some_and(path_uses_case_insensitive_segments);
+
+            let saved = upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)?;
+            delete_target_entry_in_conn(conn, entry_id)?;
+            delete_target_entry_by_path_platform_in_conn(
+                conn,
+                &saved.target_id,
+                &saved.relative_path,
+                case_insensitive,
+            )?;
+            Ok(saved)
+        })
     }
 
     pub fn delete_deployment(&self, deployment_id: &str) -> Result<bool> {

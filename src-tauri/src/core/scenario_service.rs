@@ -164,7 +164,9 @@ pub fn preview_scenario_sync(
 /// the on-disk symlink doesn't reflect that intent.
 fn skip_check_mode(existing_mode: &str, desired: sync_engine::SyncMode) -> Option<sync_engine::SyncMode> {
     match (existing_mode, desired) {
-        ("symlink", sync_engine::SyncMode::Symlink) => Some(sync_engine::SyncMode::Symlink),
+        ("symlink" | "junction", sync_engine::SyncMode::Symlink) => {
+            Some(sync_engine::SyncMode::Symlink)
+        }
         ("copy", sync_engine::SyncMode::Copy) => Some(sync_engine::SyncMode::Copy),
         ("copy", sync_engine::SyncMode::Symlink) => Some(sync_engine::SyncMode::Copy),
         _ => None,
@@ -1291,25 +1293,64 @@ fn owe_unjournaled_conversions(
     owe_reports(store, &owed);
 }
 
-/// After `skill_id` was written for `tool` at `target` as `actual`, bring the
+/// Persist a global `skill_targets` row together with its unified `deployments`
+/// row and pin/clear `refs/deployments/<id>` for `deployed` (`AGY-W2-8`, `CODEX-W2-5`).
+fn persist_global_target_with_base(
+    store: &SkillStore,
+    target_record: &SkillTargetRecord,
+    deployed: &sync_engine::Deployment,
+) -> Result<(), AppError> {
+    let can_pin = {
+        #[cfg(test)]
+        {
+            crate::core::central_repo::base_dir_override_active()
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    };
+    if deployed.mode == sync_engine::SyncMode::Copy {
+        let oid = deployed.written_tree_oid.as_deref();
+        let saved = store
+            .insert_target_and_sync_deployment(target_record, oid, oid.is_some())
+            .map_err(AppError::db)?;
+        if let Some(oid) = oid {
+            if can_pin {
+                if let Err(err) = crate::core::baseline::pin_deployment_tree(&saved.id, oid) {
+                    let _ = store.clear_deployment_tree_oid(&saved.id);
+                    return Err(AppError::io(err.context(format!(
+                        "Failed to pin deployment base tree {oid} for {}",
+                        saved.id
+                    ))));
+                }
+            }
+        }
+    } else {
+        let saved = store
+            .insert_target_and_sync_deployment(target_record, None, true)
+            .map_err(AppError::db)?;
+        if can_pin {
+            crate::core::baseline::forget_deployment_tree(&saved.id);
+        }
+    }
+    Ok(())
+}
+
+/// After `skill_id` was written for `tool` at `target` as `deployed`, bring the
 /// rows of the other agents sharing that directory entry to what is now on
-/// disk. They read one deployment: a `symlink` row over a copy would make the
-/// rows disagree, and rows that disagree vouch for nothing (`PathEvidence`),
-/// so the next deploy to that agent would refuse its own directory.
-///
-/// Returns the tools whose rows now describe the write, for a caller that
-/// counts what it wrote. A row that cannot be read or stored is an error, not
-/// a warning: the write is on disk already, and the row stays wrong until
-/// [`reconcile_unrecorded_copies`] brings it to what is there.
+/// disk — including pinning `deployed.written_tree_oid` on copy writes so every
+/// sharing global reader has an up-to-date common base (`AGY-W2-8`, `CODEX-W2-5`).
 fn record_shared_mode(
     store: &SkillStore,
     evidence: &mut PathEvidence,
     skill_id: &str,
     tool: &str,
     target: &Path,
-    actual: sync_engine::SyncMode,
+    deployed: &sync_engine::Deployment,
     source_hash: Option<&str>,
 ) -> Result<Vec<String>, AppError> {
+    let actual = deployed.mode;
     let key = evidence.key(target);
     let rows = store.get_targets_for_skill(skill_id).map_err(|e| {
         AppError::db(format!(
@@ -1322,11 +1363,14 @@ fn record_shared_mode(
         if row.tool == tool || evidence.key(Path::new(&row.target_path)) != key {
             continue;
         }
-        if row.mode != actual.as_str() {
+        let mode_changed = row.mode != actual.as_str();
+        let refresh_copy_base =
+            actual == sync_engine::SyncMode::Copy && deployed.written_tree_oid.is_some();
+        if mode_changed || refresh_copy_base {
             row.mode = actual.as_str().to_string();
             row.source_hash = source_hash.map(str::to_string);
             row.synced_at = Some(chrono::Utc::now().timestamp_millis());
-            store.insert_target(&row).map_err(|e| {
+            persist_global_target_with_base(store, &row, deployed).map_err(|e| {
                 AppError::db(format!(
                     "Failed to record the {} deployment shared by skill {skill_id} / {}: {e}",
                     actual.as_str(),
@@ -1390,7 +1434,7 @@ pub(crate) fn refresh_from_library(
         row.mode = actual.as_str().to_string();
         row.source_hash = skill.content_hash.clone();
         row.synced_at = Some(chrono::Utc::now().timestamp_millis());
-        store.insert_target(&row).map_err(AppError::db)?;
+        persist_global_target_with_base(store, &row, &deployed)?;
     }
     Ok(actual)
 }
@@ -1586,7 +1630,7 @@ pub fn sync_desired_targets(
                     &desired.skill_id,
                     &desired.tool,
                     &desired.target,
-                    actual_mode,
+                    &deployed,
                     desired.source_hash.as_deref(),
                 ) {
                     log::warn!("sync_desired_targets: {e}");
@@ -1606,7 +1650,7 @@ pub fn sync_desired_targets(
                     // skill content has not changed (issue #153).
                     source_hash: desired.source_hash.clone(),
                 };
-                if let Err(e) = store.insert_target(&target_record) {
+                if let Err(e) = persist_global_target_with_base(store, &target_record, &deployed) {
                     log::warn!(
                         "Failed to insert sync target for skill {}: {e}",
                         desired.skill_id
@@ -1962,7 +2006,7 @@ pub fn sync_skill_to_active_scenario(
                             skill_id,
                             &adapter.key,
                             &target,
-                            actual_mode,
+                            &deployed,
                             skill.content_hash.as_deref(),
                         ) {
                             log::warn!("sync_skill_to_active_scenario: {e}");
@@ -1979,7 +2023,9 @@ pub fn sync_skill_to_active_scenario(
                             last_error: None,
                             source_hash: skill.content_hash.clone(),
                         };
-                        if let Err(e) = store.insert_target(&target_record) {
+                        if let Err(e) =
+                            persist_global_target_with_base(store, &target_record, &deployed)
+                        {
                             log::warn!("Failed to insert sync target for skill {skill_id}: {e}");
                         }
                     }
@@ -2307,14 +2353,14 @@ pub fn sync_single_skill_to_tool(
         source_hash: skill.content_hash.clone(),
     };
 
-    store.insert_target(&target_record).map_err(AppError::db)?;
+    persist_global_target_with_base(store, &target_record, &deployed)?;
     record_shared_mode(
         store,
         &mut evidence,
         skill_id,
         tool,
         &target,
-        actual_mode,
+        &deployed,
         skill.content_hash.as_deref(),
     )?;
     Ok(())
@@ -2695,7 +2741,7 @@ fn apply_add(
                     skill_id,
                     tool_key,
                     target,
-                    actual_mode,
+                    &deployed,
                     skill.content_hash.as_deref(),
                 ) {
                     Ok(sharing) => outcome
@@ -2718,7 +2764,7 @@ fn apply_add(
                     last_error: None,
                     source_hash: skill.content_hash.clone(),
                 };
-                if let Err(e) = store.insert_target(&target_record) {
+                if let Err(e) = persist_global_target_with_base(store, &target_record, &deployed) {
                     log::warn!(
                         "apply_skills_to_tools: failed to insert target for skill {skill_id} / {tool_key}: {e}"
                     );

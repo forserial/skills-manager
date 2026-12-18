@@ -26,7 +26,7 @@ use crate::core::tool_adapters;
 
 /// Maximum bytes read from `profile.yaml`, `.bundled_manifest`, `.curator_suppressed`,
 /// or `.hub/lock.json` so corrupt/adversarial files never exhaust memory.
-const MAX_METADATA_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_METADATA_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum tail window scanned from `.curator_ledger.jsonl` (append-only log).
 const MAX_LEDGER_TAIL_BYTES: u64 = 2 * 1024 * 1024;
@@ -287,6 +287,26 @@ pub fn is_wsl_distro_running(distro: &str) -> bool {
         .any(|running| running.eq_ignore_ascii_case(distro))
 }
 
+/// Lexical non-waking check: returns `Some(distro)` when `path` is a WSL UNC
+/// path whose distribution is NOT currently running. Performs zero filesystem
+/// syscalls against `path`.
+pub fn is_stopped_wsl_path(path: &str) -> Option<String> {
+    let distro = wsl_distro_from_unc_path(path)?;
+    (!is_wsl_distro_running(&distro)).then_some(distro)
+}
+
+/// Lexical non-waking guard: fails before any filesystem syscall when `path`
+/// targets a stopped WSL distribution.
+pub fn ensure_wsl_path_running(path: &str) -> Result<()> {
+    if let Some(distro) = is_stopped_wsl_path(path) {
+        bail!(
+            "WSL distribution {distro:?} is currently stopped; refusing to touch {} so the distro is not woken",
+            path
+        );
+    }
+    Ok(())
+}
+
 /// Check whether `skills_dir` can be read right now without waking a dormant WSL
 /// distribution. Always inspects WSL UNC prefixes lexically before any OS call.
 pub fn check_target_root_accessibility(skills_dir: &str) -> TargetRootAccessibility {
@@ -369,15 +389,36 @@ pub fn resolve_hermes_home_root(store: &SkillStore) -> Option<PathBuf> {
     skills_dir.parent().map(Path::to_path_buf)
 }
 
-fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+/// Strictly read a regular file up to `max_bytes`. Returns `Ok(None)` only when
+/// `path` does not exist; fails closed on symlinks, FIFOs/special files,
+/// directories, I/O errors, or files exceeding `max_bytes`.
+pub(crate) fn read_regular_file_strict_capped(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    };
     if !meta.file_type().is_file() {
-        return None;
+        bail!("{} is not a regular file", path.display());
     }
-    let file = File::open(path).ok()?;
+    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut buf = Vec::new();
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    Some(buf)
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        bail!(
+            "{} exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    Ok(Some(buf))
+}
+
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    read_regular_file_strict_capped(path, max_bytes).ok().flatten()
 }
 
 /// Parse ONLY non-secret display fields from `<profile_dir>/profile.yaml`.
@@ -850,6 +891,7 @@ pub fn hermes_matches_origin_hash(skill_dir: &Path, origin_hash: &str) -> bool {
 pub struct HubLockIndex {
     pub installed_keys: HashSet<String>,
     pub install_paths: HashSet<String>,
+    case_insensitive: bool,
 }
 
 fn validated_in_tree_relative_path(raw: &str, skills_dir: &Path) -> Option<String> {
@@ -891,13 +933,25 @@ fn validated_in_tree_relative_path(raw: &str, skills_dir: &Path) -> Option<Strin
 }
 
 impl HubLockIndex {
-    /// Parse `.hub/lock.json` content (lossy UTF-8 matching `skill_usage.py:170`).
+    /// Parse `.hub/lock.json` content (stripping optional UTF-8 BOM and
+    /// tracking platform path case sensitivity for `skills_dir`).
     pub fn parse(content: &str, skills_dir: &Path) -> Self {
-        let Ok(doc) = serde_json::from_str::<serde_json::Value>(content) else {
-            return Self::default();
+        let case_insensitive =
+            crate::core::target_registry::path_uses_case_insensitive_segments(
+                &skills_dir.to_string_lossy(),
+            );
+        let trimmed_bom = content.trim_start_matches('\u{feff}');
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(trimmed_bom) else {
+            return Self {
+                case_insensitive,
+                ..Self::default()
+            };
         };
         let Some(installed) = doc.get("installed").and_then(|v| v.as_object()) else {
-            return Self::default();
+            return Self {
+                case_insensitive,
+                ..Self::default()
+            };
         };
 
         let mut installed_keys = HashSet::new();
@@ -921,6 +975,7 @@ impl HubLockIndex {
         Self {
             installed_keys,
             install_paths,
+            case_insensitive,
         }
     }
 
@@ -928,9 +983,26 @@ impl HubLockIndex {
     pub fn load(skills_dir: &Path) -> Self {
         let path = skills_dir.join(".hub").join("lock.json");
         let Some(bytes) = read_regular_file_capped(&path, MAX_METADATA_FILE_BYTES) else {
-            return Self::default();
+            return Self {
+                case_insensitive:
+                    crate::core::target_registry::path_uses_case_insensitive_segments(
+                        &skills_dir.to_string_lossy(),
+                    ),
+                ..Self::default()
+            };
         };
         Self::parse(&String::from_utf8_lossy(&bytes), skills_dir)
+    }
+
+    fn set_contains(&self, set: &HashSet<String>, candidate: &str) -> bool {
+        if set.contains(candidate) {
+            return true;
+        }
+        if self.case_insensitive {
+            let folded = candidate.to_lowercase();
+            return set.iter().any(|entry| entry.to_lowercase() == folded);
+        }
+        false
     }
 
     pub fn is_hub_installed(
@@ -940,13 +1012,13 @@ impl HubLockIndex {
         leaf_name: &str,
     ) -> bool {
         let normalized_rel = normalize_relative_path(relative_path);
-        if self.install_paths.contains(&normalized_rel) {
+        if self.set_contains(&self.install_paths, &normalized_rel) {
             return true;
         }
-        if self.installed_keys.contains(leaf_name) {
+        if self.set_contains(&self.installed_keys, leaf_name) {
             return true;
         }
-        frontmatter_name.is_some_and(|name| self.installed_keys.contains(name))
+        frontmatter_name.is_some_and(|name| self.set_contains(&self.installed_keys, name))
     }
 }
 
@@ -991,6 +1063,7 @@ pub fn parse_curator_ledger(content: &str) -> HashMap<String, ProvenanceHintDto>
             .get("ts")
             .or_else(|| obj.get("timestamp"))
             .or_else(|| obj.get("recorded_at"))
+            .or_else(|| obj.get("created_at"))
             .and_then(|v| match v {
                 serde_json::Value::String(s) => {
                     let trimmed = s.trim();
@@ -1024,29 +1097,42 @@ pub fn parse_curator_ledger(content: &str) -> HashMap<String, ProvenanceHintDto>
 /// Best-effort bounded tail read of `<skills_dir>/.curator_ledger.jsonl`.
 pub fn read_curator_ledger(skills_dir: &Path) -> HashMap<String, ProvenanceHintDto> {
     let path = skills_dir.join(".curator_ledger.jsonl");
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+    read_curator_ledger_with_limit(&path, MAX_LEDGER_TAIL_BYTES)
+}
+
+pub(crate) fn read_curator_ledger_with_limit(
+    path: &Path,
+    max_tail_bytes: u64,
+) -> HashMap<String, ProvenanceHintDto> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return HashMap::new();
     };
     if !meta.file_type().is_file() {
         return HashMap::new();
     }
-    let Ok(mut file) = File::open(&path) else {
+    let Ok(mut file) = File::open(path) else {
         return HashMap::new();
     };
 
     let len = meta.len();
-    let skip_first_partial_line = if len > MAX_LEDGER_TAIL_BYTES {
-        let offset = len - MAX_LEDGER_TAIL_BYTES;
-        if file.seek(SeekFrom::Start(offset)).is_err() {
+    let skip_first_partial_line = if len > max_tail_bytes {
+        let offset = len - max_tail_bytes;
+        // Inspect the byte immediately preceding `offset` so a tail window that
+        // lands exactly on a newline boundary keeps its first complete record.
+        if file.seek(SeekFrom::Start(offset - 1)).is_err() {
             return HashMap::new();
         }
-        true
+        let mut prev_byte = [0u8; 1];
+        if file.read_exact(&mut prev_byte).is_err() {
+            return HashMap::new();
+        }
+        prev_byte[0] != b'\n'
     } else {
         false
     };
 
     let mut bytes = Vec::new();
-    if file.take(MAX_LEDGER_TAIL_BYTES).read_to_end(&mut bytes).is_err() {
+    if file.take(max_tail_bytes).read_to_end(&mut bytes).is_err() {
         return HashMap::new();
     }
 
@@ -1323,5 +1409,63 @@ not valid json
         );
 
         set_test_running_wsl_distros(None);
+    }
+
+    #[test]
+    fn hub_lock_index_strips_utf8_bom_and_respects_platform_case() {
+        let win_skills_dir = Path::new(r"C:\Users\alice\.hermes\skills");
+        let bom_raw = "\u{feff}{\"installed\":{\"owner/repo/Hub-Alpha\":{\"install_path\":\"Community/Hub-Alpha\"}}}";
+        let win_idx = HubLockIndex::parse(bom_raw, win_skills_dir);
+        assert!(
+            win_idx.is_hub_installed("community/hub-alpha", None, "other"),
+            "Windows skills_dir must match BOM-prefixed Hub install_path case-insensitively"
+        );
+        assert!(
+            win_idx.is_hub_installed("anywhere", Some("hub-alpha"), "dir"),
+            "Windows skills_dir must match Hub key case-insensitively"
+        );
+
+        let posix_skills_dir = Path::new("/home/alice/.hermes/skills");
+        let posix_idx = HubLockIndex::parse(bom_raw, posix_skills_dir);
+        assert!(posix_idx.is_hub_installed("Community/Hub-Alpha", None, "other"));
+        assert!(
+            !posix_idx.is_hub_installed("community/hub-alpha", None, "other"),
+            "POSIX skills_dir must keep case-sensitive matching"
+        );
+    }
+
+    #[test]
+    fn curator_ledger_recognizes_created_at_and_exact_tail_line_boundary() {
+        let tmp = tempdir().unwrap();
+        let ledger = tmp.path().join(".curator_ledger.jsonl");
+
+        // Line 1 ends with `\n`, Line 2 starts right at the tail-window offset!
+        let line1 = "{\"skill\":\"older\",\"action\":\"create\",\"created_at\":\"2026-12-01T00:00:00Z\"}\n";
+        let line2 = "{\"skill\":\"exact-boundary\",\"action\":\"create\",\"created_at\":\"2026-12-16T12:34:56Z\"}\n";
+        let line3 = "{\"skill\":\"latest\",\"action\":\"patch\",\"ts\":\"2026-12-17T01:02:03Z\"}\n";
+        fs::write(&ledger, format!("{line1}{line2}{line3}")).unwrap();
+
+        // Exact boundary: tail window size equals `line2.len() + line3.len()`.
+        // Preceding byte (`offset - 1`) IS `b'\n'`, so `exact-boundary` MUST be kept!
+        let exact_tail = (line2.len() + line3.len()) as u64;
+        let map_exact = read_curator_ledger_with_limit(&ledger, exact_tail);
+        assert!(map_exact.get("older").is_none());
+        let boundary = map_exact
+            .get("exact-boundary")
+            .expect("complete first line at exact newline boundary must not be dropped");
+        assert_eq!(boundary.last_action, "create");
+        assert_eq!(
+            boundary.recorded_at.as_deref(),
+            Some("2026-12-16T12:34:56Z"),
+            "created_at timestamp must be parsed"
+        );
+        assert!(map_exact.contains_key("latest"));
+
+        // Non-boundary: 5 bytes shorter cuts inside `line2`, so partial `line2` is skipped
+        // while `line3` is still parsed cleanly.
+        let mid_line_tail = exact_tail - 5;
+        let map_mid = read_curator_ledger_with_limit(&ledger, mid_line_tail);
+        assert!(!map_mid.contains_key("exact-boundary"));
+        assert!(map_mid.contains_key("latest"));
     }
 }

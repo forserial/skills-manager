@@ -136,7 +136,7 @@ impl ReplacePolicy<'_> {
                 // Our own link can dangle after the library moves, so a
                 // symlink row still authorizes replacing a link. A copy row
                 // does not: something turned our directory into a link.
-                ReplacePolicy::Recorded { mode } => *mode == "symlink",
+                ReplacePolicy::Recorded { mode } => matches!(*mode, "symlink" | "junction"),
                 ReplacePolicy::UserConfirmed => true,
             },
             TargetState::RealDir => match self {
@@ -578,7 +578,7 @@ pub fn deploy_and_record_deployment(
     if deployed.mode == SyncMode::Copy {
         let tree_oid = deployed.written_tree_oid.or_else(|| {
             if can_use_base_store() {
-                match crate::core::baseline::write_deployment_tree(target) {
+                match crate::core::baseline::write_managed_deployment_tree(target) {
                     Ok(oid) => Some(oid),
                     Err(err) => {
                         log::warn!(
@@ -596,11 +596,11 @@ pub fn deploy_and_record_deployment(
         let saved = store.upsert_deployment(&updated)?;
         if let Some(oid) = &tree_oid {
             if let Err(err) = crate::core::baseline::pin_deployment_tree(&saved.id, oid) {
-                log::warn!(
-                    "Could not pin deployment base tree {} for {}: {err:#}",
-                    oid,
+                let _ = store.clear_deployment_tree_oid(&saved.id);
+                return Err(err.context(format!(
+                    "Could not pin deployment base tree {oid} for {}",
                     saved.id
-                );
+                )));
             }
         }
         Ok(saved)
@@ -715,7 +715,7 @@ fn staged_digest(staged: &Path, target: &Path) -> Option<String> {
 }
 
 fn staged_tree_oid(staged: &Path, target: &Path) -> Option<String> {
-    match crate::core::baseline::write_deployment_tree(staged) {
+    match crate::core::baseline::write_managed_deployment_tree(staged) {
         Ok(oid) => Some(oid),
         Err(err) => {
             log::warn!(
