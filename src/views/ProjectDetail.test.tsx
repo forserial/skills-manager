@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { act } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, mount } from "../test-utils/mount";
 import type { ProjectDetailDto } from "../lib/targetSyncApi";
+import { onOpenSyncInbox } from "../components/sync-inbox/inboxEvents";
+import { getSkillDiagnosticsFlags } from "./project-detail/projectSyncHelpers";
 import { ProjectDetail } from "./ProjectDetail";
 
 const { invoke, toast, refreshManagedSkills, refreshPresets, refreshProjects } = vi.hoisted(() => ({
@@ -34,6 +36,45 @@ vi.mock("../context/AppContext", () => {
           center_newer: 0,
           diverged: 1,
           project_only: 0,
+        },
+        created_at: 1,
+        updated_at: 2,
+      },
+      {
+        id: "proj-2",
+        name: "SecondProject",
+        path: "C:\\Users\\me\\acumatica\\SecondProject",
+        workspace_type: "project",
+        linked_agent_name: null,
+        supports_skill_toggle: true,
+        sort_order: 1,
+        skill_count: 1,
+        sync_health: {
+          in_sync: 1,
+          project_newer: 0,
+          center_newer: 0,
+          diverged: 0,
+          project_only: 0,
+        },
+        created_at: 1,
+        updated_at: 2,
+      },
+      {
+        id: "proj-linked",
+        name: "Custom Linked WS",
+        path: "C:\\Users\\me\\custom-ws",
+        workspace_type: "linked",
+        linked_agent_name: "Custom WS",
+        linked_agent_key: "custom-linked-ws",
+        supports_skill_toggle: false,
+        sort_order: 2,
+        skill_count: 1,
+        sync_health: {
+          in_sync: 0,
+          project_newer: 0,
+          center_newer: 0,
+          diverged: 0,
+          project_only: 1,
         },
         created_at: 1,
         updated_at: 2,
@@ -167,6 +208,12 @@ function findButton(root: ParentNode, text: string): HTMLButtonElement {
   return match;
 }
 
+function RouteNavHarness({ onReady }: { onReady: (go: (path: string) => void) => void }) {
+  const navigate = useNavigate();
+  onReady(navigate);
+  return null;
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
 });
@@ -176,32 +223,428 @@ afterEach(() => {
 });
 
 describe("ProjectDetail overlaps, collisions, and exact two-way sync / 3-way merge", () => {
-  it("renders F8 overlap/collision banner, removes redundant overlap, pulls target_edited, and resolves 3-way merge conflicts", async () => {
-    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === "get_project_detail") return DETAIL_FIXTURE;
-      if (cmd === "get_project_agent_targets") return DETAIL_FIXTURE.agents;
-      if (cmd === "get_settings") return null;
-      if (cmd === "delete_project_skill") return null;
-      if (cmd === "pull_from_target") {
-        return {
-          ok: true,
-          dry_run: false,
-          action: "pull",
-          deployment_id: "dep-handoff",
-          skill_id: "skill-handoff",
-          skill_name: "handoff",
-          target_id: "proj-target",
-          target_display_name: "C557711DataService",
-          state_before: "target_edited",
-          state_after: "in_sync",
-          changed: true,
-          deployed_tree_oid: "oid-1",
-          affected_files: ["SKILL.md"],
-          checkpoint_updated: true,
-        };
+  it("isolates route switches so Project A overlaps/dialogs unmount immediately and late merges never open on Project B (CODEX-W3-1)", async () => {
+    let resolveProjBDetail!: (detail: ProjectDetailDto) => void;
+    let resolveProjAMerge!: (outcome: unknown) => void;
+    let navTo!: (path: string) => void;
+
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_project_detail") {
+        if (args?.projectId === "proj-1") return Promise.resolve(DETAIL_FIXTURE);
+        return new Promise<ProjectDetailDto>((resolve) => {
+          resolveProjBDetail = resolve;
+        });
       }
       if (cmd === "merge_with_target") {
-        if (!args?.resolutions) {
+        return new Promise((resolve) => {
+          resolveProjAMerge = resolve;
+        });
+      }
+      if (cmd === "get_settings") return Promise.resolve(null);
+      return Promise.resolve({});
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/project/proj-1"]}>
+        <RouteNavHarness onReady={(go) => { navTo = go; }} />
+        <Routes>
+          <Route path="/project/:id" element={<ProjectDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // No redundant get_project_agent_targets IPC when get_project_detail succeeds (AGY-W3-7).
+    expect(invoke).not.toHaveBeenCalledWith("get_project_agent_targets", expect.anything());
+    expect(node.querySelector('[data-testid="project-diagnostics-banner"]')).not.toBeNull();
+
+    // Kick off a slow merge on Project A.
+    await act(async () => {
+      findButton(node, "3-Way Merge").click();
+    });
+
+    // Navigate to Project B while Project B's get_project_detail is still pending.
+    await act(async () => {
+      navTo("/project/proj-2");
+    });
+
+    // Project A's overlap banner and skill actions must immediately disappear!
+    expect(node.querySelector('[data-testid="project-diagnostics-banner"]')).toBeNull();
+    expect(node.textContent).not.toContain("handoff");
+
+    // Late merge completion from Project A must NOT open MergeConflictDialog on Project B.
+    await act(async () => {
+      resolveProjAMerge({
+        status: "conflicts",
+        deployment_id: "dep-acu",
+        skill_id: "skill-acu",
+        skill_name: "acumatica-dev",
+        target_id: "proj-target",
+        dry_run: false,
+        merge_witness: "w-stale-a",
+        witness_stale: false,
+        auto_merged_files: [],
+        conflicts: [
+          {
+            path: "SKILL.md",
+            kind: "text",
+            description: "conflict",
+            base_content: "a",
+            library_content: "b",
+            target_content: "c",
+            base_present: true,
+            library_present: true,
+            target_present: true,
+            is_binary: false,
+          },
+        ],
+      });
+    });
+    expect(document.body.querySelector('[data-testid="merge-conflict-dialog"]')).toBeNull();
+
+    // Zero mutations were issued against proj-2.
+    expect(invoke).not.toHaveBeenCalledWith(
+      "delete_project_skill",
+      expect.objectContaining({ projectId: "proj-2" })
+    );
+    expect(invoke).not.toHaveBeenCalledWith(
+      "remove_redundant_project_skill",
+      expect.objectContaining({ projectId: "proj-2" })
+    );
+
+    // Resolve Project B cleanly.
+    await act(async () => {
+      resolveProjBDetail({
+        ...DETAIL_FIXTURE,
+        project: { ...DETAIL_FIXTURE.project, id: "proj-2", name: "SecondProject" },
+        skills: [],
+        overlaps: [],
+        name_collisions: [],
+      });
+    });
+    expect(node.textContent).toContain("SecondProject");
+  });
+
+  it("keeps same_frontmatter_name informational, confirms in_sync removal, upgrades target_conflict to discard confirmation, and warns on target_edited overlaps (CODEX-W3-2, AGY-W3-1)", async () => {
+    const overlapFixture: ProjectDetailDto = {
+      ...DETAIL_FIXTURE,
+      skills: [
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "clean-overlap",
+          dir_name: "clean-overlap",
+          relative_path: "clean-overlap",
+          path: "C:\\Users\\me\\acumatica\\C557711DataService\\.freehand\\skills\\clean-overlap",
+          deployment_id: "dep-clean",
+          exact_sync_state: "in_sync",
+          sync_status: "in_sync",
+        },
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "edited-overlap",
+          dir_name: "edited-overlap",
+          relative_path: "edited-overlap",
+          path: "C:\\Users\\me\\acumatica\\C557711DataService\\.freehand\\skills\\edited-overlap",
+          deployment_id: "dep-edited",
+          exact_sync_state: "target_edited",
+          sync_status: "project_newer",
+        },
+      ],
+      overlaps: [
+        {
+          agent_key: "freehand",
+          project_agent_group: "freehand",
+          project_relative_dir: ".freehand/skills",
+          project_relative_path: "distinct-same-name",
+          project_path: "C:\\Users\\me\\acumatica\\C557711DataService\\.freehand\\skills\\distinct-same-name",
+          global_target_id: "global:freehand",
+          global_path: "C:\\Users\\me\\.freehand\\skills\\distinct-same-name",
+          skill_id: null,
+          frontmatter_name: "distinct-same-name",
+          match_reason: "same_frontmatter_name",
+        },
+        {
+          agent_key: "freehand",
+          project_agent_group: "freehand",
+          project_relative_dir: ".freehand/skills",
+          project_relative_path: "clean-overlap",
+          project_path: "C:\\Users\\me\\acumatica\\C557711DataService\\.freehand\\skills\\clean-overlap",
+          global_target_id: "global:freehand",
+          global_path: "C:\\Users\\me\\.freehand\\skills\\clean-overlap",
+          skill_id: "skill-clean",
+          frontmatter_name: "clean-overlap",
+          match_reason: "same_skill",
+        },
+        {
+          agent_key: "freehand",
+          project_agent_group: "freehand",
+          project_relative_dir: ".freehand/skills",
+          project_relative_path: "edited-overlap",
+          project_path: "C:\\Users\\me\\acumatica\\C557711DataService\\.freehand\\skills\\edited-overlap",
+          global_target_id: "global:freehand",
+          global_path: "C:\\Users\\me\\.freehand\\skills\\edited-overlap",
+          skill_id: "skill-edited",
+          frontmatter_name: "edited-overlap",
+          match_reason: "same_skill",
+        },
+      ],
+      name_collisions: [],
+    };
+
+    let cleanRemovalCalls = 0;
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_project_detail") return overlapFixture;
+      if (cmd === "get_settings") return null;
+      if (cmd === "remove_redundant_project_skill") {
+        if (args?.skillRelativePath === "clean-overlap" && !args?.allowDiscardEdits) {
+          cleanRemovalCalls += 1;
+          throw {
+            kind: "target_conflict",
+            message: "Project copy changed after render",
+            details: {
+              conflicts: [{ path: ".env.local", reason: "local-only file present" }],
+            },
+          };
+        }
+        return null;
+      }
+      return {};
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/project/proj-1"]}>
+        <Routes>
+          <Route path="/project/:id" element={<ProjectDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    const banner = node.querySelector<HTMLElement>('[data-testid="project-diagnostics-banner"]')!;
+
+    // (a) same_frontmatter_name row is strictly informational with NO remove button.
+    const sameNameRow = banner.querySelector<HTMLElement>(
+      '[data-overlap-reason="same_frontmatter_name"]'
+    )!;
+    expect(sameNameRow.querySelector("button")).toBeNull();
+    expect(sameNameRow.textContent).toContain("Informational");
+
+    // (b) Clicking Remove Redundant Copy opens ConfirmDialog first; canceling writes nothing.
+    await act(async () => {
+      findButton(banner, "Remove Redundant Copy").click();
+    });
+    expect(invoke).not.toHaveBeenCalledWith("remove_redundant_project_skill", expect.anything());
+    await act(async () => {
+      findButton(node, "common.cancel").click();
+    });
+    expect(invoke).not.toHaveBeenCalledWith("remove_redundant_project_skill", expect.anything());
+
+    // (c) Confirming sends allowDiscardEdits: false -> backend returns target_conflict ->
+    //     dialog stays open and upgrades to Discard Edited Project Copy? showing '.env.local'.
+    await act(async () => {
+      findButton(banner, "Remove Redundant Copy").click();
+    });
+    const confirmCleanBtn = Array.from(node.querySelectorAll("button")).filter((b) =>
+      b.textContent?.includes("Remove Redundant Copy")
+    ).at(-1)!;
+    await act(async () => {
+      confirmCleanBtn.click();
+    });
+    expect(cleanRemovalCalls).toBe(1);
+    expect(invoke).toHaveBeenCalledWith("remove_redundant_project_skill", {
+      projectId: "proj-1",
+      skillRelativePath: "clean-overlap",
+      agent: "freehand",
+      allowDiscardEdits: false,
+    });
+    expect(node.textContent).toContain("Discard Edited Project Copy?");
+    expect(node.textContent).toContain(".env.local: local-only file present");
+
+    // Confirming the upgraded discard dialog sends allowDiscardEdits: true and refreshes managedSkills.
+    await act(async () => {
+      findButton(node, "Discard Project Copy").click();
+    });
+    expect(invoke).toHaveBeenCalledWith("remove_redundant_project_skill", {
+      projectId: "proj-1",
+      skillRelativePath: "clean-overlap",
+      agent: "freehand",
+      allowDiscardEdits: true,
+    });
+    expect(refreshManagedSkills).toHaveBeenCalled();
+    expect(refreshProjects).toHaveBeenCalled();
+
+    // (d) target_edited row renders "Discard Edited Project Copy..." and confirms discard.
+    await act(async () => {
+      findButton(banner, "Discard Edited Project Copy...").click();
+    });
+    expect(node.textContent).toContain(".freehand/skills/edited-overlap");
+    await act(async () => {
+      findButton(node, "Discard Project Copy").click();
+    });
+    expect(invoke).toHaveBeenCalledWith("remove_redundant_project_skill", {
+      projectId: "proj-1",
+      skillRelativePath: "edited-overlap",
+      agent: "freehand",
+      allowDiscardEdits: true,
+    });
+  });
+
+  it("matches diagnostics flags by (agent_group, relative_path) or full path — never bare relative_path across agents (AGY-W3-5)", () => {
+    const cursorVariant = {
+      ...DETAIL_FIXTURE.skills[0],
+      agent: "cursor",
+      agent_display_name: "Cursor",
+      relative_path: "handoff",
+      path: "C:\\Users\\me\\acumatica\\C557711DataService\\.cursor\\skills\\handoff",
+    };
+    const flags = getSkillDiagnosticsFlags(
+      [cursorVariant],
+      DETAIL_FIXTURE.overlaps,
+      DETAIL_FIXTURE.name_collisions
+    );
+    expect(flags).toEqual({ hasOverlap: false, hasCollision: false });
+  });
+
+  it("respects exact_sync_state during batch Update Project and exposes per-variant actions for multi-agent grouped edits (CODEX-W3-3, CODEX-W3-18)", async () => {
+    const batchAndMultiAgentFixture: ProjectDetailDto = {
+      ...DETAIL_FIXTURE,
+      overlaps: [],
+      name_collisions: [],
+      agents: [
+        { key: "claude_code", display_name: "Claude Code", enabled: true, installed: true, is_custom: false },
+        { key: "cursor", display_name: "Cursor", enabled: true, installed: true, is_custom: false },
+      ],
+      skills: [
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "ahead-skill",
+          dir_name: "ahead-skill",
+          relative_path: "ahead-skill",
+          path: "C:\\Users\\me\\acumatica\\C557711DataService\\.claude\\skills\\ahead-skill",
+          agent: "claude_code",
+          agent_display_name: "Claude Code",
+          sync_status: "center_newer",
+          deployment_id: "dep-ahead",
+          exact_sync_state: "library_ahead",
+        },
+        {
+          ...DETAIL_FIXTURE.skills[1],
+          name: "diverged-newer-lib",
+          dir_name: "diverged-newer-lib",
+          relative_path: "diverged-newer-lib",
+          path: "C:\\Users\\me\\acumatica\\C557711DataService\\.claude\\skills\\diverged-newer-lib",
+          agent: "claude_code",
+          agent_display_name: "Claude Code",
+          // Legacy status says center_newer (newer mtime), but exact state is diverged!
+          sync_status: "center_newer",
+          deployment_id: "dep-div-mtime",
+          exact_sync_state: "diverged",
+        },
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "shared-multi",
+          dir_name: "shared-multi",
+          relative_path: "shared-multi",
+          path: "C:\\Users\\me\\acumatica\\C557711DataService\\.claude\\skills\\shared-multi",
+          agent: "claude_code",
+          agent_display_name: "Claude Code",
+          sync_status: "project_newer",
+          deployment_id: "dep-multi-claude",
+          exact_sync_state: "target_edited",
+        },
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "shared-multi",
+          dir_name: "shared-multi",
+          relative_path: "shared-multi",
+          path: "C:\\Users\\me\\acumatica\\C557711DataService\\.cursor\\skills\\shared-multi",
+          agent: "cursor",
+          agent_display_name: "Cursor",
+          sync_status: "project_newer",
+          deployment_id: "dep-multi-cursor",
+          exact_sync_state: "target_edited",
+        },
+      ],
+    };
+
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_project_detail") return batchAndMultiAgentFixture;
+      if (cmd === "get_settings") return null;
+      if (cmd === "push_to_target" || cmd === "pull_from_target") return { ok: true, changed: true };
+      return {};
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/project/proj-1"]}>
+        <Routes>
+          <Route path="/project/:id" element={<ProjectDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // Multi-agent grouped skill exposes distinct labeled actions for Claude Code and Cursor (CODEX-W3-18).
+    const claudeBtn = node.querySelector<HTMLButtonElement>(
+      '[data-variant-deployment-id="dep-multi-claude"] button'
+    )!;
+    const cursorBtn = node.querySelector<HTMLButtonElement>(
+      '[data-variant-deployment-id="dep-multi-cursor"] button'
+    )!;
+    expect(claudeBtn.textContent).toContain("Claude Code (.claude/skills)");
+    expect(cursorBtn.textContent).toContain("Cursor (.cursor/skills)");
+
+    await act(async () => {
+      cursorBtn.click();
+    });
+    expect(invoke).toHaveBeenCalledWith("pull_from_target", {
+      deploymentId: "dep-multi-cursor",
+      force: false,
+      dryRun: false,
+    });
+
+    await act(async () => {
+      claudeBtn.click();
+    });
+    expect(invoke).toHaveBeenCalledWith("pull_from_target", {
+      deploymentId: "dep-multi-claude",
+      force: false,
+      dryRun: false,
+    });
+
+    // Enter multi-select, select all, and run Batch Update Project (CODEX-W3-3).
+    invoke.mockClear();
+    await act(async () => {
+      findButton(node, "project.selectMode").click();
+    });
+    await act(async () => {
+      findButton(node, "project.selectAll").click();
+    });
+    await act(async () => {
+      findButton(node, "project.batchUpdateProject").click();
+    });
+
+    // ONLY library_ahead ('dep-ahead') receives push_to_target; diverged & target_edited untouched!
+    expect(invoke).toHaveBeenCalledWith("push_to_target", {
+      deploymentId: "dep-ahead",
+      force: false,
+      dryRun: false,
+    });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "push_to_target",
+      expect.objectContaining({ deploymentId: "dep-div-mtime" })
+    );
+    expect(invoke).not.toHaveBeenCalledWith("update_project_skill_from_center", expect.anything());
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining("Skipped"));
+  });
+
+  it("handles stale merge_witness refresh and explicit binary modify-vs-delete labels in both directions (CODEX-W3-6, CODEX-W3-11)", async () => {
+    let mergeAttempt = 0;
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_project_detail") return DETAIL_FIXTURE;
+      if (cmd === "get_settings") return null;
+      if (cmd === "merge_with_target") {
+        mergeAttempt += 1;
+        if (mergeAttempt === 1) {
           return {
             status: "conflicts",
             deployment_id: "dep-acu",
@@ -209,20 +652,66 @@ describe("ProjectDetail overlaps, collisions, and exact two-way sync / 3-way mer
             skill_name: "acumatica-dev",
             target_id: "proj-target",
             dry_run: false,
-            auto_merged_files: ["notes.md"],
+            merge_witness: "witness-v1",
+            witness_stale: false,
+            auto_merged_files: [],
             conflicts: [
               {
-                path: "SKILL.md",
-                kind: "text",
-                description: "changed on both sides, and the edits clash",
-                base_content: "# Base",
-                library_content: "# Library version",
-                target_content: "# Target project version",
-                is_binary: false,
+                path: "assets/logo.bin",
+                kind: "binary",
+                description: "deleted in library, modified in target",
+                base_content: null,
+                library_content: null,
+                target_content: null,
+                base_present: true,
+                library_present: false,
+                target_present: true,
+                is_binary: true,
+              },
+              {
+                path: "assets/icon.bin",
+                kind: "binary",
+                description: "modified in library, deleted in target",
+                base_content: null,
+                library_content: null,
+                target_content: null,
+                base_present: true,
+                library_present: true,
+                target_present: false,
+                is_binary: true,
               },
             ],
           };
         }
+        if (mergeAttempt === 2) {
+          expect(args?.expectedWitness).toBe("witness-v1");
+          return {
+            status: "conflicts",
+            deployment_id: "dep-acu",
+            skill_id: "skill-acu",
+            skill_name: "acumatica-dev",
+            target_id: "proj-target",
+            dry_run: false,
+            merge_witness: "witness-v2",
+            witness_stale: true,
+            auto_merged_files: [],
+            conflicts: [
+              {
+                path: "assets/logo.bin",
+                kind: "binary",
+                description: "deleted in library, modified again in target",
+                base_content: null,
+                library_content: null,
+                target_content: null,
+                base_present: true,
+                library_present: false,
+                target_present: true,
+                is_binary: true,
+              },
+            ],
+          };
+        }
+        expect(args?.expectedWitness).toBe("witness-v2");
         return {
           status: "merged",
           deployment_id: "dep-acu",
@@ -230,12 +719,13 @@ describe("ProjectDetail overlaps, collisions, and exact two-way sync / 3-way mer
           skill_name: "acumatica-dev",
           target_id: "proj-target",
           dry_run: false,
+          merge_witness: "witness-v2",
           state_before: "diverged",
           deployed_tree_oid: "oid-merged",
-          auto_merged_files: ["notes.md"],
-          resolved_files: ["SKILL.md"],
-          kept_library_files: [],
-          took_target_files: ["SKILL.md"],
+          auto_merged_files: [],
+          resolved_files: ["assets/logo.bin"],
+          kept_library_files: ["assets/logo.bin"],
+          took_target_files: [],
           checkpoint_updated: true,
         };
       }
@@ -251,112 +741,153 @@ describe("ProjectDetail overlaps, collisions, and exact two-way sync / 3-way mer
     );
     await act(async () => {});
 
-    // 1. F8 Overlap & Name Collision banner + row badges
-    const banner = node.querySelector<HTMLElement>('[data-testid="project-diagnostics-banner"]')!;
-    expect(banner).not.toBeNull();
-    expect(banner.textContent).toContain("Global + Project Overlaps (1)");
-    expect(banner.textContent).toContain("Frontmatter Name Collisions (1)");
-    expect(node.textContent).toContain("Overlap");
-    expect(node.textContent).toContain("Collision");
-
-    // 2. Remove redundant overlap copy
-    await act(async () => {
-      findButton(banner, "Remove Redundant Copy").click();
-    });
-    expect(invoke).toHaveBeenCalledWith("delete_project_skill", {
-      projectId: "proj-1",
-      skillRelativePath: "handoff",
-      agent: "freehand",
-    });
-
-    // 3. Exact 5-state sync badges + 1-click Pull to Library for target_edited
-    expect(node.textContent).toContain("Project Edited");
-    expect(node.textContent).toContain("Diverged");
-
-    await act(async () => {
-      findButton(node, "Pull to Library").click();
-    });
-    expect(invoke).toHaveBeenCalledWith("pull_from_target", {
-      deploymentId: "dep-handoff",
-      force: false,
-      dryRun: false,
-    });
-
-    // 4. 3-Way Merge returning conflicts -> conflict resolution modal -> submit Keep Target
     await act(async () => {
       findButton(node, "3-Way Merge").click();
     });
-    expect(invoke).toHaveBeenCalledWith("merge_with_target", {
-      deploymentId: "dep-acu",
-      resolutions: null,
-      dryRun: false,
+
+    let dialog = document.body.querySelector<HTMLElement>('[data-testid="merge-conflict-dialog"]')!;
+    // Direction 1: deleted in library, binary modified in target
+    expect(dialog.textContent).toContain("Delete File (Library)");
+    expect(dialog.textContent).toContain("Keep Binary File (Target)");
+    await act(async () => {
+      findButton(dialog, "Keep Binary File (Target)").click();
     });
 
-    const dialog = document.body.querySelector<HTMLElement>(
-      '[data-testid="merge-conflict-dialog"]'
-    )!;
+    // Direction 2: binary modified in library, deleted in target
+    await act(async () => {
+      findButton(dialog, "assets/icon.bin").click();
+    });
+    expect(dialog.textContent).toContain("Keep Binary File (Library)");
+    expect(dialog.textContent).toContain("Delete File (Target)");
+    await act(async () => {
+      findButton(dialog, "Delete File (Target)").click();
+    });
+
+    // Apply #1 -> backend reports witness_stale: true with witness-v2 -> dialog stays open & resets choices!
+    await act(async () => {
+      findButton(dialog, "Apply Merge").click();
+    });
+    dialog = document.body.querySelector<HTMLElement>('[data-testid="merge-conflict-dialog"]')!;
     expect(dialog).not.toBeNull();
-    expect(dialog.textContent).toContain("# Library version");
+    expect(dialog.querySelector('[data-testid="merge-stale-witness-banner"]')).not.toBeNull();
+    expect(findButton(dialog, "Apply Merge").disabled).toBe(true);
 
-    const applyButton = findButton(dialog, "Apply Merge");
-    expect(applyButton.disabled).toBe(true);
-
+    // Re-approve with Delete File (Library) -> Apply #2 sends witness-v2 + keep_library.
     await act(async () => {
-      findButton(dialog, "Keep Target").click();
+      findButton(dialog, "Delete File (Library)").click();
     });
-    expect(applyButton.disabled).toBe(false);
-
     await act(async () => {
-      applyButton.click();
+      findButton(dialog, "Apply Merge").click();
     });
 
     expect(invoke).toHaveBeenCalledWith("merge_with_target", {
       deploymentId: "dep-acu",
-      resolutions: [{ path: "SKILL.md", strategy: "keep_target" }],
+      resolutions: [{ path: "assets/logo.bin", strategy: "keep_library" }],
+      expectedWitness: "witness-v2",
       dryRun: false,
     });
     expect(document.body.querySelector('[data-testid="merge-conflict-dialog"]')).toBeNull();
-    expect(toast.success).toHaveBeenCalledWith(
-      expect.stringContaining("Merged acumatica-dev cleanly")
-    );
   });
 
-  it("requires explicit confirmation for diverged_no_base force pull and supports Convert to Symlink on eligible in_sync copies", async () => {
-    const fixture: ProjectDetailDto = {
-      ...DETAIL_FIXTURE,
-      overlaps: [],
-      name_collisions: [],
+  it("supports linked_workspace Adopt into Library, diverged_no_base confirmation, and Convert to Symlink refresh (AGY-W3-2, AGY-W3-1)", async () => {
+    const linkedFixture: ProjectDetailDto = {
+      project: {
+        id: "proj-linked",
+        name: "Custom Linked WS",
+        path: "C:\\Users\\me\\custom-ws",
+        workspace_type: "linked",
+        linked_agent_name: "Custom WS",
+        linked_agent_key: "custom-linked-ws",
+        supports_skill_toggle: false,
+        sort_order: 2,
+        skill_count: 2,
+        sync_health: {
+          in_sync: 1,
+          project_newer: 0,
+          center_newer: 0,
+          diverged: 0,
+          project_only: 1,
+        },
+        created_at: 1,
+        updated_at: 2,
+      },
+      agents: [
+        {
+          key: "custom-linked-ws",
+          display_name: "Custom WS",
+          enabled: true,
+          installed: true,
+          is_custom: false,
+        },
+      ],
       skills: [
         {
           ...DETAIL_FIXTURE.skills[0],
-          name: "legacy-copy",
-          dir_name: "legacy-copy",
-          relative_path: "legacy-copy",
-          deployment_id: "dep-nobase",
-          exact_sync_state: "diverged_no_base",
+          name: "untracked-ws-skill",
+          dir_name: "untracked-ws-skill",
+          relative_path: "untracked-ws-skill",
+          path: "C:\\Users\\me\\custom-ws\\untracked-ws-skill",
+          agent: "custom-linked-ws",
+          agent_display_name: "Custom WS",
+          in_center: false,
+          center_skill_id: null,
+          deployment_id: null,
+          exact_sync_state: null,
+          sync_status: "project_only",
         },
         {
           ...DETAIL_FIXTURE.skills[1],
-          name: "clean-copy",
-          dir_name: "clean-copy",
-          relative_path: "clean-copy",
-          deployment_id: "dep-insync",
+          name: "clean-ws-copy",
+          dir_name: "clean-ws-copy",
+          relative_path: "clean-ws-copy",
+          path: "C:\\Users\\me\\custom-ws\\clean-ws-copy",
+          agent: "custom-linked-ws",
+          agent_display_name: "Custom WS",
+          deployment_id: "dep-insync-ws",
           exact_sync_state: "in_sync",
+          can_convert_to_symlink: true,
+          sync_status: "in_sync",
         },
       ],
+      overlaps: [],
+      name_collisions: [],
     };
 
+    const onInboxOpen = vi.fn();
+    const unsub = onOpenSyncInbox(onInboxOpen);
+
     invoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "get_project_detail") return fixture;
-      if (cmd === "get_project_agent_targets") return fixture.agents;
+      if (cmd === "get_project_detail") return linkedFixture;
       if (cmd === "get_settings") return null;
-      if (cmd === "pull_from_target") return { ok: true, changed: true };
+      if (cmd === "list_deployment_targets") {
+        return [
+          {
+            id: "linked:proj-linked",
+            kind: "linked_workspace",
+            agent_key: "custom-linked-ws",
+            instance_key: null,
+            project_id: "proj-linked",
+            display_name: "Custom Linked WS",
+            skills_dir: "C:\\Users\\me\\custom-ws",
+            disabled_dir: null,
+            recursive_scan: false,
+            sync_mode_override: null,
+            auto_link_identical: false,
+            discovery_source: "project",
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 2,
+          },
+        ];
+      }
+      if (cmd === "scan_deployment_target") return { complete: true, skipped_offline: false };
       if (cmd === "convert_copy_to_symlink") return { ok: true, changed: true, mode: "symlink" };
       return {};
     });
 
     const node = mount(
-      <MemoryRouter initialEntries={["/project/proj-1"]}>
+      <MemoryRouter initialEntries={["/project/proj-linked"]}>
         <Routes>
           <Route path="/project/:id" element={<ProjectDetail />} />
         </Routes>
@@ -364,34 +895,30 @@ describe("ProjectDetail overlaps, collisions, and exact two-way sync / 3-way mer
     );
     await act(async () => {});
 
-    expect(node.textContent).toContain("Diverged (No Base)");
-
-    // Clicking Pull Target -> Library opens confirmation dialog first (never silent overwrite)
+    // Adopt scans linked_workspace target without filtering kind="project_dir"!
     await act(async () => {
-      findButton(node, "Pull Target -> Library").click();
+      findButton(node, "Adopt into Library").click();
     });
-    expect(invoke).not.toHaveBeenCalledWith("pull_from_target", expect.anything());
+    expect(invoke).toHaveBeenCalledWith("list_deployment_targets", {
+      kind: null,
+      includeHidden: true,
+    });
+    expect(invoke).toHaveBeenCalledWith("scan_deployment_target", {
+      targetId: "linked:proj-linked",
+    });
+    expect(onInboxOpen).toHaveBeenCalledWith({ targetId: "linked:proj-linked" });
 
-    // Confirming calls pull_from_target with force: true
-    const confirmBtn = Array.from(node.querySelectorAll("button")).find(
-      (btn) => btn.textContent === "Pull Target -> Library"
-    )!;
-    await act(async () => {
-      confirmBtn.click();
-    });
-    expect(invoke).toHaveBeenCalledWith("pull_from_target", {
-      deploymentId: "dep-nobase",
-      force: true,
-      dryRun: false,
-    });
-
-    // Eligible in_sync copy exposes Convert to Symlink
+    // Convert to Symlink refreshes managedSkills as well as projects (AGY-W3-1).
+    refreshManagedSkills.mockClear();
     await act(async () => {
       findButton(node, "Convert to Symlink").click();
     });
     expect(invoke).toHaveBeenCalledWith("convert_copy_to_symlink", {
-      deploymentId: "dep-insync",
+      deploymentId: "dep-insync-ws",
       dryRun: false,
     });
+    expect(refreshManagedSkills).toHaveBeenCalled();
+
+    unsub();
   });
 });

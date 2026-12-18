@@ -30,6 +30,8 @@ export interface SkillDeployment {
   target_path: string;
   mode: string;
   enabled: boolean;
+  target_enabled?: boolean;
+  effectively_enabled?: boolean;
   status: string;
   synced_at: number | null;
 }
@@ -85,6 +87,8 @@ export function getSkillDeployments(skill: ManagedSkill): SkillDeployment[] {
     target_path: target.target_path,
     mode: target.mode,
     enabled: true,
+    target_enabled: true,
+    effectively_enabled: true,
     status: target.status,
     synced_at: target.synced_at,
   }));
@@ -92,7 +96,10 @@ export function getSkillDeployments(skill: ManagedSkill): SkillDeployment[] {
 
 /** Mirrors Rust CLI `is_effectively_enabled() && status == "ok"` semantics. */
 export function isDeploymentActive(deployment: SkillDeployment): boolean {
-  return deployment.enabled && deployment.status === "ok";
+  const effectivelyEnabled =
+    deployment.effectively_enabled ??
+    (deployment.enabled && (deployment.target_enabled ?? true));
+  return effectivelyEnabled && deployment.status === "ok";
 }
 
 export function hasDeploymentWarning(deployment: SkillDeployment): boolean {
@@ -237,6 +244,14 @@ export function formatProjectName(
   return deployment.display_name || deployment.target_id;
 }
 
+function slugifyLinkedKey(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
 /** Deduplicate project-capable tools by their relative skills directory,
  *  matching Rust `project_agent_targets_for_record` without IPC or disk scans. */
 export function deriveProjectAgentTargets(
@@ -244,9 +259,13 @@ export function deriveProjectAgentTargets(
   tools: readonly ToolInfo[],
 ): ProjectAgentTarget[] {
   if (project.workspace_type === "linked") {
+    const linkedKey =
+      project.linked_agent_key?.trim() ||
+      slugifyLinkedKey(project.name) ||
+      `linked_${project.id}`;
     return [
       {
-        key: `linked_${project.id}`,
+        key: linkedKey,
         display_name: project.linked_agent_name || project.name,
         enabled: true,
         installed: true,

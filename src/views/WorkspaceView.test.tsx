@@ -8,9 +8,10 @@ import { onOpenSyncInbox } from "../components/sync-inbox/inboxEvents";
 import { WorkspaceView } from "./WorkspaceView";
 import { LOBSTER_WORKSPACE_CONFIG } from "./workspaceConfigs";
 
-const { invoke, toast } = vi.hoisted(() => ({
+const { invoke, toast, refreshManagedSkills } = vi.hoisted(() => ({
   invoke: vi.fn(),
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
+  refreshManagedSkills: vi.fn(async () => {}),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -34,7 +35,7 @@ vi.mock("../context/AppContext", () => {
     ],
     managedSkills: [],
     presets: [],
-    refreshManagedSkills: vi.fn(async () => {}),
+    refreshManagedSkills,
     refreshTools: vi.fn(async () => {}),
   };
   return { useApp: () => appState, useOptionalApp: () => appState };
@@ -186,6 +187,7 @@ describe("WorkspaceView Hermes profiles & agent instances", () => {
       targetId: CADENCE_PROFILE.id,
       dryRun: false,
     });
+    expect(refreshManagedSkills).toHaveBeenCalled();
     expect(toast.success).toHaveBeenCalledWith(
       expect.stringContaining("Linked 1 identical copy(ies)")
     );
@@ -257,5 +259,135 @@ describe("WorkspaceView Hermes profiles & agent instances", () => {
     });
 
     unsub();
+  });
+
+  it("ignores stale out-of-order showHidden responses, reports incomplete/stale scans truthfully, refreshes managedSkills on pause, and detects all WSL UNC spellings", async () => {
+    const listResolvers: Array<{ includeHidden: boolean; resolve: (rows: DeploymentTargetRecord[]) => void }> = [];
+
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_global_local_skills") return Promise.resolve([]);
+      if (cmd === "list_deployment_targets") {
+        return new Promise<DeploymentTargetRecord[]>((resolve) => {
+          listResolvers.push({ includeHidden: Boolean(args?.includeHidden), resolve });
+        });
+      }
+      if (cmd === "set_deployment_target_enabled") {
+        return Promise.resolve({ ...CADENCE_PROFILE, enabled: Boolean(args?.enabled) });
+      }
+      if (cmd === "scan_deployment_target") {
+        return Promise.resolve({
+          target_id: CADENCE_PROFILE.id,
+          display_name: CADENCE_PROFILE.display_name,
+          kind: "agent_instance",
+          agent_key: "hermes",
+          complete: false,
+          skipped_offline: false,
+          skip_reason: "stale_scan_epoch",
+          tracked_deployments: 0,
+          reconciled_symlinks: 0,
+          agent_authored_count: 0,
+          vendor_bundled_count: 0,
+          vendor_bundled_edited_count: 0,
+          library_match_count: 0,
+          library_diverged_count: 0,
+          third_party_count: 0,
+          pruned_entries: 0,
+        });
+      }
+      if (cmd === "register_agent_instance_target") {
+        return Promise.resolve({ ...CADENCE_PROFILE, id: "instance:hermes:wsl:ubuntu" });
+      }
+      return Promise.resolve({});
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/lobster-workspace"]}>
+        <Routes>
+          <Route
+            path="/lobster-workspace"
+            element={<WorkspaceView config={LOBSTER_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // Resolve initial load (includeHidden: false).
+    await act(async () => {
+      listResolvers[0].resolve([CADENCE_PROFILE]);
+    });
+    expect(node.querySelector(`[data-instance-target="${CADENCE_PROFILE.id}"]`)).not.toBeNull();
+
+    // Rapidly toggle Show Hidden ON (slow request #1) then OFF (fast request #2).
+    const showHiddenCheckbox = node.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => {
+      showHiddenCheckbox.click();
+    });
+    await act(async () => {
+      showHiddenCheckbox.click();
+    });
+
+    const slowHiddenReq = listResolvers.find((r) => r.includeHidden)!;
+    const fastVisibleReq = listResolvers[listResolvers.length - 1];
+    expect(fastVisibleReq.includeHidden).toBe(false);
+
+    // Resolve fastVisibleReq FIRST, then slowHiddenReq SECOND.
+    await act(async () => {
+      fastVisibleReq.resolve([CADENCE_PROFILE]);
+    });
+    await act(async () => {
+      slowHiddenReq.resolve([CADENCE_PROFILE, HIDDEN_PROFILE]);
+    });
+    // Hidden profile must NOT appear after Show Hidden was turned off!
+    expect(node.querySelector(`[data-instance-target="${HIDDEN_PROFILE.id}"]`)).toBeNull();
+
+    // Pause target -> must call refreshManagedSkills() (AGY-W3-3).
+    refreshManagedSkills.mockClear();
+    const card = node.querySelector<HTMLElement>(`[data-instance-target="${CADENCE_PROFILE.id}"]`)!;
+    const pauseSwitch = card.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Pause target"]')!;
+    await act(async () => {
+      pauseSwitch.click();
+    });
+    expect(refreshManagedSkills).toHaveBeenCalledTimes(1);
+
+    // Enable again to test incomplete/stale scan reporting (CODEX-W3-14).
+    const enableSwitch = card.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Enable target"]')!;
+    await act(async () => {
+      enableSwitch.click();
+    });
+    await act(async () => {
+      findButton(card, "Scan").click();
+    });
+    expect(toast.warning).toHaveBeenCalledWith(
+      expect.stringContaining("Scan incomplete for Hermes (Cadence)")
+    );
+    expect(toast.success).not.toHaveBeenCalledWith(expect.stringContaining("Scanned Hermes (Cadence)"));
+
+    // Forward-slash / verbatim WSL UNC path in AddInstanceDialog forces copy mode (CODEX-W3-9).
+    await act(async () => {
+      findButton(node, "Add Instance / WSL Path").click();
+    });
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    const instanceInput = dialog.querySelector<HTMLInputElement>("#instance-name")!;
+    const dirInput = dialog.querySelector<HTMLInputElement>("#instance-skills-dir")!;
+    await act(async () => {
+      setter.call(instanceInput, "wsl:ubuntu");
+      instanceInput.dispatchEvent(new Event("input", { bubbles: true }));
+      setter.call(dirInput, "//?/UNC/wsl$/Ubuntu/home/me/.hermes/skills");
+      dirInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(dialog.querySelector<HTMLSelectElement>("#instance-sync-mode")!.disabled).toBe(true);
+    await act(async () => {
+      findButton(dialog, "Add Instance").click();
+    });
+    expect(invoke).toHaveBeenCalledWith("register_agent_instance_target", {
+      agentKey: "hermes",
+      instanceKey: "wsl:ubuntu",
+      displayName: "hermes (wsl:ubuntu)",
+      skillsDir: "//?/UNC/wsl$/Ubuntu/home/me/.hermes/skills",
+      recursiveScan: true,
+      syncModeOverride: "copy",
+    });
   });
 });

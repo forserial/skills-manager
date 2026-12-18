@@ -93,39 +93,109 @@ export function pickPrimarySyncVariant(
   return variants.find((variant) => !!variant.deployment_id) ?? null;
 }
 
-/** True when an in-sync project copy is eligible for opt-in symlink conversion. */
+/** True when an in-sync project copy is eligible for opt-in symlink conversion.
+ *  Prefers Stage 1A's authoritative backend `can_convert_to_symlink` field. */
 export function canConvertProjectVariantToSymlink(
   variant: ProjectSkillWithSync | null,
   projectPath: string
 ): boolean {
   if (!variant?.deployment_id) return false;
+  if (typeof variant.can_convert_to_symlink === "boolean") {
+    return variant.can_convert_to_symlink;
+  }
   if (variant.exact_sync_state !== "in_sync") return false;
   if (variant.agent === "antigravity") return false;
   if (isWslUncPath(variant.path) || isWslUncPath(projectPath)) return false;
   return true;
 }
 
+export function normalizeComparablePath(pathValue: string): string {
+  return pathValue.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+/** Extract the parent agent skills directory (e.g. `.claude/skills`) from a
+ *  variant's path so multi-agent grouped rows identify which copy is targeted. */
+export function extractVariantRelativeDir(variant: ProjectSkillWithSync): string {
+  const normPath = variant.path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const normRel = variant.relative_path.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const suffix = normRel ? `/${normRel}` : "";
+  const dirWithoutSkill =
+    suffix && normPath.toLowerCase().endsWith(suffix.toLowerCase())
+      ? normPath.slice(0, normPath.length - suffix.length)
+      : normPath;
+  const parts = dirWithoutSkill.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  }
+  return variant.agent_display_name || variant.agent;
+}
+
+export function formatVariantTargetLabel(variant: ProjectSkillWithSync): string {
+  const relDir = extractVariantRelativeDir(variant);
+  const agentName = variant.agent_display_name || variant.agent;
+  return relDir === agentName ? agentName : `${agentName} (${relDir})`;
+}
+
+/** Find the project skill variant matching a specific overlap diagnostic row. */
+export function findVariantForOverlap(
+  overlap: DeploymentOverlapDto,
+  skills: readonly ProjectSkillWithSync[]
+): ProjectSkillWithSync | null {
+  const overlapFull = normalizeComparablePath(overlap.project_path);
+  const overlapRel = normalizeComparablePath(overlap.project_relative_path);
+  const overlapAgent = overlap.project_agent_group.toLowerCase();
+
+  return (
+    skills.find(
+      (variant) =>
+        normalizeComparablePath(variant.path) === overlapFull ||
+        (variant.agent.toLowerCase() === overlapAgent &&
+          normalizeComparablePath(variant.relative_path) === overlapRel)
+    ) ?? null
+  );
+}
+
+/** True when a tracked project copy carries unpushed local edits or divergence. */
+export function isVariantEditedOrDiverged(variant: ProjectSkillWithSync | null): boolean {
+  if (!variant) return false;
+  if (variant.exact_sync_state) {
+    return (
+      variant.exact_sync_state === "target_edited" ||
+      variant.exact_sync_state === "diverged" ||
+      variant.exact_sync_state === "diverged_no_base"
+    );
+  }
+  return variant.sync_status === "project_newer" || variant.sync_status === "diverged";
+}
+
 /** Compute whether any variant in a project skill group participates in a global
- *  overlap or frontmatter name collision (`F8`). */
+ *  overlap or frontmatter name collision (`F8`). Matches by `(agent_group, relative_path)`
+ *  pair or normalized full path — never bare `relative_path` across unrelated agents. */
 export function getSkillDiagnosticsFlags(
   variants: ProjectSkillWithSync[],
   overlaps: DeploymentOverlapDto[],
   nameCollisions: NameCollisionDto[]
 ): { hasOverlap: boolean; hasCollision: boolean } {
-  const relPaths = new Set(variants.map((v) => v.relative_path.toLowerCase()));
-  const fullPaths = new Set(variants.map((v) => v.path.toLowerCase()));
+  const agentRelPairs = new Set(
+    variants.map(
+      (v) => `${v.agent.toLowerCase()}::${normalizeComparablePath(v.relative_path)}`
+    )
+  );
+  const fullPaths = new Set(variants.map((v) => normalizeComparablePath(v.path)));
 
   const hasOverlap = overlaps.some(
     (item) =>
-      relPaths.has(item.project_relative_path.toLowerCase()) ||
-      fullPaths.has(item.project_path.toLowerCase())
+      agentRelPairs.has(
+        `${item.project_agent_group.toLowerCase()}::${normalizeComparablePath(item.project_relative_path)}`
+      ) || fullPaths.has(normalizeComparablePath(item.project_path))
   );
 
   const hasCollision = nameCollisions.some((collision) =>
     collision.entries.some(
       (entry) =>
-        relPaths.has(entry.relative_path.toLowerCase()) ||
-        fullPaths.has(entry.path.toLowerCase())
+        agentRelPairs.has(
+          `${entry.agent_group.toLowerCase()}::${normalizeComparablePath(entry.relative_path)}`
+        ) || fullPaths.has(normalizeComparablePath(entry.path))
     )
   );
 

@@ -1,22 +1,27 @@
 import { AlertTriangle, Layers, Loader2, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { cn } from "../../utils";
 import type {
   DeploymentOverlapDto,
   NameCollisionDto,
+  ProjectSkillWithSync,
 } from "../../lib/targetSyncApi";
+import { findVariantForOverlap, isVariantEditedOrDiverged } from "./projectSyncHelpers";
 
 interface ProjectDiagnosticsBannerProps {
   overlaps: DeploymentOverlapDto[];
   nameCollisions: NameCollisionDto[];
+  skills: ProjectSkillWithSync[];
   removingKey: string | null;
-  onRemoveOverlap: (overlap: DeploymentOverlapDto) => Promise<void>;
+  onRequestRemoveOverlap: (overlap: DeploymentOverlapDto, discardEdits: boolean) => void;
 }
 
 export function ProjectDiagnosticsBanner({
   overlaps,
   nameCollisions,
+  skills,
   removingKey,
-  onRemoveOverlap,
+  onRequestRemoveOverlap,
 }: ProjectDiagnosticsBannerProps) {
   const { t } = useTranslation();
 
@@ -58,9 +63,16 @@ export function ProjectDiagnosticsBanner({
             {overlaps.map((overlap) => {
               const key = `${overlap.agent_key}:${overlap.project_agent_group}:${overlap.project_relative_path}`;
               const removing = removingKey === key;
+              const isSameSkill = overlap.match_reason === "same_skill";
+              const matchedVariant = isSameSkill
+                ? findVariantForOverlap(overlap, skills)
+                : null;
+              const hasLocalEdits = isSameSkill && isVariantEditedOrDiverged(matchedVariant);
+
               return (
                 <li
                   key={key}
+                  data-overlap-reason={overlap.match_reason}
                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface px-3 py-2 text-[12px]"
                 >
                   <div className="min-w-0 flex-1">
@@ -72,32 +84,50 @@ export function ProjectDiagnosticsBanner({
                       {overlap.project_relative_dir}/{overlap.project_relative_path}
                     </span>
                     <span className="ml-2 text-muted">
-                      {overlap.match_reason === "same_skill"
+                      {isSameSkill
                         ? t("project.diagnostics.overlapSameSkill", {
                             defaultValue: "Also deployed globally for {{agent}}",
                             agent: overlap.agent_key,
                           })
-                        : t("project.diagnostics.overlapSameName", {
-                            defaultValue: "Matches global skill name for {{agent}}",
+                        : t("project.diagnostics.overlapSameNameInfo", {
+                            defaultValue:
+                              "Distinct skill shares frontmatter name with global {{agent}} skill (informational only)",
                             agent: overlap.agent_key,
                           })}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    disabled={removing}
-                    onClick={() => void onRemoveOverlap(overlap)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border-subtle bg-bg-secondary px-2 py-1 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
-                  >
-                    {removing ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-3 w-3" />
-                    )}
-                    {t("project.diagnostics.removeRedundantCopy", {
-                      defaultValue: "Remove Redundant Copy",
-                    })}
-                  </button>
+                  {isSameSkill ? (
+                    <button
+                      type="button"
+                      disabled={removing}
+                      onClick={() => onRequestRemoveOverlap(overlap, hasLocalEdits)}
+                      className={cn(
+                        "inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50",
+                        hasLocalEdits
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/20 dark:text-amber-300"
+                          : "border-border-subtle bg-bg-secondary text-secondary hover:bg-surface-hover"
+                      )}
+                    >
+                      {removing ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                      {hasLocalEdits
+                        ? t("project.diagnostics.discardEditedCopy", {
+                            defaultValue: "Discard Edited Project Copy...",
+                          })
+                        : t("project.diagnostics.removeRedundantCopy", {
+                            defaultValue: "Remove Redundant Copy",
+                          })}
+                    </button>
+                  ) : (
+                    <span className="rounded-full border border-border-subtle bg-bg-secondary px-2 py-0.5 text-[11px] text-muted">
+                      {t("project.diagnostics.informationalOnly", {
+                        defaultValue: "Informational",
+                      })}
+                    </span>
+                  )}
                 </li>
               );
             })}

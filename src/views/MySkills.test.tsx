@@ -14,7 +14,13 @@ const fixture = vi.hoisted(() => ({
 }));
 // Commands the view sends through the api wrappers that are not mocked below,
 // and the detail sheet a card opens.
-const mocks = vi.hoisted(() => ({ invoke: vi.fn(), openDetail: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  openDetail: vi.fn(),
+  refreshProjects: vi.fn(),
+  refreshManagedSkills: vi.fn(),
+  lastDetailPanelProps: null as Record<string, unknown> | null,
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("react-i18next", () => ({
@@ -34,9 +40,9 @@ vi.mock("../context/AppContext", () => {
     detailSkillId: null,
     evaluationSummaries: {},
     refreshPresets: vi.fn(),
-    refreshManagedSkills: vi.fn(),
+    refreshManagedSkills: mocks.refreshManagedSkills,
     refreshTools: vi.fn(),
-    refreshProjects: vi.fn(),
+    refreshProjects: mocks.refreshProjects,
     openSkillDetailById: mocks.openDetail,
     closeSkillDetail: vi.fn(),
   };
@@ -68,7 +74,12 @@ vi.mock("../hooks/useForkCardAction", () => ({
     dialog: null,
   }),
 }));
-vi.mock("../components/SkillDetailPanel", () => ({ SkillDetailPanel: () => null }));
+vi.mock("../components/SkillDetailPanel", () => ({
+  SkillDetailPanel: (props: Record<string, unknown>) => {
+    mocks.lastDetailPanelProps = props;
+    return null;
+  },
+}));
 vi.mock("../components/OrphanedFoldersNotice", () => ({ OrphanedFoldersNotice: () => null }));
 vi.mock("../lib/tauri", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/tauri")>(),
@@ -440,5 +451,51 @@ describe("MySkills unified deployment Deployed/Dormant & scope filtering (F7)", 
 
     const projectBadges = [...node.querySelectorAll('[data-testid="skill-project-scope-badge"]')];
     expect(projectBadges.map((el) => el.textContent)).toContain("C557711DataService");
+  });
+
+  it("counts an enabled deployment under a paused target as Dormant and excludes it from Deployed and Profiles filters", async () => {
+    fixture.skills = [
+      ...fixture.skills,
+      {
+        ...skill("zeta-paused-profile", "repo-a", []),
+        deployments: [
+          {
+            id: "d-paused",
+            target_id: "instance:hermes:profile:paused-one",
+            target_kind: "agent_instance",
+            agent_key: "hermes",
+            instance_key: "profile:paused-one",
+            display_name: "Hermes (paused-one)",
+            project_id: null,
+            project_name: null,
+            relative_path: "zeta-paused-profile",
+            target_path: "/hermes/profiles/paused-one/skills/zeta-paused-profile",
+            mode: "copy",
+            enabled: true,
+            target_enabled: false,
+            effectively_enabled: false,
+            status: "ok",
+            synced_at: 100,
+          },
+        ],
+      },
+    ];
+
+    const node = await render();
+    expect(node.querySelector('[data-testid="deployment-count-deployed"]')?.textContent).toBe("3");
+    expect(node.querySelector('[data-testid="deployment-count-dormant"]')?.textContent).toBe("3");
+    expect(node.querySelector('[data-testid="deployment-count-instance"]')?.textContent).toBe("1");
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-deployed"]')!);
+    expectSkills(node, ["alpha-global", "beta-profile", "gamma-project"]);
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-instance"]')!);
+    expectSkills(node, ["beta-profile"]);
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-dormant"]')!);
+    expectSkills(node, ["delta-disabled", "omega-dormant", "zeta-paused-profile"]);
+
+    // SkillDetailPanel must wire onProjectsChanged to refreshProjects (AGY-W3-4).
+    expect(mocks.lastDetailPanelProps?.onProjectsChanged).toBe(mocks.refreshProjects);
   });
 });

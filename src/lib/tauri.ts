@@ -163,12 +163,22 @@ export interface Project {
   path: string;
   workspace_type: "project" | "linked";
   linked_agent_name: string | null;
+  linked_agent_key?: string | null;
   supports_skill_toggle: boolean;
   sort_order: number;
   skill_count: number;
   sync_health: SyncHealth;
   created_at: number;
   updated_at: number;
+}
+
+export interface CommittedProjectDeploymentDto {
+  deployment_id: string;
+  skill_id: string;
+  agent_key: string;
+  relative_path: string;
+  target_path: string;
+  mode: string;
 }
 
 export interface ProjectAgentTarget {
@@ -936,7 +946,11 @@ export const importProjectSkillToCenter = (projectId: string, skillRelativePath:
   invoke<void>("import_project_skill_to_center", { projectId, skillRelativePath, agent });
 
 export const exportSkillToProject = (skillId: string, projectId: string, agents?: string[]) =>
-  invoke<void>("export_skill_to_project", { skillId, projectId, agents: agents ?? null });
+  invoke<CommittedProjectDeploymentDto[]>("export_skill_to_project", {
+    skillId,
+    projectId,
+    agents: agents ?? null,
+  });
 
 export const updateProjectSkillToCenter = (projectId: string, skillRelativePath: string, agent: string) =>
   invoke<void>("update_project_skill_to_center", { projectId, skillRelativePath, agent });

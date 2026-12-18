@@ -36,6 +36,10 @@ export interface LocalChanges {
   skill_id: string;
   state: LocalState;
   baseline_revision: string | null;
+  /** Unix seconds from persisted Baseline.recorded_at (multiply by 1000 for JS Date). */
+  baseline_recorded_at?: number | null;
+  /** Persisted BaselineRecord.checkpoint_note for checkpoint origins. */
+  checkpoint_note?: string | null;
   /** Sorted by path; empty unless `state` is "changed". */
   files: LocalFileChange[];
 }

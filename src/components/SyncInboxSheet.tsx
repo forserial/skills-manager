@@ -16,24 +16,60 @@ import { getErrorMessage } from "../lib/error";
 import { useOptionalApp } from "../context/AppContext";
 import {
   adoptTargetEntry,
+  bindDivergedInboxEntryAsCopy,
+  classifyTargetDeployments,
+  getTargetEntryOrDeploymentDiff,
   listDeploymentTargets,
   listInboxItems,
+  mergeWithTarget,
+  pullFromTarget,
+  pushToTarget,
   scanAllDeploymentTargets,
   scanDeploymentTarget,
   setInboxEntryDisposition,
+  summarizeScanBatch,
+  type DeploymentSyncStatus,
   type DeploymentTargetRecord,
   type InboxItemDto,
   type InboxListDto,
+  type TargetFileResolution,
+  type TargetSyncState,
   type UserDisposition,
 } from "../lib/targetSyncApi";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { InboxItemCard } from "./sync-inbox/InboxItemCard";
+import { TrackedDeploymentCard } from "./sync-inbox/TrackedDeploymentCard";
+import { TargetDiffModal, type TargetDiffModalState } from "./sync-inbox/TargetDiffModal";
 import { notifySyncInboxChanged, onOpenSyncInbox } from "./sync-inbox/inboxEvents";
+import {
+  MergeConflictDialog,
+  type MergeConflictState,
+} from "../views/project-detail/MergeConflictDialog";
 
 type InboxFilterTab =
   | "all"
   | "agent_authored"
   | "vendor_bundled_edited"
   | "library_diverged";
+
+const ACTIONABLE_TRACKED_STATES = new Set<TargetSyncState>([
+  "target_edited",
+  "library_ahead",
+  "diverged",
+  "diverged_no_base",
+]);
+
+type ReconcileConfirmState =
+  | {
+      kind: "tracked";
+      direction: "pull" | "push";
+      deployment: DeploymentSyncStatus;
+    }
+  | {
+      kind: "unmanaged_diverged";
+      direction: "pull" | "push";
+      item: InboxItemDto;
+    };
 
 export interface SyncInboxSheetProps {
   open: boolean;
@@ -48,76 +84,184 @@ export function SyncInboxSheet({
   onClose,
   onChanged,
 }: SyncInboxSheetProps) {
+  if (!open) return null;
+  // Keying by `initialTargetId` ensures opening the sheet pre-filtered for a
+  // profile or project initializes synchronously with zero redundant unfiltered fetches.
+  return (
+    <SyncInboxSheetBody
+      key={initialTargetId ?? "__all__"}
+      initialTargetId={initialTargetId}
+      onClose={onClose}
+      onChanged={onChanged}
+    />
+  );
+}
+
+function formatScanSkipReason(
+  reason: string | null | undefined,
+  t: ReturnType<typeof useTranslation>["t"]
+): string {
+  if (reason === "stale_scan_epoch") {
+    return t("syncInbox.scanReasonStale", {
+      defaultValue: "superseded by a newer scan",
+    });
+  }
+  return reason || t("syncInbox.scanReasonPartial", { defaultValue: "partial walk" });
+}
+
+function SyncInboxSheetBody({
+  initialTargetId = null,
+  onClose,
+  onChanged,
+}: {
+  initialTargetId?: string | null;
+  onClose: () => void;
+  onChanged?: () => void;
+}) {
   const { t } = useTranslation();
   const titleId = useId();
   const app = useOptionalApp();
   const navigate = useNavigate();
+
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const [selectedTargetId, setSelectedTargetId] = useState<string>(initialTargetId ?? "");
   const [activeTab, setActiveTab] = useState<InboxFilterTab>("all");
   const [includeBundled, setIncludeBundled] = useState(false);
   const [includeIgnored, setIncludeIgnored] = useState(false);
 
+  const filterKey = JSON.stringify({
+    targetId: selectedTargetId || "",
+    includeBundled,
+    includeIgnored,
+  });
+  const activeFilterRef = useRef({
+    targetId: selectedTargetId,
+    includeBundled,
+    includeIgnored,
+    key: filterKey,
+  });
+  activeFilterRef.current = {
+    targetId: selectedTargetId,
+    includeBundled,
+    includeIgnored,
+    key: filterKey,
+  };
+
   const [inbox, setInbox] = useState<InboxListDto | null>(null);
+  const [trackedDeployments, setTrackedDeployments] = useState<DeploymentSyncStatus[]>([]);
+  const [loadedFilterKey, setLoadedFilterKey] = useState<string | null>(null);
   const [targets, setTargets] = useState<DeploymentTargetRecord[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
+  const [busyDeploymentId, setBusyDeploymentId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const requestSeqRef = useRef(0);
+  const [diffModalState, setDiffModalState] = useState<TargetDiffModalState | null>(null);
+  const [mergeConflictState, setMergeConflictState] = useState<MergeConflictState | null>(null);
+  const [submittingMerge, setSubmittingMerge] = useState(false);
+  const [reconcileConfirm, setReconcileConfirm] = useState<ReconcileConfirmState | null>(null);
+
+  const loadReqSeqRef = useRef(0);
+  const diffReqSeqRef = useRef(0);
+  const mergeRevisionRef = useRef(0);
   const tRef = useRef(t);
   tRef.current = t;
 
-  useEffect(() => {
-    if (open) {
-      setSelectedTargetId(initialTargetId ?? "");
-      setActiveTab("all");
-    }
-  }, [open, initialTargetId]);
-
-  const loadData = useCallback(async () => {
-    if (!open) return;
-    const seq = ++requestSeqRef.current;
+  const reloadActiveFilter = useCallback(async () => {
+    const filter = activeFilterRef.current;
+    const seq = ++loadReqSeqRef.current;
     setLoading(true);
     try {
       const [nextInbox, nextTargets] = await Promise.all([
         listInboxItems({
-          targetId: selectedTargetId || null,
-          includeBundled,
-          includeIgnored,
+          targetId: filter.targetId || null,
+          includeBundled: filter.includeBundled,
+          includeIgnored: filter.includeIgnored,
         }),
-        listDeploymentTargets({ includeHidden: true }).catch(() => [] as DeploymentTargetRecord[]),
+        listDeploymentTargets({ includeHidden: true }).catch(
+          () => [] as DeploymentTargetRecord[]
+        ),
       ]);
-      if (requestSeqRef.current !== seq) return;
+
+      const targetsToClassify = filter.targetId
+        ? [filter.targetId]
+        : nextTargets
+            .filter(
+              (target) =>
+                target.enabled &&
+                (target.kind === "agent_instance" || target.sync_mode_override === "copy")
+            )
+            .map((target) => target.id);
+
+      const classifiedGroups = await Promise.all(
+        targetsToClassify.map((targetId) =>
+          classifyTargetDeployments(targetId).catch(() => [] as DeploymentSyncStatus[])
+        )
+      );
+      const nextTracked = classifiedGroups
+        .flat()
+        .filter((dep) => ACTIONABLE_TRACKED_STATES.has(dep.state))
+        .sort((a, b) => a.skill_name.localeCompare(b.skill_name));
+
+      if (
+        !aliveRef.current ||
+        loadReqSeqRef.current !== seq ||
+        activeFilterRef.current.key !== filter.key
+      ) {
+        return;
+      }
+
       setInbox(nextInbox);
       setTargets(nextTargets);
+      setTrackedDeployments(nextTracked);
+      setLoadedFilterKey(filter.key);
       setLoadError(null);
     } catch (error) {
-      if (requestSeqRef.current !== seq) return;
+      if (
+        !aliveRef.current ||
+        loadReqSeqRef.current !== seq ||
+        activeFilterRef.current.key !== filter.key
+      ) {
+        return;
+      }
       setLoadError(getErrorMessage(error, tRef.current("common.error")));
+      setLoadedFilterKey(filter.key);
     } finally {
-      if (requestSeqRef.current === seq) {
+      if (
+        aliveRef.current &&
+        loadReqSeqRef.current === seq &&
+        activeFilterRef.current.key === filter.key
+      ) {
         setLoading(false);
       }
     }
-  }, [open, selectedTargetId, includeBundled, includeIgnored]);
+  }, []);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    void reloadActiveFilter();
+  }, [filterKey, reloadActiveFilter]);
+
+  const anyModalOpen = Boolean(diffModalState || mergeConflictState || reconcileConfirm);
+  const anyBusy = scanning || Boolean(busyEntryId) || Boolean(busyDeploymentId) || submittingMerge;
 
   useEffect(() => {
-    if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !scanning && !busyEntryId) {
+      if (event.key === "Escape" && !anyBusy && !anyModalOpen) {
         event.preventDefault();
         onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, scanning, busyEntryId, onClose]);
+  }, [anyBusy, anyModalOpen, onClose]);
 
   const targetsById = useMemo(() => {
     const map = new Map<string, DeploymentTargetRecord>();
@@ -143,41 +287,73 @@ export function SyncInboxSheet({
     return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
   }, [targets, inbox]);
 
+  const isFilterReady = loadedFilterKey === filterKey;
+
   const tabCounts = useMemo(() => {
+    if (!isFilterReady) {
+      return {
+        all: 0,
+        agent_authored: 0,
+        vendor_bundled_edited: 0,
+        library_diverged: 0,
+      };
+    }
     const items = inbox?.items ?? [];
     const actionable = items.filter((item) => item.user_disposition === "inbox");
+    const agentAuthored = actionable.filter(
+      (item) => item.ownership_class === "agent_authored"
+    ).length;
+    const editedBundled = actionable.filter(
+      (item) => item.ownership_class === "vendor_bundled_edited"
+    ).length;
+    const divergedInbox = actionable.filter(
+      (item) => item.ownership_class === "library_diverged"
+    ).length;
+    const trackedCount = trackedDeployments.length;
+
     return {
-      all: actionable.filter(
-        (item) =>
-          item.ownership_class === "agent_authored" ||
-          item.ownership_class === "vendor_bundled_edited" ||
-          item.ownership_class === "library_diverged"
-      ).length,
-      agent_authored: actionable.filter((item) => item.ownership_class === "agent_authored").length,
-      vendor_bundled_edited: actionable.filter(
-        (item) => item.ownership_class === "vendor_bundled_edited"
-      ).length,
-      library_diverged: actionable.filter((item) => item.ownership_class === "library_diverged")
-        .length,
+      all: agentAuthored + editedBundled + divergedInbox + trackedCount,
+      agent_authored: agentAuthored,
+      vendor_bundled_edited: editedBundled,
+      library_diverged: divergedInbox + trackedCount,
     };
-  }, [inbox]);
+  }, [inbox, trackedDeployments, isFilterReady]);
 
   const filteredItems = useMemo(() => {
+    if (!isFilterReady) return [];
     const items = inbox?.items ?? [];
     if (activeTab === "all") return items;
     return items.filter((item) => item.ownership_class === activeTab);
-  }, [inbox, activeTab]);
+  }, [inbox, activeTab, isFilterReady]);
+
+  const visibleTrackedDeployments = useMemo(() => {
+    if (!isFilterReady) return [];
+    if (activeTab === "all" || activeTab === "library_diverged") {
+      return trackedDeployments;
+    }
+    return [];
+  }, [trackedDeployments, activeTab, isFilterReady]);
 
   const handleScan = async () => {
+    const targetIdAtClick = activeFilterRef.current.targetId;
     setScanning(true);
     try {
-      if (selectedTargetId) {
-        const summary = await scanDeploymentTarget(selectedTargetId);
+      if (targetIdAtClick) {
+        const summary = await scanDeploymentTarget(targetIdAtClick);
+        if (!aliveRef.current) return;
         if (summary.skipped_offline) {
           toast.warning(
             t("syncInbox.scanSkippedOffline", {
               defaultValue: "Skipped offline target: {{name}}",
               name: summary.display_name,
+            })
+          );
+        } else if (!summary.complete) {
+          toast.warning(
+            t("syncInbox.scanIncompleteTarget", {
+              defaultValue: "Scan incomplete for {{name}} ({{reason}})",
+              name: summary.display_name,
+              reason: formatScanSkipReason(summary.skip_reason, t),
             })
           );
         } else {
@@ -190,21 +366,51 @@ export function SyncInboxSheet({
         }
       } else {
         const summaries = await scanAllDeploymentTargets({ includeHidden: false });
-        const scannedCount = summaries.filter((s) => !s.skipped_offline).length;
-        toast.success(
-          t("syncInbox.scanAllDone", {
-            defaultValue: "Scanned {{count}} target(s)",
-            count: scannedCount,
-          })
-        );
+        if (!aliveRef.current) return;
+        const { completed, incomplete, offline } = summarizeScanBatch(summaries);
+        if (incomplete > 0) {
+          toast.warning(
+            offline > 0
+              ? t("syncInbox.scanAllPartialWithOffline", {
+                  defaultValue:
+                    "Scanned {{completed}} target(s); {{incomplete}} incomplete, {{offline}} offline skipped",
+                  completed,
+                  incomplete,
+                  offline,
+                })
+              : t("syncInbox.scanAllPartial", {
+                  defaultValue: "Scanned {{completed}} target(s); {{incomplete}} incomplete",
+                  completed,
+                  incomplete,
+                })
+          );
+        } else if (offline > 0) {
+          toast.info(
+            t("syncInbox.scanAllWithOffline", {
+              defaultValue: "Scanned {{completed}} target(s) ({{offline}} offline skipped)",
+              completed,
+              offline,
+            })
+          );
+        } else {
+          toast.success(
+            t("syncInbox.scanAllDone", {
+              defaultValue: "Scanned {{count}} target(s)",
+              count: completed,
+            })
+          );
+        }
       }
-      await loadData();
+      if (!aliveRef.current) return;
+      await reloadActiveFilter();
       notifySyncInboxChanged();
       onChanged?.();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setScanning(false);
+      if (aliveRef.current) setScanning(false);
     }
   };
 
@@ -219,6 +425,7 @@ export function SyncInboxSheet({
         preferLink: options.preferLink,
         dryRun: false,
       });
+      if (!aliveRef.current) return;
       toast.success(
         t("syncInbox.adoptedToast", {
           defaultValue: "Adopted {{name}} ({{mode}})",
@@ -227,15 +434,17 @@ export function SyncInboxSheet({
         })
       );
       await Promise.all([
-        loadData(),
+        reloadActiveFilter(),
         app?.refreshManagedSkills?.() ?? Promise.resolve(),
       ]);
       notifySyncInboxChanged();
       onChanged?.();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setBusyEntryId(null);
+      if (aliveRef.current) setBusyEntryId(null);
     }
   };
 
@@ -246,6 +455,7 @@ export function SyncInboxSheet({
     setBusyEntryId(item.id);
     try {
       await setInboxEntryDisposition(item.id, disposition);
+      if (!aliveRef.current) return;
       if (disposition === "external_owned") {
         toast.success(
           t("syncInbox.markedExternalToast", {
@@ -265,13 +475,250 @@ export function SyncInboxSheet({
           })
         );
       }
-      await loadData();
+      await reloadActiveFilter();
       notifySyncInboxChanged();
       onChanged?.();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setBusyEntryId(null);
+      if (aliveRef.current) setBusyEntryId(null);
+    }
+  };
+
+  const openDiffViewer = async (
+    title: string,
+    params: { deploymentId?: string; inboxEntryId?: string }
+  ) => {
+    const seq = ++diffReqSeqRef.current;
+    setDiffModalState({
+      title,
+      loading: true,
+      error: null,
+      diff: null,
+    });
+    try {
+      const diff = await getTargetEntryOrDeploymentDiff(params);
+      if (!aliveRef.current || diffReqSeqRef.current !== seq) return;
+      setDiffModalState({
+        title: diff.skill_name || title,
+        loading: false,
+        error: null,
+        diff,
+      });
+    } catch (error) {
+      if (!aliveRef.current || diffReqSeqRef.current !== seq) return;
+      setDiffModalState({
+        title,
+        loading: false,
+        error: getErrorMessage(error, t("common.error")),
+        diff: null,
+      });
+    }
+  };
+
+  const handlePullTracked = async (deployment: DeploymentSyncStatus, force = false) => {
+    setBusyDeploymentId(deployment.deployment_id);
+    try {
+      await pullFromTarget(deployment.deployment_id, { force });
+      if (!aliveRef.current) return;
+      toast.success(
+        t("project.exactSync.pulledToast", {
+          defaultValue: "Pulled {{name}} into library",
+          name: deployment.skill_name,
+        })
+      );
+      await Promise.all([
+        reloadActiveFilter(),
+        app?.refreshManagedSkills?.() ?? Promise.resolve(),
+      ]);
+      notifySyncInboxChanged();
+      onChanged?.();
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setBusyDeploymentId(null);
+    }
+  };
+
+  const handlePushTracked = async (deployment: DeploymentSyncStatus, force = false) => {
+    setBusyDeploymentId(deployment.deployment_id);
+    try {
+      await pushToTarget(deployment.deployment_id, { force });
+      if (!aliveRef.current) return;
+      toast.success(
+        t("syncInbox.pushedToTargetToast", {
+          defaultValue: "Pushed {{name}} to {{target}}",
+          name: deployment.skill_name,
+          target: deployment.target_display_name,
+        })
+      );
+      await Promise.all([
+        reloadActiveFilter(),
+        app?.refreshManagedSkills?.() ?? Promise.resolve(),
+      ]);
+      notifySyncInboxChanged();
+      onChanged?.();
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setBusyDeploymentId(null);
+    }
+  };
+
+  const handleMergeTracked = async (deployment: DeploymentSyncStatus) => {
+    setBusyDeploymentId(deployment.deployment_id);
+    try {
+      const outcome = await mergeWithTarget(deployment.deployment_id);
+      if (!aliveRef.current) return;
+      if (outcome.status === "conflicts") {
+        setMergeConflictState({
+          deploymentId: outcome.deployment_id,
+          skillName: outcome.skill_name || deployment.skill_name,
+          targetLabel: deployment.target_display_name,
+          mergeWitness: outcome.merge_witness ?? null,
+          witnessStale: Boolean(outcome.witness_stale),
+          revisionKey: ++mergeRevisionRef.current,
+          autoMergedFiles: outcome.auto_merged_files,
+          conflicts: outcome.conflicts,
+        });
+        return;
+      }
+      toast.success(
+        t("syncInbox.mergedToast", {
+          defaultValue: "Merged {{name}} cleanly between library and {{target}}",
+          name: outcome.skill_name || deployment.skill_name,
+          target: deployment.target_display_name,
+        })
+      );
+      await Promise.all([
+        reloadActiveFilter(),
+        app?.refreshManagedSkills?.() ?? Promise.resolve(),
+      ]);
+      notifySyncInboxChanged();
+      onChanged?.();
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setBusyDeploymentId(null);
+    }
+  };
+
+  const handleSubmitMergeResolutions = async (
+    resolutions: TargetFileResolution[],
+    expectedWitness: string | null
+  ) => {
+    if (!mergeConflictState || !aliveRef.current) return;
+    const currentState = mergeConflictState;
+    setSubmittingMerge(true);
+    try {
+      const outcome = await mergeWithTarget(currentState.deploymentId, {
+        resolutions,
+        expectedWitness,
+      });
+      if (!aliveRef.current) return;
+      if (outcome.status === "conflicts") {
+        setMergeConflictState({
+          deploymentId: outcome.deployment_id,
+          skillName: outcome.skill_name || currentState.skillName,
+          targetLabel: currentState.targetLabel,
+          mergeWitness: outcome.merge_witness ?? null,
+          witnessStale: Boolean(outcome.witness_stale),
+          revisionKey: ++mergeRevisionRef.current,
+          autoMergedFiles: outcome.auto_merged_files,
+          conflicts: outcome.conflicts,
+        });
+        toast.warning(
+          outcome.witness_stale
+            ? t("project.mergeDialog.witnessStaleToast", {
+                defaultValue:
+                  "Files changed on disk while resolving conflicts. Review the updated conflicts and apply again.",
+              })
+            : t("project.mergeDialog.remainingConflicts", {
+                defaultValue: "{{count}} conflict(s) still require resolution",
+                count: outcome.conflicts.length,
+              })
+        );
+        return;
+      }
+      const mergedName = outcome.skill_name || currentState.skillName;
+      setMergeConflictState(null);
+      toast.success(
+        t("syncInbox.mergedToast", {
+          defaultValue: "Merged {{name}} cleanly between library and {{target}}",
+          name: mergedName,
+          target: currentState.targetLabel || "",
+        })
+      );
+      await Promise.all([
+        reloadActiveFilter(),
+        app?.refreshManagedSkills?.() ?? Promise.resolve(),
+      ]);
+      notifySyncInboxChanged();
+      onChanged?.();
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setSubmittingMerge(false);
+    }
+  };
+
+  const handleConfirmReconcile = async () => {
+    if (!reconcileConfirm || !aliveRef.current) return;
+    if (reconcileConfirm.kind === "tracked") {
+      if (reconcileConfirm.direction === "pull") {
+        await handlePullTracked(reconcileConfirm.deployment, true);
+      } else {
+        await handlePushTracked(reconcileConfirm.deployment, true);
+      }
+      return;
+    }
+
+    const { item, direction } = reconcileConfirm;
+    setBusyEntryId(item.id);
+    try {
+      const bound = await bindDivergedInboxEntryAsCopy(item.id);
+      if (direction === "pull") {
+        await pullFromTarget(bound.deployment_id, { force: true });
+        if (!aliveRef.current) return;
+        toast.success(
+          t("project.exactSync.pulledToast", {
+            defaultValue: "Pulled {{name}} into library",
+            name: bound.skill_name || item.matched_skill_name || item.relative_path,
+          })
+        );
+      } else {
+        await pushToTarget(bound.deployment_id, { force: true });
+        if (!aliveRef.current) return;
+        toast.success(
+          t("syncInbox.pushedToTargetToast", {
+            defaultValue: "Pushed {{name}} to {{target}}",
+            name: bound.skill_name || item.matched_skill_name || item.relative_path,
+            target: item.target_display_name,
+          })
+        );
+      }
+      await Promise.all([
+        reloadActiveFilter(),
+        app?.refreshManagedSkills?.() ?? Promise.resolve(),
+      ]);
+      notifySyncInboxChanged();
+      onChanged?.();
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setBusyEntryId(null);
     }
   };
 
@@ -280,8 +727,6 @@ export function SyncInboxSheet({
     navigate("/my-skills");
     onClose();
   };
-
-  if (!open) return null;
 
   const tabs: { id: InboxFilterTab; label: string; count: number }[] = [
     {
@@ -306,6 +751,43 @@ export function SyncInboxSheet({
     },
   ];
 
+  const reconcileDialogTitle =
+    reconcileConfirm?.direction === "pull"
+      ? t("syncInbox.reconcile.pullTitle", {
+          defaultValue: "Pull Target -> Library",
+        })
+      : t("syncInbox.reconcile.pushTitle", {
+          defaultValue: "Push Library -> Target",
+        });
+  const reconcileDialogName =
+    reconcileConfirm?.kind === "tracked"
+      ? reconcileConfirm.deployment.skill_name
+      : reconcileConfirm?.item.matched_skill_name ||
+        reconcileConfirm?.item.frontmatter_name ||
+        reconcileConfirm?.item.relative_path ||
+        "";
+  const reconcileDialogTarget =
+    reconcileConfirm?.kind === "tracked"
+      ? reconcileConfirm.deployment.target_display_name
+      : reconcileConfirm?.item.target_display_name || "";
+  const reconcileDialogMessage =
+    reconcileConfirm?.direction === "pull"
+      ? t("syncInbox.reconcile.pullMessage", {
+          defaultValue:
+            "Overwrite the library skill {{name}} with the copy from {{target}} and record a shared sync base?",
+          name: reconcileDialogName,
+          target: reconcileDialogTarget,
+        })
+      : t("syncInbox.reconcile.pushMessage", {
+          defaultValue:
+            "Overwrite the copy of {{name}} in {{target}} with the library version and record a shared sync base?",
+          name: reconcileDialogName,
+          target: reconcileDialogTarget,
+        });
+
+  const isEmptyView =
+    isFilterReady && filteredItems.length === 0 && visibleTrackedDeployments.length === 0;
+
   return createPortal(
     <div
       role="dialog"
@@ -323,7 +805,7 @@ export function SyncInboxSheet({
             : "absolute inset-0 z-0 bg-black/60 backdrop-blur-sm"
         }
         onClick={() => {
-          if (!scanning && !busyEntryId) onClose();
+          if (!anyBusy && !anyModalOpen) onClose();
         }}
       />
 
@@ -337,7 +819,7 @@ export function SyncInboxSheet({
             >
               <Inbox className="h-5 w-5 text-accent" />
               {t("syncInbox.title", { defaultValue: "Sync Inbox" })}
-              {inbox && (
+              {isFilterReady && (
                 <span className="app-badge tabular-nums">{tabCounts.all}</span>
               )}
             </h2>
@@ -369,7 +851,7 @@ export function SyncInboxSheet({
             <button
               type="button"
               onClick={onClose}
-              disabled={scanning || !!busyEntryId}
+              disabled={anyBusy}
               aria-label={t("common.close")}
               className="rounded-md p-1.5 text-muted transition-colors outline-none hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
             >
@@ -438,7 +920,7 @@ export function SyncInboxSheet({
               <span>
                 {t("syncInbox.toggles.includeBundled", {
                   defaultValue: "Show untouched stock bundled ({{count}})",
-                  count: inbox?.vendor_bundled_count ?? 0,
+                  count: isFilterReady ? (inbox?.vendor_bundled_count ?? 0) : 0,
                 })}
               </span>
             </label>
@@ -453,7 +935,9 @@ export function SyncInboxSheet({
               <span>
                 {t("syncInbox.toggles.includeIgnored", {
                   defaultValue: "Show ignored / external-owned ({{count}})",
-                  count: (inbox?.ignored_count ?? 0) + (inbox?.external_owned_count ?? 0),
+                  count: isFilterReady
+                    ? (inbox?.ignored_count ?? 0) + (inbox?.external_owned_count ?? 0)
+                    : 0,
                 })}
               </span>
             </label>
@@ -462,18 +946,18 @@ export function SyncInboxSheet({
 
         {/* Body */}
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-          {loadError && (
+          {loadError && isFilterReady && (
             <div className="mb-4 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-[13px] text-primary">
               {loadError}
             </div>
           )}
 
-          {loading && !inbox ? (
+          {!isFilterReady || (loading && !inbox) ? (
             <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-muted">
               <Loader2 className="h-4 w-4 animate-spin" />
               {t("common.loading")}
             </div>
-          ) : filteredItems.length === 0 ? (
+          ) : isEmptyView ? (
             <div className="app-panel flex flex-col items-center justify-center py-14 text-center">
               <CheckCircle2 className="mb-3 h-8 w-8 text-emerald-600 dark:text-emerald-400" />
               <p className="text-[14px] font-semibold text-primary">
@@ -488,6 +972,29 @@ export function SyncInboxSheet({
             </div>
           ) : (
             <div className="space-y-3 pb-6">
+              {visibleTrackedDeployments.map((deployment) => (
+                <TrackedDeploymentCard
+                  key={deployment.deployment_id}
+                  deployment={deployment}
+                  busy={busyDeploymentId === deployment.deployment_id}
+                  onViewDiff={(dep) =>
+                    void openDiffViewer(dep.skill_name, {
+                      deploymentId: dep.deployment_id,
+                    })
+                  }
+                  onPull={(dep) => handlePullTracked(dep, false)}
+                  onPush={(dep) => handlePushTracked(dep, false)}
+                  onMerge={(dep) => handleMergeTracked(dep)}
+                  onRequestForce={(dep, direction) =>
+                    setReconcileConfirm({
+                      kind: "tracked",
+                      direction,
+                      deployment: dep,
+                    })
+                  }
+                />
+              ))}
+
               {filteredItems.map((item) => (
                 <InboxItemCard
                   key={item.id}
@@ -497,12 +1004,58 @@ export function SyncInboxSheet({
                   onAdopt={handleAdopt}
                   onSetDisposition={handleSetDisposition}
                   onOpenMatchedSkill={handleOpenMatchedSkill}
+                  onViewDiff={(entry) =>
+                    void openDiffViewer(
+                      entry.matched_skill_name ||
+                        entry.frontmatter_name ||
+                        entry.relative_path,
+                      { inboxEntryId: entry.id }
+                    )
+                  }
+                  onReconcileDiverged={(entry, direction) =>
+                    setReconcileConfirm({
+                      kind: "unmanaged_diverged",
+                      direction,
+                      item: entry,
+                    })
+                  }
                 />
               ))}
             </div>
           )}
         </div>
       </div>
+
+      <TargetDiffModal
+        state={diffModalState}
+        onClose={() => {
+          diffReqSeqRef.current += 1;
+          setDiffModalState(null);
+        }}
+      />
+
+      <MergeConflictDialog
+        state={mergeConflictState}
+        submitting={submittingMerge}
+        onClose={() => setMergeConflictState(null)}
+        onSubmitResolutions={handleSubmitMergeResolutions}
+      />
+
+      <ConfirmDialog
+        open={!!reconcileConfirm}
+        title={reconcileDialogTitle}
+        message={reconcileDialogMessage}
+        tone="warning"
+        confirmLabel={
+          reconcileConfirm?.direction === "pull"
+            ? t("project.exactSync.forcePull", { defaultValue: "Pull Target -> Library" })
+            : t("syncInbox.actions.forcePushTarget", {
+                defaultValue: "Push Library -> Target",
+              })
+        }
+        onClose={() => setReconcileConfirm(null)}
+        onConfirm={handleConfirmReconcile}
+      />
     </div>,
     document.body
   );

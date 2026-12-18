@@ -494,6 +494,132 @@ describe("SkillLocalChangesSection", () => {
     expect(api.revertSkillToBaseline).toHaveBeenCalledWith("git-1", ["SKILL.md"]);
     expect(messages.success).toHaveBeenCalledWith("localChanges.revert.revertedToast");
   });
+
+  it("renders persisted baseline_recorded_at and checkpoint_note after remount and unrelated skill.updated_at bump", async () => {
+    const persistedEpochSec = 1_700_000_000;
+    const unrelatedUpdatedAtMs = 1_799_999_999_000;
+    const localSkill: ManagedSkill = {
+      ...skill,
+      id: "local-persisted",
+      name: "local-persisted",
+      source_type: "local",
+      updated_at: unrelatedUpdatedAtMs,
+    };
+
+    api.getSkillChangeNotes.mockResolvedValue(
+      changes({
+        skill_id: "local-persisted",
+        name: "local-persisted",
+        state: "clean",
+        baseline_revision: "checkpoint:deadbeef1234",
+        baseline_recorded_at: persistedEpochSec,
+        checkpoint_note: "Persisted checkpoint rationale",
+        files: [],
+      }),
+    );
+
+    await render(localSkill);
+    expect(container.querySelector('[data-testid="local-changes-checkpoint-clean"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="checkpoint-note"]')?.textContent).toBe(
+      "Persisted checkpoint rationale",
+    );
+    const expectedTimestamp = new Date(persistedEpochSec * 1000).toLocaleString();
+    const wrongTimestamp = new Date(unrelatedUpdatedAtMs).toLocaleString();
+    const renderedTimestamp = container.querySelector('[data-testid="checkpoint-timestamp"]')?.textContent;
+    expect(renderedTimestamp).toBe(expectedTimestamp);
+    expect(renderedTimestamp).not.toBe(wrongTimestamp);
+  });
+
+  it("discards a stale in-flight local diff response arriving after Accept Checkpoint", async () => {
+    const localSkill: ManagedSkill = {
+      ...skill,
+      id: "local-race",
+      name: "local-race",
+      source_type: "local",
+    };
+
+    let resolveDiff!: (value: LocalDiff) => void;
+    api.getSkillLocalDiff.mockImplementation(
+      () =>
+        new Promise<LocalDiff>((resolve) => {
+          resolveDiff = resolve;
+        }),
+    );
+    api.getSkillChangeNotes
+      .mockResolvedValueOnce(
+        changes({
+          skill_id: "local-race",
+          name: "local-race",
+          state: "changed",
+          baseline_revision: "checkpoint:111122223333",
+          files: [noted("SKILL.md", "modified")],
+        }),
+      )
+      .mockResolvedValueOnce(
+        changes({
+          skill_id: "local-race",
+          name: "local-race",
+          state: "clean",
+          baseline_revision: "checkpoint:444455556666",
+          baseline_recorded_at: 1_700_000_100,
+          checkpoint_note: "Saved clean",
+          files: [],
+        }),
+      );
+    api.acceptSkillCheckpoint.mockResolvedValue({
+      ok: true,
+      dry_run: false,
+      skill_id: "local-race",
+      name: "local-race",
+      previous_state: "changed",
+      previous_revision: "checkpoint:111122223333",
+      revision: "checkpoint:444455556666",
+      file_count: 1,
+      accepted_files: [{ path: "SKILL.md", state: "modified" }],
+      checkpoint_note: "Saved clean",
+      content_hash_updated: true,
+    });
+
+    await render(localSkill);
+
+    // Start loading diff (kept pending).
+    await act(async () => button("localChanges.showDiff")!.click());
+    expect(api.getSkillLocalDiff).toHaveBeenCalledTimes(1);
+
+    // Accept checkpoint while diff is still in flight.
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="accept-checkpoint-toggle"]')!.click(),
+    );
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-testid="accept-checkpoint-confirm"]')!.click(),
+    );
+    expect(container.querySelector('[data-testid="local-changes-checkpoint-clean"]')).toBeTruthy();
+
+    // Late diff resolves after checkpoint — must be silently discarded!
+    await act(async () => {
+      resolveDiff({
+        skill_id: "local-race",
+        state: "changed",
+        baseline_revision: "checkpoint:111122223333",
+        files: [{ path: "SKILL.md", state: "modified" }],
+        base_source: "base_store",
+        entries: [
+          {
+            relative_path: "SKILL.md",
+            status: "modified",
+            content_kind: "text",
+            original_text: "old\n",
+            updated_text: "stale-diff-content\n",
+            executable_before: false,
+            executable_after: false,
+          },
+        ],
+        message: null,
+      });
+    });
+
+    expect(container.textContent).not.toContain("stale-diff-content");
+  });
 });
 
 describe("LocalChangeMarker", () => {

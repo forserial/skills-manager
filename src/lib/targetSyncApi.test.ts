@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   adoptTargetEntry,
+  bindDivergedInboxEntryAsCopy,
   canLinkInboxEntry,
   classifyDeploymentSync,
   classifyTargetDeployments,
   convertCopyToSymlink,
   discoverHermesProfiles,
   getProjectDetail,
+  getTargetEntryOrDeploymentDiff,
   isWslUncPath,
   linkIdenticalForTarget,
   listDeploymentTargets,
@@ -15,13 +17,16 @@ import {
   pullFromTarget,
   pushToTarget,
   registerAgentInstanceTarget,
+  removeRedundantProjectSkill,
   scanAllDeploymentTargets,
   scanDeploymentTarget,
   setDeploymentTargetEnabled,
   setInboxEntryDisposition,
   setTargetAutoLinkIdentical,
+  summarizeScanBatch,
   type DeploymentTargetRecord,
   type InboxItemDto,
+  type TargetScanSummaryDto,
 } from "./targetSyncApi";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -63,6 +68,7 @@ describe("targetSyncApi IPC wrappers", () => {
         { path: "SKILL.md", strategy: "keep_target" },
         { path: "notes.md", strategy: "keep_library" },
       ],
+      expectedWitness: "witness-abc",
       dryRun: false,
     });
     expect(invoke).toHaveBeenLastCalledWith("merge_with_target", {
@@ -71,7 +77,27 @@ describe("targetSyncApi IPC wrappers", () => {
         { path: "SKILL.md", strategy: "keep_target" },
         { path: "notes.md", strategy: "keep_library" },
       ],
+      expectedWitness: "witness-abc",
       dryRun: false,
+    });
+
+    await getTargetEntryOrDeploymentDiff({ deploymentId: "dep-3" });
+    expect(invoke).toHaveBeenLastCalledWith("get_target_entry_or_deployment_diff", {
+      deploymentId: "dep-3",
+      inboxEntryId: null,
+    });
+
+    await bindDivergedInboxEntryAsCopy("entry-div-1");
+    expect(invoke).toHaveBeenLastCalledWith("bind_diverged_inbox_entry_as_copy", {
+      entryId: "entry-div-1",
+    });
+
+    await removeRedundantProjectSkill("proj-1", "handoff", "freehand", false);
+    expect(invoke).toHaveBeenLastCalledWith("remove_redundant_project_skill", {
+      projectId: "proj-1",
+      skillRelativePath: "handoff",
+      agent: "freehand",
+      allowDiscardEdits: false,
     });
 
     await convertCopyToSymlink("dep-4", { dryRun: true });
@@ -216,7 +242,34 @@ describe("canLinkInboxEntry and isWslUncPath policy helpers", () => {
     expect(canLinkInboxEntry(baseItem, symlinkTarget)).toBe(true);
   });
 
-  it("forbids linking bundled, edited bundled, third-party, copy-only, WSL, and Antigravity targets", () => {
+  it("allows opt-in linking for local copy-default Windows Hermes profiles when backend can_link is true", () => {
+    const copyDefaultProfile: DeploymentTargetRecord = {
+      ...symlinkTarget,
+      id: "instance:hermes:profile:cadence",
+      kind: "agent_instance",
+      instance_key: "profile:cadence",
+      sync_mode_override: "copy",
+    };
+    expect(
+      canLinkInboxEntry(
+        { ...baseItem, can_link: true, default_binding_mode: "copy" },
+        copyDefaultProfile
+      )
+    ).toBe(true);
+    expect(canLinkInboxEntry(baseItem, copyDefaultProfile)).toBe(true);
+  });
+
+  it("respects authoritative can_link=false and forbids bundled, Hub, WSL UNC, and shared Antigravity targets", () => {
+    expect(
+      canLinkInboxEntry(
+        {
+          ...baseItem,
+          can_link: false,
+          cannot_link_reason: "Hub-installed skill (.hub/lock.json)",
+        },
+        symlinkTarget
+      )
+    ).toBe(false);
     expect(
       canLinkInboxEntry({ ...baseItem, ownership_class: "vendor_bundled_edited" }, symlinkTarget)
     ).toBe(false);
@@ -227,12 +280,9 @@ describe("canLinkInboxEntry and isWslUncPath policy helpers", () => {
       canLinkInboxEntry({ ...baseItem, ownership_class: "third_party" }, symlinkTarget)
     ).toBe(false);
     expect(
-      canLinkInboxEntry(baseItem, { ...symlinkTarget, sync_mode_override: "copy" })
-    ).toBe(false);
-    expect(
       canLinkInboxEntry({
         ...baseItem,
-        found_path: "\\\\wsl.localhost\\openclaw\\home\\openclaw\\.hermes\\skills\\foo",
+        found_path: "//wsl.localhost/openclaw/home/openclaw/.hermes/skills/foo",
       })
     ).toBe(false);
     expect(
@@ -242,7 +292,55 @@ describe("canLinkInboxEntry and isWslUncPath policy helpers", () => {
         agent_key: "antigravity",
       })
     ).toBe(false);
+    expect(
+      canLinkInboxEntry({
+        ...baseItem,
+        target_kind: "project_dir",
+        agent_key: "cline",
+        instance_key: ".agents/skills",
+      })
+    ).toBe(false);
+
+    // All WSL UNC spellings (backslash, forward-slash, verbatim, case-insensitive)
+    expect(isWslUncPath("\\\\wsl.localhost\\openclaw\\home\\openclaw\\.hermes\\skills")).toBe(true);
     expect(isWslUncPath("\\\\wsl$\\Ubuntu\\home\\me\\.hermes\\skills")).toBe(true);
+    expect(isWslUncPath("//wsl.localhost/openclaw/home/openclaw/.hermes/skills")).toBe(true);
+    expect(isWslUncPath("//wsl$/Ubuntu/home/me/.hermes/skills")).toBe(true);
+    expect(isWslUncPath("\\\\?\\UNC\\wsl.localhost\\openclaw\\home\\openclaw\\.hermes\\skills")).toBe(true);
+    expect(isWslUncPath("\\\\?\\UNC\\wsl$\\Ubuntu\\home\\me\\.hermes\\skills")).toBe(true);
+    expect(isWslUncPath("//?/UNC/wsl.localhost/openclaw/home/openclaw/.hermes/skills")).toBe(true);
+    expect(isWslUncPath("//?/unc/WSL$/Ubuntu/home/me/.hermes/skills")).toBe(true);
+
+    // Non-WSL paths
     expect(isWslUncPath("C:\\Users\\me\\.hermes\\skills")).toBe(false);
+    expect(isWslUncPath("\\\\fileserver\\share\\wsl.localhost\\skills")).toBe(false);
+    expect(isWslUncPath("\\\\wsl.localhost.evil\\share\\skills")).toBe(false);
+  });
+
+  it("partitions complete, incomplete/stale, and offline scan summaries separately", () => {
+    const baseSummary: TargetScanSummaryDto = {
+      target_id: "t1",
+      display_name: "T1",
+      kind: "agent_instance",
+      agent_key: "hermes",
+      complete: true,
+      skipped_offline: false,
+      tracked_deployments: 1,
+      reconciled_symlinks: 0,
+      agent_authored_count: 0,
+      vendor_bundled_count: 0,
+      vendor_bundled_edited_count: 0,
+      library_match_count: 0,
+      library_diverged_count: 0,
+      third_party_count: 0,
+      pruned_entries: 0,
+    };
+    expect(
+      summarizeScanBatch([
+        baseSummary,
+        { ...baseSummary, target_id: "t2", complete: false, skip_reason: "stale_scan_epoch" },
+        { ...baseSummary, target_id: "t3", complete: false, skipped_offline: true },
+      ])
+    ).toEqual({ completed: 1, incomplete: 1, offline: 1 });
   });
 });

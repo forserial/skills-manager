@@ -95,6 +95,14 @@ function DeploymentBadges({
           {t("project.disabled")}
         </span>
       )}
+      {deployment.target_enabled === false && (
+        <span
+          data-testid="deployment-paused-badge"
+          className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+        >
+          {t("workspaceInstances.badgePaused", { defaultValue: "Paused" })}
+        </span>
+      )}
       {warning && (
         <span
           data-testid="deployment-warning-badge"
@@ -214,7 +222,7 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     const key = `${project.id}:${target.key}`;
     setPendingKey(key);
     try {
-      await api.exportSkillToProject(
+      const committed = await api.exportSkillToProject(
         skill.id,
         project.id,
         project.workspace_type === "linked" ? undefined : [target.key],
@@ -225,25 +233,31 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
           project: project.name,
         }),
       );
-      setOptimisticAdded((prev) => [
-        ...prev,
-        {
-          id: `optimistic:${project.id}:${target.key}:${skill.id}`,
-          target_id: `project:${project.id}:${target.key}`,
+      // Record only authoritative committed deployments returned by Rust
+      // (exact central directory basename, deployment_id, agent_key, and mode).
+      if (Array.isArray(committed) && committed.length > 0) {
+        const committedRows: SkillDeployment[] = committed.map((item) => ({
+          id: item.deployment_id,
+          target_id: `project:${project.id}:${item.agent_key}`,
           target_kind: project.workspace_type === "linked" ? "linked_workspace" : "project_dir",
-          agent_key: target.key,
+          agent_key: item.agent_key,
           instance_key: null,
-          display_name: target.display_name,
+          display_name:
+            tools.find((tool) => tool.key === item.agent_key)?.display_name ||
+            target.display_name,
           project_id: project.id,
           project_name: project.name,
-          relative_path: skill.name,
-          target_path: "",
-          mode: "symlink",
+          relative_path: item.relative_path,
+          target_path: item.target_path,
+          mode: item.mode,
           enabled: true,
+          target_enabled: true,
+          effectively_enabled: true,
           status: "ok",
           synced_at: Date.now(),
-        },
-      ]);
+        }));
+        setOptimisticAdded((prev) => [...prev, ...committedRows]);
+      }
       onChanged?.();
       void app?.refreshManagedSkills();
     } catch (error) {
@@ -415,9 +429,14 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
             {visibleProjects.map((project) => {
               const projectDeployments = projectDeploymentsByProjectId.get(project.id) ?? [];
               const installedAgentKeys = new Set(projectDeployments.map((dep) => dep.agent_key));
-              const availableTargets = getAvailableTargetsForProject(project).filter(
-                (target) => !installedAgentKeys.has(target.key),
-              );
+              const availableTargets =
+                project.workspace_type === "linked" && projectDeployments.length > 0
+                  ? []
+                  : getAvailableTargetsForProject(project).filter(
+                      (target) => !installedAgentKeys.has(target.key),
+                    );
+              const projectExportPending =
+                pendingKey !== null && pendingKey.startsWith(`${project.id}:`);
               const hasInstalled = projectDeployments.length > 0;
               const hasWarning = projectDeployments.some(hasDeploymentWarning);
               const canLazyLoadTargets =
@@ -455,13 +474,14 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
                         const removeKey = `${project.id}:${deployment.agent_key}:${deployment.relative_path}`;
                         const isPending = pendingKey === removeKey;
                         const warning = hasDeploymentWarning(deployment);
+                        const isActive = isDeploymentActive(deployment);
 
                         return (
                           <button
                             key={deployment.id}
                             type="button"
                             title={t("addFromLibrary.tooltip.remove")}
-                            disabled={isPending}
+                            disabled={isPending || projectExportPending}
                             onClick={() =>
                               setRemoveTarget({ project, deployment, agentLabel })
                             }
@@ -469,7 +489,7 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
                               "inline-flex min-h-7 flex-wrap items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] font-semibold transition-colors disabled:opacity-50",
                               warning
                                 ? "bg-amber-500/12 text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
-                                : deployment.enabled
+                                : isActive
                                   ? "bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500/15 dark:text-emerald-400"
                                   : "bg-surface-hover text-muted hover:text-secondary",
                             )}

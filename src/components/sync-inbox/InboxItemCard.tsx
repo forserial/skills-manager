@@ -1,8 +1,10 @@
 import { useState } from "react";
 import {
   Copy,
+  Download,
   ExternalLink,
   EyeOff,
+  FileDiff,
   FolderGit2,
   GitFork,
   History,
@@ -11,6 +13,7 @@ import {
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Upload,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "../../utils";
@@ -35,6 +38,8 @@ interface InboxItemCardProps {
     disposition: UserDisposition
   ) => Promise<void>;
   onOpenMatchedSkill?: (skillId: string) => void;
+  onViewDiff?: (item: InboxItemDto) => void;
+  onReconcileDiverged?: (item: InboxItemDto, direction: "pull" | "push") => void;
 }
 
 function leafName(relativePath: string): string {
@@ -101,6 +106,8 @@ export function InboxItemCard({
   onAdopt,
   onSetDisposition,
   onOpenMatchedSkill,
+  onViewDiff,
+  onReconcileDiverged,
 }: InboxItemCardProps) {
   const { t } = useTranslation();
   const [slugInput, setSlugInput] = useState("");
@@ -113,6 +120,12 @@ export function InboxItemCard({
   const isUntouchedBundled = item.ownership_class === "vendor_bundled";
   const isDiverged = item.ownership_class === "library_diverged";
   const canLink = canLinkInboxEntry(item, target);
+  const preferCopyPrimary =
+    item.default_binding_mode === "copy" ||
+    (item.default_binding_mode === undefined && target?.sync_mode_override === "copy");
+  const canCompareWithLibrary = Boolean(
+    onViewDiff && item.matched_skill_id && (isDiverged || isEditedBundled)
+  );
 
   const trimmedSlug = slugInput.trim() || undefined;
   const externalOwnedLabel =
@@ -207,16 +220,29 @@ export function InboxItemCard({
               name: item.matched_skill_name,
             })}
           </span>
-          {item.matched_skill_id && onOpenMatchedSkill && (
-            <button
-              type="button"
-              onClick={() => onOpenMatchedSkill(item.matched_skill_id!)}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-violet-700 transition-colors hover:bg-violet-500/15 dark:text-violet-300"
-            >
-              <ExternalLink className="h-3 w-3" />
-              {t("syncInbox.actions.openLibrarySkill", { defaultValue: "Open in Library" })}
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {canCompareWithLibrary && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onViewDiff?.(item)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-violet-700 transition-colors hover:bg-violet-500/15 disabled:opacity-50 dark:text-violet-300"
+              >
+                <FileDiff className="h-3 w-3" />
+                {t("syncInbox.actions.viewDiff", { defaultValue: "View Diff" })}
+              </button>
+            )}
+            {item.matched_skill_id && onOpenMatchedSkill && (
+              <button
+                type="button"
+                onClick={() => onOpenMatchedSkill(item.matched_skill_id!)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-violet-700 transition-colors hover:bg-violet-500/15 dark:text-violet-300"
+              >
+                <ExternalLink className="h-3 w-3" />
+                {t("syncInbox.actions.openLibrarySkill", { defaultValue: "Open in Library" })}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -247,26 +273,132 @@ export function InboxItemCard({
 
           <div className="flex flex-wrap items-center gap-2">
             {isEditedBundled || isUntouchedBundled ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() =>
-                  void onAdopt(item, { nameOverride: trimmedSlug, preferLink: false })
-                }
-                className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-dark px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-accent disabled:opacity-50"
-              >
-                {busy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
+              <>
+                {canCompareWithLibrary && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onViewDiff?.(item)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-2.5 py-1.5 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+                  >
+                    <FileDiff className="h-3.5 w-3.5" />
+                    {t("syncInbox.actions.viewDiff", { defaultValue: "View Diff" })}
+                  </button>
                 )}
-                {t("syncInbox.actions.adoptCopyTracked", {
-                  defaultValue: "Adopt into Library (Copy-Tracked)",
-                })}
-              </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void onAdopt(item, { nameOverride: trimmedSlug, preferLink: false })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-dark px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-accent disabled:opacity-50"
+                >
+                  {busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {t("syncInbox.actions.adoptCopyTracked", {
+                    defaultValue: "Adopt into Library (Copy-Tracked)",
+                  })}
+                </button>
+              </>
+            ) : isDiverged ? (
+              <>
+                {item.matched_skill_id && onReconcileDiverged && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onReconcileDiverged(item, "pull")}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-dark px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-accent disabled:opacity-50"
+                    >
+                      {busy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="h-3.5 w-3.5" />
+                      )}
+                      {t("syncInbox.actions.pullIntoLibrarySkill", {
+                        defaultValue: "Pull into Library Skill",
+                      })}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onReconcileDiverged(item, "push")}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-2.5 py-1.5 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {t("syncInbox.actions.pushLibraryToTarget", {
+                        defaultValue: "Push Library to Target",
+                      })}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void onAdopt(item, { nameOverride: trimmedSlug, preferLink: false })
+                  }
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition-colors disabled:opacity-50",
+                    item.matched_skill_id && onReconcileDiverged
+                      ? "border border-border-subtle bg-surface text-secondary hover:bg-surface-hover"
+                      : "border border-accent-border bg-accent-dark text-white hover:bg-accent"
+                  )}
+                >
+                  {busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {t("syncInbox.actions.adoptAsCopy", {
+                    defaultValue: "Adopt as Separate Copy",
+                  })}
+                </button>
+              </>
+            ) : preferCopyPrimary ? (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void onAdopt(item, { nameOverride: trimmedSlug, preferLink: false })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-accent-border bg-accent-dark px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-accent disabled:opacity-50"
+                >
+                  {busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                  {t("syncInbox.actions.adoptKeepCopy", {
+                    defaultValue: "Adopt (Keep Copy)",
+                  })}
+                </button>
+
+                {canLink && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void onAdopt(item, { nameOverride: trimmedSlug, preferLink: true })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-3 py-1.5 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+                  >
+                    {busy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Link2 className="h-3.5 w-3.5" />
+                    )}
+                    {t("syncInbox.actions.adoptAndLink", { defaultValue: "Adopt & Link" })}
+                  </button>
+                )}
+              </>
             ) : (
               <>
-                {canLink && !isDiverged && (
+                {canLink && (
                   <button
                     type="button"
                     disabled={busy}
@@ -292,7 +424,7 @@ export function InboxItemCard({
                   }
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px] font-medium transition-colors disabled:opacity-50",
-                    canLink && !isDiverged
+                    canLink
                       ? "border border-border-subtle bg-surface text-secondary hover:bg-surface-hover"
                       : "border border-accent-border bg-accent-dark text-white hover:bg-accent"
                   )}
@@ -302,13 +434,9 @@ export function InboxItemCard({
                   ) : (
                     <Copy className="h-3.5 w-3.5" />
                   )}
-                  {isDiverged
-                    ? t("syncInbox.actions.adoptAsCopy", {
-                        defaultValue: "Adopt as Separate Copy",
-                      })
-                    : t("syncInbox.actions.adoptKeepCopy", {
-                        defaultValue: "Adopt (Keep Copy)",
-                      })}
+                  {t("syncInbox.actions.adoptKeepCopy", {
+                    defaultValue: "Adopt (Keep Copy)",
+                  })}
                 </button>
               </>
             )}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Compass,
   Inbox,
@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { cn, compactHomePath } from "../../utils";
 import { getErrorMessage } from "../../lib/error";
+import { useOptionalApp } from "../../context/AppContext";
 import { ToggleSwitch } from "../../components/ToggleSwitch";
 import {
   discoverHermesProfiles,
@@ -22,6 +23,7 @@ import {
   scanDeploymentTarget,
   setDeploymentTargetEnabled,
   setTargetAutoLinkIdentical,
+  summarizeScanBatch,
   type DeploymentTargetRecord,
 } from "../../lib/targetSyncApi";
 import { notifySyncInboxChanged, openSyncInbox } from "../../components/sync-inbox/inboxEvents";
@@ -34,6 +36,7 @@ interface AgentInstancesSectionProps {
 
 export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesSectionProps) {
   const { t } = useTranslation();
+  const app = useOptionalApp();
   const [targets, setTargets] = useState<DeploymentTargetRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [showHidden, setShowHidden] = useState(false);
@@ -41,58 +44,115 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
   const [addOpen, setAddOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const loadReqSeqRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const showHiddenRef = useRef(showHidden);
+  showHiddenRef.current = showHidden;
+  const agentKeyFilterRef = useRef(agentKeyFilter);
+  agentKeyFilterRef.current = agentKeyFilter;
+
   const loadTargets = useCallback(async () => {
+    const reqIncludeHidden = showHiddenRef.current;
+    const reqAgentFilter = agentKeyFilterRef.current;
+    const seq = ++loadReqSeqRef.current;
     setLoading(true);
     try {
       const list = await listDeploymentTargets({
         kind: "agent_instance",
-        includeHidden: showHidden,
+        includeHidden: reqIncludeHidden,
       });
-      const filtered = agentKeyFilter
-        ? list.filter((item) => item.agent_key === agentKeyFilter)
+      if (
+        !aliveRef.current ||
+        loadReqSeqRef.current !== seq ||
+        showHiddenRef.current !== reqIncludeHidden ||
+        agentKeyFilterRef.current !== reqAgentFilter
+      ) {
+        return;
+      }
+      const filtered = reqAgentFilter
+        ? list.filter((item) => item.agent_key === reqAgentFilter)
         : list;
+      hasLoadedRef.current = true;
       setTargets(filtered);
     } catch {
-      // Non-fatal: keep existing targets list if backend is unavailable.
-      setTargets([]);
+      if (!aliveRef.current || loadReqSeqRef.current !== seq) return;
+      // Preserve an already-loaded target list when a background refresh fails.
+      if (!hasLoadedRef.current) {
+        setTargets([]);
+      }
     } finally {
-      setLoading(false);
+      if (aliveRef.current && loadReqSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
-  }, [agentKeyFilter, showHidden]);
+  }, []);
 
   useEffect(() => {
     void loadTargets();
-  }, [loadTargets]);
+  }, [agentKeyFilter, showHidden, loadTargets]);
 
   const handleDiscoverAndScan = async () => {
     setDiscovering(true);
     try {
       const discovered = await discoverHermesProfiles();
-      const summaries = await scanAllDeploymentTargets({ includeHidden: showHidden });
-      const scannedCount = summaries.filter((s) => !s.skipped_offline).length;
-      const offlineCount = summaries.filter((s) => s.skipped_offline).length;
-      toast.success(
-        offlineCount > 0
-          ? t("workspaceInstances.discoverScanSummaryWithOffline", {
-              defaultValue:
-                "Discovered {{profiles}} Hermes profile(s), scanned {{scanned}} target(s) ({{offline}} offline skipped)",
-              profiles: discovered.length,
-              scanned: scannedCount,
-              offline: offlineCount,
-            })
-          : t("workspaceInstances.discoverScanSummary", {
-              defaultValue:
-                "Discovered {{profiles}} Hermes profile(s) and scanned {{scanned}} target(s)",
-              profiles: discovered.length,
-              scanned: scannedCount,
-            })
-      );
+      const summaries = await scanAllDeploymentTargets({
+        includeHidden: showHiddenRef.current,
+      });
+      if (!aliveRef.current) return;
+      const { completed, incomplete, offline } = summarizeScanBatch(summaries);
+      if (incomplete > 0) {
+        toast.warning(
+          offline > 0
+            ? t("workspaceInstances.discoverScanPartialWithOffline", {
+                defaultValue:
+                  "Discovered {{profiles}} Hermes profile(s); scanned {{scanned}} target(s), {{incomplete}} incomplete, {{offline}} offline skipped",
+                profiles: discovered.length,
+                scanned: completed,
+                incomplete,
+                offline,
+              })
+            : t("workspaceInstances.discoverScanPartial", {
+                defaultValue:
+                  "Discovered {{profiles}} Hermes profile(s); scanned {{scanned}} target(s), {{incomplete}} incomplete",
+                profiles: discovered.length,
+                scanned: completed,
+                incomplete,
+              })
+        );
+      } else {
+        toast.success(
+          offline > 0
+            ? t("workspaceInstances.discoverScanSummaryWithOffline", {
+                defaultValue:
+                  "Discovered {{profiles}} Hermes profile(s), scanned {{scanned}} target(s) ({{offline}} offline skipped)",
+                profiles: discovered.length,
+                scanned: completed,
+                offline,
+              })
+            : t("workspaceInstances.discoverScanSummary", {
+                defaultValue:
+                  "Discovered {{profiles}} Hermes profile(s) and scanned {{scanned}} target(s)",
+                profiles: discovered.length,
+                scanned: completed,
+              })
+        );
+      }
       await loadTargets();
       notifySyncInboxChanged();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setDiscovering(false);
+      if (aliveRef.current) setDiscovering(false);
     }
   };
 
@@ -100,7 +160,9 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
     setBusyKey(`enable:${target.id}`);
     try {
       const updated = await setDeploymentTargetEnabled(target.id, !target.enabled);
+      if (!aliveRef.current) return;
       setTargets((prev) => prev.map((item) => (item.id === target.id ? updated : item)));
+      void app?.refreshManagedSkills?.();
       toast.success(
         updated.enabled
           ? t("workspaceInstances.enabledToast", {
@@ -113,9 +175,11 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
             })
       );
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setBusyKey(null);
+      if (aliveRef.current) setBusyKey(null);
     }
   };
 
@@ -179,11 +243,16 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
           })
         );
       }
+      if (linked > 0) {
+        void app?.refreshManagedSkills?.();
+      }
       notifySyncInboxChanged();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setBusyKey(null);
+      if (aliveRef.current) setBusyKey(null);
     }
   };
 
@@ -191,11 +260,27 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
     setBusyKey(`scan:${target.id}`);
     try {
       const summary = await scanDeploymentTarget(target.id);
+      if (!aliveRef.current) return;
       if (summary.skipped_offline) {
         toast.warning(
           t("workspaceInstances.scanOfflineToast", {
             defaultValue: "{{name}} is offline and was skipped",
             name: summary.display_name,
+          })
+        );
+      } else if (!summary.complete) {
+        const reason =
+          summary.skip_reason === "stale_scan_epoch"
+            ? t("syncInbox.scanReasonStale", {
+                defaultValue: "superseded by a newer scan",
+              })
+            : summary.skip_reason ||
+              t("syncInbox.scanReasonPartial", { defaultValue: "partial walk" });
+        toast.warning(
+          t("workspaceInstances.scanIncompleteToast", {
+            defaultValue: "Scan incomplete for {{name}} ({{reason}})",
+            name: summary.display_name,
+            reason,
           })
         );
       } else {
@@ -214,9 +299,11 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
       }
       notifySyncInboxChanged();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setBusyKey(null);
+      if (aliveRef.current) setBusyKey(null);
     }
   };
 

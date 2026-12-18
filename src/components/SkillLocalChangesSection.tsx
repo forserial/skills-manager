@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   BookmarkCheck,
@@ -101,10 +101,16 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
   const [revertPaths, setRevertPaths] = useState<string[] | null | undefined>(undefined);
   const [reverting, setReverting] = useState(false);
 
+  const diffRequestSeqRef = useRef(0);
+  const changesRequestSeqRef = useRef(0);
+
   useEffect(() => {
     let cancelled = false;
+    const reqSeq = ++changesRequestSeqRef.current;
+    diffRequestSeqRef.current += 1;
     setDiff(null);
     setDiffOpen(false);
+    setLoadingDiff(false);
     setEditing(null);
     setCheckpointFormOpen(false);
     setCheckpointNoteDraft("");
@@ -113,10 +119,12 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
 
     getSkillChangeNotes(skill.id)
       .then((result) => {
-        if (!cancelled) setChanges(result);
+        if (!cancelled && changesRequestSeqRef.current === reqSeq) {
+          setChanges(result);
+        }
       })
       .catch((error) => {
-        if (cancelled) return;
+        if (cancelled || changesRequestSeqRef.current !== reqSeq) return;
         console.error("Failed to load local changes:", error);
         setChanges(null);
       });
@@ -129,10 +137,16 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
   }, [skill.id, skill.updated_at]);
 
   const reloadChanges = async (fallback?: ChangesReport) => {
+    const reqSeq = ++changesRequestSeqRef.current;
     try {
-      setChanges(await getSkillChangeNotes(skill.id));
+      const next = await getSkillChangeNotes(skill.id);
+      if (changesRequestSeqRef.current === reqSeq) {
+        setChanges(next);
+      }
     } catch {
-      if (fallback) setChanges(fallback);
+      if (fallback && changesRequestSeqRef.current === reqSeq) {
+        setChanges(fallback);
+      }
     }
   };
 
@@ -145,15 +159,18 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
     setSavingCheckpoint(true);
     try {
       const result = await acceptSkillCheckpoint(skill.id, note);
+      const recordedAtMs = Date.now();
+      diffRequestSeqRef.current += 1;
       setSessionCheckpoint({
         revision: result.revision,
         note: result.checkpoint_note ?? null,
-        recordedAt: Date.now(),
+        recordedAt: recordedAtMs,
       });
       setCheckpointFormOpen(false);
       setCheckpointNoteDraft("");
       setDiff(null);
       setDiffOpen(false);
+      setLoadingDiff(false);
       setEditing(null);
 
       await reloadChanges({
@@ -161,6 +178,8 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
         name: skill.name,
         state: "clean",
         baseline_revision: result.revision,
+        baseline_recorded_at: Math.floor(recordedAtMs / 1000),
+        checkpoint_note: result.checkpoint_note ?? null,
         files: [],
         held_notes: [],
       });
@@ -230,18 +249,27 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
 
     const revLabel = shortRevision(changes.baseline_revision ?? sessionCheckpoint?.revision ?? null);
     const fullRev = changes.baseline_revision ?? sessionCheckpoint?.revision ?? undefined;
+    const sessionMatchesRevision =
+      sessionCheckpoint !== null &&
+      (!changes.baseline_revision || sessionCheckpoint.revision === changes.baseline_revision);
+    // Prefer persisted `checkpoint_note` and `baseline_recorded_at` (Unix seconds)
+    // from the live baseline record so remounts and unrelated `skill.updated_at`
+    // bumps never drop the note or substitute an unrelated update timestamp.
     const activeNote =
-      sessionCheckpoint &&
-      (!changes.baseline_revision || sessionCheckpoint.revision === changes.baseline_revision)
-        ? sessionCheckpoint.note
+      changes.checkpoint_note !== undefined
+        ? changes.checkpoint_note
+        : sessionMatchesRevision
+          ? sessionCheckpoint.note
+          : null;
+    const persistedTimestampMs =
+      typeof changes.baseline_recorded_at === "number" && changes.baseline_recorded_at > 0
+        ? changes.baseline_recorded_at * 1000
         : null;
-    const recordedTimestamp =
-      sessionCheckpoint &&
-      (!changes.baseline_revision || sessionCheckpoint.revision === changes.baseline_revision)
+    const recordedTimestamp = persistedTimestampMs
+      ? formatCheckpointTimestamp(persistedTimestampMs)
+      : sessionMatchesRevision
         ? formatCheckpointTimestamp(sessionCheckpoint.recordedAt)
-        : skill.updated_at > 0
-          ? formatCheckpointTimestamp(skill.updated_at)
-          : "";
+        : "";
 
     return (
       <section
@@ -310,14 +338,20 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
     }
     setDiffOpen(true);
     if (diff) return;
+    const reqSeq = ++diffRequestSeqRef.current;
     setLoadingDiff(true);
     try {
-      setDiff(await getSkillLocalDiff(skill.id));
+      const nextDiff = await getSkillLocalDiff(skill.id);
+      if (diffRequestSeqRef.current !== reqSeq) return;
+      setDiff(nextDiff);
     } catch (error) {
+      if (diffRequestSeqRef.current !== reqSeq) return;
       toast.error(getErrorMessage(error, t("common.error")));
       setDiffOpen(false);
     } finally {
-      setLoadingDiff(false);
+      if (diffRequestSeqRef.current === reqSeq) {
+        setLoadingDiff(false);
+      }
     }
   };
 
@@ -347,8 +381,10 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
         result.added_files.length +
         result.deleted_files.length;
 
+      diffRequestSeqRef.current += 1;
       setDiff(null);
       setDiffOpen(false);
+      setLoadingDiff(false);
       setEditing(null);
       setCheckpointFormOpen(false);
 
@@ -358,6 +394,8 @@ export function SkillLocalChangesSection({ skill }: { skill: ManagedSkill }) {
             name: skill.name,
             state: result.local_changes.state,
             baseline_revision: result.local_changes.baseline_revision,
+            baseline_recorded_at: result.local_changes.baseline_recorded_at ?? null,
+            checkpoint_note: result.local_changes.checkpoint_note ?? null,
             files: result.local_changes.files.map((file) => ({
               path: file.path,
               state: file.state,

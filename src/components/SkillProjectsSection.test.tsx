@@ -22,7 +22,9 @@ const appFixture = vi.hoisted(() => ({
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) =>
-      opts && "defaultValue" in opts ? String(opts.defaultValue) : key,
+      opts && "defaultValue" in opts
+        ? String(opts.defaultValue).replace(/\{\{(\w+)\}\}/g, (_, k) => String(opts[k] ?? ""))
+        : key,
   }),
 }));
 vi.mock("sonner", () => ({ toast: toastMocks }));
@@ -332,5 +334,131 @@ describe("SkillProjectsSection unified scope deployments", () => {
     expect(container.querySelector('[data-testid="deployments-scope-instance"]')?.textContent)
       .toContain("Hermes · lumen");
     expect(container.querySelector('[data-testid="deployments-scope-project"]')).toBeNull();
+  });
+
+  it("uses authoritative CommittedProjectDeploymentDto relative_path ('demo-2') instead of fabricating skill.name ('demo') even when refreshManagedSkills is delayed/rejected", async () => {
+    const demo2Skill: ManagedSkill = {
+      ...baseSkill,
+      id: "s-demo-2",
+      name: "demo",
+      central_path: "/lib/demo-2",
+      deployments: [],
+    };
+
+    // Delayed/rejected refreshManagedSkills must never leave a fabricated 'demo' row.
+    apiMocks.refreshManagedSkills.mockRejectedValueOnce(new Error("refresh stalled"));
+    apiMocks.exportSkillToProject.mockResolvedValueOnce([
+      {
+        deployment_id: "dep-committed-demo-2",
+        skill_id: "s-demo-2",
+        agent_key: "claude_code",
+        relative_path: "demo-2",
+        target_path: "/work/lingotorte/.claude/skills/demo-2",
+        mode: "copy",
+      },
+    ]);
+    apiMocks.deleteProjectSkill.mockResolvedValueOnce(undefined);
+
+    await act(async () =>
+      root.render(
+        <SkillProjectsSection
+          skill={demo2Skill}
+          projects={[projectA]}
+        />,
+      ),
+    );
+
+    const addClaudeBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.getAttribute("title") === "Claude Code",
+    )!;
+    await act(async () => addClaudeBtn.click());
+
+    // The newly rendered row carries the real committed mode ('copy') and relative_path ('demo-2').
+    const removeClaudeBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Claude Code"),
+    )!;
+    expect(removeClaudeBtn.textContent).toContain("copy");
+
+    await act(async () => removeClaudeBtn.click());
+    const confirmDelete = [...document.body.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "common.delete",
+    )!;
+    await act(async () => confirmDelete.click());
+
+    // Must remove 'demo-2', NEVER sibling 'demo'!
+    expect(apiMocks.deleteProjectSkill).toHaveBeenCalledWith(
+      "proj-lingo",
+      "demo-2",
+      "claude_code",
+    );
+  });
+
+  it("hides + Add on already-deployed linked workspaces and renders Paused badge when target_enabled is false", async () => {
+    const linkedWorkspace: Project = {
+      ...projectA,
+      id: "proj-linked",
+      name: "My Custom Workspace",
+      path: "/work/custom-ws",
+      workspace_type: "linked",
+      linked_agent_name: "Custom WS",
+      linked_agent_key: "my-custom-workspace",
+    };
+
+    const deployments: SkillDeployment[] = [
+      {
+        id: "dep-linked-1",
+        target_id: "linked:proj-linked",
+        target_kind: "linked_workspace",
+        agent_key: "my-custom-workspace",
+        instance_key: null,
+        display_name: "Custom WS",
+        project_id: "proj-linked",
+        project_name: "My Custom Workspace",
+        relative_path: "smart-home-stack",
+        target_path: "/work/custom-ws/smart-home-stack",
+        mode: "symlink",
+        enabled: true,
+        target_enabled: true,
+        effectively_enabled: true,
+        status: "ok",
+        synced_at: 100,
+      },
+      {
+        id: "dep-paused-prof",
+        target_id: "instance:hermes:profile:paused",
+        target_kind: "agent_instance",
+        agent_key: "hermes",
+        instance_key: "profile:paused",
+        display_name: "Hermes (paused)",
+        project_id: null,
+        project_name: null,
+        relative_path: "smart-home-stack",
+        target_path: "/hermes/profiles/paused/skills/smart-home-stack",
+        mode: "copy",
+        enabled: true,
+        target_enabled: false,
+        effectively_enabled: false,
+        status: "ok",
+        synced_at: 100,
+      },
+    ];
+
+    await act(async () =>
+      root.render(
+        <SkillProjectsSection
+          skill={{ ...baseSkill, deployments }}
+          projects={[linkedWorkspace]}
+        />,
+      ),
+    );
+
+    const linkedCard = container.querySelector('[data-testid="project-deployment-card-proj-linked"]')!;
+    expect(linkedCard.textContent).toContain("Custom WS");
+    expect(linkedCard.textContent).not.toContain("addFromLibrary.add");
+
+    const instanceSection = container.querySelector('[data-testid="deployments-scope-instance"]')!;
+    expect(instanceSection.querySelector('[data-testid="deployment-paused-badge"]')?.textContent).toBe("Paused");
+    // Only the active linked deployment counts toward activeCount (paused profile is excluded).
+    expect(container.querySelector('[data-testid="deployments-active-count"]')?.textContent).toContain("1");
   });
 });

@@ -176,3 +176,61 @@ it("shows a non-alarming pending badge when inbox has items and opens Sync Inbox
 
   unsub();
 });
+
+it("ignores an older pre-disposition inbox badge response arriving after a newer cleared count", async () => {
+  type InboxPayload = {
+    items: [];
+    total_items: number;
+    library_match_count: number;
+    vendor_bundled_count: number;
+    third_party_count: number;
+    ignored_count: number;
+    external_owned_count: number;
+    targets: [];
+  };
+  const resolvers: Array<(payload: InboxPayload) => void> = [];
+  const makePayload = (total: number): InboxPayload => ({
+    items: [],
+    total_items: total,
+    library_match_count: 0,
+    vendor_bundled_count: 0,
+    third_party_count: 0,
+    ignored_count: 0,
+    external_owned_count: 0,
+    targets: [],
+  });
+
+  const baseImpl = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation((cmd: string, args?: { id?: string; name?: string }) => {
+    if (cmd === "list_inbox_items") {
+      return new Promise<InboxPayload>((resolve) => {
+        resolvers.push(resolve);
+      });
+    }
+    return baseImpl(cmd, args);
+  });
+
+  const node = await renderSidebar();
+  // Initial mount starts request #1 (slow pre-disposition response).
+  expect(resolvers.length).toBeGreaterThanOrEqual(1);
+  const firstReq = resolvers[resolvers.length - 1];
+
+  // Trigger a newer notification (request #2) while request #1 is still in flight.
+  await act(async () => {
+    notifySyncInboxChanged();
+  });
+  const secondReq = resolvers[resolvers.length - 1];
+  expect(secondReq).not.toBe(firstReq);
+
+  // Newer response resolves FIRST with 0 pending items.
+  await act(async () => {
+    secondReq(makePayload(0));
+  });
+  expect(node.querySelector('[data-testid="sidebar-inbox-badge"]')).toBeNull();
+
+  // Older stale response resolves SECOND with 5 pending items — must be ignored!
+  await act(async () => {
+    firstReq(makePayload(5));
+  });
+  expect(node.querySelector('[data-testid="sidebar-inbox-badge"]')).toBeNull();
+});

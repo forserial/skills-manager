@@ -321,4 +321,355 @@ describe("SyncInboxSheet", () => {
     });
     expect(document.body.querySelector('[data-inbox-item="entry-bunok"]')).not.toBeNull();
   });
+
+  it("supports target-filtered Hermes profile diff, tracked 3-way merge conflict resolution, and unmanaged library_diverged reconciliation without redundant unfiltered queries", async () => {
+    const DIVERGED_UNMANAGED: InboxItemDto = {
+      ...EDITED_BUNDLED_ITEM,
+      id: "entry-div-unmanaged",
+      relative_path: "custom-div",
+      frontmatter_name: "custom-div",
+      ownership_class: "library_diverged",
+      matched_skill_id: "skill-custom-div",
+      matched_skill_name: "custom-div",
+      can_link: true,
+      default_binding_mode: "copy",
+    };
+
+    const TRACKED_DIVERGED = {
+      deployment_id: "dep-prof-div",
+      skill_id: "skill-prof-div",
+      skill_name: "acumatica-dev",
+      target_id: HERMES_PROFILE_TARGET.id,
+      target_display_name: HERMES_PROFILE_TARGET.display_name,
+      relative_path: "acumatica-dev",
+      target_path: `${HERMES_PROFILE_TARGET.skills_dir}\\acumatica-dev`,
+      mode: "copy",
+      state: "diverged" as const,
+      has_base_tree: true,
+      deployed_tree_oid: "oid-base",
+      clean_auto_mergeable: false,
+      differing_files: ["SKILL.md"],
+      library_changed_files: ["SKILL.md"],
+      target_changed_files: ["SKILL.md"],
+      conflicting_files: ["SKILL.md"],
+    };
+
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_inbox_items") return makeInbox([DIVERGED_UNMANAGED]);
+      if (cmd === "list_deployment_targets") return [HERMES_GLOBAL_TARGET, HERMES_PROFILE_TARGET];
+      if (cmd === "classify_target_deployments") return [TRACKED_DIVERGED];
+      if (cmd === "get_target_entry_or_deployment_diff") {
+        return {
+          target_id: HERMES_PROFILE_TARGET.id,
+          target_display_name: HERMES_PROFILE_TARGET.display_name,
+          skill_id: "skill-prof-div",
+          skill_name: "acumatica-dev",
+          relative_path: "acumatica-dev",
+          target_path: TRACKED_DIVERGED.target_path,
+          deployment_id: "dep-prof-div",
+          inbox_entry_id: null,
+          state: "diverged",
+          files: [
+            {
+              path: "SKILL.md",
+              status: "modified",
+              content_kind: "text",
+              library_present: true,
+              target_present: true,
+              library_text: "# Library\nline A\n",
+              target_text: "# Profile\nline B\n",
+              unified_diff: "@@ -1,2 +1,2 @@\n-# Library\n+# Profile\n",
+              executable_library: false,
+              executable_target: false,
+            },
+          ],
+        };
+      }
+      if (cmd === "merge_with_target") {
+        if (!args?.resolutions) {
+          return {
+            status: "conflicts",
+            deployment_id: "dep-prof-div",
+            skill_id: "skill-prof-div",
+            skill_name: "acumatica-dev",
+            target_id: HERMES_PROFILE_TARGET.id,
+            dry_run: false,
+            merge_witness: "w-prof-1",
+            witness_stale: false,
+            auto_merged_files: [],
+            conflicts: [
+              {
+                path: "SKILL.md",
+                kind: "text",
+                description: "changed in library and target",
+                base_content: "# Base",
+                library_content: "# Library",
+                target_content: "# Profile",
+                base_present: true,
+                library_present: true,
+                target_present: true,
+                is_binary: false,
+              },
+            ],
+          };
+        }
+        return {
+          status: "merged",
+          deployment_id: "dep-prof-div",
+          skill_id: "skill-prof-div",
+          skill_name: "acumatica-dev",
+          target_id: HERMES_PROFILE_TARGET.id,
+          dry_run: false,
+          merge_witness: "w-prof-2",
+          state_before: "diverged",
+          deployed_tree_oid: "oid-merged",
+          auto_merged_files: [],
+          resolved_files: ["SKILL.md"],
+          kept_library_files: [],
+          took_target_files: ["SKILL.md"],
+          checkpoint_updated: true,
+        };
+      }
+      if (cmd === "bind_diverged_inbox_entry_as_copy") {
+        return {
+          ...TRACKED_DIVERGED,
+          deployment_id: "dep-bound-custom",
+          skill_id: "skill-custom-div",
+          skill_name: "custom-div",
+          state: "diverged_no_base",
+        };
+      }
+      if (cmd === "pull_from_target") return { ok: true, changed: true };
+      return {};
+    });
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet
+          open={true}
+          initialTargetId={HERMES_PROFILE_TARGET.id}
+          onClose={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // Zero redundant unfiltered initial list_inbox_items call (AGY-W3-7).
+    const listCalls = invoke.mock.calls.filter(([cmd]) => cmd === "list_inbox_items");
+    expect(listCalls).toHaveLength(1);
+    expect(listCalls[0][1]).toEqual({
+      targetId: HERMES_PROFILE_TARGET.id,
+      includeBundled: false,
+      includeIgnored: false,
+    });
+
+    // 1. View Diff on tracked diverged profile deployment.
+    const trackedCard = document.body.querySelector<HTMLElement>(
+      '[data-tracked-deployment="dep-prof-div"]'
+    )!;
+    expect(trackedCard).not.toBeNull();
+    await act(async () => {
+      findButton(trackedCard, "View Diff").click();
+    });
+    expect(invoke).toHaveBeenCalledWith("get_target_entry_or_deployment_diff", {
+      deploymentId: "dep-prof-div",
+      inboxEntryId: null,
+    });
+    const diffModal = document.body.querySelector<HTMLElement>('[data-testid="target-diff-modal"]')!;
+    expect(diffModal).not.toBeNull();
+    expect(diffModal.textContent).toContain("SKILL.md");
+    await act(async () => {
+      findButton(diffModal, "common.close").click();
+    });
+    expect(document.body.querySelector('[data-testid="target-diff-modal"]')).toBeNull();
+
+    // 2. 3-Way Merge on tracked profile deployment -> conflict dialog -> Apply with witness.
+    await act(async () => {
+      findButton(trackedCard, "3-Way Merge").click();
+    });
+    const mergeDialog = document.body.querySelector<HTMLElement>(
+      '[data-testid="merge-conflict-dialog"]'
+    )!;
+    expect(mergeDialog).not.toBeNull();
+    await act(async () => {
+      findButton(mergeDialog, "Keep Target").click();
+    });
+    await act(async () => {
+      findButton(mergeDialog, "Apply Merge").click();
+    });
+    expect(invoke).toHaveBeenCalledWith("merge_with_target", {
+      deploymentId: "dep-prof-div",
+      resolutions: [{ path: "SKILL.md", strategy: "keep_target" }],
+      expectedWitness: "w-prof-1",
+      dryRun: false,
+    });
+    expect(refreshManagedSkills).toHaveBeenCalled();
+
+    // 3. Unmanaged library_diverged -> Pull into Library Skill -> confirm -> bind + force pull.
+    const unmanagedCard = document.body.querySelector<HTMLElement>(
+      '[data-inbox-item="entry-div-unmanaged"]'
+    )!;
+    await act(async () => {
+      findButton(unmanagedCard, "Pull into Library Skill").click();
+    });
+    const confirmPull = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Pull Target -> Library"
+    )!;
+    await act(async () => {
+      confirmPull.click();
+    });
+    expect(invoke).toHaveBeenCalledWith("bind_diverged_inbox_entry_as_copy", {
+      entryId: "entry-div-unmanaged",
+    });
+    expect(invoke).toHaveBeenCalledWith("pull_from_target", {
+      deploymentId: "dep-bound-custom",
+      force: true,
+      dryRun: false,
+    });
+  });
+
+  it("prevents a slow global scan from restoring global rows after switching filter to a profile, and reports incomplete scans truthfully", async () => {
+    let resolveGlobalScan!: (value: unknown[]) => void;
+
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_deployment_targets") {
+        return Promise.resolve([HERMES_GLOBAL_TARGET, HERMES_PROFILE_TARGET]);
+      }
+      if (cmd === "classify_target_deployments") return Promise.resolve([]);
+      if (cmd === "list_inbox_items") {
+        if (args?.targetId === HERMES_PROFILE_TARGET.id) {
+          return Promise.resolve(makeInbox([EDITED_BUNDLED_ITEM]));
+        }
+        return Promise.resolve(makeInbox([NEW_SKILL_ITEM]));
+      }
+      if (cmd === "scan_all_deployment_targets") {
+        return new Promise((resolve) => {
+          resolveGlobalScan = resolve;
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet open={true} onClose={vi.fn()} />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    expect(document.body.querySelector('[data-inbox-item="entry-new"]')).not.toBeNull();
+
+    // Start global scan (held pending).
+    await act(async () => {
+      findButton(document.body, "Scan All Targets").click();
+    });
+
+    // Switch target dropdown to the Hermes profile while scan is still pending.
+    const select = document.body.querySelector<HTMLSelectElement>("#sync-inbox-target-filter")!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(select, HERMES_PROFILE_TARGET.id);
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {});
+
+    expect(select.value).toBe(HERMES_PROFILE_TARGET.id);
+    expect(document.body.querySelector('[data-inbox-item="entry-bunmod"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-inbox-item="entry-new"]')).toBeNull();
+
+    // Global scan completes with 1 incomplete (stale_scan_epoch) + 1 offline target!
+    await act(async () => {
+      resolveGlobalScan([
+        {
+          target_id: HERMES_GLOBAL_TARGET.id,
+          display_name: HERMES_GLOBAL_TARGET.display_name,
+          kind: "global_agent",
+          agent_key: "hermes",
+          complete: false,
+          skipped_offline: false,
+          skip_reason: "stale_scan_epoch",
+          tracked_deployments: 0,
+          reconciled_symlinks: 0,
+          agent_authored_count: 0,
+          vendor_bundled_count: 0,
+          vendor_bundled_edited_count: 0,
+          library_match_count: 0,
+          library_diverged_count: 0,
+          third_party_count: 0,
+          pruned_entries: 0,
+        },
+        {
+          target_id: "instance:hermes:wsl:stopped",
+          display_name: "Hermes (WSL stopped)",
+          kind: "agent_instance",
+          agent_key: "hermes",
+          complete: false,
+          skipped_offline: true,
+          skip_reason: "wsl_stopped",
+          tracked_deployments: 0,
+          reconciled_symlinks: 0,
+          agent_authored_count: 0,
+          vendor_bundled_count: 0,
+          vendor_bundled_edited_count: 0,
+          library_match_count: 0,
+          library_diverged_count: 0,
+          third_party_count: 0,
+          pruned_entries: 0,
+        },
+      ]);
+    });
+    await act(async () => {});
+
+    // Incomplete scan warned truthfully (never success toast) and profile filter stays active!
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining("1 incomplete"));
+    expect(document.body.querySelector('[data-inbox-item="entry-bunmod"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-inbox-item="entry-new"]')).toBeNull();
+  });
+
+  it("offers opt-in Adopt & Link alongside Adopt (Keep Copy) on copy-default local Hermes profiles when can_link is true, and hides it when can_link is false", async () => {
+    const COPY_DEFAULT_LINKABLE: InboxItemDto = {
+      ...NEW_SKILL_ITEM,
+      id: "entry-copy-linkable",
+      target_id: HERMES_PROFILE_TARGET.id,
+      target_kind: "agent_instance",
+      target_display_name: HERMES_PROFILE_TARGET.display_name,
+      instance_key: "profile:acumatica-dev",
+      can_link: true,
+      default_binding_mode: "copy",
+    };
+    const HUB_LOCKED_ITEM: InboxItemDto = {
+      ...COPY_DEFAULT_LINKABLE,
+      id: "entry-hub-locked",
+      relative_path: "hub-skill",
+      frontmatter_name: "hub-skill",
+      can_link: false,
+      cannot_link_reason: "Hub-installed skill",
+    };
+
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_inbox_items") return makeInbox([COPY_DEFAULT_LINKABLE, HUB_LOCKED_ITEM]);
+      if (cmd === "list_deployment_targets") return [HERMES_PROFILE_TARGET];
+      if (cmd === "classify_target_deployments") return [];
+      return {};
+    });
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet open={true} onClose={vi.fn()} />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    const linkableCard = document.body.querySelector<HTMLElement>(
+      '[data-inbox-item="entry-copy-linkable"]'
+    )!;
+    expect(linkableCard.textContent).toContain("Adopt (Keep Copy)");
+    expect(linkableCard.textContent).toContain("Adopt & Link");
+
+    const hubCard = document.body.querySelector<HTMLElement>(
+      '[data-inbox-item="entry-hub-locked"]'
+    )!;
+    expect(hubCard.textContent).toContain("Adopt (Keep Copy)");
+    expect(hubCard.textContent).not.toContain("Adopt & Link");
+  });
 });

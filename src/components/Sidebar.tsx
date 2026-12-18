@@ -79,13 +79,17 @@ export function Sidebar() {
   const [globalWorkspaceOpen, setGlobalWorkspaceOpen] = useState(true);
   const [lobsterWorkspaceOpen, setLobsterWorkspaceOpen] = useState(true);
   const [pendingInboxCount, setPendingInboxCount] = useState(0);
+  const badgeReqSeqRef = useRef(0);
 
   useEffect(() => {
     let active = true;
     const loadPendingCount = async () => {
+      const seq = ++badgeReqSeqRef.current;
       try {
         const res = await listInboxItems();
-        if (active) setPendingInboxCount(res?.total_items ?? 0);
+        if (active && badgeReqSeqRef.current === seq) {
+          setPendingInboxCount(res?.total_items ?? 0);
+        }
       } catch {
         // Non-blocking: sidebar badge stays hidden if inbox cannot be read yet.
       }

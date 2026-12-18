@@ -186,6 +186,7 @@ export function MySkills() {
     refreshPresets,
     refreshManagedSkills,
     refreshTools,
+    refreshProjects,
     detailSkillId,
     openSkillDetailById,
     closeSkillDetail,
@@ -2297,7 +2298,7 @@ export function MySkills() {
         onToggleTool={handleToggleSkillTool}
         isActivePreset={Boolean(viewedPreset && viewedPreset.id === activePreset?.id)}
         projects={projects}
-        onProjectsChanged={refreshManagedSkills}
+        onProjectsChanged={refreshProjects}
       />
 
       <HeldUpdateDialog

@@ -284,4 +284,96 @@ describe("skillDeployments helpers", () => {
     // Shared `.agents/skills` group is installed & enabled because Antigravity is installed & enabled.
     expect(targets[1]).toMatchObject({ key: "cline", installed: true, enabled: true });
   });
+
+  it("treats enabled deployments under paused parent targets as Dormant (effectively_enabled=false)", () => {
+    const pausedProfileSkill = makeSkill({
+      id: "paused-profile-skill",
+      deployments: [
+        makeDeployment({
+          id: "dep-paused",
+          target_id: "instance:hermes:profile:cadence",
+          target_kind: "agent_instance",
+          agent_key: "hermes",
+          instance_key: "profile:cadence",
+          display_name: "Hermes (cadence)",
+          enabled: true,
+          target_enabled: false,
+          effectively_enabled: false,
+          status: "ok",
+        }),
+      ],
+    });
+    const disabledActiveParentSkill = makeSkill({
+      id: "disabled-active-parent",
+      deployments: [
+        makeDeployment({
+          id: "dep-disabled",
+          target_id: "instance:hermes:profile:lumen",
+          target_kind: "agent_instance",
+          agent_key: "hermes",
+          enabled: false,
+          target_enabled: true,
+          effectively_enabled: false,
+          status: "ok",
+        }),
+      ],
+    });
+    const activeProfileSkill = makeSkill({
+      id: "active-profile-skill",
+      deployments: [
+        makeDeployment({
+          id: "dep-active",
+          target_id: "instance:hermes:profile:lumen",
+          target_kind: "agent_instance",
+          agent_key: "hermes",
+          enabled: true,
+          target_enabled: true,
+          effectively_enabled: true,
+          status: "ok",
+        }),
+      ],
+    });
+
+    expect(isDeploymentActive(pausedProfileSkill.deployments![0])).toBe(false);
+    expect(isSkillDeployed(pausedProfileSkill)).toBe(false);
+    expect(isSkillDormant(pausedProfileSkill)).toBe(true);
+    expect(matchesDeploymentFilter(pausedProfileSkill, "deployed")).toBe(false);
+    expect(matchesDeploymentFilter(pausedProfileSkill, "instance")).toBe(false);
+    expect(matchesDeploymentFilter(pausedProfileSkill, "dormant")).toBe(true);
+
+    expect(
+      countSkillsByDeployment([
+        pausedProfileSkill,
+        disabledActiveParentSkill,
+        activeProfileSkill,
+      ])
+    ).toEqual({
+      deployed: 1,
+      dormant: 2,
+      global: 0,
+      instance: 1,
+      project: 0,
+    });
+  });
+
+  it("uses linked_agent_key from backend for linked workspaces instead of synthesizing linked_<id>", () => {
+    const linked: Project = {
+      id: "ws-42",
+      name: "My Custom Workspace",
+      path: "/work/custom-ws",
+      workspace_type: "linked",
+      linked_agent_name: "Custom WS",
+      linked_agent_key: "my-custom-workspace",
+      supports_skill_toggle: false,
+      sort_order: 0,
+      skill_count: 1,
+      sync_health: { in_sync: 1, project_newer: 0, center_newer: 0, diverged: 0, project_only: 0 },
+      created_at: 0,
+      updated_at: 0,
+    };
+
+    const targets = deriveProjectAgentTargets(linked, []);
+    expect(targets).toHaveLength(1);
+    expect(targets[0].key).toBe("my-custom-workspace");
+  });
 });

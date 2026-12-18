@@ -119,6 +119,9 @@ export interface InboxItemDto {
   first_seen_at: number;
   last_seen_at: number;
   provenance?: ProvenanceHintDto | null;
+  can_link?: boolean;
+  cannot_link_reason?: string | null;
+  default_binding_mode?: "copy" | "symlink" | (string & {});
 }
 
 export interface InboxTargetSummaryDto {
@@ -182,6 +185,8 @@ export interface DeploymentSyncStatus {
   library_changed_files: string[];
   target_changed_files: string[];
   conflicting_files: string[];
+  can_convert_to_symlink?: boolean;
+  cannot_convert_reason?: string | null;
 }
 
 export interface TargetSyncOutcome {
@@ -216,6 +221,9 @@ export interface TargetMergeConflictDto {
   base_content: string | null;
   library_content: string | null;
   target_content: string | null;
+  base_present?: boolean;
+  library_present?: boolean;
+  target_present?: boolean;
   is_binary: boolean;
 }
 
@@ -227,6 +235,8 @@ export type TargetMergeOutcome =
       skill_name: string;
       target_id: string;
       dry_run: boolean;
+      merge_witness?: string;
+      witness_stale?: boolean;
       auto_merged_files: string[];
       conflicts: TargetMergeConflictDto[];
     }
@@ -237,6 +247,7 @@ export type TargetMergeOutcome =
       skill_name: string;
       target_id: string;
       dry_run: boolean;
+      merge_witness?: string;
       state_before: TargetSyncState;
       deployed_tree_oid: string | null;
       auto_merged_files: string[];
@@ -249,6 +260,32 @@ export type TargetMergeOutcome =
       skipped_siblings?: string[];
       checkpoint_updated: boolean;
     };
+
+export interface TargetSkillDiffFileDto {
+  path: string;
+  status: "added" | "removed" | "modified";
+  content_kind: "text" | "binary" | "too_large" | "permission_only";
+  library_present: boolean;
+  target_present: boolean;
+  library_text: string | null;
+  target_text: string | null;
+  unified_diff: string | null;
+  executable_library: boolean;
+  executable_target: boolean;
+}
+
+export interface TargetSkillDiffDto {
+  target_id: string;
+  target_display_name: string;
+  skill_id: string;
+  skill_name: string;
+  relative_path: string;
+  target_path: string;
+  deployment_id?: string | null;
+  inbox_entry_id?: string | null;
+  state?: TargetSyncState | null;
+  files: TargetSkillDiffFileDto[];
+}
 
 export interface ConvertToSymlinkResult {
   ok: boolean;
@@ -318,6 +355,8 @@ export interface NameCollisionDto {
 export interface ProjectSkillWithSync extends ProjectSkill {
   deployment_id?: string | null;
   exact_sync_state?: TargetSyncState | null;
+  can_convert_to_symlink?: boolean;
+  cannot_convert_reason?: string | null;
 }
 
 export interface ProjectWithDiagnostics extends Project {
@@ -337,14 +376,23 @@ export interface ProjectDetailDto {
 
 export function isWslUncPath(pathValue: string | null | undefined): boolean {
   if (!pathValue) return false;
-  return /^\\\\wsl(?:\.localhost|\$)\\/i.test(pathValue.trim());
+  const trimmed = pathValue.trim();
+  return /^(?:(?:\\\\|\/\/)(?:\?[\\/]UNC[\\/])?)wsl(?:\.localhost|\$)(?:[\\/]|$)/i.test(
+    trimmed
+  );
 }
 
-/** True when an inbox entry can safely be adopted in symlink mode. */
+/** True when an inbox entry can safely be adopted in symlink mode.
+ *  Prefers the backend's authoritative `can_link` decision (which checks live
+ *  `.bundled_manifest`, `.hub/lock.json`, WSL UNC paths, and shared Antigravity
+ *  directories) and falls back to client-side heuristics for legacy fixtures. */
 export function canLinkInboxEntry(
   item: InboxItemDto,
   target?: DeploymentTargetRecord | null
 ): boolean {
+  if (typeof item.can_link === "boolean") {
+    return item.can_link;
+  }
   if (
     item.ownership_class === "vendor_bundled" ||
     item.ownership_class === "vendor_bundled_edited" ||
@@ -355,13 +403,41 @@ export function canLinkInboxEntry(
   if (isWslUncPath(item.found_path) || isWslUncPath(target?.skills_dir)) {
     return false;
   }
-  if (item.target_kind === "project_dir" && item.agent_key === "antigravity") {
-    return false;
-  }
-  if (target?.sync_mode_override === "copy") {
+  if (
+    item.target_kind === "project_dir" &&
+    (item.agent_key === "antigravity" || item.instance_key === ".agents/skills")
+  ) {
     return false;
   }
   return true;
+}
+
+export interface ScanBatchBreakdown {
+  completed: number;
+  incomplete: number;
+  offline: number;
+}
+
+/** Partition scan summaries truthfully so partial or superseded (`stale_scan_epoch`)
+ *  runs are never counted as complete scans. */
+export function summarizeScanBatch(
+  summaries: readonly TargetScanSummaryDto[]
+): ScanBatchBreakdown {
+  let completed = 0;
+  let incomplete = 0;
+  let offline = 0;
+
+  for (const summary of summaries) {
+    if (summary.skipped_offline) {
+      offline += 1;
+    } else if (summary.complete) {
+      completed += 1;
+    } else {
+      incomplete += 1;
+    }
+  }
+
+  return { completed, incomplete, offline };
 }
 
 // ── 7 Two-Way Target Sync Commands ──
@@ -394,12 +470,31 @@ export const pushToTarget = (
 
 export const mergeWithTarget = (
   deploymentId: string,
-  options?: { resolutions?: TargetFileResolution[] | null; dryRun?: boolean }
+  options?: {
+    resolutions?: TargetFileResolution[] | null;
+    expectedWitness?: string | null;
+    dryRun?: boolean;
+  }
 ) =>
   invoke<TargetMergeOutcome>("merge_with_target", {
     deploymentId,
     resolutions: options?.resolutions ?? null,
+    expectedWitness: options?.expectedWitness ?? null,
     dryRun: options?.dryRun ?? false,
+  });
+
+export const getTargetEntryOrDeploymentDiff = (options: {
+  deploymentId?: string | null;
+  inboxEntryId?: string | null;
+}) =>
+  invoke<TargetSkillDiffDto>("get_target_entry_or_deployment_diff", {
+    deploymentId: options.deploymentId ?? null,
+    inboxEntryId: options.inboxEntryId ?? null,
+  });
+
+export const bindDivergedInboxEntryAsCopy = (entryId: string) =>
+  invoke<DeploymentSyncStatus>("bind_diverged_inbox_entry_as_copy", {
+    entryId,
   });
 
 export const convertCopyToSymlink = (
@@ -512,3 +607,16 @@ export const setDeploymentTargetEnabled = (targetId: string, enabled: boolean) =
 
 export const getProjectDetail = (projectId: string) =>
   invoke<ProjectDetailDto>("get_project_detail", { projectId });
+
+export const removeRedundantProjectSkill = (
+  projectId: string,
+  skillRelativePath: string,
+  agent: string,
+  allowDiscardEdits = false
+) =>
+  invoke<void>("remove_redundant_project_skill", {
+    projectId,
+    skillRelativePath,
+    agent,
+    allowDiscardEdits,
+  });
