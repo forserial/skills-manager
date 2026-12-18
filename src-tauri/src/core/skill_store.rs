@@ -677,23 +677,51 @@ impl SkillStore {
     // ── Targets ──
 
     pub fn insert_target(&self, target: &SkillTargetRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                target.id,
-                target.skill_id,
-                target.tool,
-                target.target_path,
-                target.mode,
-                target.status,
-                target.synced_at,
-                target.last_error,
-                target.source_hash,
-            ],
-        )?;
-        Ok(())
+        self.in_write_transaction(|conn| {
+            let previous_path: Option<String> = conn
+                .query_row(
+                    "SELECT target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                    params![target.skill_id, target.tool],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            conn.execute(
+                "INSERT OR REPLACE INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    target.id,
+                    target.skill_id,
+                    target.tool,
+                    target.target_path,
+                    target.mode,
+                    target.status,
+                    target.synced_at,
+                    target.last_error,
+                    target.source_hash,
+                ],
+            )?;
+
+            let specs = super::target_registry::load_global_tool_specs(conn).map_err(|err| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    err.to_string(),
+                )))
+            })?;
+            let now = chrono::Utc::now().timestamp_millis();
+            super::target_registry::sync_global_target_deployment(
+                conn,
+                target,
+                previous_path.as_deref(),
+                &specs,
+                now,
+            )
+            .map_err(|err| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    err.to_string(),
+                )))
+            })?;
+            Ok(())
+        })
     }
 
     pub fn get_targets_for_skill(&self, skill_id: &str) -> Result<Vec<SkillTargetRecord>> {
@@ -739,12 +767,34 @@ impl SkillStore {
     }
 
     pub fn delete_target(&self, skill_id: &str, tool: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
-            params![skill_id, tool],
-        )?;
-        Ok(())
+        self.in_write_transaction(|conn| {
+            let previous_path: Option<String> = conn
+                .query_row(
+                    "SELECT target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                    params![skill_id, tool],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            conn.execute(
+                "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                params![skill_id, tool],
+            )?;
+
+            if let Some(target_path) = previous_path {
+                super::target_registry::delete_global_target_deployment(
+                    conn,
+                    skill_id,
+                    &target_path,
+                )
+                .map_err(|err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })?;
+            }
+            Ok(())
+        })
     }
 
     // ── Discovered Skills ──
@@ -1061,6 +1111,10 @@ impl SkillStore {
 
         conn.execute(
             "UPDATE discovered_skills SET tool = ?2 WHERE tool = ?1",
+            params![old_key, new_key],
+        )?;
+        conn.execute(
+            "UPDATE deployment_targets SET agent_key = ?2 WHERE kind = 'global_agent' AND agent_key = ?1",
             params![old_key, new_key],
         )?;
         Ok(())
