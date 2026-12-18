@@ -473,7 +473,7 @@ mod tests {
         ensure_fork_schema(&conn).unwrap();
         assert_eq!(column_names(&conn), columns);
         assert_eq!(user_version(&conn), version);
-        assert_eq!(version, 9);
+        assert_eq!(version, crate::core::migrations::LATEST_VERSION);
     }
 
     #[test]
@@ -530,8 +530,9 @@ mod tests {
         let conn = Connection::open(&db).unwrap();
         let version = user_version(&conn);
         assert_eq!(
-            version, 9,
-            "the fork must not bump upstream's schema version"
+            version,
+            crate::core::migrations::LATEST_VERSION,
+            "the fork must not bump user_version beyond migrations::LATEST_VERSION"
         );
         ensure_fork_schema(&conn).unwrap();
         ensure_fork_schema(&conn).unwrap();
