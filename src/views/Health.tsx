@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Loader2, RefreshCw, Stethoscope } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardList,
+  ExternalLink,
+  Inbox,
+  Loader2,
+  RefreshCw,
+  Stethoscope,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
@@ -10,8 +19,10 @@ import {
   getHealthReport,
   type HealthReport,
   type LegacyAdoptionHealth,
+  type LocalEditsHealthSummary,
   type SkillState,
 } from "../lib/healthApi";
+import { onSyncInboxChanged, openSyncInbox } from "../components/sync-inbox/inboxEvents";
 import { OwnerGroupCard } from "../components/health/OwnerGroupCard";
 import { BackupCard, RemotesCard, RoundsCard } from "../components/health/HealthCards";
 import { BUTTON_CLASS, formatTime } from "../components/health/format";
@@ -21,7 +32,7 @@ import { BUTTON_CLASS, formatTime } from "../components/health/format";
 export function Health() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { refreshManagedSkills } = useApp();
+  const { refreshManagedSkills, openSkillDetailById } = useApp();
   const [report, setReport] = useState<HealthReport | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
@@ -59,6 +70,12 @@ export function Health() {
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
+    return onSyncInboxChanged(() => {
+      void load();
+    });
   }, [load]);
 
   const check = async () => {
@@ -118,6 +135,11 @@ export function Health() {
           locked={checking || acting}
           onActing={setActing}
           onOpenBackup={() => navigate("/backup")}
+          onOpenSkill={(skillId) => {
+            openSkillDetailById?.(skillId);
+            navigate("/my-skills");
+          }}
+          onOpenInbox={() => openSyncInbox()}
         />
       )}
     </div>
@@ -131,9 +153,19 @@ interface PageProps {
   locked: boolean;
   onActing: (acting: boolean) => void;
   onOpenBackup: () => void;
+  onOpenSkill: (skillId: string) => void;
+  onOpenInbox: () => void;
 }
 
-function HealthPage({ report, onChanged, locked, onActing, onOpenBackup }: PageProps) {
+function HealthPage({
+  report,
+  onChanged,
+  locked,
+  onActing,
+  onOpenBackup,
+  onOpenSkill,
+  onOpenInbox,
+}: PageProps) {
   const { t } = useTranslation();
   const { updates } = report;
   const counted = (Object.entries(updates.counts) as [SkillState, number][]).filter(([, count]) => count > 0);
@@ -147,6 +179,13 @@ function HealthPage({ report, onChanged, locked, onActing, onOpenBackup }: PageP
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">
         <div className="space-y-4">
           {report.legacy_adoption && <LegacyAdoptionNotice legacy={report.legacy_adoption} />}
+          {report.local_edits && (
+            <ReviewQueueCard
+              summary={report.local_edits}
+              onOpenSkill={onOpenSkill}
+              onOpenInbox={onOpenInbox}
+            />
+          )}
           <section className="app-panel border border-border p-4">
             <h2 className="text-[14px] font-semibold text-secondary">
               {t("health.updates.title")} · {t("health.updates.skillCount", { count: updates.total })}
@@ -261,6 +300,147 @@ function LegacyAdoptionNotice({ legacy }: { legacy: LegacyAdoptionHealth }) {
         <p className="mt-2 text-secondary break-words">
           {t("health.legacy.skillsLeft", { count: legacy.skills_left.length })}{" "}
           <span className="font-medium">{legacy.skills_left.join(", ")}</span>
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** Non-alarming informational review queue for uncheckpointed local edits,
+ *  unannotated git edits (F22), and pending Sync Inbox entries (F17/F23). */
+function ReviewQueueCard({
+  summary,
+  onOpenSkill,
+  onOpenInbox,
+}: {
+  summary: LocalEditsHealthSummary;
+  onOpenSkill: (skillId: string) => void;
+  onOpenInbox: () => void;
+}) {
+  const { t } = useTranslation();
+  const uncheckpointed = summary.uncheckpointed_local_skills ?? [];
+  const unannotated = summary.unannotated_git_skills ?? [];
+  const inboxPending = summary.inbox_pending_count ?? 0;
+
+  if (uncheckpointed.length === 0 && unannotated.length === 0 && inboxPending === 0) {
+    return null;
+  }
+
+  return (
+    <section
+      data-testid="health-review-queue-card"
+      className="app-panel space-y-3 border border-amber-500/30 bg-surface p-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="flex items-start gap-2.5">
+          <ClipboardList className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[14px] font-semibold text-primary">
+                {t("health.reviewQueue.title", { defaultValue: "Review Queue" })}
+              </h2>
+              <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                {t("health.reviewQueue.informational", { defaultValue: "Informational" })}
+              </span>
+            </div>
+            <p className="mt-0.5 text-[12px] text-muted">
+              {t("health.reviewQueue.subtitle", {
+                defaultValue:
+                  "Auto-backup continues preserving your edits. Review local skill edits and incoming target skills when ready.",
+              })}
+            </p>
+          </div>
+        </div>
+
+        {inboxPending > 0 && (
+          <button
+            type="button"
+            onClick={onOpenInbox}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-bg-secondary px-3 py-1.5 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover"
+          >
+            <Inbox className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+            {t("health.reviewQueue.reviewInbox", {
+              defaultValue: "Review Inbox ({{count}})",
+              count: inboxPending,
+            })}
+          </button>
+        )}
+      </div>
+
+      {uncheckpointed.length > 0 && (
+        <div className="space-y-1.5">
+          <p className="text-[12px] font-medium text-secondary">
+            {t("health.reviewQueue.uncheckpointedLocal", {
+              defaultValue: "Uncheckpointed local edits ({{count}})",
+              count: uncheckpointed.length,
+            })}
+          </p>
+          <ul className="space-y-1">
+            {uncheckpointed.map((item) => (
+              <li
+                key={item.id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-secondary px-3 py-1.5 text-[12px]"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenSkill(item.id)}
+                  className="inline-flex min-w-0 items-center gap-1.5 text-left font-medium text-primary hover:text-accent"
+                >
+                  <span className="truncate">{item.name}</span>
+                  <ExternalLink className="h-3 w-3 shrink-0 text-faint" />
+                </button>
+                <span className="shrink-0 text-muted">
+                  {t("health.reviewQueue.changedFiles", {
+                    defaultValue: "{{count}} changed file(s)",
+                    count: item.changed_file_count,
+                  })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {unannotated.length > 0 && (
+        <div className="space-y-1.5">
+          <p className="text-[12px] font-medium text-secondary">
+            {t("health.reviewQueue.unannotatedGit", {
+              defaultValue: "Unannotated git skill edits ({{count}})",
+              count: unannotated.length,
+            })}
+          </p>
+          <ul className="space-y-1">
+            {unannotated.map((item) => (
+              <li
+                key={item.id}
+                className="flex items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-secondary px-3 py-1.5 text-[12px]"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenSkill(item.id)}
+                  className="inline-flex min-w-0 items-center gap-1.5 text-left font-medium text-primary hover:text-accent"
+                >
+                  <span className="truncate">{item.name}</span>
+                  <ExternalLink className="h-3 w-3 shrink-0 text-faint" />
+                </button>
+                <span className="shrink-0 text-muted">
+                  {t("health.reviewQueue.unannotatedFiles", {
+                    defaultValue: "{{count}} unannotated file(s)",
+                    count: item.unannotated_file_count,
+                  })}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {inboxPending > 0 && uncheckpointed.length === 0 && unannotated.length === 0 && (
+        <p className="text-[12px] text-secondary">
+          {t("health.reviewQueue.inboxOnlyHint", {
+            defaultValue: "{{count}} item(s) waiting in the Sync Inbox across your targets.",
+            count: inboxPending,
+          })}
         </p>
       )}
     </section>

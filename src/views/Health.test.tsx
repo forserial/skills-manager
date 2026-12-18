@@ -6,17 +6,21 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, mount } from "../test-utils/mount";
 import type { HealthReport, OwnerGroup } from "../lib/healthApi";
+import { onOpenSyncInbox } from "../components/sync-inbox/inboxEvents";
 import { Health } from "./Health";
 
-const { invoke, toast, refreshManagedSkills } = vi.hoisted(() => ({
+const { invoke, toast, refreshManagedSkills, openSkillDetailById } = vi.hoisted(() => ({
   invoke: vi.fn(),
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
   refreshManagedSkills: vi.fn(async () => {}),
+  openSkillDetailById: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("sonner", () => ({ toast }));
-vi.mock("../context/AppContext", () => ({ useApp: () => ({ refreshManagedSkills }) }));
+vi.mock("../context/AppContext", () => ({
+  useApp: () => ({ refreshManagedSkills, openSkillDetailById }),
+}));
 vi.mock("react-i18next", () => {
   // `key` alone, or `key(value, …)` with the values it interpolates.
   const t = (key: string, options?: Record<string, unknown>) =>
@@ -185,6 +189,7 @@ async function render(report: HealthReport, more: Record<string, unknown> = {}) 
       <Routes>
         <Route path="/health" element={<Health />} />
         <Route path="/backup" element={<h1>Backup page</h1>} />
+        <Route path="/my-skills" element={<h1>My Skills page</h1>} />
       </Routes>
     </MemoryRouter>
   );
@@ -938,4 +943,66 @@ it("never says no skill needs the owner while a check could not be recorded", as
   });
   expect(node.textContent).toContain("health.updates.unrecorded(1)");
   expect(node.textContent).not.toContain("health.updates.nothing");
+});
+
+it("renders an informational Review Queue card separately from error cards for local edits and inbox items", async () => {
+  const onInboxOpen = vi.fn();
+  const unsub = onOpenSyncInbox(onInboxOpen);
+
+  await render({
+    ...healthy,
+    needs_owner: false,
+    local_edits: {
+      uncheckpointed_local_skills: [
+        {
+          id: "local-1",
+          name: "smart-home-stack",
+          source_type: "local",
+          changed_file_count: 2,
+          unannotated_file_count: 2,
+          changed_files: ["SKILL.md", "notes.md"],
+        },
+      ],
+      unannotated_git_skills: [
+        {
+          id: "git-1",
+          name: "karakeep-review-queue",
+          source_type: "git",
+          changed_file_count: 8,
+          unannotated_file_count: 5,
+          changed_files: ["SKILL.md"],
+        },
+      ],
+      unseeded_local_count: 0,
+      inbox_pending_count: 4,
+    },
+  });
+
+  // Still healthy / all clear — Review Queue is strictly informational, never red error!
+  expect(node.textContent).toContain("health.allClear");
+  expect(node.textContent).not.toContain("health.needsOwner");
+
+  const card = node.querySelector<HTMLElement>('[data-testid="health-review-queue-card"]')!;
+  expect(card).not.toBeNull();
+  expect(card.className).not.toContain("red-");
+  expect(card.textContent).toContain("smart-home-stack");
+  expect(card.textContent).toContain("karakeep-review-queue");
+  expect(card.textContent).toContain("health.reviewQueue.reviewInbox");
+
+  // Review Inbox button triggers Sync Inbox drawer
+  const inboxBtn = [...card.querySelectorAll("button")].find((btn) =>
+    btn.textContent?.includes("health.reviewQueue.reviewInbox")
+  )!;
+  await click(inboxBtn);
+  expect(onInboxOpen).toHaveBeenCalledWith({ targetId: null });
+
+  // Clicking a skill opens its detail view in My Skills
+  const skillBtn = [...card.querySelectorAll("button")].find((btn) =>
+    btn.textContent?.includes("smart-home-stack")
+  )!;
+  await click(skillBtn);
+  expect(openSkillDetailById).toHaveBeenCalledWith("local-1");
+  expect(node.querySelector("h1")?.textContent).toBe("My Skills page");
+
+  unsub();
 });

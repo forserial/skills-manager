@@ -170,6 +170,27 @@ export interface LegacyAdoptionHealth {
   skills_left: string[];
 }
 
+/** One skill appearing in `LocalEditsHealthSummary` (sm-w5y.2). */
+export interface LocalEditHealthItem {
+  id: string;
+  name: string;
+  source_type: string;
+  changed_file_count: number;
+  unannotated_file_count: number;
+  changed_files: string[];
+  baseline_revision?: string | null;
+  checkpoint_note?: string | null;
+}
+
+/** Non-alarming review summary of uncheckpointed local edits, unannotated git
+ *  edits, and pending Sync Inbox entries (sm-w5y.2). Informational only. */
+export interface LocalEditsHealthSummary {
+  uncheckpointed_local_skills: LocalEditHealthItem[];
+  unannotated_git_skills: LocalEditHealthItem[];
+  unseeded_local_count: number;
+  inbox_pending_count: number;
+}
+
 export interface HealthReport {
   generated_at: string;
   /** Whether the sources and the backup remote were checked first. */
@@ -181,6 +202,8 @@ export interface HealthReport {
   automatic_rounds: AutomaticRounds;
   /** Null once the old library is all in, or there is none. */
   legacy_adoption: LegacyAdoptionHealth | null;
+  /** Non-alarming review queue summary (sm-w5y.2). */
+  local_edits?: LocalEditsHealthSummary;
 }
 
 export interface RepointResult {
