@@ -9,7 +9,10 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::State;
 
-use crate::core::baseline::{self, LocalChanges, LocalDiff, LocalState};
+use crate::core::baseline::{
+    self, CheckpointResult, LocalChanges, LocalDiff, LocalState, RevertResult,
+    SeedCheckpointsReport,
+};
 use crate::core::error::AppError;
 use crate::core::skill_store::{SkillRecord, SkillStore};
 
@@ -46,9 +49,8 @@ pub struct LocalChangeMarker {
     pub change_count: Option<usize>,
 }
 
-/// One marker per git or skills.sh skill whose state is not clean. Local
-/// skills and clean skills are left out; so is a skill whose library copy
-/// could not be read.
+/// One marker per skill whose baseline state is not clean or untracked
+/// (git/skills.sh skills plus checkpointed local/import skills).
 #[tauri::command]
 pub async fn get_local_change_markers(
     store: State<'_, Arc<SkillStore>>,
@@ -82,6 +84,51 @@ pub async fn get_skill_local_diff(
     tauri::async_runtime::spawn_blocking(move || {
         let skill = find_skill(&store, &skill_id)?;
         baseline::local_diff(&store, &skill, store.proxy_url().as_deref()).map_err(internal)
+    })
+    .await?
+}
+
+/// Accept the current library files of a `local` or `import` skill as its new
+/// `Origin::Checkpoint` baseline (sm-w5y.2).
+#[tauri::command]
+pub async fn accept_skill_checkpoint(
+    skill_id: String,
+    note: Option<String>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<CheckpointResult, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = find_skill(&store, &skill_id)?;
+        baseline::accept_checkpoint(&store, &skill_id, note.as_deref(), false).map_err(internal)
+    })
+    .await?
+}
+
+/// Seed `Origin::Checkpoint` baselines for all legacy `local`/`import` skills
+/// that currently lack one (sm-w5y.2).
+#[tauri::command]
+pub async fn seed_local_skill_checkpoints(
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<SeedCheckpointsReport, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        baseline::seed_missing_local_checkpoints(&store, false).map_err(internal)
+    })
+    .await?
+}
+
+/// Revert a skill (or selected relative file paths) back to its baseline tree
+/// stored in `cache_dir()/baselines.git` (sm-w5y.2).
+#[tauri::command]
+pub async fn revert_skill_to_baseline(
+    skill_id: String,
+    paths: Option<Vec<String>>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<RevertResult, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = find_skill(&store, &skill_id)?;
+        baseline::revert_to_baseline(&store, &skill_id, paths.as_deref(), false).map_err(internal)
     })
     .await?
 }

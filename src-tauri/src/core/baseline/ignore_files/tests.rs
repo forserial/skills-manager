@@ -77,6 +77,7 @@ fn a_record_keeps_empty_apart_from_unrecorded_and_old_readers_still_read_it() {
     let empty = BaselineRecord {
         baseline: baseline(),
         gitignores: Some(Vec::new()),
+        checkpoint_note: None,
     };
     let json = serde_json::to_value(&empty).unwrap();
     assert_eq!(json["gitignores"], serde_json::json!([]));
@@ -96,6 +97,7 @@ fn a_record_keeps_empty_apart_from_unrecorded_and_old_readers_still_read_it() {
             sha256: folded_sha256(b"dist/\n"),
             text: Some("dist/\n".to_string()),
         }]),
+        checkpoint_note: None,
     };
     let json = serde_json::to_value(&recorded).unwrap();
     assert_eq!(

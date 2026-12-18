@@ -59,6 +59,8 @@ pub enum Origin {
     Merge,
     /// Rebuilt after the fact from the skill's recorded source revision.
     Backfill,
+    /// A local snapshot for a non-git (`local` or `import`) skill (sm-w5y.2).
+    Checkpoint,
     /// An origin written by a newer build. Kept readable, never written.
     #[serde(other)]
     Other,
@@ -100,6 +102,8 @@ pub struct BaselineSummary {
     pub origin: Origin,
     pub recorded_at: i64,
     pub file_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_note: Option<String>,
 }
 
 impl Baseline {
@@ -109,6 +113,7 @@ impl Baseline {
             origin: self.origin,
             recorded_at: self.recorded_at,
             file_count: self.files.len(),
+            checkpoint_note: None,
         }
     }
 }
@@ -232,6 +237,7 @@ fn build_record(
     Ok(BaselineRecord {
         baseline: build(skill_id, revision, origin, staged_dir)?,
         gitignores: Some(ignore_files_of(staged_dir)?),
+        checkpoint_note: None,
     })
 }
 
@@ -267,12 +273,26 @@ pub fn load(skill_id: &str) -> Result<Option<Baseline>> {
 
 /// For reports: the baseline's summary, `None` when absent or unreadable.
 pub fn summary_for(skill_id: &str) -> Option<BaselineSummary> {
-    match load(skill_id) {
-        Ok(baseline) => baseline.map(|b| b.summary()),
+    match load_record(skill_id) {
+        Ok(record) => record.map(|r| r.summary()),
         Err(err) => {
             log::warn!("unreadable baseline for {skill_id}: {err:#}");
             None
         }
+    }
+}
+
+/// For reports scoped to a skill record: returns upstream baselines for
+/// `git`/`skillssh` skills and `Origin::Checkpoint` baselines for
+/// `local`/`import` skills. A stale upstream baseline left beside a local
+/// skill (e.g. an interrupted keep-local) is ignored.
+pub fn summary_for_skill(skill: &SkillRecord) -> Option<BaselineSummary> {
+    if is_git_source(&skill.source_type) {
+        summary_for(&skill.id)
+    } else if is_checkpoint_source(&skill.source_type) {
+        summary_for(&skill.id).filter(|summary| summary.origin == Origin::Checkpoint)
+    } else {
+        None
     }
 }
 
@@ -318,16 +338,24 @@ fn record_or_forget_unlocked(skill_id: &str, revision: &str, origin: Origin, sta
 
 // ── hooks into the commands that put upstream content into the library ──
 
-fn is_git_source(source_type: &str) -> bool {
+pub(crate) fn is_git_source(source_type: &str) -> bool {
     matches!(source_type, "git" | "skillssh")
 }
 
+pub(crate) fn is_checkpoint_source(source_type: &str) -> bool {
+    matches!(source_type, "local" | "import")
+}
+
 /// Hook for `store_installed_skill_unlocked`: the installer has just written
-/// `installed_dir`, so it is the staged output. A git or skills.sh install
-/// with a known revision records it. Anything else replaced the content with
-/// something that is not upstream's at a known revision (a local install, or
-/// adopt with `--git-url`, which carries no revision), so any earlier
-/// baseline is forgotten. Caller holds the repo lock.
+/// `installed_dir`, so it is the staged output.
+/// - A `git` or `skillssh` install with a known revision records an upstream
+///   `Origin::Install` baseline.
+/// - A `local` or `import` install records an `Origin::Checkpoint` baseline so
+///   in-place edits (e.g. through symlinks) are immediately diffable.
+/// - Anything else (a git adopt without a revision, or a website snapshot)
+///   forgets any earlier baseline.
+///
+/// Caller holds the repo lock.
 pub fn on_installed_unlocked(
     skill_id: &str,
     source_type: &str,
@@ -335,15 +363,32 @@ pub fn on_installed_unlocked(
     installed_dir: &Path,
 ) {
     super::auto_round_state::forget_hold_unlocked(skill_id); // sm-2eo.3
-    match revision.filter(|_| is_git_source(source_type)) {
-        Some(revision) => {
-            record_or_forget_unlocked(skill_id, revision, Origin::Install, installed_dir)
-        }
-        None => {
-            if let Err(err) = forget_unlocked(skill_id) {
-                log::warn!("could not forget the baseline of {skill_id}: {err:#}");
+    if is_git_source(source_type) {
+        match revision {
+            Some(revision) => {
+                record_or_forget_unlocked(skill_id, revision, Origin::Install, installed_dir)
+            }
+            None => {
+                if let Err(err) = forget_unlocked(skill_id) {
+                    log::warn!("could not forget the baseline of {skill_id}: {err:#}");
+                }
             }
         }
+        return;
+    }
+
+    if is_checkpoint_source(source_type) {
+        if let Err(err) = record_checkpoint_unlocked(skill_id, installed_dir, None) {
+            log::warn!("could not record the checkpoint baseline of {skill_id}: {err:#}");
+            if let Err(forget_err) = forget_unlocked(skill_id) {
+                log::warn!("could not forget the stale baseline of {skill_id}: {forget_err:#}");
+            }
+        }
+        return;
+    }
+
+    if let Err(err) = forget_unlocked(skill_id) {
+        log::warn!("could not forget the baseline of {skill_id}: {err:#}");
     }
 }
 
@@ -932,6 +977,10 @@ pub use local_changes::*;
 // Overwrite holds on update (sm-69q.4).
 mod overwrites;
 pub use overwrites::*;
+
+// Universal checkpoint baselines, seeding, accept, and revert (sm-w5y.2).
+mod checkpoints;
+pub use checkpoints::*;
 
 #[cfg(test)]
 mod tests;

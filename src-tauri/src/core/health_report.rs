@@ -30,7 +30,7 @@
 //! (`git_fetcher::addresses_shown`). A watched upstream is offered by its id,
 //! so its address as kept is never shown.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
@@ -52,7 +52,9 @@ use super::skill_update_merge::pending::PendingMerge;
 use super::source_state;
 use super::update_outcome::UpdateOutcome;
 use super::watched_upstreams::WatchedUpstream;
-use super::{audit_policy, central_repo, git_backup, pinning, skill_update_merge};
+use super::{
+    audit_policy, baseline, central_repo, change_notes, git_backup, pinning, skill_update_merge,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthReport {
@@ -69,6 +71,43 @@ pub struct HealthReport {
     pub automatic_rounds: AutomaticRounds,
     /// The old `~/.agent-skills` library, while taking it in is unfinished.
     pub legacy_adoption: Option<LegacyAdoptionHealth>,
+    /// Non-alarming review summary of uncheckpointed local edits and
+    /// unannotated git edits (sm-w5y.2). Informational only; never flips
+    /// `needs_owner`.
+    pub local_edits: LocalEditsHealthSummary,
+}
+
+/// Non-alarming review summary of local edits in the central library (sm-w5y.2).
+///
+/// `auto_backup` keeps committing/pushing edits for durability while this
+/// bucket lets the owner review uncheckpointed local/import edits and
+/// unannotated git edits without tripping broken-system health errors.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LocalEditsHealthSummary {
+    /// `local` / `import` skills with a checkpoint baseline whose library files
+    /// currently differ from that checkpoint.
+    pub uncheckpointed_local_skills: Vec<LocalEditHealthItem>,
+    /// `git` / `skillssh` skills with local changes where at least one changed
+    /// file has no entry in `fork-notes.<id>.json`.
+    pub unannotated_git_skills: Vec<LocalEditHealthItem>,
+    /// Legacy `local` / `import` skills that do not yet have a checkpoint
+    /// baseline (`LocalState::Untracked`).
+    pub unseeded_local_count: usize,
+}
+
+/// One skill appearing in [`LocalEditsHealthSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LocalEditHealthItem {
+    pub id: String,
+    pub name: String,
+    pub source_type: String,
+    pub changed_file_count: usize,
+    pub unannotated_file_count: usize,
+    pub changed_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_note: Option<String>,
 }
 
 /// The old `~/.agent-skills` library is still being taken in (sm-2eo.7):
@@ -444,6 +483,7 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
     ));
     let automatic_rounds = automatic_rounds(store, &reachability, now);
     let legacy_adoption = legacy_adoption(&skills);
+    let local_edits = local_edits_health(store, &skills);
 
     Ok(HealthReport {
         generated_at: now.to_rfc3339(),
@@ -457,7 +497,87 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
         remotes,
         automatic_rounds,
         legacy_adoption,
+        local_edits,
     })
+}
+
+/// Review summary of uncheckpointed `local`/`import` edits and unannotated
+/// `git`/`skillssh` edits. Best-effort and strictly local (zero network calls).
+fn local_edits_health(store: &SkillStore, skills: &[SkillRecord]) -> LocalEditsHealthSummary {
+    let changes_by_id = baseline::local_changes_for(store, skills).unwrap_or_else(|err| {
+        log::warn!("health report: could not compute local changes: {err:#}");
+        Default::default()
+    });
+
+    let mut summary = LocalEditsHealthSummary::default();
+    for skill in skills {
+        let is_local = baseline::is_checkpoint_source(&skill.source_type);
+        let is_git = baseline::is_git_source(&skill.source_type);
+        if !is_local && !is_git {
+            continue;
+        }
+        let Some(changes) = changes_by_id.get(&skill.id) else {
+            continue;
+        };
+
+        if is_local && changes.state == baseline::LocalState::Untracked {
+            summary.unseeded_local_count += 1;
+            continue;
+        }
+        if changes.state != baseline::LocalState::Changed {
+            continue;
+        }
+
+        let noted_paths: HashSet<String> = change_notes::load(&skill.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|note| note.path)
+            .collect();
+        let changed_files: Vec<String> = changes
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        let unannotated_file_count = changed_files
+            .iter()
+            .filter(|path| !noted_paths.contains(*path))
+            .count();
+
+        if is_local {
+            let checkpoint_note =
+                baseline::summary_for_skill(skill).and_then(|info| info.checkpoint_note);
+            summary
+                .uncheckpointed_local_skills
+                .push(LocalEditHealthItem {
+                    id: skill.id.clone(),
+                    name: skill.name.clone(),
+                    source_type: skill.source_type.clone(),
+                    changed_file_count: changed_files.len(),
+                    unannotated_file_count,
+                    changed_files,
+                    baseline_revision: changes.baseline_revision.clone(),
+                    checkpoint_note,
+                });
+        } else if unannotated_file_count > 0 {
+            summary.unannotated_git_skills.push(LocalEditHealthItem {
+                id: skill.id.clone(),
+                name: skill.name.clone(),
+                source_type: skill.source_type.clone(),
+                changed_file_count: changed_files.len(),
+                unannotated_file_count,
+                changed_files,
+                baseline_revision: changes.baseline_revision.clone(),
+                checkpoint_note: None,
+            });
+        }
+    }
+
+    let order = |a: &LocalEditHealthItem, b: &LocalEditHealthItem| {
+        a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id))
+    };
+    summary.uncheckpointed_local_skills.sort_by(order);
+    summary.unannotated_git_skills.sort_by(order);
+    summary
 }
 
 /// The old library, while taking it in is unfinished: its record is still
@@ -1311,3 +1431,152 @@ fn waiting_until(entry: &RepositoryReachability, now: DateTime<Utc>) -> Option<S
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod local_edits_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::MutexGuard;
+    use tempfile::{tempdir, TempDir};
+
+    struct TestLib {
+        _lock: MutexGuard<'static, ()>,
+        _tmp: TempDir,
+        store: SkillStore,
+    }
+
+    impl Drop for TestLib {
+        fn drop(&mut self) {
+            central_repo::set_test_config_path_override(None);
+            central_repo::set_test_home_dir_override(None);
+            central_repo::set_test_base_dir_override(None);
+        }
+    }
+
+    fn test_lib() -> TestLib {
+        let lock = central_repo::test_base_dir_lock();
+        let tmp = tempdir().unwrap();
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(tmp.path().join("config.json")));
+        central_repo::set_test_base_dir_override(Some(tmp.path().join("library")));
+        fs::create_dir_all(central_repo::skills_dir()).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        TestLib {
+            _lock: lock,
+            _tmp: tmp,
+            store,
+        }
+    }
+
+    fn insert_skill(store: &SkillStore, id: &str, source_type: &str) -> (SkillRecord, PathBuf) {
+        let dir = central_repo::skills_dir().join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), format!("---\nname: {id}\n---\nv1\n")).unwrap();
+        let is_git = matches!(source_type, "git" | "skillssh");
+        let rev = "1".repeat(40);
+        let record = SkillRecord {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: None,
+            source_type: source_type.to_string(),
+            source_ref: is_git.then(|| "https://git.test/team/skills.git".to_string()),
+            source_ref_resolved: is_git.then(|| "https://git.test/team/skills.git".to_string()),
+            source_subpath: is_git.then(|| format!("skills/{id}")),
+            source_branch: None,
+            source_revision: is_git.then(|| rev.clone()),
+            remote_revision: is_git.then_some(rev),
+            central_path: dir.to_string_lossy().to_string(),
+            content_hash: Some(crate::core::content_hash::hash_directory(&dir).unwrap()),
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: if is_git { "up_to_date" } else { "local_only" }.to_string(),
+            last_checked_at: Some(1),
+            last_check_error: None,
+        };
+        store.insert_skill(&record).unwrap();
+        (record, dir)
+    }
+
+    #[test]
+    fn local_edits_review_surfaces_uncheckpointed_and_unannotated_without_tripping_needs_owner() {
+        let lib = test_lib();
+        let store = &lib.store;
+
+        // 1. Checkpointed local skill, later edited in place -> uncheckpointed_local_skills
+        let (_local_edited, local_edited_dir) = insert_skill(store, "hermes-local", "local");
+        baseline::accept_checkpoint(store, "hermes-local", Some("initial"), false).unwrap();
+        fs::write(
+            local_edited_dir.join("SKILL.md"),
+            "---\nname: hermes-local\n---\nedited by hermes\n",
+        )
+        .unwrap();
+
+        // 2. Checkpointed import skill, clean -> should NOT appear
+        let (_import_clean, _import_clean_dir) = insert_skill(store, "import-clean", "import");
+        baseline::accept_checkpoint(store, "import-clean", None, false).unwrap();
+
+        // 3. Legacy unseeded local skill -> counted in unseeded_local_count
+        let (_unseeded, _unseeded_dir) = insert_skill(store, "legacy-local", "local");
+
+        // 4. Git skill edited without change notes -> unannotated_git_skills
+        let (_git_unannotated, git_unannotated_dir) = insert_skill(store, "git-raw", "git");
+        baseline::record(
+            "git-raw",
+            &"1".repeat(40),
+            baseline::Origin::Install,
+            &git_unannotated_dir,
+        )
+        .unwrap();
+        fs::write(
+            git_unannotated_dir.join("SKILL.md"),
+            "---\nname: git-raw\n---\nlocal tweak\n",
+        )
+        .unwrap();
+
+        // 5. Git skill edited WITH change note covering all changed files -> NOT unannotated
+        let (git_annotated, git_annotated_dir) = insert_skill(store, "git-noted", "git");
+        baseline::record(
+            "git-noted",
+            &"1".repeat(40),
+            baseline::Origin::Install,
+            &git_annotated_dir,
+        )
+        .unwrap();
+        fs::write(
+            git_annotated_dir.join("SKILL.md"),
+            "---\nname: git-noted\n---\nexplained tweak\n",
+        )
+        .unwrap();
+        change_notes::set_note(store, &git_annotated, "SKILL.md", "tailored for local workflow")
+            .unwrap();
+
+        let report = build(store).unwrap();
+        assert!(
+            !report.needs_owner,
+            "local_edits is an informational review queue and must not trip needs_owner"
+        );
+        assert_eq!(report.local_edits.unseeded_local_count, 1);
+
+        assert_eq!(report.local_edits.uncheckpointed_local_skills.len(), 1);
+        let local_item = &report.local_edits.uncheckpointed_local_skills[0];
+        assert_eq!(local_item.id, "hermes-local");
+        assert_eq!(local_item.changed_files, vec!["SKILL.md"]);
+        assert_eq!(local_item.checkpoint_note.as_deref(), Some("initial"));
+
+        assert_eq!(report.local_edits.unannotated_git_skills.len(), 1);
+        let git_item = &report.local_edits.unannotated_git_skills[0];
+        assert_eq!(git_item.id, "git-raw");
+        assert_eq!(git_item.changed_file_count, 1);
+        assert_eq!(git_item.unannotated_file_count, 1);
+        assert_eq!(git_item.changed_files, vec!["SKILL.md"]);
+
+        // Accepting the checkpoint clears it from the review queue.
+        baseline::accept_checkpoint(store, "hermes-local", Some("reviewed"), false).unwrap();
+        let after = build(store).unwrap();
+        assert!(!after.needs_owner);
+        assert!(after.local_edits.uncheckpointed_local_skills.is_empty());
+    }
+}
