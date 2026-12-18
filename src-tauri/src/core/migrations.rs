@@ -346,7 +346,9 @@ fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
 fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
     use super::target_registry::{
         derive_global_skills_dir, derive_relative_path, ensure_global_deployment_target,
+        ensure_secondary_legacy_global_target, lexical_parent_and_leaf, lexical_volume_key,
         linked_workspace_target_id, load_global_tool_specs, normalize_platform_dir_key,
+        strip_lexical_prefix,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -466,41 +468,113 @@ fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
             by_tool.entry(row.tool.clone()).or_default().push(row);
         }
 
+        let insert_legacy_deployment = |conn: &Connection,
+                                        target_id: &str,
+                                        skills_dir: &str,
+                                        row: &LegacyRow|
+         -> Result<()> {
+            let relative_path = derive_relative_path(skills_dir, &row.target_path);
+            conn.execute(
+                "INSERT INTO deployments (
+                    id, skill_id, target_id, relative_path, target_path, mode,
+                    enabled, status, synced_at, last_error, source_hash, deployed_tree_oid
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, NULL)
+                 ON CONFLICT(skill_id, target_id, relative_path) DO UPDATE SET
+                    target_path = excluded.target_path,
+                    mode = excluded.mode,
+                    status = excluded.status,
+                    synced_at = excluded.synced_at,
+                    last_error = excluded.last_error,
+                    source_hash = excluded.source_hash",
+                rusqlite::params![
+                    row.id,
+                    row.skill_id,
+                    target_id,
+                    relative_path,
+                    row.target_path,
+                    row.mode,
+                    row.status,
+                    row.synced_at,
+                    row.last_error,
+                    row.source_hash,
+                ],
+            )?;
+            Ok(())
+        };
+
         for (tool, rows) in by_tool {
             let spec = specs.get(&tool);
-            let paths: Vec<&str> = rows.iter().map(|r| r.target_path.as_str()).collect();
-            let skills_dir = derive_global_skills_dir(&tool, spec, &paths);
-            let target_id = ensure_global_deployment_target(conn, &tool, spec, &skills_dir, now)?;
-            seeded_tools.insert(tool);
+            let configured_primary = spec
+                .and_then(|s| s.configured_skills_dir.as_deref())
+                .map(str::trim)
+                .filter(|dir| {
+                    !dir.is_empty()
+                        && rows
+                            .iter()
+                            .any(|r| strip_lexical_prefix(&r.target_path, dir).is_some())
+                });
+            let primary_root = if let Some(configured) = configured_primary {
+                configured.to_string()
+            } else {
+                let first_vol = lexical_volume_key(&rows[0].target_path);
+                let first_vol_paths: Vec<&str> = rows
+                    .iter()
+                    .filter(|r| lexical_volume_key(&r.target_path) == first_vol)
+                    .map(|r| r.target_path.as_str())
+                    .collect();
+                derive_global_skills_dir(&tool, spec, &first_vol_paths)
+            };
+            let primary_target_id =
+                ensure_global_deployment_target(conn, &tool, spec, &primary_root, now)?;
+            seeded_tools.insert(tool.clone());
 
+            let mut overflow_by_volume: BTreeMap<String, Vec<LegacyRow>> = BTreeMap::new();
             for row in rows {
-                let relative_path = derive_relative_path(&skills_dir, &row.target_path);
-                conn.execute(
-                    "INSERT INTO deployments (
-                        id, skill_id, target_id, relative_path, target_path, mode,
-                        enabled, status, synced_at, last_error, source_hash, deployed_tree_oid
-                     )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, NULL)
-                     ON CONFLICT(skill_id, target_id, relative_path) DO UPDATE SET
-                        target_path = excluded.target_path,
-                        mode = excluded.mode,
-                        status = excluded.status,
-                        synced_at = excluded.synced_at,
-                        last_error = excluded.last_error,
-                        source_hash = excluded.source_hash",
-                    rusqlite::params![
-                        row.id,
-                        row.skill_id,
-                        target_id,
-                        relative_path,
-                        row.target_path,
-                        row.mode,
-                        row.status,
-                        row.synced_at,
-                        row.last_error,
-                        row.source_hash,
-                    ],
-                )?;
+                if strip_lexical_prefix(&row.target_path, &primary_root).is_some() {
+                    insert_legacy_deployment(conn, &primary_target_id, &primary_root, &row)?;
+                } else {
+                    overflow_by_volume
+                        .entry(lexical_volume_key(&row.target_path))
+                        .or_default()
+                        .push(row);
+                }
+            }
+
+            // Bind any other-volume / out-of-root legacy rows to deterministic secondary
+            // `global_agent` targets so `skills_dir + relative_path == target_path` holds
+            // across all volumes (M5).
+            for (_vol_key, mut group_rows) in overflow_by_volume {
+                while !group_rows.is_empty() {
+                    let group_paths: Vec<&str> =
+                        group_rows.iter().map(|r| r.target_path.as_str()).collect();
+                    let mut group_root = derive_global_skills_dir(&tool, spec, &group_paths);
+                    let mut matched = Vec::new();
+                    let mut remaining = Vec::new();
+                    for row in group_rows {
+                        if strip_lexical_prefix(&row.target_path, &group_root).is_some() {
+                            matched.push(row);
+                        } else {
+                            remaining.push(row);
+                        }
+                    }
+                    if matched.is_empty() {
+                        let first = remaining.remove(0);
+                        group_root = lexical_parent_and_leaf(&first.target_path).0;
+                        matched.push(first);
+                    }
+                    let secondary_target_id = ensure_secondary_legacy_global_target(
+                        conn,
+                        &tool,
+                        spec,
+                        &group_root,
+                        now,
+                    )?;
+                    for row in matched {
+                        insert_legacy_deployment(conn, &secondary_target_id, &group_root, &row)?;
+                    }
+                    group_rows = remaining;
+                }
             }
         }
     }
@@ -1161,5 +1235,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(freehand_dir, r"C:\custom\freehand\skills");
+    }
+
+    #[test]
+    fn r2_m5_multi_volume_legacy_rows_reconstruct_exact_physical_paths() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        for version in 0..9 {
+            migrate_step(&conn, version).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9).unwrap();
+
+        conn.execute_batch(
+            r#"
+            INSERT INTO skills (id, name, source_type, central_path, enabled, created_at, updated_at, status)
+            VALUES
+                ('s-one', 'one', 'local', 'C:\center\one', 1, 10, 10, 'ok'),
+                ('s-two', 'two', 'local', 'C:\center\two', 1, 10, 10, 'ok');
+
+            INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at)
+            VALUES
+                ('t-1', 's-one', 'claude_code', 'C:/old/skills/one', 'symlink', 'ok', 100),
+                ('t-2', 's-two', 'claude_code', 'D:/new/skills/two', 'symlink', 'ok', 200);
+            "#,
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT d.skill_id, t.id, t.kind, t.agent_key, t.instance_key,
+                        t.skills_dir, d.relative_path, d.target_path
+                 FROM deployments d
+                 JOIN deployment_targets t ON t.id = d.target_id
+                 ORDER BY d.skill_id ASC",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, String, String, Option<String>, String, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+
+        assert_eq!(rows.len(), 2);
+        for (skill_id, target_id, kind, agent_key, instance_key, skills_dir, rel, target_path) in
+            &rows
+        {
+            assert_eq!(kind, "global_agent");
+            assert_eq!(agent_key, "claude_code");
+            let reconstructed = format!(
+                "{}/{}",
+                skills_dir.trim_end_matches(['/', '\\']),
+                rel.trim_start_matches(['/', '\\'])
+            );
+            assert!(
+                super::super::target_registry::same_platform_path(&reconstructed, target_path),
+                "reconstructed {reconstructed} != recorded {target_path} for {skill_id} ({target_id})"
+            );
+            if skill_id == "s-one" {
+                assert_eq!(target_id, "global:claude_code");
+                assert!(instance_key.is_none());
+            } else {
+                assert!(target_id.starts_with("global:claude_code:legacy:"));
+                assert!(instance_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("legacy:")));
+            }
+        }
+
+        // Deleting the secondary legacy deployment via `delete_global_target_deployment`
+        // must remove the row bound to the secondary `global_agent` target too.
+        super::super::target_registry::delete_global_target_deployment(
+            &conn,
+            "s-two",
+            "claude_code",
+        )
+        .unwrap();
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM deployments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
     }
 }

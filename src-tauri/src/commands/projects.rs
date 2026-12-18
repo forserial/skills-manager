@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+use rusqlite::OptionalExtension;
 
 use serde::Serialize;
 use tauri::State;
@@ -15,8 +17,8 @@ use crate::core::error::TargetConflictDetail;
 use crate::core::repo_lock::RepoLock;
 use crate::core::skill_store::{ProjectRecord, SkillRecord, SkillStore};
 use crate::core::target_registry::{
-    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, SkillDeploymentProjection,
-    TargetEntryRecord, TargetKind, UserDisposition,
+    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetEntryRecord, TargetKind,
+    UserDisposition,
 };
 use crate::core::timing::should_log_first_or_slow;
 use crate::core::{
@@ -451,6 +453,7 @@ fn reconcile_single_target_entries_in_conn(
     skills: &[(usize, &project_scanner::ProjectSkillInfo)],
     dangling: &[&project_scanner::DanglingSkillEntry],
     dir_complete: bool,
+    scan_observed_at_ms: i64,
     index: &CenterSkillIndex<'_>,
     now: i64,
     resolved_matches: &mut HashMap<usize, Option<String>>,
@@ -761,21 +764,58 @@ fn reconcile_single_target_entries_in_conn(
         }
     }
 
-    // 5. Prune stale rows ONLY when the directory scan completed without I/O errors (`CODEX-13`).
+    // 5. Prune stale rows ONLY when the directory scan completed without I/O errors (`CODEX-13`)
+    //    and the row was not created/updated after this scan started (`M4`).
     if dir_complete {
         for stale in existing_deployments {
-            if !seen_deployment_ids.contains(&stale.id) {
+            let committed_after_scan = scan_observed_at_ms > 0
+                && stale.synced_at.is_some_and(|ts| ts > scan_observed_at_ms);
+            if !seen_deployment_ids.contains(&stale.id) && !committed_after_scan {
                 target_registry::delete_deployment_in_conn(conn, &stale.id)?;
             }
         }
         for stale in existing_entries {
-            if !seen_entry_paths.contains(&stale.relative_path) {
+            let observed_after_scan =
+                scan_observed_at_ms > 0 && stale.last_seen_at > scan_observed_at_ms;
+            if !seen_entry_paths.contains(&stale.relative_path) && !observed_after_scan {
                 target_registry::delete_target_entry_in_conn(conn, &stale.id)?;
             }
         }
     }
 
     Ok(())
+}
+
+/// Process-wide per-project mutex map serializing `scan -> reconcile` so
+/// concurrent readers cannot interleave an older observation after a newer commit (M4).
+static PROJECT_RECONCILE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn project_reconcile_lock(project_id: &str) -> Arc<Mutex<()>> {
+    let map = PROJECT_RECONCILE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(project_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn project_reconcile_gen_key(project_id: &str) -> String {
+    format!("project_reconcile_gen:{project_id}")
+}
+
+/// Serialize filesystem observation and DB reconciliation for one project (M4).
+fn scan_and_reconcile_project(
+    store: &SkillStore,
+    record: &ProjectRecord,
+    index: &CenterSkillIndex<'_>,
+    configs: &[project_scanner::AgentSkillConfig],
+) -> Result<project_scanner::WorkspaceScanReport, AppError> {
+    let lock = project_reconcile_lock(&record.id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut scan = scan_workspace_with_report(record, configs);
+    reconcile_project_deployments_from_scan(store, record, &mut scan, index, configs)?;
+    Ok(scan)
 }
 
 /// Reconcile a project's or linked workspace's scanned skills into the unified
@@ -794,11 +834,30 @@ pub(crate) fn reconcile_project_deployments_from_scan(
     }
 
     let now = chrono::Utc::now().timestamp_millis();
+    let gen_key = project_reconcile_gen_key(&record.id);
     let mut resolved_matches: HashMap<usize, Option<String>> =
         HashMap::with_capacity(scan.skills.len());
+    let mut skipped_stale = false;
 
     store
         .in_write_transaction(|conn| {
+            // Reject stale scans captured before a newer reconciliation already committed (M4).
+            if scan.observed_gen > 0 {
+                let committed_gen: u64 = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = ?1",
+                        rusqlite::params![&gen_key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if committed_gen > scan.observed_gen {
+                    skipped_stale = true;
+                    return Ok(());
+                }
+            }
+
             let existing_targets =
                 target_registry::list_deployment_targets_for_project_in_conn(conn, &record.id)?;
 
@@ -835,10 +894,18 @@ pub(crate) fn reconcile_project_deployments_from_scan(
                     &refs,
                     &dangling_refs,
                     dir_complete,
+                    scan.observed_at_ms,
                     index,
                     now,
                     &mut resolved_matches,
                 )?;
+                if scan.observed_gen > 0 {
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        rusqlite::params![&gen_key, scan.observed_gen.to_string()],
+                    )?;
+                }
                 return Ok(());
             }
 
@@ -885,8 +952,16 @@ pub(crate) fn reconcile_project_deployments_from_scan(
                 let existing = existing_targets.iter().find(|t| t.id == target_id);
                 if agent_skills.is_empty() && agent_dangling.is_empty() {
                     if let Some(existing_target) = existing {
-                        if !dir_complete {
-                            // Directory hit an I/O error: preserve existing target and its rows.
+                        let committed_after_scan = scan.observed_at_ms > 0
+                            && (existing_target.updated_at > scan.observed_at_ms
+                                || target_registry::list_deployments_for_target_in_conn(
+                                    conn,
+                                    &existing_target.id,
+                                )?
+                                .iter()
+                                .any(|d| d.synced_at.is_some_and(|ts| ts > scan.observed_at_ms)));
+                        if !dir_complete || committed_after_scan {
+                            // Directory hit an I/O error or received a newer write: preserve existing rows.
                             active_target_ids.insert(existing_target.id.clone());
                         }
                     }
@@ -929,6 +1004,7 @@ pub(crate) fn reconcile_project_deployments_from_scan(
                     agent_skills,
                     agent_dangling,
                     dir_complete,
+                    scan.observed_at_ms,
                     index,
                     now,
                     &mut resolved_matches,
@@ -956,14 +1032,24 @@ pub(crate) fn reconcile_project_deployments_from_scan(
                 }
             }
 
+            if scan.observed_gen > 0 {
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![&gen_key, scan.observed_gen.to_string()],
+                )?;
+            }
+
             Ok(())
         })
         .map_err(AppError::db)?;
 
-    for (idx, skill) in scan.skills.iter_mut().enumerate() {
-        let matched_id = resolved_matches.remove(&idx).flatten();
-        skill.in_center = matched_id.is_some();
-        skill.center_skill_id = matched_id;
+    if !skipped_stale {
+        for (idx, skill) in scan.skills.iter_mut().enumerate() {
+            let matched_id = resolved_matches.remove(&idx).flatten();
+            skill.in_center = matched_id.is_some();
+            skill.center_skill_id = matched_id;
+        }
     }
 
     Ok(())
@@ -1015,19 +1101,21 @@ pub fn ensure_projects_reconciled_if_needed(store: &SkillStore) {
 
     let mut all_reconciled = true;
     for record in &projects {
-        let mut scan = scan_workspace_with_report(record, &configs);
-        if !scan.root_accessible {
-            all_reconciled = false;
-            continue;
-        }
-        if let Err(err) =
-            reconcile_project_deployments_from_scan(store, record, &mut scan, &index, &configs)
-        {
-            log::warn!(
-                "ensure_projects_reconciled_if_needed: failed to reconcile project '{}': {err}",
-                record.id
-            );
-            all_reconciled = false;
+        match scan_and_reconcile_project(store, record, &index, &configs) {
+            Ok(scan) => {
+                // Keep initial discovery pending until the root AND every scanned
+                // agent skills directory complete without I/O errors (M9).
+                if !scan.is_complete() {
+                    all_reconciled = false;
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "ensure_projects_reconciled_if_needed: failed to reconcile project '{}': {err}",
+                    record.id
+                );
+                all_reconciled = false;
+            }
         }
     }
 
@@ -1043,10 +1131,10 @@ fn reconcile_project_by_id(store: &SkillStore, project_id: &str) -> Result<(), A
         return Ok(());
     };
     let configs = agent_skill_configs(store);
-    let mut scan = scan_workspace_with_report(&record, &configs);
     let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
     let index = CenterSkillIndex::new(&all_managed);
-    reconcile_project_deployments_from_scan(store, &record, &mut scan, &index, &configs)
+    let _ = scan_and_reconcile_project(store, &record, &index, &configs)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1074,17 +1162,14 @@ fn project_to_dto_with_reconcile(
     all_managed: &[SkillRecord],
     index: &CenterSkillIndex<'_>,
     configs: &[project_scanner::AgentSkillConfig],
-    adapters: &[tool_adapters::ToolAdapter],
-    all_deployments: &[SkillDeploymentProjection],
+    diag_ctx: &deployment_diagnostics::GlobalDiagnosticsContext,
 ) -> Result<ProjectDto, AppError> {
-    let mut scan = scan_workspace_with_report(rec, configs);
-    reconcile_project_deployments_from_scan(store, rec, &mut scan, index, configs)?;
-    let diagnostics = deployment_diagnostics::diagnose_project_skills_with_context(
+    let scan = scan_and_reconcile_project(store, rec, index, configs)?;
+    let diagnostics = deployment_diagnostics::diagnose_project_skills_with_full_context(
         rec,
         &scan.skills,
         all_managed,
-        adapters,
-        all_deployments,
+        diag_ctx,
     );
     Ok(build_project_dto(
         rec,
@@ -1527,9 +1612,7 @@ pub fn get_projects_internal(store: &SkillStore) -> Result<Vec<ProjectDto>, AppE
     let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
     let index = CenterSkillIndex::new(&all_managed);
     let configs = agent_skill_configs(store);
-    let adapters = tool_adapters::all_tool_adapters(store);
-    let all_deployments = store
-        .list_all_skill_deployment_projections()
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
         .map_err(AppError::db)?;
     let count = records.len();
     let mut dtos = Vec::with_capacity(count);
@@ -1540,8 +1623,7 @@ pub fn get_projects_internal(store: &SkillStore) -> Result<Vec<ProjectDto>, AppE
             &all_managed,
             &index,
             &configs,
-            &adapters,
-            &all_deployments,
+            &diag_ctx,
         )?);
     }
     let elapsed_ms = start.elapsed().as_millis();
@@ -1630,9 +1712,7 @@ pub fn add_project_internal(store: &SkillStore, path: String) -> Result<ProjectD
     let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
     let index = CenterSkillIndex::new(&all_managed);
     let configs = agent_skill_configs(store);
-    let adapters = tool_adapters::all_tool_adapters(store);
-    let all_deployments = store
-        .list_all_skill_deployment_projections()
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
         .map_err(AppError::db)?;
     project_to_dto_with_reconcile(
         store,
@@ -1640,8 +1720,7 @@ pub fn add_project_internal(store: &SkillStore, path: String) -> Result<ProjectD
         &all_managed,
         &index,
         &configs,
-        &adapters,
-        &all_deployments,
+        &diag_ctx,
     )
 }
 
@@ -1717,9 +1796,7 @@ pub async fn add_linked_workspace(
         let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
         let index = CenterSkillIndex::new(&all_managed);
         let configs = agent_skill_configs(&store);
-        let adapters = tool_adapters::all_tool_adapters(&store);
-        let all_deployments = store
-            .list_all_skill_deployment_projections()
+        let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(&store)
             .map_err(AppError::db)?;
         project_to_dto_with_reconcile(
             &store,
@@ -1727,8 +1804,7 @@ pub async fn add_linked_workspace(
             &all_managed,
             &index,
             &configs,
-            &adapters,
-            &all_deployments,
+            &diag_ctx,
         )
     })
     .await?
@@ -1858,13 +1934,11 @@ pub fn get_project_skills_internal(
         .ok_or_else(|| AppError::not_found("Workspace not found"))?;
 
     let configs = agent_skill_configs(store);
-    let mut scan = scan_workspace_with_report(&record, &configs);
-
     let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
     let index = CenterSkillIndex::new(&all_managed);
     let tags_map = store.get_tags_map().unwrap_or_default();
 
-    reconcile_project_deployments_from_scan(store, &record, &mut scan, &index, &configs)?;
+    let mut scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
     for skill in &mut scan.skills {
         let matched = skill
             .center_skill_id
@@ -1906,12 +1980,11 @@ pub fn get_project_detail_internal(
         .ok_or_else(|| AppError::not_found("Workspace not found"))?;
 
     let configs = agent_skill_configs(store);
-    let mut scan = scan_workspace_with_report(&record, &configs);
     let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
     let index = CenterSkillIndex::new(&all_managed);
     let tags_map = store.get_tags_map().unwrap_or_default();
 
-    reconcile_project_deployments_from_scan(store, &record, &mut scan, &index, &configs)?;
+    let mut scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
     for skill in &mut scan.skills {
         let matched = skill
             .center_skill_id
@@ -1925,16 +1998,13 @@ pub fn get_project_detail_internal(
         skill.sync_status = classify_sync_status(skill, matched);
     }
 
-    let adapters = tool_adapters::all_tool_adapters(store);
-    let all_deployments = store
-        .list_all_skill_deployment_projections()
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
         .map_err(AppError::db)?;
-    let diagnostics = deployment_diagnostics::diagnose_project_skills_with_context(
+    let diagnostics = deployment_diagnostics::diagnose_project_skills_with_full_context(
         &record,
         &scan.skills,
         &all_managed,
-        &adapters,
-        &all_deployments,
+        &diag_ctx,
     );
     let project = build_project_dto(
         &record,
@@ -2699,9 +2769,7 @@ pub fn plan_project_deploy(
     let configs = agent_skill_configs(store);
     let variants = read_workspace_skills(&project, &configs);
     let all_managed = store.get_all_skills().map_err(AppError::db)?;
-    let adapters = tool_adapters::all_tool_adapters(store);
-    let all_deployments = store
-        .list_all_skill_deployment_projections()
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
         .map_err(AppError::db)?;
 
     let mut plan = Vec::new();
@@ -2821,12 +2889,11 @@ pub fn plan_project_deploy(
             }
         })
         .collect();
-    let batch_warnings = deployment_diagnostics::diagnose_planned_deploy_batch(
+    let batch_warnings = deployment_diagnostics::diagnose_planned_deploy_batch_with_full_context(
         &project,
         &variants,
         &all_managed,
-        &adapters,
-        &all_deployments,
+        &diag_ctx,
         &candidates,
     );
     for (target, warnings) in plan.iter_mut().zip(batch_warnings) {
@@ -5033,6 +5100,117 @@ mod project_plan_tests {
                 .any(|w| w.contains("Frontmatter name collision") && w.contains("handoff")),
             "expected batch collision warning on plan[1], got {:?}",
             plan[1].warnings
+        );
+    }
+
+    #[test]
+    fn r2_m4_older_empty_scan_preserves_newer_committed_deployment() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = fx._tmp.path().join("center/fresh-skill");
+        write_skill(&skill_dir, "fresh-skill", "# Fresh");
+        let skill = make_library_record("s-fresh", "fresh-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let record = fx.store.get_project_by_id(&fx.project_id).unwrap().unwrap();
+        let configs = agent_skill_configs(&fx.store);
+        let all_managed = fx.store.get_all_skills_strict().unwrap();
+        let index = CenterSkillIndex::new(&all_managed);
+
+        // 1. Capture an older empty scan BEFORE the copy exists on disk.
+        let mut older_empty_scan = scan_workspace_with_report(&record, &configs);
+        assert!(older_empty_scan.root_accessible);
+        assert!(older_empty_scan.skills.is_empty());
+
+        // 2. Add the real project copy and commit a newer reconciliation via detail read.
+        write_skill(
+            &fx.repo.join(".claude/skills/fresh-skill"),
+            "fresh-skill",
+            "# Fresh",
+        );
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        assert_eq!(
+            fx.store.list_deployments_for_skill(&skill.id).unwrap().len(),
+            1,
+            "newer detail read must register the project deployment"
+        );
+
+        // 3. Publishing the earlier empty scan must NOT prune the newer committed deployment!
+        reconcile_project_deployments_from_scan(
+            &fx.store,
+            &record,
+            &mut older_empty_scan,
+            &index,
+            &configs,
+        )
+        .unwrap();
+
+        let remaining = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "older empty scan must preserve the newer committed deployment"
+        );
+        assert_eq!(remaining[0].relative_path, "fresh-skill");
+    }
+
+    #[test]
+    fn r2_m9_initial_discovery_retries_when_project_agent_dir_was_incomplete() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = fx._tmp.path().join("center/retry-skill");
+        write_skill(&skill_dir, "retry-skill", "# Retry");
+        let skill = make_library_record("s-retry", "retry-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        // Clear the initial reconciliation flag to simulate a fresh v9 -> v10 upgrade.
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    rusqlite::params![PROJECTS_V10_RECONCILED_KEY],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Make `.claude/skills` temporarily incomplete (a regular file instead of a directory)
+        // while the project root itself remains accessible.
+        fs::create_dir_all(fx.repo.join(".claude")).unwrap();
+        let claude_skills = fx.repo.join(".claude/skills");
+        fs::write(&claude_skills, "not a directory").unwrap();
+
+        ensure_projects_reconciled_if_needed(&fx.store);
+        assert!(
+            fx.store.list_deployments_for_skill(&skill.id).unwrap().is_empty(),
+            "incomplete directory yields no deployments yet"
+        );
+        assert_ne!(
+            fx.store
+                .get_setting(PROJECTS_V10_RECONCILED_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "projects_v10_reconciled must remain pending when any scanned agent dir was incomplete"
+        );
+
+        // Once `.claude/skills` becomes readable and contains the skill, the next
+        // unified read retries discovery and registers the deployment + sets the marker!
+        fs::remove_file(&claude_skills).unwrap();
+        write_skill(&claude_skills.join("retry-skill"), "retry-skill", "# Retry");
+
+        ensure_projects_reconciled_if_needed(&fx.store);
+        let deps = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert_eq!(
+            deps.len(),
+            1,
+            "second ensure_projects_reconciled_if_needed must discover the now-readable deployment"
+        );
+        assert_eq!(
+            fx.store
+                .get_setting(PROJECTS_V10_RECONCILED_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "projects_v10_reconciled must be set once all scanned dirs complete cleanly"
         );
     }
 

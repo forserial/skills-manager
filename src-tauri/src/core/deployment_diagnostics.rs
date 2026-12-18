@@ -1,14 +1,17 @@
 use anyhow::Result;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use super::project_scanner::ProjectSkillInfo;
 use super::scanner;
 use super::skill_metadata;
 use super::skill_store::{ProjectRecord, SkillRecord, SkillStore};
-use super::target_registry::{self, SkillDeploymentProjection, TargetKind};
+use super::target_registry::{
+    self, DeploymentTargetRecord, SkillDeploymentProjection, TargetKind,
+};
 use super::tool_adapters::{self, ToolAdapter};
+use super::tool_service;
 
 /// Diagnostic warning when a skill deployed into a project directory is also
 /// enabled globally for an agent that reads that project directory (F8).
@@ -122,13 +125,89 @@ fn paths_refer_to_same_dir(a: &str, b: &str) -> bool {
     }
 }
 
+/// Pre-loaded global diagnostic context shared across batched project reads (M7, M10).
+pub struct GlobalDiagnosticsContext {
+    pub adapters: Vec<ToolAdapter>,
+    pub all_deployments: Vec<SkillDeploymentProjection>,
+    pub global_targets: Vec<DeploymentTargetRecord>,
+    pub disabled_tools: HashSet<String>,
+}
+
+impl GlobalDiagnosticsContext {
+    pub fn load(store: &SkillStore) -> Result<Self> {
+        Ok(Self {
+            adapters: tool_adapters::all_tool_adapters(store),
+            all_deployments: store.list_all_skill_deployment_projections()?,
+            global_targets: store.list_deployment_targets_by_kind(TargetKind::GlobalAgent)?,
+            disabled_tools: tool_service::disabled_tools_set(store),
+        })
+    }
+}
+
 fn build_global_surfaces(
     global_deployments: &[SkillDeploymentProjection],
     skills_by_id: &HashMap<&str, &SkillRecord>,
+    adapters: &[ToolAdapter],
+    global_targets: &[DeploymentTargetRecord],
+    disabled_tools: &HashSet<String>,
 ) -> HashMap<String, Vec<GlobalSkillSurface>> {
+    // Index registered `global_agent` targets first so disabled targets (M7) and
+    // explicitly relocated roots take precedence over adapter defaults.
+    let mut registered_agents: HashSet<&str> = HashSet::new();
+    let mut readers_by_norm_dir: HashMap<String, Vec<(String, String)>> = HashMap::new();
+
+    for target in global_targets {
+        if target.kind != TargetKind::GlobalAgent {
+            continue;
+        }
+        registered_agents.insert(target.agent_key.as_str());
+        if !target.enabled || disabled_tools.contains(&target.agent_key) {
+            continue;
+        }
+        let norm_dir = target_registry::normalize_platform_dir_key(&target.skills_dir);
+        if norm_dir.is_empty() {
+            continue;
+        }
+        let entry = readers_by_norm_dir.entry(norm_dir).or_default();
+        if !entry.iter().any(|(agent, _)| agent == &target.agent_key) {
+            entry.push((target.agent_key.clone(), target.id.clone()));
+        }
+    }
+
+    // Also include enabled adapters pointing at the same physical global directory
+    // even if they do not yet have a `deployment_targets` row of their own (M10).
+    for adapter in adapters {
+        if registered_agents.contains(adapter.key.as_str())
+            || disabled_tools.contains(&adapter.key)
+        {
+            continue;
+        }
+        let dir_str = adapter
+            .override_skills_dir
+            .clone()
+            .unwrap_or_else(|| adapter.skills_dir().to_string_lossy().to_string());
+        let norm_dir = target_registry::normalize_platform_dir_key(&dir_str);
+        if norm_dir.is_empty() {
+            continue;
+        }
+        let entry = readers_by_norm_dir.entry(norm_dir).or_default();
+        if !entry.iter().any(|(agent, _)| agent == &adapter.key) {
+            entry.push((
+                adapter.key.clone(),
+                target_registry::global_target_id(&adapter.key),
+            ));
+        }
+    }
+
     let mut by_agent: HashMap<String, Vec<GlobalSkillSurface>> = HashMap::new();
+    let mut emitted: HashSet<(String, String)> = HashSet::new();
+
     for dep in global_deployments {
-        if dep.target_kind != TargetKind::GlobalAgent || !dep.enabled || dep.status != "ok" {
+        if dep.target_kind != TargetKind::GlobalAgent
+            || !dep.is_effectively_enabled()
+            || disabled_tools.contains(&dep.agent_key)
+            || dep.status != "ok"
+        {
             continue;
         }
         let Some(skill) = skills_by_id.get(dep.skill_id.as_str()) else {
@@ -145,17 +224,42 @@ fn build_global_surfaces(
         // name only when frontmatter `name:` is absent or unreadable.
         let frontmatter_name = resolve_skill_frontmatter_name(target_dir, &skill.name);
         let normalized_name = normalized_frontmatter_key(&frontmatter_name);
-        by_agent
-            .entry(dep.agent_key.clone())
-            .or_default()
-            .push(GlobalSkillSurface {
-                agent_key: dep.agent_key.clone(),
-                target_id: dep.target_id.clone(),
-                target_path: dep.target_path.clone(),
-                skill_id: dep.skill_id.clone(),
-                frontmatter_name,
-                normalized_name,
-            });
+        let norm_target_path = target_registry::normalize_platform_dir_key(&dep.target_path);
+
+        let mut push_surface = |agent_key: String, target_id: String| {
+            if !emitted.insert((agent_key.clone(), norm_target_path.clone())) {
+                return;
+            }
+            by_agent
+                .entry(agent_key.clone())
+                .or_default()
+                .push(GlobalSkillSurface {
+                    agent_key,
+                    target_id,
+                    target_path: dep.target_path.clone(),
+                    skill_id: dep.skill_id.clone(),
+                    frontmatter_name: frontmatter_name.clone(),
+                    normalized_name: normalized_name.clone(),
+                });
+        };
+
+        push_surface(dep.agent_key.clone(), dep.target_id.clone());
+
+        // Expand across all enabled global readers sharing this physical global root (M10).
+        let physical_root = if !dep.target_skills_dir.trim().is_empty() {
+            dep.target_skills_dir.clone()
+        } else {
+            Path::new(&dep.target_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        let norm_root = target_registry::normalize_platform_dir_key(&physical_root);
+        if let Some(shared_readers) = readers_by_norm_dir.get(&norm_root) {
+            for (reader_agent, reader_target_id) in shared_readers {
+                push_surface(reader_agent.clone(), reader_target_id.clone());
+            }
+        }
     }
     by_agent
 }
@@ -204,15 +308,33 @@ pub fn diagnose_project_skills(
     skills: &[ProjectSkillInfo],
     all_managed: &[SkillRecord],
 ) -> Result<ProjectDiagnosticsDto> {
-    let adapters = tool_adapters::all_tool_adapters(store);
-    let global_deployments = store.list_all_skill_deployment_projections()?;
-    Ok(diagnose_project_skills_with_context(
+    let ctx = GlobalDiagnosticsContext::load(store)?;
+    Ok(diagnose_project_skills_with_full_context(
         project,
         skills,
         all_managed,
-        &adapters,
-        &global_deployments,
+        &ctx,
     ))
+}
+
+/// Pure diagnostic computation using a pre-loaded [`GlobalDiagnosticsContext`]
+/// so batched project scans avoid redundant SQLite queries while respecting
+/// `deployment_targets.enabled` and shared global root memberships (M7, M10).
+pub fn diagnose_project_skills_with_full_context(
+    project: &ProjectRecord,
+    skills: &[ProjectSkillInfo],
+    all_managed: &[SkillRecord],
+    ctx: &GlobalDiagnosticsContext,
+) -> ProjectDiagnosticsDto {
+    diagnose_project_skills_inner(
+        project,
+        skills,
+        all_managed,
+        &ctx.adapters,
+        &ctx.all_deployments,
+        &ctx.global_targets,
+        &ctx.disabled_tools,
+    )
 }
 
 /// Pure diagnostic computation taking pre-loaded adapters and deployment projections
@@ -224,11 +346,38 @@ pub fn diagnose_project_skills_with_context(
     adapters: &[ToolAdapter],
     all_deployments: &[SkillDeploymentProjection],
 ) -> ProjectDiagnosticsDto {
+    let empty_disabled = HashSet::new();
+    diagnose_project_skills_inner(
+        project,
+        skills,
+        all_managed,
+        adapters,
+        all_deployments,
+        &[],
+        &empty_disabled,
+    )
+}
+
+fn diagnose_project_skills_inner(
+    project: &ProjectRecord,
+    skills: &[ProjectSkillInfo],
+    all_managed: &[SkillRecord],
+    adapters: &[ToolAdapter],
+    all_deployments: &[SkillDeploymentProjection],
+    global_targets: &[DeploymentTargetRecord],
+    disabled_tools: &HashSet<String>,
+) -> ProjectDiagnosticsDto {
     let skills_by_id: HashMap<&str, &SkillRecord> = all_managed
         .iter()
         .map(|skill| (skill.id.as_str(), skill))
         .collect();
-    let global_by_agent = build_global_surfaces(all_deployments, &skills_by_id);
+    let global_by_agent = build_global_surfaces(
+        all_deployments,
+        &skills_by_id,
+        adapters,
+        global_targets,
+        disabled_tools,
+    );
 
     let active_entries: Vec<ActiveProjectEntry> = skills
         .iter()
@@ -262,6 +411,28 @@ pub fn diagnose_project_skills_with_context(
 }
 
 /// Non-blocking overlap and frontmatter name-collision warnings evaluated over
+/// the effective combined read set using a pre-loaded [`GlobalDiagnosticsContext`]
+/// (`CODEX-19`, `AGY-4`, `M7`, `M10`).
+pub fn diagnose_planned_deploy_batch_with_full_context(
+    project: &ProjectRecord,
+    existing_skills: &[ProjectSkillInfo],
+    all_managed: &[SkillRecord],
+    ctx: &GlobalDiagnosticsContext,
+    candidates: &[PlannedDeployCandidate<'_>],
+) -> Vec<Vec<String>> {
+    diagnose_planned_deploy_batch_inner(
+        project,
+        existing_skills,
+        all_managed,
+        &ctx.adapters,
+        &ctx.all_deployments,
+        &ctx.global_targets,
+        &ctx.disabled_tools,
+        candidates,
+    )
+}
+
+/// Non-blocking overlap and frontmatter name-collision warnings evaluated over
 /// the effective combined read set (existing active project skills + all proposed
 /// deployments in the current plan batch) (`CODEX-19`, `AGY-4`).
 pub fn diagnose_planned_deploy_batch(
@@ -272,11 +443,41 @@ pub fn diagnose_planned_deploy_batch(
     all_deployments: &[SkillDeploymentProjection],
     candidates: &[PlannedDeployCandidate<'_>],
 ) -> Vec<Vec<String>> {
+    let empty_disabled = HashSet::new();
+    diagnose_planned_deploy_batch_inner(
+        project,
+        existing_skills,
+        all_managed,
+        adapters,
+        all_deployments,
+        &[],
+        &empty_disabled,
+        candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_planned_deploy_batch_inner(
+    project: &ProjectRecord,
+    existing_skills: &[ProjectSkillInfo],
+    all_managed: &[SkillRecord],
+    adapters: &[ToolAdapter],
+    all_deployments: &[SkillDeploymentProjection],
+    global_targets: &[DeploymentTargetRecord],
+    disabled_tools: &HashSet<String>,
+    candidates: &[PlannedDeployCandidate<'_>],
+) -> Vec<Vec<String>> {
     let skills_by_id: HashMap<&str, &SkillRecord> = all_managed
         .iter()
         .map(|skill| (skill.id.as_str(), skill))
         .collect();
-    let global_by_agent = build_global_surfaces(all_deployments, &skills_by_id);
+    let global_by_agent = build_global_surfaces(
+        all_deployments,
+        &skills_by_id,
+        adapters,
+        global_targets,
+        disabled_tools,
+    );
 
     // Build effective active project entries: existing active skills + all proposed batch entries.
     let mut effective_entries: Vec<ActiveProjectEntry> = existing_skills
@@ -1106,6 +1307,238 @@ mod tests {
                 .any(|w| w.contains("Cross-scope frontmatter name collision") && w.contains("cursor")),
             "expected cross-scope collision from live-renamed global copy: {:?}",
             cursor_warnings[0]
+        );
+    }
+
+    #[test]
+    fn r2_m7_disabled_global_targets_do_not_produce_overlap_warnings() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let center = scratch.path().join("center/shared-skill");
+        write_skill(&center, "shared-skill", "# Shared");
+        let skill = make_skill_record("s-shared", "shared-skill", &center);
+        store.insert_skill(&skill).unwrap();
+
+        let shared_global_root = scratch.path().join("home/.agents/skills");
+        let shared_global_skill = shared_global_root.join("shared-skill");
+        write_skill(&shared_global_skill, "shared-skill", "# Shared");
+        for (id, tool) in [("t-cline", "cline"), ("t-warp", "warp")] {
+            store
+                .insert_target(&SkillTargetRecord {
+                    id: id.to_string(),
+                    skill_id: "s-shared".to_string(),
+                    tool: tool.to_string(),
+                    target_path: shared_global_skill.to_string_lossy().to_string(),
+                    mode: "copy".to_string(),
+                    status: "ok".to_string(),
+                    synced_at: Some(10),
+                    last_error: None,
+                    source_hash: None,
+                })
+                .unwrap();
+        }
+
+        // Disable both parent `deployment_targets` while leaving child `deployments.enabled = 1`.
+        for target_id in ["global:cline", "global:warp"] {
+            let mut target = store.get_deployment_target(target_id).unwrap().unwrap();
+            target.enabled = false;
+            store.upsert_deployment_target(&target).unwrap();
+        }
+
+        let repo = scratch.path().join("repo");
+        let proj_skill = repo.join(".agents/skills/shared-skill");
+        write_skill(&proj_skill, "shared-skill", "# Shared");
+        let project = ProjectRecord {
+            id: "p-m7".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            workspace_type: "project".to_string(),
+            linked_agent_key: None,
+            linked_agent_name: None,
+            disabled_path: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let diag = diagnose_project_skills(
+            &store,
+            &project,
+            &[make_project_skill(
+                &proj_skill,
+                "shared-skill",
+                "shared-skill",
+                "antigravity",
+                Some("s-shared"),
+                true,
+            )],
+            std::slice::from_ref(&skill),
+        )
+        .unwrap();
+        assert!(
+            diag.overlaps.is_empty(),
+            "disabled global targets must not produce active overlap warnings: {:?}",
+            diag.overlaps
+        );
+    }
+
+    #[test]
+    fn r2_m10_shared_global_root_single_physical_install_warns_all_enabled_readers() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let center = scratch.path().join("center/shared-skill");
+        write_skill(&center, "shared-skill", "# Shared");
+        let skill = make_skill_record("s-shared", "shared-skill", &center);
+        store.insert_skill(&skill).unwrap();
+
+        // Configure BOTH `cline` and `warp` on the same physical global directory,
+        // but place ONLY ONE tracked `cline` deployment row there (no `warp` row).
+        let shared_global_root = scratch.path().join("home/.agents/skills");
+        let shared_global_skill = shared_global_root.join("shared-skill");
+        write_skill(&shared_global_skill, "shared-skill", "# Shared");
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({
+                    "cline": shared_global_root,
+                    "warp": shared_global_root,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-cline-only".to_string(),
+                skill_id: "s-shared".to_string(),
+                tool: "cline".to_string(),
+                target_path: shared_global_skill.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let repo = scratch.path().join("repo");
+        let proj_skill = repo.join(".agents/skills/shared-skill");
+        write_skill(&proj_skill, "shared-skill", "# Shared");
+        let project = ProjectRecord {
+            id: "p-m10".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            workspace_type: "project".to_string(),
+            linked_agent_key: None,
+            linked_agent_name: None,
+            disabled_path: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let diag = diagnose_project_skills(
+            &store,
+            &project,
+            &[make_project_skill(
+                &proj_skill,
+                "shared-skill",
+                "shared-skill",
+                "antigravity",
+                Some("s-shared"),
+                true,
+            )],
+            std::slice::from_ref(&skill),
+        )
+        .unwrap();
+        let agents: Vec<&str> = diag.overlaps.iter().map(|o| o.agent_key.as_str()).collect();
+        assert!(
+            agents.contains(&"cline"),
+            "expected owning reader cline in overlaps, got {agents:?}"
+        );
+        assert!(
+            agents.contains(&"warp"),
+            "expected shared-root enabled reader warp in overlaps, got {agents:?}"
+        );
+
+        // Self-overlap suppression still holds when a linked workspace points directly at `shared_global_root`.
+        let linked = ProjectRecord {
+            id: "p-m10-linked".to_string(),
+            name: "Shared Global".to_string(),
+            path: shared_global_root.to_string_lossy().to_string(),
+            workspace_type: "linked".to_string(),
+            linked_agent_key: Some("warp".to_string()),
+            linked_agent_name: Some("Shared Global".to_string()),
+            disabled_path: None,
+            sort_order: 1,
+            created_at: 2,
+            updated_at: 2,
+        };
+        let linked_diag = diagnose_project_skills(
+            &store,
+            &linked,
+            &[make_project_skill(
+                &shared_global_skill,
+                "shared-skill",
+                "shared-skill",
+                "warp",
+                Some("s-shared"),
+                true,
+            )],
+            std::slice::from_ref(&skill),
+        )
+        .unwrap();
+        assert!(
+            linked_diag.overlaps.is_empty(),
+            "linked workspace at shared global root must not self-overlap: {:?}",
+            linked_diag.overlaps
+        );
+
+        // Disabling `warp`'s global target removes `warp` from overlap warnings while keeping `cline`.
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:warp".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "warp".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Warp".to_string(),
+                skills_dir: shared_global_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: false,
+                hidden: false,
+                created_at: 1,
+                updated_at: 2,
+            })
+            .unwrap();
+        let after_disable = diagnose_project_skills(
+            &store,
+            &project,
+            &[make_project_skill(
+                &proj_skill,
+                "shared-skill",
+                "shared-skill",
+                "antigravity",
+                Some("s-shared"),
+                true,
+            )],
+            &[skill],
+        )
+        .unwrap();
+        let after_agents: Vec<&str> = after_disable
+            .overlaps
+            .iter()
+            .map(|o| o.agent_key.as_str())
+            .collect();
+        assert!(after_agents.contains(&"cline"));
+        assert!(
+            !after_agents.contains(&"warp"),
+            "disabled shared-root reader must not receive overlap warnings: {after_agents:?}"
         );
     }
 }

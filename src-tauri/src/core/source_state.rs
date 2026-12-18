@@ -401,6 +401,22 @@ fn finish_keeping_local_unlocked(store: &SkillStore, skill_id: &str) {
     clear_keeping_local(skill_id);
 }
 
+/// Whether `skill_id` has an unfinished source transition (an interrupted
+/// `keep-local`, a dropped merge awaiting recovery, or a leftover upstream
+/// `fork-baseline.<id>.json` waiting for conversion/cleanup). Automatic
+/// checkpoint seeding skips these skills until recovery completes (M3).
+pub fn has_pending_source_transition(skill_id: &str) -> bool {
+    let keeping_local = pending::keeping_local_marker_for(skill_id)
+        .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+    let dropping = pending::dropping_dir_for(skill_id)
+        .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+    let pending_merge = pending::dir_for(skill_id)
+        .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+    let has_upstream_baseline = fork_files::path_for(ForkConcern::Baseline, skill_id)
+        .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+    keeping_local || dropping || pending_merge || has_upstream_baseline
+}
+
 /// Whether `skill` has no source in either record: the database, and the
 /// synced metadata the next reindex reads. A local row whose synced record
 /// names a source was made local by a keep-local stopped before writing

@@ -305,18 +305,25 @@ pub fn record_checkpoint_unlocked(
 /// Convert an existing upstream baseline (`fork-baseline.<id>.json`) to a
 /// durable local checkpoint (`fork-checkpoint.<id>.json`) while preserving its
 /// base tree and file manifest so pre-existing local edits stay visible until
-/// checkpointed (CODEX-7, CODEX-8).
+/// checkpointed (CODEX-7, CODEX-8, M2).
 ///
 /// Fails closed if an existing baseline or checkpoint is unreadable, or if
-/// `baselines.git` cannot verify/pin the tree. If no upstream baseline exists,
-/// snapshots `central_path` as a fresh checkpoint.
+/// `baselines.git` cannot verify/pin a recoverable tree (including when an
+/// upstream baseline was recorded with `tree_id = None` and local edits are
+/// already present). If the recorded tree is absent from `baselines.git` but
+/// the live library copy still matches the upstream baseline, captures and
+/// pins the live tree so the resulting checkpoint is revertible. If no
+/// upstream baseline exists, snapshots `central_path` as a fresh checkpoint.
 /// Caller holds the repo lock.
 pub fn convert_to_checkpoint_unlocked(skill_id: &str, central_path: &Path) -> Result<Baseline> {
     if let Some(existing) = load_checkpoint_record(skill_id)? {
-        if let Some(tree_id) = existing.baseline.tree_id.as_deref() {
-            let base = BaseStore::open().context("failed to open local baseline object store")?;
-            base.ensure_tree_pinned(skill_id, &existing.baseline.revision, tree_id)?;
-        }
+        let Some(tree_id) = existing.baseline.tree_id.as_deref() else {
+            bail!(
+                "existing checkpoint for {skill_id} has no local base tree and cannot be reverted"
+            );
+        };
+        let base = BaseStore::open().context("failed to open local baseline object store")?;
+        base.ensure_tree_pinned(skill_id, &existing.baseline.revision, tree_id)?;
         return Ok(existing.baseline);
     }
 
@@ -337,20 +344,73 @@ pub fn convert_to_checkpoint_unlocked(skill_id: &str, central_path: &Path) -> Re
     record.baseline.recorded_at = chrono::Utc::now().timestamp();
     validate_baseline_record(skill_id, &record)?;
 
+    let base = BaseStore::open().context("failed to open local baseline object store")?;
     if let Some(tree_id) = record.baseline.tree_id.as_deref() {
-        let base = BaseStore::open().context("failed to open local baseline object store")?;
-        let previous_ref = base.read_ref_target(skill_id);
-        base.ensure_tree_pinned(skill_id, &new_revision, tree_id)?;
-        if let Err(err) = fork_files::write_unlocked(ForkConcern::Checkpoint, skill_id, &record) {
-            base.restore_ref_target(skill_id, previous_ref);
-            return Err(err).context("failed to write converted checkpoint manifest");
+        let tree_oid = Oid::from_str(tree_id)
+            .with_context(|| format!("invalid baseline tree id {tree_id:?} for {skill_id}"))?;
+        if base.repo.find_tree(tree_oid).is_ok() {
+            let base_blobs = read_base_tree_blobs(tree_id)?;
+            verify_manifest_matches_base_blobs(skill_id, &record.baseline.files, &base_blobs)?;
+
+            let previous_ref = base.read_ref_target(skill_id);
+            base.ensure_tree_pinned(skill_id, &new_revision, tree_id)?;
+            if let Err(err) = fork_files::write_unlocked(ForkConcern::Checkpoint, skill_id, &record)
+            {
+                base.restore_ref_target(skill_id, previous_ref);
+                return Err(err).context("failed to write converted checkpoint manifest");
+            }
+            return Ok(record.baseline);
         }
-    } else {
-        fork_files::write_unlocked(ForkConcern::Checkpoint, skill_id, &record)
-            .context("failed to write converted checkpoint manifest")?;
     }
 
-    Ok(record.baseline)
+    // No recoverable tree in `baselines.git`: only synthesize a checkpoint tree
+    // from the live library copy when it still matches the upstream baseline.
+    drop(base);
+    let validated = validated_library_dir(skill_id, &central_path.to_string_lossy())?;
+    let snapshot = capture_checkpoint_snapshot(skill_id, &validated, None, true)?;
+    if !snapshot_matches_baseline_record(&snapshot.record, &record) {
+        bail!(
+            "cannot convert upstream baseline for {skill_id} to a local checkpoint: base tree is unavailable in local base store and local edits are present"
+        );
+    }
+    let published = publish_checkpoint_snapshot_unlocked(skill_id, snapshot)?;
+    Ok(published.baseline)
+}
+
+fn snapshot_matches_baseline_record(live: &BaselineRecord, recorded: &BaselineRecord) -> bool {
+    let live_files: BTreeMap<&str, &str> = live
+        .baseline
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.sha256.as_str()))
+        .collect();
+    let recorded_files: BTreeMap<&str, &str> = recorded
+        .baseline
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.sha256.as_str()))
+        .collect();
+    if live_files != recorded_files {
+        return false;
+    }
+
+    if let Some(expected_ignores) = recorded.gitignores.as_deref() {
+        let live_ignores: BTreeMap<&str, &str> = live
+            .gitignores
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|file| (file.path.as_str(), file.sha256.as_str()))
+            .collect();
+        let recorded_ignores: BTreeMap<&str, &str> = expected_ignores
+            .iter()
+            .map(|file| (file.path.as_str(), file.sha256.as_str()))
+            .collect();
+        if live_ignores != recorded_ignores {
+            return false;
+        }
+    }
+    true
 }
 
 /// Snapshot every `local` or `import` skill that currently lacks a
@@ -421,6 +481,22 @@ pub fn seed_missing_local_checkpoints(
                 file_count: None,
                 message: Some(
                     "a library sync conflict on this skill is pending; resolve it first"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
+
+        if crate::core::source_state::has_pending_source_transition(&skill.id) {
+            entries.push(SeedCheckpointEntry {
+                skill_id: skill.id.clone(),
+                name: skill.name.clone(),
+                source_type: skill.source_type.clone(),
+                status: SeedCheckpointStatus::Skipped,
+                revision: None,
+                file_count: None,
+                message: Some(
+                    "a source transition is pending on this skill; finish recovery first"
                         .to_string(),
                 ),
             });
@@ -715,6 +791,7 @@ pub fn revert_to_baseline(
         .with_context(|| missing_base_tree_message(&skill))?;
 
     let base_blobs = read_base_tree_blobs(tree_id)?;
+    verify_manifest_matches_base_blobs(&skill.name, &record.baseline.files, &base_blobs)?;
     let base_ignores = recorded_ignore_bytes(&record)?;
     let case_insensitive = dir_is_case_insensitive(&library);
     let pre_revert_lib_hash = content_hash::hash_directory(&library)?;
@@ -1162,6 +1239,10 @@ fn plan_copy_target_refresh(
                 clean_to_refresh.push(target);
             }
             sync_engine::TargetState::RealDir => {
+                if copy_target_has_protected_metadata(target_path) {
+                    skipped_diverged.push(target.target_path.clone());
+                    continue;
+                }
                 let copy_hash = match content_hash::hash_directory(target_path) {
                     Ok(hash) => hash,
                     Err(_) => {
@@ -1269,10 +1350,19 @@ fn apply_copy_target_refresh(
         store.insert_target(&updated_target)?;
     }
 
+    let mut skipped_diverged = plan.skipped_diverged;
+
     for target in plan.clean_to_refresh {
+        let target_path = Path::new(&target.target_path);
+        if target_path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_dir())
+            && copy_target_has_protected_metadata(target_path)
+        {
+            skipped_diverged.push(target.target_path.clone());
+            continue;
+        }
         sync_engine::sync_skill(
             library,
-            Path::new(&target.target_path),
+            target_path,
             sync_engine::SyncMode::Copy,
             sync_engine::ReplacePolicy::Recorded {
                 mode: target.mode.as_str(),
@@ -1288,9 +1378,30 @@ fn apply_copy_target_refresh(
         store.insert_target(&updated_target)?;
     }
 
+    skipped_diverged.sort();
+    skipped_diverged.dedup();
     // All clean copies are now caught up; clear pending ignore-rule markers.
     forget_replaced_ignore_files(skill_id)?;
-    Ok(plan.skipped_diverged)
+    Ok(skipped_diverged)
+}
+
+/// Whether a live copy-mode deployment directory contains `.git` metadata
+/// (at root or nested) or unrepresented symlinks/special entries that
+/// `sync_skill` would destroy on replacement (B1). Fails closed on walk error.
+fn copy_target_has_protected_metadata(target_path: &Path) -> bool {
+    for entry in WalkDir::new(target_path).min_depth(1).follow_links(false) {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        if entry.file_name() == ".git" {
+            return true;
+        }
+        let ft = entry.file_type();
+        if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+            return true;
+        }
+    }
+    false
 }
 
 // ── staging, case resolution, mode restoration & concurrent guards ──
@@ -1534,6 +1645,51 @@ fn read_base_tree_blobs(tree_id: &str) -> Result<BTreeMap<String, (Vec<u8>, bool
         return Err(err);
     }
     Ok(blobs)
+}
+
+/// Verify that the synced baseline manifest's file set and folded SHA-256
+/// digests match the blobs loaded from `BaseStore` before approving any revert
+/// preview or apply (M1).
+fn verify_manifest_matches_base_blobs(
+    skill_name: &str,
+    manifest_files: &[BaselineFile],
+    base_blobs: &BTreeMap<String, (Vec<u8>, bool)>,
+) -> Result<()> {
+    let mut manifest_map: BTreeMap<&str, &str> = BTreeMap::new();
+    for entry in manifest_files {
+        if manifest_map
+            .insert(entry.path.as_str(), entry.sha256.as_str())
+            .is_some()
+        {
+            bail!(
+                "cannot revert {skill_name}: baseline manifest contains duplicate path {:?}",
+                entry.path
+            );
+        }
+    }
+
+    if manifest_map.len() != base_blobs.len() {
+        bail!(
+            "cannot revert {skill_name}: baseline manifest ({} files) does not match local base tree ({} files)",
+            manifest_map.len(),
+            base_blobs.len()
+        );
+    }
+
+    for (path, (bytes, _)) in base_blobs {
+        let Some(&recorded_sha) = manifest_map.get(path.as_str()) else {
+            bail!(
+                "cannot revert {skill_name}: local base tree path {path:?} is missing from baseline manifest"
+            );
+        };
+        let actual_sha = folded_sha256(bytes);
+        if actual_sha != recorded_sha {
+            bail!(
+                "cannot revert {skill_name}: baseline manifest digest for {path:?} ({recorded_sha}) contradicts local base tree ({actual_sha})"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn recorded_ignore_bytes(record: &BaselineRecord) -> Result<BTreeMap<String, Option<Vec<u8>>>> {

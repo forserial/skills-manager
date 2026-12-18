@@ -1712,24 +1712,54 @@ fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
     Ok(items)
 }
 
-fn deployment_matches_agent(
+enum DeployedToFilter {
+    Adapter(tool_adapters::ToolAdapter),
+    RegisteredTarget(String),
+}
+
+fn resolve_deployed_to_filter(
+    store: &SkillStore,
+    raw_agent: &str,
+) -> anyhow::Result<DeployedToFilter> {
+    if let Some(adapter) = tool_adapters::find_adapter_with_store(store, raw_agent) {
+        return Ok(DeployedToFilter::Adapter(adapter));
+    }
+    let trimmed = raw_agent.trim();
+    if !trimmed.is_empty() {
+        let targets = store.list_deployment_targets()?;
+        if targets
+            .iter()
+            .any(|target| target.agent_key.eq_ignore_ascii_case(trimmed) || target.id == trimmed)
+        {
+            return Ok(DeployedToFilter::RegisteredTarget(trimmed.to_string()));
+        }
+    }
+    Err(anyhow!("unknown agent: {raw_agent}"))
+}
+
+fn deployment_matches_filter(
     proj: &app_lib::core::target_registry::SkillDeploymentProjection,
-    adapter: &tool_adapters::ToolAdapter,
+    filter: &DeployedToFilter,
 ) -> bool {
     use app_lib::core::target_registry::TargetKind;
-    if !proj.enabled || proj.status != "ok" {
+    if !proj.is_effectively_enabled() || proj.status != "ok" {
         return false;
     }
-    match proj.target_kind {
-        TargetKind::GlobalAgent | TargetKind::AgentInstance | TargetKind::LinkedWorkspace => {
-            proj.agent_key == adapter.key
-        }
-        TargetKind::ProjectDir => {
-            proj.agent_key == adapter.key
-                || proj
-                    .instance_key
-                    .as_deref()
-                    .is_some_and(|rel_dir| adapter.reads_project_relative_dir(rel_dir))
+    match filter {
+        DeployedToFilter::Adapter(adapter) => match proj.target_kind {
+            TargetKind::GlobalAgent | TargetKind::AgentInstance | TargetKind::LinkedWorkspace => {
+                proj.agent_key == adapter.key
+            }
+            TargetKind::ProjectDir => {
+                proj.agent_key == adapter.key
+                    || proj
+                        .instance_key
+                        .as_deref()
+                        .is_some_and(|rel_dir| adapter.reads_project_relative_dir(rel_dir))
+            }
+        },
+        DeployedToFilter::RegisteredTarget(query) => {
+            proj.agent_key.eq_ignore_ascii_case(query) || proj.target_id == *query
         }
     }
 }
@@ -1749,20 +1779,16 @@ fn list_skills_filtered(
     let preset_id = preset_ref
         .map(|reference| resolve_scenario(store, reference).map(|preset| preset.id))
         .transpose()?;
-    let deployed_adapter = match deployed_to {
-        Some(agent) => Some(
-            tool_adapters::find_adapter_with_store(store, agent)
-                .ok_or_else(|| anyhow!("unknown agent: {agent}"))?,
-        ),
-        None => None,
-    };
+    let deployed_filter = deployed_to
+        .map(|agent| resolve_deployed_to_filter(store, agent))
+        .transpose()?;
     let unified_deployed_skill_ids: Option<std::collections::HashSet<String>> =
-        if let Some(ref adapter) = deployed_adapter {
+        if let Some(ref filter) = deployed_filter {
             let projections = store.list_all_skill_deployment_projections()?;
             Some(
                 projections
                     .into_iter()
-                    .filter(|proj| deployment_matches_agent(proj, adapter))
+                    .filter(|proj| deployment_matches_filter(proj, filter))
                     .map(|proj| proj.skill_id)
                     .collect(),
             )
@@ -7004,5 +7030,97 @@ mod project_tests {
         .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "demo");
+    }
+
+    #[test]
+    fn r2_m8_skills_list_deployed_to_accepts_registered_linked_workspace_reader() {
+        let fx = fixture();
+        let linked_root = fx.tmp.path().join("workshop-skills");
+        write_skill(&linked_root.join("demo"), "demo", "# Demo");
+
+        // Register a linked workspace whose `linked_agent_key` is a user-chosen name
+        // (`workshop`) that is NOT a built-in or custom tool adapter.
+        fx.store
+            .insert_project(&app_lib::core::skill_store::ProjectRecord {
+                id: "p-workshop".to_string(),
+                name: "Workshop".to_string(),
+                path: linked_root.to_string_lossy().to_string(),
+                workspace_type: "linked".to_string(),
+                linked_agent_key: Some("workshop".to_string()),
+                linked_agent_name: Some("Workshop".to_string()),
+                disabled_path: None,
+                sort_order: 1,
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+        project_cmd::get_project_detail_internal(&fx.store, "p-workshop").unwrap();
+
+        // `--deployed-to workshop` must resolve the registered linked workspace reader.
+        let by_key = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("workshop"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_key.len(), 1);
+        assert_eq!(by_key[0].name, "demo");
+
+        // `--deployed-to linked:p-workshop` also resolves by target ID.
+        let by_id = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("linked:p-workshop"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].name, "demo");
+
+        // Disabling the linked target suppresses active `--deployed-to` matches (M7)
+        // without turning it into `unknown agent`.
+        let mut target = fx
+            .store
+            .get_deployment_target("linked:p-workshop")
+            .unwrap()
+            .unwrap();
+        target.enabled = false;
+        fx.store.upsert_deployment_target(&target).unwrap();
+        let disabled_res = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("workshop"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(disabled_res.is_empty());
+
+        // Genuinely unknown agents still return `unknown agent`.
+        let err = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("definitely-nonexistent-agent"),
+            false,
+            false,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown agent"), "unexpected error: {err}");
     }
 }

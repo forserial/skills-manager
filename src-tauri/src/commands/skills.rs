@@ -3817,7 +3817,10 @@ pub fn keep_skill_as_local_internal(
         // checking file existence so a blocking/corrupt checkpoint path fails closed.
         let marker_present = crate::core::skill_update_merge::pending::keeping_local_marker_for(&skill.id)
             .is_ok_and(|path| std::fs::symlink_metadata(&path).is_ok());
-        if marker_present {
+        let has_upstream_file =
+            crate::core::fork_files::path_for(crate::core::fork_files::ForkConcern::Baseline, &skill.id)
+                .is_ok_and(|path| std::fs::symlink_metadata(&path).is_ok());
+        if marker_present || has_upstream_file {
             crate::core::baseline::convert_to_checkpoint_unlocked(&skill.id, &library)
                 .map_err(AppError::io)?;
         }

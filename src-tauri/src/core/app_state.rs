@@ -265,7 +265,7 @@ fn initialize_store_inner(
 /// edited or unreadable) is skipped without touching disk or acquiring a lock,
 /// so subsequent opens never auto-accept edits. Per-skill failures are logged
 /// without failing startup.
-fn seed_initial_local_checkpoints_at_startup(store: &SkillStore) {
+pub(crate) fn seed_initial_local_checkpoints_at_startup(store: &SkillStore) {
     let skills = match store.get_all_skills_strict() {
         Ok(skills) => skills,
         Err(err) => {
@@ -278,6 +278,7 @@ fn seed_initial_local_checkpoints_at_startup(store: &SkillStore) {
     let needs_seed = skills.iter().any(|skill| {
         super::baseline::is_checkpoint_source(&skill.source_type)
             && !super::baseline::has_checkpoint_file(&skill.id)
+            && !super::source_state::has_pending_source_transition(&skill.id)
     });
     if !needs_seed {
         return;

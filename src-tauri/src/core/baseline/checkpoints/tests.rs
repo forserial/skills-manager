@@ -1206,3 +1206,136 @@ fn codex21_unix_chmod_only_reverts_in_both_directions_and_preserves_dir_modes() 
     assert_eq!(fs::metadata(dir.join("docs/note.md")).unwrap().permissions().mode() & 0o111, 0);
     assert_eq!(fs::metadata(dir.join("docs")).unwrap().permissions().mode() & 0o777, 0o700);
 }
+
+#[test]
+fn r2_b1_copy_refresh_preserves_copy_only_git_repository_metadata() {
+    let env = test_env();
+    let (skill, dir) = insert_skill(
+        &env.store,
+        "git-copy-skill",
+        "local",
+        &[("SKILL.md", "---\nname: git-copy-skill\n---\nv1\n")],
+    );
+    accept_checkpoint(&env.store, &skill.id, None, false).unwrap();
+
+    // Edit library and sync a copy target to the edited state.
+    fs::write(dir.join("SKILL.md"), "---\nname: git-copy-skill\n---\nv2\n").unwrap();
+    let pre_hash = content_hash::hash_directory(&dir).unwrap();
+    let copy_dir = env.tmp.path().join("agent-copy-with-git");
+    sync_engine::sync_skill(
+        &dir,
+        &copy_dir,
+        sync_engine::SyncMode::Copy,
+        sync_engine::ReplacePolicy::Recorded { mode: "copy" },
+    )
+    .unwrap();
+
+    // Initialize an independent Git repository inside the copy target.
+    git2::Repository::init(&copy_dir).unwrap();
+    let head_path = copy_dir.join(".git").join("HEAD");
+    assert!(head_path.is_file(), "scratch copy repo must have .git/HEAD");
+    let head_before = fs::read_to_string(&head_path).unwrap();
+
+    env.store
+        .insert_target(&SkillTargetRecord {
+            id: "t-git-copy".to_string(),
+            skill_id: skill.id.clone(),
+            tool: "claude_code".to_string(),
+            target_path: copy_dir.to_string_lossy().to_string(),
+            mode: "copy".to_string(),
+            status: "ok".to_string(),
+            synced_at: Some(1),
+            last_error: None,
+            source_hash: Some(pre_hash),
+        })
+        .unwrap();
+
+    // Dry-run preview must report the copy target as skipped/protected.
+    let preview = revert_to_baseline(&env.store, &skill.id, None, true).unwrap();
+    assert_eq!(
+        preview.skipped_diverged_targets,
+        vec![copy_dir.to_string_lossy().to_string()],
+        "dry-run must classify copy target with .git metadata as skipped"
+    );
+
+    // Apply must also skip replacing the copy target and preserve its .git/HEAD.
+    let applied = revert_to_baseline(&env.store, &skill.id, None, false).unwrap();
+    assert_eq!(
+        applied.skipped_diverged_targets,
+        vec![copy_dir.to_string_lossy().to_string()],
+        "apply must classify copy target with .git metadata as skipped"
+    );
+    assert!(head_path.is_file(), "copy target .git/HEAD must survive revert");
+    assert_eq!(fs::read_to_string(&head_path).unwrap(), head_before);
+    assert!(
+        fs::read_to_string(copy_dir.join("SKILL.md"))
+            .unwrap()
+            .contains("\nv2\n"),
+        "skipped copy target must remain untouched"
+    );
+    assert!(
+        fs::read_to_string(dir.join("SKILL.md"))
+            .unwrap()
+            .contains("\nv1\n"),
+        "library copy itself must still revert to baseline"
+    );
+}
+
+#[test]
+fn r2_m1_revert_preview_and_apply_refuse_manifest_inconsistent_with_base_tree() {
+    let env = test_env();
+    let (skill, dir) = insert_skill(
+        &env.store,
+        "manifest-mismatch",
+        "local",
+        &[("SKILL.md", "---\nname: manifest-mismatch\n---\nv1\n")],
+    );
+    accept_checkpoint(&env.store, &skill.id, None, false).unwrap();
+    fs::write(dir.join("SKILL.md"), "---\nname: manifest-mismatch\n---\nv2\n").unwrap();
+
+    // Tamper with ONLY the recorded SHA-256 digest in the synced checkpoint manifest
+    // while keeping a valid-length hex digest and valid tree_id.
+    let mut tampered = load_checkpoint_record(&skill.id).unwrap().unwrap();
+    tampered.baseline.files[0].sha256 = "0".repeat(64);
+    fork_files::write(ForkConcern::Checkpoint, &skill.id, &tampered).unwrap();
+
+    // Full preview and apply must both refuse.
+    let full_preview_err = revert_to_baseline(&env.store, &skill.id, None, true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        full_preview_err.contains("contradicts local base tree"),
+        "unexpected full preview error: {full_preview_err}"
+    );
+    let full_apply_err = revert_to_baseline(&env.store, &skill.id, None, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        full_apply_err.contains("contradicts local base tree"),
+        "unexpected full apply error: {full_apply_err}"
+    );
+
+    // Partial preview and apply must also refuse, leaving live bytes untouched.
+    let partial_preview_err =
+        revert_to_baseline(&env.store, &skill.id, Some(&["SKILL.md".to_string()]), true)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        partial_preview_err.contains("contradicts local base tree"),
+        "unexpected partial preview error: {partial_preview_err}"
+    );
+    let partial_apply_err =
+        revert_to_baseline(&env.store, &skill.id, Some(&["SKILL.md".to_string()]), false)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        partial_apply_err.contains("contradicts local base tree"),
+        "unexpected partial apply error: {partial_apply_err}"
+    );
+    assert!(
+        fs::read_to_string(dir.join("SKILL.md"))
+            .unwrap()
+            .contains("\nv2\n"),
+        "live skill must remain untouched when manifest contradicts base tree"
+    );
+}

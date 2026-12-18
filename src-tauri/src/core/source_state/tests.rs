@@ -1424,3 +1424,139 @@ fn codex8_fork_checkpoint_survives_v10_to_pinned_main_v9_recovery_round_trip() {
         baseline::LocalState::Changed
     );
 }
+
+#[test]
+fn r2_m2_manifest_only_upstream_conversion_requires_recoverable_tree() {
+    let repo = test_repo();
+    // Case 1: upstream baseline has `tree_id = None` AND local edits are present ->
+    // keep-local MUST fail closed, preserving `fork-baseline` and the keeping_local marker,
+    // without creating an unrevertible `tree_id = None` checkpoint.
+    installed_from(&repo.store, "edited-no-tree", &closed_port_url());
+    sync_metadata::write_all_from_db(&repo.store).unwrap();
+
+    let upstream_path = fork_files::path_for(ForkConcern::Baseline, "edited-no-tree").unwrap();
+    let checkpoint_path = fork_files::path_for(ForkConcern::Checkpoint, "edited-no-tree").unwrap();
+    let marker_path = pending::keeping_local_marker_for("edited-no-tree").unwrap();
+
+    let mut manifest_only: serde_json::Value =
+        serde_json::from_slice(&fs::read(&upstream_path).unwrap()).unwrap();
+    manifest_only["tree_id"] = serde_json::Value::Null;
+    fs::write(&upstream_path, serde_json::to_vec_pretty(&manifest_only).unwrap()).unwrap();
+
+    let err = cmd::keep_skill_as_local_internal(&repo.store, "edited-no-tree", false).unwrap_err();
+    assert!(
+        err.message.contains("base tree is unavailable"),
+        "unexpected error: {}",
+        err.message
+    );
+    assert!(
+        upstream_path.is_file(),
+        "upstream fork-baseline must be preserved when conversion fails closed"
+    );
+    assert!(
+        marker_path.is_file(),
+        "keeping_local marker must remain when conversion fails closed"
+    );
+    assert!(
+        !checkpoint_path.exists(),
+        "must not publish an unrevertible checkpoint with tree_id = None"
+    );
+
+    // Case 2: upstream baseline has `tree_id = None` AND the live library matches
+    // the recorded baseline cleanly -> keep-local synthesizes & pins a verified tree!
+    installed_from(&repo.store, "clean-no-tree", &closed_port_url());
+    let clean_dir = central_repo::skills_dir().join("clean-no-tree");
+    // Remove the extra local edit `notes.md` created by `installed_from` so live == baseline.
+    let _ = fs::remove_file(clean_dir.join("notes.md"));
+    sync_metadata::write_all_from_db(&repo.store).unwrap();
+
+    let clean_upstream_path = fork_files::path_for(ForkConcern::Baseline, "clean-no-tree").unwrap();
+    let mut clean_manifest_only: serde_json::Value =
+        serde_json::from_slice(&fs::read(&clean_upstream_path).unwrap()).unwrap();
+    clean_manifest_only["tree_id"] = serde_json::Value::Null;
+    fs::write(
+        &clean_upstream_path,
+        serde_json::to_vec_pretty(&clean_manifest_only).unwrap(),
+    )
+    .unwrap();
+
+    cmd::keep_skill_as_local_internal(&repo.store, "clean-no-tree", false).unwrap();
+    let cp = baseline::load_checkpoint("clean-no-tree")
+        .unwrap()
+        .expect("clean manifest-only upstream baseline must convert to a verified checkpoint");
+    let tree_id = cp
+        .tree_id
+        .as_deref()
+        .expect("converted checkpoint must have a verified tree_id");
+    assert!(baseline::base_store_has_tree(tree_id));
+    assert!(!clean_upstream_path.exists());
+}
+
+#[test]
+fn r2_m3_startup_seeder_skips_pending_keep_local_conversion() {
+    let repo = test_repo();
+    installed_from(&repo.store, "pending-kl", &closed_port_url());
+    sync_metadata::write_all_from_db(&repo.store).unwrap();
+
+    let upstream_path = fork_files::path_for(ForkConcern::Baseline, "pending-kl").unwrap();
+    let checkpoint_path = fork_files::path_for(ForkConcern::Checkpoint, "pending-kl").unwrap();
+    let marker_path = pending::keeping_local_marker_for("pending-kl").unwrap();
+    let original_tree = baseline::load("pending-kl")
+        .unwrap()
+        .expect("upstream baseline")
+        .tree_id
+        .expect("upstream tree");
+
+    // Temporarily move `baselines.git` aside and block it with a file so keep-local
+    // saves the local row + keeps the `keeping_local` marker while deferring conversion.
+    let base_store_dir = central_repo::cache_dir().join("baselines.git");
+    let base_store_backup = repo._tmp.path().join("baselines.git.saved");
+    fs::rename(&base_store_dir, &base_store_backup).unwrap();
+    fs::write(&base_store_dir, "temporarily blocked").unwrap();
+
+    let err = cmd::keep_skill_as_local_internal(&repo.store, "pending-kl", false).unwrap_err();
+    assert!(!err.message.is_empty());
+    assert!(marker_path.is_file());
+    assert!(upstream_path.is_file());
+    assert!(!checkpoint_path.exists());
+
+    // Simulate startup while `baselines.git` is still unavailable:
+    // recovery defers, and startup seeding MUST skip `pending-kl` instead of
+    // snapshotting the live edited directory as a brand-new checkpoint.
+    recover_at_startup(&repo.store);
+    crate::core::app_state::seed_initial_local_checkpoints_at_startup(&repo.store);
+    let seed_report = baseline::seed_missing_local_checkpoints(&repo.store, false).unwrap();
+    assert_eq!(seed_report.seeded, 0);
+    assert!(
+        seed_report.skills.iter().any(|entry| {
+            entry.skill_id == "pending-kl"
+                && entry.status == baseline::SeedCheckpointStatus::Skipped
+        }),
+        "seeder must explicitly skip skills with a pending source transition"
+    );
+    assert!(
+        !checkpoint_path.exists(),
+        "seeder must not create a checkpoint from edited contents before keep-local finishes"
+    );
+
+    // Restore `baselines.git` and run startup recovery -> completes conversion
+    // against the original pre-edit upstream baseline, preserving local edits!
+    fs::remove_file(&base_store_dir).unwrap();
+    fs::rename(&base_store_backup, &base_store_dir).unwrap();
+    recover_at_startup(&repo.store);
+
+    assert!(!marker_path.exists(), "recovery must clear keeping_local marker");
+    assert!(!upstream_path.exists(), "recovery must remove superseded upstream baseline");
+    let cp = baseline::load_checkpoint("pending-kl")
+        .unwrap()
+        .expect("converted checkpoint");
+    assert_eq!(cp.tree_id.as_deref(), Some(original_tree.as_str()));
+    let skill = stored(&repo.store, "pending-kl");
+    let changes = baseline::local_changes(&repo.store, &skill).unwrap();
+    assert_eq!(
+        changes.state,
+        baseline::LocalState::Changed,
+        "pre-edit local change (`notes.md`) must remain visible after deferred recovery"
+    );
+    assert!(changes.files.iter().any(|f| f.path == "notes.md"));
+}

@@ -760,47 +760,42 @@ impl SkillStore {
             return Ok(());
         }
 
-        // In autocommit mode, execute the legacy `INSERT OR REPLACE INTO skill_targets`
-        // directly first so SQLite `BEFORE INSERT ... RAISE(FAIL)` triggers preserve their
-        // SQLite autocommit semantics (not rolled back by an outer wrapper transaction).
-        // Then sync `deployment_targets` + `deployments` atomically, compensating the
-        // legacy row if the unified sync fails.
-        let previous = read_previous(&conn)?;
-        write_legacy(&conn)?;
+        // In autocommit mode, wrap both writes in a single `BEGIN IMMEDIATE`
+        // transaction so normal inserts publish one atomic durable WAL commit
+        // (M11). Because `write_legacy` is the very first write in the
+        // transaction, if a `BEFORE INSERT ... RAISE(FAIL)` trigger aborts it,
+        // committing preserves the trigger's own side-effects (matching SQLite
+        // autocommit) without persisting anything to `skill_targets` or
+        // `deployments`. Any failure in `sync_unified` rolls back both tables.
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let previous = match read_previous(&conn) {
+            Ok(prev) => prev,
+            Err(err) => {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                }
+                return Err(err.into());
+            }
+        };
 
-        let sync_result = (|| -> rusqlite::Result<()> {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            sync_unified(&tx, previous.as_ref().map(|row| row.target_path.as_str()))?;
-            tx.commit()?;
-            Ok(())
-        })();
-
-        if let Err(err) = sync_result {
-            if let Some(prev) = previous {
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    params![
-                        prev.id,
-                        prev.skill_id,
-                        prev.tool,
-                        prev.target_path,
-                        prev.mode,
-                        prev.status,
-                        prev.synced_at,
-                        prev.last_error,
-                        prev.source_hash,
-                    ],
-                );
-            } else {
-                let _ = conn.execute(
-                    "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
-                    params![target.skill_id, target.tool],
-                );
+        if let Err(err) = write_legacy(&conn) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("COMMIT;");
             }
             return Err(err.into());
         }
 
+        if let Err(err) = sync_unified(
+            &conn,
+            previous.as_ref().map(|row| row.target_path.as_str()),
+        ) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            return Err(err.into());
+        }
+
+        conn.execute_batch("COMMIT;")?;
         Ok(())
     }
 

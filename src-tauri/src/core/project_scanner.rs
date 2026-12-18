@@ -1,7 +1,14 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{content_hash, skill_metadata};
+
+static NEXT_SCAN_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_scan_generation() -> u64 {
+    NEXT_SCAN_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Lightweight config describing where an agent keeps project-level skills.
 #[derive(Debug, Clone)]
@@ -69,6 +76,11 @@ pub struct DirScanReport {
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceScanReport {
     pub root_accessible: bool,
+    /// Monotonic scan generation captured before observing the filesystem so
+    /// reconciliation rejects stale scans that finish after newer commits (M4).
+    pub observed_gen: u64,
+    /// Wall-clock timestamp (ms) captured before observing the filesystem.
+    pub observed_at_ms: i64,
     pub skills: Vec<ProjectSkillInfo>,
     pub dangling_links: Vec<DanglingSkillEntry>,
     pub dir_reports: Vec<DirScanReport>,
@@ -82,6 +94,12 @@ impl WorkspaceScanReport {
                 .iter()
                 .find(|r| r.agent == agent)
                 .is_some_and(|r| r.complete)
+    }
+
+    /// True only when the workspace root was accessible AND every configured
+    /// skills directory pair was read without I/O errors (M9).
+    pub fn is_complete(&self) -> bool {
+        self.root_accessible && self.dir_reports.iter().all(|r| r.complete)
     }
 }
 
@@ -103,15 +121,21 @@ pub fn scan_project_workspace(
     project_path: &Path,
     agent_configs: &[AgentSkillConfig],
 ) -> WorkspaceScanReport {
+    let observed_gen = next_scan_generation();
+    let observed_at_ms = chrono::Utc::now().timestamp_millis();
     if std::fs::read_dir(project_path).is_err() {
         return WorkspaceScanReport {
             root_accessible: false,
+            observed_gen,
+            observed_at_ms,
             ..Default::default()
         };
     }
 
     let mut report = WorkspaceScanReport {
         root_accessible: true,
+        observed_gen,
+        observed_at_ms,
         ..Default::default()
     };
 
@@ -161,15 +185,21 @@ pub fn scan_linked_workspace(
     agent_display_name: &str,
     recursive: bool,
 ) -> WorkspaceScanReport {
+    let observed_gen = next_scan_generation();
+    let observed_at_ms = chrono::Utc::now().timestamp_millis();
     if std::fs::read_dir(skills_root).is_err() {
         return WorkspaceScanReport {
             root_accessible: false,
+            observed_gen,
+            observed_at_ms,
             ..Default::default()
         };
     }
 
     let mut report = WorkspaceScanReport {
         root_accessible: true,
+        observed_gen,
+        observed_at_ms,
         ..Default::default()
     };
 
