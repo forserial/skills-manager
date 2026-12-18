@@ -41,6 +41,8 @@ pub struct ProjectDto {
     pub name: String,
     pub path: String,
     pub workspace_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_agent_key: Option<String>,
     pub linked_agent_name: Option<String>,
     pub supports_skill_toggle: bool,
     pub sort_order: i32,
@@ -61,10 +63,25 @@ pub struct ProjectDto {
 #[derive(Serialize, Debug)]
 pub struct ProjectDetailDto {
     pub project: ProjectDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linked_agent_key: Option<String>,
     pub agents: Vec<ProjectAgentTargetDto>,
     pub skills: Vec<project_scanner::ProjectSkillInfo>,
     pub overlaps: Vec<DeploymentOverlapDto>,
     pub name_collisions: Vec<NameCollisionDto>,
+}
+
+/// Authoritative committed deployment metadata returned by
+/// `export_skill_to_project` / `apply_project_deploy` so callers never have to
+/// fabricate `relative_path`, `agent_key`, or binding `mode` (`CODEX-W3-4`).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct CommittedProjectDeploymentDto {
+    pub deployment_id: String,
+    pub skill_id: String,
+    pub agent_key: String,
+    pub relative_path: String,
+    pub target_path: String,
+    pub mode: String,
 }
 
 #[derive(Serialize)]
@@ -1301,6 +1318,8 @@ fn build_project_dto(
         name: rec.name.clone(),
         path: rec.path.clone(),
         workspace_type: rec.workspace_type.clone(),
+        linked_agent_key: (rec.workspace_type == "linked")
+            .then(|| linked_workspace_agent_key(rec)),
         linked_agent_name: rec.linked_agent_name.clone(),
         supports_skill_toggle: rec.workspace_type != "linked" || rec.disabled_path.is_some(),
         sort_order: rec.sort_order,
@@ -2062,18 +2081,32 @@ fn enrich_project_skills_with_sync_state(
             // symlinks — whose `center_skill_id` was intentionally cleared during
             // reconciliation — still report `foreign_replaced` (`CODEX-W2-22`).
             let dep_managed = index.by_id(&dep.skill_id).or(matched);
-            skill.exact_sync_state = if dep.enabled {
-                dep_managed
-                    .and_then(|managed| {
-                        target_sync::classify_deployment_sync_records(dep, target, managed).ok()
-                    })
-                    .map(|status| status.state.as_str().to_string())
+            if dep.enabled {
+                if let Some(status) = dep_managed.and_then(|managed| {
+                    target_sync::classify_deployment_sync_records_with_store(
+                        store, dep, target, managed,
+                    )
+                    .ok()
+                }) {
+                    skill.exact_sync_state = Some(status.state.as_str().to_string());
+                    skill.can_convert_to_symlink = status.can_convert_to_symlink;
+                    skill.cannot_convert_reason = status.cannot_convert_reason;
+                } else {
+                    skill.exact_sync_state = None;
+                    skill.can_convert_to_symlink = false;
+                    skill.cannot_convert_reason = None;
+                }
             } else {
-                None
-            };
+                skill.exact_sync_state = None;
+                skill.can_convert_to_symlink = false;
+                skill.cannot_convert_reason =
+                    Some("Disabled deployments cannot be converted to a symlink".to_string());
+            }
         } else {
             skill.deployment_id = None;
             skill.exact_sync_state = None;
+            skill.can_convert_to_symlink = false;
+            skill.cannot_convert_reason = None;
         }
     }
 }
@@ -2147,8 +2180,10 @@ pub fn get_project_detail_internal(
     );
     let agents = project_agent_targets_for_record(store, &record);
 
+    let linked_agent_key = project.linked_agent_key.clone();
     Ok(ProjectDetailDto {
         project,
+        linked_agent_key,
         agents,
         skills: scan.skills,
         overlaps: diagnostics.overlaps,
@@ -2397,7 +2432,7 @@ pub async fn export_skill_to_project(
     skill_id: String,
     project_id: String,
     agents: Option<Vec<String>>,
-) -> Result<(), AppError> {
+) -> Result<Vec<CommittedProjectDeploymentDto>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         export_skill_to_project_internal(&store, skill_id, project_id, agents)
@@ -2410,7 +2445,7 @@ pub fn export_skill_to_project_internal(
     skill_id: String,
     project_id: String,
     agents: Option<Vec<String>>,
-) -> Result<(), AppError> {
+) -> Result<Vec<CommittedProjectDeploymentDto>, AppError> {
     let project = get_project_record(store, &project_id)?;
 
     let skill = store
@@ -2647,6 +2682,215 @@ pub fn delete_project_skill_internal(
     }
     remove_workspace_skill_target(&target)?;
     reconcile_project_by_id(store, &project_id)?;
+    Ok(())
+}
+
+/// Remove a project skill copy that overlaps an active global deployment of the
+/// exact same central library skill (`match_reason == "same_skill"`).
+///
+/// Under `RepoLock`:
+/// 1. Refuses unconditionally if the folder is not a live `same_skill` overlap
+///    bound to the overlapping central `skill_id` (always refuses
+///    `same_frontmatter_name` distinct skills, even when `allow_discard_edits`
+///    is true).
+/// 2. Re-classifies live disk state via `target_sync::observe_deployment_for_redundancy`.
+///    When `!allow_discard_edits`, requires `LinkedInSync` OR `InSync` with zero
+///    target-only local/gitignored files and zero protected entries; otherwise
+///    returns `ErrorKind::TargetConflict` so the UI asks for explicit discard
+///    confirmation (`CODEX-W3-2`, `AGY-W3-1`).
+#[tauri::command]
+pub async fn remove_redundant_project_skill(
+    store: State<'_, Arc<SkillStore>>,
+    project_id: String,
+    skill_relative_path: String,
+    agent: String,
+    allow_discard_edits: Option<bool>,
+) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    let allow_discard_edits = allow_discard_edits.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        remove_redundant_project_skill_internal(
+            &store,
+            &project_id,
+            &skill_relative_path,
+            &agent,
+            allow_discard_edits,
+        )
+    })
+    .await?
+}
+
+pub fn remove_redundant_project_skill_internal(
+    store: &SkillStore,
+    project_id: &str,
+    skill_relative_path: &str,
+    agent: &str,
+    allow_discard_edits: bool,
+) -> Result<(), AppError> {
+    ensure_safe_skill_relative_path(skill_relative_path)?;
+    let _repo_lock =
+        RepoLock::acquire_foreground("remove redundant project skill").map_err(AppError::io)?;
+
+    let record = get_project_record(store, project_id)?;
+    ensure_workspace_path_exists(&record)?;
+
+    let group = project_agent_group(store, &record, agent)
+        .ok_or_else(|| AppError::not_found(format!("Unknown agent: {agent}")))?;
+    let skills_root = PathBuf::from(&group.skills_root);
+    let target_path = skills_root.join(skill_relative_path);
+    ensure_dir_within_root(&target_path, &skills_root)?;
+    target_sync::ensure_no_symlink_ancestors(&skills_root, skill_relative_path)
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+
+    if std::fs::symlink_metadata(&target_path).is_err() {
+        return Err(AppError::not_found("Skill directory not found"));
+    }
+
+    let configs = agent_skill_configs(store);
+    let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
+    let index = CenterSkillIndex::new(&all_managed);
+    let scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
+
+    let target_path_str = target_path.to_string_lossy().to_string();
+    let variant = scan
+        .skills
+        .iter()
+        .find(|s| s.enabled && target_registry::same_platform_path(&s.path, &target_path_str))
+        .ok_or_else(|| {
+            AppError::invalid_input(
+                "Project skill is not an active enabled skill in this agent directory",
+            )
+        })?;
+
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
+        .map_err(AppError::db)?;
+    let diagnostics = deployment_diagnostics::diagnose_project_skills_with_full_context(
+        &record,
+        &scan.skills,
+        &all_managed,
+        &diag_ctx,
+    );
+
+    let matching_overlaps: Vec<&DeploymentOverlapDto> = diagnostics
+        .overlaps
+        .iter()
+        .filter(|ov| target_registry::same_platform_path(&ov.project_path, &variant.path))
+        .collect();
+
+    let same_skill_overlap = matching_overlaps
+        .iter()
+        .find(|ov| ov.match_reason == "same_skill" && ov.skill_id.is_some());
+
+    let Some(overlap) = same_skill_overlap else {
+        if matching_overlaps
+            .iter()
+            .any(|ov| ov.match_reason == "same_frontmatter_name")
+        {
+            return Err(AppError::invalid_input(format!(
+                "Refusing to remove '{}': this is a distinct skill sharing a frontmatter name (same_frontmatter_name), not a redundant copy of the global skill",
+                variant.relative_path
+            )));
+        }
+        return Err(AppError::invalid_input(format!(
+            "Refusing to remove '{}': no active global same_skill overlap was found for this project skill",
+            variant.relative_path
+        )));
+    };
+
+    let overlap_skill_id = overlap
+        .skill_id
+        .as_deref()
+        .expect("checked is_some above");
+
+    // Verify the project folder is actually bound to the overlapping central `skill_id`.
+    let project_targets = store
+        .list_deployment_targets_for_project(&record.id)
+        .map_err(AppError::db)?;
+    let mut matched_dep: Option<(DeploymentTargetRecord, DeploymentRecord)> = None;
+    for target in project_targets {
+        let deps = store
+            .list_deployments_for_target(&target.id)
+            .map_err(AppError::db)?;
+        if let Some(dep) = deps.into_iter().find(|d| {
+            d.enabled && target_registry::same_platform_path(&d.target_path, &variant.path)
+        }) {
+            matched_dep = Some((target, dep));
+            break;
+        }
+    }
+
+    let Some((target_rec, dep_rec)) = matched_dep else {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to remove '{}': folder is not tracked as a deployment of the overlapping central skill",
+            variant.relative_path
+        )));
+    };
+    if dep_rec.skill_id != overlap_skill_id {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to remove '{}': folder is bound to skill '{}', not overlapping central skill '{}'",
+            variant.relative_path, dep_rec.skill_id, overlap_skill_id
+        )));
+    }
+
+    let skill_rec = all_managed
+        .iter()
+        .find(|s| s.id == overlap_skill_id)
+        .ok_or_else(|| AppError::not_found("Overlapping central skill not found"))?;
+
+    let observed = target_sync::observe_deployment_for_redundancy(&dep_rec, &target_rec, skill_rec)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+
+    if !allow_discard_edits {
+        let refusal_reason: Option<String> = match observed.status.state {
+            target_sync::TargetSyncState::LinkedInSync => None,
+            target_sync::TargetSyncState::InSync => {
+                if !observed.protected_entries.is_empty() {
+                    Some(format!(
+                        "project copy contains protected entries ({}) that would be permanently lost",
+                        observed.protected_entries.join(", ")
+                    ))
+                } else if observed.has_local_only_files {
+                    Some(format!(
+                        "project copy contains target-only local/gitignored files ({}) that would be permanently lost",
+                        observed.local_only_files.join(", ")
+                    ))
+                } else {
+                    None
+                }
+            }
+            other => Some(format!(
+                "project copy is '{}' (not provably in_sync with the library) and may hold unique local edits",
+                other.as_str()
+            )),
+        };
+
+        if let Some(reason) = refusal_reason {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Refusing to remove '{}' without discard confirmation: {reason}",
+                    variant.relative_path
+                ),
+                vec![TargetConflictDetail {
+                    path: target_path_str,
+                    reason,
+                }],
+            ));
+        }
+    }
+
+    remove_workspace_skill_target(&target_path)?;
+    baseline::forget_deployment_tree(&dep_rec.id);
+    reconcile_project_by_id(store, project_id)?;
+
+    store.log_audit(
+        AuditDraft::new("remove_redundant_project_skill")
+            .skill(skill_rec.id.clone(), skill_rec.name.clone())
+            .detail(format!(
+                "removed overlapping project copy {} (allow_discard_edits={})",
+                variant.path, allow_discard_edits
+            ))
+            .ok(),
+    );
     Ok(())
 }
 
@@ -3065,7 +3309,7 @@ pub fn project_deploy_conflicts(plan: &[ProjectDeployTarget]) -> Option<AppError
 pub fn apply_project_deploy(
     store: &SkillStore,
     plan: &[ProjectDeployTarget],
-) -> Result<(), AppError> {
+) -> Result<Vec<CommittedProjectDeploymentDto>, AppError> {
     // Serialize project deployment, reconciliation, ref pinning, and SQLite
     // persistence under `RepoLock` so a concurrent `sweep_deployment_refs`
     // cannot observe a freshly pinned ref before `deployed_tree_oid` is
@@ -3075,6 +3319,7 @@ pub fn apply_project_deploy(
     // Two agents can resolve to the same project skills root; write it once.
     let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut touched_projects: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut deployed_records: Vec<(String, PathBuf, String, String)> = Vec::new();
     let mut pending_copy_trees: Vec<(String, PathBuf, String)> = Vec::new();
     for target in plan
         .iter()
@@ -3098,6 +3343,12 @@ pub fn apply_project_deploy(
         .map_err(AppError::io)?;
         if !target.project_id.is_empty() {
             touched_projects.insert(target.project_id.clone());
+            deployed_records.push((
+                target.project_id.clone(),
+                target_dir.clone(),
+                target.skill_id.clone(),
+                target.agent.clone(),
+            ));
             if deployed.mode == sync_engine::SyncMode::Copy {
                 let can_pin = {
                     #[cfg(test)]
@@ -3202,7 +3453,48 @@ pub fn apply_project_deploy(
             )));
         }
     }
-    Ok(())
+
+    let mut committed = Vec::with_capacity(deployed_records.len());
+    for (project_id, target_dir, skill_id, agent_key) in deployed_records {
+        let target_str = target_dir.to_string_lossy();
+        let targets = store
+            .list_deployment_targets_for_project(&project_id)
+            .map_err(AppError::db)?;
+        let mut found: Option<CommittedProjectDeploymentDto> = None;
+        for t in &targets {
+            let deps = store
+                .list_deployments_for_target(&t.id)
+                .map_err(AppError::db)?;
+            for dep in deps {
+                if target_registry::same_platform_path(&dep.target_path, &target_str) {
+                    let dto = CommittedProjectDeploymentDto {
+                        deployment_id: dep.id,
+                        skill_id: dep.skill_id,
+                        agent_key: t.agent_key.clone(),
+                        relative_path: dep.relative_path,
+                        target_path: dep.target_path,
+                        mode: dep.mode,
+                    };
+                    let exact = dto.skill_id == skill_id && dto.agent_key == agent_key;
+                    found = Some(dto);
+                    if exact {
+                        break;
+                    }
+                }
+            }
+            if found
+                .as_ref()
+                .is_some_and(|d| d.skill_id == skill_id && d.agent_key == agent_key)
+            {
+                break;
+            }
+        }
+        if let Some(dto) = found {
+            committed.push(dto);
+        }
+    }
+
+    Ok(committed)
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -3624,6 +3916,8 @@ mod tests {
             center_skill_id: Some("skill-1".to_string()),
             deployment_id: None,
             exact_sync_state: None,
+            can_convert_to_symlink: false,
+            cannot_convert_reason: None,
             last_modified_at,
             content_hash,
         }
@@ -3653,6 +3947,8 @@ mod tests {
             center_skill_id: None,
             deployment_id: None,
             exact_sync_state: None,
+            can_convert_to_symlink: false,
+            cannot_convert_reason: None,
             last_modified_at: Some(1_000),
             content_hash,
         }
@@ -5807,5 +6103,300 @@ mod project_plan_tests {
             Some(committed_oid),
             "project deployment ref pin must survive concurrent sweep"
         );
+    }
+
+    #[test]
+    fn remove_redundant_project_skill_enforces_live_same_skill_and_edit_guards() {
+        let fx = fixture(&["claude_code"]);
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let shared = library_skill(&fx, "s-shared", "shared-skill", "# Shared Skill\n");
+        let distinct_global = library_skill(&fx, "s-global-dup", "collide-global", "# Global Body\n");
+        let distinct_proj = library_skill(&fx, "s-proj-dup", "collide-proj", "# Project Body\n");
+        // Make both distinct skills declare the exact same frontmatter `name: dup-name`.
+        fs::write(
+            Path::new(&distinct_global.central_path).join("SKILL.md"),
+            "---\nname: dup-name\n---\n# Global Body\n",
+        )
+        .unwrap();
+        fs::write(
+            Path::new(&distinct_proj.central_path).join("SKILL.md"),
+            "---\nname: dup-name\n---\n# Project Body\n",
+        )
+        .unwrap();
+
+        // Register global active deployments for `shared` and `distinct_global` under `claude_code`.
+        let claude_global_dir = fx._tmp.path().join("home/.claude/skills");
+        fs::create_dir_all(&claude_global_dir).unwrap();
+        let global_shared_path = claude_global_dir.join("shared-skill");
+        fs::create_dir_all(&global_shared_path).unwrap();
+        fs::copy(
+            Path::new(&shared.central_path).join("SKILL.md"),
+            global_shared_path.join("SKILL.md"),
+        )
+        .unwrap();
+        let global_dup_path = claude_global_dir.join("collide-global");
+        fs::create_dir_all(&global_dup_path).unwrap();
+        fs::copy(
+            Path::new(&distinct_global.central_path).join("SKILL.md"),
+            global_dup_path.join("SKILL.md"),
+        )
+        .unwrap();
+
+        let global_target = DeploymentTargetRecord {
+            id: target_registry::global_target_id("claude_code"),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "claude_code".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Claude Code".to_string(),
+            skills_dir: claude_global_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "adapter".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&global_target).unwrap();
+        for (dep_id, sid, rel, path) in [
+            ("dep-g-shared", shared.id.as_str(), "shared-skill", &global_shared_path),
+            ("dep-g-dup", distinct_global.id.as_str(), "collide-global", &global_dup_path),
+        ] {
+            fx.store
+                .upsert_deployment(&DeploymentRecord {
+                    id: dep_id.to_string(),
+                    skill_id: sid.to_string(),
+                    target_id: global_target.id.clone(),
+                    relative_path: rel.to_string(),
+                    target_path: path.to_string_lossy().to_string(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+        }
+
+        // Deploy both `shared` (same_skill overlap) and `distinct_proj` (same_frontmatter_name only) into project.
+        export_skill_to_project_internal(
+            &fx.store,
+            shared.id.clone(),
+            fx.project_id.clone(),
+            Some(vec!["claude_code".into()]),
+        )
+        .unwrap();
+        export_skill_to_project_internal(
+            &fx.store,
+            distinct_proj.id.clone(),
+            fx.project_id.clone(),
+            Some(vec!["claude_code".into()]),
+        )
+        .unwrap();
+
+        let proj_shared_dir = fx.repo.join(".claude/skills/shared-skill");
+        let proj_dup_dir = fx.repo.join(".claude/skills/collide-proj");
+
+        // 1. `same_frontmatter_name` distinct skill MUST be refused even when `allow_discard_edits == true`!
+        let dup_err = remove_redundant_project_skill_internal(
+            &fx.store,
+            &fx.project_id,
+            "collide-proj",
+            "claude_code",
+            true,
+        )
+        .expect_err("same_frontmatter_name distinct skill must be unconditionally refused");
+        assert!(
+            dup_err.message.contains("same_frontmatter_name"),
+            "{}",
+            dup_err.message
+        );
+        assert!(proj_dup_dir.is_dir(), "distinct project skill must survive");
+
+        // 2. Target-only gitignored local file MUST be refused when `allow_discard_edits == false`!
+        fs::write(Path::new(&shared.central_path).join(".gitignore"), "secret.local\n").unwrap();
+        fs::write(proj_shared_dir.join(".gitignore"), "secret.local\n").unwrap();
+        fs::write(proj_shared_dir.join("secret.local"), "unique local token\n").unwrap();
+        let local_only_err = remove_redundant_project_skill_internal(
+            &fx.store,
+            &fx.project_id,
+            "shared-skill",
+            "claude_code",
+            false,
+        )
+        .expect_err("target-only gitignored file must block unconfirmed redundant removal");
+        assert_eq!(local_only_err.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(proj_shared_dir.join("secret.local").is_file());
+        fs::remove_file(proj_shared_dir.join("secret.local")).unwrap();
+        fs::remove_file(proj_shared_dir.join(".gitignore")).unwrap();
+        fs::remove_file(Path::new(&shared.central_path).join(".gitignore")).unwrap();
+
+        // 3. Edit-after-render (`target_edited`) MUST be refused when `allow_discard_edits == false`!
+        //    First verify detail looks clean/in_sync, then edit on disk after render.
+        let detail_before = get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        assert!(detail_before
+            .overlaps
+            .iter()
+            .any(|ov| ov.match_reason == "same_skill" && ov.project_relative_path == "shared-skill"));
+        fs::write(
+            proj_shared_dir.join("SKILL.md"),
+            "---\nname: shared-skill\n---\n# Edited after render\n",
+        )
+        .unwrap();
+        let edited_err = remove_redundant_project_skill_internal(
+            &fx.store,
+            &fx.project_id,
+            "shared-skill",
+            "claude_code",
+            false,
+        )
+        .expect_err("target_edited copy must be refused without allow_discard_edits");
+        assert_eq!(edited_err.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(proj_shared_dir.is_dir());
+
+        // 4. Confirmed discard (`allow_discard_edits == true`) removes the `same_skill` copy cleanly.
+        remove_redundant_project_skill_internal(
+            &fx.store,
+            &fx.project_id,
+            "shared-skill",
+            "claude_code",
+            true,
+        )
+        .unwrap();
+        assert!(!proj_shared_dir.exists());
+        assert!(global_shared_path.is_dir(), "global deployment must remain intact");
+
+        // 5. Clean `in_sync` copy succeeds with `allow_discard_edits == false`.
+        export_skill_to_project_internal(
+            &fx.store,
+            shared.id.clone(),
+            fx.project_id.clone(),
+            Some(vec!["claude_code".into()]),
+        )
+        .unwrap();
+        assert!(proj_shared_dir.is_dir());
+        remove_redundant_project_skill_internal(
+            &fx.store,
+            &fx.project_id,
+            "shared-skill",
+            "claude_code",
+            false,
+        )
+        .unwrap();
+        assert!(!proj_shared_dir.exists());
+
+        // 6. Clean `linked_in_sync` symlink/junction succeeds with `allow_discard_edits == false`.
+        fx.store.set_setting("sync_mode", "symlink").unwrap();
+        export_skill_to_project_internal(
+            &fx.store,
+            shared.id.clone(),
+            fx.project_id.clone(),
+            Some(vec!["claude_code".into()]),
+        )
+        .unwrap();
+        remove_redundant_project_skill_internal(
+            &fx.store,
+            &fx.project_id,
+            "shared-skill",
+            "claude_code",
+            false,
+        )
+        .unwrap();
+        assert!(fs::symlink_metadata(&proj_shared_dir).is_err());
+        assert!(Path::new(&shared.central_path).is_dir(), "central library must never be deleted");
+    }
+
+    #[test]
+    fn linked_workspace_exposes_linked_agent_key_and_export_returns_committed_metadata() {
+        let fx = fixture(&["claude_code"]);
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        // Create two skills sharing frontmatter name "demo" with distinct central dir basenames `demo` and `demo-2`.
+        let demo1 = library_skill(&fx, "s-demo-1", "demo", "# Demo 1\n");
+        let demo2_dir = central_repo::skills_dir().join("demo-2");
+        write_skill(&demo2_dir, "demo", "# Demo 2\n");
+        let demo2_hash = crate::core::content_hash::hash_directory(&demo2_dir).unwrap();
+        let demo2 = SkillRecord {
+            id: "s-demo-2".to_string(),
+            name: "demo".to_string(),
+            description: None,
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: demo2_dir.to_string_lossy().to_string(),
+            content_hash: Some(demo2_hash),
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        };
+        fx.store.insert_skill(&demo2).unwrap();
+
+        // Exporting `demo2` must return committed `relative_path = "demo-2"` (NOT `skill.name = "demo"`!).
+        let committed = export_skill_to_project_internal(
+            &fx.store,
+            demo2.id.clone(),
+            fx.project_id.clone(),
+            Some(vec!["claude_code".into()]),
+        )
+        .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].skill_id, demo2.id);
+        assert_eq!(committed[0].agent_key, "claude_code");
+        assert_eq!(committed[0].relative_path, "demo-2");
+        assert_eq!(committed[0].mode, "copy");
+        assert!(!committed[0].deployment_id.is_empty());
+
+        // Linked workspace exposes authoritative `linked_agent_key` on BOTH `ProjectDto` and `ProjectDetailDto`.
+        let linked_root = fx._tmp.path().join("linked-ws");
+        fs::create_dir_all(&linked_root).unwrap();
+        let linked_rec = ProjectRecord {
+            id: "p-linked-1".to_string(),
+            name: "My Custom Agent".to_string(),
+            path: linked_root.to_string_lossy().to_string(),
+            workspace_type: "linked".to_string(),
+            linked_agent_key: Some("my-custom-agent".to_string()),
+            linked_agent_name: Some("My Custom Agent".to_string()),
+            disabled_path: None,
+            sort_order: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.insert_project(&linked_rec).unwrap();
+
+        let projects = get_projects_internal(&fx.store).unwrap();
+        let linked_dto = projects.iter().find(|p| p.id == "p-linked-1").unwrap();
+        assert_eq!(linked_dto.linked_agent_key.as_deref(), Some("my-custom-agent"));
+        let normal_dto = projects.iter().find(|p| p.id == fx.project_id).unwrap();
+        assert!(normal_dto.linked_agent_key.is_none());
+
+        let detail = get_project_detail_internal(&fx.store, "p-linked-1").unwrap();
+        assert_eq!(detail.linked_agent_key.as_deref(), Some("my-custom-agent"));
+        assert_eq!(detail.project.linked_agent_key.as_deref(), Some("my-custom-agent"));
+
+        // Exporting into the linked workspace uses and returns `linked_agent_key` ("my-custom-agent").
+        let linked_committed = export_skill_to_project_internal(
+            &fx.store,
+            demo1.id.clone(),
+            "p-linked-1".to_string(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(linked_committed.len(), 1);
+        assert_eq!(linked_committed[0].agent_key, "my-custom-agent");
+        assert_eq!(linked_committed[0].relative_path, "demo");
     }
 }

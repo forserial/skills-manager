@@ -12,6 +12,7 @@ pub(crate) mod safety;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -105,6 +106,11 @@ pub struct DeploymentSyncStatus {
     pub library_changed_files: Vec<String>,
     pub target_changed_files: Vec<String>,
     pub conflicting_files: Vec<String>,
+    /// Authoritative backend eligibility for `convert_copy_to_symlink` (`CODEX-W3-9`).
+    #[serde(default)]
+    pub can_convert_to_symlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_convert_reason: Option<String>,
 }
 
 /// Outcome of `pull_from_target` or `push_to_target` (or their `--dry-run` previews).
@@ -157,6 +163,11 @@ pub struct TargetMergeConflictDto {
     pub base_content: Option<String>,
     pub library_content: Option<String>,
     pub target_content: Option<String>,
+    /// Explicit side presence so binary modify-vs-delete conflicts identify which
+    /// side deleted the file even when binary text contents are omitted (`CODEX-W3-11`).
+    pub base_present: bool,
+    pub library_present: bool,
+    pub target_present: bool,
     pub is_binary: bool,
 }
 
@@ -170,6 +181,14 @@ pub enum TargetMergeOutcome {
         skill_name: String,
         target_id: String,
         dry_run: bool,
+        /// Deterministic SHA-256 witness over `(deployment_id, base_tree_oid,
+        /// center inventory, target inventory)` used to bind user resolutions to
+        /// the exact trees reviewed (`CODEX-W3-6`).
+        merge_witness: String,
+        /// True when `expected_witness` was supplied and no longer matches live disk
+        /// state; zero disk writes occurred and `conflicts` holds the full fresh preview.
+        #[serde(default)]
+        witness_stale: bool,
         auto_merged_files: Vec<String>,
         conflicts: Vec<TargetMergeConflictDto>,
     },
@@ -179,6 +198,8 @@ pub enum TargetMergeOutcome {
         skill_name: String,
         target_id: String,
         dry_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merge_witness: Option<String>,
         state_before: TargetSyncState,
         deployed_tree_oid: Option<String>,
         auto_merged_files: Vec<String>,
@@ -195,6 +216,42 @@ pub enum TargetMergeOutcome {
         skipped_siblings: Vec<String>,
         checkpoint_updated: bool,
     },
+}
+
+/// One differing managed file between the central library skill and a target copy (`CODEX-W3-5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetSkillDiffFileDto {
+    pub path: String,
+    /// `"added"` (present only in target), `"removed"` (present only in library), or `"modified"`.
+    pub status: String,
+    /// `"text"` | `"binary"` | `"too_large"` | `"permission_only"`
+    pub content_kind: String,
+    pub library_present: bool,
+    pub target_present: bool,
+    pub library_text: Option<String>,
+    pub target_text: Option<String>,
+    pub unified_diff: Option<String>,
+    pub executable_library: bool,
+    pub executable_target: bool,
+}
+
+/// Read-only managed-file comparison between a central library skill and either a
+/// tracked deployment or an unmanaged matched inbox entry (`CODEX-W3-5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetSkillDiffDto {
+    pub target_id: String,
+    pub target_display_name: String,
+    pub skill_id: String,
+    pub skill_name: String,
+    pub relative_path: String,
+    pub target_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<TargetSyncState>,
+    pub files: Vec<TargetSkillDiffFileDto>,
 }
 
 /// Result of converting a single `InSync` copy deployment to a directory symlink.
@@ -291,7 +348,7 @@ pub fn classify_deployment_sync(
     deployment_id: &str,
 ) -> Result<DeploymentSyncStatus> {
     let (deployment, target, skill) = load_deployment_context(store, deployment_id)?;
-    classify_deployment_sync_records(&deployment, &target, &skill)
+    classify_deployment_sync_records_with_store(store, &deployment, &target, &skill)
 }
 
 /// Classify all tracked deployments under `target_id` (read-only).
@@ -316,7 +373,12 @@ pub fn classify_target_deployments(
                     deployment.id, deployment.skill_id
                 )
             })?;
-        statuses.push(classify_deployment_sync_records(&deployment, &target, &skill)?);
+        statuses.push(classify_deployment_sync_records_with_store(
+            store,
+            &deployment,
+            &target,
+            &skill,
+        )?);
     }
     Ok(statuses)
 }
@@ -362,6 +424,8 @@ fn observe_and_classify(
         library_changed_files: Vec::new(),
         target_changed_files: Vec::new(),
         conflicting_files: Vec::new(),
+        can_convert_to_symlink: false,
+        cannot_convert_reason: None,
     };
 
     let disk_state = sync_engine::classify_target(&target_dir, Some(&central_dir))?;
@@ -524,6 +588,430 @@ pub fn classify_deployment_sync_records(
     skill: &SkillRecord,
 ) -> Result<DeploymentSyncStatus> {
     Ok(observe_and_classify(deployment, target, skill)?.status)
+}
+
+/// Authoritative eligibility check for converting a tracked copy deployment into
+/// a symlink, mirroring every guard in `convert_copy_to_symlink` (`CODEX-W3-9`).
+pub(crate) fn evaluate_copy_to_symlink_eligibility(
+    store: &SkillStore,
+    deployment: &DeploymentRecord,
+    target: &DeploymentTargetRecord,
+    skill: &SkillRecord,
+    status: &DeploymentSyncStatus,
+    target_dir: &Path,
+    target_obs: Option<&ObservedSkillDir>,
+) -> (bool, Option<String>) {
+    if deployment.mode != "copy" {
+        return (
+            false,
+            Some(format!("Deployment is already in '{}' mode", deployment.mode)),
+        );
+    }
+    if !deployment.enabled {
+        return (
+            false,
+            Some("Disabled deployments cannot be converted to a symlink".to_string()),
+        );
+    }
+    if let Some(reason) = unsupported_symlink_target_reason(store, target) {
+        return (false, Some(reason));
+    }
+    if status.state != TargetSyncState::InSync {
+        return (
+            false,
+            Some(format!(
+                "Copy is '{}' and must be in_sync before converting to a symlink",
+                status.state.as_str()
+            )),
+        );
+    }
+    if let Some(obs) = target_obs {
+        if !obs.protected_entries.is_empty() {
+            return (
+                false,
+                Some(format!(
+                    "Target contains protected entries: {}",
+                    obs.protected_entries.join(", ")
+                )),
+            );
+        }
+        if obs.has_local_only_files() {
+            return (
+                false,
+                Some(format!(
+                    "Target contains target-only ignored files ({}) that replacing with a symlink would destroy",
+                    obs.local_only_files.join(", ")
+                )),
+            );
+        }
+    }
+    match TargetProtectionGuard::load(Path::new(&target.skills_dir)) {
+        Ok(guard) => {
+            if let Some(reason) =
+                guard.protected_reason(&deployment.relative_path, target_dir, Some(&skill.name))
+            {
+                return (
+                    false,
+                    Some(format!("Skill is protected ({reason}) and must remain a copy")),
+                );
+            }
+        }
+        Err(err) => {
+            return (false, Some(format!("{err:#}")));
+        }
+    }
+    (true, None)
+}
+
+/// Classify a `(deployment, target, skill)` triple AND populate authoritative
+/// `can_convert_to_symlink` / `cannot_convert_reason` using `store`.
+pub(crate) fn classify_deployment_sync_records_with_store(
+    store: &SkillStore,
+    deployment: &DeploymentRecord,
+    target: &DeploymentTargetRecord,
+    skill: &SkillRecord,
+) -> Result<DeploymentSyncStatus> {
+    let mut observed = observe_and_classify(deployment, target, skill)?;
+    let (can_convert, cannot_reason) = evaluate_copy_to_symlink_eligibility(
+        store,
+        deployment,
+        target,
+        skill,
+        &observed.status,
+        &observed.target_dir,
+        observed.target_obs.as_ref(),
+    );
+    observed.status.can_convert_to_symlink = can_convert;
+    observed.status.cannot_convert_reason = cannot_reason;
+    Ok(observed.status)
+}
+
+/// Live on-disk redundancy inspection used by `remove_redundant_project_skill`
+/// to verify no unpushed edits, target-only ignored files, or protected entries
+/// exist right before deleting an overlapping project copy (`CODEX-W3-2`).
+pub(crate) struct RedundancyObservation {
+    pub(crate) status: DeploymentSyncStatus,
+    pub(crate) has_local_only_files: bool,
+    pub(crate) local_only_files: Vec<String>,
+    pub(crate) protected_entries: Vec<String>,
+}
+
+pub(crate) fn observe_deployment_for_redundancy(
+    deployment: &DeploymentRecord,
+    target: &DeploymentTargetRecord,
+    skill: &SkillRecord,
+) -> Result<RedundancyObservation> {
+    let observed = observe_and_classify(deployment, target, skill)?;
+    let (has_local_only_files, local_only_files, protected_entries) = match observed.target_obs {
+        Some(obs) => (
+            obs.has_local_only_files(),
+            obs.local_only_files,
+            obs.protected_entries,
+        ),
+        None => (false, Vec::new(), Vec::new()),
+    };
+    Ok(RedundancyObservation {
+        status: observed.status,
+        has_local_only_files,
+        local_only_files,
+        protected_entries,
+    })
+}
+
+const MAX_DIFF_FILE_BYTES: usize = 1024 * 1024;
+
+fn build_unified_text_diff(
+    path: &str,
+    library_text: Option<&str>,
+    target_text: Option<&str>,
+) -> Option<String> {
+    let mut opts = git2::DiffOptions::new();
+    opts.context_lines(3);
+    let old_bytes = library_text.unwrap_or("").as_bytes();
+    let new_bytes = target_text.unwrap_or("").as_bytes();
+    let old_path = library_text.map(|_| Path::new(path));
+    let new_path = target_text.map(|_| Path::new(path));
+    let mut patch = git2::Patch::from_buffers(
+        old_bytes,
+        old_path,
+        new_bytes,
+        new_path,
+        Some(&mut opts),
+    )
+    .ok()?;
+    let buf = patch.to_buf().ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn classify_diff_side(bytes: &[u8]) -> (&'static str, Option<String>) {
+    if bytes.len() > MAX_DIFF_FILE_BYTES {
+        return ("too_large", None);
+    }
+    if !skill_update_merge::is_text(bytes) {
+        return ("binary", None);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => ("text", Some(text.to_string())),
+        Err(_) => ("binary", None),
+    }
+}
+
+fn diff_observed_managed_trees(
+    center_obs: &ObservedSkillDir,
+    target_obs: &ObservedSkillDir,
+) -> Vec<TargetSkillDiffFileDto> {
+    let center_entries: BTreeMap<String, crate::core::baseline::ManagedTreeEntry> = center_obs
+        .managed_tree_entries()
+        .into_iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect();
+    let target_entries: BTreeMap<String, crate::core::baseline::ManagedTreeEntry> = target_obs
+        .managed_tree_entries()
+        .into_iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect();
+
+    let mut all_paths: Vec<String> = center_entries
+        .keys()
+        .chain(target_entries.keys())
+        .cloned()
+        .collect();
+    all_paths.sort();
+    all_paths.dedup();
+
+    let mut files = Vec::new();
+    for path in all_paths {
+        match (center_entries.get(&path), target_entries.get(&path)) {
+            (None, Some(tgt)) => {
+                let (kind, target_text) = classify_diff_side(&tgt.bytes);
+                let unified_diff = if kind == "text" {
+                    build_unified_text_diff(&path, None, target_text.as_deref())
+                } else {
+                    None
+                };
+                files.push(TargetSkillDiffFileDto {
+                    path,
+                    status: "added".to_string(),
+                    content_kind: kind.to_string(),
+                    library_present: false,
+                    target_present: true,
+                    library_text: None,
+                    target_text,
+                    unified_diff,
+                    executable_library: false,
+                    executable_target: tgt.executable,
+                });
+            }
+            (Some(lib), None) => {
+                let (kind, library_text) = classify_diff_side(&lib.bytes);
+                let unified_diff = if kind == "text" {
+                    build_unified_text_diff(&path, library_text.as_deref(), None)
+                } else {
+                    None
+                };
+                files.push(TargetSkillDiffFileDto {
+                    path,
+                    status: "removed".to_string(),
+                    content_kind: kind.to_string(),
+                    library_present: true,
+                    target_present: false,
+                    library_text,
+                    target_text: None,
+                    unified_diff,
+                    executable_library: lib.executable,
+                    executable_target: false,
+                });
+            }
+            (Some(lib), Some(tgt)) => {
+                let same_content =
+                    baseline::folded_sha256(&lib.bytes) == baseline::folded_sha256(&tgt.bytes);
+                let exec_differs = cfg!(unix) && lib.executable != tgt.executable;
+                if same_content {
+                    if !exec_differs {
+                        continue;
+                    }
+                    files.push(TargetSkillDiffFileDto {
+                        path,
+                        status: "modified".to_string(),
+                        content_kind: "permission_only".to_string(),
+                        library_present: true,
+                        target_present: true,
+                        library_text: None,
+                        target_text: None,
+                        unified_diff: None,
+                        executable_library: lib.executable,
+                        executable_target: tgt.executable,
+                    });
+                    continue;
+                }
+
+                let (l_kind, l_text) = classify_diff_side(&lib.bytes);
+                let (t_kind, t_text) = classify_diff_side(&tgt.bytes);
+                let (kind, library_text, target_text, unified_diff) =
+                    if l_kind == "text" && t_kind == "text" {
+                        let diff =
+                            build_unified_text_diff(&path, l_text.as_deref(), t_text.as_deref());
+                        ("text", l_text, t_text, diff)
+                    } else if l_kind == "too_large" || t_kind == "too_large" {
+                        ("too_large", None, None, None)
+                    } else {
+                        ("binary", None, None, None)
+                    };
+                files.push(TargetSkillDiffFileDto {
+                    path,
+                    status: "modified".to_string(),
+                    content_kind: kind.to_string(),
+                    library_present: true,
+                    target_present: true,
+                    library_text,
+                    target_text,
+                    unified_diff,
+                    executable_library: lib.executable,
+                    executable_target: tgt.executable,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+    files
+}
+
+/// Compare the central library skill's managed files against either a tracked
+/// deployment or an unmanaged matched inbox entry (read-only, non-waking for
+/// stopped WSL distros, `CODEX-W3-5`).
+pub fn get_target_entry_or_deployment_diff(
+    store: &SkillStore,
+    deployment_id: Option<&str>,
+    inbox_entry_id: Option<&str>,
+) -> Result<TargetSkillDiffDto> {
+    match (deployment_id, inbox_entry_id) {
+        (Some(dep_id), None) => {
+            let (deployment, target, skill) = load_deployment_context(store, dep_id)?;
+            ensure_target_wsl_running(&target, &deployment.target_path)?;
+            let observed = observe_and_classify(&deployment, &target, &skill)?;
+            let files = match (observed.center_obs.as_ref(), observed.target_obs.as_ref()) {
+                (Some(center_obs), Some(target_obs)) => {
+                    diff_observed_managed_trees(center_obs, target_obs)
+                }
+                (Some(center_obs), None) if observed.status.state == TargetSyncState::Missing => {
+                    center_obs
+                        .managed_tree_entries()
+                        .into_iter()
+                        .map(|lib| {
+                            let (kind, library_text) = classify_diff_side(&lib.bytes);
+                            let unified_diff = if kind == "text" {
+                                build_unified_text_diff(&lib.path, library_text.as_deref(), None)
+                            } else {
+                                None
+                            };
+                            TargetSkillDiffFileDto {
+                                path: lib.path,
+                                status: "removed".to_string(),
+                                content_kind: kind.to_string(),
+                                library_present: true,
+                                target_present: false,
+                                library_text,
+                                target_text: None,
+                                unified_diff,
+                                executable_library: lib.executable,
+                                executable_target: false,
+                            }
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            Ok(TargetSkillDiffDto {
+                target_id: target.id,
+                target_display_name: target.display_name,
+                skill_id: skill.id,
+                skill_name: skill.name,
+                relative_path: deployment.relative_path,
+                target_path: observed.target_dir.to_string_lossy().to_string(),
+                deployment_id: Some(deployment.id),
+                inbox_entry_id: None,
+                state: Some(observed.status.state),
+                files,
+            })
+        }
+        (None, Some(entry_id)) => {
+            let entry = store
+                .get_target_entry(entry_id)?
+                .with_context(|| format!("inbox entry not found: {entry_id}"))?;
+            let target = store
+                .get_deployment_target(&entry.target_id)?
+                .with_context(|| format!("deployment target not found: {}", entry.target_id))?;
+            // Non-waking lexical WSL guard BEFORE touching disk.
+            ensure_target_wsl_running(&target, &entry.found_path)?;
+
+            let skill_id = entry.matched_skill_id.as_deref().with_context(|| {
+                format!(
+                    "inbox entry '{}' is not matched to a central library skill",
+                    entry.relative_path
+                )
+            })?;
+            let skill = store
+                .get_skill_by_id(skill_id)?
+                .with_context(|| format!("matched library skill not found: {skill_id}"))?;
+
+            let central_dir = validated_library_dir(&skill.name, &skill.central_path)?;
+            let target_dir = validated_target_path(&target, &entry.relative_path, &entry.found_path)?;
+            if sync_engine::classify_target(&target_dir, Some(&central_dir))?
+                != sync_engine::TargetState::RealDir
+            {
+                bail!(
+                    "cannot diff inbox entry '{}': {} is not a real directory",
+                    entry.relative_path,
+                    target_dir.display()
+                );
+            }
+
+            let center_obs = ObservedSkillDir::capture(&central_dir, None)?;
+            let target_obs = ObservedSkillDir::capture(&target_dir, None)?;
+            let files = diff_observed_managed_trees(&center_obs, &target_obs);
+
+            Ok(TargetSkillDiffDto {
+                target_id: target.id,
+                target_display_name: target.display_name,
+                skill_id: skill.id,
+                skill_name: skill.name,
+                relative_path: entry.relative_path,
+                target_path: target_dir.to_string_lossy().to_string(),
+                deployment_id: None,
+                inbox_entry_id: Some(entry.id),
+                state: None,
+                files,
+            })
+        }
+        (Some(_), Some(_)) | (None, None) => {
+            bail!("provide exactly one of deployment_id or inbox_entry_id")
+        }
+    }
+}
+
+/// Deterministic hex SHA-256 merge witness binding a merge preview to the exact
+/// deployment identity, base tree OID, and immutable full inventories of both
+/// central library and target directories (`CODEX-W3-6`).
+fn compute_merge_witness(
+    deployment_id: &str,
+    base_tree_oid: Option<&str>,
+    center_inv: &FullInventory,
+    target_inv: &FullInventory,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        "skills-manager:target-merge-witness:v1",
+        deployment_id,
+        base_tree_oid.unwrap_or(""),
+    ] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.update(b"center");
+    center_inv.update_hash(&mut hasher);
+    hasher.update(b"target");
+    target_inv.update_hash(&mut hasher);
+    hex::encode(hasher.finalize())
 }
 
 fn publication_is_case_insensitive(central_dir: &Path, target_dir: &Path) -> bool {
@@ -1159,9 +1647,18 @@ pub fn merge_with_target(
     store: &SkillStore,
     deployment_id: &str,
     resolutions: Option<Vec<TargetFileResolution>>,
+    expected_witness: Option<&str>,
     dry_run: bool,
 ) -> Result<TargetMergeOutcome> {
-    merge_with_target_with_options(store, deployment_id, resolutions, dry_run, None, cfg!(unix))
+    merge_with_target_with_options(
+        store,
+        deployment_id,
+        resolutions,
+        expected_witness,
+        dry_run,
+        None,
+        cfg!(unix),
+    )
 }
 
 #[cfg(test)]
@@ -1177,6 +1674,7 @@ pub(crate) fn merge_with_target_for_test(
         store,
         deployment_id,
         resolutions,
+        None,
         dry_run,
         force_case_insensitive,
         compare_exec,
@@ -1187,6 +1685,7 @@ fn merge_with_target_with_options(
     store: &SkillStore,
     deployment_id: &str,
     resolutions: Option<Vec<TargetFileResolution>>,
+    expected_witness: Option<&str>,
     dry_run: bool,
     force_case_insensitive: Option<bool>,
     compare_exec: bool,
@@ -1237,6 +1736,26 @@ fn merge_with_target_with_options(
         }
         TargetSyncState::InSync => {
             let center_obs = observed.center_obs.as_ref().expect("InSync has center_obs");
+            let target_obs = observed.target_obs.as_ref().expect("InSync has target_obs");
+            let live_witness = compute_merge_witness(
+                &deployment.id,
+                deployment.deployed_tree_oid.as_deref(),
+                &center_obs.inventory,
+                &target_obs.inventory,
+            );
+            if expected_witness.is_some_and(|expected| expected != live_witness) {
+                return Ok(TargetMergeOutcome::Conflicts {
+                    deployment_id: deployment.id,
+                    skill_id: skill.id,
+                    skill_name: skill.name,
+                    target_id: target.id,
+                    dry_run,
+                    merge_witness: live_witness,
+                    witness_stale: true,
+                    auto_merged_files: Vec::new(),
+                    conflicts: Vec::new(),
+                });
+            }
             let tree_oid = if !dry_run && !status.has_base_tree {
                 Some(heal_in_sync_deployment_tree(
                     store,
@@ -1253,6 +1772,7 @@ fn merge_with_target_with_options(
                 skill_name: skill.name,
                 target_id: target.id,
                 dry_run,
+                merge_witness: Some(live_witness),
                 state_before: TargetSyncState::InSync,
                 deployed_tree_oid: tree_oid,
                 auto_merged_files: Vec::new(),
@@ -1305,6 +1825,42 @@ fn merge_with_target_with_options(
         compare_exec,
     )?;
 
+    let live_witness = compute_merge_witness(
+        &deployment.id,
+        deployment.deployed_tree_oid.as_deref(),
+        &center_obs.inventory,
+        &target_obs.inventory,
+    );
+    let all_conflict_dtos: Vec<TargetMergeConflictDto> = plan
+        .conflicts
+        .iter()
+        .map(|conflict| {
+            merge_plan::build_conflict_dto_from_observations(
+                conflict,
+                &base_tree,
+                &center_obs,
+                &target_obs,
+            )
+        })
+        .collect();
+
+    // Under `TargetMutationLock`, refuse to apply caller resolutions if either
+    // side changed since the preview witness was issued — zero disk writes and
+    // return the full refreshed conflict list (`CODEX-W3-6`).
+    if expected_witness.is_some_and(|expected| expected != live_witness) {
+        return Ok(TargetMergeOutcome::Conflicts {
+            deployment_id: deployment.id,
+            skill_id: skill.id,
+            skill_name: skill.name,
+            target_id: target.id,
+            dry_run,
+            merge_witness: live_witness,
+            witness_stale: true,
+            auto_merged_files: plan.auto_merged_files,
+            conflicts: all_conflict_dtos,
+        });
+    }
+
     // Match caller-supplied resolutions against conflict paths (and colliding aliases).
     let mut matched_resolutions: HashMap<usize, (&String, &TargetResolutionChoice)> = HashMap::new();
     let mut used_resolution_keys: HashSet<&str> = HashSet::new();
@@ -1338,41 +1894,33 @@ fn merge_with_target_with_options(
         }
     }
 
-    let mut resolved_files = Vec::new();
-    let mut unresolved_dtos = Vec::new();
-    for (idx, conflict) in plan.conflicts.iter().enumerate() {
-        match matched_resolutions.get(&idx) {
-            Some((_, choice)) => {
-                merge_plan::apply_resolution_to_writes(
-                    conflict,
-                    choice,
-                    &center_obs,
-                    &target_obs,
-                    &mut plan.writes,
-                )?;
-                resolved_files.push(conflict.path.clone());
-            }
-            None => {
-                unresolved_dtos.push(merge_plan::build_conflict_dto_from_observations(
-                    conflict,
-                    &base_tree,
-                    &center_obs,
-                    &target_obs,
-                ));
-            }
-        }
-    }
-
-    if !unresolved_dtos.is_empty() {
+    if matched_resolutions.len() < plan.conflicts.len() {
         return Ok(TargetMergeOutcome::Conflicts {
             deployment_id: deployment.id,
             skill_id: skill.id,
             skill_name: skill.name,
             target_id: target.id,
             dry_run,
+            merge_witness: live_witness,
+            witness_stale: false,
             auto_merged_files: plan.auto_merged_files,
-            conflicts: unresolved_dtos,
+            conflicts: all_conflict_dtos,
         });
+    }
+
+    let mut resolved_files = Vec::new();
+    for (idx, conflict) in plan.conflicts.iter().enumerate() {
+        let (_, choice) = matched_resolutions
+            .get(&idx)
+            .expect("all conflicts matched above");
+        merge_plan::apply_resolution_to_writes(
+            conflict,
+            choice,
+            &center_obs,
+            &target_obs,
+            &mut plan.writes,
+        )?;
+        resolved_files.push(conflict.path.clone());
     }
 
     // Materialize merged managed tree into an empty staging dir and verify
@@ -1461,6 +2009,7 @@ fn merge_with_target_with_options(
             skill_name: skill.name,
             target_id: target.id,
             dry_run: true,
+            merge_witness: Some(live_witness),
             state_before: status.state,
             deployed_tree_oid: None,
             auto_merged_files: plan.auto_merged_files,
@@ -1577,6 +2126,7 @@ fn merge_with_target_with_options(
         skill_name: skill.name,
         target_id: target.id,
         dry_run: false,
+        merge_witness: Some(live_witness),
         state_before: status.state,
         deployed_tree_oid: Some(tree_oid),
         auto_merged_files: plan.auto_merged_files,

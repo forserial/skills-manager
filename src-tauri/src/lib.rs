@@ -1148,6 +1148,7 @@ pub fn run() {
             commands::projects::update_project_skill_from_center,
             commands::projects::toggle_project_skill,
             commands::projects::delete_project_skill,
+            commands::projects::remove_redundant_project_skill,
             commands::projects::slugify_skill_names,
             // Agent local workspace
             commands::agent_workspace::get_global_local_skills,
@@ -1182,6 +1183,7 @@ pub fn run() {
             commands::target_sync::pull_from_target,
             commands::target_sync::push_to_target,
             commands::target_sync::merge_with_target,
+            commands::target_sync::get_target_entry_or_deployment_diff,
             commands::target_sync::convert_copy_to_symlink,
             commands::target_sync::link_identical_for_target,
             commands::inbox::discover_hermes_profiles,
@@ -1192,6 +1194,7 @@ pub fn run() {
             commands::inbox::list_inbox_items,
             commands::inbox::set_inbox_entry_disposition,
             commands::inbox::adopt_target_entry,
+            commands::inbox::bind_diverged_inbox_entry_as_copy,
             commands::inbox::set_target_auto_link_identical,
             commands::inbox::set_deployment_target_enabled,
         ])

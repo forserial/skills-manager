@@ -215,9 +215,14 @@ pub(crate) fn run_sync_targets(
             let id = deployment_id.trim();
             ensure_deployment_target_not_stopped_wsl(store, id)?;
             let resolutions = build_merge_resolutions(&keep_library, &keep_target)?;
-            let outcome =
-                target_sync_cmd::merge_with_target_internal(store, id, resolutions, dry_run)
-                    .map_err(map_app_err)?;
+            let outcome = target_sync_cmd::merge_with_target_internal(
+                store,
+                id,
+                resolutions,
+                None,
+                dry_run,
+            )
+            .map_err(map_app_err)?;
             print_json(&outcome, json);
             if let TargetMergeOutcome::Conflicts { ref conflicts, .. } = outcome {
                 bail!(

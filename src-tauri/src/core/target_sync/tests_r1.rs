@@ -87,7 +87,7 @@ fn r1_non_waking_wsl_guard_makes_zero_fs_syscalls() {
     let err = push_to_target(&fx.store, &wsl_dep.id, true, false).unwrap_err();
     assert!(format!("{err:#}").contains("stopped"), "{err:#}");
 
-    let err = merge_with_target(&fx.store, &wsl_dep.id, None, false).unwrap_err();
+    let err = merge_with_target(&fx.store, &wsl_dep.id, None, None, false).unwrap_err();
     assert!(format!("{err:#}").contains("stopped"), "{err:#}");
 
     // convert_copy_to_symlink must refuse lexically before touching disk.
@@ -538,7 +538,7 @@ fn r1_two_phase_merge_rollback_preserves_post_phase1_central_edits() {
         fs::write(t_dest.join("SKILL.md"), "CONCURRENT TARGET WRITE\n").unwrap();
     });
 
-    let err = merge_with_target(&fx.store, &dep.id, None, false).unwrap_err();
+    let err = merge_with_target(&fx.store, &dep.id, None, None, false).unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains("partial rollback") && msg.contains("preserved at"),

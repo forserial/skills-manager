@@ -76,6 +76,12 @@ pub struct LocalChanges {
     pub state: LocalState,
     /// The baseline's revision, when the skill has a readable baseline.
     pub baseline_revision: Option<String>,
+    /// Unix seconds when the active baseline or checkpoint was recorded (`Baseline.recorded_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_recorded_at: Option<i64>,
+    /// Optional owner note persisted on the active checkpoint (`BaselineRecord.checkpoint_note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_note: Option<String>,
     /// Sorted by path. Empty unless `state` is `changed`.
     pub files: Vec<LocalFileChange>,
 }
@@ -86,6 +92,8 @@ impl LocalChanges {
             skill_id: skill_id.to_string(),
             state,
             baseline_revision,
+            baseline_recorded_at: None,
+            checkpoint_note: None,
             files: Vec::new(),
         }
     }
@@ -198,15 +206,16 @@ fn local_changes_with(skill: &SkillRecord, pending: &HashSet<String>) -> Result<
     };
 
     let revision = record.as_ref().map(|r| r.baseline.revision.clone());
+    let recorded_at = record.as_ref().map(|r| r.baseline.recorded_at);
+    let checkpoint_note = record.as_ref().and_then(|r| r.checkpoint_note.clone());
     if is_checkpoint && record.is_none() && !unreadable {
         return Ok(LocalChanges::new(&skill.id, LocalState::Untracked, None));
     }
     if pending.contains(&skill.id) {
-        return Ok(LocalChanges::new(
-            &skill.id,
-            LocalState::BaselineSuspect,
-            revision,
-        ));
+        let mut suspect = LocalChanges::new(&skill.id, LocalState::BaselineSuspect, revision);
+        suspect.baseline_recorded_at = recorded_at;
+        suspect.checkpoint_note = checkpoint_note;
+        return Ok(suspect);
     }
     match record {
         None => Ok(LocalChanges::new(
@@ -215,7 +224,9 @@ fn local_changes_with(skill: &SkillRecord, pending: &HashSet<String>) -> Result<
             None,
         )),
         Some(record) => {
-            let changes = compare(skill, &record.baseline)?;
+            let mut changes = compare(skill, &record.baseline)?;
+            changes.baseline_recorded_at = Some(record.baseline.recorded_at);
+            changes.checkpoint_note = record.checkpoint_note.clone();
             with_ignore_file_changes(changes, skill, &record)
         }
     }

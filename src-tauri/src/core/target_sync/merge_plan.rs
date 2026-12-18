@@ -356,6 +356,18 @@ pub(crate) fn plan_target_merge(
     })
 }
 
+fn describe_target_conflict(kind: ConflictKind) -> &'static str {
+    match kind {
+        ConflictKind::Text => "both library and target edited the same lines",
+        ConflictKind::Binary => "binary file changed in both library and target",
+        ConflictKind::DeletedLocally => "deleted in library, modified in target",
+        ConflictKind::DeletedUpstream => "modified in library, deleted in target",
+        ConflictKind::AddedBoth => "added with different content in both library and target",
+        ConflictKind::BaseGone => "base file is missing from the recorded deployment tree",
+        ConflictKind::BaseUnavailable => "base file could not be loaded from the local base store",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_single_spelling(
     base: Option<SideFile>,
@@ -438,7 +450,7 @@ fn plan_single_spelling(
                         conflicts.push(PlannedConflict {
                             path: l.path.clone(),
                             kind: ConflictKind::Binary,
-                            description: ConflictKind::Binary.describe().to_string(),
+                            description: describe_target_conflict(ConflictKind::Binary).to_string(),
                             base_path: Some(b.path),
                             library_path: Some(l.path.clone()),
                             target_path: Some(t.path),
@@ -475,7 +487,8 @@ fn plan_single_spelling(
                             conflicts.push(PlannedConflict {
                                 path: l.path.clone(),
                                 kind: ConflictKind::Text,
-                                description: ConflictKind::Text.describe().to_string(),
+                                description: describe_target_conflict(ConflictKind::Text)
+                                    .to_string(),
                                 base_path: Some(b.path),
                                 library_path: Some(l.path.clone()),
                                 target_path: Some(t.path),
@@ -493,7 +506,7 @@ fn plan_single_spelling(
                 let description = if l.folded_sha256 == b.folded_sha256 {
                     "executable mode changed in library, deleted in target".to_string()
                 } else {
-                    ConflictKind::DeletedUpstream.describe().to_string()
+                    describe_target_conflict(ConflictKind::DeletedUpstream).to_string()
                 };
                 conflicts.push(PlannedConflict {
                     path: l.path.clone(),
@@ -513,7 +526,7 @@ fn plan_single_spelling(
                 let description = if t.folded_sha256 == b.folded_sha256 {
                     "deleted in library, executable mode changed in target".to_string()
                 } else {
-                    ConflictKind::DeletedLocally.describe().to_string()
+                    describe_target_conflict(ConflictKind::DeletedLocally).to_string()
                 };
                 conflicts.push(PlannedConflict {
                     path: t.path.clone(),
@@ -566,7 +579,7 @@ fn plan_single_spelling(
                 conflicts.push(PlannedConflict {
                     path: l.path.clone(),
                     kind: ConflictKind::AddedBoth,
-                    description: ConflictKind::AddedBoth.describe().to_string(),
+                    description: describe_target_conflict(ConflictKind::AddedBoth).to_string(),
                     base_path: None,
                     library_path: Some(l.path.clone()),
                     target_path: Some(t.path),
@@ -978,6 +991,9 @@ pub(crate) fn build_conflict_dto_from_observations(
         base_content: to_text(base_bytes),
         library_content: to_text(lib_bytes),
         target_content: to_text(tgt_bytes),
+        base_present: base_bytes.is_some(),
+        library_present: lib_bytes.is_some(),
+        target_present: tgt_bytes.is_some(),
         is_binary,
     }
 }

@@ -518,7 +518,7 @@ change the skill's own source.
 ```
 
 - `skills checkpoint` refuses `git` and `skillssh` skills so their upstream 3-way merge baseline stays intact. `--seed-missing` initializes checkpoints for legacy `local`/`import` skills that do not have one yet.
-- `skills revert` works for both checkpointed `local`/`import` skills (restoring the last checkpoint) and `git`/`skillssh` skills (restoring the upstream baseline). Always run `--dry-run` first and confirm before reverting. In-sync copy targets refresh automatically; diverged copy targets are skipped and reported in `skipped_targets`.
+- `skills revert` works for both checkpointed `local`/`import` skills (restoring the last checkpoint) and `git`/`skillssh` skills (restoring the upstream baseline). Always run `--dry-run` first and confirm before reverting. In-sync copy targets refresh automatically; diverged copy targets are skipped and reported in `skipped_diverged_targets` (omitted from JSON when empty).
 
 ### Across devices, and known limitations
 

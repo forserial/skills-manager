@@ -465,7 +465,7 @@ fn merge_with_target_auto_merges_disjoint_and_resolves_overlapping_conflicts() {
     )
     .unwrap();
 
-    let merged = merge_with_target(&fx.store, &dep.id, None, false).unwrap();
+    let merged = merge_with_target(&fx.store, &dep.id, None, None, false).unwrap();
     match merged {
         TargetMergeOutcome::Merged {
             auto_merged_files,
@@ -493,7 +493,7 @@ fn merge_with_target_auto_merges_disjoint_and_resolves_overlapping_conflicts() {
     fs::write(&central_md, lib_clash).unwrap();
     fs::write(&target_md, tgt_clash).unwrap();
 
-    let held = merge_with_target(&fx.store, &dep.id, None, false).unwrap();
+    let held = merge_with_target(&fx.store, &dep.id, None, None, false).unwrap();
     match held {
         TargetMergeOutcome::Conflicts { conflicts, .. } => {
             assert_eq!(conflicts.len(), 1);
@@ -518,6 +518,7 @@ fn merge_with_target_auto_merges_disjoint_and_resolves_overlapping_conflicts() {
                 content: "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n".to_string(),
             },
         }]),
+        None,
         false,
     );
     assert!(bad_custom.is_err());
@@ -530,6 +531,7 @@ fn merge_with_target_auto_merges_disjoint_and_resolves_overlapping_conflicts() {
             path: "SKILL.md".to_string(),
             choice: TargetResolutionChoice::KeepTarget,
         }]),
+        None,
         false,
     )
     .unwrap();
@@ -556,6 +558,7 @@ fn merge_with_target_auto_merges_disjoint_and_resolves_overlapping_conflicts() {
             path: "SKILL.md".to_string(),
             choice: TargetResolutionChoice::KeepLibrary,
         }]),
+        None,
         false,
     )
     .unwrap();
@@ -573,6 +576,7 @@ fn merge_with_target_auto_merges_disjoint_and_resolves_overlapping_conflicts() {
                 content: "header\nHAND-MERGED\nfooter\n".to_string(),
             },
         }]),
+        None,
         false,
     )
     .unwrap();
@@ -606,7 +610,7 @@ fn merge_with_target_aborts_and_rolls_back_on_concurrent_mid_stage_write() {
         }
     });
 
-    let err = merge_with_target(&fx.store, &dep.id, None, false).unwrap_err();
+    let err = merge_with_target(&fx.store, &dep.id, None, None, false).unwrap_err();
     assert!(format!("{err:#}").contains("changed externally"), "{err:#}");
 
     // Central MUST stay at lib_v2 (rolled back / untouched) and target MUST keep the concurrent edit.
@@ -895,7 +899,7 @@ fn pull_and_commands_wrappers_enforce_central_exposure_and_gitignore_merge() {
     let central_ignored_e = PathBuf::from(&skill.central_path).join("e");
     fs::write(&central_ignored_e, "secret-e\n").unwrap();
     let expose_err =
-        crate::commands::target_sync::merge_with_target_internal(&fx.store, &dep.id, None, false)
+        crate::commands::target_sync::merge_with_target_internal(&fx.store, &dep.id, None, None, false)
             .unwrap_err();
     assert!(
         expose_err.message.contains("no backup holds"),
@@ -904,7 +908,7 @@ fn pull_and_commands_wrappers_enforce_central_exposure_and_gitignore_merge() {
     );
     fs::remove_file(&central_ignored_e).unwrap();
 
-    let merged = crate::commands::target_sync::merge_with_target_internal(&fx.store, &dep.id, None, false).unwrap();
+    let merged = crate::commands::target_sync::merge_with_target_internal(&fx.store, &dep.id, None, None, false).unwrap();
     assert!(matches!(merged, TargetMergeOutcome::Merged { .. }));
     assert_eq!(
         fs::read_to_string(PathBuf::from(&skill.central_path).join(".gitignore")).unwrap(),

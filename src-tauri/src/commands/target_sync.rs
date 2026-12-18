@@ -10,7 +10,7 @@ use crate::core::error::AppError;
 use crate::core::skill_store::SkillStore;
 use crate::core::target_sync::{
     self, ConvertToSymlinkResult, DeploymentSyncStatus, LinkIdenticalReport, TargetFileResolution,
-    TargetMergeOutcome, TargetSyncOutcome,
+    TargetMergeOutcome, TargetSkillDiffDto, TargetSyncOutcome,
 };
 
 fn internal(err: anyhow::Error) -> AppError {
@@ -109,22 +109,57 @@ pub fn merge_with_target_internal(
     store: &SkillStore,
     deployment_id: &str,
     resolutions: Option<Vec<TargetFileResolution>>,
+    expected_witness: Option<&str>,
     dry_run: bool,
 ) -> Result<TargetMergeOutcome, AppError> {
-    target_sync::merge_with_target(store, deployment_id, resolutions, dry_run).map_err(internal)
+    target_sync::merge_with_target(store, deployment_id, resolutions, expected_witness, dry_run)
+        .map_err(internal)
 }
 
 #[tauri::command]
 pub async fn merge_with_target(
     deployment_id: String,
     resolutions: Option<Vec<TargetFileResolution>>,
+    expected_witness: Option<String>,
     dry_run: Option<bool>,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<TargetMergeOutcome, AppError> {
     let store = store.inner().clone();
     let dry_run = dry_run.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        merge_with_target_internal(&store, &deployment_id, resolutions, dry_run)
+        merge_with_target_internal(
+            &store,
+            &deployment_id,
+            resolutions,
+            expected_witness.as_deref(),
+            dry_run,
+        )
+    })
+    .await?
+}
+
+pub fn get_target_entry_or_deployment_diff_internal(
+    store: &SkillStore,
+    deployment_id: Option<&str>,
+    inbox_entry_id: Option<&str>,
+) -> Result<TargetSkillDiffDto, AppError> {
+    target_sync::get_target_entry_or_deployment_diff(store, deployment_id, inbox_entry_id)
+        .map_err(internal)
+}
+
+#[tauri::command]
+pub async fn get_target_entry_or_deployment_diff(
+    deployment_id: Option<String>,
+    inbox_entry_id: Option<String>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<TargetSkillDiffDto, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        get_target_entry_or_deployment_diff_internal(
+            &store,
+            deployment_id.as_deref(),
+            inbox_entry_id.as_deref(),
+        )
     })
     .await?
 }

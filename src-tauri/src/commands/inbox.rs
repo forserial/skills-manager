@@ -26,7 +26,7 @@ use crate::core::{
     skill_metadata, skill_placement,
     skill_store::{SkillRecord, SkillStore},
     sync_engine::{self, EntryKind},
-    sync_metadata, target_sync, tool_adapters,
+    sync_metadata, target_sync,
 };
 
 /// Non-dot runtime/dependency directories skipped while scanning any target root.
@@ -88,6 +88,14 @@ pub struct InboxItemDto {
     pub last_seen_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<ProvenanceHintDto>,
+    /// Authoritative backend eligibility for explicit `Adopt & Link` (`CODEX-W3-9`).
+    #[serde(default)]
+    pub can_link: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_link_reason: Option<String>,
+    /// Default binding mode (`"copy"` or `"symlink"`) when `prefer_link` is omitted.
+    #[serde(default)]
+    pub default_binding_mode: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1844,8 +1852,14 @@ pub fn list_inbox_items_internal(
         .map(|s| (s.id, s.name))
         .collect();
 
-    // Load `.curator_ledger.jsonl` at most once per accessible Hermes target.
+    // Load `.curator_ledger.jsonl`, unsupported symlink reasons, and live
+    // protection metadata at most once per target (strictly non-waking for WSL).
     let mut ledger_cache: HashMap<String, HashMap<String, ProvenanceHintDto>> = HashMap::new();
+    let mut unsupported_link_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut protection_guard_cache: HashMap<
+        String,
+        Option<Result<target_sync::TargetProtectionGuard, String>>,
+    > = HashMap::new();
     let mut summaries: HashMap<String, InboxTargetSummaryDto> = HashMap::new();
 
     let mut items = Vec::new();
@@ -1958,6 +1972,15 @@ pub fn list_inbox_items_internal(
             .and_then(|id| skill_names.get(id))
             .cloned();
 
+        let (can_link, cannot_link_reason, default_binding_mode) =
+            evaluate_inbox_link_eligibility(
+                store,
+                target,
+                &entry,
+                &mut unsupported_link_cache,
+                &mut protection_guard_cache,
+            );
+
         items.push(InboxItemDto {
             id: entry.id,
             target_id: target.id.clone(),
@@ -1976,6 +1999,9 @@ pub fn list_inbox_items_internal(
             first_seen_at: entry.first_seen_at,
             last_seen_at: entry.last_seen_at,
             provenance,
+            can_link,
+            cannot_link_reason,
+            default_binding_mode,
         });
     }
 
@@ -2204,30 +2230,104 @@ fn resolve_adopt_slug(
     })
 }
 
-fn is_antigravity_project_target(store: &SkillStore, target: &DeploymentTargetRecord) -> bool {
-    if target.kind != TargetKind::ProjectDir {
-        return false;
+/// Compute authoritative `can_link`, `cannot_link_reason`, and
+/// `default_binding_mode` for an inbox entry using the exact same live
+/// protection, ownership, WSL, and Antigravity rules enforced by
+/// `adopt_target_entry_internal` (`CODEX-W3-9`, `AGY-W3-8`).
+///
+/// Strictly non-waking: never touches disk on WSL UNC or inaccessible targets.
+fn evaluate_inbox_link_eligibility(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+    entry: &TargetEntryRecord,
+    unsupported_cache: &mut HashMap<String, Option<String>>,
+    guard_cache: &mut HashMap<String, Option<Result<target_sync::TargetProtectionGuard, String>>>,
+) -> (bool, Option<String>, String) {
+    match entry.ownership_class {
+        OwnershipClass::VendorBundled => {
+            return (
+                false,
+                Some(
+                    "Cannot link a bundled skill (vendor_bundled): Hermes skills_sync.py \
+                     can remove symlinked bundled backups. Adopt in copy mode instead."
+                        .to_string(),
+                ),
+                "copy".to_string(),
+            );
+        }
+        OwnershipClass::VendorBundledEdited => {
+            return (
+                false,
+                Some(
+                    "Cannot link a bundled skill (vendor_bundled_edited): Hermes skills_sync.py \
+                     can remove symlinked bundled backups. Adopt in copy mode instead."
+                        .to_string(),
+                ),
+                "copy".to_string(),
+            );
+        }
+        OwnershipClass::ThirdParty => {
+            return (
+                false,
+                Some(
+                    "Cannot link a third-party or Hub-managed skill; adopt in copy mode instead."
+                        .to_string(),
+                ),
+                "copy".to_string(),
+            );
+        }
+        _ => {}
     }
-    if target.agent_key == sync_engine::ANTIGRAVITY {
-        return true;
+
+    let unsupported_reason = unsupported_cache
+        .entry(target.id.clone())
+        .or_insert_with(|| target_sync::unsupported_symlink_target_reason(store, target))
+        .clone();
+    if let Some(reason) = unsupported_reason {
+        return (false, Some(reason), "copy".to_string());
     }
-    let Some(rel_dir) = target.instance_key.as_deref() else {
-        return false;
+
+    // Check live `.bundled_manifest` / `.hub/lock.json` on accessible local targets.
+    let guard_entry = guard_cache.entry(target.id.clone()).or_insert_with(|| {
+        if hermes_profiles::check_target_root_accessibility(&target.skills_dir)
+            == TargetRootAccessibility::Accessible
+        {
+            Some(
+                target_sync::TargetProtectionGuard::load(Path::new(&target.skills_dir))
+                    .map_err(|err| format!("{err:#}")),
+            )
+        } else {
+            None
+        }
+    });
+    match guard_entry {
+        Some(Ok(guard)) => {
+            if let Some(reason) = guard.protected_reason(
+                &entry.relative_path,
+                Path::new(&entry.found_path),
+                entry.frontmatter_name.as_deref(),
+            ) {
+                return (
+                    false,
+                    Some(format!(
+                        "Cannot link protected skill ({reason}); adopt in copy mode instead."
+                    )),
+                    "copy".to_string(),
+                );
+            }
+        }
+        Some(Err(err)) => {
+            return (false, Some(err.clone()), "copy".to_string());
+        }
+        None => {}
+    }
+
+    let default_mode = if target.sync_mode_override.as_deref() == Some("copy") {
+        "copy"
+    } else {
+        "symlink"
     };
-    let disabled: Vec<String> = store
-        .get_setting("disabled_tools")
-        .ok()
-        .flatten()
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default();
-    if disabled.iter().any(|k| k == sync_engine::ANTIGRAVITY) {
-        return false;
-    }
-    tool_adapters::all_tool_adapters(store)
-        .iter()
-        .any(|adapter| {
-            adapter.key == sync_engine::ANTIGRAVITY && adapter.reads_project_relative_dir(rel_dir)
-        })
+    (true, None, default_mode.to_string())
 }
 
 /// Evaluate live ownership, disposition, and binding-mode policy using live
@@ -2318,20 +2418,11 @@ fn evaluate_live_adopt_policy(
         return Ok((live_class, "copy"));
     }
 
-    if target_registry::is_wsl_unc_path(&target.skills_dir) {
+    if let Some(reason) = target_sync::unsupported_symlink_target_reason(store, target) {
         if prefer_link == Some(true) {
-            return Err(AppError::invalid_input(
-                "Cannot symlink a WSL UNC target; adopt in copy mode instead.",
-            ));
-        }
-        return Ok((live_class, "copy"));
-    }
-
-    if is_antigravity_project_target(store, target) {
-        if prefer_link == Some(true) {
-            return Err(AppError::invalid_input(
-                "Cannot symlink an Antigravity project skill outside the workspace; adopt in copy mode instead.",
-            ));
+            return Err(AppError::invalid_input(format!(
+                "Cannot symlink: {reason}; adopt in copy mode instead."
+            )));
         }
         return Ok((live_class, "copy"));
     }
@@ -2892,6 +2983,136 @@ pub fn adopt_target_entry_internal(
     })
 }
 
+/// Bind an unmanaged `library_diverged` inbox entry to its matched central
+/// library skill as a tracked `copy` deployment (`deployed_tree_oid = None` ->
+/// `DivergedNoBase`) while atomically removing the inbox entry under
+/// `TargetMutationLock` (`CODEX-W3-5`).
+///
+/// Callers can immediately follow up with `pull_from_target(id, force=true)` or
+/// `push_to_target(id, force=true)` (which stamps `deployed_tree_oid`) to
+/// reconcile the matched library skill and target directory.
+pub fn bind_diverged_inbox_entry_as_copy_internal(
+    store: &SkillStore,
+    entry_id: &str,
+) -> Result<target_sync::DeploymentSyncStatus, AppError> {
+    let initial_entry = store
+        .get_target_entry(entry_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Inbox entry not found: {entry_id}")))?;
+    let initial_target = store
+        .get_deployment_target(&initial_entry.target_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| {
+            AppError::not_found(format!(
+                "Deployment target not found: {}",
+                initial_entry.target_id
+            ))
+        })?;
+
+    // Non-waking lexical WSL pre-check BEFORE acquiring locks or touching disk.
+    hermes_profiles::ensure_wsl_path_running(&initial_target.skills_dir)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    hermes_profiles::ensure_wsl_path_running(&initial_entry.found_path)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+
+    let _lock = target_sync::TargetMutationLock::acquire(
+        &initial_target.id,
+        "bind diverged inbox entry as copy",
+    )
+    .map_err(|err| AppError::io(format!("{err:#}")))?;
+
+    let entry = store
+        .get_target_entry(entry_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Inbox entry not found: {entry_id}")))?;
+    let target = store
+        .get_deployment_target(&entry.target_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| {
+            AppError::not_found(format!("Deployment target not found: {}", entry.target_id))
+        })?;
+
+    if entry.user_disposition != UserDisposition::Inbox {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to bind '{}': entry is marked '{}' and cannot be bound",
+            entry.relative_path,
+            entry.user_disposition.as_str()
+        )));
+    }
+    if entry.ownership_class != OwnershipClass::LibraryDiverged {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to bind '{}': expected ownership class 'library_diverged', found '{}'",
+            entry.relative_path,
+            entry.ownership_class.as_str()
+        )));
+    }
+
+    let matched_skill_id = entry.matched_skill_id.as_deref().ok_or_else(|| {
+        AppError::invalid_input(format!(
+            "Refusing to bind '{}': entry has no matched library skill",
+            entry.relative_path
+        ))
+    })?;
+    let skill = store
+        .get_skill_by_id(matched_skill_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| {
+            AppError::not_found(format!("Matched library skill not found: {matched_skill_id}"))
+        })?;
+
+    let (source_path, rel_path) = validate_adopt_source(&target, &entry)?;
+
+    // Preserve bundled/Hub restrictions even if `.bundled_manifest` / `.hub/lock.json`
+    // appeared after the last scan (`CODEX-W3-5`).
+    let guard = target_sync::TargetProtectionGuard::load(Path::new(&target.skills_dir))
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    if let Some(reason) =
+        guard.protected_reason(&rel_path, &source_path, entry.frontmatter_name.as_deref())
+    {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to bind protected skill '{}' ({reason}); adopt as a separate copy instead.",
+            entry.relative_path
+        )));
+    }
+
+    let existing_deps = store
+        .list_deployments_for_target(&target.id)
+        .map_err(AppError::db)?;
+    let source_path_str = source_path.to_string_lossy().to_string();
+    if existing_deps.iter().any(|dep| {
+        target_registry::normalize_relative_path(&dep.relative_path) == rel_path
+            || target_registry::same_platform_path(&dep.target_path, &source_path_str)
+    }) {
+        return Err(AppError::invalid_input(format!(
+            "Target '{}' already has a tracked deployment for '{}'",
+            target.display_name, rel_path
+        )));
+    }
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let deployment = DeploymentRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        skill_id: skill.id.clone(),
+        target_id: target.id.clone(),
+        relative_path: rel_path,
+        target_path: source_path_str,
+        mode: "copy".to_string(),
+        enabled: true,
+        status: "ok".to_string(),
+        synced_at: Some(now),
+        last_error: None,
+        source_hash: None,
+        deployed_tree_oid: None,
+    };
+
+    let saved_dep = store
+        .commit_adopted_deployment_atomic(None, &deployment, &entry.id, true)
+        .map_err(AppError::db)?;
+
+    target_sync::classify_deployment_sync_records_with_store(store, &saved_dep, &target, &skill)
+        .map_err(|err| AppError::internal(format!("{err:#}")))
+}
+
 // ── deterministic test hooks for scan & adopt races ──
 
 #[cfg(test)]
@@ -3139,6 +3360,18 @@ pub async fn adopt_target_entry(
             prefer_link,
             dry_run.unwrap_or(false),
         )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn bind_diverged_inbox_entry_as_copy(
+    entry_id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<target_sync::DeploymentSyncStatus, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        bind_diverged_inbox_entry_as_copy_internal(&store, &entry_id)
     })
     .await?
 }
@@ -4000,9 +4233,14 @@ mod tests {
         );
         assert!(diverged.clean_auto_mergeable);
 
-        let merged =
-            crate::core::target_sync::merge_with_target(&store, &deployment_id, None, false)
-                .unwrap();
+        let merged = crate::core::target_sync::merge_with_target(
+            &store,
+            &deployment_id,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         assert!(
             matches!(
                 merged,
@@ -6283,5 +6521,307 @@ mod tests {
         assert_eq!(deps_4.len(), 1);
         assert_eq!(deps_4[0].relative_path, eszett);
         assert_eq!(deps_4[0].status, "ok");
+    }
+
+    #[test]
+    fn inbox_list_exposes_authoritative_link_eligibility_and_bind_diverged_reconciles() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&scratch.path().join("elig-bind.db")).unwrap();
+
+        // Install a central library skill.
+        let lib_dir = central_repo::skills_dir().join("matched-skill");
+        write_skill(&lib_dir, "matched-skill", "# library version\n");
+        let lib_hash = content_hash::hash_directory(&lib_dir).unwrap();
+        let lib_skill = SkillRecord {
+            id: "s-matched".to_string(),
+            name: "matched-skill".to_string(),
+            description: Some("desc".to_string()),
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: lib_dir.to_string_lossy().to_string(),
+            content_hash: Some(lib_hash),
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        };
+        store.insert_skill(&lib_skill).unwrap();
+
+        // 1. Copy-default local Windows Hermes profile with:
+        //    - ordinary agent-authored skill (`can_link == true`, `default_binding_mode == "copy"`)
+        //    - stock bundled (`can_link == false`)
+        //    - edited bundled (`can_link == false`)
+        //    - Hub lock entry (`can_link == false`)
+        //    - unmanaged `library_diverged` entry matching `s-matched`
+        let profile_root = scratch.path().join("hermes-profile-copy");
+        fs::create_dir_all(&profile_root).unwrap();
+        let authored_dir = profile_root.join("my-new-skill");
+        write_skill(&authored_dir, "my-new-skill", "# new\n");
+        let bundled_dir = profile_root.join("stock-bundled");
+        write_skill(&bundled_dir, "stock-bundled", "# stock\n");
+        let edited_bundled_dir = profile_root.join("edited-bundled");
+        write_skill(&edited_bundled_dir, "edited-bundled", "# edited\n");
+        let hub_dir = profile_root.join("hub-skill");
+        write_skill(&hub_dir, "hub-skill", "# hub\n");
+        let diverged_dir = profile_root.join("matched-skill");
+        write_skill(&diverged_dir, "matched-skill", "# profile diverged edit\n");
+
+        fs::create_dir_all(profile_root.join(".hub")).unwrap();
+        fs::write(
+            profile_root.join(".hub/lock.json"),
+            r#"{"skills":{"hub-skill":{"name":"hub-skill"}}}"#,
+        )
+        .unwrap();
+
+        let profile_target = DeploymentTargetRecord {
+            id: "instance:hermes:profile:copy-default".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("profile:copy-default".to_string()),
+            project_id: None,
+            display_name: "Hermes (CopyDefault)".to_string(),
+            skills_dir: profile_root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&profile_target).unwrap();
+
+        let mk_entry = |id: &str, rel: &str, path: &Path, cls: OwnershipClass, matched: Option<&str>| {
+            TargetEntryRecord {
+                id: id.to_string(),
+                target_id: profile_target.id.clone(),
+                relative_path: rel.to_string(),
+                found_path: path.to_string_lossy().to_string(),
+                frontmatter_name: Some(rel.to_string()),
+                fingerprint: None,
+                ownership_class: cls,
+                matched_skill_id: matched.map(str::to_string),
+                user_disposition: UserDisposition::Inbox,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            }
+        };
+        store
+            .upsert_target_entry(&mk_entry(
+                "e-authored",
+                "my-new-skill",
+                &authored_dir,
+                OwnershipClass::AgentAuthored,
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_target_entry(&mk_entry(
+                "e-bundled",
+                "stock-bundled",
+                &bundled_dir,
+                OwnershipClass::VendorBundled,
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_target_entry(&mk_entry(
+                "e-edited-bundled",
+                "edited-bundled",
+                &edited_bundled_dir,
+                OwnershipClass::VendorBundledEdited,
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_target_entry(&mk_entry(
+                "e-hub",
+                "hub-skill",
+                &hub_dir,
+                OwnershipClass::AgentAuthored, // even before rescan, live `.hub/lock.json` blocks!
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert_target_entry(&mk_entry(
+                "e-diverged",
+                "matched-skill",
+                &diverged_dir,
+                OwnershipClass::LibraryDiverged,
+                Some(&lib_skill.id),
+            ))
+            .unwrap();
+
+        // 2. Shared `.agents/skills` project dir grouped under `cline` with Antigravity installed & enabled.
+        fs::create_dir_all(scratch.path().join("home").join(".gemini").join("antigravity")).unwrap();
+        let proj_skills = scratch.path().join("shared-proj/.agents/skills");
+        let shared_skill = proj_skills.join("proj-s");
+        write_skill(&shared_skill, "proj-s", "# proj\n");
+        let shared_target = DeploymentTargetRecord {
+            id: "project:p-shared:.agents/skills".to_string(),
+            kind: TargetKind::ProjectDir,
+            agent_key: "cline".to_string(),
+            instance_key: Some(".agents/skills".to_string()),
+            project_id: None,
+            display_name: "shared-proj (.agents/skills)".to_string(),
+            skills_dir: proj_skills.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "project".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&shared_target).unwrap();
+        store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "e-shared-agy".to_string(),
+                target_id: shared_target.id.clone(),
+                relative_path: "proj-s".to_string(),
+                found_path: shared_skill.to_string_lossy().to_string(),
+                frontmatter_name: Some("proj-s".to_string()),
+                fingerprint: None,
+                ownership_class: OwnershipClass::AgentAuthored,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+
+        // 3. WSL UNC target (all spellings: `\\wsl.localhost\`, `//wsl$/`, `\\?\UNC\wsl.localhost\`).
+        struct ResetWsl;
+        impl Drop for ResetWsl {
+            fn drop(&mut self) {
+                hermes_profiles::set_test_running_wsl_distros(None);
+            }
+        }
+        hermes_profiles::set_test_running_wsl_distros(Some(vec![]));
+        let _wsl_guard = ResetWsl;
+        for (idx, wsl_root) in [
+            r"\\wsl.localhost\ubuntu\home\u\.hermes\skills",
+            r"//wsl$/ubuntu/home/u/.hermes/skills",
+            r"\\?\UNC\wsl.localhost\ubuntu\home\u\.hermes\skills",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let tid = format!("instance:hermes:wsl:elig:{idx}");
+            store
+                .upsert_deployment_target(&DeploymentTargetRecord {
+                    id: tid.clone(),
+                    kind: TargetKind::AgentInstance,
+                    agent_key: "hermes".to_string(),
+                    instance_key: Some(format!("wsl:{idx}")),
+                    project_id: None,
+                    display_name: format!("WSL {idx}"),
+                    skills_dir: (*wsl_root).to_string(),
+                    disabled_dir: None,
+                    recursive_scan: true,
+                    sync_mode_override: Some("copy".to_string()),
+                    auto_link_identical: false,
+                    discovery_source: "manual".to_string(),
+                    enabled: true,
+                    hidden: false,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            store
+                .upsert_target_entry(&TargetEntryRecord {
+                    id: format!("e-wsl-{idx}"),
+                    target_id: tid,
+                    relative_path: "wsl-skill".to_string(),
+                    found_path: format!("{wsl_root}/wsl-skill"),
+                    frontmatter_name: Some("wsl-skill".to_string()),
+                    fingerprint: None,
+                    ownership_class: OwnershipClass::AgentAuthored,
+                    matched_skill_id: None,
+                    user_disposition: UserDisposition::Inbox,
+                    first_seen_at: 1,
+                    last_seen_at: 1,
+                })
+                .unwrap();
+        }
+
+        let listed = list_inbox_items_internal(&store, None, true, false).unwrap();
+        let by_id = |id: &str| {
+            listed
+                .items
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap_or_else(|| panic!("missing inbox item {id}"))
+        };
+
+        // Copy-default local Hermes profile allows explicit Adopt & Link opt-in!
+        let authored = by_id("e-authored");
+        assert!(authored.can_link, "local copy-default Hermes profile must allow explicit opt-in link");
+        assert!(authored.cannot_link_reason.is_none());
+        assert_eq!(authored.default_binding_mode, "copy");
+
+        // Stock bundled, edited bundled, and Hub lock all forbid linking.
+        assert!(!by_id("e-bundled").can_link);
+        assert!(by_id("e-bundled").cannot_link_reason.is_some());
+        assert!(!by_id("e-edited-bundled").can_link);
+        assert!(by_id("e-edited-bundled").cannot_link_reason.is_some());
+        assert!(!by_id("e-hub").can_link);
+        assert!(by_id("e-hub").cannot_link_reason.is_some());
+
+        // Shared `.agents/skills` with Antigravity enabled forbids linking.
+        let shared = by_id("e-shared-agy");
+        assert!(!shared.can_link);
+        assert!(shared
+            .cannot_link_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Antigravity"));
+
+        // Every WSL UNC spelling forbids linking without waking WSL.
+        for idx in 0..3 {
+            let item = by_id(&format!("e-wsl-{idx}"));
+            assert!(!item.can_link);
+            assert!(item
+                .cannot_link_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("WSL"));
+        }
+
+        // 4. Bind unmanaged `library_diverged` entry as tracked copy -> DivergedNoBase -> Pull with force stamps `deployed_tree_oid`!
+        let bound = bind_diverged_inbox_entry_as_copy_internal(&store, "e-diverged").unwrap();
+        assert_eq!(bound.state, target_sync::TargetSyncState::DivergedNoBase);
+        assert_eq!(bound.skill_id, lib_skill.id);
+        assert_eq!(bound.mode, "copy");
+        assert!(bound.deployed_tree_oid.is_none());
+        assert!(
+            store.get_target_entry("e-diverged").unwrap().is_none(),
+            "inbox entry must be atomically deleted when bound"
+        );
+
+        let pulled =
+            target_sync::pull_from_target(&store, &bound.deployment_id, true, false).unwrap();
+        assert!(pulled.ok);
+        assert_eq!(pulled.state_after, target_sync::TargetSyncState::InSync);
+        assert!(
+            pulled.deployed_tree_oid.is_some(),
+            "reconciling a bound diverged entry must stamp deployed_tree_oid"
+        );
+        assert!(fs::read_to_string(lib_dir.join("SKILL.md"))
+            .unwrap()
+            .contains("profile diverged edit"));
     }
 }

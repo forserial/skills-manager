@@ -60,6 +60,11 @@ pub struct ProjectSkillInfo {
     /// (preserves legacy `sync_status` alongside it until Wave 3 UI migration).
     #[serde(default)]
     pub exact_sync_state: Option<String>,
+    /// Authoritative backend eligibility for `convert_copy_to_symlink` (`CODEX-W3-9`).
+    #[serde(default)]
+    pub can_convert_to_symlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_convert_reason: Option<String>,
     #[serde(skip_serializing)]
     pub last_modified_at: Option<i64>,
     #[serde(skip_serializing)]
@@ -467,6 +472,8 @@ fn read_skills_from_dir_recursive(
                 center_skill_id: None,
                 deployment_id: None,
                 exact_sync_state: None,
+                can_convert_to_symlink: false,
+                cannot_convert_reason: None,
                 last_modified_at,
                 content_hash,
             });

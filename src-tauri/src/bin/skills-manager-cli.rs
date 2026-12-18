@@ -2482,6 +2482,8 @@ mod local_changes_tests {
             skill_id: id.to_string(),
             state,
             baseline_revision: None,
+            baseline_recorded_at: None,
+            checkpoint_note: None,
             files,
         };
         (id.to_string(), changes)

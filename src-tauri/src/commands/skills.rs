@@ -478,12 +478,15 @@ pub struct SkillDeploymentDto {
     pub target_path: String,
     pub mode: String,
     pub enabled: bool,
+    pub target_enabled: bool,
+    pub effectively_enabled: bool,
     pub status: String,
     pub synced_at: Option<i64>,
 }
 
 impl From<crate::core::target_registry::SkillDeploymentProjection> for SkillDeploymentDto {
     fn from(proj: crate::core::target_registry::SkillDeploymentProjection) -> Self {
+        let effectively_enabled = proj.is_effectively_enabled();
         Self {
             id: proj.id,
             target_id: proj.target_id,
@@ -497,6 +500,8 @@ impl From<crate::core::target_registry::SkillDeploymentProjection> for SkillDepl
             target_path: proj.target_path,
             mode: proj.mode,
             enabled: proj.enabled,
+            target_enabled: proj.target_enabled,
+            effectively_enabled,
             status: proj.status,
             synced_at: proj.synced_at,
         }
@@ -7873,5 +7878,45 @@ mod tests {
         let single = managed_skill_by_id(&store, "s-demo").unwrap();
         assert_eq!(single.deployments.len(), 1);
         assert_eq!(single.deployments[0].project_id.as_deref(), Some("p-v9"));
+    }
+
+    #[test]
+    fn skill_deployment_dto_exposes_target_enabled_and_effective_enablement() {
+        use crate::core::target_registry::{SkillDeploymentProjection, TargetKind};
+
+        let make_proj = |id: &str, enabled: bool, target_enabled: bool| SkillDeploymentProjection {
+            id: id.to_string(),
+            skill_id: "s-1".to_string(),
+            target_id: format!("t-{id}"),
+            target_kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some(format!("profile:{id}")),
+            display_name: format!("Hermes ({id})"),
+            project_id: None,
+            project_name: None,
+            relative_path: "demo".to_string(),
+            target_path: format!("/tmp/{id}/demo"),
+            mode: "copy".to_string(),
+            enabled,
+            target_enabled,
+            status: "ok".to_string(),
+            synced_at: Some(100),
+            target_skills_dir: format!("/tmp/{id}"),
+        };
+
+        let paused_target = SkillDeploymentDto::from(make_proj("paused", true, false));
+        assert!(paused_target.enabled);
+        assert!(!paused_target.target_enabled);
+        assert!(!paused_target.effectively_enabled);
+
+        let disabled_dep = SkillDeploymentDto::from(make_proj("disabled", false, true));
+        assert!(!disabled_dep.enabled);
+        assert!(disabled_dep.target_enabled);
+        assert!(!disabled_dep.effectively_enabled);
+
+        let active_both = SkillDeploymentDto::from(make_proj("active", true, true));
+        assert!(active_both.enabled);
+        assert!(active_both.target_enabled);
+        assert!(active_both.effectively_enabled);
     }
 }

@@ -921,6 +921,8 @@ mod tests {
             center_skill_id: center_skill_id.map(str::to_string),
             deployment_id: None,
             exact_sync_state: None,
+            can_convert_to_symlink: false,
+            cannot_convert_reason: None,
             last_modified_at: Some(100),
             content_hash: None,
         }
