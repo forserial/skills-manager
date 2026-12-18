@@ -277,10 +277,6 @@ pub fn forget_deployment_locked(
     Ok(removed)
 }
 
-fn rel_path_key(rel: &str, case_insensitive: bool) -> String {
-    target_registry::fold_relative_path_for_fs(rel, case_insensitive)
-}
-
 fn ensure_target_wsl_running(target: &DeploymentTargetRecord, target_path: &str) -> Result<()> {
     hermes_profiles::ensure_wsl_path_running(&target.skills_dir)?;
     hermes_profiles::ensure_wsl_path_running(target_path)?;
@@ -1898,34 +1894,76 @@ pub fn link_identical_for_target(
             }
         };
 
-        // Gate relative-path folding on target filesystem semantics (`AGY-W2-10`, `R2-03`).
+        // Gate relative-path folding on target filesystem semantics (`AGY-W2-10`, `R2-03`),
+        // checking exact paths first and physical directory identity on folded collisions
+        // so coexisting distinct NTFS/APFS directories never suppress each other.
+        let skills_root = Path::new(&target.skills_dir);
         let case_insensitive =
             target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
 
         // Load protected `target_entries` dispositions (`ExternalOwned` / `Ignored`)
         // BEFORE Pass 1 so tracked copies with shadow dispositions are skipped (`CODEX-W2-23`).
         let entries = store.list_target_entries(Some(&target.id))?;
-        let mut protected_dispositions: HashMap<String, UserDisposition> = HashMap::new();
+        let mut protected_exact: HashMap<String, UserDisposition> = HashMap::new();
+        let mut protected_by_fold: HashMap<String, Vec<(String, UserDisposition)>> = HashMap::new();
+        let mut exact_entry_paths: HashSet<String> = HashSet::new();
         for entry in &entries {
+            let exact = target_registry::normalize_relative_path(&entry.relative_path);
+            exact_entry_paths.insert(exact.clone());
             if matches!(
                 entry.user_disposition,
                 UserDisposition::ExternalOwned | UserDisposition::Ignored
             ) {
-                protected_dispositions.insert(
-                    rel_path_key(&entry.relative_path, case_insensitive),
-                    entry.user_disposition,
-                );
+                protected_exact.insert(exact.clone(), entry.user_disposition);
+                if case_insensitive {
+                    let folded = target_registry::fold_relative_path_for_fs(&exact, true);
+                    protected_by_fold
+                        .entry(folded)
+                        .or_default()
+                        .push((exact, entry.user_disposition));
+                }
             }
         }
 
-        let mut handled_rel_paths = HashSet::new();
+        let lookup_protected_disposition = |rel: &str| -> Option<UserDisposition> {
+            let exact = target_registry::normalize_relative_path(rel);
+            if let Some(disp) = protected_exact.get(&exact).copied() {
+                return Some(disp);
+            }
+            if !case_insensitive || exact_entry_paths.contains(&exact) {
+                return None;
+            }
+            let folded = target_registry::fold_relative_path_for_fs(&exact, true);
+            protected_by_fold
+                .get(&folded)?
+                .iter()
+                .find_map(|(entry_rel, disp)| {
+                    target_registry::same_target_relative_path(
+                        Some(skills_root),
+                        entry_rel,
+                        &exact,
+                        true,
+                    )
+                    .then_some(*disp)
+                })
+        };
+
+        let mut handled_exact: HashSet<String> = HashSet::new();
+        let mut handled_by_fold: HashMap<String, Vec<String>> = HashMap::new();
         let fallback = sync_engine::link_fallback_for_tool(&target.agent_key);
 
         // Pass 1: tracked `copy` deployments.
         let deployments = store.list_deployments_for_target(&target.id)?;
         for dep in deployments {
-            let rel_key = rel_path_key(&dep.relative_path, case_insensitive);
-            handled_rel_paths.insert(rel_key.clone());
+            let exact_rel = target_registry::normalize_relative_path(&dep.relative_path);
+            handled_exact.insert(exact_rel.clone());
+            if case_insensitive {
+                let folded = target_registry::fold_relative_path_for_fs(&exact_rel, true);
+                handled_by_fold
+                    .entry(folded)
+                    .or_default()
+                    .push(exact_rel.clone());
+            }
             if dep.mode != "copy" || !dep.enabled {
                 continue;
             }
@@ -1960,7 +1998,7 @@ pub fn link_identical_for_target(
                 reason,
             };
 
-            if let Some(disp) = protected_dispositions.get(&rel_key) {
+            if let Some(disp) = lookup_protected_disposition(&dep.relative_path) {
                 report.skipped_diverged.push(base_item_raw(
                     dep.target_path.clone(),
                     Some(format!(
@@ -2102,8 +2140,22 @@ pub fn link_identical_for_target(
             {
                 continue;
             }
-            let rel_key = rel_path_key(&entry.relative_path, case_insensitive);
-            if handled_rel_paths.contains(&rel_key) {
+            let exact_rel = target_registry::normalize_relative_path(&entry.relative_path);
+            let already_handled = handled_exact.contains(&exact_rel)
+                || (case_insensitive
+                    && handled_by_fold
+                        .get(&target_registry::fold_relative_path_for_fs(&exact_rel, true))
+                        .is_some_and(|dep_rels| {
+                            dep_rels.iter().any(|dep_rel| {
+                                target_registry::same_target_relative_path(
+                                    Some(skills_root),
+                                    dep_rel,
+                                    &exact_rel,
+                                    true,
+                                )
+                            })
+                        }));
+            if already_handled {
                 continue;
             }
 

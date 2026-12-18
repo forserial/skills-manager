@@ -1146,6 +1146,7 @@ pub(crate) fn sync_global_target_deployment_with_oid(
                 conn,
                 &target.skill_id,
                 &target_id,
+                Some(std::path::Path::new(&skills_dir)),
                 &relative_path,
                 case_insensitive,
             )?;
@@ -1343,15 +1344,135 @@ pub(crate) fn fold_relative_path_for_fs(rel: &str, case_insensitive: bool) -> St
     }
 }
 
-fn same_relative_path(a: &str, b: &str, case_insensitive: bool) -> bool {
-    fold_relative_path_for_fs(a, case_insensitive)
-        == fold_relative_path_for_fs(b, case_insensitive)
+/// When both `skills_dir.join(norm_a)` and `skills_dir.join(norm_b)` exist on disk
+/// (`symlink_metadata` succeeds for both), returns `Some(true)` if they refer to the
+/// same physical directory entry and `Some(false)` if they are distinct entries
+/// (e.g. coexisting NTFS `Straße` vs `STRASSE` or NFC `caf\u{e9}` vs NFD `cafe\u{301}`).
+/// Returns `None` when either path does not exist on disk or cannot be resolved.
+fn physical_entry_identity_on_disk(
+    skills_dir: &std::path::Path,
+    norm_a: &str,
+    norm_b: &str,
+) -> Option<bool> {
+    if norm_a == norm_b {
+        return Some(true);
+    }
+
+    let path_a = skills_dir.join(norm_a);
+    let path_b = skills_dir.join(norm_b);
+    let (Ok(meta_a), Ok(meta_b)) = (
+        std::fs::symlink_metadata(&path_a),
+        std::fs::symlink_metadata(&path_b),
+    ) else {
+        return None;
+    };
+
+    let is_link = |path: &std::path::Path, meta: &std::fs::Metadata| {
+        meta.file_type().is_symlink()
+            || matches!(
+                super::sync_engine::entry_kind(path),
+                Ok(super::sync_engine::EntryKind::Symlink
+                    | super::sync_engine::EntryKind::Junction)
+            )
+    };
+
+    // For symlinks/junctions, `canonicalize` follows link targets and could conflate
+    // two distinct links pointing at the same central library skill. Compare their
+    // canonical parent directory and on-disk directory entry names instead.
+    if is_link(&path_a, &meta_a) || is_link(&path_b, &meta_b) {
+        let (Some(parent_a), Some(parent_b), Some(name_a), Some(name_b)) = (
+            path_a.parent(),
+            path_b.parent(),
+            path_a.file_name().and_then(|n| n.to_str()),
+            path_b.file_name().and_then(|n| n.to_str()),
+        ) else {
+            return None;
+        };
+        let (Ok(canon_parent_a), Ok(canon_parent_b)) =
+            (dunce::canonicalize(parent_a), dunce::canonicalize(parent_b))
+        else {
+            return None;
+        };
+        if canon_parent_a != canon_parent_b {
+            return Some(false);
+        }
+        if name_a == name_b {
+            return Some(true);
+        }
+        if let Ok(entries) = std::fs::read_dir(&canon_parent_a) {
+            let mut saw_a = false;
+            let mut saw_b = false;
+            for entry in entries.flatten() {
+                if let Some(entry_name) = entry.file_name().to_str() {
+                    if entry_name == name_a {
+                        saw_a = true;
+                    }
+                    if entry_name == name_b {
+                        saw_b = true;
+                    }
+                }
+            }
+            if saw_a && saw_b {
+                return Some(false);
+            }
+        }
+        return Some(true);
+    }
+
+    match (dunce::canonicalize(&path_a), dunce::canonicalize(&path_b)) {
+        (Ok(canon_a), Ok(canon_b)) => Some(canon_a == canon_b),
+        _ => None,
+    }
+}
+
+/// Returns `true` when both `a` and `b` exist under `skills_dir` and resolve to the
+/// same physical directory entry (e.g. `Manual` vs `manual` on NTFS), and `false`
+/// when either is absent or they are distinct coexisting directories.
+pub(crate) fn paths_are_physical_aliases_on_disk(
+    skills_dir: &std::path::Path,
+    a: &str,
+    b: &str,
+) -> bool {
+    let norm_a = normalize_relative_path(a);
+    let norm_b = normalize_relative_path(b);
+    physical_entry_identity_on_disk(skills_dir, &norm_a, &norm_b) == Some(true)
+}
+
+/// Returns `true` if `a` and `b` refer to the same skill slot under `skills_dir`.
+///
+/// Exact normalized paths always match. Under `case_insensitive`, differently-spelled
+/// paths with the same folded key check physical directory identity whenever both
+/// spellings exist on disk so coexisting NTFS/APFS siblings (`Straße` vs `STRASSE`,
+/// NFC `caf\u{e9}` vs NFD `cafe\u{301}`) never collide, falling back to folded
+/// equality only when one spelling is absent on disk.
+pub(crate) fn same_target_relative_path(
+    skills_dir: Option<&std::path::Path>,
+    a: &str,
+    b: &str,
+    case_insensitive: bool,
+) -> bool {
+    let norm_a = normalize_relative_path(a);
+    let norm_b = normalize_relative_path(b);
+    if norm_a == norm_b {
+        return true;
+    }
+    if !case_insensitive {
+        return false;
+    }
+    if fold_relative_path_for_fs(&norm_a, true) != fold_relative_path_for_fs(&norm_b, true) {
+        return false;
+    }
+    let Some(root) = skills_dir else {
+        return true;
+    };
+    physical_entry_identity_on_disk(root, &norm_a, &norm_b).unwrap_or(true)
 }
 
 fn delete_non_matching_deployments_in_target(
     conn: &Connection,
     skill_id: &str,
     target_id: &str,
+    skills_dir: Option<&std::path::Path>,
     keep_relative_path: &str,
     case_insensitive: bool,
 ) -> rusqlite::Result<()> {
@@ -1372,7 +1493,7 @@ fn delete_non_matching_deployments_in_target(
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .filter(|(_, rel)| !same_relative_path(rel, keep_relative_path, true))
+            .filter(|(_, rel)| !same_target_relative_path(skills_dir, rel, keep_relative_path, true))
             .map(|(id, _)| id)
             .collect()
     };
@@ -1419,6 +1540,14 @@ pub(crate) fn upsert_deployment_in_conn(
         )
         .optional()?
     } else {
+        let skills_dir: Option<String> = conn
+            .query_row(
+                "SELECT skills_dir FROM deployment_targets WHERE id = ?1",
+                params![deployment.target_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let skills_root = skills_dir.as_deref().map(std::path::Path::new);
         let mut candidates: Vec<(String, String, Option<String>)> = {
             let mut stmt = conn.prepare(
                 "SELECT id, relative_path, deployed_tree_oid
@@ -1435,7 +1564,9 @@ pub(crate) fn upsert_deployment_in_conn(
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
-                .filter(|(_, rel, _)| same_relative_path(rel, &relative_path, true))
+                .filter(|(_, rel, _)| {
+                    same_target_relative_path(skills_root, rel, &relative_path, true)
+                })
                 .collect()
         };
         if candidates.is_empty() {
@@ -2291,6 +2422,7 @@ pub(crate) fn delete_target_entry_by_path_in_conn(
 pub(crate) fn delete_target_entry_by_path_platform_in_conn(
     conn: &Connection,
     target_id: &str,
+    skills_dir: Option<&std::path::Path>,
     relative_path: &str,
     case_insensitive: bool,
 ) -> rusqlite::Result<usize> {
@@ -2314,7 +2446,7 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .filter(|(_, rel)| same_relative_path(rel, &normalized, true))
+            .filter(|(_, rel)| same_target_relative_path(skills_dir, rel, &normalized, true))
             .map(|(id, _)| id)
             .collect()
     };
@@ -2331,6 +2463,7 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
 pub(crate) fn protected_target_entry_disposition_in_conn(
     conn: &Connection,
     target_id: &str,
+    skills_dir: Option<&std::path::Path>,
     relative_path: &str,
     case_insensitive: bool,
 ) -> rusqlite::Result<Option<UserDisposition>> {
@@ -2338,15 +2471,33 @@ pub(crate) fn protected_target_entry_disposition_in_conn(
     let mut stmt = conn.prepare(
         "SELECT relative_path, user_disposition FROM target_entries WHERE target_id = ?1",
     )?;
-    let rows = stmt.query_map(params![target_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    for row in rows {
-        let (rel, disp_raw) = row?;
-        if !same_relative_path(&rel, &normalized, case_insensitive) {
+    let rows = stmt
+        .query_map(params![target_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // Exact normalized path match takes precedence over folded sibling lookups.
+    for (rel, disp_raw) in &rows {
+        if normalize_relative_path(rel) == normalized {
+            if let Ok(disp) = UserDisposition::parse(disp_raw) {
+                if matches!(disp, UserDisposition::ExternalOwned | UserDisposition::Ignored) {
+                    return Ok(Some(disp));
+                }
+            }
+            return Ok(None);
+        }
+    }
+
+    if !case_insensitive {
+        return Ok(None);
+    }
+
+    for (rel, disp_raw) in &rows {
+        if !same_target_relative_path(skills_dir, rel, &normalized, true) {
             continue;
         }
-        if let Ok(disp) = UserDisposition::parse(&disp_raw) {
+        if let Ok(disp) = UserDisposition::parse(disp_raw) {
             if matches!(disp, UserDisposition::ExternalOwned | UserDisposition::Ignored) {
                 return Ok(Some(disp));
             }
@@ -2887,11 +3038,13 @@ impl SkillStore {
                 }
             }
 
+            let skills_root = std::path::Path::new(&skills_dir);
             let case_insensitive = dir_uses_case_insensitive_fs(&skills_dir);
             if forbid_protected_entry_disposition {
                 if let Some(disp) = protected_target_entry_disposition_in_conn(
                     conn,
                     &deployment.target_id,
+                    Some(skills_root),
                     &deployment.relative_path,
                     case_insensitive,
                 )? {
@@ -2909,6 +3062,7 @@ impl SkillStore {
                 delete_target_entry_by_path_platform_in_conn(
                     conn,
                     &saved.target_id,
+                    Some(skills_root),
                     &saved.relative_path,
                     case_insensitive,
                 )?;
@@ -2955,6 +3109,7 @@ impl SkillStore {
                     |row| row.get(0),
                 )
                 .optional()?;
+            let skills_root = skills_dir.as_deref().map(std::path::Path::new);
             let case_insensitive = skills_dir
                 .as_deref()
                 .is_some_and(dir_uses_case_insensitive_fs);
@@ -2968,7 +3123,8 @@ impl SkillStore {
                     )),
                 )));
             }
-            if !same_relative_path(
+            if !same_target_relative_path(
+                skills_root,
                 &live_entry.relative_path,
                 &expected_entry.relative_path,
                 case_insensitive,
@@ -3018,6 +3174,7 @@ impl SkillStore {
             delete_target_entry_by_path_platform_in_conn(
                 conn,
                 &saved.target_id,
+                skills_root,
                 &saved.relative_path,
                 case_insensitive,
             )?;
@@ -3115,6 +3272,7 @@ impl SkillStore {
                     |row| row.get(0),
                 )
                 .optional()?;
+            let skills_root = skills_dir.as_deref().map(std::path::Path::new);
             let case_insensitive = skills_dir
                 .as_deref()
                 .is_some_and(dir_uses_case_insensitive_fs);
@@ -3124,6 +3282,7 @@ impl SkillStore {
             delete_target_entry_by_path_platform_in_conn(
                 conn,
                 &saved.target_id,
+                skills_root,
                 &saved.relative_path,
                 case_insensitive,
             )?;

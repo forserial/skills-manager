@@ -264,8 +264,154 @@ fn is_link_kind(kind: EntryKind) -> bool {
     matches!(kind, EntryKind::Symlink | EntryKind::Junction)
 }
 
-fn rel_key(rel: &str, case_insensitive: bool) -> String {
-    target_registry::fold_relative_path_for_fs(rel, case_insensitive)
+fn exact_rel_key(rel: &str) -> String {
+    target_registry::normalize_relative_path(rel)
+}
+
+/// Bind live observed relative paths to existing records (`TargetEntryRecord` or
+/// enabled `DeploymentRecord`) in two passes:
+///
+/// - **Pass A (exact path first):** Any existing row whose exact normalized path is
+///   still observed on disk binds 1-to-1 to that observation and never participates as
+///   a rename source for a sibling directory.
+/// - **Pass B (unambiguous folded rename fallback, `case_insensitive` only):** Among
+///   vanished existing rows (not matched in Pass A) and unmatched live observations,
+///   carry an existing row across a spelling change only when both the unmatched
+///   existing bucket and eligible unmatched observation bucket for that folded key
+///   have length 1.
+fn match_observed_paths_to_existing<'a, T, F>(
+    skills_root: &Path,
+    observed_exact: &HashSet<String>,
+    exact_reserved: &HashSet<String>,
+    existing: impl IntoIterator<Item = &'a T>,
+    existing_rel: F,
+    case_insensitive: bool,
+) -> HashMap<String, &'a T>
+where
+    F: Fn(&T) -> &str,
+{
+    let mut matched: HashMap<String, &'a T> = HashMap::new();
+    let mut unmatched_existing: Vec<&'a T> = Vec::new();
+
+    for record in existing {
+        let exact = exact_rel_key(existing_rel(record));
+        if observed_exact.contains(&exact) {
+            matched.insert(exact, record);
+        } else {
+            unmatched_existing.push(record);
+        }
+    }
+
+    if !case_insensitive || unmatched_existing.is_empty() {
+        return matched;
+    }
+
+    let mut unmatched_existing_by_fold: HashMap<String, Vec<&'a T>> = HashMap::new();
+    for record in unmatched_existing {
+        let folded = target_registry::fold_relative_path_for_fs(existing_rel(record), true);
+        unmatched_existing_by_fold
+            .entry(folded)
+            .or_default()
+            .push(record);
+    }
+
+    let mut unmatched_obs_by_fold: HashMap<String, Vec<String>> = HashMap::new();
+    for obs_exact in observed_exact {
+        if matched.contains_key(obs_exact) {
+            continue;
+        }
+        let folded = target_registry::fold_relative_path_for_fs(obs_exact, true);
+        unmatched_obs_by_fold
+            .entry(folded)
+            .or_default()
+            .push(obs_exact.clone());
+    }
+
+    for (folded, mut existing_bucket) in unmatched_existing_by_fold {
+        if existing_bucket.len() != 1 {
+            continue;
+        }
+        let Some(obs_bucket) = unmatched_obs_by_fold.remove(&folded) else {
+            continue;
+        };
+        let record = existing_bucket.remove(0);
+        let mut eligible: Vec<String> = obs_bucket
+            .into_iter()
+            .filter(|obs_exact| {
+                !exact_reserved.contains(obs_exact)
+                    || target_registry::paths_are_physical_aliases_on_disk(
+                        skills_root,
+                        existing_rel(record),
+                        obs_exact,
+                    )
+            })
+            .collect();
+        if eligible.len() == 1 {
+            matched.insert(eligible.remove(0), record);
+        }
+    }
+
+    matched
+}
+
+struct MatchedScanRecords<'a> {
+    dep_by_exact: HashMap<String, &'a DeploymentRecord>,
+    entry_by_exact: HashMap<String, &'a TargetEntryRecord>,
+}
+
+fn match_scan_records<'a>(
+    skills_root: &Path,
+    preclassified: &[PreclassifiedSkill],
+    redirected_links: &[ObservedRedirectedLink],
+    dangling: &[ObservedDangling],
+    existing_deployments: &'a [DeploymentRecord],
+    existing_entries: &'a [TargetEntryRecord],
+    case_insensitive: bool,
+) -> MatchedScanRecords<'a> {
+    let mut observed_exact: HashSet<String> = HashSet::new();
+    for item in preclassified {
+        observed_exact.insert(exact_rel_key(&item.obs.relative_path));
+    }
+    for item in redirected_links {
+        observed_exact.insert(exact_rel_key(&item.relative_path));
+    }
+    for item in dangling {
+        observed_exact.insert(exact_rel_key(&item.relative_path));
+    }
+
+    let exact_entry_matches: HashSet<String> = existing_entries
+        .iter()
+        .map(|e| exact_rel_key(&e.relative_path))
+        .filter(|k| observed_exact.contains(k))
+        .collect();
+    let exact_dep_matches: HashSet<String> = existing_deployments
+        .iter()
+        .filter(|d| d.enabled)
+        .map(|d| exact_rel_key(&d.relative_path))
+        .filter(|k| observed_exact.contains(k))
+        .collect();
+
+    let dep_by_exact = match_observed_paths_to_existing(
+        skills_root,
+        &observed_exact,
+        &exact_entry_matches,
+        existing_deployments.iter().filter(|d| d.enabled),
+        |d| &d.relative_path,
+        case_insensitive,
+    );
+    let entry_by_exact = match_observed_paths_to_existing(
+        skills_root,
+        &observed_exact,
+        &exact_dep_matches,
+        existing_entries.iter(),
+        |e| &e.relative_path,
+        case_insensitive,
+    );
+
+    MatchedScanRecords {
+        dep_by_exact,
+        entry_by_exact,
+    }
 }
 
 fn walk_target_root_readonly(skills_root: &Path, recursive: bool) -> WalkOutcome {
@@ -1006,7 +1152,7 @@ pub fn scan_deployment_target_preview_internal(
     let walk = walk_target_root_readonly(skills_root, recursive);
     let all_managed = store.get_all_skills().map_err(AppError::db)?;
     let mut index = LibraryIndex::new(&all_managed);
-    let (preclassified, dangling, _redirected, scan_complete) =
+    let (preclassified, dangling, redirected, scan_complete) =
         preclassify_walk(walk, skills_root, &mut index);
 
     let existing_deployments = store
@@ -1017,18 +1163,20 @@ pub fn scan_deployment_target_preview_internal(
         .map_err(AppError::db)?;
     let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
 
-    let mut dep_by_key: HashMap<String, &DeploymentRecord> = HashMap::new();
-    for dep in &existing_deployments {
-        if dep.enabled {
-            dep_by_key.insert(rel_key(&dep.relative_path, case_insensitive), dep);
-        }
-    }
-    let mut entry_by_key: HashMap<String, &TargetEntryRecord> = HashMap::new();
-    for entry in &existing_entries {
-        entry_by_key.insert(rel_key(&entry.relative_path, case_insensitive), entry);
-    }
+    let MatchedScanRecords {
+        dep_by_exact,
+        entry_by_exact,
+    } = match_scan_records(
+        skills_root,
+        &preclassified,
+        &redirected,
+        &dangling,
+        &existing_deployments,
+        &existing_entries,
+        case_insensitive,
+    );
 
-    let mut seen_entry_keys: HashSet<String> = HashSet::new();
+    let mut seen_entry_ids: HashSet<String> = HashSet::new();
     let mut summary = TargetScanSummaryDto {
         target_id: target.id.clone(),
         display_name: target.display_name.clone(),
@@ -1050,28 +1198,28 @@ pub fn scan_deployment_target_preview_internal(
 
     for item in &preclassified {
         let obs = &item.obs;
-        let key = rel_key(&obs.relative_path, case_insensitive);
-        let existing_entry = entry_by_key.get(&key).copied();
+        let exact_key = exact_rel_key(&obs.relative_path);
+        let existing_entry = entry_by_exact.get(&exact_key).copied();
 
-        if dep_by_key.contains_key(&key) {
+        if dep_by_exact.contains_key(&exact_key) {
             summary.tracked_deployments += 1;
-            if existing_entry.is_some_and(|e| {
+            if let Some(entry) = existing_entry.filter(|e| {
                 matches!(
                     e.user_disposition,
                     UserDisposition::ExternalOwned | UserDisposition::Ignored
                 )
             }) {
-                seen_entry_keys.insert(key);
+                seen_entry_ids.insert(entry.id.clone());
             }
             continue;
         }
-        if existing_entry.is_some_and(|e| {
+        if let Some(entry) = existing_entry.filter(|e| {
             matches!(
                 e.user_disposition,
                 UserDisposition::ExternalOwned | UserDisposition::Ignored
             )
         }) {
-            seen_entry_keys.insert(key);
+            seen_entry_ids.insert(entry.id.clone());
             continue;
         }
         if obs.is_link {
@@ -1079,7 +1227,9 @@ pub fn scan_deployment_target_preview_internal(
                 summary.reconciled_symlinks += 1;
                 summary.tracked_deployments += 1;
             } else {
-                seen_entry_keys.insert(key);
+                if let Some(entry) = existing_entry {
+                    seen_entry_ids.insert(entry.id.clone());
+                }
                 summary.third_party_count += 1;
             }
             continue;
@@ -1097,20 +1247,21 @@ pub fn scan_deployment_target_preview_internal(
             OwnershipClass::ThirdParty => summary.third_party_count += 1,
             OwnershipClass::Archived | OwnershipClass::Stray => {}
         }
-        seen_entry_keys.insert(key);
+        if let Some(entry) = existing_entry {
+            seen_entry_ids.insert(entry.id.clone());
+        }
     }
 
     for item in &dangling {
-        let key = rel_key(&item.relative_path, case_insensitive);
-        if entry_by_key.contains_key(&key) {
-            seen_entry_keys.insert(key);
+        let exact_key = exact_rel_key(&item.relative_path);
+        if let Some(entry) = entry_by_exact.get(&exact_key).copied() {
+            seen_entry_ids.insert(entry.id.clone());
         }
     }
 
     if scan_complete {
         for existing_entry in &existing_entries {
-            let key = rel_key(&existing_entry.relative_path, case_insensitive);
-            if !seen_entry_keys.contains(&key)
+            if !seen_entry_ids.contains(&existing_entry.id)
                 && existing_entry.user_disposition == UserDisposition::Inbox
             {
                 summary.pruned_entries += 1;
@@ -1269,30 +1420,33 @@ fn scan_deployment_target_unlocked(
 
                 // Exclude disabled deployments (`!dep.enabled`) from active
                 // `skills_dir` matching so toggled-off skills in `skills-disabled`
-                // are never marked `missing` (`AGY-W2-6`).
-                let mut dep_by_key: HashMap<String, &DeploymentRecord> = HashMap::new();
-                for dep in &existing_deployments {
-                    if dep.enabled {
-                        dep_by_key.insert(rel_key(&dep.relative_path, case_insensitive), dep);
-                    }
-                }
-
-                let mut entry_by_key: HashMap<String, &TargetEntryRecord> = HashMap::new();
-                for entry in &existing_entries {
-                    entry_by_key.insert(rel_key(&entry.relative_path, case_insensitive), entry);
-                }
+                // are never marked `missing` (`AGY-W2-6`). Match exact paths first
+                // and only carry over a vanished row's ID via folded equality when
+                // the rename is unambiguous.
+                let MatchedScanRecords {
+                    dep_by_exact,
+                    entry_by_exact,
+                } = match_scan_records(
+                    skills_root,
+                    &preclassified,
+                    &redirected_links,
+                    &dangling,
+                    &existing_deployments,
+                    &existing_entries,
+                    case_insensitive,
+                );
 
                 let mut seen_deployment_ids: HashSet<String> = HashSet::new();
-                let mut seen_entry_keys: HashSet<String> = HashSet::new();
+                let mut seen_entry_ids: HashSet<String> = HashSet::new();
                 let mut auto_heal_dep_ids: Vec<String> = Vec::new();
 
                 for item in &preclassified {
                     let obs = &item.obs;
-                    let key = rel_key(&obs.relative_path, case_insensitive);
-                    let existing_entry = entry_by_key.get(&key).copied();
+                    let exact_key = exact_rel_key(&obs.relative_path);
+                    let existing_entry = entry_by_exact.get(&exact_key).copied();
 
                     // 1. Preserve existing enabled tracked deployments (`CODEX-12`).
-                    if let Some(existing_dep) = dep_by_key.get(&key).copied() {
+                    if let Some(existing_dep) = dep_by_exact.get(&exact_key).copied() {
                         seen_deployment_ids.insert(existing_dep.id.clone());
                         summary.tracked_deployments += 1;
 
@@ -1351,7 +1505,7 @@ fn scan_deployment_target_unlocked(
                                 shadow.user_disposition,
                                 UserDisposition::ExternalOwned | UserDisposition::Ignored
                             ) {
-                                seen_entry_keys.insert(key);
+                                seen_entry_ids.insert(shadow.id.clone());
                             } else {
                                 target_registry::delete_target_entry_in_conn(conn, &shadow.id)?;
                             }
@@ -1365,7 +1519,7 @@ fn scan_deployment_target_unlocked(
                             existing.user_disposition,
                             UserDisposition::ExternalOwned | UserDisposition::Ignored
                         ) {
-                            seen_entry_keys.insert(key);
+                            seen_entry_ids.insert(existing.id.clone());
                             let observation = TargetEntryRecord {
                                 id: existing.id.clone(),
                                 target_id: target.id.clone(),
@@ -1423,7 +1577,9 @@ fn scan_deployment_target_unlocked(
                         } else {
                             // Foreign symlink pointing outside central library: strictly ThirdParty,
                             // NEVER fall back to name/hash library matching (`CODEX-12`).
-                            seen_entry_keys.insert(key);
+                            if let Some(existing) = existing_entry {
+                                seen_entry_ids.insert(existing.id.clone());
+                            }
                             summary.third_party_count += 1;
                             let entry = TargetEntryRecord {
                                 id: existing_entry
@@ -1468,7 +1624,9 @@ fn scan_deployment_target_unlocked(
                         OwnershipClass::Archived | OwnershipClass::Stray => {}
                     }
 
-                    seen_entry_keys.insert(key);
+                    if let Some(existing) = existing_entry {
+                        seen_entry_ids.insert(existing.id.clone());
+                    }
                     let entry = TargetEntryRecord {
                         id: existing_entry
                             .map(|e| e.id.clone())
@@ -1489,8 +1647,8 @@ fn scan_deployment_target_unlocked(
 
                 // 5. Mark redirected non-skill symlinks replacing tracked deployments as `foreign_replaced`.
                 for redirected in &redirected_links {
-                    let key = rel_key(&redirected.relative_path, case_insensitive);
-                    if let Some(existing_dep) = dep_by_key.get(&key).copied() {
+                    let exact_key = exact_rel_key(&redirected.relative_path);
+                    if let Some(existing_dep) = dep_by_exact.get(&exact_key).copied() {
                         if seen_deployment_ids.insert(existing_dep.id.clone()) {
                             let updated = DeploymentRecord {
                                 id: existing_dep.id.clone(),
@@ -1518,8 +1676,8 @@ fn scan_deployment_target_unlocked(
 
                 // 6. Mark dangling tracked symlinks/junctions as `missing` (`CODEX-13`).
                 for item in &dangling {
-                    let key = rel_key(&item.relative_path, case_insensitive);
-                    if let Some(existing_dep) = dep_by_key.get(&key).copied() {
+                    let exact_key = exact_rel_key(&item.relative_path);
+                    if let Some(existing_dep) = dep_by_exact.get(&exact_key).copied() {
                         if seen_deployment_ids.insert(existing_dep.id.clone()) {
                             let updated = DeploymentRecord {
                                 id: existing_dep.id.clone(),
@@ -1540,8 +1698,8 @@ fn scan_deployment_target_unlocked(
                             )?;
                         }
                     }
-                    if entry_by_key.contains_key(&key) {
-                        seen_entry_keys.insert(key);
+                    if let Some(existing) = entry_by_exact.get(&exact_key).copied() {
+                        seen_entry_ids.insert(existing.id.clone());
                     }
                 }
 
@@ -1573,8 +1731,7 @@ fn scan_deployment_target_unlocked(
                     }
 
                     for existing_entry in &existing_entries {
-                        let key = rel_key(&existing_entry.relative_path, case_insensitive);
-                        if seen_entry_keys.contains(&key) {
+                        if seen_entry_ids.contains(&existing_entry.id) {
                             continue;
                         }
                         // Prune vanished Inbox rows; preserve explicit user dispositions (`ExternalOwned`/`Ignored`).
@@ -5314,5 +5471,328 @@ mod tests {
         );
         #[cfg(not(target_os = "macos"))]
         assert_eq!(after.relative_path, nfd_name);
+    }
+
+    #[test]
+    fn signoff_coexisting_nfc_and_nfd_dirs_preserve_both_ids_and_dispositions() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("signoff-coexist-nfc-nfd.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let nfc_name = "caf\u{00e9}";
+        let nfd_name = "cafe\u{0301}";
+        let root = scratch.path().join("hermes-coexist-nfc-nfd");
+        write_skill(&root.join(nfc_name), "cafe-nfc", "# nfc body");
+        write_skill(&root.join(nfd_name), "cafe-nfd", "# nfd body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:coexist-nfcnfd",
+            "Hermes (coexist-nfcnfd)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // On Windows NTFS, `dir_uses_case_insensitive_fs` is naturally `true`; on
+        // non-Windows, force `true` so Linux CI exercises the same folded-collision branch.
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        let initial = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(initial.complete);
+        let entries_before = store.list_target_entries(Some(&target.id)).unwrap();
+        #[cfg(target_os = "macos")]
+        if entries_before.len() < 2 {
+            // APFS normalizes NFC and NFD onto one directory entry, so coexistence is impossible.
+            return;
+        }
+        assert_eq!(
+            entries_before.len(),
+            2,
+            "both NFC and NFD directories must coexist as separate target_entries"
+        );
+        let nfc_before = entries_before
+            .iter()
+            .find(|e| e.relative_path == nfc_name)
+            .expect("NFC entry must exist")
+            .clone();
+        let nfd_before = entries_before
+            .iter()
+            .find(|e| e.relative_path == nfd_name)
+            .expect("NFD entry must exist")
+            .clone();
+        assert_ne!(nfc_before.id, nfd_before.id);
+
+        set_inbox_entry_disposition_internal(&store, &nfc_before.id, UserDisposition::Ignored)
+            .unwrap();
+        set_inbox_entry_disposition_internal(
+            &store,
+            &nfd_before.id,
+            UserDisposition::ExternalOwned,
+        )
+        .unwrap();
+
+        // Preview and unchanged rescan must preserve both rows without pruning either.
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert_eq!(preview.pruned_entries, 0);
+
+        let rescan = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(rescan.complete);
+        assert_eq!(rescan.pruned_entries, 0);
+
+        // Reopen SQLite and verify both original IDs and dispositions survive intact.
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries_after.len(), 2);
+        let nfc_after = entries_after
+            .iter()
+            .find(|e| e.relative_path == nfc_name)
+            .expect("NFC entry must survive rescan");
+        let nfd_after = entries_after
+            .iter()
+            .find(|e| e.relative_path == nfd_name)
+            .expect("NFD entry must survive rescan");
+        assert_eq!(nfc_after.id, nfc_before.id);
+        assert_eq!(nfc_after.first_seen_at, nfc_before.first_seen_at);
+        assert_eq!(nfc_after.user_disposition, UserDisposition::Ignored);
+        assert_eq!(nfd_after.id, nfd_before.id);
+        assert_eq!(nfd_after.first_seen_at, nfd_before.first_seen_at);
+        assert_eq!(nfd_after.user_disposition, UserDisposition::ExternalOwned);
+    }
+
+    #[test]
+    fn signoff_coexisting_eszett_and_ss_dirs_preserve_both_ids_and_dispositions() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("signoff-coexist-eszett.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let root = scratch.path().join("hermes-coexist-eszett");
+        write_skill(&root.join(eszett), "strasse-eszett", "# eszett body");
+        write_skill(&root.join(ss_upper), "strasse-upper", "# upper body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:coexist-eszett",
+            "Hermes (coexist-eszett)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        let initial = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(initial.complete);
+        let entries_before = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(
+            entries_before.len(),
+            2,
+            "both Straße and STRASSE directories must coexist as separate target_entries"
+        );
+        let eszett_before = entries_before
+            .iter()
+            .find(|e| e.relative_path == eszett)
+            .expect("Straße entry must exist")
+            .clone();
+        let ss_before = entries_before
+            .iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE entry must exist")
+            .clone();
+        assert_ne!(eszett_before.id, ss_before.id);
+
+        set_inbox_entry_disposition_internal(&store, &eszett_before.id, UserDisposition::Ignored)
+            .unwrap();
+        set_inbox_entry_disposition_internal(
+            &store,
+            &ss_before.id,
+            UserDisposition::ExternalOwned,
+        )
+        .unwrap();
+
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert_eq!(preview.pruned_entries, 0);
+
+        let rescan = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(rescan.complete);
+        assert_eq!(rescan.pruned_entries, 0);
+
+        // Reopen SQLite and verify both original IDs and dispositions survive intact.
+        {
+            let fresh_store = SkillStore::new(&db_path).unwrap();
+            let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+            assert_eq!(entries_after.len(), 2);
+            let eszett_after = entries_after
+                .iter()
+                .find(|e| e.relative_path == eszett)
+                .expect("Straße entry must survive rescan");
+            let ss_after = entries_after
+                .iter()
+                .find(|e| e.relative_path == ss_upper)
+                .expect("STRASSE entry must survive rescan");
+            assert_eq!(eszett_after.id, eszett_before.id);
+            assert_eq!(eszett_after.first_seen_at, eszett_before.first_seen_at);
+            assert_eq!(eszett_after.user_disposition, UserDisposition::Ignored);
+            assert_eq!(ss_after.id, ss_before.id);
+            assert_eq!(ss_after.first_seen_at, ss_before.first_seen_at);
+            assert_eq!(ss_after.user_disposition, UserDisposition::ExternalOwned);
+        }
+
+        // Verify `link_identical_for_target` on coexisting `Straße` + `STRASSE`:
+        // 1. Linking library-matched `Straße` respects `STRASSE`'s separate ExternalOwned identity.
+        let lib_skill = insert_managed_skill(&store, "strasse-lib", "# shared strasse content");
+        let link_root_a = scratch.path().join("hermes-link-a");
+        write_skill(&link_root_a.join(eszett), "strasse-lib", "# shared strasse content");
+        write_skill(&link_root_a.join(ss_upper), "strasse-lib", "# shared strasse content");
+        let target_a = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:coexist-link-a",
+            "Hermes (coexist-link-a)",
+            &link_root_a.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_a.id).unwrap().complete);
+        let a_entries = store.list_target_entries(Some(&target_a.id)).unwrap();
+        assert_eq!(a_entries.len(), 2);
+        let a_ss = a_entries
+            .iter()
+            .find(|e| e.relative_path == ss_upper)
+            .unwrap()
+            .clone();
+        set_inbox_entry_disposition_internal(&store, &a_ss.id, UserDisposition::ExternalOwned)
+            .unwrap();
+
+        let report_a = target_sync::link_identical_for_target(&store, Some(&target_a.id), false)
+            .unwrap();
+        assert!(report_a.ok, "link_identical failed: {:?}", report_a.failed);
+        assert_eq!(report_a.linked.len(), 1);
+        assert_eq!(report_a.linked[0].relative_path, eszett);
+        assert!(matches!(
+            sync_engine::entry_kind(&link_root_a.join(eszett)).unwrap(),
+            sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+        ));
+        assert_eq!(
+            sync_engine::entry_kind(&link_root_a.join(ss_upper)).unwrap(),
+            sync_engine::EntryKind::Other,
+            "STRASSE must remain an untouched real directory"
+        );
+        let a_entries_after = store.list_target_entries(Some(&target_a.id)).unwrap();
+        assert_eq!(a_entries_after.len(), 1);
+        assert_eq!(a_entries_after[0].id, a_ss.id);
+        assert_eq!(a_entries_after[0].relative_path, ss_upper);
+        assert_eq!(
+            a_entries_after[0].user_disposition,
+            UserDisposition::ExternalOwned
+        );
+
+        // Rescanning after linking must keep both the `Straße` deployment and `STRASSE` entry.
+        assert!(scan_deployment_target_internal(&store, &target_a.id).unwrap().complete);
+        let a_deps_after = store.list_deployments_for_target(&target_a.id).unwrap();
+        assert_eq!(a_deps_after.len(), 1);
+        assert_eq!(a_deps_after[0].relative_path, eszett);
+        assert_eq!(a_deps_after[0].status, "ok");
+        let a_entries_rescan = store.list_target_entries(Some(&target_a.id)).unwrap();
+        assert_eq!(a_entries_rescan.len(), 1);
+        assert_eq!(a_entries_rescan[0].id, a_ss.id);
+        assert_eq!(
+            a_entries_rescan[0].user_disposition,
+            UserDisposition::ExternalOwned
+        );
+
+        // 2. Vice versa: tracked copy `STRASSE` converts while coexisting `Straße` stays Ignored,
+        //    and an unmanaged Inbox `STRASSE` is not suppressed by a coexisting `Straße` deployment.
+        let link_root_b = scratch.path().join("hermes-link-b");
+        write_skill(&link_root_b.join(eszett), "strasse-lib", "# shared strasse content");
+        write_skill(&link_root_b.join(ss_upper), "strasse-lib", "# shared strasse content");
+        let target_b = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:coexist-link-b",
+            "Hermes (coexist-link-b)",
+            &link_root_b.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-coexist-ss".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target_b.id.clone(),
+                relative_path: ss_upper.to_string(),
+                target_path: link_root_b.join(ss_upper).to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_b.id).unwrap().complete);
+        let b_entries = store.list_target_entries(Some(&target_b.id)).unwrap();
+        assert_eq!(b_entries.len(), 1);
+        assert_eq!(b_entries[0].relative_path, eszett);
+        let b_eszett_id = b_entries[0].id.clone();
+        set_inbox_entry_disposition_internal(&store, &b_eszett_id, UserDisposition::Ignored)
+            .unwrap();
+
+        let report_b = target_sync::link_identical_for_target(&store, Some(&target_b.id), false)
+            .unwrap();
+        assert!(report_b.ok, "link_identical failed: {:?}", report_b.failed);
+        assert_eq!(report_b.linked.len(), 1);
+        assert_eq!(report_b.linked[0].relative_path, ss_upper);
+        assert!(matches!(
+            sync_engine::entry_kind(&link_root_b.join(ss_upper)).unwrap(),
+            sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+        ));
+        assert_eq!(
+            sync_engine::entry_kind(&link_root_b.join(eszett)).unwrap(),
+            sync_engine::EntryKind::Other,
+            "Ignored Straße must remain untouched when tracked copy STRASSE is linked"
+        );
+        let b_entries_after = store.list_target_entries(Some(&target_b.id)).unwrap();
+        assert_eq!(b_entries_after.len(), 1);
+        assert_eq!(b_entries_after[0].id, b_eszett_id);
+        assert_eq!(b_entries_after[0].user_disposition, UserDisposition::Ignored);
+
+        // Now flip `Straße` back to Inbox and verify `link_identical_for_target` does not
+        // suppress it behind the coexisting `STRASSE` symlink deployment.
+        set_inbox_entry_disposition_internal(&store, &b_eszett_id, UserDisposition::Inbox).unwrap();
+        let report_b2 = target_sync::link_identical_for_target(&store, Some(&target_b.id), false)
+            .unwrap();
+        assert!(report_b2.ok, "second link_identical failed: {:?}", report_b2.failed);
+        assert_eq!(report_b2.linked.len(), 1);
+        assert_eq!(report_b2.linked[0].relative_path, eszett);
+        let b_deps_both = store.list_deployments_for_target(&target_b.id).unwrap();
+        assert_eq!(
+            b_deps_both.len(),
+            2,
+            "both Straße and STRASSE deployments must coexist in SQLite"
+        );
     }
 }
