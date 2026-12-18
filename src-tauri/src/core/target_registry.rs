@@ -279,9 +279,73 @@ pub fn normalize_relative_path(path: &str) -> String {
         .join("/")
 }
 
-/// Split an absolute or relative path into `(prefix, segments, separator)` purely
-/// lexically so Windows, UNC, and POSIX paths work identically on any host OS.
-fn split_lexical_path(raw: &str) -> (String, Vec<String>, char) {
+/// Path flavor used for platform-aware lexical path normalization and comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexicalPathFlavor {
+    /// Native Windows drive path (`C:\...`, `C:/...`, `\\?\C:\...`): case-insensitive prefix & segments.
+    WindowsDrive,
+    /// Native Windows SMB UNC share (`\\server\share\...`): case-insensitive server, share & segments.
+    WindowsUnc,
+    /// WSL UNC share (`\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`):
+    /// case-insensitive server & distro share, case-sensitive Linux subpath beneath it.
+    WslUnc,
+    /// POSIX absolute path (`/...`): case-sensitive segments.
+    Posix,
+    /// Relative or scheme path.
+    Relative,
+}
+
+impl LexicalPathFlavor {
+    fn prefix_case_insensitive(self) -> bool {
+        matches!(self, Self::WindowsDrive | Self::WindowsUnc | Self::WslUnc)
+    }
+
+    fn segments_case_insensitive(self) -> bool {
+        matches!(self, Self::WindowsDrive | Self::WindowsUnc)
+    }
+}
+
+/// Whether a lexical prefix represents a native Windows drive or UNC prefix
+/// (accepting both `\` and `/` separators, e.g. `C:\`, `C:/`, `\\server\share`).
+pub(crate) fn is_windows_prefix(prefix: &str) -> bool {
+    if prefix.starts_with(r"\\") || prefix.starts_with("//") {
+        return true;
+    }
+    let bytes = prefix.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_wsl_unc_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("wsl.localhost") || host.eq_ignore_ascii_case("wsl$")
+}
+
+/// Strip leading Windows verbatim prefix (`\\?\UNC\...` -> `\\...`, `\\?\C:\...` -> `C:\...`).
+fn strip_windows_verbatim_prefix(raw: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        .or_else(|| raw.strip_prefix("//?/UNC/"))
+        .or_else(|| raw.strip_prefix("//?/unc/"))
+    {
+        return std::borrow::Cow::Owned(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return std::borrow::Cow::Borrowed(rest);
+        }
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
+/// Split an absolute or relative path into `(flavor, prefix, segments, separator)`
+/// purely lexically so Windows, UNC, WSL UNC, and POSIX paths work identically on any host OS.
+fn split_lexical_path(raw: &str) -> (LexicalPathFlavor, String, Vec<String>, char) {
+    let cleaned = strip_windows_verbatim_prefix(raw.trim());
+    let raw = cleaned.as_ref();
     let sep = if raw.contains('\\') && !raw.starts_with('/') {
         '\\'
     } else {
@@ -289,12 +353,28 @@ fn split_lexical_path(raw: &str) -> (String, Vec<String>, char) {
     };
     let trimmed = raw.trim_end_matches(['/', '\\']);
 
-    if let Some(rest) = trimmed.strip_prefix(r"\\") {
-        let parts: Vec<&str> = rest.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\")
+        .or_else(|| trimmed.strip_prefix("//"))
+    {
+        let parts: Vec<&str> = rest
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
         if parts.len() >= 2 {
-            let prefix = format!(r"\\{}\{}", parts[0], parts[1]);
+            let flavor = if is_wsl_unc_host(parts[0]) {
+                LexicalPathFlavor::WslUnc
+            } else {
+                LexicalPathFlavor::WindowsUnc
+            };
+            let unc_sep = if raw.starts_with("//") { '/' } else { '\\' };
+            let prefix = if unc_sep == '/' {
+                format!("//{}/{}", parts[0], parts[1])
+            } else {
+                format!(r"\\{}\{}", parts[0], parts[1])
+            };
             let segments = parts[2..].iter().map(|s| s.to_string()).collect();
-            return (prefix, segments, '\\');
+            return (flavor, prefix, segments, unc_sep);
         }
     }
 
@@ -305,27 +385,102 @@ fn split_lexical_path(raw: &str) -> (String, Vec<String>, char) {
         let prefix = format!("{drive}{sep}");
         let segments = rest
             .split(['\\', '/'])
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != ".")
             .map(|s| s.to_string())
             .collect();
-        return (prefix, segments, sep);
+        return (LexicalPathFlavor::WindowsDrive, prefix, segments, sep);
     }
 
     if let Some(rest) = trimmed.strip_prefix('/') {
         let segments = rest
             .split('/')
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != ".")
             .map(|s| s.to_string())
             .collect();
-        return ("/".to_string(), segments, '/');
+        return (LexicalPathFlavor::Posix, "/".to_string(), segments, '/');
     }
 
     let segments = trimmed
         .split(['\\', '/'])
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && *s != ".")
         .map(|s| s.to_string())
         .collect();
-    (String::new(), segments, sep)
+    (LexicalPathFlavor::Relative, String::new(), segments, sep)
+}
+
+/// Normalize a directory or path string into a platform-aware canonical key
+/// suitable for SQLite indexing and cross-casing equality checks:
+/// - Native Windows drive paths (`C:\Users\Me`, `c:/users/me/`): lowercase + `/` separators,
+///   stripping redundant trailing slashes while preserving drive roots (`c:/`).
+/// - Native Windows SMB UNC paths (`\\Server\Share\Dir`): lowercase `//server/share/dir`.
+/// - WSL UNC paths (`\\wsl.localhost\OpenClaw\home\User`): lowercase server + distro share
+///   (`//wsl.localhost/openclaw/...`), preserving exact case for the Linux subpath beneath it.
+/// - POSIX paths (`/home/User/.agents/skills/`): exact case, trailing slashes stripped.
+pub fn normalize_platform_dir_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains("://") {
+        return trimmed.trim_end_matches('/').to_string();
+    }
+
+    let (flavor, prefix, segments, _) = split_lexical_path(trimmed);
+    match flavor {
+        LexicalPathFlavor::WindowsDrive => {
+            let drive_lower = prefix[..2].to_ascii_lowercase();
+            if segments.is_empty() {
+                format!("{drive_lower}/")
+            } else {
+                let lowered: Vec<String> = segments.iter().map(|s| s.to_lowercase()).collect();
+                format!("{drive_lower}/{}", lowered.join("/"))
+            }
+        }
+        LexicalPathFlavor::WindowsUnc => {
+            let unc_prefix = format!(
+                "//{}",
+                prefix
+                    .trim_start_matches(['\\', '/'])
+                    .replace('\\', "/")
+                    .to_lowercase()
+            );
+            if segments.is_empty() {
+                unc_prefix
+            } else {
+                let lowered: Vec<String> = segments.iter().map(|s| s.to_lowercase()).collect();
+                format!("{unc_prefix}/{}", lowered.join("/"))
+            }
+        }
+        LexicalPathFlavor::WslUnc => {
+            let unc_prefix = format!(
+                "//{}",
+                prefix
+                    .trim_start_matches(['\\', '/'])
+                    .replace('\\', "/")
+                    .to_lowercase()
+            );
+            if segments.is_empty() {
+                unc_prefix
+            } else {
+                format!("{unc_prefix}/{}", segments.join("/"))
+            }
+        }
+        LexicalPathFlavor::Posix => {
+            if segments.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", segments.join("/"))
+            }
+        }
+        LexicalPathFlavor::Relative => normalize_relative_path(trimmed),
+    }
+}
+
+/// True when two lexical paths normalize to the same platform directory identity.
+pub fn same_platform_path(a: &str, b: &str) -> bool {
+    let ka = normalize_platform_dir_key(a);
+    let kb = normalize_platform_dir_key(b);
+    !ka.is_empty() && ka == kb
 }
 
 fn join_lexical_path(prefix: &str, segments: &[String], sep: char) -> String {
@@ -344,36 +499,62 @@ fn join_lexical_path(prefix: &str, segments: &[String], sep: char) -> String {
 
 fn segments_equal(a: &str, b: &str, case_insensitive: bool) -> bool {
     if case_insensitive {
-        a.eq_ignore_ascii_case(b)
+        a.to_lowercase() == b.to_lowercase()
     } else {
         a == b
     }
 }
 
-/// If `target_path` lies strictly beneath `root_dir`, return its normalized POSIX
-/// relative path. Works purely lexically across Windows, UNC, and POSIX paths.
-pub(crate) fn strip_lexical_prefix(target_path: &str, root_dir: &str) -> Option<String> {
-    let (t_prefix, t_segs, _) = split_lexical_path(target_path);
-    let (r_prefix, r_segs, _) = split_lexical_path(root_dir);
-    let case_insensitive = t_prefix.starts_with(r"\\")
-        || r_prefix.starts_with(r"\\")
-        || (t_prefix.len() >= 2 && t_prefix.as_bytes()[1] == b':');
-
-    let prefix_matches = if case_insensitive {
-        t_prefix
-            .replace('/', "\\")
-            .eq_ignore_ascii_case(&r_prefix.replace('/', "\\"))
+fn prefixes_equal(a: &str, b: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"))
     } else {
-        t_prefix == r_prefix
-    };
-    if !prefix_matches || t_segs.len() <= r_segs.len() {
+        a == b
+    }
+}
+
+/// Trim trailing slashes from a display path while preserving roots (`C:\`, `C:/`, `/`).
+fn trim_display_dir(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return trimmed.to_string();
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    let sbytes = stripped.as_bytes();
+    if sbytes.len() == 2 && sbytes[0].is_ascii_alphabetic() && sbytes[1] == b':' {
+        let sep = if trimmed.contains('\\') { '\\' } else { '/' };
+        return format!("{stripped}{sep}");
+    }
+    stripped.to_string()
+}
+
+/// If `target_path` lies strictly beneath `root_dir`, return its normalized POSIX
+/// relative path. Works purely lexically across Windows, SMB UNC, WSL UNC, and POSIX paths.
+pub(crate) fn strip_lexical_prefix(target_path: &str, root_dir: &str) -> Option<String> {
+    let (t_flavor, t_prefix, t_segs, _) = split_lexical_path(target_path);
+    let (r_flavor, r_prefix, r_segs, _) = split_lexical_path(root_dir);
+    let prefix_ci = t_flavor.prefix_case_insensitive()
+        || r_flavor.prefix_case_insensitive()
+        || is_windows_prefix(&t_prefix)
+        || is_windows_prefix(&r_prefix);
+    let seg_ci = t_flavor.segments_case_insensitive() && r_flavor.segments_case_insensitive();
+
+    if !prefixes_equal(&t_prefix, &r_prefix, prefix_ci) || t_segs.len() <= r_segs.len() {
         return None;
     }
 
     let all_match = r_segs
         .iter()
         .zip(&t_segs)
-        .all(|(r, t)| segments_equal(r, t, case_insensitive));
+        .all(|(r, t)| segments_equal(r, t, seg_ci));
     if !all_match {
         return None;
     }
@@ -382,7 +563,7 @@ pub(crate) fn strip_lexical_prefix(target_path: &str, root_dir: &str) -> Option<
 }
 
 fn lexical_parent_and_leaf(path: &str) -> (String, String) {
-    let (prefix, segments, sep) = split_lexical_path(path);
+    let (_, prefix, segments, sep) = split_lexical_path(path);
     if segments.is_empty() {
         return (path.to_string(), "unknown".to_string());
     }
@@ -397,11 +578,12 @@ fn match_ancestor_suffix(target_path: &str, suffix: &[&str]) -> Option<String> {
     if suffix.is_empty() {
         return None;
     }
-    let (prefix, segments, sep) = split_lexical_path(target_path);
+    let (flavor, prefix, segments, sep) = split_lexical_path(target_path);
     if segments.len() <= suffix.len() {
         return None;
     }
-    let case_insensitive = sep == '\\';
+    let case_insensitive = flavor.segments_case_insensitive()
+        || (is_windows_prefix(&prefix) && flavor != LexicalPathFlavor::WslUnc);
     let max_end = segments.len() - 1; // leaf skill dir must remain after the root
     for end in (suffix.len()..=max_end).rev() {
         let start = end - suffix.len();
@@ -416,22 +598,36 @@ fn match_ancestor_suffix(target_path: &str, suffix: &[&str]) -> Option<String> {
     None
 }
 
+fn is_ancestor_of_all(root: &str, target_paths: &[&str]) -> bool {
+    !root.is_empty()
+        && target_paths
+            .iter()
+            .all(|path| strip_lexical_prefix(path, root).is_some())
+}
+
 /// Derive a tool's `skills_dir` root from its spec and observed `target_path`s
 /// purely lexically (zero filesystem I/O).
 ///
-/// Handles flat roots, configured overrides, and nested recursive roots (such as
-/// Hermes's `%LOCALAPPDATA%\hermes\skills\mlops\evaluation\foo` or
-/// `~/.hermes/skills/creative/visual-artifact-pilots`) without truncating a nested
-/// category directory into the root.
+/// Guarantees that whenever `target_paths` is non-empty and shares a common lexical
+/// root, `skills_dir + relative_path` resolves back to each observed `target_path`
+/// (refusing a configured root that is not an ancestor of the observed rows).
 pub(crate) fn derive_global_skills_dir(
     tool: &str,
     spec: Option<&GlobalToolSpec>,
     target_paths: &[&str],
 ) -> String {
+    if target_paths.is_empty() {
+        return spec
+            .and_then(|s| s.configured_skills_dir.as_deref())
+            .map(trim_display_dir)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+    }
+
     if let Some(configured) = spec.and_then(|s| s.configured_skills_dir.as_deref()) {
-        let trimmed = configured.trim();
-        if !trimmed.is_empty() {
-            return trimmed.trim_end_matches(['/', '\\']).to_string();
+        let trimmed = trim_display_dir(configured);
+        if is_ancestor_of_all(&trimmed, target_paths) {
+            return trimmed;
         }
     }
 
@@ -441,7 +637,9 @@ pub(crate) fn derive_global_skills_dir(
         let rel_segments: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
         for path in target_paths {
             if let Some(root) = match_ancestor_suffix(path, &rel_segments) {
-                return root;
+                if is_ancestor_of_all(&root, target_paths) {
+                    return root;
+                }
             }
         }
         // Windows Hermes defaults to `%LOCALAPPDATA%\hermes\skills` (no leading dot).
@@ -450,7 +648,9 @@ pub(crate) fn derive_global_skills_dir(
             dotless.extend_from_slice(&rel_segments[1..]);
             for path in target_paths {
                 if let Some(root) = match_ancestor_suffix(path, &dotless) {
-                    return root;
+                    if is_ancestor_of_all(&root, target_paths) {
+                        return root;
+                    }
                 }
             }
         }
@@ -459,16 +659,23 @@ pub(crate) fn derive_global_skills_dir(
     if recursive {
         for path in target_paths {
             if let Some(root) = match_ancestor_suffix(path, &[tool, "skills"]) {
-                return root;
+                if is_ancestor_of_all(&root, target_paths) {
+                    return root;
+                }
             }
         }
         for path in target_paths {
             if let Some(root) = match_ancestor_suffix(path, &["skills"]) {
-                return root;
+                if is_ancestor_of_all(&root, target_paths) {
+                    return root;
+                }
             }
         }
-        if target_paths.len() > 1 {
-            if let Some(common) = longest_common_parent_dir(target_paths) {
+    }
+
+    if target_paths.len() > 1 {
+        if let Some(common) = longest_common_parent_dir(target_paths) {
+            if is_ancestor_of_all(&common, target_paths) {
                 return common;
             }
         }
@@ -482,36 +689,32 @@ pub(crate) fn derive_global_skills_dir(
 
 fn longest_common_parent_dir(paths: &[&str]) -> Option<String> {
     let first = *paths.first()?;
-    let (prefix, first_segs, sep) = split_lexical_path(first);
-    if first_segs.len() < 2 {
+    let (flavor, prefix, first_segs, sep) = split_lexical_path(first);
+    if first_segs.is_empty() {
         return None;
     }
-    let case_insensitive = sep == '\\';
+    let prefix_ci = flavor.prefix_case_insensitive() || is_windows_prefix(&prefix);
+    let seg_ci = flavor.segments_case_insensitive();
     let mut common_len = first_segs.len() - 1;
 
     for path in &paths[1..] {
-        let (other_prefix, other_segs, _) = split_lexical_path(path);
-        let prefix_same = if case_insensitive {
-            prefix
-                .replace('/', "\\")
-                .eq_ignore_ascii_case(&other_prefix.replace('/', "\\"))
-        } else {
-            prefix == other_prefix
-        };
-        if !prefix_same || other_segs.len() < 2 {
+        let (other_flavor, other_prefix, other_segs, _) = split_lexical_path(path);
+        let pair_prefix_ci = prefix_ci || other_flavor.prefix_case_insensitive();
+        let pair_seg_ci = seg_ci && other_flavor.segments_case_insensitive();
+        if !prefixes_equal(&prefix, &other_prefix, pair_prefix_ci) || other_segs.is_empty() {
             return None;
         }
         let max = common_len.min(other_segs.len() - 1);
         let mut matched = 0;
         while matched < max
-            && segments_equal(&first_segs[matched], &other_segs[matched], case_insensitive)
+            && segments_equal(&first_segs[matched], &other_segs[matched], pair_seg_ci)
         {
             matched += 1;
         }
         common_len = matched;
     }
 
-    if common_len == 0 {
+    if common_len == 0 && prefix.is_empty() {
         return None;
     }
     Some(join_lexical_path(&prefix, &first_segs[..common_len], sep))
@@ -565,20 +768,12 @@ pub(crate) fn sync_global_target_deployment(
     let relative_path = derive_relative_path(&skills_dir, &target.target_path);
 
     if let Some(old_path) = previous_target_path {
-        if old_path != target.target_path {
-            let still_referenced: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM skill_targets WHERE skill_id = ?1 AND target_path = ?2 AND tool != ?3)",
-                params![target.skill_id, old_path, target.tool],
-                |row| row.get(0),
+        if !same_platform_path(old_path, &target.target_path) {
+            conn.execute(
+                "DELETE FROM deployments
+                 WHERE skill_id = ?1 AND target_id = ?2 AND relative_path != ?3",
+                params![target.skill_id, target_id, relative_path],
             )?;
-            if !still_referenced {
-                conn.execute(
-                    "DELETE FROM deployments
-                     WHERE skill_id = ?1 AND target_path = ?2
-                       AND target_id IN (SELECT id FROM deployment_targets WHERE kind = 'global_agent')",
-                    params![target.skill_id, old_path],
-                )?;
-            }
         }
     }
 
@@ -604,6 +799,10 @@ pub(crate) fn sync_global_target_deployment(
     Ok(())
 }
 
+/// Ensure the logical `global:<tool>` row exists in `deployment_targets`.
+/// Each global reader owns its own row (even when sharing `~/.agents/skills`),
+/// so updating or removing one reader never mutates or cascades another reader
+/// or a project/linked target.
 pub(crate) fn ensure_global_deployment_target(
     conn: &Connection,
     tool: &str,
@@ -611,18 +810,22 @@ pub(crate) fn ensure_global_deployment_target(
     skills_dir: &str,
     now: i64,
 ) -> Result<String> {
-    if let Some(existing_id) = conn
-        .query_row(
-            "SELECT id FROM deployment_targets WHERE skills_dir = ?1",
-            params![skills_dir],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-    {
-        return Ok(existing_id);
-    }
-
     let id = global_target_id(tool);
+    let display_name = spec.map(|s| s.display_name.as_str()).unwrap_or(tool);
+    let recursive_scan = spec.is_some_and(|s| s.recursive_scan) || tool == "hermes";
+    let discovery_source = if spec.is_some_and(|s| s.is_custom) {
+        "custom_tool"
+    } else {
+        "builtin"
+    };
+    let enabled = spec.map(|s| s.enabled).unwrap_or(true);
+    let effective_skills_dir = if skills_dir.trim().is_empty() {
+        format!("global://{tool}")
+    } else {
+        trim_display_dir(skills_dir)
+    };
+    let normalized_skills_dir = normalize_platform_dir_key(&effective_skills_dir);
+
     if conn
         .query_row(
             "SELECT id FROM deployment_targets WHERE id = ?1",
@@ -632,43 +835,40 @@ pub(crate) fn ensure_global_deployment_target(
         .optional()?
         .is_some()
     {
-        if !skills_dir.is_empty() {
+        if !skills_dir.trim().is_empty() {
             conn.execute(
-                "UPDATE deployment_targets SET skills_dir = ?1, updated_at = ?2 WHERE id = ?3",
-                params![skills_dir, now, id],
+                "UPDATE deployment_targets
+                 SET skills_dir = ?1, normalized_skills_dir = ?2, display_name = ?3,
+                     recursive_scan = ?4, discovery_source = ?5, enabled = ?6, updated_at = ?7
+                 WHERE id = ?8",
+                params![
+                    effective_skills_dir,
+                    normalized_skills_dir,
+                    display_name,
+                    i32::from(recursive_scan),
+                    discovery_source,
+                    i32::from(enabled),
+                    now,
+                    id,
+                ],
             )?;
         }
         return Ok(id);
     }
 
-    let display_name = spec
-        .map(|s| s.display_name.as_str())
-        .unwrap_or(tool);
-    let recursive_scan = spec.is_some_and(|s| s.recursive_scan) || tool == "hermes";
-    let discovery_source = if spec.is_some_and(|s| s.is_custom) {
-        "custom_tool"
-    } else {
-        "builtin"
-    };
-    let enabled = spec.map(|s| s.enabled).unwrap_or(true);
-    let effective_skills_dir = if skills_dir.is_empty() {
-        format!("global://{tool}")
-    } else {
-        skills_dir.to_string()
-    };
-
     conn.execute(
         "INSERT INTO deployment_targets (
-            id, kind, agent_key, instance_key, project_id, display_name, skills_dir, disabled_dir,
-            recursive_scan, sync_mode_override, auto_link_identical, discovery_source,
-            enabled, hidden, created_at, updated_at
+            id, kind, agent_key, instance_key, project_id, display_name, skills_dir,
+            normalized_skills_dir, disabled_dir, recursive_scan, sync_mode_override,
+            auto_link_identical, discovery_source, enabled, hidden, created_at, updated_at
          )
-         VALUES (?1, 'global_agent', ?2, NULL, NULL, ?3, ?4, NULL, ?5, NULL, 0, ?6, ?7, 0, ?8, ?8)",
+         VALUES (?1, 'global_agent', ?2, NULL, NULL, ?3, ?4, ?5, NULL, ?6, NULL, 0, ?7, ?8, 0, ?9, ?9)",
         params![
             id,
             tool,
             display_name,
             effective_skills_dir,
+            normalized_skills_dir,
             i32::from(recursive_scan),
             discovery_source,
             i32::from(enabled),
@@ -681,27 +881,17 @@ pub(crate) fn ensure_global_deployment_target(
 pub(crate) fn delete_global_target_deployment(
     conn: &Connection,
     skill_id: &str,
-    target_path: &str,
+    tool: &str,
 ) -> Result<()> {
-    let still_referenced: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM skill_targets WHERE skill_id = ?1 AND target_path = ?2)",
-        params![skill_id, target_path],
-        |row| row.get(0),
-    )?;
-    if still_referenced {
-        return Ok(());
-    }
-
+    let target_id = global_target_id(tool);
     conn.execute(
-        "DELETE FROM deployments
-         WHERE skill_id = ?1 AND target_path = ?2
-           AND target_id IN (SELECT id FROM deployment_targets WHERE kind = 'global_agent')",
-        params![skill_id, target_path],
+        "DELETE FROM deployments WHERE skill_id = ?1 AND target_id = ?2",
+        params![skill_id, target_id],
     )?;
     Ok(())
 }
 
-fn upsert_deployment_in_conn(
+pub(crate) fn upsert_deployment_in_conn(
     conn: &Connection,
     deployment: &DeploymentRecord,
     overwrite_tree_oid: bool,
@@ -921,6 +1111,406 @@ const PROJECTION_SELECT: &str = "SELECT d.id, d.skill_id, d.target_id, t.kind, t
     INNER JOIN deployment_targets t ON t.id = d.target_id
     LEFT JOIN projects p ON p.id = t.project_id";
 
+pub(crate) fn list_deployment_targets_for_project_in_conn(
+    conn: &Connection,
+    project_id: &str,
+) -> rusqlite::Result<Vec<DeploymentTargetRecord>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TARGET_COLUMNS} FROM deployment_targets WHERE project_id = ?1 ORDER BY display_name, id"
+    ))?;
+    let rows = stmt
+        .query_map(params![project_id], map_target_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn upsert_deployment_target_in_conn(
+    conn: &Connection,
+    target: &DeploymentTargetRecord,
+) -> rusqlite::Result<DeploymentTargetRecord> {
+    let display_skills_dir = trim_display_dir(&target.skills_dir);
+    let normalized_skills_dir = normalize_platform_dir_key(&display_skills_dir);
+
+    let existing_by_id: Option<(String, i64, String, Option<String>)> = conn
+        .query_row(
+            "SELECT id, created_at, kind, project_id FROM deployment_targets WHERE id = ?1",
+            params![target.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+
+    let existing = match existing_by_id {
+        Some((existing_id, created_at, existing_kind, existing_project_id)) => {
+            if existing_kind != target.kind.as_str() || existing_project_id != target.project_id {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Refusing cross-kind/cross-project target overwrite for '{}' ({} -> {})",
+                            existing_id,
+                            existing_kind,
+                            target.kind.as_str()
+                        ),
+                    ),
+                )));
+            }
+            Some((existing_id, created_at))
+        }
+        None => conn
+            .query_row(
+                "SELECT id, created_at
+                 FROM deployment_targets
+                 WHERE kind = ?1 AND agent_key = ?2
+                   AND COALESCE(instance_key, '') = COALESCE(?3, '')
+                   AND COALESCE(project_id, '') = COALESCE(?4, '')",
+                params![
+                    target.kind.as_str(),
+                    target.agent_key,
+                    target.instance_key,
+                    target.project_id,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?,
+    };
+
+    if let Some((existing_id, created_at)) = existing {
+        conn.execute(
+            "UPDATE deployment_targets
+             SET kind = ?1, agent_key = ?2, instance_key = ?3, project_id = ?4,
+                 display_name = ?5, skills_dir = ?6, normalized_skills_dir = ?7,
+                 disabled_dir = ?8, recursive_scan = ?9, sync_mode_override = ?10,
+                 auto_link_identical = ?11, discovery_source = ?12, enabled = ?13,
+                 hidden = ?14, updated_at = ?15
+             WHERE id = ?16",
+            params![
+                target.kind.as_str(),
+                target.agent_key,
+                target.instance_key,
+                target.project_id,
+                target.display_name,
+                display_skills_dir,
+                normalized_skills_dir,
+                target.disabled_dir,
+                i32::from(target.recursive_scan),
+                target.sync_mode_override,
+                i32::from(target.auto_link_identical),
+                target.discovery_source,
+                i32::from(target.enabled),
+                i32::from(target.hidden),
+                target.updated_at,
+                existing_id,
+            ],
+        )?;
+        let mut saved = target.clone();
+        saved.id = existing_id;
+        saved.skills_dir = display_skills_dir;
+        saved.created_at = created_at;
+        return Ok(saved);
+    }
+
+    conn.execute(
+        "INSERT INTO deployment_targets (
+            id, kind, agent_key, instance_key, project_id, display_name,
+            skills_dir, normalized_skills_dir, disabled_dir, recursive_scan,
+            sync_mode_override, auto_link_identical, discovery_source,
+            enabled, hidden, created_at, updated_at
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            target.id,
+            target.kind.as_str(),
+            target.agent_key,
+            target.instance_key,
+            target.project_id,
+            target.display_name,
+            display_skills_dir,
+            normalized_skills_dir,
+            target.disabled_dir,
+            i32::from(target.recursive_scan),
+            target.sync_mode_override,
+            i32::from(target.auto_link_identical),
+            target.discovery_source,
+            i32::from(target.enabled),
+            i32::from(target.hidden),
+            target.created_at,
+            target.updated_at,
+        ],
+    )?;
+    let mut saved = target.clone();
+    saved.skills_dir = display_skills_dir;
+    Ok(saved)
+}
+
+pub(crate) fn delete_deployment_target_in_conn(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<bool> {
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            "SELECT kind, agent_key FROM deployment_targets WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, agent_key)) = existing else {
+        return Ok(false);
+    };
+    if kind == TargetKind::GlobalAgent.as_str() {
+        conn.execute("DELETE FROM skill_targets WHERE tool = ?1", params![agent_key])?;
+    }
+    let changed = conn.execute("DELETE FROM deployment_targets WHERE id = ?1", params![id])?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn list_deployments_for_target_in_conn(
+    conn: &Connection,
+    target_id: &str,
+) -> rusqlite::Result<Vec<DeploymentRecord>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE target_id = ?1 ORDER BY relative_path"
+    ))?;
+    let rows = stmt
+        .query_map(params![target_id], map_deployment_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn delete_deployment_in_conn(
+    conn: &Connection,
+    deployment_id: &str,
+) -> rusqlite::Result<bool> {
+    let existing: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT d.skill_id, t.agent_key, t.kind
+             FROM deployments d
+             INNER JOIN deployment_targets t ON t.id = d.target_id
+             WHERE d.id = ?1",
+            params![deployment_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+
+    let Some((skill_id, agent_key, kind)) = existing else {
+        return Ok(false);
+    };
+
+    conn.execute("DELETE FROM deployments WHERE id = ?1", params![deployment_id])?;
+    if kind == TargetKind::GlobalAgent.as_str() {
+        conn.execute(
+            "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+            params![skill_id, agent_key],
+        )?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn list_target_entries_in_conn(
+    conn: &Connection,
+    target_id: Option<&str>,
+) -> rusqlite::Result<Vec<TargetEntryRecord>> {
+    if let Some(target_id) = target_id {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLUMNS} FROM target_entries WHERE target_id = ?1 ORDER BY relative_path"
+        ))?;
+        let rows = stmt
+            .query_map(params![target_id], map_entry_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok(rows);
+    }
+
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ENTRY_COLUMNS} FROM target_entries ORDER BY target_id, relative_path"
+    ))?;
+    let rows = stmt
+        .query_map([], map_entry_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Scanner-side entry upsert: updates observed disk metadata atomically in SQL
+/// while preserving any existing `user_disposition` (`external_owned`, `ignored`),
+/// `first_seen_at`, and `third_party` ownership for externally owned entries.
+pub(crate) fn upsert_target_entry_observation_in_conn(
+    conn: &Connection,
+    entry: &TargetEntryRecord,
+) -> rusqlite::Result<TargetEntryRecord> {
+    let relative_path = normalize_relative_path(&entry.relative_path);
+    let persisted_id = if entry.id.is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        entry.id.clone()
+    };
+
+    conn.execute(
+        "INSERT INTO target_entries (
+            id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
+            ownership_class, matched_skill_id, user_disposition, first_seen_at, last_seen_at
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(target_id, relative_path) DO UPDATE SET
+            found_path = excluded.found_path,
+            frontmatter_name = COALESCE(excluded.frontmatter_name, target_entries.frontmatter_name),
+            fingerprint = excluded.fingerprint,
+            ownership_class = CASE
+                WHEN target_entries.user_disposition = 'external_owned'
+                    THEN target_entries.ownership_class
+                ELSE excluded.ownership_class
+            END,
+            matched_skill_id = COALESCE(excluded.matched_skill_id, target_entries.matched_skill_id),
+            last_seen_at = excluded.last_seen_at",
+        params![
+            persisted_id,
+            entry.target_id,
+            relative_path,
+            entry.found_path,
+            entry.frontmatter_name,
+            entry.fingerprint,
+            entry.ownership_class.as_str(),
+            entry.matched_skill_id,
+            entry.user_disposition.as_str(),
+            entry.first_seen_at,
+            entry.last_seen_at,
+        ],
+    )?;
+
+    conn.query_row(
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM target_entries WHERE target_id = ?1 AND relative_path = ?2"
+        ),
+        params![entry.target_id, relative_path],
+        map_entry_row,
+    )
+}
+
+pub(crate) fn delete_target_entry_in_conn(
+    conn: &Connection,
+    entry_id: &str,
+) -> rusqlite::Result<bool> {
+    let changed = conn.execute("DELETE FROM target_entries WHERE id = ?1", params![entry_id])?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn delete_target_entry_by_path_in_conn(
+    conn: &Connection,
+    target_id: &str,
+    relative_path: &str,
+) -> rusqlite::Result<bool> {
+    let normalized = normalize_relative_path(relative_path);
+    let changed = conn.execute(
+        "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
+        params![target_id, normalized],
+    )?;
+    Ok(changed > 0)
+}
+
+/// Reconcile `global_agent` rows in `deployment_targets`, `deployments`, and
+/// `target_entries` when remapping `old_key` -> `new_key` inside an active
+/// transaction. Mirrors `skill_targets` winner semantics: when both keys hold a
+/// deployment for the same `skill_id`, `new_key` wins and `old_key`'s duplicate
+/// is dropped; remaining `old_key` deployments migrate cleanly to `global:<new_key>`.
+pub(crate) fn remap_global_agent_targets_in_conn(
+    conn: &Connection,
+    old_key: &str,
+    new_key: &str,
+) -> rusqlite::Result<()> {
+    let old_canonical_id = global_target_id(old_key);
+    let new_canonical_id = global_target_id(new_key);
+
+    let old_targets: Vec<DeploymentTargetRecord> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TARGET_COLUMNS}
+             FROM deployment_targets
+             WHERE kind = 'global_agent' AND (agent_key = ?1 OR id = ?2)
+             ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END, id ASC"
+        ))?;
+        let rows = stmt
+            .query_map(params![old_key, old_canonical_id], map_target_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+
+    if old_targets.is_empty() {
+        return Ok(());
+    }
+
+    let existing_new: Option<DeploymentTargetRecord> = conn
+        .query_row(
+            &format!(
+                "SELECT {TARGET_COLUMNS}
+                 FROM deployment_targets
+                 WHERE kind = 'global_agent' AND (id = ?1 OR agent_key = ?2)
+                 ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END, id ASC
+                 LIMIT 1"
+            ),
+            params![new_canonical_id, new_key],
+            map_target_row,
+        )
+        .optional()?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let destination_target = if let Some(existing_new) = existing_new {
+        existing_new
+    } else {
+        let mut created = old_targets[0].clone();
+        created.id = new_canonical_id.clone();
+        created.agent_key = new_key.to_string();
+        created.updated_at = now;
+        upsert_deployment_target_in_conn(conn, &created)?
+    };
+
+    for old_target in old_targets {
+        if old_target.id == destination_target.id {
+            continue;
+        }
+
+        // Drop duplicate deployments where `new_key` already has a deployment for the same skill.
+        conn.execute(
+            "DELETE FROM deployments
+             WHERE target_id = ?1
+               AND EXISTS (
+                 SELECT 1 FROM deployments AS existing
+                 WHERE existing.target_id = ?2 AND existing.skill_id = deployments.skill_id
+               )",
+            params![old_target.id, destination_target.id],
+        )?;
+
+        // Migrate remaining non-conflicting deployments onto the destination target.
+        let remaining_deps = list_deployments_for_target_in_conn(conn, &old_target.id)?;
+        for dep in remaining_deps {
+            let new_rel = derive_relative_path(&destination_target.skills_dir, &dep.target_path);
+            conn.execute(
+                "UPDATE deployments
+                 SET target_id = ?1, relative_path = ?2
+                 WHERE id = ?3",
+                params![destination_target.id, new_rel, dep.id],
+            )?;
+        }
+
+        // Merge target_entries: keep existing destination entries on conflict.
+        conn.execute(
+            "DELETE FROM target_entries
+             WHERE target_id = ?1
+               AND EXISTS (
+                 SELECT 1 FROM target_entries AS existing
+                 WHERE existing.target_id = ?2 AND existing.relative_path = target_entries.relative_path
+               )",
+            params![old_target.id, destination_target.id],
+        )?;
+        conn.execute(
+            "UPDATE target_entries SET target_id = ?1 WHERE target_id = ?2",
+            params![destination_target.id, old_target.id],
+        )?;
+
+        conn.execute(
+            "DELETE FROM deployment_targets WHERE id = ?1",
+            params![old_target.id],
+        )?;
+    }
+
+    Ok(())
+}
+
 impl SkillStore {
     pub fn list_deployment_targets(&self) -> Result<Vec<DeploymentTargetRecord>> {
         let conn = self.conn.lock().unwrap();
@@ -952,13 +1542,7 @@ impl SkillStore {
         project_id: &str,
     ) -> Result<Vec<DeploymentTargetRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {TARGET_COLUMNS} FROM deployment_targets WHERE project_id = ?1 ORDER BY display_name, id"
-        ))?;
-        let rows = stmt
-            .query_map(params![project_id], map_target_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        Ok(list_deployment_targets_for_project_in_conn(&conn, project_id)?)
     }
 
     pub fn get_deployment_target(&self, id: &str) -> Result<Option<DeploymentTargetRecord>> {
@@ -978,108 +1562,51 @@ impl SkillStore {
         skills_dir: &str,
     ) -> Result<Option<DeploymentTargetRecord>> {
         let conn = self.conn.lock().unwrap();
+        let normalized = normalize_platform_dir_key(skills_dir);
         let row = conn
             .query_row(
-                &format!("SELECT {TARGET_COLUMNS} FROM deployment_targets WHERE skills_dir = ?1"),
-                params![skills_dir],
+                &format!(
+                    "SELECT {TARGET_COLUMNS} FROM deployment_targets
+                     WHERE normalized_skills_dir = ?1
+                     ORDER BY kind, agent_key, id
+                     LIMIT 1"
+                ),
+                params![normalized],
                 map_target_row,
             )
             .optional()?;
         Ok(row)
     }
 
-    /// Upsert a deployment target, resolving conflicts on either `skills_dir` or `id`
-    /// while preserving `created_at` on updates.
+    pub fn list_deployment_targets_by_skills_dir(
+        &self,
+        skills_dir: &str,
+    ) -> Result<Vec<DeploymentTargetRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let normalized = normalize_platform_dir_key(skills_dir);
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TARGET_COLUMNS} FROM deployment_targets
+             WHERE normalized_skills_dir = ?1
+             ORDER BY kind, agent_key, id"
+        ))?;
+        let rows = stmt
+            .query_map(params![normalized], map_target_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Upsert a deployment target by its logical identity (`id` or
+    /// `(kind, agent_key, instance_key, project_id)`), never hijacking another
+    /// kind or project that happens to point at the same physical directory.
     pub fn upsert_deployment_target(
         &self,
         target: &DeploymentTargetRecord,
     ) -> Result<DeploymentTargetRecord> {
-        self.in_write_transaction(|conn| {
-            let existing_by_dir: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT id, created_at FROM deployment_targets WHERE skills_dir = ?1",
-                    params![target.skills_dir],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-
-            let existing = match existing_by_dir {
-                Some(found) => Some(found),
-                None => conn
-                    .query_row(
-                        "SELECT id, created_at FROM deployment_targets WHERE id = ?1",
-                        params![target.id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?,
-            };
-
-            if let Some((existing_id, created_at)) = existing {
-                conn.execute(
-                    "UPDATE deployment_targets
-                     SET kind = ?1, agent_key = ?2, instance_key = ?3, project_id = ?4,
-                         display_name = ?5, skills_dir = ?6, disabled_dir = ?7,
-                         recursive_scan = ?8, sync_mode_override = ?9, auto_link_identical = ?10,
-                         discovery_source = ?11, enabled = ?12, hidden = ?13, updated_at = ?14
-                     WHERE id = ?15",
-                    params![
-                        target.kind.as_str(),
-                        target.agent_key,
-                        target.instance_key,
-                        target.project_id,
-                        target.display_name,
-                        target.skills_dir,
-                        target.disabled_dir,
-                        i32::from(target.recursive_scan),
-                        target.sync_mode_override,
-                        i32::from(target.auto_link_identical),
-                        target.discovery_source,
-                        i32::from(target.enabled),
-                        i32::from(target.hidden),
-                        target.updated_at,
-                        existing_id,
-                    ],
-                )?;
-                let mut saved = target.clone();
-                saved.id = existing_id;
-                saved.created_at = created_at;
-                return Ok(saved);
-            }
-
-            conn.execute(
-                "INSERT INTO deployment_targets (
-                    id, kind, agent_key, instance_key, project_id, display_name,
-                    skills_dir, disabled_dir, recursive_scan, sync_mode_override,
-                    auto_link_identical, discovery_source, enabled, hidden, created_at, updated_at
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                params![
-                    target.id,
-                    target.kind.as_str(),
-                    target.agent_key,
-                    target.instance_key,
-                    target.project_id,
-                    target.display_name,
-                    target.skills_dir,
-                    target.disabled_dir,
-                    i32::from(target.recursive_scan),
-                    target.sync_mode_override,
-                    i32::from(target.auto_link_identical),
-                    target.discovery_source,
-                    i32::from(target.enabled),
-                    i32::from(target.hidden),
-                    target.created_at,
-                    target.updated_at,
-                ],
-            )?;
-            Ok(target.clone())
-        })
+        self.in_write_transaction(|conn| upsert_deployment_target_in_conn(conn, target))
     }
 
     pub fn delete_deployment_target(&self, id: &str) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
-        let changed = conn.execute("DELETE FROM deployment_targets WHERE id = ?1", params![id])?;
-        Ok(changed > 0)
+        self.in_write_transaction(|conn| delete_deployment_target_in_conn(conn, id))
     }
 
     pub fn set_target_auto_link_identical(&self, target_id: &str, enabled: bool) -> Result<bool> {
@@ -1117,13 +1644,7 @@ impl SkillStore {
 
     pub fn list_deployments_for_target(&self, target_id: &str) -> Result<Vec<DeploymentRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE target_id = ?1 ORDER BY relative_path"
-        ))?;
-        let rows = stmt
-            .query_map(params![target_id], map_deployment_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        Ok(list_deployments_for_target_in_conn(&conn, target_id)?)
     }
 
     /// Fetch every deployment across all skills joined with its target and project
@@ -1204,75 +1725,50 @@ impl SkillStore {
     }
 
     pub fn delete_deployment(&self, deployment_id: &str) -> Result<bool> {
-        self.in_write_transaction(|conn| {
-            let existing: Option<(String, String, String)> = conn
-                .query_row(
-                    "SELECT d.skill_id, d.target_path, t.kind
-                     FROM deployments d
-                     INNER JOIN deployment_targets t ON t.id = d.target_id
-                     WHERE d.id = ?1",
-                    params![deployment_id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
-
-            let Some((skill_id, target_path, kind)) = existing else {
-                return Ok(false);
-            };
-
-            conn.execute("DELETE FROM deployments WHERE id = ?1", params![deployment_id])?;
-            if kind == TargetKind::GlobalAgent.as_str() {
-                conn.execute(
-                    "DELETE FROM skill_targets WHERE skill_id = ?1 AND target_path = ?2",
-                    params![skill_id, target_path],
-                )?;
-            }
-            Ok(true)
-        })
+        self.in_write_transaction(|conn| delete_deployment_in_conn(conn, deployment_id))
     }
 
     /// B-8 seam: forget a deployment purely in SQLite without touching any file,
     /// symlink, or junction on disk.
     ///
     /// Deletes the `deployments` row (and any synchronized `skill_targets` row for
-    /// `global_agent` targets). When `mark_external_owned` is true, records the entry
+    /// that `global_agent` tool). When `mark_external_owned` is true, records the entry
     /// in `target_entries` with `ownership_class = 'third_party'` and
-    /// `user_disposition = 'external_owned'` so future scans do not re-surface it
-    /// in the Inbox.
+    /// `user_disposition = 'external_owned'` so future scans and startup auto-adoption
+    /// do not reclaim it.
     pub fn forget_deployment_db_only(
         &self,
         deployment_id: &str,
         mark_external_owned: bool,
     ) -> Result<Option<DeploymentRecord>> {
         self.in_write_transaction(|conn| {
-            let existing: Option<(DeploymentRecord, String)> = conn
+            let existing: Option<(DeploymentRecord, String, String)> = conn
                 .query_row(
-                    &format!(
-                        "SELECT d.id, d.skill_id, d.target_id, d.relative_path, d.target_path,
-                                d.mode, d.enabled, d.status, d.synced_at, d.last_error,
-                                d.source_hash, d.deployed_tree_oid, t.kind
-                         FROM deployments d
-                         INNER JOIN deployment_targets t ON t.id = d.target_id
-                         WHERE d.id = ?1"
-                    ),
+                    "SELECT d.id, d.skill_id, d.target_id, d.relative_path, d.target_path,
+                            d.mode, d.enabled, d.status, d.synced_at, d.last_error,
+                            d.source_hash, d.deployed_tree_oid, t.kind, t.agent_key
+                     FROM deployments d
+                     INNER JOIN deployment_targets t ON t.id = d.target_id
+                     WHERE d.id = ?1",
                     params![deployment_id],
                     |row| {
                         let dep = map_deployment_row(row)?;
                         let kind: String = row.get(12)?;
-                        Ok((dep, kind))
+                        let agent_key: String = row.get(13)?;
+                        Ok((dep, kind, agent_key))
                     },
                 )
                 .optional()?;
 
-            let Some((deployment, kind)) = existing else {
+            let Some((deployment, kind, agent_key)) = existing else {
                 return Ok(None);
             };
 
             conn.execute("DELETE FROM deployments WHERE id = ?1", params![deployment.id])?;
             if kind == TargetKind::GlobalAgent.as_str() {
                 conn.execute(
-                    "DELETE FROM skill_targets WHERE skill_id = ?1 AND target_path = ?2",
-                    params![deployment.skill_id, deployment.target_path],
+                    "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                    params![deployment.skill_id, agent_key],
                 )?;
             }
 
@@ -1309,6 +1805,87 @@ impl SkillStore {
         })
     }
 
+    /// Scanner observation upsert: updates disk metadata without overwriting
+    /// existing `user_disposition` or `first_seen_at`.
+    pub fn upsert_target_entry_observation(
+        &self,
+        entry: &TargetEntryRecord,
+    ) -> Result<TargetEntryRecord> {
+        self.in_write_transaction(|conn| upsert_target_entry_observation_in_conn(conn, entry))
+    }
+
+    /// Deliberate user disposition update for a tracked `target_entries` row.
+    pub fn set_target_entry_disposition(
+        &self,
+        target_id: &str,
+        relative_path: &str,
+        disposition: UserDisposition,
+    ) -> Result<bool> {
+        self.in_write_transaction(|conn| {
+            let normalized = normalize_relative_path(relative_path);
+            let now = chrono::Utc::now().timestamp_millis();
+            let changed = conn.execute(
+                "UPDATE target_entries
+                 SET user_disposition = ?1,
+                     ownership_class = CASE
+                         WHEN ?1 = 'external_owned' THEN 'third_party'
+                         ELSE ownership_class
+                     END,
+                     last_seen_at = ?2
+                 WHERE target_id = ?3 AND relative_path = ?4",
+                params![disposition.as_str(), now, target_id, normalized],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
+    /// Returns true if the given global agent's skill path has been explicitly
+    /// marked `external_owned` or `ignored` in `target_entries` (either on
+    /// `global:<agent_key>` or any global target sharing that normalized path).
+    pub fn has_protected_disposition_for_global_path(
+        &self,
+        agent_key: &str,
+        relative_path: &str,
+        found_path: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let target_id = global_target_id(agent_key);
+        let norm_rel = normalize_relative_path(relative_path);
+        let norm_found = normalize_platform_dir_key(found_path);
+
+        let by_target_rel: Option<String> = conn
+            .query_row(
+                "SELECT user_disposition FROM target_entries
+                 WHERE target_id = ?1 AND relative_path = ?2",
+                params![target_id, norm_rel],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if matches!(
+            by_target_rel.as_deref(),
+            Some("external_owned") | Some("ignored")
+        ) {
+            return Ok(true);
+        }
+
+        let mut stmt = conn.prepare(
+            "SELECT e.found_path
+             FROM target_entries e
+             INNER JOIN deployment_targets t ON t.id = e.target_id
+             WHERE t.kind = 'global_agent'
+               AND t.agent_key = ?1
+               AND e.user_disposition IN ('external_owned', 'ignored')",
+        )?;
+        let rows = stmt
+            .query_map(params![agent_key], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .iter()
+            .any(|path| !norm_found.is_empty() && normalize_platform_dir_key(path) == norm_found))
+    }
+
+    /// Explicit entry upsert (writes `user_disposition` directly; scanners should
+    /// call [`Self::upsert_target_entry_observation`] instead).
     pub fn upsert_target_entry(&self, entry: &TargetEntryRecord) -> Result<TargetEntryRecord> {
         self.in_write_transaction(|conn| {
             let relative_path = normalize_relative_path(&entry.relative_path);
@@ -1379,29 +1956,12 @@ impl SkillStore {
 
     pub fn list_target_entries(&self, target_id: Option<&str>) -> Result<Vec<TargetEntryRecord>> {
         let conn = self.conn.lock().unwrap();
-        if let Some(target_id) = target_id {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {ENTRY_COLUMNS} FROM target_entries WHERE target_id = ?1 ORDER BY relative_path"
-            ))?;
-            let rows = stmt
-                .query_map(params![target_id], map_entry_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            return Ok(rows);
-        }
-
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {ENTRY_COLUMNS} FROM target_entries ORDER BY target_id, relative_path"
-        ))?;
-        let rows = stmt
-            .query_map([], map_entry_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        Ok(list_target_entries_in_conn(&conn, target_id)?)
     }
 
     pub fn delete_target_entry(&self, entry_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let changed = conn.execute("DELETE FROM target_entries WHERE id = ?1", params![entry_id])?;
-        Ok(changed > 0)
+        Ok(delete_target_entry_in_conn(&conn, entry_id)?)
     }
 
     pub fn delete_target_entry_by_path(
@@ -1410,12 +1970,11 @@ impl SkillStore {
         relative_path: &str,
     ) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let normalized = normalize_relative_path(relative_path);
-        let changed = conn.execute(
-            "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
-            params![target_id, normalized],
-        )?;
-        Ok(changed > 0)
+        Ok(delete_target_entry_by_path_in_conn(
+            &conn,
+            target_id,
+            relative_path,
+        )?)
     }
 }
 
@@ -1673,5 +2232,505 @@ mod tests {
         store.delete_target("s-axolotl", "hermes").unwrap();
         assert!(store.list_deployments_for_skill("s-axolotl").unwrap().is_empty());
         assert!(store.get_targets_for_skill("s-axolotl").unwrap().is_empty());
+    }
+
+    #[test]
+    fn r1_agy2_codex10_shared_dir_across_global_project_linked_never_hijacks_or_cascades() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let shared_dir = scratch.path().join("home/.claude/skills");
+        let skill_dir = shared_dir.join("demo");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+
+        store
+            .insert_skill(&sample_skill(
+                "s-demo",
+                &scratch.path().join("center/demo").to_string_lossy(),
+            ))
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-global".to_string(),
+                skill_id: "s-demo".to_string(),
+                tool: "claude_code".to_string(),
+                target_path: skill_dir.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: Some("hash-s-demo".to_string()),
+            })
+            .unwrap();
+
+        let proj = ProjectRecord {
+            id: "p-home".to_string(),
+            name: "home".to_string(),
+            path: scratch.path().join("home").to_string_lossy().to_string(),
+            workspace_type: "project".to_string(),
+            linked_agent_key: None,
+            linked_agent_name: None,
+            disabled_path: None,
+            sort_order: 0,
+            created_at: 10,
+            updated_at: 10,
+        };
+        let linked = ProjectRecord {
+            id: "p-linked".to_string(),
+            name: "Linked Claude".to_string(),
+            path: shared_dir.to_string_lossy().to_string(),
+            workspace_type: "linked".to_string(),
+            linked_agent_key: Some("claude_code".to_string()),
+            linked_agent_name: Some("Linked Claude".to_string()),
+            disabled_path: None,
+            sort_order: 1,
+            created_at: 11,
+            updated_at: 11,
+        };
+        store.insert_project(&proj).unwrap();
+        store.insert_project(&linked).unwrap();
+
+        let proj_target = DeploymentTargetRecord {
+            id: project_dir_target_id(&proj.id, ".claude/skills"),
+            kind: TargetKind::ProjectDir,
+            agent_key: "claude_code".to_string(),
+            instance_key: Some(".claude/skills".to_string()),
+            project_id: Some(proj.id.clone()),
+            display_name: "home (.claude/skills)".to_string(),
+            skills_dir: shared_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "project".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 20,
+            updated_at: 20,
+        };
+        let linked_target = DeploymentTargetRecord {
+            id: linked_workspace_target_id(&linked.id),
+            kind: TargetKind::LinkedWorkspace,
+            agent_key: "claude_code".to_string(),
+            instance_key: None,
+            project_id: Some(linked.id.clone()),
+            display_name: "Linked Claude".to_string(),
+            skills_dir: shared_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "linked".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 21,
+            updated_at: 21,
+        };
+        let saved_proj = store.upsert_deployment_target(&proj_target).unwrap();
+        let saved_linked = store.upsert_deployment_target(&linked_target).unwrap();
+        assert_eq!(saved_proj.id, proj_target.id);
+        assert_eq!(saved_linked.id, linked_target.id);
+
+        // All 3 logical targets coexist under the same normalized physical root.
+        let by_dir = store
+            .list_deployment_targets_by_skills_dir(&shared_dir.to_string_lossy())
+            .unwrap();
+        assert_eq!(by_dir.len(), 3);
+
+        // Cross-kind overwrite on the same ID is refused.
+        let mut hijack = saved_proj.clone();
+        hijack.id = global_target_id("claude_code");
+        assert!(store.upsert_deployment_target(&hijack).is_err());
+
+        // Deleting both project and linked workspace never touches global:claude_code.
+        store.delete_project(&proj.id).unwrap();
+        store.delete_project(&linked.id).unwrap();
+        let global_target = store
+            .get_deployment_target("global:claude_code")
+            .unwrap()
+            .expect("global target must survive project & linked deletion");
+        assert_eq!(global_target.kind, TargetKind::GlobalAgent);
+        assert!(global_target.project_id.is_none());
+        assert_eq!(store.list_deployments_for_skill("s-demo").unwrap().len(), 1);
+        assert_eq!(store.get_targets_for_skill("s-demo").unwrap().len(), 1);
+
+        // Deleting the global target removes both unified and legacy rows atomically.
+        assert!(store.delete_deployment_target("global:claude_code").unwrap());
+        assert!(store.list_deployments_for_skill("s-demo").unwrap().is_empty());
+        assert!(store.get_targets_for_skill("s-demo").unwrap().is_empty());
+    }
+
+    #[test]
+    fn r1_agy8_codex15_platform_dir_normalization_windows_and_wsl_unc() {
+        // Native Windows drive paths: case-insensitive, `/` and `\` equivalent, trailing slash trimmed.
+        let k1 = normalize_platform_dir_key(r"C:\Users\Me\.agents\skills\");
+        let k2 = normalize_platform_dir_key("c:/users/me/.agents/skills");
+        let k3 = normalize_platform_dir_key(r"\\?\C:\USERS\ME\.agents\skills/");
+        assert_eq!(k1, "c:/users/me/.agents/skills");
+        assert_eq!(k1, k2);
+        assert_eq!(k1, k3);
+        assert_eq!(normalize_platform_dir_key(r"C:\"), "c:/");
+        assert_eq!(normalize_platform_dir_key("c:/"), "c:/");
+
+        // Forward-slash Windows drive paths match ancestor suffix case-insensitively (AGY-8.1).
+        let fwd_nested = "C:/Users/Me/Hermes/Skills/mlops/evaluation/axolotl";
+        let root = derive_global_skills_dir("hermes", None, &[fwd_nested]);
+        assert_eq!(root, "C:/Users/Me/Hermes/Skills");
+        assert_eq!(derive_relative_path(&root, fwd_nested), "mlops/evaluation/axolotl");
+        assert_eq!(
+            longest_common_parent_dir(&[
+                "C:/Users/Me/Custom/a",
+                "c:/users/me/custom/sub/b",
+            ])
+            .as_deref(),
+            Some("C:/Users/Me/Custom")
+        );
+
+        // WSL UNC paths fold server + distro share case-insensitively while preserving
+        // exact case for the Linux subpath beneath the distro share (CODEX-15).
+        let wsl_upper = normalize_platform_dir_key(r"\\WSL.LOCALHOST\OpenClaw\home\Alice\Skills");
+        let wsl_mixed = normalize_platform_dir_key("//wsl.localhost/openclaw/home/Alice/Skills/");
+        let wsl_diff_case = normalize_platform_dir_key(r"\\wsl.localhost\openclaw\home\alice\Skills");
+        assert_eq!(wsl_upper, "//wsl.localhost/openclaw/home/Alice/Skills");
+        assert_eq!(wsl_upper, wsl_mixed);
+        assert_ne!(wsl_upper, wsl_diff_case);
+
+        let wsl_legacy_a = normalize_platform_dir_key(r"\\WSL$\Ubuntu\home\Dev");
+        let wsl_legacy_b = normalize_platform_dir_key("//wsl$/ubuntu/home/Dev/");
+        let wsl_legacy_c = normalize_platform_dir_key(r"\\wsl$\ubuntu\home\dev");
+        assert_eq!(wsl_legacy_a, wsl_legacy_b);
+        assert_ne!(wsl_legacy_a, wsl_legacy_c);
+
+        // Native SMB UNC shares fold server, share, and segments case-insensitively.
+        assert_eq!(
+            normalize_platform_dir_key(r"\\FileServer\TeamShare\Skills\"),
+            normalize_platform_dir_key("//fileserver/teamshare/skills")
+        );
+
+        // DB lookups match across Windows case & separator spellings without duplicates.
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+        store
+            .insert_skill(&sample_skill(
+                "s1",
+                &scratch.path().join("center/s1").to_string_lossy(),
+            ))
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-cline".to_string(),
+                skill_id: "s1".to_string(),
+                tool: "cline".to_string(),
+                target_path: r"C:\Users\Me\.agents\skills\s1".to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-warp".to_string(),
+                skill_id: "s1".to_string(),
+                tool: "warp".to_string(),
+                target_path: "c:/users/me/.agents/skills/s1".to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let shared = store
+            .list_deployment_targets_by_skills_dir(r"C:\USERS\ME\.agents\skills\")
+            .unwrap();
+        let ids: Vec<&str> = shared.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["global:cline", "global:warp"]);
+    }
+
+    #[test]
+    fn r1_codex14_moving_one_shared_global_reader_leaves_sibling_untouched() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let shared_root = scratch.path().join("home/.agents/skills");
+        let moved_cline_root = scratch.path().join("custom/cline/skills");
+        store
+            .insert_skill(&sample_skill(
+                "s1",
+                &scratch.path().join("center/s1").to_string_lossy(),
+            ))
+            .unwrap();
+        for (id, tool) in [("t-cline", "cline"), ("t-warp", "warp")] {
+            store
+                .insert_target(&SkillTargetRecord {
+                    id: id.to_string(),
+                    skill_id: "s1".to_string(),
+                    tool: tool.to_string(),
+                    target_path: shared_root.join("s1").to_string_lossy().to_string(),
+                    mode: "symlink".to_string(),
+                    status: "ok".to_string(),
+                    synced_at: Some(10),
+                    last_error: None,
+                    source_hash: None,
+                })
+                .unwrap();
+        }
+
+        // Move only `cline` in Settings and re-sync its target.
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({ "cline": moved_cline_root.to_string_lossy() }).to_string(),
+            )
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-cline-moved".to_string(),
+                skill_id: "s1".to_string(),
+                tool: "cline".to_string(),
+                target_path: moved_cline_root.join("s1").to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(20),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let cline_target = store.get_deployment_target("global:cline").unwrap().unwrap();
+        let warp_target = store.get_deployment_target("global:warp").unwrap().unwrap();
+        assert_eq!(
+            normalize_platform_dir_key(&cline_target.skills_dir),
+            normalize_platform_dir_key(&moved_cline_root.to_string_lossy())
+        );
+        assert_eq!(
+            normalize_platform_dir_key(&warp_target.skills_dir),
+            normalize_platform_dir_key(&shared_root.to_string_lossy())
+        );
+
+        let warp_deps = store.list_deployments_for_target("global:warp").unwrap();
+        assert_eq!(warp_deps.len(), 1);
+        assert_eq!(
+            normalize_platform_dir_key(&warp_deps[0].target_path),
+            normalize_platform_dir_key(&shared_root.join("s1").to_string_lossy())
+        );
+    }
+
+    #[test]
+    fn r1_agy6_codex16_remap_tool_key_merges_winners_renames_id_and_is_savepoint_safe() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        store
+            .insert_skill(&sample_skill(
+                "s1",
+                &scratch.path().join("center/s1").to_string_lossy(),
+            ))
+            .unwrap();
+        store
+            .insert_skill(&sample_skill(
+                "s2",
+                &scratch.path().join("center/s2").to_string_lossy(),
+            ))
+            .unwrap();
+
+        let old_root = scratch.path().join("old_tool/skills");
+        let new_root = scratch.path().join("new_tool/skills");
+
+        // Both `old_tool` and `new_tool` deploy `s1` (at different roots); only `old_tool` deploys `s2`.
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-old-s1".to_string(),
+                skill_id: "s1".to_string(),
+                tool: "old_tool".to_string(),
+                target_path: old_root.join("s1").to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: Some("old-hash".to_string()),
+            })
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-old-s2".to_string(),
+                skill_id: "s2".to_string(),
+                tool: "old_tool".to_string(),
+                target_path: old_root.join("s2").to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(11),
+                last_error: None,
+                source_hash: Some("s2-hash".to_string()),
+            })
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-new-s1".to_string(),
+                skill_id: "s1".to_string(),
+                tool: "new_tool".to_string(),
+                target_path: new_root.join("s1").to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(20),
+                last_error: None,
+                source_hash: Some("new-hash".to_string()),
+            })
+            .unwrap();
+        // Sibling sharing `old_root` must survive untouched.
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-sib-s1".to_string(),
+                skill_id: "s1".to_string(),
+                tool: "sibling_tool".to_string(),
+                target_path: old_root.join("s1").to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(12),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        // Savepoint-safety check: rollback inside an outer transaction undoes the remap.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            drop(conn);
+            store
+                .remap_tool_key_references("old_tool", "new_tool")
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        }
+        assert!(store.get_deployment_target("global:old_tool").unwrap().is_some());
+
+        // Real committed remap.
+        store
+            .remap_tool_key_references("old_tool", "new_tool")
+            .unwrap();
+        assert!(store.get_deployment_target("global:old_tool").unwrap().is_none());
+        assert!(store.get_deployment_target("global:new_tool").unwrap().is_some());
+        assert!(store.get_deployment_target("global:sibling_tool").unwrap().is_some());
+
+        // For s1, `new_tool` won in BOTH legacy skill_targets and unified deployments.
+        let s1_legacy: Vec<_> = store
+            .get_targets_for_skill("s1")
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.tool == "new_tool")
+            .collect();
+        let s1_unified: Vec<_> = store
+            .list_deployments_for_skill("s1")
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.target_id == "global:new_tool")
+            .collect();
+        assert_eq!(s1_legacy.len(), 1);
+        assert_eq!(s1_unified.len(), 1);
+        assert_eq!(s1_unified[0].target_path, new_root.join("s1").to_string_lossy());
+
+        // For s2, the non-conflicting deployment moved cleanly to `global:new_tool`.
+        let s2_unified = store.list_deployments_for_skill("s2").unwrap();
+        assert_eq!(s2_unified.len(), 1);
+        assert_eq!(s2_unified[0].target_id, "global:new_tool");
+
+        // Remapping to a brand-new key renames `global:<old>` -> `global:<new>` cleanly.
+        store
+            .remap_tool_key_references("sibling_tool", "renamed_sibling")
+            .unwrap();
+        assert!(store
+            .get_deployment_target("global:sibling_tool")
+            .unwrap()
+            .is_none());
+        let renamed = store
+            .get_deployment_target("global:renamed_sibling")
+            .unwrap()
+            .expect("renamed target should carry canonical global:<new_key> id");
+        assert_eq!(renamed.agent_key, "renamed_sibling");
+        assert_eq!(
+            store
+                .list_deployments_for_target("global:renamed_sibling")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn r1_codex11_observation_upsert_preserves_disposition_and_first_seen_at() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let target = DeploymentTargetRecord {
+            id: global_target_id("claude_code"),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "claude_code".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Claude Code".to_string(),
+            skills_dir: scratch.path().join("claude/skills").to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "builtin".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 10,
+            updated_at: 10,
+        };
+        store.upsert_deployment_target(&target).unwrap();
+
+        let initial = TargetEntryRecord {
+            id: "entry-ext".to_string(),
+            target_id: target.id.clone(),
+            relative_path: "custom-skill".to_string(),
+            found_path: scratch
+                .path()
+                .join("claude/skills/custom-skill")
+                .to_string_lossy()
+                .to_string(),
+            frontmatter_name: Some("custom-skill".to_string()),
+            fingerprint: Some("fp-1".to_string()),
+            ownership_class: OwnershipClass::AgentAuthored,
+            matched_skill_id: None,
+            user_disposition: UserDisposition::Inbox,
+            first_seen_at: 100,
+            last_seen_at: 100,
+        };
+        store.upsert_target_entry_observation(&initial).unwrap();
+        assert!(store
+            .set_target_entry_disposition(
+                &target.id,
+                "custom-skill",
+                UserDisposition::ExternalOwned
+            )
+            .unwrap());
+
+        // Subsequent scanner observation must preserve ExternalOwned, ThirdParty, and first_seen_at.
+        let rescan = TargetEntryRecord {
+            id: "different-id".to_string(),
+            target_id: target.id.clone(),
+            relative_path: "custom-skill".to_string(),
+            found_path: initial.found_path.clone(),
+            frontmatter_name: Some("custom-skill".to_string()),
+            fingerprint: Some("fp-2".to_string()),
+            ownership_class: OwnershipClass::AgentAuthored,
+            matched_skill_id: None,
+            user_disposition: UserDisposition::Inbox,
+            first_seen_at: 999,
+            last_seen_at: 500,
+        };
+        let saved = store.upsert_target_entry_observation(&rescan).unwrap();
+        assert_eq!(saved.user_disposition, UserDisposition::ExternalOwned);
+        assert_eq!(saved.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(saved.first_seen_at, 100);
+        assert_eq!(saved.last_seen_at, 500);
+        assert_eq!(saved.fingerprint.as_deref(), Some("fp-2"));
     }
 }

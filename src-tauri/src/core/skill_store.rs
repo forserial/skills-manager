@@ -768,31 +768,17 @@ impl SkillStore {
 
     pub fn delete_target(&self, skill_id: &str, tool: &str) -> Result<()> {
         self.in_write_transaction(|conn| {
-            let previous_path: Option<String> = conn
-                .query_row(
-                    "SELECT target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
-                    params![skill_id, tool],
-                    |row| row.get(0),
-                )
-                .optional()?;
-
             conn.execute(
                 "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
                 params![skill_id, tool],
             )?;
 
-            if let Some(target_path) = previous_path {
-                super::target_registry::delete_global_target_deployment(
-                    conn,
-                    skill_id,
-                    &target_path,
-                )
+            super::target_registry::delete_global_target_deployment(conn, skill_id, tool)
                 .map_err(|err| {
                     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                         err.to_string(),
                     )))
                 })?;
-            }
             Ok(())
         })
     }
@@ -1071,53 +1057,50 @@ impl SkillStore {
         if old_key == new_key {
             return Ok(());
         }
-        let conn = self.conn.lock().unwrap();
+        self.in_write_transaction(|conn| {
+            // scenario_skill_tools has a composite PK (scenario_id, skill_id, tool). If both old/new
+            // rows exist for the same skill in the same scenario, keep the new-key row.
+            conn.execute(
+                "DELETE FROM scenario_skill_tools AS old_rows
+                 WHERE old_rows.tool = ?1
+                   AND EXISTS (
+                     SELECT 1
+                     FROM scenario_skill_tools AS new_rows
+                     WHERE new_rows.tool = ?2
+                       AND new_rows.scenario_id = old_rows.scenario_id
+                       AND new_rows.skill_id = old_rows.skill_id
+                   )",
+                params![old_key, new_key],
+            )?;
+            conn.execute(
+                "UPDATE scenario_skill_tools SET tool = ?2 WHERE tool = ?1",
+                params![old_key, new_key],
+            )?;
 
-        // scenario_skill_tools has a composite PK (scenario_id, skill_id, tool). If both old/new
-        // rows exist for the same skill in the same scenario, keep the new-key row.
-        conn.execute(
-            "DELETE FROM scenario_skill_tools AS old_rows
-             WHERE old_rows.tool = ?1
-               AND EXISTS (
-                 SELECT 1
-                 FROM scenario_skill_tools AS new_rows
-                 WHERE new_rows.tool = ?2
-                   AND new_rows.scenario_id = old_rows.scenario_id
-                   AND new_rows.skill_id = old_rows.skill_id
-               )",
-            params![old_key, new_key],
-        )?;
-        conn.execute(
-            "UPDATE scenario_skill_tools SET tool = ?2 WHERE tool = ?1",
-            params![old_key, new_key],
-        )?;
+            // skill_targets has UNIQUE(skill_id, tool). Same strategy: keep existing new-key rows.
+            conn.execute(
+                "DELETE FROM skill_targets AS old_rows
+                 WHERE old_rows.tool = ?1
+                   AND EXISTS (
+                     SELECT 1
+                     FROM skill_targets AS new_rows
+                     WHERE new_rows.tool = ?2
+                       AND new_rows.skill_id = old_rows.skill_id
+                   )",
+                params![old_key, new_key],
+            )?;
+            conn.execute(
+                "UPDATE skill_targets SET tool = ?2 WHERE tool = ?1",
+                params![old_key, new_key],
+            )?;
 
-        // skill_targets has UNIQUE(skill_id, tool). Same strategy: keep existing new-key rows.
-        conn.execute(
-            "DELETE FROM skill_targets AS old_rows
-             WHERE old_rows.tool = ?1
-               AND EXISTS (
-                 SELECT 1
-                 FROM skill_targets AS new_rows
-                 WHERE new_rows.tool = ?2
-                   AND new_rows.skill_id = old_rows.skill_id
-               )",
-            params![old_key, new_key],
-        )?;
-        conn.execute(
-            "UPDATE skill_targets SET tool = ?2 WHERE tool = ?1",
-            params![old_key, new_key],
-        )?;
-
-        conn.execute(
-            "UPDATE discovered_skills SET tool = ?2 WHERE tool = ?1",
-            params![old_key, new_key],
-        )?;
-        conn.execute(
-            "UPDATE deployment_targets SET agent_key = ?2 WHERE kind = 'global_agent' AND agent_key = ?1",
-            params![old_key, new_key],
-        )?;
-        Ok(())
+            conn.execute(
+                "UPDATE discovered_skills SET tool = ?2 WHERE tool = ?1",
+                params![old_key, new_key],
+            )?;
+            super::target_registry::remap_global_agent_targets_in_conn(conn, old_key, new_key)?;
+            Ok(())
+        })
     }
 
     pub fn has_tool_key_references(&self, key: &str) -> Result<bool> {
