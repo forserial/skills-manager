@@ -677,15 +677,35 @@ impl SkillStore {
     // ── Targets ──
 
     pub fn insert_target(&self, target: &SkillTargetRecord) -> Result<()> {
-        self.in_write_transaction(|conn| {
-            let previous_path: Option<String> = conn
-                .query_row(
-                    "SELECT target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
-                    params![target.skill_id, target.tool],
-                    |row| row.get(0),
-                )
-                .optional()?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
 
+        let read_previous = |conn: &Connection| -> rusqlite::Result<Option<SkillTargetRecord>> {
+            conn.query_row(
+                "SELECT id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+                 FROM skill_targets
+                 WHERE skill_id = ?1 AND tool = ?2",
+                params![target.skill_id, target.tool],
+                |row| {
+                    Ok(SkillTargetRecord {
+                        id: row.get(0)?,
+                        skill_id: row.get(1)?,
+                        tool: row.get(2)?,
+                        target_path: row.get(3)?,
+                        mode: row.get(4)?,
+                        status: row.get(5)?,
+                        synced_at: row.get(6)?,
+                        last_error: row.get(7)?,
+                        source_hash: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+        };
+
+        let write_legacy = |conn: &Connection| -> rusqlite::Result<()> {
             conn.execute(
                 "INSERT OR REPLACE INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -701,7 +721,10 @@ impl SkillStore {
                     target.source_hash,
                 ],
             )?;
+            Ok(())
+        };
 
+        let sync_unified = |conn: &Connection, previous_path: Option<&str>| -> rusqlite::Result<()> {
             let specs = super::target_registry::load_global_tool_specs(conn).map_err(|err| {
                 rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
                     err.to_string(),
@@ -711,7 +734,7 @@ impl SkillStore {
             super::target_registry::sync_global_target_deployment(
                 conn,
                 target,
-                previous_path.as_deref(),
+                previous_path,
                 &specs,
                 now,
             )
@@ -721,7 +744,64 @@ impl SkillStore {
                 )))
             })?;
             Ok(())
-        })
+        };
+
+        // Inside an existing outer transaction, run both writes inside a savepoint so
+        // an outer rollback undoes both `skill_targets` and unified `deployments`.
+        if !conn.is_autocommit() {
+            let savepoint = conn.savepoint_with_name("sm_target")?;
+            let previous = read_previous(&savepoint)?;
+            write_legacy(&savepoint)?;
+            sync_unified(
+                &savepoint,
+                previous.as_ref().map(|row| row.target_path.as_str()),
+            )?;
+            savepoint.commit()?;
+            return Ok(());
+        }
+
+        // In autocommit mode, execute the legacy `INSERT OR REPLACE INTO skill_targets`
+        // directly first so SQLite `BEFORE INSERT ... RAISE(FAIL)` triggers preserve their
+        // SQLite autocommit semantics (not rolled back by an outer wrapper transaction).
+        // Then sync `deployment_targets` + `deployments` atomically, compensating the
+        // legacy row if the unified sync fails.
+        let previous = read_previous(&conn)?;
+        write_legacy(&conn)?;
+
+        let sync_result = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            sync_unified(&tx, previous.as_ref().map(|row| row.target_path.as_str()))?;
+            tx.commit()?;
+            Ok(())
+        })();
+
+        if let Err(err) = sync_result {
+            if let Some(prev) = previous {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        prev.id,
+                        prev.skill_id,
+                        prev.tool,
+                        prev.target_path,
+                        prev.mode,
+                        prev.status,
+                        prev.synced_at,
+                        prev.last_error,
+                        prev.source_hash,
+                    ],
+                );
+            } else {
+                let _ = conn.execute(
+                    "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                    params![target.skill_id, target.tool],
+                );
+            }
+            return Err(err.into());
+        }
+
+        Ok(())
     }
 
     pub fn get_targets_for_skill(&self, skill_id: &str) -> Result<Vec<SkillTargetRecord>> {

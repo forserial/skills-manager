@@ -2733,4 +2733,67 @@ mod tests {
         assert_eq!(saved.last_seen_at, 500);
         assert_eq!(saved.fingerprint.as_deref(), Some("fp-2"));
     }
+
+    #[test]
+    fn insert_target_savepoint_rolls_back_both_tables_while_autocommit_preserves_raise_fail() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+        store
+            .insert_skill(&sample_skill(
+                "s-tx",
+                &scratch.path().join("center/s-tx").to_string_lossy(),
+            ))
+            .unwrap();
+
+        let rec = SkillTargetRecord {
+            id: "t-tx".to_string(),
+            skill_id: "s-tx".to_string(),
+            tool: "claude_code".to_string(),
+            target_path: scratch
+                .path()
+                .join("claude/skills/s-tx")
+                .to_string_lossy()
+                .to_string(),
+            mode: "symlink".to_string(),
+            status: "ok".to_string(),
+            synced_at: Some(10),
+            last_error: None,
+            source_hash: None,
+        };
+
+        // 1. Inside an outer transaction, insert_target uses a savepoint so rollback undoes both views.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        }
+        store.insert_target(&rec).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        }
+        assert!(store.get_targets_for_skill("s-tx").unwrap().is_empty());
+        assert!(store.list_deployments_for_skill("s-tx").unwrap().is_empty());
+
+        // 2. In autocommit mode, a BEFORE INSERT ... RAISE(FAIL) trigger counter persists across failure.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE fail_once (fired INTEGER);
+                 CREATE TRIGGER refuse_once BEFORE INSERT ON skill_targets
+                 WHEN NEW.skill_id = 's-tx' AND NOT EXISTS (SELECT 1 FROM fail_once)
+                 BEGIN
+                     INSERT INTO fail_once VALUES (1);
+                     SELECT RAISE(FAIL, 'refused once');
+                 END;",
+            )
+            .unwrap();
+        }
+        assert!(store.insert_target(&rec).is_err());
+        assert!(store.get_targets_for_skill("s-tx").unwrap().is_empty());
+        assert!(store.list_deployments_for_skill("s-tx").unwrap().is_empty());
+        // Second attempt sees the persisted trigger counter and succeeds in both views.
+        store.insert_target(&rec).unwrap();
+        assert_eq!(store.get_targets_for_skill("s-tx").unwrap().len(), 1);
+        assert_eq!(store.list_deployments_for_skill("s-tx").unwrap().len(), 1);
+    }
 }

@@ -617,6 +617,7 @@ static GET_MANAGED_SKILLS_FIRST_CALL: AtomicBool = AtomicBool::new(true);
 
 pub fn get_managed_skills_internal(store: &SkillStore) -> Result<Vec<ManagedSkillDto>, AppError> {
     let start = Instant::now();
+    crate::commands::projects::ensure_projects_reconciled_if_needed(store);
     let skills = store.get_all_skills().map_err(AppError::db)?;
     let all_targets = store.get_all_targets().map_err(AppError::db)?;
     let deployments_map = group_deployment_projections(
@@ -658,6 +659,7 @@ pub async fn get_skills_for_preset(
 ) -> Result<Vec<ManagedSkillDto>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::projects::ensure_projects_reconciled_if_needed(&store);
         let skills = store
             .get_skills_for_scenario(&preset_id)
             .map_err(AppError::db)?;
@@ -2614,6 +2616,7 @@ pub fn managed_skill_by_id(
     store: &SkillStore,
     skill_id: &str,
 ) -> Result<ManagedSkillDto, AppError> {
+    crate::commands::projects::ensure_projects_reconciled_if_needed(store);
     let skill = store
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
@@ -7796,5 +7799,76 @@ mod tests {
         let after = stored_skill(&repo.store, "a");
         let next = git_source_from_skill(&after).unwrap();
         assert_eq!(next.clone_url, "https://incoming.invalid/owner.git");
+    }
+
+    #[test]
+    fn r1_codex23_get_managed_skills_reconciles_upgraded_v9_project_immediately() {
+        let scratch = central_repo::Scratch::new();
+        let db_path = scratch.path().join("skills.db");
+        let center_demo = central_repo::skills_dir().join("demo");
+        let repo = scratch.path().join("repo");
+        fs::create_dir_all(&center_demo).unwrap();
+        fs::write(
+            center_demo.join("SKILL.md"),
+            "---\nname: demo\ndescription: v9 demo\n---\n# Demo\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join(".claude/skills/demo")).unwrap();
+        fs::write(
+            repo.join(".claude/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: v9 demo\n---\n# Demo\n",
+        )
+        .unwrap();
+        let center_hash = crate::core::content_hash::hash_directory(&center_demo).unwrap();
+
+        // Seed a realistic v9 DB (pre-Wave-7) with an ordinary registered project.
+        let seed = SkillStore::new(&db_path).unwrap();
+        drop(seed);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 DROP TABLE target_entries;
+                 DROP TABLE deployments;
+                 DROP TABLE deployment_targets;
+                 PRAGMA user_version = 9;
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO skills (id, name, source_type, central_path, content_hash, enabled, created_at, updated_at, status)
+                 VALUES ('s-demo', 'demo', 'local', ?1, ?2, 1, 10, 10, 'ok')",
+                rusqlite::params![center_demo.to_string_lossy().to_string(), center_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, name, path, workspace_type, sort_order, created_at, updated_at)
+                 VALUES ('p-v9', 'repo', ?1, 'project', 0, 10, 10)",
+                rusqlite::params![repo.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+
+        // Opening the DB runs v9 -> v10 purely in SQLite (zero disk I/O -> 0 project targets yet).
+        let store = SkillStore::new(&db_path).unwrap();
+        assert!(
+            store
+                .list_deployment_targets_for_project("p-v9")
+                .unwrap()
+                .is_empty(),
+            "v9 -> v10 migration must stay disk-free"
+        );
+
+        // First managed-skills read reconciles the upgraded project without opening Projects view.
+        let managed = get_managed_skills_internal(&store).unwrap();
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].deployments.len(), 1);
+        assert_eq!(managed[0].deployments[0].target_kind, "project_dir");
+        assert_eq!(managed[0].deployments[0].agent_key, "claude_code");
+        assert_eq!(managed[0].deployments[0].project_id.as_deref(), Some("p-v9"));
+
+        let single = managed_skill_by_id(&store, "s-demo").unwrap();
+        assert_eq!(single.deployments.len(), 1);
+        assert_eq!(single.deployments[0].project_id.as_deref(), Some("p-v9"));
     }
 }
