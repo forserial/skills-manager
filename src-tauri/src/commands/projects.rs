@@ -1331,6 +1331,18 @@ pub fn get_project_skills_internal(
     Ok(skills)
 }
 
+#[tauri::command]
+pub async fn get_project_detail(
+    store: State<'_, Arc<SkillStore>>,
+    project_id: String,
+) -> Result<ProjectDetailDto, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        get_project_detail_internal(&store, &project_id)
+    })
+    .await?
+}
+
 /// Load a project's full detail (summary, available agent targets, scanned
 /// skills, and non-blocking overlap / frontmatter name-collision diagnostics)
 /// while reconciling its deployments into `deployment_targets` and `deployments`.

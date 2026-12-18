@@ -1140,6 +1140,7 @@ pub fn run() {
             commands::projects::scan_projects,
             commands::projects::get_project_agent_targets,
             commands::projects::get_project_skills,
+            commands::projects::get_project_detail,
             commands::projects::get_project_skill_document,
             commands::projects::import_project_skill_to_center,
             commands::projects::export_skill_to_project,

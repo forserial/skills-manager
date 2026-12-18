@@ -3801,7 +3801,7 @@ pub fn keep_skill_as_local_internal(
         return Ok(result);
     }
 
-    let source_files = source_state::source_files(&skill.id)?;
+    let mut source_files = source_state::source_files(&skill.id)?;
     if already_local {
         // A run that stopped before writing the metadata is finished here.
         sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
@@ -3814,6 +3814,32 @@ pub fn keep_skill_as_local_internal(
         if let Err(err) = save_as_local(store, &skill) {
             source_state::clear_keeping_local(&skill.id);
             return Err(err);
+        }
+        // Preserve pre-existing local edits by converting the upstream baseline
+        // into an Origin::Checkpoint before forgetting git-only source files.
+        match crate::core::baseline::convert_to_checkpoint_unlocked(
+            &skill.id,
+            Path::new(&skill.central_path),
+        ) {
+            Ok(_) => {
+                source_files = source_state::source_files(&skill.id).unwrap_or_else(|_| {
+                    let baseline_path = crate::core::fork_files::path_for(
+                        crate::core::fork_files::ForkConcern::Baseline,
+                        &skill.id,
+                    )
+                    .ok();
+                    source_files
+                        .into_iter()
+                        .filter(|path| baseline_path.as_ref() != Some(path))
+                        .collect()
+                });
+            }
+            Err(err) => {
+                log::warn!(
+                    "could not convert baseline of {} to checkpoint during keep-local: {err:#}",
+                    skill.id
+                );
+            }
         }
     }
     source_state::forget_source_files_unlocked(&skill.id, &source_files);

@@ -470,7 +470,21 @@ fn keeping_a_gone_skill_as_local_keeps_it_in_place_and_forgets_its_source() {
     assert!(skill.last_check_error.is_none());
     assert_eq!(PathBuf::from(&skill.central_path), central);
     assert_eq!(files_of(&central), files);
-    assert!(baseline::load("a").unwrap().is_none());
+    let converted = baseline::load("a")
+        .unwrap()
+        .expect("keep-local converts the upstream baseline into a checkpoint");
+    assert_eq!(converted.origin, baseline::Origin::Checkpoint);
+    assert!(
+        converted
+            .tree_id
+            .as_deref()
+            .is_some_and(baseline::base_store_has_tree),
+        "converted checkpoint keeps its base tree in baselines.git"
+    );
+    let local_changes = baseline::local_changes(&repo.store, &skill).unwrap();
+    assert_eq!(local_changes.state, baseline::LocalState::Changed);
+    let diff = baseline::local_diff(&repo.store, &skill, None).unwrap();
+    assert_eq!(diff.base_source, Some(baseline::BaseSource::BaseStore));
     assert!(!pinning::holds("a"));
     assert!(!held.exists());
     assert_eq!(watched_upstreams::list("a").unwrap().len(), 1);
@@ -602,7 +616,11 @@ fn keeping_as_local_leaves_everything_in_place_until_it_is_saved() {
     let (_, baseline, pin, held) = source_bound_state(&repo.store, "a");
     let skill = stored(&repo.store, "a");
     assert_eq!((skill.source_type.as_str(), skill.update_status.as_str()), ("local", "local_only"));
-    assert_eq!((baseline, pin, held), (None, None, None));
+    assert_eq!(
+        baseline.as_ref().map(|b| b.origin),
+        Some(baseline::Origin::Checkpoint)
+    );
+    assert_eq!((pin, held), (None, None));
     let leftovers: Vec<_> = fs::read_dir(pending::dir_for("a").unwrap().parent().unwrap())
         .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
         .unwrap_or_default();
