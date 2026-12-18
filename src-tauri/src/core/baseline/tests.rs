@@ -220,7 +220,8 @@ fn install_hook_records_git_installs_and_forgets_on_a_non_git_reinstall() {
     );
     assert_eq!(baseline.origin, Origin::Install);
 
-    // Reinstalled from a local folder: the content is no longer upstream's.
+    // Reinstalled from a local folder: records a Checkpoint baseline instead of
+    // keeping the old upstream Install baseline (sm-w5y.2).
     let local_meta = cmd::InstallSourceMetadata {
         source_type: "local".to_string(),
         source_ref: Some(src.to_string_lossy().to_string()),
@@ -235,7 +236,30 @@ fn install_hook_records_git_installs_and_forgets_on_a_non_git_reinstall() {
         let _lock = RepoLock::acquire_foreground("test").unwrap();
         cmd::store_installed_skill_unlocked(&repo.store, &result, &local_meta, None).unwrap();
     }
+    assert_eq!(load(&id).unwrap(), None, "local reinstall removes upstream fork-baseline");
+    let cp = load_checkpoint(&id)
+        .unwrap()
+        .expect("local reinstall records a checkpoint baseline");
+    assert_eq!(cp.origin, Origin::Checkpoint);
+    assert!(cp.revision.starts_with("checkpoint:"));
+
+    // Reinstalled from a non-trackable source (website snapshot): baseline forgotten.
+    let web_meta = cmd::InstallSourceMetadata {
+        source_type: "well-known".to_string(),
+        source_ref: Some("https://site.invalid/.well-known/skills".to_string()),
+        source_ref_resolved: None,
+        source_subpath: None,
+        source_branch: None,
+        source_revision: None,
+        remote_revision: None,
+        update_status: "unknown".to_string(),
+    };
+    {
+        let _lock = RepoLock::acquire_foreground("test").unwrap();
+        cmd::store_installed_skill_unlocked(&repo.store, &result, &web_meta, None).unwrap();
+    }
     assert_eq!(load(&id).unwrap(), None);
+    assert_eq!(load_checkpoint(&id).unwrap(), None);
 }
 
 #[test]

@@ -435,6 +435,9 @@ pub struct ManagedSkillDto {
     pub updated_at: i64,
     pub status: String,
     pub targets: Vec<TargetDto>,
+    /// Unified deployments across all scopes (global agents, agent instances,
+    /// project directories, and linked workspaces) (F7).
+    pub deployments: Vec<SkillDeploymentDto>,
     pub preset_ids: Vec<String>,
     pub tags: Vec<String>,
     /// Set while the skill is pinned (sm-69q.5).
@@ -454,6 +457,61 @@ pub struct TargetDto {
     pub mode: String,
     pub status: String,
     pub synced_at: Option<i64>,
+}
+
+/// Additive unified deployment projection on [`ManagedSkillDto`] covering
+/// global agents, agent instances, project directories, and linked workspaces.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillDeploymentDto {
+    pub id: String,
+    pub target_id: String,
+    pub target_kind: String,
+    pub agent_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_key: Option<String>,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    pub relative_path: String,
+    pub target_path: String,
+    pub mode: String,
+    pub enabled: bool,
+    pub status: String,
+    pub synced_at: Option<i64>,
+}
+
+impl From<crate::core::target_registry::SkillDeploymentProjection> for SkillDeploymentDto {
+    fn from(proj: crate::core::target_registry::SkillDeploymentProjection) -> Self {
+        Self {
+            id: proj.id,
+            target_id: proj.target_id,
+            target_kind: proj.target_kind.as_str().to_string(),
+            agent_key: proj.agent_key,
+            instance_key: proj.instance_key,
+            display_name: proj.display_name,
+            project_id: proj.project_id,
+            project_name: proj.project_name,
+            relative_path: proj.relative_path,
+            target_path: proj.target_path,
+            mode: proj.mode,
+            enabled: proj.enabled,
+            status: proj.status,
+            synced_at: proj.synced_at,
+        }
+    }
+}
+
+fn group_deployment_projections(
+    projections: Vec<crate::core::target_registry::SkillDeploymentProjection>,
+) -> HashMap<String, Vec<SkillDeploymentDto>> {
+    let mut map: HashMap<String, Vec<SkillDeploymentDto>> = HashMap::new();
+    for proj in projections {
+        let skill_id = proj.skill_id.clone();
+        map.entry(skill_id).or_default().push(proj.into());
+    }
+    map
 }
 
 #[derive(Debug, Serialize)]
@@ -557,28 +615,41 @@ impl Drop for CancelRegistrationGuard {
 
 static GET_MANAGED_SKILLS_FIRST_CALL: AtomicBool = AtomicBool::new(true);
 
+pub fn get_managed_skills_internal(store: &SkillStore) -> Result<Vec<ManagedSkillDto>, AppError> {
+    let start = Instant::now();
+    crate::commands::projects::ensure_projects_reconciled_if_needed(store);
+    let skills = store.get_all_skills().map_err(AppError::db)?;
+    let all_targets = store.get_all_targets().map_err(AppError::db)?;
+    let deployments_map = group_deployment_projections(
+        store
+            .list_all_skill_deployment_projections()
+            .map_err(AppError::db)?,
+    );
+    let tags_map = store.get_tags_map().map_err(AppError::db)?;
+    let count = skills.len();
+    let dtos: Vec<ManagedSkillDto> = skills
+        .into_iter()
+        .map(|skill| {
+            let deployments = deployments_map
+                .get(&skill.id)
+                .cloned()
+                .unwrap_or_default();
+            managed_skill_to_dto(store, skill, &all_targets, deployments, &tags_map)
+        })
+        .collect();
+    let elapsed_ms = start.elapsed().as_millis();
+    if should_log_first_or_slow(&GET_MANAGED_SKILLS_FIRST_CALL, elapsed_ms, 100) {
+        log::info!("get_managed_skills: {count} skills in {elapsed_ms} ms");
+    }
+    Ok(dtos)
+}
+
 #[tauri::command]
 pub async fn get_managed_skills(
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<Vec<ManagedSkillDto>, AppError> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let start = Instant::now();
-        let skills = store.get_all_skills().map_err(AppError::db)?;
-        let all_targets = store.get_all_targets().map_err(AppError::db)?;
-        let tags_map = store.get_tags_map().map_err(AppError::db)?;
-        let count = skills.len();
-        let dtos: Vec<ManagedSkillDto> = skills
-            .into_iter()
-            .map(|skill| managed_skill_to_dto(&store, skill, &all_targets, &tags_map))
-            .collect();
-        let elapsed_ms = start.elapsed().as_millis();
-        if should_log_first_or_slow(&GET_MANAGED_SKILLS_FIRST_CALL, elapsed_ms, 100) {
-            log::info!("get_managed_skills: {count} skills in {elapsed_ms} ms");
-        }
-        Ok(dtos)
-    })
-    .await?
+    tauri::async_runtime::spawn_blocking(move || get_managed_skills_internal(&store)).await?
 }
 
 #[tauri::command]
@@ -588,15 +659,27 @@ pub async fn get_skills_for_preset(
 ) -> Result<Vec<ManagedSkillDto>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        crate::commands::projects::ensure_projects_reconciled_if_needed(&store);
         let skills = store
             .get_skills_for_scenario(&preset_id)
             .map_err(AppError::db)?;
         let all_targets = store.get_all_targets().map_err(AppError::db)?;
+        let deployments_map = group_deployment_projections(
+            store
+                .list_all_skill_deployment_projections()
+                .map_err(AppError::db)?,
+        );
         let tags_map = store.get_tags_map().map_err(AppError::db)?;
 
         Ok(skills
             .into_iter()
-            .map(|skill| managed_skill_to_dto(&store, skill, &all_targets, &tags_map))
+            .map(|skill| {
+                let deployments = deployments_map
+                    .get(&skill.id)
+                    .cloned()
+                    .unwrap_or_default();
+                managed_skill_to_dto(&store, skill, &all_targets, deployments, &tags_map)
+            })
             .collect())
     })
     .await?
@@ -2470,6 +2553,7 @@ fn managed_skill_to_dto(
     store: &SkillStore,
     skill: SkillRecord,
     all_targets: &[SkillTargetRecord],
+    deployments: Vec<SkillDeploymentDto>,
     tags_map: &std::collections::HashMap<String, Vec<String>>,
 ) -> ManagedSkillDto {
     let targets = all_targets
@@ -2520,6 +2604,7 @@ fn managed_skill_to_dto(
         updated_at: skill.updated_at,
         status: skill.status,
         targets,
+        deployments,
         preset_ids,
         tags,
         pin,
@@ -2531,13 +2616,26 @@ pub fn managed_skill_by_id(
     store: &SkillStore,
     skill_id: &str,
 ) -> Result<ManagedSkillDto, AppError> {
+    crate::commands::projects::ensure_projects_reconciled_if_needed(store);
     let skill = store
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
     let all_targets = store.get_all_targets().map_err(AppError::db)?;
+    let deployments: Vec<SkillDeploymentDto> = store
+        .list_skill_deployment_projections_for_skill(&skill.id)
+        .map_err(AppError::db)?
+        .into_iter()
+        .map(Into::into)
+        .collect();
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
-    Ok(managed_skill_to_dto(store, skill, &all_targets, &tags_map))
+    Ok(managed_skill_to_dto(
+        store,
+        skill,
+        &all_targets,
+        deployments,
+        &tags_map,
+    ))
 }
 
 /// Update an installed git-sourced skill.
@@ -3683,7 +3781,8 @@ pub fn keep_skill_as_local_internal(
             skill.name
         )));
     }
-    if !library_dir(&skill.central_path)?.is_dir() {
+    let library = library_dir(&skill.central_path)?;
+    if !library.is_dir() {
         return Err(AppError::not_found(format!(
             "The library copy of {} is missing ({}); there is nothing to keep",
             skill.name, skill.central_path
@@ -3711,6 +3810,20 @@ pub fn keep_skill_as_local_internal(
         // A run that stopped before writing the metadata is finished here.
         sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
             .map_err(AppError::db)?;
+        // If a prior keep-local stopped or failed before converting its
+        // upstream baseline into a durable checkpoint (keeping_local marker
+        // still present), finish conversion before deleting source files
+        // (CODEX-7). Always call `convert_to_checkpoint_unlocked` rather than
+        // checking file existence so a blocking/corrupt checkpoint path fails closed.
+        let marker_present = crate::core::skill_update_merge::pending::keeping_local_marker_for(&skill.id)
+            .is_ok_and(|path| std::fs::symlink_metadata(&path).is_ok());
+        let has_upstream_file =
+            crate::core::fork_files::path_for(crate::core::fork_files::ForkConcern::Baseline, &skill.id)
+                .is_ok_and(|path| std::fs::symlink_metadata(&path).is_ok());
+        if marker_present || has_upstream_file {
+            crate::core::baseline::convert_to_checkpoint_unlocked(&skill.id, &library)
+                .map_err(AppError::io)?;
+        }
     } else {
         // Noted before the row changes, so a hard stop between the row and
         // the synced metadata leaves the next start a note to finish from;
@@ -3720,6 +3833,12 @@ pub fn keep_skill_as_local_internal(
             source_state::clear_keeping_local(&skill.id);
             return Err(err);
         }
+        // Convert the upstream baseline into a durable `fork-checkpoint.<id>.json`
+        // BEFORE deleting `fork-baseline.<id>.json` or clearing the keeping-local
+        // transition marker (CODEX-7/CODEX-8). On error, preserve the upstream
+        // baseline, base ref, and marker so retry or startup recovery can finish it.
+        crate::core::baseline::convert_to_checkpoint_unlocked(&skill.id, &library)
+            .map_err(AppError::io)?;
     }
     source_state::forget_source_files_unlocked(&skill.id, &source_files);
     source_state::clear_keeping_local(&skill.id);
@@ -7683,5 +7802,76 @@ mod tests {
         let after = stored_skill(&repo.store, "a");
         let next = git_source_from_skill(&after).unwrap();
         assert_eq!(next.clone_url, "https://incoming.invalid/owner.git");
+    }
+
+    #[test]
+    fn r1_codex23_get_managed_skills_reconciles_upgraded_v9_project_immediately() {
+        let scratch = central_repo::Scratch::new();
+        let db_path = scratch.path().join("skills.db");
+        let center_demo = central_repo::skills_dir().join("demo");
+        let repo = scratch.path().join("repo");
+        fs::create_dir_all(&center_demo).unwrap();
+        fs::write(
+            center_demo.join("SKILL.md"),
+            "---\nname: demo\ndescription: v9 demo\n---\n# Demo\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join(".claude/skills/demo")).unwrap();
+        fs::write(
+            repo.join(".claude/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: v9 demo\n---\n# Demo\n",
+        )
+        .unwrap();
+        let center_hash = crate::core::content_hash::hash_directory(&center_demo).unwrap();
+
+        // Seed a realistic v9 DB (pre-Wave-7) with an ordinary registered project.
+        let seed = SkillStore::new(&db_path).unwrap();
+        drop(seed);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 DROP TABLE target_entries;
+                 DROP TABLE deployments;
+                 DROP TABLE deployment_targets;
+                 PRAGMA user_version = 9;
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO skills (id, name, source_type, central_path, content_hash, enabled, created_at, updated_at, status)
+                 VALUES ('s-demo', 'demo', 'local', ?1, ?2, 1, 10, 10, 'ok')",
+                rusqlite::params![center_demo.to_string_lossy().to_string(), center_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, name, path, workspace_type, sort_order, created_at, updated_at)
+                 VALUES ('p-v9', 'repo', ?1, 'project', 0, 10, 10)",
+                rusqlite::params![repo.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+
+        // Opening the DB runs v9 -> v10 purely in SQLite (zero disk I/O -> 0 project targets yet).
+        let store = SkillStore::new(&db_path).unwrap();
+        assert!(
+            store
+                .list_deployment_targets_for_project("p-v9")
+                .unwrap()
+                .is_empty(),
+            "v9 -> v10 migration must stay disk-free"
+        );
+
+        // First managed-skills read reconciles the upgraded project without opening Projects view.
+        let managed = get_managed_skills_internal(&store).unwrap();
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].deployments.len(), 1);
+        assert_eq!(managed[0].deployments[0].target_kind, "project_dir");
+        assert_eq!(managed[0].deployments[0].agent_key, "claude_code");
+        assert_eq!(managed[0].deployments[0].project_id.as_deref(), Some("p-v9"));
+
+        let single = managed_skill_by_id(&store, "s-demo").unwrap();
+        assert_eq!(single.deployments.len(), 1);
+        assert_eq!(single.deployments[0].project_id.as_deref(), Some("p-v9"));
     }
 }

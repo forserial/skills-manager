@@ -231,19 +231,22 @@ impl Device {
 
 #[test]
 fn flat_fork_files_survive_reindex_rewrite_backup_clone_and_three_way_merge() {
-    use ForkConcern::{Baseline, Notes, Override, Pin, Watch};
+    use ForkConcern::{Baseline, Checkpoint, Notes, Override, Pin, Watch};
 
     let env = setup();
     let a = env.device_a();
     a.write_skill("skill-1", "alpha", "base content");
     a.reindex();
     a.put(Baseline, "skill-1", "seed");
+    a.put(Checkpoint, "skill-1", "cp-seed");
 
     // ── local lifecycle: startup reindex and a full metadata rewrite ──
     a.reindex();
     assert_eq!(a.get(Baseline, "skill-1"), Some(state("seed")));
+    assert_eq!(a.get(Checkpoint, "skill-1"), Some(state("cp-seed")));
     a.write_all();
     assert_eq!(a.get(Baseline, "skill-1"), Some(state("seed")));
+    assert_eq!(a.get(Checkpoint, "skill-1"), Some(state("cp-seed")));
     a.activate();
     let flat = path_for(Baseline, "skill-1").unwrap();
     assert_eq!(flat.parent().unwrap(), a.skills.join(".skills-manager"));
@@ -257,12 +260,20 @@ fn flat_fork_files_survive_reindex_rewrite_backup_clone_and_three_way_merge() {
         "{}",
         a.tracked()
     );
+    assert!(
+        a.tracked()
+            .contains(".skills-manager/fork-checkpoint.skill-1.json"),
+        "{}",
+        a.tracked()
+    );
     git(&a.skills, &["push", "-u", "origin", "main"]);
 
     let b = env.device_b_by_clone();
     assert_eq!(b.get(Baseline, "skill-1"), Some(state("seed")));
+    assert_eq!(b.get(Checkpoint, "skill-1"), Some(state("cp-seed")));
     b.write_all();
     assert_eq!(b.get(Baseline, "skill-1"), Some(state("seed")));
+    assert_eq!(b.get(Checkpoint, "skill-1"), Some(state("cp-seed")));
 
     // ── divergent commits ──
     // A (older): changes the baseline, adds a pin and an override.

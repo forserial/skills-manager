@@ -214,15 +214,20 @@ pub(crate) fn drop_held_merge_unlocked(
 }
 
 /// What only means something against a skill's source, as kept on disk:
-/// its held merge (also one set aside for dropping), baseline, pin, and the
-/// revision an automatic round was held at (sm-2eo.3). The ones present for
-/// `skill_id`. One that cannot be looked at is an error, so a change can
-/// stop before it saves anything.
+/// its held merge (also one set aside for dropping), upstream baseline, pin,
+/// and the revision an automatic round was held at (sm-2eo.3). Local
+/// checkpoints live in `ForkConcern::Checkpoint` (`fork-checkpoint.<id>.json`)
+/// and are never treated as git-source leftovers (CODEX-8).
+///
+/// An unreadable or unparseable `fork-baseline.<id>.json` is an error so
+/// neither keep-local nor startup recovery deletes it on a guess (CODEX-7).
 pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
+    let baseline_path =
+        fork_files::path_for(ForkConcern::Baseline, skill_id).map_err(AppError::io)?;
     let paths = [
         pending::dir_for(skill_id),
         pending::dropping_dir_for(skill_id),
-        fork_files::path_for(ForkConcern::Baseline, skill_id),
+        Ok(baseline_path.clone()),
         fork_files::path_for(ForkConcern::Pin, skill_id),
         fork_files::path_for(ForkConcern::AutoHold, skill_id),
     ];
@@ -230,7 +235,24 @@ pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
     for path in paths {
         let path = path.map_err(AppError::io)?;
         match fs::symlink_metadata(&path) {
-            Ok(_) => present.push(path),
+            Ok(_) => {
+                if path == baseline_path {
+                    // Only positively identified upstream baselines are git-source
+                    // leftovers; unreadable files fail closed (CODEX-7).
+                    match baseline::load_upstream_record(skill_id) {
+                        Ok(Some(found)) if found.baseline.origin != baseline::Origin::Checkpoint => {}
+                        Ok(Some(_)) => continue,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            return Err(AppError::io(format!(
+                                "cannot classify baseline {}: {err:#}",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+                present.push(path);
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(AppError::io(format!("cannot read {}: {err}", path.display()))),
         }
@@ -239,9 +261,13 @@ pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
 }
 
 /// Remove `files`, as [`source_files`] found them, and the baseline's cached
-/// content, once the skill is saved with no source. Best effort: a skill
-/// with no source ignores what is left, and the next start removes it.
+/// content when `ForkConcern::Baseline` is among `files` and no local
+/// checkpoint owns that ref (CODEX-7/CODEX-8).
 pub(crate) fn forget_source_files_unlocked(skill_id: &str, files: &[PathBuf]) {
+    let baseline_path = fork_files::path_for(ForkConcern::Baseline, skill_id).ok();
+    let forgets_baseline = baseline_path
+        .as_ref()
+        .is_some_and(|bp| files.iter().any(|path| path == bp));
     for path in files {
         let removed = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
         match removed {
@@ -250,7 +276,9 @@ pub(crate) fn forget_source_files_unlocked(skill_id: &str, files: &[PathBuf]) {
             Err(err) => log::warn!("could not remove {}: {err}", path.display()),
         }
     }
-    baseline::forget_base_content(skill_id);
+    if forgets_baseline && !baseline::has_checkpoint_file(skill_id) {
+        baseline::forget_base_content(skill_id);
+    }
 }
 
 /// Note that `skill_id` is being kept as local, before the database saves it
@@ -343,6 +371,25 @@ fn finish_keeping_local_unlocked(store: &SkillStore, skill_id: &str) {
             log::warn!("startup: left keeping {} as local for the next start: {err:#}", skill.name);
             return;
         }
+        // Preserve the upstream baseline by converting it to a durable
+        // `fork-checkpoint.<id>.json` before deleting the superseded upstream
+        // baseline file (CODEX-7/CODEX-8). Always invoke conversion when an
+        // upstream baseline file is still present so a blocking/unreadable
+        // checkpoint path fails closed instead of deleting `fork-baseline`.
+        let has_upstream_file = fork_files::path_for(ForkConcern::Baseline, skill_id)
+            .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+        if has_upstream_file {
+            if let Err(err) = baseline::convert_to_checkpoint_unlocked(
+                skill_id,
+                std::path::Path::new(&skill.central_path),
+            ) {
+                log::warn!(
+                    "startup: left keeping {} as local for the next start (checkpoint conversion failed): {err:#}",
+                    skill.name
+                );
+                return;
+            }
+        }
         match source_files(skill_id) {
             Ok(files) => forget_source_files_unlocked(skill_id, &files),
             Err(err) => {
@@ -352,6 +399,22 @@ fn finish_keeping_local_unlocked(store: &SkillStore, skill_id: &str) {
         }
     }
     clear_keeping_local(skill_id);
+}
+
+/// Whether `skill_id` has an unfinished source transition (an interrupted
+/// `keep-local`, a dropped merge awaiting recovery, or a leftover upstream
+/// `fork-baseline.<id>.json` waiting for conversion/cleanup). Automatic
+/// checkpoint seeding skips these skills until recovery completes (M3).
+pub fn has_pending_source_transition(skill_id: &str) -> bool {
+    let keeping_local = pending::keeping_local_marker_for(skill_id)
+        .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+    let dropping = pending::dropping_dir_for(skill_id)
+        .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+    let pending_merge = pending::dir_for(skill_id)
+        .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+    let has_upstream_baseline = fork_files::path_for(ForkConcern::Baseline, skill_id)
+        .is_ok_and(|path| fs::symlink_metadata(&path).is_ok());
+    keeping_local || dropping || pending_merge || has_upstream_baseline
 }
 
 /// Whether `skill` has no source in either record: the database, and the

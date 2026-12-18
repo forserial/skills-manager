@@ -1047,10 +1047,13 @@ pub fn run() {
             commands::watched_upstreams::get_watched_upstream_markers,
             commands::orphaned_folders::get_orphaned_folders, // sm-69q.16
             commands::orphaned_folders::adopt_orphaned_folder,
-            // Local changes against the baseline (fork, sm-69q.3)
+            // Local changes against the baseline (fork, sm-69q.3, sm-w5y.2)
             commands::baseline::get_skill_local_changes,
             commands::baseline::get_local_change_markers,
             commands::baseline::get_skill_local_diff,
+            commands::baseline::accept_skill_checkpoint,
+            commands::baseline::seed_local_skill_checkpoints,
+            commands::baseline::revert_skill_to_baseline,
             // Change notes and patch export (fork, sm-69q.8)
             commands::change_notes::get_skill_change_notes,
             commands::change_notes::set_skill_change_note,
@@ -1137,6 +1140,7 @@ pub fn run() {
             commands::projects::scan_projects,
             commands::projects::get_project_agent_targets,
             commands::projects::get_project_skills,
+            commands::projects::get_project_detail,
             commands::projects::get_project_skill_document,
             commands::projects::import_project_skill_to_center,
             commands::projects::export_skill_to_project,

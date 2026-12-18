@@ -510,6 +510,24 @@ pub fn backfill_stranded_agent_targets(store: &SkillStore) -> usize {
                 continue;
             }
 
+            // Respect explicit user dispositions (`external_owned` / `ignored`):
+            // never auto-adopt a skill the owner deliberately forgot from management.
+            if store
+                .has_protected_disposition_for_global_path(
+                    &adapter.key,
+                    &skill.relative_path,
+                    &skill.path,
+                )
+                .unwrap_or(false)
+            {
+                log::info!(
+                    "backfill: skipping protected/external_owned skill '{}' on agent '{}'",
+                    matched.name,
+                    adapter.key
+                );
+                continue;
+            }
+
             // Only safe when the local copy still equals center: the sync below
             // rewrites the agent artifact from central, so a diverged local would
             // lose its newer edits. Reuse the workspace's own classifier (which
@@ -1876,5 +1894,76 @@ mod tests {
                 row.tool
             );
         }
+    }
+
+    #[test]
+    fn r1_codex11_backfill_skips_forgotten_external_owned_global_skill() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("store.db")).unwrap();
+
+        let agent_skills_dir = scratch.path().join("claude-skills");
+        let local_skill_dir = agent_skills_dir.join("external-tool");
+        std::fs::create_dir_all(&local_skill_dir).unwrap();
+        std::fs::write(
+            local_skill_dir.join("SKILL.md"),
+            "---\nname: external-tool\ndescription: Kept external\n---\n# body\n",
+        )
+        .unwrap();
+
+        let installed = installer::install_from_local(&local_skill_dir, Some("external-tool")).unwrap();
+        let center_hash = content_hash::hash_directory(&installed.central_path).unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "s-ext".to_string(),
+                name: "external-tool".to_string(),
+                description: installed.description.clone(),
+                source_type: "local".to_string(),
+                source_ref: Some(local_skill_dir.to_string_lossy().to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: installed.central_path.to_string_lossy().to_string(),
+                content_hash: Some(center_hash.clone()),
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({ "claude_code": agent_skills_dir }).to_string(),
+            )
+            .unwrap();
+
+        // Initially tracked as a global deployment, then forgotten DB-only with external_owned.
+        store
+            .insert_target(&crate::core::skill_store::SkillTargetRecord {
+                id: "t-ext".to_string(),
+                skill_id: "s-ext".to_string(),
+                tool: "claude_code".to_string(),
+                target_path: local_skill_dir.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: Some(center_hash),
+            })
+            .unwrap();
+        let deps = store.list_deployments_for_skill("s-ext").unwrap();
+        assert_eq!(deps.len(), 1);
+        store.forget_deployment_db_only(&deps[0].id, true).unwrap();
+
+        // Startup auto-adoption must respect `external_owned` and NOT re-adopt it.
+        let repaired = backfill_stranded_agent_targets(&store);
+        assert_eq!(repaired, 0);
+        assert!(store.get_targets_for_skill("s-ext").unwrap().is_empty());
+        assert!(store.list_deployments_for_skill("s-ext").unwrap().is_empty());
     }
 }

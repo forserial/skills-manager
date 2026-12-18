@@ -201,6 +201,7 @@ fn initialize_store_inner(
     // sm-wm7: likewise. A "Use remote" left part way leaves the library part
     // changed, and the reindex waits for a start that settles it (Codex #17).
     let use_remote_settled = super::local_only_files::recover_use_remote_at_startup();
+    let mut reindex_settled = use_remote_settled;
     if sync_metadata::metadata_exists() {
         // Until a reindex reads the metadata, no write replaces or deletes a
         // record (sm-2eo.7).
@@ -212,6 +213,7 @@ fn initialize_store_inner(
             reindex_or_rebuild_metadata(&store)?;
             timings.reindex_from_metadata_ms = Some(step.elapsed().as_millis());
         } else {
+            reindex_settled = false;
             // As the reindex would: a snapshot part synced opens nothing, and
             // nothing a skill taken in waits for is settled on it (R9).
             sync_metadata::ensure_complete_skill_snapshot()
@@ -234,6 +236,9 @@ fn initialize_store_inner(
 
     let step = Instant::now();
     if apply_startup_default {
+        if reindex_settled {
+            seed_initial_local_checkpoints_at_startup(&store);
+        }
         // Before the startup sync, which would rewrite the active preset's
         // off-mode deployments too, but without counting them for the notice.
         let conversion = convert_deployments_at_startup(&store);
@@ -252,6 +257,53 @@ fn initialize_store_inner(
 
     timings.total_ms = total_start.elapsed().as_millis();
     Ok((store, timings))
+}
+
+/// Guarded, idempotent first-open checkpoint seeding (CODEX-17).
+/// Runs only on normal app open after authoritative recovery and reindex.
+/// Any skill that already has a `fork-checkpoint.<id>.json` file (even if
+/// edited or unreadable) is skipped without touching disk or acquiring a lock,
+/// so subsequent opens never auto-accept edits. Per-skill failures are logged
+/// without failing startup.
+pub(crate) fn seed_initial_local_checkpoints_at_startup(store: &SkillStore) {
+    let skills = match store.get_all_skills_strict() {
+        Ok(skills) => skills,
+        Err(err) => {
+            central_repo::record_startup_error(format!(
+                "checkpoints: could not inspect skills for initial checkpoint seeding ({err:#})"
+            ));
+            return;
+        }
+    };
+    let needs_seed = skills.iter().any(|skill| {
+        super::baseline::is_checkpoint_source(&skill.source_type)
+            && !super::baseline::has_checkpoint_file(&skill.id)
+            && !super::source_state::has_pending_source_transition(&skill.id)
+    });
+    if !needs_seed {
+        return;
+    }
+    match super::baseline::seed_missing_local_checkpoints(store, false) {
+        Ok(report) => {
+            for failed in report
+                .skills
+                .iter()
+                .filter(|entry| entry.status == super::baseline::SeedCheckpointStatus::Failed)
+            {
+                central_repo::record_startup_error(format!(
+                    "checkpoints: could not seed initial checkpoint for {} ({}): {}",
+                    failed.name,
+                    failed.skill_id,
+                    failed.message.as_deref().unwrap_or("unknown error")
+                ));
+            }
+        }
+        Err(err) => {
+            central_repo::record_startup_error(format!(
+                "checkpoints: initial local checkpoint seeding failed ({err:#})"
+            ));
+        }
+    }
 }
 
 /// The notice of this launch's conversion, kept until the app's window asks.
@@ -2649,5 +2701,125 @@ mod tests {
             "the marker is cleared"
         );
         drop(isolated);
+    }
+
+    #[test]
+    fn codex17_first_open_seeds_missing_local_checkpoints_idempotently_without_accepting_edits() {
+        use std::fs;
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let home = tmp.path().join("home");
+        let config = tmp.path().join("config.json");
+        central_repo::set_test_base_dir_override(Some(base.clone()));
+        central_repo::set_test_home_dir_override(Some(home.clone()));
+        central_repo::set_test_config_path_override(Some(config.clone()));
+        struct Cleanup;
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                central_repo::set_test_base_dir_override(None);
+                central_repo::set_test_home_dir_override(None);
+                central_repo::set_test_config_path_override(None);
+            }
+        }
+        let _cleanup = Cleanup;
+
+        let skills_dir = central_repo::skills_dir();
+        fs::create_dir_all(&skills_dir).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let add = |id: &str, source_type: &str, body: Option<&str>| -> PathBuf {
+            let dir = skills_dir.join(id);
+            if let Some(text) = body {
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("SKILL.md"), text).unwrap();
+            }
+            store
+                .insert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: None,
+                    source_type: source_type.to_string(),
+                    source_ref: (source_type == "git")
+                        .then(|| "https://example.invalid/repo.git".to_string()),
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: (source_type == "git").then(|| "1".repeat(40)),
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: body.and_then(|_| content_hash::hash_directory(&dir).ok()),
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".to_string(),
+                    update_status: if source_type == "git" {
+                        "up_to_date"
+                    } else {
+                        "local_only"
+                    }
+                    .to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+            dir
+        };
+
+        let local_dir = add("legacy-local", "local", Some("---\nname: legacy-local\n---\nv1\n"));
+        let _import_dir = add("legacy-import", "import", Some("---\nname: legacy-import\n---\nv1\n"));
+        let pre_cp_dir = add("pre-cp", "local", Some("---\nname: pre-cp\n---\nv1\n"));
+        let _missing_dir = add("missing-local", "local", None);
+        let _git_dir = add("upstream-git", "git", Some("---\nname: upstream-git\n---\nv1\n"));
+
+        // Pre-checkpoint `pre-cp` and then edit it; startup open must NOT accept this edit.
+        crate::core::baseline::accept_checkpoint(&store, "pre-cp", Some("keep"), false).unwrap();
+        fs::write(pre_cp_dir.join("SKILL.md"), "---\nname: pre-cp\n---\nedited\n").unwrap();
+        drop(store);
+
+        // Read-only CLI startup must NOT auto-seed legacy skills.
+        let cli_store = initialize_cli_store().unwrap();
+        assert_eq!(crate::core::baseline::load_checkpoint("legacy-local").unwrap(), None);
+        assert_eq!(crate::core::baseline::load_checkpoint("legacy-import").unwrap(), None);
+        drop(cli_store);
+
+        // First normal app open seeds missing local/import skills, logs failure for
+        // `missing-local` without crashing, leaves `pre-cp` edit intact, and skips `git`.
+        central_repo::take_startup_errors();
+        let (opened, _) = initialize_store().unwrap();
+        let startup_errors = central_repo::take_startup_errors();
+        assert!(
+            startup_errors
+                .iter()
+                .any(|msg| msg.contains("missing-local")),
+            "expected startup error for missing-local: {startup_errors:?}"
+        );
+        assert!(crate::core::baseline::load_checkpoint("legacy-local").unwrap().is_some());
+        assert!(crate::core::baseline::load_checkpoint("legacy-import").unwrap().is_some());
+        assert_eq!(crate::core::baseline::load_checkpoint("upstream-git").unwrap(), None);
+
+        let pre_cp_skill = opened.get_skill_by_id("pre-cp").unwrap().unwrap();
+        assert_eq!(
+            crate::core::baseline::local_changes(&opened, &pre_cp_skill)
+                .unwrap()
+                .state,
+            crate::core::baseline::LocalState::Changed
+        );
+        drop(opened);
+
+        // Edit the newly seeded local skill and reopen: subsequent open MUST NOT auto-accept!
+        fs::write(
+            local_dir.join("SKILL.md"),
+            "---\nname: legacy-local\n---\nv2-user-edit\n",
+        )
+        .unwrap();
+        let (reopened, _) = initialize_store().unwrap();
+        let local_skill = reopened.get_skill_by_id("legacy-local").unwrap().unwrap();
+        assert_eq!(
+            crate::core::baseline::local_changes(&reopened, &local_skill)
+                .unwrap()
+                .state,
+            crate::core::baseline::LocalState::Changed
+        );
     }
 }

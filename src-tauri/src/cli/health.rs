@@ -121,6 +121,7 @@ pub fn render_plain(report: &HealthReport) -> String {
     render_backup(&mut out, report);
     render_remotes(&mut out, &report.remotes);
     render_rounds(&mut out, report);
+    render_local_edits(&mut out, report);
     out.trim_end().to_string()
 }
 
@@ -367,5 +368,174 @@ fn render_rounds(out: &mut String, report: &HealthReport) {
             "  Repositories automatic reads wait for: {}",
             rounds.repositories_backing_off
         );
+    }
+}
+
+/// Informational review queue for uncheckpointed `local`/`import` edits and
+/// unannotated `git`/`skills.sh` edits (sm-w5y.2). Omitted when empty so
+/// healthy reports stay concise; never affects `needs_owner` or exit codes.
+fn render_local_edits(out: &mut String, report: &HealthReport) {
+    let edits = &report.local_edits;
+    if edits.uncheckpointed_local_skills.is_empty()
+        && edits.unannotated_git_skills.is_empty()
+        && edits.unseeded_local_count == 0
+    {
+        return;
+    }
+    out.push_str("\nLocal edits (review only; does not require owner action):\n");
+    if !edits.uncheckpointed_local_skills.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Uncheckpointed local/import skills ({}):",
+            edits.uncheckpointed_local_skills.len()
+        );
+        for item in &edits.uncheckpointed_local_skills {
+            let files = preview_paths(&item.changed_files);
+            let _ = writeln!(
+                out,
+                "    - {} ({}): {} changed file(s) ({files})",
+                item.name, item.id, item.changed_file_count
+            );
+        }
+    }
+    if !edits.unannotated_git_skills.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Unannotated git/skills.sh edits ({}):",
+            edits.unannotated_git_skills.len()
+        );
+        for item in &edits.unannotated_git_skills {
+            let files = preview_paths(&item.changed_files);
+            let _ = writeln!(
+                out,
+                "    - {} ({}): {}/{} changed file(s) without notes ({files})",
+                item.name, item.id, item.unannotated_file_count, item.changed_file_count
+            );
+        }
+    }
+    if edits.unseeded_local_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Unseeded local/import skills: {} (run `skills checkpoint --seed-missing` to track edits)",
+            edits.unseeded_local_count
+        );
+    }
+}
+
+fn preview_paths(paths: &[String]) -> String {
+    const MAX_SHOWN: usize = 5;
+    let shown: Vec<&str> = paths.iter().take(MAX_SHOWN).map(String::as_str).collect();
+    match paths.len().saturating_sub(MAX_SHOWN) {
+        0 => shown.join(", "),
+        extra => format!("{}, +{extra} more", shown.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod local_edits_render_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn empty_report() -> HealthReport {
+        HealthReport {
+            generated_at: "2026-12-18T12:00:00Z".to_string(),
+            checked: false,
+            needs_owner: false,
+            updates: health_report::UpdatesHealth {
+                total: 0,
+                needs_owner: 0,
+                counts: BTreeMap::new(),
+                groups: Vec::new(),
+                pinned_in_source_state: Vec::new(),
+                unrecorded_checks: Vec::new(),
+            },
+            backup: health_report::BackupHealth {
+                configured: false,
+                needs_owner: false,
+                status: "no_remote".to_string(),
+                remote_url: None,
+                branch: None,
+                last_successful_push: None,
+                last_failed_push: None,
+                consecutive_push_failures: 0,
+                commits_waiting: None,
+                last_error: None,
+                credential_source: None,
+                last_contact_at: None,
+                last_contact_succeeded: None,
+                prefer_stored_token: true,
+                fetch_error: None,
+                actions: Vec::new(),
+            },
+            remotes: Vec::new(),
+            automatic_rounds: health_report::AutomaticRounds {
+                enabled: false,
+                interval_secs: None,
+                applies_updates: false,
+                last_run_at: None,
+                last_round: None,
+                next_due_at: None,
+                repositories_backing_off: 0,
+            },
+            legacy_adoption: None,
+            local_edits: health_report::LocalEditsHealthSummary::default(),
+        }
+    }
+
+    #[test]
+    fn render_plain_omits_local_edits_when_empty_and_renders_review_queue_without_failing() {
+        let clean = empty_report();
+        let clean_text = render_plain(&clean);
+        assert!(
+            !clean_text.contains("Local edits"),
+            "empty review queue should be omitted: {clean_text}"
+        );
+
+        let mut with_edits = empty_report();
+        with_edits.local_edits = health_report::LocalEditsHealthSummary {
+            uncheckpointed_local_skills: vec![health_report::LocalEditHealthItem {
+                id: "local-1".to_string(),
+                name: "hermes-skill".to_string(),
+                source_type: "local".to_string(),
+                changed_file_count: 1,
+                unannotated_file_count: 1,
+                changed_files: vec!["SKILL.md".to_string()],
+                baseline_revision: Some("checkpoint:abcdef012345".to_string()),
+                checkpoint_note: None,
+            }],
+            unannotated_git_skills: vec![health_report::LocalEditHealthItem {
+                id: "git-1".to_string(),
+                name: "forked-skill".to_string(),
+                source_type: "git".to_string(),
+                changed_file_count: 2,
+                unannotated_file_count: 1,
+                changed_files: vec!["SKILL.md".to_string(), "refs/notes.md".to_string()],
+                baseline_revision: Some("1".repeat(40)),
+                checkpoint_note: None,
+            }],
+            unseeded_local_count: 3,
+        };
+
+        let rendered = Rendered {
+            output: render_plain(&with_edits),
+            report: with_edits,
+        };
+        assert!(
+            rendered.finish().is_ok(),
+            "informational local_edits must never trigger EXIT_NEEDS_OWNER"
+        );
+        assert!(rendered.output.contains("Health: nothing needs the owner"));
+        assert!(rendered
+            .output
+            .contains("Local edits (review only; does not require owner action):"));
+        assert!(rendered.output.contains("Uncheckpointed local/import skills (1):"));
+        assert!(rendered.output.contains("hermes-skill (local-1): 1 changed file(s) (SKILL.md)"));
+        assert!(rendered.output.contains("Unannotated git/skills.sh edits (1):"));
+        assert!(rendered
+            .output
+            .contains("forked-skill (git-1): 1/2 changed file(s) without notes (SKILL.md, refs/notes.md)"));
+        assert!(rendered
+            .output
+            .contains("Unseeded local/import skills: 3 (run `skills checkpoint --seed-missing` to track edits)"));
     }
 }

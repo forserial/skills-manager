@@ -677,22 +677,125 @@ impl SkillStore {
     // ── Targets ──
 
     pub fn insert_target(&self, target: &SkillTargetRecord) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                target.id,
-                target.skill_id,
-                target.tool,
-                target.target_path,
-                target.mode,
-                target.status,
-                target.synced_at,
-                target.last_error,
-                target.source_hash,
-            ],
-        )?;
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+
+        let read_previous = |conn: &Connection| -> rusqlite::Result<Option<SkillTargetRecord>> {
+            conn.query_row(
+                "SELECT id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+                 FROM skill_targets
+                 WHERE skill_id = ?1 AND tool = ?2",
+                params![target.skill_id, target.tool],
+                |row| {
+                    Ok(SkillTargetRecord {
+                        id: row.get(0)?,
+                        skill_id: row.get(1)?,
+                        tool: row.get(2)?,
+                        target_path: row.get(3)?,
+                        mode: row.get(4)?,
+                        status: row.get(5)?,
+                        synced_at: row.get(6)?,
+                        last_error: row.get(7)?,
+                        source_hash: row.get(8)?,
+                    })
+                },
+            )
+            .optional()
+        };
+
+        let write_legacy = |conn: &Connection| -> rusqlite::Result<()> {
+            conn.execute(
+                "INSERT OR REPLACE INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    target.id,
+                    target.skill_id,
+                    target.tool,
+                    target.target_path,
+                    target.mode,
+                    target.status,
+                    target.synced_at,
+                    target.last_error,
+                    target.source_hash,
+                ],
+            )?;
+            Ok(())
+        };
+
+        let sync_unified = |conn: &Connection, previous_path: Option<&str>| -> rusqlite::Result<()> {
+            let specs = super::target_registry::load_global_tool_specs(conn).map_err(|err| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    err.to_string(),
+                )))
+            })?;
+            let now = chrono::Utc::now().timestamp_millis();
+            super::target_registry::sync_global_target_deployment(
+                conn,
+                target,
+                previous_path,
+                &specs,
+                now,
+            )
+            .map_err(|err| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    err.to_string(),
+                )))
+            })?;
+            Ok(())
+        };
+
+        // Inside an existing outer transaction, run both writes inside a savepoint so
+        // an outer rollback undoes both `skill_targets` and unified `deployments`.
+        if !conn.is_autocommit() {
+            let savepoint = conn.savepoint_with_name("sm_target")?;
+            let previous = read_previous(&savepoint)?;
+            write_legacy(&savepoint)?;
+            sync_unified(
+                &savepoint,
+                previous.as_ref().map(|row| row.target_path.as_str()),
+            )?;
+            savepoint.commit()?;
+            return Ok(());
+        }
+
+        // In autocommit mode, wrap both writes in a single `BEGIN IMMEDIATE`
+        // transaction so normal inserts publish one atomic durable WAL commit
+        // (M11). Because `write_legacy` is the very first write in the
+        // transaction, if a `BEFORE INSERT ... RAISE(FAIL)` trigger aborts it,
+        // committing preserves the trigger's own side-effects (matching SQLite
+        // autocommit) without persisting anything to `skill_targets` or
+        // `deployments`. Any failure in `sync_unified` rolls back both tables.
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let previous = match read_previous(&conn) {
+            Ok(prev) => prev,
+            Err(err) => {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                }
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = write_legacy(&conn) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("COMMIT;");
+            }
+            return Err(err.into());
+        }
+
+        if let Err(err) = sync_unified(
+            &conn,
+            previous.as_ref().map(|row| row.target_path.as_str()),
+        ) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+            return Err(err.into());
+        }
+
+        conn.execute_batch("COMMIT;")?;
         Ok(())
     }
 
@@ -739,12 +842,20 @@ impl SkillStore {
     }
 
     pub fn delete_target(&self, skill_id: &str, tool: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
-            params![skill_id, tool],
-        )?;
-        Ok(())
+        self.in_write_transaction(|conn| {
+            conn.execute(
+                "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                params![skill_id, tool],
+            )?;
+
+            super::target_registry::delete_global_target_deployment(conn, skill_id, tool)
+                .map_err(|err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })?;
+            Ok(())
+        })
     }
 
     // ── Discovered Skills ──
@@ -1021,49 +1132,50 @@ impl SkillStore {
         if old_key == new_key {
             return Ok(());
         }
-        let conn = self.conn.lock().unwrap();
+        self.in_write_transaction(|conn| {
+            // scenario_skill_tools has a composite PK (scenario_id, skill_id, tool). If both old/new
+            // rows exist for the same skill in the same scenario, keep the new-key row.
+            conn.execute(
+                "DELETE FROM scenario_skill_tools AS old_rows
+                 WHERE old_rows.tool = ?1
+                   AND EXISTS (
+                     SELECT 1
+                     FROM scenario_skill_tools AS new_rows
+                     WHERE new_rows.tool = ?2
+                       AND new_rows.scenario_id = old_rows.scenario_id
+                       AND new_rows.skill_id = old_rows.skill_id
+                   )",
+                params![old_key, new_key],
+            )?;
+            conn.execute(
+                "UPDATE scenario_skill_tools SET tool = ?2 WHERE tool = ?1",
+                params![old_key, new_key],
+            )?;
 
-        // scenario_skill_tools has a composite PK (scenario_id, skill_id, tool). If both old/new
-        // rows exist for the same skill in the same scenario, keep the new-key row.
-        conn.execute(
-            "DELETE FROM scenario_skill_tools AS old_rows
-             WHERE old_rows.tool = ?1
-               AND EXISTS (
-                 SELECT 1
-                 FROM scenario_skill_tools AS new_rows
-                 WHERE new_rows.tool = ?2
-                   AND new_rows.scenario_id = old_rows.scenario_id
-                   AND new_rows.skill_id = old_rows.skill_id
-               )",
-            params![old_key, new_key],
-        )?;
-        conn.execute(
-            "UPDATE scenario_skill_tools SET tool = ?2 WHERE tool = ?1",
-            params![old_key, new_key],
-        )?;
+            // skill_targets has UNIQUE(skill_id, tool). Same strategy: keep existing new-key rows.
+            conn.execute(
+                "DELETE FROM skill_targets AS old_rows
+                 WHERE old_rows.tool = ?1
+                   AND EXISTS (
+                     SELECT 1
+                     FROM skill_targets AS new_rows
+                     WHERE new_rows.tool = ?2
+                       AND new_rows.skill_id = old_rows.skill_id
+                   )",
+                params![old_key, new_key],
+            )?;
+            conn.execute(
+                "UPDATE skill_targets SET tool = ?2 WHERE tool = ?1",
+                params![old_key, new_key],
+            )?;
 
-        // skill_targets has UNIQUE(skill_id, tool). Same strategy: keep existing new-key rows.
-        conn.execute(
-            "DELETE FROM skill_targets AS old_rows
-             WHERE old_rows.tool = ?1
-               AND EXISTS (
-                 SELECT 1
-                 FROM skill_targets AS new_rows
-                 WHERE new_rows.tool = ?2
-                   AND new_rows.skill_id = old_rows.skill_id
-               )",
-            params![old_key, new_key],
-        )?;
-        conn.execute(
-            "UPDATE skill_targets SET tool = ?2 WHERE tool = ?1",
-            params![old_key, new_key],
-        )?;
-
-        conn.execute(
-            "UPDATE discovered_skills SET tool = ?2 WHERE tool = ?1",
-            params![old_key, new_key],
-        )?;
-        Ok(())
+            conn.execute(
+                "UPDATE discovered_skills SET tool = ?2 WHERE tool = ?1",
+                params![old_key, new_key],
+            )?;
+            super::target_registry::remap_global_agent_targets_in_conn(conn, old_key, new_key)?;
+            Ok(())
+        })
     }
 
     pub fn has_tool_key_references(&self, key: &str) -> Result<bool> {

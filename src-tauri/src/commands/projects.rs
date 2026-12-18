@@ -1,16 +1,25 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+use rusqlite::OptionalExtension;
 
 use serde::Serialize;
 use tauri::State;
 
+use crate::core::audit_log::AuditDraft;
+use crate::core::deployment_diagnostics::{
+    self, DeploymentOverlapDto, NameCollisionDto,
+};
 use crate::core::error::TargetConflictDetail;
 use crate::core::repo_lock::RepoLock;
-use crate::core::audit_log::AuditDraft;
 use crate::core::skill_store::{ProjectRecord, SkillRecord, SkillStore};
+use crate::core::target_registry::{
+    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetEntryRecord, TargetKind,
+    UserDisposition,
+};
 use crate::core::timing::should_log_first_or_slow;
 use crate::core::{
     error::AppError, file_manager, installer, project_scanner, sync_engine,
@@ -39,6 +48,23 @@ pub struct ProjectDto {
     pub sync_health: SyncHealthDto,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Non-blocking global + project double-load diagnostics (F8).
+    #[serde(default)]
+    pub overlaps: Vec<DeploymentOverlapDto>,
+    /// Non-blocking duplicate frontmatter `name:` collision diagnostics (F8).
+    #[serde(default)]
+    pub name_collisions: Vec<NameCollisionDto>,
+}
+
+/// Complete project detail payload combining summary, agents, skills, and
+/// non-blocking overlap/collision diagnostics (F7/F8).
+#[derive(Serialize, Debug)]
+pub struct ProjectDetailDto {
+    pub project: ProjectDto,
+    pub agents: Vec<ProjectAgentTargetDto>,
+    pub skills: Vec<project_scanner::ProjectSkillInfo>,
+    pub overlaps: Vec<DeploymentOverlapDto>,
+    pub name_collisions: Vec<NameCollisionDto>,
 }
 
 #[derive(Serialize)]
@@ -48,7 +74,7 @@ pub struct ProjectSkillDocumentDto {
     pub content: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Debug)]
 pub struct ProjectAgentTargetDto {
     pub key: String,
     pub display_name: String,
@@ -145,12 +171,12 @@ fn linked_workspace_agent_name(rec: &ProjectRecord) -> String {
         .unwrap_or_else(|| rec.name.clone())
 }
 
-pub(crate) fn read_workspace_skills(
+pub(crate) fn scan_workspace_with_report(
     rec: &ProjectRecord,
     configs: &[project_scanner::AgentSkillConfig],
-) -> Vec<project_scanner::ProjectSkillInfo> {
+) -> project_scanner::WorkspaceScanReport {
     if rec.workspace_type == "linked" {
-        return project_scanner::read_linked_workspace_skills(
+        return project_scanner::scan_linked_workspace(
             Path::new(&rec.path),
             rec.disabled_path.as_deref().map(Path::new),
             &linked_workspace_agent_key(rec),
@@ -158,7 +184,14 @@ pub(crate) fn read_workspace_skills(
             true,
         );
     }
-    project_scanner::read_project_skills(Path::new(&rec.path), configs)
+    project_scanner::scan_project_workspace(Path::new(&rec.path), configs)
+}
+
+pub(crate) fn read_workspace_skills(
+    rec: &ProjectRecord,
+    configs: &[project_scanner::AgentSkillConfig],
+) -> Vec<project_scanner::ProjectSkillInfo> {
+    scan_workspace_with_report(rec, configs).skills
 }
 
 /// Resolve the enabled and disabled skills root directories for a given agent in a workspace.
@@ -246,18 +279,1001 @@ fn project_agent_targets_for_record(
         .collect()
 }
 
-/// Convert a project record into its DTO, folding the copies of one logical
-/// skill across agents together by relative path.
+fn detect_deployment_mode(path: &Path) -> &'static str {
+    #[cfg(windows)]
+    if junction::exists(path).unwrap_or(false) {
+        return "junction";
+    }
+    if std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        "symlink"
+    } else {
+        "copy"
+    }
+}
+
+/// Precomputed `O(M)` index of managed central library skills so project scans
+/// canonicalize each library path at most once per invocation instead of
+/// `3 × O(S × M)` (`AGY-5`).
+pub(crate) struct CenterSkillIndex<'a> {
+    by_id: HashMap<&'a str, &'a SkillRecord>,
+    canonical_by_id: HashMap<&'a str, PathBuf>,
+    by_canonical_central: HashMap<PathBuf, &'a SkillRecord>,
+    by_raw_source_ref: HashMap<&'a str, &'a SkillRecord>,
+    by_canonical_source_ref: HashMap<PathBuf, &'a SkillRecord>,
+    by_unique_hash: HashMap<&'a str, Option<&'a SkillRecord>>,
+    by_central_dir_lower: HashMap<String, Vec<&'a SkillRecord>>,
+    by_slug_name_lower: HashMap<String, Vec<&'a SkillRecord>>,
+}
+
+impl<'a> CenterSkillIndex<'a> {
+    pub(crate) fn new(all_managed: &'a [SkillRecord]) -> Self {
+        let mut by_id = HashMap::with_capacity(all_managed.len());
+        let mut canonical_by_id = HashMap::with_capacity(all_managed.len());
+        let mut by_canonical_central = HashMap::with_capacity(all_managed.len());
+        let mut by_raw_source_ref = HashMap::new();
+        let mut by_canonical_source_ref = HashMap::new();
+        let mut by_unique_hash: HashMap<&'a str, Option<&'a SkillRecord>> = HashMap::new();
+        let mut by_central_dir_lower: HashMap<String, Vec<&'a SkillRecord>> = HashMap::new();
+        let mut by_slug_name_lower: HashMap<String, Vec<&'a SkillRecord>> = HashMap::new();
+
+        for managed in all_managed {
+            by_id.insert(managed.id.as_str(), managed);
+
+            if let Ok(canon) = dunce::canonicalize(&managed.central_path) {
+                canonical_by_id.insert(managed.id.as_str(), canon.clone());
+                by_canonical_central.entry(canon).or_insert(managed);
+            }
+
+            if let Some(source_ref) = managed.source_ref.as_deref() {
+                by_raw_source_ref.entry(source_ref).or_insert(managed);
+                // Avoid filesystem syscalls on git/http URLs.
+                let looks_like_url = source_ref.starts_with("http://")
+                    || source_ref.starts_with("https://")
+                    || source_ref.starts_with("git@");
+                if !looks_like_url {
+                    if let Ok(canon) = dunce::canonicalize(source_ref) {
+                        by_canonical_source_ref.entry(canon).or_insert(managed);
+                    }
+                }
+            }
+
+            if let Some(hash) = managed.content_hash.as_deref() {
+                by_unique_hash
+                    .entry(hash)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(managed));
+            }
+
+            if let Some(dir_name) = Path::new(&managed.central_path).file_name() {
+                by_central_dir_lower
+                    .entry(dir_name.to_string_lossy().to_ascii_lowercase())
+                    .or_default()
+                    .push(managed);
+            }
+
+            by_slug_name_lower
+                .entry(slugify_skill_dir_name(&managed.name).to_ascii_lowercase())
+                .or_default()
+                .push(managed);
+        }
+
+        Self {
+            by_id,
+            canonical_by_id,
+            by_canonical_central,
+            by_raw_source_ref,
+            by_canonical_source_ref,
+            by_unique_hash,
+            by_central_dir_lower,
+            by_slug_name_lower,
+        }
+    }
+
+    pub(crate) fn by_id(&self, id: &str) -> Option<&'a SkillRecord> {
+        self.by_id.get(id).copied()
+    }
+
+    /// Match a symlink or junction strictly by its canonical destination inside
+    /// the central library (`CODEX-12`): never falls back to name/hash heuristics.
+    pub(crate) fn match_symlink_to_center(&self, skill_path: &Path) -> Option<&'a SkillRecord> {
+        let resolved = dunce::canonicalize(skill_path).ok()?;
+        self.by_canonical_central.get(&resolved).copied()
+    }
+
+    /// Check whether a symlink or junction still points to the bound managed
+    /// skill's canonical central directory.
+    pub(crate) fn symlink_matches_skill(&self, skill_path: &Path, skill_id: &str) -> bool {
+        let Some(expected) = self.canonical_by_id.get(skill_id) else {
+            return false;
+        };
+        dunce::canonicalize(skill_path)
+            .ok()
+            .is_some_and(|resolved| &resolved == expected)
+    }
+
+    /// Heuristic library match for copy-mode directories (same precedence as
+    /// `find_best_center_match`, backed by `O(1)` index lookups).
+    pub(crate) fn match_copy_to_center(
+        &self,
+        skill: &project_scanner::ProjectSkillInfo,
+    ) -> Option<&'a SkillRecord> {
+        if let Some(managed) = self.by_raw_source_ref.get(skill.path.as_str()).copied() {
+            return Some(managed);
+        }
+        if let Ok(canon) = dunce::canonicalize(&skill.path) {
+            if let Some(managed) = self.by_canonical_source_ref.get(&canon).copied() {
+                return Some(managed);
+            }
+        }
+
+        let skill_hash = skill.content_hash.as_deref();
+        if let Some(hash) = skill_hash {
+            if let Some(Some(managed)) = self.by_unique_hash.get(hash) {
+                return Some(*managed);
+            }
+        }
+
+        let dir_lower = skill.dir_name.to_ascii_lowercase();
+        if let Some(candidates) = self.by_central_dir_lower.get(&dir_lower) {
+            if let Some(managed) = unique_center_match(candidates, skill_hash) {
+                return Some(managed);
+            }
+        }
+
+        if let Some(candidates) = self.by_slug_name_lower.get(&dir_lower) {
+            if let Some(managed) = unique_center_match(candidates, skill_hash) {
+                return Some(managed);
+            }
+        }
+
+        None
+    }
+
+    /// Match a project skill when no prior DB deployment or disposition exists.
+    pub(crate) fn match_skill(
+        &self,
+        skill: &project_scanner::ProjectSkillInfo,
+        mode: &str,
+    ) -> Option<&'a SkillRecord> {
+        if matches!(mode, "symlink" | "junction") {
+            self.match_symlink_to_center(Path::new(&skill.path))
+        } else {
+            self.match_copy_to_center(skill)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_single_target_entries_in_conn(
+    conn: &rusqlite::Connection,
+    target_id: &str,
+    skills: &[(usize, &project_scanner::ProjectSkillInfo)],
+    dangling: &[&project_scanner::DanglingSkillEntry],
+    dir_complete: bool,
+    scan_observed_at_ms: i64,
+    index: &CenterSkillIndex<'_>,
+    now: i64,
+    resolved_matches: &mut HashMap<usize, Option<String>>,
+) -> rusqlite::Result<()> {
+    let existing_deployments =
+        target_registry::list_deployments_for_target_in_conn(conn, target_id)?;
+    let existing_entries = target_registry::list_target_entries_in_conn(conn, Some(target_id))?;
+
+    // When both `<dir>/foo` (`enabled=true`) and `<dir>-disabled/foo` (`enabled=false`)
+    // exist simultaneously (`AGY-7`), `enabled=true` always wins and is never
+    // overwritten by the disabled shadow.
+    let mut effective_skills: std::collections::BTreeMap<
+        String,
+        (usize, &project_scanner::ProjectSkillInfo),
+    > = std::collections::BTreeMap::new();
+    let mut shadowed_disabled: Vec<(usize, &project_scanner::ProjectSkillInfo)> = Vec::new();
+    for &(idx, skill) in skills {
+        let rel_path = target_registry::normalize_relative_path(&skill.relative_path);
+        match effective_skills.get(&rel_path) {
+            Some(&(prev_idx, prev)) => {
+                if !prev.enabled && skill.enabled {
+                    shadowed_disabled.push((prev_idx, prev));
+                    effective_skills.insert(rel_path, (idx, skill));
+                } else {
+                    shadowed_disabled.push((idx, skill));
+                }
+            }
+            None => {
+                effective_skills.insert(rel_path, (idx, skill));
+            }
+        }
+    }
+
+    let mut seen_deployment_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut seen_entry_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (rel_path, (skill_idx, skill)) in &effective_skills {
+        let mode = detect_deployment_mode(Path::new(&skill.path));
+        let is_link = matches!(mode, "symlink" | "junction");
+
+        // 1. Respect explicit user dispositions (`external_owned` / `ignored`) before
+        //    any heuristic matching or deployment creation (`AGY-7`, `CODEX-11`).
+        let existing_entry = existing_entries
+            .iter()
+            .find(|e| e.relative_path == *rel_path);
+        if let Some(entry) = existing_entry {
+            if matches!(
+                entry.user_disposition,
+                UserDisposition::ExternalOwned | UserDisposition::Ignored
+            ) {
+                seen_entry_paths.insert(rel_path.clone());
+                let observation = TargetEntryRecord {
+                    id: entry.id.clone(),
+                    target_id: target_id.to_string(),
+                    relative_path: rel_path.clone(),
+                    found_path: skill.path.clone(),
+                    frontmatter_name: Some(skill.name.clone()),
+                    fingerprint: skill.content_hash.clone(),
+                    ownership_class: entry.ownership_class,
+                    matched_skill_id: entry.matched_skill_id.clone(),
+                    user_disposition: entry.user_disposition,
+                    first_seen_at: entry.first_seen_at,
+                    last_seen_at: now,
+                };
+                target_registry::upsert_target_entry_observation_in_conn(conn, &observation)?;
+                resolved_matches.insert(*skill_idx, None);
+                continue;
+            }
+        }
+
+        // 2. Preserve existing deployment identity and last-sync metadata (`CODEX-12`).
+        let existing_dep = existing_deployments
+            .iter()
+            .find(|d| d.relative_path == *rel_path);
+        if let Some(existing_dep) = existing_dep {
+            seen_deployment_ids.insert(existing_dep.id.clone());
+            if is_link {
+                if index.symlink_matches_skill(Path::new(&skill.path), &existing_dep.skill_id) {
+                    let record = DeploymentRecord {
+                        id: existing_dep.id.clone(),
+                        skill_id: existing_dep.skill_id.clone(),
+                        target_id: target_id.to_string(),
+                        relative_path: rel_path.clone(),
+                        target_path: skill.path.clone(),
+                        mode: mode.to_string(),
+                        enabled: skill.enabled,
+                        status: "ok".to_string(),
+                        synced_at: existing_dep.synced_at,
+                        last_error: None,
+                        source_hash: existing_dep.source_hash.clone(),
+                        deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
+                    };
+                    target_registry::upsert_deployment_in_conn(conn, &record, false).map_err(
+                        |err| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                                err.to_string(),
+                            )))
+                        },
+                    )?;
+                    resolved_matches.insert(*skill_idx, Some(existing_dep.skill_id.clone()));
+                } else {
+                    // Symlink/junction now points somewhere else: keep row as `foreign_replaced`
+                    // rather than silently rebinding by name or hash.
+                    let record = DeploymentRecord {
+                        id: existing_dep.id.clone(),
+                        skill_id: existing_dep.skill_id.clone(),
+                        target_id: target_id.to_string(),
+                        relative_path: rel_path.clone(),
+                        target_path: skill.path.clone(),
+                        mode: mode.to_string(),
+                        enabled: skill.enabled,
+                        status: "foreign_replaced".to_string(),
+                        synced_at: existing_dep.synced_at,
+                        last_error: Some(
+                            "Symlink target no longer points to bound library skill".to_string(),
+                        ),
+                        source_hash: existing_dep.source_hash.clone(),
+                        deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
+                    };
+                    target_registry::upsert_deployment_in_conn(conn, &record, false).map_err(
+                        |err| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                                err.to_string(),
+                            )))
+                        },
+                    )?;
+                    resolved_matches.insert(*skill_idx, None);
+                }
+            } else {
+                // Copy directory on disk: preserve bound `skill_id`, `synced_at`,
+                // `source_hash`, and `deployed_tree_oid` across edits and rescans.
+                let record = DeploymentRecord {
+                    id: existing_dep.id.clone(),
+                    skill_id: existing_dep.skill_id.clone(),
+                    target_id: target_id.to_string(),
+                    relative_path: rel_path.clone(),
+                    target_path: skill.path.clone(),
+                    mode: mode.to_string(),
+                    enabled: skill.enabled,
+                    status: "ok".to_string(),
+                    synced_at: existing_dep.synced_at,
+                    last_error: None,
+                    source_hash: existing_dep.source_hash.clone(),
+                    deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
+                };
+                target_registry::upsert_deployment_in_conn(conn, &record, false).map_err(|err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })?;
+                let matched_id = index
+                    .by_id(&existing_dep.skill_id)
+                    .map(|m| m.id.clone());
+                resolved_matches.insert(*skill_idx, matched_id);
+            }
+            continue;
+        }
+
+        // 3. Newly discovered entry (not yet tracked in `deployments`).
+        if is_link {
+            if let Some(managed) = index.match_symlink_to_center(Path::new(&skill.path)) {
+                let record = DeploymentRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    skill_id: managed.id.clone(),
+                    target_id: target_id.to_string(),
+                    relative_path: rel_path.clone(),
+                    target_path: skill.path.clone(),
+                    mode: mode.to_string(),
+                    enabled: skill.enabled,
+                    status: "ok".to_string(),
+                    synced_at: skill.last_modified_at.or(Some(now)),
+                    last_error: None,
+                    source_hash: managed.content_hash.clone(),
+                    deployed_tree_oid: None,
+                };
+                let saved = target_registry::upsert_deployment_in_conn(conn, &record, false)
+                    .map_err(|err| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                            err.to_string(),
+                        )))
+                    })?;
+                seen_deployment_ids.insert(saved.id);
+                target_registry::delete_target_entry_by_path_in_conn(conn, target_id, rel_path)?;
+                resolved_matches.insert(*skill_idx, Some(managed.id.clone()));
+            } else {
+                // Foreign symlink/junction pointing outside the library: never fall
+                // back to name/hash matching (`CODEX-12`).
+                seen_entry_paths.insert(rel_path.clone());
+                let entry = TargetEntryRecord {
+                    id: existing_entry
+                        .map(|e| e.id.clone())
+                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                    target_id: target_id.to_string(),
+                    relative_path: rel_path.clone(),
+                    found_path: skill.path.clone(),
+                    frontmatter_name: Some(skill.name.clone()),
+                    fingerprint: skill.content_hash.clone(),
+                    ownership_class: OwnershipClass::ThirdParty,
+                    matched_skill_id: None,
+                    user_disposition: UserDisposition::Inbox,
+                    first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
+                    last_seen_at: now,
+                };
+                target_registry::upsert_target_entry_observation_in_conn(conn, &entry)?;
+                resolved_matches.insert(*skill_idx, None);
+            }
+        } else if let Some(managed) = index.match_copy_to_center(skill) {
+            let record = DeploymentRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                skill_id: managed.id.clone(),
+                target_id: target_id.to_string(),
+                relative_path: rel_path.clone(),
+                target_path: skill.path.clone(),
+                mode: mode.to_string(),
+                enabled: skill.enabled,
+                status: "ok".to_string(),
+                synced_at: skill.last_modified_at.or(Some(now)),
+                last_error: None,
+                source_hash: managed.content_hash.clone(),
+                deployed_tree_oid: None,
+            };
+            let saved = target_registry::upsert_deployment_in_conn(conn, &record, false).map_err(
+                |err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                },
+            )?;
+            seen_deployment_ids.insert(saved.id);
+            target_registry::delete_target_entry_by_path_in_conn(conn, target_id, rel_path)?;
+            resolved_matches.insert(*skill_idx, Some(managed.id.clone()));
+        } else {
+            seen_entry_paths.insert(rel_path.clone());
+            let entry = TargetEntryRecord {
+                id: existing_entry
+                    .map(|e| e.id.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                target_id: target_id.to_string(),
+                relative_path: rel_path.clone(),
+                found_path: skill.path.clone(),
+                frontmatter_name: Some(skill.name.clone()),
+                fingerprint: skill.content_hash.clone(),
+                ownership_class: OwnershipClass::AgentAuthored,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
+                last_seen_at: now,
+            };
+            target_registry::upsert_target_entry_observation_in_conn(conn, &entry)?;
+            resolved_matches.insert(*skill_idx, None);
+        }
+    }
+
+    // Populate DTO matches for any shadowed disabled duplicates without writing to DB.
+    for (shadow_idx, shadow) in shadowed_disabled {
+        let mode = detect_deployment_mode(Path::new(&shadow.path));
+        let matched_id = index.match_skill(shadow, mode).map(|m| m.id.clone());
+        resolved_matches.insert(shadow_idx, matched_id);
+    }
+
+    // 4. Preserve dangling tracked symlinks/junctions as `status = 'missing'` (`CODEX-13`).
+    let mut effective_dangling: std::collections::BTreeMap<
+        String,
+        &project_scanner::DanglingSkillEntry,
+    > = std::collections::BTreeMap::new();
+    for item in dangling {
+        let rel_path = target_registry::normalize_relative_path(&item.relative_path);
+        if effective_skills.contains_key(&rel_path) {
+            continue;
+        }
+        match effective_dangling.get(&rel_path) {
+            Some(prev) if prev.enabled && !item.enabled => {}
+            _ => {
+                effective_dangling.insert(rel_path, item);
+            }
+        }
+    }
+
+    for (rel_path, item) in &effective_dangling {
+        if let Some(existing_dep) = existing_deployments
+            .iter()
+            .find(|d| d.relative_path == *rel_path && !seen_deployment_ids.contains(&d.id))
+        {
+            seen_deployment_ids.insert(existing_dep.id.clone());
+            let record = DeploymentRecord {
+                id: existing_dep.id.clone(),
+                skill_id: existing_dep.skill_id.clone(),
+                target_id: target_id.to_string(),
+                relative_path: rel_path.clone(),
+                target_path: item.path.clone(),
+                mode: existing_dep.mode.clone(),
+                enabled: item.enabled,
+                status: "missing".to_string(),
+                synced_at: existing_dep.synced_at,
+                last_error: Some("Dangling symlink or junction target".to_string()),
+                source_hash: existing_dep.source_hash.clone(),
+                deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
+            };
+            target_registry::upsert_deployment_in_conn(conn, &record, false).map_err(|err| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    err.to_string(),
+                )))
+            })?;
+        }
+        if existing_entries.iter().any(|e| e.relative_path == *rel_path) {
+            seen_entry_paths.insert(rel_path.clone());
+        }
+    }
+
+    // 5. Prune stale rows ONLY when the directory scan completed without I/O errors (`CODEX-13`)
+    //    and the row was not created/updated after this scan started (`M4`).
+    if dir_complete {
+        for stale in existing_deployments {
+            let committed_after_scan = scan_observed_at_ms > 0
+                && stale.synced_at.is_some_and(|ts| ts > scan_observed_at_ms);
+            if !seen_deployment_ids.contains(&stale.id) && !committed_after_scan {
+                target_registry::delete_deployment_in_conn(conn, &stale.id)?;
+            }
+        }
+        for stale in existing_entries {
+            let observed_after_scan =
+                scan_observed_at_ms > 0 && stale.last_seen_at > scan_observed_at_ms;
+            if !seen_entry_paths.contains(&stale.relative_path) && !observed_after_scan {
+                target_registry::delete_target_entry_in_conn(conn, &stale.id)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Process-wide per-project mutex map serializing `scan -> reconcile` so
+/// concurrent readers cannot interleave an older observation after a newer commit (M4).
+static PROJECT_RECONCILE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    OnceLock::new();
+
+fn project_reconcile_lock(project_id: &str) -> Arc<Mutex<()>> {
+    let map = PROJECT_RECONCILE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(project_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn project_reconcile_epoch_key(project_id: &str) -> String {
+    format!("project_reconcile_epoch:{project_id}")
+}
+
+fn project_reconcile_proc_key(project_id: &str) -> String {
+    format!("project_reconcile_proc:{project_id}")
+}
+
+fn legacy_project_reconcile_gen_key(project_id: &str) -> String {
+    format!("project_reconcile_gen:{project_id}")
+}
+
+fn read_project_reconcile_epoch(store: &SkillStore, project_id: &str) -> u64 {
+    store
+        .get_setting(&project_reconcile_epoch_key(project_id))
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn parse_proc_reconcile_token(raw: &str) -> Option<(&str, u64)> {
+    let (boot_id, gen_str) = raw.rsplit_once(':')?;
+    let gen = gen_str.parse::<u64>().ok()?;
+    Some((boot_id, gen))
+}
+
+fn write_project_reconcile_markers(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    next_epoch: u64,
+    process_boot_id: &str,
+    observed_gen: u64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![project_reconcile_epoch_key(project_id), next_epoch.to_string()],
+    )?;
+    if !process_boot_id.is_empty() && observed_gen > 0 {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![
+                project_reconcile_proc_key(project_id),
+                format!("{process_boot_id}:{observed_gen}"),
+            ],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        rusqlite::params![legacy_project_reconcile_gen_key(project_id)],
+    )?;
+    Ok(())
+}
+
+/// Serialize filesystem observation and DB reconciliation for one project (M4).
+fn scan_and_reconcile_project(
+    store: &SkillStore,
+    record: &ProjectRecord,
+    index: &CenterSkillIndex<'_>,
+    configs: &[project_scanner::AgentSkillConfig],
+) -> Result<project_scanner::WorkspaceScanReport, AppError> {
+    let lock = project_reconcile_lock(&record.id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let pre_scan_epoch = read_project_reconcile_epoch(store, &record.id);
+    let mut scan = scan_workspace_with_report(record, configs);
+    scan.pre_scan_db_epoch = Some(pre_scan_epoch);
+    reconcile_project_deployments_from_scan(store, record, &mut scan, index, configs)?;
+    Ok(scan)
+}
+
+/// Reconcile a project's or linked workspace's scanned skills into the unified
+/// `deployment_targets`, `deployments`, and `target_entries` tables inside one
+/// atomic transaction, populating `scan.skills[*].center_skill_id` in the same pass.
+pub(crate) fn reconcile_project_deployments_from_scan(
+    store: &SkillStore,
+    record: &ProjectRecord,
+    scan: &mut project_scanner::WorkspaceScanReport,
+    index: &CenterSkillIndex<'_>,
+    configs: &[project_scanner::AgentSkillConfig],
+) -> Result<(), AppError> {
+    if !scan.root_accessible {
+        // Offline / unreadable workspace root: preserve durable DB records (`CODEX-13`).
+        return Ok(());
+    }
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let epoch_key = project_reconcile_epoch_key(&record.id);
+    let proc_key = project_reconcile_proc_key(&record.id);
+    let mut resolved_matches: HashMap<usize, Option<String>> =
+        HashMap::with_capacity(scan.skills.len());
+    let mut skipped_stale = false;
+
+    store
+        .in_write_transaction(|conn| {
+            // Reject stale scans ONLY when:
+            // 1. A concurrent DB commit advanced `project_reconcile_epoch:<id>` after
+            //    this scan started (cross-process or intra-process race), OR
+            // 2. An earlier raw scan from the SAME process (`process_boot_id`) arrives
+            //    after a newer scan in this same process already committed (M4).
+            let current_db_epoch: u64 = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![&epoch_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let last_proc: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![&proc_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+
+            let epoch_stale = scan
+                .pre_scan_db_epoch
+                .is_some_and(|pre| pre < current_db_epoch);
+            let same_proc_stale = !scan.process_boot_id.is_empty()
+                && scan.observed_gen > 0
+                && last_proc
+                    .as_deref()
+                    .and_then(parse_proc_reconcile_token)
+                    .is_some_and(|(last_boot, last_gen)| {
+                        last_boot == scan.process_boot_id && last_gen > scan.observed_gen
+                    });
+            if epoch_stale || same_proc_stale {
+                skipped_stale = true;
+                return Ok(());
+            }
+
+            let next_epoch = current_db_epoch.saturating_add(1);
+            let existing_targets =
+                target_registry::list_deployment_targets_for_project_in_conn(conn, &record.id)?;
+
+            if record.workspace_type == "linked" {
+                let target_id = target_registry::linked_workspace_target_id(&record.id);
+                let existing = existing_targets.iter().find(|t| t.id == target_id);
+                let target = DeploymentTargetRecord {
+                    id: target_id,
+                    kind: TargetKind::LinkedWorkspace,
+                    agent_key: linked_workspace_agent_key(record),
+                    instance_key: None,
+                    project_id: Some(record.id.clone()),
+                    display_name: linked_workspace_agent_name(record),
+                    skills_dir: record.path.clone(),
+                    disabled_dir: record.disabled_path.clone(),
+                    recursive_scan: true,
+                    sync_mode_override: existing.and_then(|t| t.sync_mode_override.clone()),
+                    auto_link_identical: existing.is_some_and(|t| t.auto_link_identical),
+                    discovery_source: "linked".to_string(),
+                    enabled: existing.map(|t| t.enabled).unwrap_or(true),
+                    hidden: existing.is_some_and(|t| t.hidden),
+                    created_at: existing.map(|t| t.created_at).unwrap_or(record.created_at),
+                    updated_at: now,
+                };
+                let saved = target_registry::upsert_deployment_target_in_conn(conn, &target)?;
+                let refs: Vec<(usize, &project_scanner::ProjectSkillInfo)> =
+                    scan.skills.iter().enumerate().collect();
+                let dangling_refs: Vec<&project_scanner::DanglingSkillEntry> =
+                    scan.dangling_links.iter().collect();
+                let dir_complete = scan.is_agent_dir_complete(&linked_workspace_agent_key(record));
+                reconcile_single_target_entries_in_conn(
+                    conn,
+                    &saved.id,
+                    &refs,
+                    &dangling_refs,
+                    dir_complete,
+                    scan.observed_at_ms,
+                    index,
+                    now,
+                    &mut resolved_matches,
+                )?;
+                write_project_reconcile_markers(
+                    conn,
+                    &record.id,
+                    next_epoch,
+                    &scan.process_boot_id,
+                    scan.observed_gen,
+                )?;
+                return Ok(());
+            }
+
+            let mut skills_by_agent: HashMap<&str, Vec<(usize, &project_scanner::ProjectSkillInfo)>> =
+                HashMap::new();
+            for (idx, skill) in scan.skills.iter().enumerate() {
+                skills_by_agent
+                    .entry(skill.agent.as_str())
+                    .or_default()
+                    .push((idx, skill));
+            }
+            let mut dangling_by_agent: HashMap<&str, Vec<&project_scanner::DanglingSkillEntry>> =
+                HashMap::new();
+            for item in &scan.dangling_links {
+                dangling_by_agent
+                    .entry(item.agent.as_str())
+                    .or_default()
+                    .push(item);
+            }
+
+            let mut active_target_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut completed_target_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
+            for config in configs {
+                let target_id = target_registry::project_dir_target_id(
+                    &record.id,
+                    &config.relative_skills_dir,
+                );
+                let agent_skills = skills_by_agent
+                    .get(config.key.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let agent_dangling = dangling_by_agent
+                    .get(config.key.as_str())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let dir_complete = scan.is_agent_dir_complete(&config.key);
+                if dir_complete {
+                    completed_target_ids.insert(target_id.clone());
+                }
+
+                let existing = existing_targets.iter().find(|t| t.id == target_id);
+                if agent_skills.is_empty() && agent_dangling.is_empty() {
+                    if let Some(existing_target) = existing {
+                        let committed_after_scan = scan.observed_at_ms > 0
+                            && (existing_target.updated_at > scan.observed_at_ms
+                                || target_registry::list_deployments_for_target_in_conn(
+                                    conn,
+                                    &existing_target.id,
+                                )?
+                                .iter()
+                                .any(|d| d.synced_at.is_some_and(|ts| ts > scan.observed_at_ms)));
+                        if !dir_complete || committed_after_scan {
+                            // Directory hit an I/O error or received a newer write: preserve existing rows.
+                            active_target_ids.insert(existing_target.id.clone());
+                        }
+                    }
+                    continue;
+                }
+
+                let skills_dir = Path::new(&record.path)
+                    .join(&config.relative_skills_dir)
+                    .to_string_lossy()
+                    .to_string();
+                let disabled_dir = Some(
+                    Path::new(&record.path)
+                        .join(format!("{}-disabled", &config.relative_skills_dir))
+                        .to_string_lossy()
+                        .to_string(),
+                );
+
+                let target = DeploymentTargetRecord {
+                    id: existing.map(|t| t.id.clone()).unwrap_or(target_id),
+                    kind: TargetKind::ProjectDir,
+                    agent_key: config.key.clone(),
+                    instance_key: Some(config.relative_skills_dir.clone()),
+                    project_id: Some(record.id.clone()),
+                    display_name: format!("{} ({})", record.name, config.relative_skills_dir),
+                    skills_dir,
+                    disabled_dir,
+                    recursive_scan: true,
+                    sync_mode_override: existing.and_then(|t| t.sync_mode_override.clone()),
+                    auto_link_identical: existing.is_some_and(|t| t.auto_link_identical),
+                    discovery_source: "project".to_string(),
+                    enabled: existing.map(|t| t.enabled).unwrap_or(true),
+                    hidden: existing.is_some_and(|t| t.hidden),
+                    created_at: existing.map(|t| t.created_at).unwrap_or(now),
+                    updated_at: now,
+                };
+                let saved = target_registry::upsert_deployment_target_in_conn(conn, &target)?;
+                reconcile_single_target_entries_in_conn(
+                    conn,
+                    &saved.id,
+                    agent_skills,
+                    agent_dangling,
+                    dir_complete,
+                    scan.observed_at_ms,
+                    index,
+                    now,
+                    &mut resolved_matches,
+                )?;
+
+                // Keep the target active if it has live skills, remaining deployments
+                // (e.g. dangling `missing` rows), or tracked entries, or if the scan was incomplete.
+                let still_has_rows = !agent_skills.is_empty()
+                    || !dir_complete
+                    || !target_registry::list_deployments_for_target_in_conn(conn, &saved.id)?
+                        .is_empty()
+                    || !target_registry::list_target_entries_in_conn(conn, Some(&saved.id))?
+                        .is_empty();
+                if still_has_rows {
+                    active_target_ids.insert(saved.id);
+                }
+            }
+
+            for old_target in existing_targets {
+                if old_target.kind == TargetKind::ProjectDir
+                    && !active_target_ids.contains(&old_target.id)
+                    && completed_target_ids.contains(&old_target.id)
+                {
+                    target_registry::delete_deployment_target_in_conn(conn, &old_target.id)?;
+                }
+            }
+
+            write_project_reconcile_markers(
+                conn,
+                &record.id,
+                next_epoch,
+                &scan.process_boot_id,
+                scan.observed_gen,
+            )?;
+
+            Ok(())
+        })
+        .map_err(AppError::db)?;
+
+    for (idx, skill) in scan.skills.iter_mut().enumerate() {
+        let matched_id = if !skipped_stale {
+            resolved_matches.remove(&idx).flatten()
+        } else {
+            let mode = detect_deployment_mode(Path::new(&skill.path));
+            index.match_skill(skill, mode).map(|m| m.id.clone())
+        };
+        skill.in_center = matched_id.is_some();
+        skill.center_skill_id = matched_id;
+    }
+
+    Ok(())
+}
+
+/// Device-local setting marking that initial post-v10 project reconciliation has
+/// scanned every registered project at least once while accessible (`CODEX-23`).
+const PROJECTS_V10_RECONCILED_KEY: &str = "projects_v10_reconciled";
+
+/// Ensure existing registered projects (e.g. upgraded from v9 -> v10 without disk I/O
+/// during SQLite migration) have been reconciled into `deployment_targets` and
+/// `deployments` before serving unified deployment views (`CODEX-23`).
+///
+/// Fast-path `O(1)` once completed; if any registered project is offline/inaccessible,
+/// accessible projects are reconciled immediately while leaving the marker unset so
+/// the offline project is picked up automatically once reachable.
+pub fn ensure_projects_reconciled_if_needed(store: &SkillStore) {
+    if store
+        .get_setting(PROJECTS_V10_RECONCILED_KEY)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+    {
+        return;
+    }
+
+    let projects = match store.get_all_projects() {
+        Ok(projects) => projects,
+        Err(err) => {
+            log::warn!("ensure_projects_reconciled_if_needed: failed to load projects: {err}");
+            return;
+        }
+    };
+    if projects.is_empty() {
+        let _ = store.set_setting(PROJECTS_V10_RECONCILED_KEY, "1");
+        return;
+    }
+
+    let all_managed = match store.get_all_skills_strict() {
+        Ok(skills) => skills,
+        Err(err) => {
+            log::warn!("ensure_projects_reconciled_if_needed: failed to load managed skills: {err}");
+            return;
+        }
+    };
+    let index = CenterSkillIndex::new(&all_managed);
+    let configs = agent_skill_configs(store);
+
+    let mut all_reconciled = true;
+    for record in &projects {
+        match scan_and_reconcile_project(store, record, &index, &configs) {
+            Ok(scan) => {
+                // Keep initial discovery pending until the root AND every scanned
+                // agent skills directory complete without I/O errors (M9).
+                if !scan.is_complete() {
+                    all_reconciled = false;
+                }
+            }
+            Err(err) => {
+                log::warn!(
+                    "ensure_projects_reconciled_if_needed: failed to reconcile project '{}': {err}",
+                    record.id
+                );
+                all_reconciled = false;
+            }
+        }
+    }
+
+    if all_reconciled {
+        let _ = store.set_setting(PROJECTS_V10_RECONCILED_KEY, "1");
+    }
+}
+
+/// Rescan and reconcile a single project by id after a mutation (deploy,
+/// undeploy, toggle, update, or import).
+fn reconcile_project_by_id(store: &SkillStore, project_id: &str) -> Result<(), AppError> {
+    let Some(record) = store.get_project_by_id(project_id).map_err(AppError::db)? else {
+        return Ok(());
+    };
+    let configs = agent_skill_configs(store);
+    let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
+    let index = CenterSkillIndex::new(&all_managed);
+    let _ = scan_and_reconcile_project(store, &record, &index, &configs)?;
+    Ok(())
+}
+
+#[cfg(test)]
+/// Convert a project record into its DTO without reconciling DB state, folding
+/// copies of one logical skill across agents together by relative path.
 fn project_to_dto(
     rec: &ProjectRecord,
     all_managed: &[SkillRecord],
     configs: &[project_scanner::AgentSkillConfig],
 ) -> ProjectDto {
-    let skills = read_workspace_skills(rec, configs);
+    let mut skills = read_workspace_skills(rec, configs);
+    let index = CenterSkillIndex::new(all_managed);
+    for skill in &mut skills {
+        let mode = detect_deployment_mode(Path::new(&skill.path));
+        let matched = index.match_skill(skill, mode);
+        skill.in_center = matched.is_some();
+        skill.center_skill_id = matched.map(|m| m.id.clone());
+    }
+    build_project_dto(rec, &skills, &index, Vec::new(), Vec::new())
+}
+
+fn project_to_dto_with_reconcile(
+    store: &SkillStore,
+    rec: &ProjectRecord,
+    all_managed: &[SkillRecord],
+    index: &CenterSkillIndex<'_>,
+    configs: &[project_scanner::AgentSkillConfig],
+    diag_ctx: &deployment_diagnostics::GlobalDiagnosticsContext,
+) -> Result<ProjectDto, AppError> {
+    let scan = scan_and_reconcile_project(store, rec, index, configs)?;
+    let diagnostics = deployment_diagnostics::diagnose_project_skills_with_full_context(
+        rec,
+        &scan.skills,
+        all_managed,
+        diag_ctx,
+    );
+    Ok(build_project_dto(
+        rec,
+        &scan.skills,
+        index,
+        diagnostics.overlaps,
+        diagnostics.name_collisions,
+    ))
+}
+
+fn build_project_dto(
+    rec: &ProjectRecord,
+    skills: &[project_scanner::ProjectSkillInfo],
+    index: &CenterSkillIndex<'_>,
+    overlaps: Vec<DeploymentOverlapDto>,
+    name_collisions: Vec<NameCollisionDto>,
+) -> ProjectDto {
     let mut grouped_statuses: HashMap<String, String> = HashMap::new();
 
-    for skill in &skills {
-        let matched = find_best_center_match(skill, all_managed);
+    for skill in skills {
+        let matched = skill
+            .center_skill_id
+            .as_deref()
+            .and_then(|id| index.by_id(id));
         let status = classify_sync_status(skill, matched);
         let key = skill.relative_path.to_lowercase();
         let existing = grouped_statuses
@@ -292,6 +1308,8 @@ fn project_to_dto(
         sync_health: health,
         created_at: rec.created_at,
         updated_at: rec.updated_at,
+        overlaps,
+        name_collisions,
     }
 }
 
@@ -671,13 +1689,23 @@ pub async fn get_projects(store: State<'_, Arc<SkillStore>>) -> Result<Vec<Proje
 pub fn get_projects_internal(store: &SkillStore) -> Result<Vec<ProjectDto>, AppError> {
     let start = Instant::now();
     let records = store.get_all_projects().map_err(AppError::db)?;
-    let all_managed = store.get_all_skills().map_err(AppError::db)?;
-    let configs = agent_skill_configs(&store);
+    let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
+    let index = CenterSkillIndex::new(&all_managed);
+    let configs = agent_skill_configs(store);
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
+        .map_err(AppError::db)?;
     let count = records.len();
-    let dtos: Vec<ProjectDto> = records
-        .iter()
-        .map(|r| project_to_dto(r, &all_managed, &configs))
-        .collect();
+    let mut dtos = Vec::with_capacity(count);
+    for r in &records {
+        dtos.push(project_to_dto_with_reconcile(
+            store,
+            r,
+            &all_managed,
+            &index,
+            &configs,
+            &diag_ctx,
+        )?);
+    }
     let elapsed_ms = start.elapsed().as_millis();
     if should_log_first_or_slow(&GET_PROJECTS_FIRST_CALL, elapsed_ms, 100) {
         log::info!("get_projects: {count} projects in {elapsed_ms} ms");
@@ -756,16 +1784,24 @@ fn stored_project_path(canonical: &Path, absolute_input: &Path) -> PathBuf {
 
 pub fn add_project_internal(store: &SkillStore, path: String) -> Result<ProjectDto, AppError> {
     let record = prepare_project_record(store, Path::new(&path))?;
-    let claude_dir = Path::new(&record.path).join(".claude");
 
-    // Support initializing an empty project directory as a managed project.
-    std::fs::create_dir_all(claude_dir.join("skills"))?;
-    std::fs::create_dir_all(claude_dir.join("skills-disabled"))?;
-
+    // Lazy directory creation (F10): never create `.claude/skills*` eagerly on
+    // registration. Project skill directories are created only when deploying
+    // or disabling a skill into a specific agent target.
     store.insert_project(&record).map_err(AppError::db)?;
-    let all_managed = store.get_all_skills().map_err(AppError::db)?;
-    let configs = agent_skill_configs(&store);
-    Ok(project_to_dto(&record, &all_managed, &configs))
+    let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
+    let index = CenterSkillIndex::new(&all_managed);
+    let configs = agent_skill_configs(store);
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
+        .map_err(AppError::db)?;
+    project_to_dto_with_reconcile(
+        store,
+        &record,
+        &all_managed,
+        &index,
+        &configs,
+        &diag_ctx,
+    )
 }
 
 #[tauri::command]
@@ -837,9 +1873,19 @@ pub async fn add_linked_workspace(
         };
 
         store.insert_project(&record).map_err(AppError::db)?;
-        let all_managed = store.get_all_skills().map_err(AppError::db)?;
+        let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
+        let index = CenterSkillIndex::new(&all_managed);
         let configs = agent_skill_configs(&store);
-        Ok(project_to_dto(&record, &all_managed, &configs))
+        let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(&store)
+            .map_err(AppError::db)?;
+        project_to_dto_with_reconcile(
+            &store,
+            &record,
+            &all_managed,
+            &index,
+            &configs,
+            &diag_ctx,
+        )
     })
     .await?
 }
@@ -851,6 +1897,17 @@ pub async fn remove_project(store: State<'_, Arc<SkillStore>>, id: String) -> Re
 }
 
 pub fn remove_project_internal(store: &SkillStore, id: String) -> Result<(), AppError> {
+    let _ = store.in_write_transaction(|conn| {
+        conn.execute(
+            "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+            rusqlite::params![
+                project_reconcile_epoch_key(&id),
+                project_reconcile_proc_key(&id),
+                legacy_project_reconcile_gen_key(&id),
+            ],
+        )?;
+        Ok(())
+    });
     store.delete_project(&id).map_err(AppError::db)
 }
 
@@ -967,15 +2024,17 @@ pub fn get_project_skills_internal(
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Workspace not found"))?;
 
-    let configs = agent_skill_configs(&store);
-    let mut skills = read_workspace_skills(&record, &configs);
-
-    let all_managed = store.get_all_skills().unwrap_or_default();
+    let configs = agent_skill_configs(store);
+    let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
+    let index = CenterSkillIndex::new(&all_managed);
     let tags_map = store.get_tags_map().unwrap_or_default();
-    for skill in &mut skills {
-        let matched = find_best_center_match(skill, &all_managed);
-        skill.in_center = matched.is_some();
-        skill.center_skill_id = matched.map(|m| m.id.clone());
+
+    let mut scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
+    for skill in &mut scan.skills {
+        let matched = skill
+            .center_skill_id
+            .as_deref()
+            .and_then(|id| index.by_id(id));
         skill.tags = skill
             .center_skill_id
             .as_ref()
@@ -984,7 +2043,76 @@ pub fn get_project_skills_internal(
         skill.sync_status = classify_sync_status(skill, matched);
     }
 
-    Ok(skills)
+    Ok(scan.skills)
+}
+
+#[tauri::command]
+pub async fn get_project_detail(
+    store: State<'_, Arc<SkillStore>>,
+    project_id: String,
+) -> Result<ProjectDetailDto, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        get_project_detail_internal(&store, &project_id)
+    })
+    .await?
+}
+
+/// Load a project's full detail (summary, available agent targets, scanned
+/// skills, and non-blocking overlap / frontmatter name-collision diagnostics)
+/// while reconciling its deployments into `deployment_targets` and `deployments`.
+pub fn get_project_detail_internal(
+    store: &SkillStore,
+    project_id: &str,
+) -> Result<ProjectDetailDto, AppError> {
+    let record = store
+        .get_project_by_id(project_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found("Workspace not found"))?;
+
+    let configs = agent_skill_configs(store);
+    let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
+    let index = CenterSkillIndex::new(&all_managed);
+    let tags_map = store.get_tags_map().unwrap_or_default();
+
+    let mut scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
+    for skill in &mut scan.skills {
+        let matched = skill
+            .center_skill_id
+            .as_deref()
+            .and_then(|id| index.by_id(id));
+        skill.tags = skill
+            .center_skill_id
+            .as_ref()
+            .and_then(|skill_id| tags_map.get(skill_id).cloned())
+            .unwrap_or_default();
+        skill.sync_status = classify_sync_status(skill, matched);
+    }
+
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
+        .map_err(AppError::db)?;
+    let diagnostics = deployment_diagnostics::diagnose_project_skills_with_full_context(
+        &record,
+        &scan.skills,
+        &all_managed,
+        &diag_ctx,
+    );
+    let project = build_project_dto(
+        &record,
+        &scan.skills,
+        &index,
+        diagnostics.overlaps.clone(),
+        diagnostics.name_collisions.clone(),
+    );
+    let agents = project_agent_targets_for_record(store, &record);
+
+    Ok(ProjectDetailDto {
+        project,
+        agents,
+        skills: scan.skills,
+        overlaps: diagnostics.overlaps,
+        name_collisions: diagnostics.name_collisions,
+    })
 }
 
 #[tauri::command]
@@ -1172,6 +2300,7 @@ pub fn import_project_skill_to_center_internal(
         outcome.skill_id = Some(existing.id.clone());
         outcome.name = existing.name.clone();
         outcome.central_path = Some(existing.central_path.clone());
+        reconcile_project_by_id(store, &project_id)?;
         return Ok(outcome);
     }
 
@@ -1202,6 +2331,7 @@ pub fn import_project_skill_to_center_internal(
     outcome.skill_id = Some(id);
     outcome.name = result.name;
     outcome.central_path = Some(result.central_path.to_string_lossy().to_string());
+    reconcile_project_by_id(store, &project_id)?;
     Ok(outcome)
 }
 
@@ -1374,6 +2504,7 @@ fn update_project_skill_from_center_internal(
         sync_engine::ReplacePolicy::UserConfirmed,
     )
     .map_err(AppError::io)?;
+    reconcile_project_by_id(store, project_id)?;
     Ok(())
 }
 
@@ -1387,22 +2518,34 @@ pub async fn toggle_project_skill(
 ) -> Result<(), AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_safe_skill_relative_path(&skill_relative_path)?;
-
-        let record = store
-            .get_project_by_id(&project_id)
-            .map_err(AppError::db)?
-            .ok_or_else(|| AppError::not_found("Workspace not found"))?;
-
-        let (skills_dir, disabled_dir) = resolve_agent_skills_roots(&store, &record, &agent)
-            .ok_or_else(|| AppError::not_found(format!("Unknown agent: {}", agent)))?;
-        let disabled_dir = disabled_dir.ok_or_else(|| {
-            AppError::invalid_input("This workspace does not support disabling skills")
-        })?;
-
-        set_project_skill_enabled_state(&skills_dir, &disabled_dir, &skill_relative_path, enabled)
+        toggle_project_skill_internal(&store, &project_id, &skill_relative_path, &agent, enabled)
     })
     .await?
+}
+
+pub fn toggle_project_skill_internal(
+    store: &SkillStore,
+    project_id: &str,
+    skill_relative_path: &str,
+    agent: &str,
+    enabled: bool,
+) -> Result<(), AppError> {
+    ensure_safe_skill_relative_path(skill_relative_path)?;
+
+    let record = store
+        .get_project_by_id(project_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found("Workspace not found"))?;
+
+    let (skills_dir, disabled_dir) = resolve_agent_skills_roots(store, &record, agent)
+        .ok_or_else(|| AppError::not_found(format!("Unknown agent: {}", agent)))?;
+    let disabled_dir = disabled_dir.ok_or_else(|| {
+        AppError::invalid_input("This workspace does not support disabling skills")
+    })?;
+
+    set_project_skill_enabled_state(&skills_dir, &disabled_dir, skill_relative_path, enabled)?;
+    reconcile_project_by_id(store, project_id)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1462,6 +2605,7 @@ pub fn delete_project_skill_internal(
         ensure_removable(store, &record, &target)?;
     }
     remove_workspace_skill_target(&target)?;
+    reconcile_project_by_id(store, &project_id)?;
     Ok(())
 }
 
@@ -1486,7 +2630,9 @@ pub fn remove_planned_project_copy(
     if !force {
         ensure_removable(store, &record, &path)?;
     }
-    remove_workspace_skill_target(&path)
+    remove_workspace_skill_target(&path)?;
+    reconcile_project_by_id(store, project_id)?;
+    Ok(())
 }
 
 /// Refuse unless what sits at `target` is a scanned project skill whose
@@ -1658,8 +2804,13 @@ pub struct ProjectDeployTarget {
     pub state: ProjectDeployState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync_status: Option<String>,
+    /// Non-blocking overlap and frontmatter name-collision warnings (F8).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip)]
     source: PathBuf,
+    #[serde(skip)]
+    project_id: String,
 }
 
 /// Decide, without writing, what deploying `skill_ids` to `agents` in a
@@ -1709,8 +2860,11 @@ pub fn plan_project_deploy(
     let configs = agent_skill_configs(store);
     let variants = read_workspace_skills(&project, &configs);
     let all_managed = store.get_all_skills().map_err(AppError::db)?;
+    let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
+        .map_err(AppError::db)?;
 
     let mut plan = Vec::new();
+    let mut plan_meta: Vec<(SkillRecord, String, String)> = Vec::new();
     for skill_id in skill_ids {
         let skill = store
             .get_skill_by_id(skill_id)
@@ -1752,15 +2906,24 @@ pub fn plan_project_deploy(
                     }
                 }
             };
+            let target_path_str = path.to_string_lossy().to_string();
+            let rel_dir = configs
+                .iter()
+                .find(|cfg| cfg.key == group.key)
+                .map(|cfg| cfg.relative_skills_dir.clone())
+                .unwrap_or_else(|| group.skills_root.clone());
+            plan_meta.push((skill.clone(), rel_dir, dir_name.clone()));
             plan.push(ProjectDeployTarget {
                 skill_id: skill.id.clone(),
                 skill: skill.name.clone(),
                 agent: group.key.clone(),
                 shared_by: group.shared_by.clone(),
-                path: path.to_string_lossy().to_string(),
+                path: target_path_str,
                 state,
                 sync_status,
+                warnings: Vec::new(),
                 source: source.clone(),
+                project_id: project.id.clone(),
             });
         }
     }
@@ -1801,6 +2964,33 @@ pub fn plan_project_deploy(
             collisions,
         ));
     }
+
+    // Evaluate non-blocking overlap & frontmatter name-collision warnings across
+    // the effective combined set (existing active skills + all proposed batch entries) (`CODEX-19`).
+    let candidates: Vec<deployment_diagnostics::PlannedDeployCandidate<'_>> = plan
+        .iter()
+        .zip(&plan_meta)
+        .map(|(target, (skill, rel_dir, rel_path))| {
+            deployment_diagnostics::PlannedDeployCandidate {
+                skill,
+                agent_group: &target.agent,
+                relative_dir: rel_dir,
+                relative_path: rel_path,
+                target_path: &target.path,
+            }
+        })
+        .collect();
+    let batch_warnings = deployment_diagnostics::diagnose_planned_deploy_batch_with_full_context(
+        &project,
+        &variants,
+        &all_managed,
+        &diag_ctx,
+        &candidates,
+    );
+    for (target, warnings) in plan.iter_mut().zip(batch_warnings) {
+        target.warnings = warnings;
+    }
+
     Ok(plan)
 }
 
@@ -1838,6 +3028,7 @@ pub fn apply_project_deploy(
     let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
     // Two agents can resolve to the same project skills root; write it once.
     let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut touched_projects: std::collections::HashSet<String> = std::collections::HashSet::new();
     for target in plan
         .iter()
         .filter(|target| target.state == ProjectDeployState::Create)
@@ -1857,6 +3048,12 @@ pub fn apply_project_deploy(
             sync_engine::ReplacePolicy::NoClobber,
         )
         .map_err(AppError::io)?;
+        if !target.project_id.is_empty() {
+            touched_projects.insert(target.project_id.clone());
+        }
+    }
+    for project_id in touched_projects {
+        reconcile_project_by_id(store, &project_id)?;
     }
     Ok(())
 }
@@ -2790,7 +3987,7 @@ mod add_project_tests {
     use tempfile::tempdir;
 
     #[test]
-    fn add_project_creates_skill_roots_and_stores_the_canonical_path() {
+    fn add_project_does_not_create_claude_skill_roots_and_stores_the_canonical_path() {
         let tmp = tempdir().unwrap();
         let project_dir = tmp.path().join("repo");
         fs::create_dir(&project_dir).unwrap();
@@ -2801,8 +3998,12 @@ mod add_project_tests {
         let canonical = dunce::canonicalize(&project_dir).unwrap();
         assert_eq!(dto.path, canonical.to_string_lossy());
         assert_eq!(dto.name, "repo");
-        assert!(project_dir.join(".claude/skills").is_dir());
-        assert!(project_dir.join(".claude/skills-disabled").is_dir());
+        assert!(
+            !project_dir.join(".claude").exists(),
+            "F10: add_project must not create empty .claude/skills* folders"
+        );
+        assert!(!project_dir.join(".claude/skills").exists());
+        assert!(!project_dir.join(".claude/skills-disabled").exists());
         assert_eq!(store.get_all_projects().unwrap().len(), 1);
     }
 
@@ -2890,6 +4091,8 @@ mod project_plan_tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             central_repo::set_test_base_dir_override(None);
+            central_repo::set_test_home_dir_override(None);
+            central_repo::set_test_config_path_override(None);
         }
     }
 
@@ -2899,6 +4102,8 @@ mod project_plan_tests {
         let guard = central_repo::test_base_dir_lock();
         let tmp = tempdir().unwrap();
         central_repo::set_test_base_dir_override(Some(tmp.path().join("center")));
+        central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(tmp.path().join("config.json")));
         let store = SkillStore::new(&tmp.path().join("skills.db")).unwrap();
         let overrides: serde_json::Map<String, serde_json::Value> = installed_agents
             .iter()
@@ -3223,6 +4428,7 @@ mod project_plan_tests {
         let fx = fixture(&["claude_code"]);
         let demo = library_skill(&fx, "s-demo", "demo", "# Demo");
         let skills = fx.repo.join(".claude/skills");
+        fs::create_dir_all(&skills).unwrap();
         let link = skills.join("demo");
 
         for (label, body) in [("different", "# Someone else's demo"), ("identical", "# Demo")] {
@@ -3538,5 +4744,678 @@ mod project_plan_tests {
         assert!(conversion.converted.is_empty());
         assert!(conversion.error.is_none());
         assert!(is_link(), "existing project links are not converted");
+    }
+
+    #[test]
+    fn project_deploy_reconciles_unified_deployments_and_appears_on_managed_skill_dto() {
+        let fx = fixture(&["claude_code"]);
+        let demo = library_skill(&fx, "s-demo", "demo", "# Demo");
+
+        // F10: registering a project creates zero .claude/skills* directories.
+        assert!(!fx.repo.join(".claude").exists());
+
+        // Deploying lazily creates `.claude/skills` and reconciles into v10 tables.
+        let plan = plan_project_deploy(
+            &fx.store,
+            &fx.project_id,
+            &ids(&[&demo]),
+            &["claude_code".into()],
+        )
+        .unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+
+        assert!(fx.repo.join(".claude/skills/demo/SKILL.md").is_file());
+        assert!(!fx.repo.join(".claude/skills-disabled").exists());
+
+        let targets = fx
+            .store
+            .list_deployment_targets_for_project(&fx.project_id)
+            .unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].kind, TargetKind::ProjectDir);
+        assert_eq!(targets[0].instance_key.as_deref(), Some(".claude/skills"));
+
+        let dto = crate::commands::skills::managed_skill_by_id(&fx.store, &demo.id).unwrap();
+        assert_eq!(dto.deployments.len(), 1);
+        assert_eq!(dto.deployments[0].target_kind, "project_dir");
+        assert_eq!(dto.deployments[0].project_id.as_deref(), Some(fx.project_id.as_str()));
+        assert_eq!(dto.deployments[0].project_name.as_deref(), Some("repo"));
+        assert!(dto.deployments[0].enabled);
+
+        // Disabling lazily creates `.claude/skills-disabled` and flips enabled = false in DB.
+        toggle_project_skill_internal(&fx.store, &fx.project_id, "demo", "claude_code", false)
+            .unwrap();
+        assert!(fx.repo.join(".claude/skills-disabled/demo/SKILL.md").is_file());
+        let disabled_dto =
+            crate::commands::skills::managed_skill_by_id(&fx.store, &demo.id).unwrap();
+        assert_eq!(disabled_dto.deployments.len(), 1);
+        assert!(!disabled_dto.deployments[0].enabled);
+
+        // Unmatched project-local skill lands in target_entries as agent_authored.
+        write_skill(&fx.repo.join(".claude/skills/authored-here"), "authored-here", "# local");
+        let _ = get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        let entries = fx.store.list_target_entries(Some(&targets[0].id)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].relative_path, "authored-here");
+        assert_eq!(entries[0].ownership_class, OwnershipClass::AgentAuthored);
+        assert_eq!(entries[0].user_disposition, UserDisposition::Inbox);
+
+        // Removing the project cascades out deployment_targets and deployments without touching disk.
+        remove_project_internal(&fx.store, fx.project_id.clone()).unwrap();
+        let after_remove =
+            crate::commands::skills::managed_skill_by_id(&fx.store, &demo.id).unwrap();
+        assert!(after_remove.deployments.is_empty());
+        assert!(fx.repo.join(".claude/skills-disabled/demo/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn project_detail_and_deploy_plan_surface_overlaps_and_name_collisions() {
+        let fx = fixture(&["claude_code"]);
+        let handoff = library_skill(&fx, "s-handoff", "handoff", "# Handoff");
+
+        // Deploy handoff globally for claude_code (present on disk as an active global copy).
+        let global_path = fx._tmp.path().join("global/claude_code/handoff");
+        write_skill(&global_path, "handoff", "# Handoff");
+        fx.store
+            .insert_target(&crate::core::skill_store::SkillTargetRecord {
+                id: "t-global-handoff".to_string(),
+                skill_id: handoff.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: global_path.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: handoff.content_hash.clone(),
+            })
+            .unwrap();
+
+        // Also place a colliding project-only skill declaring the same frontmatter `name: handoff`.
+        write_skill(&fx.repo.join(".claude/skills/handoff-2"), "handoff", "# Second handoff");
+
+        // Planning deploy of `handoff` warns about both global overlap and frontmatter collision.
+        let plan = plan_project_deploy(
+            &fx.store,
+            &fx.project_id,
+            &ids(&[&handoff]),
+            &["claude_code".into()],
+        )
+        .unwrap();
+        assert_eq!(plan.len(), 1);
+        assert!(
+            plan[0].warnings.iter().any(|w| w.contains("Global + project overlap")),
+            "expected overlap warning, got {:?}",
+            plan[0].warnings
+        );
+        assert!(
+            plan[0].warnings.iter().any(|w| w.contains("Frontmatter name collision")),
+            "expected collision warning, got {:?}",
+            plan[0].warnings
+        );
+
+        // Apply deploy and verify get_project_detail_internal reports both diagnostics cleanly.
+        apply_project_deploy(&fx.store, &plan).unwrap();
+        let detail = get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        assert!(
+            detail.overlaps.iter().any(|o| o.agent_key == "claude_code" && o.frontmatter_name == "handoff"),
+            "expected overlap in detail, got {:?}",
+            detail.overlaps
+        );
+        assert_eq!(detail.name_collisions.len(), 1);
+        assert_eq!(detail.name_collisions[0].frontmatter_name, "handoff");
+        assert_eq!(detail.name_collisions[0].entries.len(), 2);
+    }
+
+    #[test]
+    fn get_managed_skills_batches_global_and_project_copy_deployments() {
+        let fx = fixture(&["antigravity", "claude_code"]);
+        let ux = library_skill(&fx, "s-ux", "lingotorte-ux", "# UX");
+
+        // Global claude_code deployment + copy-mode project deployment in .agents/skills (Antigravity).
+        let global_path = fx._tmp.path().join("global/claude_code/lingotorte-ux");
+        fx.store
+            .insert_target(&crate::core::skill_store::SkillTargetRecord {
+                id: "t-global-ux".to_string(),
+                skill_id: ux.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: global_path.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(50),
+                last_error: None,
+                source_hash: ux.content_hash.clone(),
+            })
+            .unwrap();
+
+        let plan = plan_project_deploy(
+            &fx.store,
+            &fx.project_id,
+            &ids(&[&ux]),
+            &["antigravity".into()],
+        )
+        .unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+
+        let managed = crate::commands::skills::get_managed_skills_internal(&fx.store).unwrap();
+        assert_eq!(managed.len(), 1);
+        let dto = &managed[0];
+        // Backward-compatible global `targets` stays intact.
+        assert_eq!(dto.targets.len(), 1);
+        assert_eq!(dto.targets[0].tool, "claude_code");
+        // Unified `deployments` includes both global_agent and project_dir (copy mode).
+        assert_eq!(dto.deployments.len(), 2);
+        assert!(dto
+            .deployments
+            .iter()
+            .any(|d| d.target_kind == "global_agent" && d.agent_key == "claude_code"));
+        assert!(dto.deployments.iter().any(|d| {
+            d.target_kind == "project_dir"
+                && d.instance_key.as_deref() == Some(".agents/skills")
+                && d.mode == "copy"
+                && d.project_id.as_deref() == Some(fx.project_id.as_str())
+        }));
+    }
+
+    fn create_test_dir_link(target: &Path, link: &Path) {
+        if let Some(parent) = link.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        #[cfg(windows)]
+        junction::create(target, link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[test]
+    fn r1_agy5_center_skill_index_resolves_symlinks_copies_and_reconcile_in_single_pass() {
+        let fx = fixture(&["claude_code"]);
+        let s_link = library_skill(&fx, "s-link", "linked-one", "# Linked");
+        let s_copy = library_skill(&fx, "s-copy", "copied-one", "# Copied");
+
+        // Symlink/junction + copy inside the same project.
+        let link_dest = fx.repo.join(".claude/skills/linked-one");
+        create_test_dir_link(Path::new(&s_link.central_path), &link_dest);
+        write_skill(&fx.repo.join(".claude/skills/copied-one"), "copied-one", "# Copied");
+
+        let detail = get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        assert_eq!(detail.skills.len(), 2);
+        let linked_dto = detail.skills.iter().find(|s| s.dir_name == "linked-one").unwrap();
+        let copied_dto = detail.skills.iter().find(|s| s.dir_name == "copied-one").unwrap();
+        assert_eq!(linked_dto.center_skill_id.as_deref(), Some(s_link.id.as_str()));
+        assert_eq!(copied_dto.center_skill_id.as_deref(), Some(s_copy.id.as_str()));
+        assert_eq!(detail.project.sync_health.in_sync, 2);
+
+        let all_deps = fx.store.list_all_skill_deployment_projections().unwrap();
+        assert_eq!(all_deps.len(), 2);
+    }
+
+    #[test]
+    fn r1_agy7_codex11_forgotten_external_owned_survives_rescan_and_enabled_beats_disabled() {
+        let fx = fixture(&["claude_code"]);
+        let forgotten_skill = library_skill(&fx, "s-forget", "forget-me", "# Forget");
+        let dual_skill = library_skill(&fx, "s-dual", "dual-copy", "# Dual");
+
+        // Deploy `forget-me` in copy mode and reconcile.
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+        let plan = plan_project_deploy(
+            &fx.store,
+            &fx.project_id,
+            &ids(&[&forgotten_skill]),
+            &["claude_code".into()],
+        )
+        .unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+
+        let deps = fx.store.list_deployments_for_skill(&forgotten_skill.id).unwrap();
+        assert_eq!(deps.len(), 1);
+        let target_id = deps[0].target_id.clone();
+
+        // Forget DB-only with external_owned disposition (disk untouched).
+        fx.store
+            .forget_deployment_db_only(&deps[0].id, true)
+            .unwrap()
+            .expect("deployment should be forgotten");
+        assert!(fx.repo.join(".claude/skills/forget-me/SKILL.md").is_file());
+
+        // Subsequent project reads MUST NOT reclaim it as a deployment.
+        let detail = get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        assert!(fx
+            .store
+            .list_deployments_for_skill(&forgotten_skill.id)
+            .unwrap()
+            .is_empty());
+        let entries = fx.store.list_target_entries(Some(&target_id)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].relative_path, "forget-me");
+        assert_eq!(entries[0].user_disposition, UserDisposition::ExternalOwned);
+        assert_eq!(entries[0].ownership_class, OwnershipClass::ThirdParty);
+        let forget_dto = detail.skills.iter().find(|s| s.dir_name == "forget-me").unwrap();
+        assert!(forget_dto.center_skill_id.is_none());
+
+        // Repeat via get_projects_internal as well.
+        get_projects_internal(&fx.store).unwrap();
+        assert!(fx
+            .store
+            .list_deployments_for_skill(&forgotten_skill.id)
+            .unwrap()
+            .is_empty());
+
+        // AGY-7: when BOTH enabled and disabled copies exist on disk, enabled=true wins!
+        write_skill(&fx.repo.join(".claude/skills/dual-copy"), "dual-copy", "# Dual");
+        write_skill(
+            &fx.repo.join(".claude/skills-disabled/dual-copy"),
+            "dual-copy",
+            "# Dual",
+        );
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        let dual_deps = fx.store.list_deployments_for_skill(&dual_skill.id).unwrap();
+        assert_eq!(dual_deps.len(), 1);
+        assert!(
+            dual_deps[0].enabled,
+            "enabled=true copy must win over disabled shadow"
+        );
+    }
+
+    #[test]
+    fn r1_codex12_edited_copy_preserves_identity_and_foreign_symlink_never_rebinds() {
+        let fx = fixture(&["claude_code"]);
+        let skill_a = library_skill(&fx, "s-a", "skill-a", "# Content A");
+        let skill_b = library_skill(&fx, "s-b", "skill-b", "# Content B");
+
+        // 1. Deploy skill_a in copy mode and record original deployment metadata.
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+        let plan = plan_project_deploy(
+            &fx.store,
+            &fx.project_id,
+            &ids(&[&skill_a]),
+            &["claude_code".into()],
+        )
+        .unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+
+        let before = fx.store.list_deployments_for_skill(&skill_a.id).unwrap();
+        assert_eq!(before.len(), 1);
+        let mut pinned = before[0].clone();
+        pinned.synced_at = Some(123_456);
+        pinned.source_hash = Some("original-hash-a".to_string());
+        pinned.deployed_tree_oid = Some("oid-a".to_string());
+        fx.store.upsert_deployment(&pinned).unwrap();
+
+        // Overwrite deployed copy of skill_a with the exact bytes of skill_b!
+        let copy_dir = fx.repo.join(".claude/skills/skill-a");
+        fs::write(
+            copy_dir.join("SKILL.md"),
+            fs::read_to_string(Path::new(&skill_b.central_path).join("SKILL.md")).unwrap(),
+        )
+        .unwrap();
+
+        // Rescan must preserve skill_a identity and original sync metadata.
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        let after_a = fx.store.list_deployments_for_skill(&skill_a.id).unwrap();
+        assert_eq!(after_a.len(), 1, "edited copy must stay bound to skill_a");
+        assert_eq!(after_a[0].synced_at, Some(123_456));
+        assert_eq!(after_a[0].source_hash.as_deref(), Some("original-hash-a"));
+        assert_eq!(after_a[0].deployed_tree_oid.as_deref(), Some("oid-a"));
+        assert!(
+            fx.store.list_deployments_for_skill(&skill_b.id).unwrap().is_empty(),
+            "edited copy of A must NEVER be reassigned to B"
+        );
+
+        // 2. Newly discovered symlink pointing OUTSIDE central_repo (even with bytes matching skill_b)
+        //    must be classified as OwnershipClass::ThirdParty and NEVER matched to skill_b.
+        let external_dir = fx._tmp.path().join("third-party/ext-b");
+        write_skill(&external_dir, "skill-b", "# Content B");
+        let foreign_link = fx.repo.join(".claude/skills/foreign-b");
+        create_test_dir_link(&external_dir, &foreign_link);
+
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        assert!(fx.store.list_deployments_for_skill(&skill_b.id).unwrap().is_empty());
+        let target_id = target_registry::project_dir_target_id(&fx.project_id, ".claude/skills");
+        let entries = fx.store.list_target_entries(Some(&target_id)).unwrap();
+        let foreign_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "foreign-b")
+            .expect("foreign symlink should be recorded in target_entries");
+        assert_eq!(foreign_entry.ownership_class, OwnershipClass::ThirdParty);
+        assert!(foreign_entry.matched_skill_id.is_none());
+
+        // 3. Tracked symlink repointed to an external dir becomes `status = 'foreign_replaced'`.
+        let bound_link = fx.repo.join(".claude/skills/bound-a");
+        create_test_dir_link(Path::new(&skill_a.central_path), &bound_link);
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        let bound_dep = fx
+            .store
+            .list_deployments_for_target(&target_id)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.relative_path == "bound-a")
+            .expect("bound symlink deployment should exist");
+        assert_eq!(bound_dep.skill_id, skill_a.id);
+        assert_eq!(bound_dep.status, "ok");
+
+        // Repoint bound-a to external_dir.
+        sync_engine::remove_target(&bound_link).unwrap();
+        create_test_dir_link(&external_dir, &bound_link);
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        let replaced_dep = fx
+            .store
+            .list_deployments_for_target(&target_id)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.relative_path == "bound-a")
+            .expect("foreign-replaced deployment must be retained");
+        assert_eq!(replaced_dep.skill_id, skill_a.id);
+        assert_eq!(replaced_dep.status, "foreign_replaced");
+    }
+
+    #[test]
+    fn r1_codex13_offline_root_and_dangling_symlink_preserve_durable_deployments() {
+        let fx = fixture(&["claude_code"]);
+        let skill_copy = library_skill(&fx, "s-copy", "copy-skill", "# Copy");
+        let skill_link = library_skill(&fx, "s-link", "link-skill", "# Link");
+
+        // Deploy one copy and one symlink/junction.
+        write_skill(&fx.repo.join(".claude/skills/copy-skill"), "copy-skill", "# Copy");
+        let link_path = fx.repo.join(".claude/skills/link-skill");
+        create_test_dir_link(Path::new(&skill_link.central_path), &link_path);
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+
+        let target_id = target_registry::project_dir_target_id(&fx.project_id, ".claude/skills");
+        assert_eq!(fx.store.list_deployments_for_target(&target_id).unwrap().len(), 2);
+
+        // 1. Move project root temporarily offline -> listing projects must NOT prune targets or deployments.
+        let offline_path = fx._tmp.path().join("repo-offline");
+        fs::rename(&fx.repo, &offline_path).unwrap();
+        let projects = get_projects_internal(&fx.store).unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(
+            fx.store.list_deployment_targets_for_project(&fx.project_id).unwrap().len(),
+            1,
+            "offline project target must not be pruned"
+        );
+        assert_eq!(
+            fx.store.list_deployments_for_target(&target_id).unwrap().len(),
+            2,
+            "offline project deployments must not be pruned"
+        );
+
+        // Bring project back online.
+        fs::rename(&offline_path, &fx.repo).unwrap();
+
+        // 2. Break `link-skill`'s target while retaining the link itself -> must mark `status = 'missing'`, not delete!
+        fs::remove_dir_all(&skill_link.central_path).unwrap();
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+
+        let deps = fx.store.list_deployments_for_target(&target_id).unwrap();
+        assert_eq!(deps.len(), 2, "dangling link deployment must be retained as missing");
+        let dangling_dep = deps.iter().find(|d| d.skill_id == skill_link.id).unwrap();
+        assert_eq!(dangling_dep.status, "missing");
+        let healthy_dep = deps.iter().find(|d| d.skill_id == skill_copy.id).unwrap();
+        assert_eq!(healthy_dep.status, "ok");
+    }
+
+    #[test]
+    fn r1_codex19_plan_project_deploy_warns_on_batch_frontmatter_collision() {
+        let fx = fixture(&["claude_code"]);
+        // Two distinct library skills with different dir names (`handoff`, `handoff-2`)
+        // that both declare `name: handoff` in their SKILL.md frontmatter.
+        let dir_1 = fx._tmp.path().join("center/handoff");
+        let dir_2 = fx._tmp.path().join("center/handoff-2");
+        write_skill(&dir_1, "handoff", "# First");
+        write_skill(&dir_2, "handoff", "# Second");
+        let s1 = make_library_record("s-h1", "handoff", &dir_1);
+        let s2 = make_library_record("s-h2", "handoff-2", &dir_2);
+        fx.store.insert_skill(&s1).unwrap();
+        fx.store.insert_skill(&s2).unwrap();
+
+        let plan = plan_project_deploy(
+            &fx.store,
+            &fx.project_id,
+            &ids(&[&s1, &s2]),
+            &["claude_code".into()],
+        )
+        .unwrap();
+        assert_eq!(plan.len(), 2);
+        assert!(
+            plan[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("Frontmatter name collision") && w.contains("handoff-2")),
+            "expected batch collision warning on plan[0], got {:?}",
+            plan[0].warnings
+        );
+        assert!(
+            plan[1]
+                .warnings
+                .iter()
+                .any(|w| w.contains("Frontmatter name collision") && w.contains("handoff")),
+            "expected batch collision warning on plan[1], got {:?}",
+            plan[1].warnings
+        );
+    }
+
+    #[test]
+    fn r2_m4_older_empty_scan_preserves_newer_committed_deployment() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = fx._tmp.path().join("center/fresh-skill");
+        write_skill(&skill_dir, "fresh-skill", "# Fresh");
+        let skill = make_library_record("s-fresh", "fresh-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let record = fx.store.get_project_by_id(&fx.project_id).unwrap().unwrap();
+        let configs = agent_skill_configs(&fx.store);
+        let all_managed = fx.store.get_all_skills_strict().unwrap();
+        let index = CenterSkillIndex::new(&all_managed);
+
+        // 1. Capture an older empty scan BEFORE the copy exists on disk.
+        let mut older_empty_scan = scan_workspace_with_report(&record, &configs);
+        assert!(older_empty_scan.root_accessible);
+        assert!(older_empty_scan.skills.is_empty());
+
+        // 2. Add the real project copy and commit a newer reconciliation via detail read.
+        write_skill(
+            &fx.repo.join(".claude/skills/fresh-skill"),
+            "fresh-skill",
+            "# Fresh",
+        );
+        get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        assert_eq!(
+            fx.store.list_deployments_for_skill(&skill.id).unwrap().len(),
+            1,
+            "newer detail read must register the project deployment"
+        );
+
+        // 3. Publishing the earlier empty scan must NOT prune the newer committed deployment!
+        reconcile_project_deployments_from_scan(
+            &fx.store,
+            &record,
+            &mut older_empty_scan,
+            &index,
+            &configs,
+        )
+        .unwrap();
+
+        let remaining = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "older empty scan must preserve the newer committed deployment"
+        );
+        assert_eq!(remaining[0].relative_path, "fresh-skill");
+    }
+
+    #[test]
+    fn r2_signoff_m4_fresh_process_after_high_prior_generation_reconciles_and_populates_center_ids() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = fx._tmp.path().join("center/restart-skill");
+        write_skill(&skill_dir, "restart-skill", "# Restart");
+        let skill = make_library_record("s-restart", "restart-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        // Process 1 runs 10 detail reads, leaving durable epoch = 10 and proc gen = 11.
+        for _ in 0..10 {
+            get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        }
+        fx.store
+            .set_setting(
+                &project_reconcile_proc_key(&fx.project_id),
+                "prior-process-boot-id:11",
+            )
+            .unwrap();
+        fx.store
+            .set_setting(&legacy_project_reconcile_gen_key(&fx.project_id), "11")
+            .unwrap();
+
+        // Add a matching skill on disk after Process 1 exited.
+        write_skill(
+            &fx.repo.join(".claude/skills/restart-skill"),
+            "restart-skill",
+            "# Restart",
+        );
+
+        // Re-open the same on-disk SQLite DB and simulate Process 2 with a fresh
+        // `process_boot_id` and `observed_gen = 1` (much lower than Process 1's 11).
+        let reopened = SkillStore::new(&fx._tmp.path().join("skills.db")).unwrap();
+        let record = reopened.get_project_by_id(&fx.project_id).unwrap().unwrap();
+        let configs = agent_skill_configs(&reopened);
+        let all_managed = reopened.get_all_skills_strict().unwrap();
+        let index = CenterSkillIndex::new(&all_managed);
+
+        let mut fresh_proc_scan = scan_workspace_with_report(&record, &configs);
+        fresh_proc_scan.process_boot_id = "fresh-process-boot-id".to_string();
+        fresh_proc_scan.observed_gen = 1;
+        fresh_proc_scan.pre_scan_db_epoch =
+            Some(read_project_reconcile_epoch(&reopened, &record.id));
+
+        reconcile_project_deployments_from_scan(
+            &reopened,
+            &record,
+            &mut fresh_proc_scan,
+            &index,
+            &configs,
+        )
+        .unwrap();
+
+        assert_eq!(fresh_proc_scan.skills.len(), 1);
+        assert!(
+            fresh_proc_scan.skills[0].in_center,
+            "fresh process scan must populate in_center = true"
+        );
+        assert_eq!(
+            fresh_proc_scan.skills[0].center_skill_id.as_deref(),
+            Some("s-restart")
+        );
+        let deps = reopened.list_deployments_for_skill("s-restart").unwrap();
+        assert_eq!(
+            deps.len(),
+            1,
+            "fresh process with low observed_gen must reconcile and persist deployment"
+        );
+
+        // Also verify a concurrent cross-process commit (`pre_scan_db_epoch < current_db_epoch`)
+        // skips pruning the committed row while still populating `in_center` on the scan.
+        let mut raced_scan = scan_workspace_with_report(&record, &configs);
+        raced_scan.process_boot_id = "third-process-boot-id".to_string();
+        raced_scan.observed_gen = 1;
+        raced_scan.pre_scan_db_epoch = Some(0); // older than current_db_epoch
+        raced_scan.skills.clear();
+        reconcile_project_deployments_from_scan(
+            &reopened,
+            &record,
+            &mut raced_scan,
+            &index,
+            &configs,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.list_deployments_for_skill("s-restart").unwrap().len(),
+            1,
+            "concurrent cross-process stale scan must not prune newer committed deployment"
+        );
+    }
+
+    #[test]
+    fn r2_m9_initial_discovery_retries_when_project_agent_dir_was_incomplete() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = fx._tmp.path().join("center/retry-skill");
+        write_skill(&skill_dir, "retry-skill", "# Retry");
+        let skill = make_library_record("s-retry", "retry-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        // Clear the initial reconciliation flag to simulate a fresh v9 -> v10 upgrade.
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    rusqlite::params![PROJECTS_V10_RECONCILED_KEY],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Make `.claude/skills` temporarily incomplete (a regular file instead of a directory)
+        // while the project root itself remains accessible.
+        fs::create_dir_all(fx.repo.join(".claude")).unwrap();
+        let claude_skills = fx.repo.join(".claude/skills");
+        fs::write(&claude_skills, "not a directory").unwrap();
+
+        ensure_projects_reconciled_if_needed(&fx.store);
+        assert!(
+            fx.store.list_deployments_for_skill(&skill.id).unwrap().is_empty(),
+            "incomplete directory yields no deployments yet"
+        );
+        assert_ne!(
+            fx.store
+                .get_setting(PROJECTS_V10_RECONCILED_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "projects_v10_reconciled must remain pending when any scanned agent dir was incomplete"
+        );
+
+        // Once `.claude/skills` becomes readable and contains the skill, the next
+        // unified read retries discovery and registers the deployment + sets the marker!
+        fs::remove_file(&claude_skills).unwrap();
+        write_skill(&claude_skills.join("retry-skill"), "retry-skill", "# Retry");
+
+        ensure_projects_reconciled_if_needed(&fx.store);
+        let deps = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert_eq!(
+            deps.len(),
+            1,
+            "second ensure_projects_reconciled_if_needed must discover the now-readable deployment"
+        );
+        assert_eq!(
+            fx.store
+                .get_setting(PROJECTS_V10_RECONCILED_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("1"),
+            "projects_v10_reconciled must be set once all scanned dirs complete cleanly"
+        );
+    }
+
+    fn make_library_record(id: &str, name: &str, central_path: &Path) -> SkillRecord {
+        SkillRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: None,
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: central_path.to_string_lossy().to_string(),
+            content_hash: crate::core::content_hash::hash_directory(central_path).ok(),
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        }
     }
 }

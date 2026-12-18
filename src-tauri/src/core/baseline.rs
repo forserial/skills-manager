@@ -59,6 +59,8 @@ pub enum Origin {
     Merge,
     /// Rebuilt after the fact from the skill's recorded source revision.
     Backfill,
+    /// A local snapshot for a non-git (`local` or `import`) skill (sm-w5y.2).
+    Checkpoint,
     /// An origin written by a newer build. Kept readable, never written.
     #[serde(other)]
     Other,
@@ -100,6 +102,8 @@ pub struct BaselineSummary {
     pub origin: Origin,
     pub recorded_at: i64,
     pub file_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_note: Option<String>,
 }
 
 impl Baseline {
@@ -109,6 +113,7 @@ impl Baseline {
             origin: self.origin,
             recorded_at: self.recorded_at,
             file_count: self.files.len(),
+            checkpoint_note: None,
         }
     }
 }
@@ -232,6 +237,7 @@ fn build_record(
     Ok(BaselineRecord {
         baseline: build(skill_id, revision, origin, staged_dir)?,
         gitignores: Some(ignore_files_of(staged_dir)?),
+        checkpoint_note: None,
     })
 }
 
@@ -260,15 +266,29 @@ pub fn record_unlocked(
     Ok(record.baseline)
 }
 
-/// The skill's baseline, or `None` when it has none ("baseline unknown").
+/// The skill's upstream baseline (`ForkConcern::Baseline`), or `None` when it
+/// has none ("baseline unknown").
 pub fn load(skill_id: &str) -> Result<Option<Baseline>> {
-    fork_files::read(ForkConcern::Baseline, skill_id)
+    Ok(load_upstream_record(skill_id)?.map(|record| record.baseline))
+}
+
+/// The skill's local checkpoint baseline (`ForkConcern::Checkpoint`), or `None`
+/// when it has none.
+pub fn load_checkpoint(skill_id: &str) -> Result<Option<Baseline>> {
+    Ok(load_checkpoint_record(skill_id)?.map(|record| record.baseline))
+}
+
+/// Whether a `fork-checkpoint.<skill_id>.json` file exists on disk (even if
+/// unreadable). Used to protect shared `baselines.git` refs from upstream cleanup.
+pub(crate) fn has_checkpoint_file(skill_id: &str) -> bool {
+    fork_files::path_for(ForkConcern::Checkpoint, skill_id)
+        .is_ok_and(|path| std::fs::symlink_metadata(&path).is_ok())
 }
 
 /// For reports: the baseline's summary, `None` when absent or unreadable.
 pub fn summary_for(skill_id: &str) -> Option<BaselineSummary> {
-    match load(skill_id) {
-        Ok(baseline) => baseline.map(|b| b.summary()),
+    match load_record(skill_id) {
+        Ok(record) => record.map(|r| r.summary()),
         Err(err) => {
             log::warn!("unreadable baseline for {skill_id}: {err:#}");
             None
@@ -276,7 +296,21 @@ pub fn summary_for(skill_id: &str) -> Option<BaselineSummary> {
     }
 }
 
-/// Drop a skill's baseline: its file and its ref in the base store.
+/// For reports scoped to a skill record: returns upstream baselines for
+/// `git`/`skillssh` skills and `Origin::Checkpoint` baselines for
+/// `local`/`import` skills. A stale upstream baseline left beside a local
+/// skill (e.g. an interrupted keep-local) is ignored.
+pub fn summary_for_skill(skill: &SkillRecord) -> Option<BaselineSummary> {
+    match load_record_for_skill(skill) {
+        Ok(record) => record.map(|r| r.summary()),
+        Err(err) => {
+            log::warn!("unreadable baseline for {}: {err:#}", skill.id);
+            None
+        }
+    }
+}
+
+/// Drop a skill's baseline: its file(s) and its ref in the base store.
 pub fn forget(skill_id: &str) -> Result<()> {
     let _lock = RepoLock::acquire_foreground("forget baseline")?;
     forget_unlocked(skill_id)
@@ -285,6 +319,7 @@ pub fn forget(skill_id: &str) -> Result<()> {
 /// [`forget`] for callers that already hold the repo lock.
 pub fn forget_unlocked(skill_id: &str) -> Result<()> {
     fork_files::remove_unlocked(ForkConcern::Baseline, skill_id)?;
+    fork_files::remove_unlocked(ForkConcern::Checkpoint, skill_id)?;
     forget_base_content(skill_id);
     Ok(())
 }
@@ -318,16 +353,24 @@ fn record_or_forget_unlocked(skill_id: &str, revision: &str, origin: Origin, sta
 
 // ── hooks into the commands that put upstream content into the library ──
 
-fn is_git_source(source_type: &str) -> bool {
+pub(crate) fn is_git_source(source_type: &str) -> bool {
     matches!(source_type, "git" | "skillssh")
 }
 
+pub(crate) fn is_checkpoint_source(source_type: &str) -> bool {
+    matches!(source_type, "local" | "import")
+}
+
 /// Hook for `store_installed_skill_unlocked`: the installer has just written
-/// `installed_dir`, so it is the staged output. A git or skills.sh install
-/// with a known revision records it. Anything else replaced the content with
-/// something that is not upstream's at a known revision (a local install, or
-/// adopt with `--git-url`, which carries no revision), so any earlier
-/// baseline is forgotten. Caller holds the repo lock.
+/// `installed_dir`, so it is the staged output.
+/// - A `git` or `skillssh` install with a known revision records an upstream
+///   `Origin::Install` baseline.
+/// - A `local` or `import` install records an `Origin::Checkpoint` baseline so
+///   in-place edits (e.g. through symlinks) are immediately diffable.
+/// - Anything else (a git adopt without a revision, or a website snapshot)
+///   forgets any earlier baseline.
+///
+/// Caller holds the repo lock.
 pub fn on_installed_unlocked(
     skill_id: &str,
     source_type: &str,
@@ -335,15 +378,38 @@ pub fn on_installed_unlocked(
     installed_dir: &Path,
 ) {
     super::auto_round_state::forget_hold_unlocked(skill_id); // sm-2eo.3
-    match revision.filter(|_| is_git_source(source_type)) {
-        Some(revision) => {
-            record_or_forget_unlocked(skill_id, revision, Origin::Install, installed_dir)
+    if is_git_source(source_type) {
+        if let Err(err) = fork_files::remove_unlocked(ForkConcern::Checkpoint, skill_id) {
+            log::warn!("could not remove stale checkpoint of {skill_id}: {err:#}");
         }
-        None => {
-            if let Err(err) = forget_unlocked(skill_id) {
-                log::warn!("could not forget the baseline of {skill_id}: {err:#}");
+        match revision {
+            Some(revision) => {
+                record_or_forget_unlocked(skill_id, revision, Origin::Install, installed_dir)
+            }
+            None => {
+                if let Err(err) = forget_unlocked(skill_id) {
+                    log::warn!("could not forget the baseline of {skill_id}: {err:#}");
+                }
             }
         }
+        return;
+    }
+
+    if is_checkpoint_source(source_type) {
+        if let Err(err) = fork_files::remove_unlocked(ForkConcern::Baseline, skill_id) {
+            log::warn!("could not remove stale upstream baseline of {skill_id}: {err:#}");
+        }
+        if let Err(err) = record_checkpoint_unlocked(skill_id, installed_dir, None) {
+            log::warn!("could not record the checkpoint baseline of {skill_id}: {err:#}");
+            if let Err(forget_err) = forget_unlocked(skill_id) {
+                log::warn!("could not forget the stale baseline of {skill_id}: {forget_err:#}");
+            }
+        }
+        return;
+    }
+
+    if let Err(err) = forget_unlocked(skill_id) {
+        log::warn!("could not forget the baseline of {skill_id}: {err:#}");
     }
 }
 
@@ -360,6 +426,9 @@ pub fn on_upstream_accepted_unlocked(
     checkout_skill_dir: &Path,
 ) {
     super::auto_round_state::forget_hold_unlocked(skill_id); // sm-2eo.3
+    if let Err(err) = fork_files::remove_unlocked(ForkConcern::Checkpoint, skill_id) {
+        log::warn!("could not remove stale checkpoint of {skill_id}: {err:#}");
+    }
     let result = with_staged(checkout_skill_dir, skill_name, |staged| {
         record_unlocked(skill_id, revision, origin, staged)
     });
@@ -451,12 +520,30 @@ fn restore_local_side(repo: &Repository, skill_id: &str) -> Result<()> {
     }
 }
 
-/// Write `from_id`'s baseline as committed in `commit` as `to_id`'s baseline
-/// on disk; forget `to_id`'s when the commit holds none.
+/// Write `from_id`'s baseline and checkpoint files as committed in `commit` as
+/// `to_id`'s files on disk; forget any file the commit does not hold.
 fn restore_from_commit(repo: &Repository, from_id: &str, to_id: &str, commit: Oid) -> Result<()> {
     let tree = repo.find_commit(commit)?.tree()?;
-    let Ok(entry) = tree.get_path(Path::new(&baseline_rel_path(from_id)?)) else {
-        return forget_unlocked(to_id);
+    let restored_upstream =
+        restore_concern_from_commit(repo, &tree, ForkConcern::Baseline, from_id, to_id)?;
+    let restored_checkpoint =
+        restore_concern_from_commit(repo, &tree, ForkConcern::Checkpoint, from_id, to_id)?;
+    if !restored_upstream && !restored_checkpoint {
+        forget_base_content(to_id);
+    }
+    Ok(())
+}
+
+fn restore_concern_from_commit(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    concern: ForkConcern,
+    from_id: &str,
+    to_id: &str,
+) -> Result<bool> {
+    let Ok(entry) = tree.get_path(Path::new(&concern_rel_path(concern, from_id)?)) else {
+        fork_files::remove_unlocked(concern, to_id)?;
+        return Ok(false);
     };
     let blob = repo.find_blob(entry.id())?;
     // Parse as a baseline to refuse garbage, but write the raw JSON value so
@@ -471,7 +558,8 @@ fn restore_from_commit(repo: &Repository, from_id: &str, to_id: &str, commit: Oi
     }
     let mut value: serde_json::Value = serde_json::from_slice(blob.content())?;
     value["skill_id"] = serde_json::Value::String(to_id.to_string());
-    fork_files::write_unlocked(ForkConcern::Baseline, to_id, &value)
+    fork_files::write_unlocked(concern, to_id, &value)?;
+    Ok(true)
 }
 
 /// The first parent of the newest merge commit reachable from HEAD whose
@@ -520,12 +608,12 @@ fn new_skill_ids_since_head(repo: &Repository, skills_dir: &Path) -> Result<Vec<
     Ok(ids)
 }
 
-/// `.skills-manager/fork-baseline.<id>.json`, relative to the library root.
-fn baseline_rel_path(skill_id: &str) -> Result<String> {
-    let path = fork_files::path_for(ForkConcern::Baseline, skill_id)?;
+/// `.skills-manager/<stem>.<id>.json`, relative to the library root.
+fn concern_rel_path(concern: ForkConcern, skill_id: &str) -> Result<String> {
+    let path = fork_files::path_for(concern, skill_id)?;
     let name = path
         .file_name()
-        .context("baseline path has no file name")?
+        .context("fork file path has no file name")?
         .to_string_lossy()
         .to_string();
     Ok(format!("{METADATA_DIR}/{name}"))
@@ -606,7 +694,7 @@ pub fn rebuild(
 
     let mut skills = Vec::with_capacity(targets.len());
     for skill in &targets {
-        let entry = if all && !force && matches!(load(&skill.id), Ok(Some(_))) {
+        let entry = if all && !force && matches!(load_upstream_record(&skill.id), Ok(Some(_))) {
             skipped(skill, "already has a baseline (pass --force to rebuild it)")
         } else if pending.contains(&skill.id) {
             skipped(
@@ -822,6 +910,13 @@ impl BaseStore {
     /// are fixed, so the same tree and revision give the same commit.
     fn commit_tree(&self, skill_id: &str, revision: &str, tree: &TreeNode) -> Result<Oid> {
         let tree_oid = tree.write(&self.repo)?;
+        self.pin_tree(skill_id, revision, tree_oid)?;
+        Ok(tree_oid)
+    }
+
+    /// Pin an existing tree OID in `baselines.git` under `refs/baselines/<skill_id>`
+    /// and verify that both the tree object and ref resolve back to `tree_oid`.
+    fn pin_tree(&self, skill_id: &str, revision: &str, tree_oid: Oid) -> Result<()> {
         let tree = self.repo.find_tree(tree_oid)?;
         let sig = git2::Signature::new(
             "skills-manager",
@@ -836,9 +931,65 @@ impl BaseStore {
             &tree,
             &[],
         )?;
+        let ref_name = base_ref(skill_id);
         self.repo
-            .reference(&base_ref(skill_id), commit, true, "record baseline")?;
-        Ok(tree_oid)
+            .reference(&ref_name, commit, true, "record baseline")?;
+        let verified_commit = self
+            .repo
+            .find_reference(&ref_name)
+            .with_context(|| format!("baseline ref {ref_name} missing after write"))?
+            .peel_to_commit()
+            .with_context(|| format!("baseline ref {ref_name} did not resolve to a commit"))?;
+        if verified_commit.tree_id() != tree_oid {
+            bail!(
+                "baseline ref {ref_name} points to tree {}, expected {tree_oid}",
+                verified_commit.tree_id()
+            );
+        }
+        Ok(())
+    }
+
+    fn read_ref_target(&self, skill_id: &str) -> Option<Oid> {
+        self.repo
+            .find_reference(&base_ref(skill_id))
+            .ok()
+            .and_then(|r| r.target())
+    }
+
+    fn restore_ref_target(&self, skill_id: &str, previous: Option<Oid>) {
+        let ref_name = base_ref(skill_id);
+        match previous {
+            Some(oid) => {
+                let _ = self
+                    .repo
+                    .reference(&ref_name, oid, true, "restore previous baseline ref");
+            }
+            None => {
+                if let Ok(mut reference) = self.repo.find_reference(&ref_name) {
+                    let _ = reference.delete();
+                }
+            }
+        }
+    }
+
+    /// Ensure `tree_id` exists in `baselines.git` and is durably pinned by
+    /// `refs/baselines/<skill_id>`.
+    fn ensure_tree_pinned(&self, skill_id: &str, revision: &str, tree_id: &str) -> Result<()> {
+        let tree_oid = Oid::from_str(tree_id)
+            .with_context(|| format!("invalid baseline tree id {tree_id:?}"))?;
+        self.repo
+            .find_tree(tree_oid)
+            .with_context(|| format!("baseline tree {tree_id} not found in local base store"))?;
+        let already_pinned = self
+            .repo
+            .find_reference(&base_ref(skill_id))
+            .ok()
+            .and_then(|r| r.peel_to_commit().ok())
+            .is_some_and(|commit| commit.tree_id() == tree_oid);
+        if !already_pinned {
+            self.pin_tree(skill_id, revision, tree_oid)?;
+        }
+        Ok(())
     }
 }
 
@@ -932,6 +1083,10 @@ pub use local_changes::*;
 // Overwrite holds on update (sm-69q.4).
 mod overwrites;
 pub use overwrites::*;
+
+// Universal checkpoint baselines, seeding, accept, and revert (sm-w5y.2).
+mod checkpoints;
+pub use checkpoints::*;
 
 #[cfg(test)]
 mod tests;

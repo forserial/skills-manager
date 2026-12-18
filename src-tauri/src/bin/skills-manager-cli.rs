@@ -27,6 +27,9 @@ use app_lib::core::health_report;
 #[path = "../cli/orphans.rs"]
 mod orphans_cli;
 use orphans_cli::{run_orphans, OrphansArgs};
+#[path = "../cli/checkpoints.rs"]
+mod checkpoints_cli;
+use checkpoints_cli::{run_checkpoint, run_revert, CheckpointArgs, RevertArgs};
 use app_lib::core::pinning;
 use app_lib::core::source_state; // sm-2eo.4
 use app_lib::core::update_outcome::UpdateOutcome;
@@ -295,6 +298,11 @@ enum SkillsCommand {
     Tag(TagArgs),
     /// Baselines: what upstream shipped at the revision a git skill came from.
     Baseline(BaselineArgs),
+    /// Accept in-place edits of a local/import skill as a new checkpoint baseline,
+    /// or seed initial checkpoint baselines for legacy untracked local/import skills.
+    Checkpoint(CheckpointArgs),
+    /// Revert a skill (or selected relative paths) back to its recorded baseline.
+    Revert(RevertArgs),
     /// Hold a git skill at its current revision: no update path moves it
     /// until it is unpinned. `skills check` still reports what upstream has.
     Pin {
@@ -802,6 +810,9 @@ struct SkillStatusReport {
     #[serde(flatten)]
     skill: SkillSummary,
     agents: Vec<SkillAgentStatus>,
+    /// Unified deployments across global agents, agent instances, project
+    /// directories, and linked workspaces (F7).
+    deployments: Vec<cmd::SkillDeploymentDto>,
     baseline: Option<app_lib::core::baseline::BaselineSummary>,
     /// Files changed against the baseline (sm-69q.3); null when they could
     /// not be read.
@@ -850,6 +861,9 @@ struct DeploymentVerification {
 struct SkillDetail {
     #[serde(flatten)]
     summary: SkillSummary,
+    /// Unified deployments across global agents, agent instances, project
+    /// directories, and linked workspaces (F7).
+    deployments: Vec<cmd::SkillDeploymentDto>,
     skill_file: String,
     files: Vec<String>,
     markdown: String,
@@ -1529,6 +1543,8 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             let report = app_lib::core::baseline::rebuild(store, &ids, all, force, proxy.as_deref())?;
             print_json(&report, json);
         }
+        SkillsCommand::Checkpoint(args) => run_checkpoint(store, args, json)?,
+        SkillsCommand::Revert(args) => run_revert(store, args, json)?,
         SkillsCommand::Evaluate {
             reference,
             agent,
@@ -1658,6 +1674,7 @@ fn watched_check(skill_id: &str, proxy_url: Option<&str>) -> WatchedCheck {
 }
 
 fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
+    project_cmd::ensure_projects_reconciled_if_needed(store);
     let tags_map = store.get_tags_map()?;
     let targets = store.get_all_targets()?;
     let scenarios = store.get_all_scenarios()?;
@@ -1695,6 +1712,58 @@ fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
     Ok(items)
 }
 
+enum DeployedToFilter {
+    Adapter(tool_adapters::ToolAdapter),
+    RegisteredTarget(String),
+}
+
+fn resolve_deployed_to_filter(
+    store: &SkillStore,
+    raw_agent: &str,
+) -> anyhow::Result<DeployedToFilter> {
+    if let Some(adapter) = tool_adapters::find_adapter_with_store(store, raw_agent) {
+        return Ok(DeployedToFilter::Adapter(adapter));
+    }
+    let trimmed = raw_agent.trim();
+    if !trimmed.is_empty() {
+        let targets = store.list_deployment_targets()?;
+        if targets
+            .iter()
+            .any(|target| target.agent_key.eq_ignore_ascii_case(trimmed) || target.id == trimmed)
+        {
+            return Ok(DeployedToFilter::RegisteredTarget(trimmed.to_string()));
+        }
+    }
+    Err(anyhow!("unknown agent: {raw_agent}"))
+}
+
+fn deployment_matches_filter(
+    proj: &app_lib::core::target_registry::SkillDeploymentProjection,
+    filter: &DeployedToFilter,
+) -> bool {
+    use app_lib::core::target_registry::TargetKind;
+    if !proj.is_effectively_enabled() || proj.status != "ok" {
+        return false;
+    }
+    match filter {
+        DeployedToFilter::Adapter(adapter) => match proj.target_kind {
+            TargetKind::GlobalAgent | TargetKind::AgentInstance | TargetKind::LinkedWorkspace => {
+                proj.agent_key == adapter.key
+            }
+            TargetKind::ProjectDir => {
+                proj.agent_key == adapter.key
+                    || proj
+                        .instance_key
+                        .as_deref()
+                        .is_some_and(|rel_dir| adapter.reads_project_relative_dir(rel_dir))
+            }
+        },
+        DeployedToFilter::RegisteredTarget(query) => {
+            proj.agent_key.eq_ignore_ascii_case(query) || proj.target_id == *query
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn list_skills_filtered(
     store: &SkillStore,
@@ -1706,14 +1775,26 @@ fn list_skills_filtered(
     no_preset: bool,
     source: Option<&str>,
 ) -> anyhow::Result<Vec<SkillSummary>> {
+    project_cmd::ensure_projects_reconciled_if_needed(store);
     let preset_id = preset_ref
         .map(|reference| resolve_scenario(store, reference).map(|preset| preset.id))
         .transpose()?;
-    if let Some(agent) = deployed_to {
-        if tool_adapters::find_adapter_with_store(store, agent).is_none() {
-            bail!("unknown agent: {agent}");
-        }
-    }
+    let deployed_filter = deployed_to
+        .map(|agent| resolve_deployed_to_filter(store, agent))
+        .transpose()?;
+    let unified_deployed_skill_ids: Option<std::collections::HashSet<String>> =
+        if let Some(ref filter) = deployed_filter {
+            let projections = store.list_all_skill_deployment_projections()?;
+            Some(
+                projections
+                    .into_iter()
+                    .filter(|proj| deployment_matches_filter(proj, filter))
+                    .map(|proj| proj.skill_id)
+                    .collect(),
+            )
+        } else {
+            None
+        };
     let query = query
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -1751,9 +1832,9 @@ fn list_skills_filtered(
                 .map_or(true, |id| skill.preset_ids.contains(id))
         })
         .filter(|skill| {
-            deployed_to.as_ref().map_or(true, |agent| {
-                skill.deployed_to.iter().any(|key| key == agent)
-            })
+            unified_deployed_skill_ids
+                .as_ref()
+                .map_or(true, |ids| ids.contains(&skill.id))
         })
         .filter(|skill| {
             source.as_ref().map_or(true, |needle| {
@@ -1770,6 +1851,7 @@ fn list_skills_filtered(
 }
 
 fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail> {
+    project_cmd::ensure_projects_reconciled_if_needed(store);
     let skill = resolve_skill(store, reference)?;
 
     let summary = list_skills(store)?
@@ -1784,20 +1866,27 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
         .ok_or_else(|| anyhow!("no SKILL.md found for {}", skill.name))?;
     let markdown = std::fs::read_to_string(&skill_file)?;
 
+    let deployments = store
+        .list_skill_deployment_projections_for_skill(&skill.id)?
+        .into_iter()
+        .map(cmd::SkillDeploymentDto::from)
+        .collect();
+
     Ok(SkillDetail {
         summary,
+        deployments,
         skill_file: skill_file.to_string_lossy().to_string(),
         files: collect_files(&skill_dir)?,
         markdown,
-        // As in `skill_status`: a baseline left beside a skill with no git
-        // source is not its own (sm-2eo.4).
-        baseline: matches!(skill.source_type.as_str(), "git" | "skillssh")
-            .then(|| app_lib::core::baseline::summary_for(&skill.id))
-            .flatten(),
+        // Upstream baselines belong to git/skillssh skills; checkpoint baselines
+        // belong to local/import skills. A leftover upstream baseline on a local
+        // skill (sm-2eo.4) is ignored.
+        baseline: app_lib::core::baseline::summary_for_skill(&skill),
     })
 }
 
 fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStatusReport> {
+    project_cmd::ensure_projects_reconciled_if_needed(store);
     let skill = resolve_skill(store, reference)?;
     let summary = list_skills(store)?
         .into_iter()
@@ -1833,14 +1922,20 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
             target_path: Some(target.target_path.clone()),
         });
     }
+    let deployments = store
+        .list_skill_deployment_projections_for_skill(&skill.id)?
+        .into_iter()
+        .map(cmd::SkillDeploymentDto::from)
+        .collect();
+
     Ok(SkillStatusReport {
         skill: summary,
         agents,
-        // Only a git or skills.sh skill has a baseline or a pin; a file left
-        // beside any other skill is not its own (sm-2eo.4).
-        baseline: matches!(skill.source_type.as_str(), "git" | "skillssh")
-            .then(|| app_lib::core::baseline::summary_for(&skill.id))
-            .flatten(),
+        deployments,
+        // Upstream baselines belong to git/skillssh skills; checkpoint baselines
+        // belong to local/import skills. A leftover upstream baseline on a local
+        // skill (sm-2eo.4) is ignored.
+        baseline: app_lib::core::baseline::summary_for_skill(&skill),
         local_changes: local_changes_report(store, &skill),
         pin: pinning::active_for(&skill.id, &skill.source_type),
     })
@@ -4471,6 +4566,10 @@ struct ProjectShowReport {
     project: ProjectListItem,
     agents: Vec<ProjectShowAgent>,
     skills: Vec<app_lib::core::project_scanner::ProjectSkillInfo>,
+    /// Non-blocking global + project double-load diagnostics (F8).
+    overlaps: Vec<app_lib::core::deployment_diagnostics::DeploymentOverlapDto>,
+    /// Non-blocking duplicate frontmatter `name:` collision diagnostics (F8).
+    name_collisions: Vec<app_lib::core::deployment_diagnostics::NameCollisionDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4503,6 +4602,8 @@ struct ProjectTargetReport {
     result: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4660,13 +4761,25 @@ fn show_project(
     agent: Option<&str>,
 ) -> anyhow::Result<ProjectShowReport> {
     let record = resolve_project(store, reference)?;
-    let project = list_projects(store)?
-        .into_iter()
-        .find(|item| item.project.id == record.id)
-        .ok_or_else(|| anyhow!("project summary missing"))?;
+    let agent_filter = match agent {
+        Some(requested) => {
+            let group = project_cmd::project_agent_group(store, &record, requested)
+                .ok_or_else(|| anyhow!("unknown agent for this project: {requested}"))?;
+            let adapter = if record.workspace_type == "linked" {
+                None
+            } else {
+                tool_adapters::find_adapter_with_store(store, requested)
+            };
+            Some((requested.to_string(), group.key, adapter))
+        }
+        None => None,
+    };
+    let mut detail =
+        project_cmd::get_project_detail_internal(store, &record.id).map_err(map_app_err)?;
     let groups = project_cmd::project_agent_groups(store, &record);
-    let agents = project_cmd::get_project_agent_targets_internal(store, record.id.clone())
-        .map_err(map_app_err)?
+    let adapters = tool_adapters::all_tool_adapters(store);
+    let agents = detail
+        .agents
         .into_iter()
         .filter_map(|row| {
             let group = groups.iter().find(|group| group.key == row.key)?;
@@ -4680,34 +4793,69 @@ fn show_project(
             })
         })
         .collect();
-    let filter = match agent {
-        Some(agent) => Some(
-            project_cmd::project_agent_group(store, &record, agent)
-                .ok_or_else(|| anyhow!("unknown agent for this project: {agent}"))?
-                .key,
-        ),
-        None => None,
-    };
-    let skills = project_cmd::get_project_skills_internal(store, record.id.clone())
-        .map_err(map_app_err)?
+    let skills = detail
+        .skills
         .into_iter()
-        .filter(|skill| filter.as_ref().is_none_or(|key| &skill.agent == key))
+        .filter(|skill| {
+            let Some((ref requested, ref group_key, ref req_adapter)) = agent_filter else {
+                return true;
+            };
+            if record.workspace_type == "linked" {
+                return &skill.agent == requested || &skill.agent == group_key;
+            }
+            if let Some(adapter) = req_adapter {
+                let rel_dir = adapters
+                    .iter()
+                    .find(|a| a.key == skill.agent)
+                    .map(|a| a.project_relative_skills_dir())
+                    .filter(|dir| !dir.is_empty());
+                if let Some(rel_dir) = rel_dir {
+                    return adapter.reads_project_relative_dir(rel_dir);
+                }
+            }
+            &skill.agent == group_key
+        })
         .collect();
+    let overlaps: Vec<_> = detail
+        .overlaps
+        .into_iter()
+        .filter(|overlap| {
+            agent_filter
+                .as_ref()
+                .is_none_or(|(requested, _, _)| &overlap.agent_key == requested)
+        })
+        .collect();
+    let name_collisions: Vec<_> = detail
+        .name_collisions
+        .into_iter()
+        .filter(|collision| {
+            agent_filter.as_ref().is_none_or(|(requested, _, _)| {
+                collision.affected_agents.iter().any(|a| a == requested)
+            })
+        })
+        .collect();
+    // Keep nested `project.overlaps` and `project.name_collisions` consistent with
+    // the top-level filtered diagnostics (`AGY-3`, `CODEX-18`).
+    detail.project.overlaps = overlaps.clone();
+    detail.project.name_collisions = name_collisions.clone();
+    let project = ProjectListItem {
+        path_exists: Path::new(&detail.project.path).is_dir(),
+        project: detail.project,
+    };
     Ok(ProjectShowReport {
         project,
         agents,
         skills,
+        overlaps,
+        name_collisions,
     })
 }
 
 fn add_project(store: &SkillStore, path: &Path, dry_run: bool) -> anyhow::Result<ProjectAddReport> {
     let record = project_cmd::prepare_project_record(store, path).map_err(map_app_err)?;
-    let claude = Path::new(&record.path).join(".claude");
-    let created_dirs: Vec<String> = [claude.join("skills"), claude.join("skills-disabled")]
-        .into_iter()
-        .filter(|dir| !dir.is_dir())
-        .map(|dir| dir.to_string_lossy().to_string())
-        .collect();
+    // F10: registering a project creates no agent skill directories on disk;
+    // directories are created lazily when deploying or disabling a skill.
+    let created_dirs = Vec::new();
     let project_id = if dry_run {
         None
     } else {
@@ -4806,6 +4954,7 @@ fn deploy_to_project(
             }
             .to_string(),
             sync_status: target.sync_status.clone(),
+            warnings: target.warnings.clone(),
         });
     }
 
@@ -4870,6 +5019,7 @@ fn undeploy_from_project(
             path: target.path.clone(),
             result: if dry_run { "would_remove" } else { "removed" }.to_string(),
             sync_status: Some(target.sync_status.clone()),
+            warnings: Vec::new(),
         });
     }
     let not_deployed = skills
@@ -6381,12 +6531,12 @@ mod project_tests {
         let repo = repo_ref(&fx);
         let target = fx.repo.join(".test/skills/demo");
 
-        // add --dry-run: no row, no directories.
+        // add --dry-run: no row, no directories predicted or created (F10).
         let fresh = fx.tmp.path().join("fresh");
         fs::create_dir_all(&fresh).unwrap();
         let report = add_project(&fx.store, &fresh, true).unwrap();
         assert!(report.project_id.is_none());
-        assert_eq!(report.created_dirs.len(), 2);
+        assert!(report.created_dirs.is_empty());
         assert!(!fresh.join(".claude").exists());
         assert_eq!(fx.store.get_all_projects().unwrap().len(), 1);
 
@@ -6502,5 +6652,475 @@ mod project_tests {
         let again = deploy_to_project(&fx.store, &repo, &["demo".into()], None, &["test_agent".into()], false).unwrap();
         assert_eq!(again.targets[0].result, "already_deployed");
         assert_eq!(again.changed_pairs, 0);
+    }
+
+    #[test]
+    fn projects_add_dry_run_and_real_run_agree_on_lazy_dirs() {
+        let fx = fixture();
+        let fresh = fx.tmp.path().join("lazy-repo");
+        fs::create_dir_all(&fresh).unwrap();
+
+        let dry = add_project(&fx.store, &fresh, true).unwrap();
+        assert!(dry.dry_run);
+        assert!(dry.project_id.is_none());
+        assert!(dry.created_dirs.is_empty());
+        assert!(!fresh.join(".claude").exists());
+
+        let real = add_project(&fx.store, &fresh, false).unwrap();
+        assert!(!real.dry_run);
+        assert!(real.project_id.is_some());
+        assert_eq!(real.created_dirs, dry.created_dirs);
+        assert!(real.created_dirs.is_empty());
+        assert!(!fresh.join(".claude").exists());
+        assert!(!fresh.join(".claude/skills").exists());
+        assert!(!fresh.join(".claude/skills-disabled").exists());
+    }
+
+    #[test]
+    fn skills_status_and_show_include_project_deployments() {
+        let fx = fixture();
+        let repo = repo_ref(&fx);
+        deploy_to_project(
+            &fx.store,
+            &repo,
+            &["demo".into()],
+            None,
+            &["test_agent".into()],
+            false,
+        )
+        .unwrap();
+
+        let status_json = serde_json::to_value(skill_status(&fx.store, "demo").unwrap()).unwrap();
+        assert_eq!(status_json["deployed_to"], serde_json::json!([]));
+        let status_deps = status_json["deployments"].as_array().unwrap();
+        assert_eq!(status_deps.len(), 1, "{status_json}");
+        assert_eq!(status_deps[0]["target_kind"], "project_dir");
+        assert_eq!(status_deps[0]["agent_key"], "test_agent");
+        assert_eq!(status_deps[0]["project_name"], "repo");
+        assert_eq!(status_deps[0]["relative_path"], "demo");
+        assert_eq!(status_deps[0]["enabled"], true);
+
+        let show_json = serde_json::to_value(show_skill(&fx.store, "demo").unwrap()).unwrap();
+        let show_deps = show_json["deployments"].as_array().unwrap();
+        assert_eq!(show_deps.len(), 1, "{show_json}");
+        assert_eq!(show_deps[0]["target_kind"], "project_dir");
+        assert_eq!(show_deps[0]["agent_key"], "test_agent");
+    }
+
+    #[test]
+    fn projects_show_reports_overlaps_and_name_collisions() {
+        let fx = fixture();
+        let repo = repo_ref(&fx);
+
+        // Deploy `demo` globally for `test_agent` so deploying it to the
+        // project creates a global+project double-load overlap.
+        run_skill_deployment(
+            &fx.store,
+            &["demo".to_string()],
+            &["test_agent".to_string()],
+            true,
+            false,
+        )
+        .unwrap();
+
+        let dry_deploy = deploy_to_project(
+            &fx.store,
+            &repo,
+            &["demo".into()],
+            None,
+            &["test_agent".into()],
+            true,
+        )
+        .unwrap();
+        assert!(
+            !dry_deploy.targets[0].warnings.is_empty(),
+            "dry-run project deploy should surface non-blocking overlap warnings"
+        );
+
+        deploy_to_project(
+            &fx.store,
+            &repo,
+            &["demo".into()],
+            None,
+            &["test_agent".into()],
+            false,
+        )
+        .unwrap();
+
+        // Add a second active project skill declaring the same frontmatter `name: demo`.
+        write_skill(&fx.repo.join(".test/skills/demo-dup"), "demo", "# Duplicate name");
+
+        let show_json = serde_json::to_value(show_project(&fx.store, &repo, None).unwrap()).unwrap();
+        let overlaps = show_json["overlaps"].as_array().unwrap();
+        assert!(
+            overlaps.iter().any(|item| {
+                item["agent_key"] == "test_agent"
+                    && item["frontmatter_name"] == "demo"
+                    && item["match_reason"] == "same_skill"
+            }),
+            "expected global+project overlap in projects show JSON: {show_json}"
+        );
+
+        let collisions = show_json["name_collisions"].as_array().unwrap();
+        assert_eq!(collisions.len(), 1, "{show_json}");
+        assert_eq!(collisions[0]["frontmatter_name"], "demo");
+        assert_eq!(collisions[0]["scope"], "within_target");
+        assert_eq!(collisions[0]["entries"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn r1_agy3_codex18_projects_show_agent_filter_uses_reader_set_and_syncs_nested_project() {
+        let fx = fixture();
+        let repo = repo_ref(&fx);
+
+        // Configure explicit global dirs for `codex` and `cline` (so both are installed & enabled).
+        let codex_global = fx.tmp.path().join("global/codex/skills");
+        let cline_global = fx.tmp.path().join("global/agents/skills");
+        fs::create_dir_all(&codex_global).unwrap();
+        fs::create_dir_all(&cline_global).unwrap();
+        fx.store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({
+                    "codex": codex_global,
+                    "cline": cline_global,
+                    "antigravity": fx.tmp.path().join("global/antigravity/skills"),
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Deploy `demo` globally for BOTH `codex` and `cline`.
+        run_skill_deployment(
+            &fx.store,
+            &["demo".to_string()],
+            &["codex".to_string(), "cline".to_string()],
+            true,
+            false,
+        )
+        .unwrap();
+
+        // Deploy `demo` into the project's shared `.agents/skills` (canonical group `antigravity`,
+        // read by BOTH `codex` and `cline`), plus a colliding `demo-dup` declaring `name: demo`.
+        deploy_to_project(
+            &fx.store,
+            &repo,
+            &["demo".into()],
+            None,
+            &["antigravity".into()],
+            false,
+        )
+        .unwrap();
+        write_skill(&fx.repo.join(".agents/skills/demo-dup"), "demo", "# Duplicate");
+
+        // Filter by `--agent codex`: must include `.agents/skills` entries, ONLY `codex` overlaps
+        // (both `demo` via same_skill and `demo-dup` via same_frontmatter_name, never `cline`),
+        // collisions affecting `codex`, and keep nested `project.overlaps`/`name_collisions` synced!
+        let codex_show = show_project(&fx.store, &repo, Some("codex")).unwrap();
+        assert_eq!(codex_show.skills.len(), 2, "codex reads .agents/skills");
+        assert_eq!(codex_show.overlaps.len(), 2);
+        assert!(codex_show.overlaps.iter().all(|o| o.agent_key == "codex"));
+        assert!(codex_show
+            .overlaps
+            .iter()
+            .any(|o| o.match_reason == "same_skill"));
+        assert!(codex_show
+            .overlaps
+            .iter()
+            .any(|o| o.match_reason == "same_frontmatter_name"));
+        assert_eq!(codex_show.name_collisions.len(), 1);
+        assert_eq!(codex_show.project.project.overlaps, codex_show.overlaps);
+        assert_eq!(
+            codex_show.project.project.name_collisions,
+            codex_show.name_collisions
+        );
+
+        // Filter by `--agent cline`: must include ONLY `cline` overlaps (never `codex`),
+        // and keep nested `project.overlaps` in sync!
+        let cline_show = show_project(&fx.store, &repo, Some("cline")).unwrap();
+        assert_eq!(cline_show.skills.len(), 2);
+        assert_eq!(cline_show.overlaps.len(), 2);
+        assert!(cline_show.overlaps.iter().all(|o| o.agent_key == "cline"));
+        assert_eq!(cline_show.project.project.overlaps, cline_show.overlaps);
+    }
+
+    #[test]
+    fn r1_codex20_skills_list_deployed_to_matches_project_only_and_shared_readers_excluding_disabled() {
+        let fx = fixture();
+        let repo = repo_ref(&fx);
+
+        let codex_global = fx.tmp.path().join("global/codex/skills");
+        let ag_global = fx.tmp.path().join("global/antigravity/skills");
+        let claude_global = fx.tmp.path().join("global/claude/skills");
+        fs::create_dir_all(&codex_global).unwrap();
+        fs::create_dir_all(&ag_global).unwrap();
+        fs::create_dir_all(&claude_global).unwrap();
+        fx.store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({
+                    "codex": codex_global,
+                    "antigravity": ag_global,
+                    "claude_code": claude_global,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Add a second managed skill that will be deployed ONLY as disabled in `.claude/skills-disabled`.
+        let disabled_src = fx.tmp.path().join("center/paused-skill");
+        write_skill(&disabled_src, "paused-skill", "# Paused");
+        fx.store
+            .insert_skill(&app_lib::core::skill_store::SkillRecord {
+                id: "s-paused".to_string(),
+                name: "paused-skill".to_string(),
+                description: None,
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: disabled_src.to_string_lossy().to_string(),
+                content_hash: app_lib::core::content_hash::hash_directory(&disabled_src).ok(),
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        // Deploy `demo` ONLY to project `.agents/skills` (no global deployment).
+        deploy_to_project(
+            &fx.store,
+            &repo,
+            &["demo".into()],
+            None,
+            &["antigravity".into()],
+            false,
+        )
+        .unwrap();
+
+        // Place `paused-skill` strictly in `.claude/skills-disabled` and reconcile.
+        write_skill(
+            &fx.repo.join(".claude/skills-disabled/paused-skill"),
+            "paused-skill",
+            "# Paused",
+        );
+        project_cmd::get_project_detail_internal(&fx.store, &fx.store.get_all_projects().unwrap()[0].id)
+            .unwrap();
+
+        // `--deployed-to codex` matches `demo` via shared `.agents/skills` reader membership!
+        let codex_listed =
+            list_skills_filtered(&fx.store, None, &[], None, Some("codex"), false, false, None)
+                .unwrap();
+        assert_eq!(codex_listed.len(), 1);
+        assert_eq!(codex_listed[0].name, "demo");
+        // Legacy `deployed_to` field remains backward-compatible (empty for project-only skill).
+        assert!(codex_listed[0].deployed_to.is_empty());
+
+        // `--deployed-to antigravity` also matches `demo`.
+        let ag_listed = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("antigravity"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ag_listed.len(), 1);
+        assert_eq!(ag_listed[0].name, "demo");
+
+        // `--deployed-to claude_code` must NOT match the disabled-only skill.
+        let claude_listed = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("claude_code"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(claude_listed.is_empty());
+    }
+
+    #[test]
+    fn r1_codex23_v9_upgraded_project_deployments_visible_immediately_in_skills_status_show_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("skills.db");
+        let center_demo = tmp.path().join("center/demo");
+        let repo = tmp.path().join("repo");
+        write_skill(&center_demo, "demo", "# Demo");
+        write_skill(&repo.join(".claude/skills/demo"), "demo", "# Demo");
+        let center_hash = app_lib::core::content_hash::hash_directory(&center_demo).unwrap();
+
+        // Build a v9 database directly (simulating pre-Wave-7 user with an existing project).
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+            // Create up through v9 schema by initializing via SkillStore on a temp DB or direct DDL:
+            // easier and faithful: let SkillStore create v10, then drop v10 tables & revert user_version to 9.
+        }
+        let _seed = SkillStore::new(&db_path).unwrap();
+        drop(_seed);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 DROP TABLE target_entries;
+                 DROP TABLE deployments;
+                 DROP TABLE deployment_targets;
+                 PRAGMA user_version = 9;
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO skills (id, name, source_type, central_path, content_hash, enabled, created_at, updated_at, status)
+                 VALUES ('s-demo', 'demo', 'local', ?1, ?2, 1, 10, 10, 'ok')",
+                rusqlite::params![center_demo.to_string_lossy().to_string(), center_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, name, path, workspace_type, sort_order, created_at, updated_at)
+                 VALUES ('p-v9', 'repo', ?1, 'project', 0, 10, 10)",
+                rusqlite::params![repo.to_string_lossy().to_string()],
+            )
+            .unwrap();
+        }
+
+        // Opening the DB upgrades v9 -> v10 purely in SQLite (zero disk I/O -> 0 project targets yet).
+        let store = SkillStore::new(&db_path).unwrap();
+        assert!(
+            store
+                .list_deployment_targets_for_project("p-v9")
+                .unwrap()
+                .is_empty(),
+            "migration must stay disk-free"
+        );
+
+        // Immediately query `skills status` WITHOUT opening any project command first!
+        let status = skill_status(&store, "demo").unwrap();
+        assert_eq!(status.deployments.len(), 1);
+        assert_eq!(status.deployments[0].target_kind, "project_dir");
+        assert_eq!(status.deployments[0].agent_key, "claude_code");
+        assert_eq!(status.deployments[0].project_id.as_deref(), Some("p-v9"));
+
+        // `skills show` and `skills list --deployed-to claude_code` agree immediately.
+        let show = show_skill(&store, "demo").unwrap();
+        assert_eq!(show.deployments.len(), 1);
+        let listed = list_skills_filtered(
+            &store,
+            None,
+            &[],
+            None,
+            Some("claude_code"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "demo");
+    }
+
+    #[test]
+    fn r2_m8_skills_list_deployed_to_accepts_registered_linked_workspace_reader() {
+        let fx = fixture();
+        let linked_root = fx.tmp.path().join("workshop-skills");
+        write_skill(&linked_root.join("demo"), "demo", "# Demo");
+
+        // Register a linked workspace whose `linked_agent_key` is a user-chosen name
+        // (`workshop`) that is NOT a built-in or custom tool adapter.
+        fx.store
+            .insert_project(&app_lib::core::skill_store::ProjectRecord {
+                id: "p-workshop".to_string(),
+                name: "Workshop".to_string(),
+                path: linked_root.to_string_lossy().to_string(),
+                workspace_type: "linked".to_string(),
+                linked_agent_key: Some("workshop".to_string()),
+                linked_agent_name: Some("Workshop".to_string()),
+                disabled_path: None,
+                sort_order: 1,
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+        project_cmd::get_project_detail_internal(&fx.store, "p-workshop").unwrap();
+
+        // `--deployed-to workshop` must resolve the registered linked workspace reader.
+        let by_key = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("workshop"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_key.len(), 1);
+        assert_eq!(by_key[0].name, "demo");
+
+        // `--deployed-to linked:p-workshop` also resolves by target ID.
+        let by_id = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("linked:p-workshop"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_id.len(), 1);
+        assert_eq!(by_id[0].name, "demo");
+
+        // Disabling the linked target suppresses active `--deployed-to` matches (M7)
+        // without turning it into `unknown agent`.
+        let mut target = fx
+            .store
+            .get_deployment_target("linked:p-workshop")
+            .unwrap()
+            .unwrap();
+        target.enabled = false;
+        fx.store.upsert_deployment_target(&target).unwrap();
+        let disabled_res = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("workshop"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(disabled_res.is_empty());
+
+        // Genuinely unknown agents still return `unknown agent`.
+        let err = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("definitely-nonexistent-agent"),
+            false,
+            false,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown agent"), "unexpected error: {err}");
     }
 }

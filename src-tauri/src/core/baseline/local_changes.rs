@@ -27,8 +27,8 @@ use std::sync::{Mutex, OnceLock};
 
 use super::{
     base_store_has_tree, base_store_path, fetch_revision, ignore_files_of, ignore_manifest_of,
-    is_git_source, load_record, manifest_of, with_staged, Baseline, BaselineFile, BaselineRecord,
-    FetchError, IgnoreFile,
+    is_checkpoint_source, is_git_source, load_record_for_skill, manifest_of, with_staged, Baseline,
+    BaselineFile, BaselineRecord, FetchError, IgnoreFile,
 };
 use crate::commands::skills::{build_source_diff_entries, SkillSourceDiffEntryDto};
 use crate::core::content_hash;
@@ -48,7 +48,7 @@ pub enum LocalState {
     /// A git skill pending in the library merge: its baseline may describe
     /// the other side's content (Rule A). Treat like `BaselineUnknown`.
     BaselineSuspect,
-    /// Not a git or skills.sh skill: it has no upstream, so no baseline.
+    /// A non-git skill without a checkpoint baseline (or a non-trackable source).
     Untracked,
 }
 
@@ -183,17 +183,24 @@ pub fn local_changes_for(
 }
 
 fn local_changes_with(skill: &SkillRecord, pending: &HashSet<String>) -> Result<LocalChanges> {
-    if !is_git_source(&skill.source_type) {
+    let is_git = is_git_source(&skill.source_type);
+    let is_checkpoint = is_checkpoint_source(&skill.source_type);
+    if !is_git && !is_checkpoint {
         return Ok(LocalChanges::new(&skill.id, LocalState::Untracked, None));
     }
-    let record = match load_record(&skill.id) {
-        Ok(record) => record,
+
+    let (record, unreadable) = match load_record_for_skill(skill) {
+        Ok(record) => (record, false),
         Err(err) => {
             log::warn!("unreadable baseline for {}: {err:#}", skill.id);
-            None
+            (None, true)
         }
     };
+
     let revision = record.as_ref().map(|r| r.baseline.revision.clone());
+    if is_checkpoint && record.is_none() && !unreadable {
+        return Ok(LocalChanges::new(&skill.id, LocalState::Untracked, None));
+    }
     if pending.contains(&skill.id) {
         return Ok(LocalChanges::new(
             &skill.id,
@@ -412,14 +419,15 @@ fn local_diff_inner(
             ))
         }
         LocalState::Untracked => {
-            return Ok(no_diff(
-                changes,
-                None,
-                "not a git or skills.sh skill: there is no baseline to compare with",
-            ))
+            let message = if is_checkpoint_source(&skill.source_type) {
+                "no checkpoint baseline recorded yet: run `skills checkpoint --seed-missing` or `skills checkpoint <skill>`"
+            } else {
+                "not a git or skills.sh skill: there is no baseline to compare with"
+            };
+            return Ok(no_diff(changes, None, message));
         }
     }
-    let record = load_record(&skill.id)?.context("the baseline vanished while diffing")?;
+    let record = load_record_for_skill(skill)?.context("the baseline vanished while diffing")?;
     let baseline = &record.baseline;
     let wanted: HashSet<String> = changes.files.iter().map(|f| f.path.clone()).collect();
     let library = PathBuf::from(&skill.central_path);
@@ -455,6 +463,17 @@ fn local_diff_inner(
             }
             Err(err) => log::warn!("base store export for {} failed: {err:#}", skill.id),
         }
+    }
+    if !is_git_source(&skill.source_type) {
+        return Ok(LocalDiff {
+            changes,
+            base_source: None,
+            entries: None,
+            message: Some(
+                "baseline content unavailable in this device's local base store; listing changed paths only"
+                    .to_string(),
+            ),
+        });
     }
     match with_fetched_base(skill, baseline, proxy_url, validate_url, diff) {
         Ok(entries) => Ok(LocalDiff {
@@ -652,6 +671,12 @@ pub(crate) fn with_baseline_content<T>(
             Ok(value) => return Ok((BaseSource::BaseStore, value)),
             Err(err) => log::warn!("base store export for {} failed: {err:#}", skill.id),
         }
+    }
+    if !is_git_source(&skill.source_type) {
+        bail!(
+            "checkpoint base tree for {} is not in this device's local base store",
+            skill.id
+        );
     }
     let value = with_fetched_base(skill, baseline, proxy_url, validate_url, &f)?;
     Ok((BaseSource::Fetch, value))
