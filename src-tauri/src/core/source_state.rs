@@ -214,15 +214,19 @@ pub(crate) fn drop_held_merge_unlocked(
 }
 
 /// What only means something against a skill's source, as kept on disk:
-/// its held merge (also one set aside for dropping), baseline, pin, and the
-/// revision an automatic round was held at (sm-2eo.3). The ones present for
-/// `skill_id`. One that cannot be looked at is an error, so a change can
+/// its held merge (also one set aside for dropping), upstream baseline, pin,
+/// and the revision an automatic round was held at (sm-2eo.3). An
+/// `Origin::Checkpoint` baseline belongs to the local/import skill itself
+/// (sm-w5y.2) and is never treated as a git-source leftover. The ones present
+/// for `skill_id`. One that cannot be looked at is an error, so a change can
 /// stop before it saves anything.
 pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
+    let baseline_path =
+        fork_files::path_for(ForkConcern::Baseline, skill_id).map_err(AppError::io)?;
     let paths = [
         pending::dir_for(skill_id),
         pending::dropping_dir_for(skill_id),
-        fork_files::path_for(ForkConcern::Baseline, skill_id),
+        Ok(baseline_path.clone()),
         fork_files::path_for(ForkConcern::Pin, skill_id),
         fork_files::path_for(ForkConcern::AutoHold, skill_id),
     ];
@@ -230,7 +234,12 @@ pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
     for path in paths {
         let path = path.map_err(AppError::io)?;
         match fs::symlink_metadata(&path) {
-            Ok(_) => present.push(path),
+            Ok(_) => {
+                if path == baseline_path && is_checkpoint_baseline(skill_id) {
+                    continue;
+                }
+                present.push(path);
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(AppError::io(format!("cannot read {}: {err}", path.display()))),
         }
@@ -238,10 +247,23 @@ pub(crate) fn source_files(skill_id: &str) -> Result<Vec<PathBuf>, AppError> {
     Ok(present)
 }
 
+/// Whether `skill_id`'s recorded baseline is a local `Origin::Checkpoint`.
+fn is_checkpoint_baseline(skill_id: &str) -> bool {
+    matches!(
+        baseline::load(skill_id),
+        Ok(Some(found)) if found.origin == baseline::Origin::Checkpoint
+    )
+}
+
 /// Remove `files`, as [`source_files`] found them, and the baseline's cached
-/// content, once the skill is saved with no source. Best effort: a skill
-/// with no source ignores what is left, and the next start removes it.
+/// content when `ForkConcern::Baseline` is among `files`, once the skill is
+/// saved with no source. Best effort: a skill with no source ignores what is
+/// left, and the next start removes it.
 pub(crate) fn forget_source_files_unlocked(skill_id: &str, files: &[PathBuf]) {
+    let baseline_path = fork_files::path_for(ForkConcern::Baseline, skill_id).ok();
+    let forgets_baseline = baseline_path
+        .as_ref()
+        .is_some_and(|bp| files.iter().any(|path| path == bp));
     for path in files {
         let removed = if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
         match removed {
@@ -250,7 +272,9 @@ pub(crate) fn forget_source_files_unlocked(skill_id: &str, files: &[PathBuf]) {
             Err(err) => log::warn!("could not remove {}: {err}", path.display()),
         }
     }
-    baseline::forget_base_content(skill_id);
+    if forgets_baseline {
+        baseline::forget_base_content(skill_id);
+    }
 }
 
 /// Note that `skill_id` is being kept as local, before the database saves it
