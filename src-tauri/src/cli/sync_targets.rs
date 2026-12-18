@@ -354,8 +354,11 @@ mod tests {
         };
         let base = root.join("base");
         let skills = root.join("skills");
+        let fake_home = root.join("home");
         let profile_skills = root.join("hermes-profile-skills");
         let project_repo = root.join("sample-project");
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        central_repo::set_runtime_home_dir_override(Some(fake_home));
         central_repo::set_runtime_base_dir_override(Some(base.clone()));
         central_repo::set_runtime_skills_dir_override(Some(skills.clone()));
         fs::create_dir_all(&base).unwrap();

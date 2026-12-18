@@ -14,7 +14,8 @@
     "newPreset": "New Preset",
     "projects": "Project Workspaces",
     "addProject": "Link Project",
-    "settings": "Settings"
+    "settings": "Settings",
+    "syncInbox": "Sync Inbox"
   },
   "help": {
     "eyebrow": "Guide",
@@ -393,6 +394,17 @@
         "source_unreachable": "Unreachable",
         "failed": "Failed"
       }
+    },
+    "reviewQueue": {
+      "changedFiles": "{{count}} changed file(s)",
+      "inboxOnlyHint": "{{count}} item(s) waiting in the Sync Inbox across your targets.",
+      "informational": "Informational",
+      "reviewInbox": "Review Inbox ({{count}})",
+      "subtitle": "Auto-backup continues preserving your edits. Review local skill edits and incoming target skills when ready.",
+      "title": "Review Queue",
+      "unannotatedFiles": "{{count}} unannotated file(s)",
+      "unannotatedGit": "Unannotated git skill edits ({{count}})",
+      "uncheckpointedLocal": "Uncheckpointed local edits ({{count}})"
     }
   },
   "firstRun": {
@@ -1048,7 +1060,9 @@
     "search": "Search",
     "goToSettings": "Settings",
     "expandAll": "Show all",
-    "collapse": "Collapse"
+    "collapse": "Collapse",
+    "close": "Close",
+    "refresh": "Refresh"
   },
   "addFromLibrary": {
     "title": "Add from Library",
@@ -1249,7 +1263,63 @@
     "batchTagsUpdated": "Tags updated for {{count}} center skills",
     "batchTagsFailed": "{{count}} center skills failed to update tags",
     "batchTagScopeNote": "Tags live in the central library, so edits affect every project using these skills. Project-only local skills are left untouched.",
-    "revealInFileManager": "Open in {{app}}"
+    "revealInFileManager": "Open in {{app}}",
+    "diagnostics": {
+      "badgeCollision": "Collision",
+      "badgeOverlap": "Overlap",
+      "collisionEntries": "Declared by {{paths}}",
+      "collisionsHeading": "Frontmatter Name Collisions ({{count}})",
+      "overlapSameName": "Matches global skill name for {{agent}}",
+      "overlapSameSkill": "Also deployed globally for {{agent}}",
+      "overlapsHeading": "Global + Project Overlaps ({{count}})",
+      "removedOverlapToast": "Removed redundant project copy of {{name}}",
+      "removeRedundantCopy": "Remove Redundant Copy",
+      "subtitle": "These warnings are informational and do not block project usage, but duplicate loads or identical frontmatter names can make agent selection unpredictable.",
+      "title": "Project Skill Overlaps & Name Collisions"
+    },
+    "exactSync": {
+      "adoptIntoLibrary": "Adopt into Library",
+      "convertedToSymlinkToast": "Converted {{name}} to symlink",
+      "convertToSymlink": "Convert to Symlink",
+      "diverged": "Diverged",
+      "divergedNoBase": "Diverged (No Base)",
+      "forcePull": "Pull Target -> Library",
+      "forcePullConfirmMessage": "No common base tree exists for {{name}}. Overwrite the library copy with the project copy and stamp a new sync base?",
+      "forcePullConfirmTitle": "Pull Target -> Library (No Base)",
+      "forcePush": "Push Library -> Project",
+      "forcePushConfirmMessage": "No common base tree exists for {{name}}. Overwrite the project copy with the library copy and stamp a new sync base?",
+      "forcePushConfirmTitle": "Push Library -> Project (No Base)",
+      "foreignReplaced": "Replaced Externally",
+      "inSync": "In Sync",
+      "libraryAhead": "Library Ahead",
+      "linkedInSync": "Linked · In Sync",
+      "mergedToast": "Merged {{name}} cleanly between library and project",
+      "missing": "Missing",
+      "pulledToast": "Pulled {{name}} into library",
+      "pullToLibrary": "Pull to Library",
+      "pushedToast": "Pushed {{name}} to project",
+      "pushToProject": "Push to Project",
+      "targetEdited": "Project Edited",
+      "threeWayMerge": "3-Way Merge"
+    },
+    "mergeDialog": {
+      "apply": "Apply Merge",
+      "autoMergedSummary": "Auto-merged cleanly: {{files}}",
+      "binaryHint": "Binary file conflict. Pick Keep Library or Keep Target above to choose which version to preserve.",
+      "chosenLibrary": "Keep Library",
+      "chosenTarget": "Keep Target",
+      "conflictedFiles": "Conflicted Files ({{resolved}}/{{total}})",
+      "fileDeleted": "(File deleted on this side)",
+      "keepLibrary": "Keep Library",
+      "keepTarget": "Keep Target",
+      "noBaseContent": "(Not present in common base)",
+      "remainingConflicts": "{{count}} conflict(s) still require resolution",
+      "subtitle": "No conflict markers have been written to disk. Choose Keep Library or Keep Target for each conflicted file.",
+      "tabBase": "Common Base",
+      "tabLibrary": "Library",
+      "tabTarget": "Target (Project)",
+      "title": "Resolve 3-Way Merge Conflicts · {{name}}"
+    }
   },
   "presetActions": {
     "button": "Apply Preset",
@@ -1407,7 +1477,34 @@
     "exportPatch": "Export patch",
     "exportFilter": "Patch",
     "exported_one": "Exported {{count}} changed file to {{path}}",
-    "exported_other": "Exported {{count}} changed files to {{path}}"
+    "exported_other": "Exported {{count}} changed files to {{path}}",
+    "checkpoint": {
+      "untrackedTitle": "Checkpoint baseline",
+      "untrackedHint": "Create a checkpoint to track and review future local edits to this skill.",
+      "create": "Create Checkpoint",
+      "cleanTitle": "Checkpoint up to date",
+      "changedTitle": "Changes since checkpoint",
+      "accept": "Accept Checkpoint",
+      "acceptConfirm": "Save Checkpoint",
+      "noteLabel": "Checkpoint note (optional)",
+      "notePlaceholder": "Summarize why these edits were accepted",
+      "createdToast": "Checkpoint created for {{name}}",
+      "acceptedToast": "Checkpoint saved for {{name}}",
+      "revertAction": "Revert to Checkpoint",
+      "revertConfirmTitle": "Revert to checkpoint?",
+      "revertConfirmMessage": "Discard all {{count}} changed file(s) in {{name}} and restore the last checkpoint?",
+      "revertFileConfirmMessage": "Restore {{file}} to the last checkpoint? Local edits to this file will be discarded.",
+      "revertedToast": "Reverted {{count}} file(s) to checkpoint"
+    },
+    "revert": {
+      "action": "Revert to Baseline",
+      "confirmTitle": "Revert to baseline?",
+      "confirmMessage": "Discard all {{count}} local edit(s) in {{name}} and restore the upstream baseline?",
+      "fileConfirmMessage": "Restore {{file}} to the upstream baseline? Local edits to this file will be discarded.",
+      "fileAriaLabel": "Revert {{file}}",
+      "revertedToast": "Reverted {{count}} file(s) to baseline",
+      "skippedTargetsToast": "Skipped diverged copies: {{targets}}"
+    }
   },
   "pin": {
     "title": "Pin",
@@ -1601,5 +1698,134 @@
     "gotIt": "Got it",
     "fullChangelog": "Full changelog",
     "close": "Close"
+  },
+  "deployments": {
+    "sectionTitle": "Deployments",
+    "activeCount": "{{count}} active",
+    "dormantBadge": "Dormant",
+    "filters": {
+      "deployed": "Deployed",
+      "dormant": "Dormant"
+    },
+    "scope": {
+      "global": "Global",
+      "instance": "Profiles",
+      "project": "Projects"
+    },
+    "card": {
+      "instanceCount": "{{count}} profiles",
+      "projectCount": "{{count}} projects"
+    },
+    "mode": {
+      "symlink": "symlink",
+      "junction": "junction",
+      "copy": "copy"
+    },
+    "status": {
+      "missing": "Missing",
+      "foreignReplaced": "Replaced externally",
+      "error": "Error"
+    }
+  },
+  "syncInbox": {
+    "actions": {
+      "adoptAndLink": "Adopt & Link",
+      "adoptAsCopy": "Adopt as Separate Copy",
+      "adoptCopyTracked": "Adopt into Library (Copy-Tracked)",
+      "adoptKeepCopy": "Adopt (Keep Copy)",
+      "customSlug": "Custom Slug",
+      "ignore": "Ignore",
+      "markExternalOwned": "Mark External-Owned",
+      "markHermesOwned": "Mark Hermes-Owned",
+      "openLibrarySkill": "Open in Library",
+      "restoreToInbox": "Restore to Inbox",
+      "scanAll": "Scan All Targets",
+      "scanTarget": "Scan Target"
+    },
+    "adoptedToast": "Adopted {{name}} ({{mode}})",
+    "allTargets": "All targets",
+    "badge": {
+      "agentAuthored": "New Skill",
+      "editedBundled": "Edited Bundled",
+      "libraryDiverged": "Diverged Copy",
+      "thirdParty": "Third-Party",
+      "vendorBundled": "Stock Bundled"
+    },
+    "customSlugLabel": "Library slug",
+    "disposition": {
+      "externalOwned": "External-Owned",
+      "ignored": "Ignored"
+    },
+    "editedBundledHint": "Hermes modified this built-in bundled skill in place. Adopting creates a copy-tracked fork in your library without replacing the bundled directory with a symlink.",
+    "emptyHint": "Run a target scan to check for newly authored skills, edited bundled skills, or diverged copies.",
+    "emptyTitle": "Nothing waiting in this view",
+    "ignoredToast": "Ignored inbox item",
+    "markedExternalToast": "Marked as external-owned",
+    "matchedLibrarySkill": "Diverged from library skill: {{name}}",
+    "provenance": "Last {{action}} by {{source}}{{date}}",
+    "restoredToast": "Restored to Sync Inbox",
+    "scanAllDone": "Scanned {{count}} target(s)",
+    "scanSkippedOffline": "Skipped offline target: {{name}}",
+    "scanTargetDone": "Scanned {{name}}",
+    "subtitle": "Review new agent-authored skills, edited bundled skills, and diverged target copies.",
+    "tabs": {
+      "allActionable": "All Actionable",
+      "divergedCopies": "Diverged Copies",
+      "editedBundled": "Edited Bundled",
+      "newSkills": "New Skills"
+    },
+    "targetFilterLabel": "Target",
+    "title": "Sync Inbox",
+    "toggles": {
+      "includeBundled": "Show untouched stock bundled ({{count}})",
+      "includeIgnored": "Show ignored / external-owned ({{count}})"
+    },
+    "untouchedBundledHint": "Matches Hermes's stock .bundled_manifest hash. Hidden from the default inbox unless you choose to fork it."
+  },
+  "workspaceInstances": {
+    "addForm": {
+      "addedToast": "Registered instance {{name}}",
+      "agentKey": "Agent key",
+      "displayName": "Display name (optional)",
+      "instanceName": "Instance name",
+      "requiredError": "Agent key, instance name, and skills directory are required.",
+      "skillsDir": "Skills directory",
+      "submit": "Add Instance",
+      "syncMode": "Sync mode",
+      "syncModeCopy": "Copy",
+      "syncModeDefault": "Default (copy-safe for Hermes)",
+      "syncModeSymlink": "Symlink",
+      "title": "Add Instance / WSL Path",
+      "wslCopyHint": "WSL UNC paths always use copy-safe sync mode and are never probed while stopped."
+    },
+    "addInstance": "Add Instance / WSL Path",
+    "autoLinkOffToast": "Auto-link identical disabled for {{name}}",
+    "autoLinkOnToast": "Auto-link identical enabled for {{name}}",
+    "autoLinkToggle": "Auto-link identical skills",
+    "badgeHidden": "Hidden",
+    "badgePaused": "Paused",
+    "discoverAndScan": "Discover Hermes Profiles & Scan",
+    "discoverScanSummary": "Discovered {{profiles}} Hermes profile(s) and scanned {{scanned}} target(s)",
+    "discoverScanSummaryWithOffline": "Discovered {{profiles}} Hermes profile(s), scanned {{scanned}} target(s) ({{offline}} offline skipped)",
+    "emptyHint": "Click Discover Hermes Profiles & Scan to detect local Hermes profiles, or add a WSL/custom instance path manually.",
+    "emptyTitle": "No agent instances or Hermes profiles discovered yet",
+    "enabledToast": "Enabled {{name}}",
+    "enableTarget": "Enable target",
+    "linkIdentical": "Link Identical Copies",
+    "linkIdenticalDone": "Linked {{linked}} identical copy(ies) ({{skipped}} skipped/protected)",
+    "linkIdenticalNone": "No identical copies to link ({{skipped}} skipped/protected)",
+    "linkIdenticalPartial": "Linked {{linked}} identical copy(ies); skipped {{skipped}}, failed {{failed}}",
+    "openInbox": "Open Inbox",
+    "pausedToast": "Paused {{name}}",
+    "pauseTarget": "Pause target",
+    "scan": "Scan",
+    "scanDoneToast": "Scanned {{name}}: {{tracked}} tracked, {{inbox}} in inbox",
+    "scanOfflineToast": "{{name}} is offline and was skipped",
+    "showHidden": "Show hidden profiles",
+    "subtitle": "Observe-first copy-safe profiles and WSL instances. Stopped WSL distros are never woken during scans.",
+    "targetEnabled": "Active",
+    "targetPaused": "Paused",
+    "title": "Hermes Profiles & Agent Instances",
+    "wslCannotSymlink": "WSL UNC targets stay in copy mode"
   }
 }

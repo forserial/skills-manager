@@ -321,7 +321,8 @@ fn export_patch_inner(
             skill.name
         ),
     }
-    let baseline = baseline::load(&skill.id)?
+    let baseline = baseline::load_record_for_skill(skill)?
+        .map(|record| record.baseline)
         .with_context(|| format!("the baseline of {} vanished while exporting", skill.name))?;
     let prefix = path_prefix(skill);
     let notes: BTreeMap<String, String> = report

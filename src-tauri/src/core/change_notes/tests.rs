@@ -519,6 +519,48 @@ fn export_of_a_clean_skill_says_there_is_nothing_to_export() {
 }
 
 #[test]
+fn export_patch_works_for_local_checkpoint_skill() {
+    let repo = test_repo();
+    let dir = central_repo::skills_dir().join("local-demo");
+    write_files(
+        &dir,
+        &[
+            ("SKILL.md", "---\nname: local-demo\n---\nline one\n"),
+            ("refs/guide.md", "original\n"),
+        ],
+    );
+    let skill = SkillRecord {
+        source_type: "local".to_string(),
+        source_ref: None,
+        source_ref_resolved: None,
+        source_subpath: None,
+        source_revision: None,
+        remote_revision: None,
+        update_status: "local_only".to_string(),
+        ..skill_record("local-demo", &dir, "", None)
+    };
+    repo.store.insert_skill(&skill).unwrap();
+
+    let cp = baseline::accept_checkpoint(&repo.store, &skill.id, Some("initial"), false).unwrap();
+    fs::write(dir.join("SKILL.md"), "---\nname: local-demo\n---\nline one\nline two\n").unwrap();
+    set_note(&repo.store, &skill, "SKILL.md", "document new flag").unwrap();
+
+    let export = export_patch(&repo.store, &skill, None).unwrap();
+    assert_eq!(export.base_source, BaseSource::BaseStore);
+    assert_eq!(export.baseline_revision, cp.revision);
+    assert!(export.path_prefix.is_empty());
+    assert_eq!(export.file_count, 1);
+    assert_eq!(export.noted_file_count, 1);
+
+    let text = export.text();
+    assert!(
+        text.contains("# SKILL.md: document new flag\ndiff --git a/SKILL.md b/SKILL.md\n"),
+        "{text}"
+    );
+    assert!(text.contains("+line two\n"), "{text}");
+}
+
+#[test]
 fn a_crlf_baseline_gets_a_crlf_library_side() {
     assert_eq!(
         match_line_endings(b"a\r\nb\r\n", b"a\nc\n".to_vec()),

@@ -125,4 +125,63 @@ describe("SkillDetailPanel agent toggles (#384)", () => {
     expect(row("claude_code").dataset.state).toBe("enabled");
     expect(document.body.textContent).not.toContain("mySkills.agentTogglePendingSync");
   });
+
+  it("renders Global and Hermes Profile deployments even when projects is empty", async () => {
+    const deployedSkill: ManagedSkill = {
+      ...skill,
+      deployments: [
+        {
+          id: "dep-global",
+          target_id: "global:codex",
+          target_kind: "global_agent",
+          agent_key: "codex",
+          instance_key: null,
+          display_name: "Codex",
+          project_id: null,
+          project_name: null,
+          relative_path: "demo",
+          target_path: "/home/user/.codex/skills/demo",
+          mode: "symlink",
+          status: "ok",
+          enabled: true,
+          synced_at: null,
+        },
+        {
+          id: "dep-profile",
+          target_id: "instance:hermes:profile:work",
+          target_kind: "agent_instance",
+          agent_key: "hermes",
+          instance_key: "profile:work",
+          display_name: "Hermes (work)",
+          project_id: null,
+          project_name: null,
+          relative_path: "ops/demo",
+          target_path: "/home/user/.hermes/profiles/work/skills/ops/demo",
+          mode: "copy",
+          status: "ok",
+          enabled: true,
+          synced_at: null,
+        },
+      ],
+    };
+
+    await act(async () =>
+      root.render(
+        <SkillDetailPanel
+          skill={deployedSkill}
+          projects={[]}
+          onClose={() => {}}
+          toolToggles={toggles}
+          onToggleTool={onToggleTool}
+          isActivePreset={true}
+        />
+      )
+    );
+
+    expect(document.body.querySelector('[data-testid="skill-deployments-section"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="deployments-scope-global"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="deployments-scope-instance"]')).not.toBeNull();
+    expect(document.body.textContent).toContain("Codex");
+    expect(document.body.textContent).toContain("Hermes · work");
+  });
 });

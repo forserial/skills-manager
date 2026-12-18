@@ -182,6 +182,49 @@ fn has_windows_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+/// Canonicalize a non-WSL local path for containment comparison without
+/// following symlink/junction leaves or tolerating `..` traversal.
+///
+/// Walks upward past absent or symlink/junction segments to the deepest
+/// existing real ancestor, canonicalizes it with `dunce::canonicalize`
+/// (resolving Windows 8.3 short paths such as `RUNNER~1` -> `runneradmin`
+/// and macOS `/var` -> `/private/var`), and re-appends the remaining normal
+/// segments.
+fn canonicalize_local_path_strict(raw: &str) -> Option<String> {
+    if target_registry::is_wsl_unc_path(raw) || raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return None;
+    }
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match sync_engine::entry_kind(&cur) {
+            Ok(sync_engine::EntryKind::Other) => {
+                let mut canon = dunce::canonicalize(&cur).ok()?;
+                for seg in tail.iter().rev() {
+                    canon.push(seg);
+                }
+                return Some(canon.to_string_lossy().into_owned());
+            }
+            Ok(sync_engine::EntryKind::Absent)
+            | Ok(sync_engine::EntryKind::Symlink)
+            | Ok(sync_engine::EntryKind::Junction) => {
+                let name = cur.file_name()?.to_os_string();
+                tail.push(name);
+                cur = cur.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Strict target containment check:
 /// 1. Runs purely lexical checks (including the non-waking WSL running-distro
 ///    guard) BEFORE issuing any filesystem syscall (`AGY-W2-2`, `CODEX-W2-8`).
@@ -202,7 +245,24 @@ pub(crate) fn validated_target_path(
         bail!("deployment target {} has an empty skills_dir", target.id);
     }
 
-    let stripped = target_registry::strip_lexical_prefix(recorded_target_path, &target.skills_dir)
+    let stripped =
+        match target_registry::strip_lexical_prefix(recorded_target_path, &target.skills_dir) {
+            Some(rel_part) => Some(rel_part),
+            None if !target_registry::is_wsl_unc_path(&target.skills_dir)
+                && !target_registry::is_wsl_unc_path(recorded_target_path) =>
+            {
+                match (
+                    canonicalize_local_path_strict(recorded_target_path),
+                    canonicalize_local_path_strict(&target.skills_dir),
+                ) {
+                    (Some(canon_target), Some(canon_root)) => {
+                        target_registry::strip_lexical_prefix(&canon_target, &canon_root)
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
+        }
         .with_context(|| {
             format!(
                 "deployment target_path {:?} escapes target skills_dir {:?}",

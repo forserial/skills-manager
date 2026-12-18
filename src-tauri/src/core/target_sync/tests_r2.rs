@@ -1049,3 +1049,85 @@ fn signoff_unix_preview_tempdirs_are_owner_only_0700() {
         "read-only snapshot tempdir helper must have 0700 permissions on Unix"
     );
 }
+
+#[test]
+fn validated_target_path_accepts_canonical_root_alias_and_rejects_parent_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real_parent = tmp.path().join("real-parent");
+    let skills_dir = real_parent.join("profile-skills");
+    let leaf = skills_dir.join("cat/alpha");
+    fs::create_dir_all(&leaf).unwrap();
+
+    let canon_skills_dir = dunce::canonicalize(&skills_dir).unwrap();
+    let target = DeploymentTargetRecord {
+        id: "instance:hermes:profile:alias-test".to_string(),
+        kind: TargetKind::AgentInstance,
+        agent_key: "hermes".to_string(),
+        instance_key: Some("profile:alias-test".to_string()),
+        project_id: None,
+        display_name: "Hermes (Alias)".to_string(),
+        skills_dir: canon_skills_dir.to_string_lossy().into_owned(),
+        disabled_dir: None,
+        recursive_scan: true,
+        sync_mode_override: Some("copy".to_string()),
+        auto_link_identical: false,
+        discovery_source: "manual".to_string(),
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+
+    // Reject `..` parent traversal even when it resolves back inside skills_dir,
+    // both on the lexical fast path and on the canonicalization fallback path.
+    let parent_escape_inside = format!(
+        "{}/cat/../cat/alpha",
+        canon_skills_dir.to_string_lossy()
+    );
+    let err_inside = safety::validated_target_path(&target, "cat/alpha", &parent_escape_inside)
+        .expect_err(".. segments inside skills_dir must never bypass target containment");
+    assert!(
+        err_inside.to_string().contains("does not match relative_path"),
+        "unexpected error: {err_inside:#}"
+    );
+
+    let parent_escape_outside = format!(
+        "{}/../profile-skills/cat/alpha",
+        canon_skills_dir.to_string_lossy()
+    );
+    let err_outside = safety::validated_target_path(&target, "cat/alpha", &parent_escape_outside)
+        .expect_err(".. segments in canonicalization fallback must never bypass target containment");
+    assert!(
+        err_outside.to_string().contains("does not match relative_path")
+            || err_outside.to_string().contains("escapes target skills_dir"),
+        "unexpected error: {err_outside:#}"
+    );
+
+    // Non-canonical alias pointing at the same parent directory (simulating Windows
+    // 8.3 short paths like RUNNER~1 vs runneradmin, or macOS /var vs /private/var).
+    let alias_parent = tmp.path().join("alias-parent");
+    #[cfg(windows)]
+    let alias_ok = junction::create(&real_parent, &alias_parent).is_ok();
+    #[cfg(unix)]
+    let alias_ok = std::os::unix::fs::symlink(&real_parent, &alias_parent).is_ok();
+
+    if alias_ok {
+        let alias_existing = alias_parent.join("profile-skills/cat/alpha");
+        let resolved = safety::validated_target_path(
+            &target,
+            "cat/alpha",
+            &alias_existing.to_string_lossy(),
+        )
+        .expect("canonical alias of existing leaf must pass containment");
+        assert_eq!(resolved, canon_skills_dir.join("cat").join("alpha"));
+
+        let alias_missing = alias_parent.join("profile-skills/cat/new-skill");
+        let resolved_missing = safety::validated_target_path(
+            &target,
+            "cat/new-skill",
+            &alias_missing.to_string_lossy(),
+        )
+        .expect("canonical alias of absent leaf must pass containment");
+        assert_eq!(resolved_missing, canon_skills_dir.join("cat").join("new-skill"));
+    }
+}
