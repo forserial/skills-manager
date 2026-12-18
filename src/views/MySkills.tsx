@@ -23,7 +23,9 @@ import {
   Circle,
   ChevronDown,
   ChevronRight,
+  FolderOpen,
   FolderTree,
+  AlertTriangle,
   Pencil,
   Share2,
   Tag,
@@ -58,6 +60,17 @@ import { WatchedUpstreamMarker } from "../components/WatchedUpstreamMarker";
 import { OrphanedFoldersNotice } from "../components/OrphanedFoldersNotice"; // sm-69q.16
 import { EditedFilterPill } from "../components/EditedFilterPill"; // sm-69q.24
 import { countEdited, isEdited } from "../lib/localStateFilter";
+import {
+  countSkillsByDeployment,
+  formatInstanceLabel,
+  formatProjectName,
+  getSkillDeployments,
+  groupDeploymentsByScope,
+  hasDeploymentWarning,
+  isDeploymentActive,
+  matchesDeploymentFilter,
+  type DeploymentFilterMode,
+} from "../lib/skillDeployments";
 import * as api from "../lib/tauri";
 import { getTagColor, pruneStaleTagFilters, UNTAGGED_FILTER } from "../lib/skillTags";
 import type {
@@ -177,7 +190,6 @@ export function MySkills() {
     openSkillDetailById,
     closeSkillDetail,
     projects,
-    refreshProjects,
     evaluationSummaries,
   } = useApp();
   const evaluateAction = useEvaluateCardAction();
@@ -199,6 +211,7 @@ export function MySkills() {
   const [channelFilters, setChannelFilters] = useState<Set<string>>(new Set());
   const [tagFilters, setTagFilters] = useState<Set<string>>(new Set());
   const [editedOnly, setEditedOnly] = useState(false); // sm-69q.24
+  const [deploymentFilter, setDeploymentFilter] = useState<DeploymentFilterMode>("all");
   const [allTags, setAllTags] = useState<string[]>([]);
   // Tag management from the filter bar (#233): right-click a tag pill to
   // rename (dialog) or delete (confirm). Left-click stays "filter only".
@@ -315,12 +328,14 @@ export function MySkills() {
     tagFilters.size > 0 ||
     sourceSelection.size > 0 ||
     editedOnly ||
+    deploymentFilter !== "all" ||
     filterMode !== "all";
   const clearFilters = () => {
     setSearch("");
     setChannelFilters(new Set());
     setTagFilters(new Set());
     setEditedOnly(false);
+    setDeploymentFilter("all");
     setSourceSelection(new Set());
     setFilterMode("all");
   };
@@ -366,6 +381,8 @@ export function MySkills() {
 
       if (editedOnly && !isEdited(localMarkers[skill.id])) return false;
 
+      if (!matchesDeploymentFilter(skill, deploymentFilter)) return false;
+
       if (!viewedPreset) return true;
 
       const enabledInPreset = skill.preset_ids.includes(viewedPreset.id);
@@ -406,8 +423,9 @@ export function MySkills() {
       sourceOptions: candidates,
       preSelectionSourceGroups: groups,
     };
-  }, [skills, skillDisplayNames, normalizedQuery, channelFilters, tagFilters, editedOnly, localMarkers, sourceSelection, filterMode, viewedPreset, presetSkillOrder]);
+  }, [skills, skillDisplayNames, normalizedQuery, channelFilters, tagFilters, editedOnly, deploymentFilter, localMarkers, sourceSelection, filterMode, viewedPreset, presetSkillOrder]);
   const editedCount = useMemo(() => countEdited(skills, localMarkers), [skills, localMarkers]);
+  const deploymentCounts = useMemo(() => countSkillsByDeployment(skills), [skills]);
 
   // Without a source selection the groups from above already describe
   // `filtered`; only a narrowing selection forces a rebuild. That rebuild must
@@ -460,6 +478,7 @@ export function MySkills() {
       [...tagFilters].sort(),
       [...sourceSelection].sort(),
       editedOnly,
+      deploymentFilter,
       filterMode,
       viewedPreset?.id ?? null,
     ]),
@@ -1311,6 +1330,89 @@ export function MySkills() {
     return badge ? [badge] : [];
   };
 
+  const toggleDeploymentFilter = (mode: Exclude<DeploymentFilterMode, "all">) => {
+    setDeploymentFilter((current) => (current === mode ? "all" : mode));
+  };
+
+  const renderNonGlobalScopeBadges = (skill: ManagedSkill) => {
+    const grouped = groupDeploymentsByScope(getSkillDeployments(skill));
+    if (grouped.instance.length === 0 && grouped.project.length === 0) return null;
+
+    const instanceHasWarning = grouped.instance.some(hasDeploymentWarning);
+    const instanceHasActive = grouped.instance.some(isDeploymentActive);
+    const instanceTitles = grouped.instance.map((dep) => {
+      const label = formatInstanceLabel(dep);
+      return hasDeploymentWarning(dep) ? `${label} (${dep.status})` : label;
+    });
+    const instanceLabel =
+      grouped.instance.length === 1
+        ? formatInstanceLabel(grouped.instance[0])
+        : t("deployments.card.instanceCount", {
+            defaultValue: "{{count}} profiles",
+            count: grouped.instance.length,
+          });
+
+    const projectNames = Array.from(
+      new Set(grouped.project.map((dep) => formatProjectName(dep, projects))),
+    );
+    const projectHasWarning = grouped.project.some(hasDeploymentWarning);
+    const projectHasActive = grouped.project.some(isDeploymentActive);
+    const projectLabel =
+      projectNames.length === 1
+        ? projectNames[0]
+        : t("deployments.card.projectCount", {
+            defaultValue: "{{count}} projects",
+            count: projectNames.length,
+          });
+
+    return (
+      <>
+        {grouped.instance.length > 0 && (
+          <span
+            data-testid="skill-instance-scope-badge"
+            title={instanceTitles.join(", ")}
+            className={cn(
+              "inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+              instanceHasWarning
+                ? "bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                : instanceHasActive
+                  ? "bg-sky-500/10 text-sky-600 dark:text-sky-400"
+                  : "bg-surface-hover text-muted",
+            )}
+          >
+            {instanceHasWarning ? (
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+            ) : (
+              <Layers className="h-3 w-3 shrink-0" />
+            )}
+            <span className="truncate">{instanceLabel}</span>
+          </span>
+        )}
+        {grouped.project.length > 0 && (
+          <span
+            data-testid="skill-project-scope-badge"
+            title={projectNames.join(", ")}
+            className={cn(
+              "inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+              projectHasWarning
+                ? "bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                : projectHasActive
+                  ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                  : "bg-surface-hover text-muted",
+            )}
+          >
+            {projectHasWarning ? (
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+            ) : (
+              <FolderOpen className="h-3 w-3 shrink-0" />
+            )}
+            <span className="truncate">{projectLabel}</span>
+          </span>
+        )}
+      </>
+    );
+  };
+
   return (
     <div className="app-page">
       <div className="app-page-header pr-2 pb-1 flex items-center justify-between gap-3">
@@ -1459,6 +1561,77 @@ export function MySkills() {
           onChange={setSourceSelection}
         />
         <EditedFilterPill count={editedCount} active={editedOnly} onToggle={() => setEditedOnly((on) => !on)} />
+        {(skills.length > 0 || deploymentFilter !== "all") && (
+          <>
+            <span aria-hidden="true" className="mx-0.5 h-3 w-px bg-border-subtle" />
+            <div
+              data-testid="deployment-filter-group"
+              className="flex flex-wrap items-center gap-1"
+            >
+              {(
+                [
+                  {
+                    mode: "deployed" as const,
+                    label: t("deployments.filters.deployed", { defaultValue: "Deployed" }),
+                    count: deploymentCounts.deployed,
+                    visible: true,
+                  },
+                  {
+                    mode: "dormant" as const,
+                    label: t("deployments.filters.dormant", { defaultValue: "Dormant" }),
+                    count: deploymentCounts.dormant,
+                    visible: true,
+                  },
+                  {
+                    mode: "global" as const,
+                    label: t("deployments.scope.global", { defaultValue: "Global" }),
+                    count: deploymentCounts.global,
+                    visible: deploymentCounts.global > 0 || deploymentFilter === "global",
+                  },
+                  {
+                    mode: "instance" as const,
+                    label: t("deployments.scope.instance", { defaultValue: "Profiles" }),
+                    count: deploymentCounts.instance,
+                    visible: deploymentCounts.instance > 0 || deploymentFilter === "instance",
+                  },
+                  {
+                    mode: "project" as const,
+                    label: t("deployments.scope.project", { defaultValue: "Projects" }),
+                    count: deploymentCounts.project,
+                    visible: deploymentCounts.project > 0 || deploymentFilter === "project",
+                  },
+                ]
+              )
+                .filter((pill) => pill.visible)
+                .map((pill) => {
+                  const active = deploymentFilter === pill.mode;
+                  return (
+                    <button
+                      key={pill.mode}
+                      type="button"
+                      data-testid={`deployment-filter-${pill.mode}`}
+                      aria-pressed={active}
+                      onClick={() => toggleDeploymentFilter(pill.mode)}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[12px] font-medium transition-colors",
+                        active
+                          ? "bg-accent text-white dark:bg-accent dark:text-white"
+                          : "bg-surface-hover text-muted hover:text-secondary",
+                      )}
+                    >
+                      <span>{pill.label}</span>
+                      <span
+                        data-testid={`deployment-count-${pill.mode}`}
+                        className={cn("text-[11px]", active ? "text-white/80" : "opacity-70")}
+                      >
+                        {pill.count}
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
+          </>
+        )}
         {(allTags.length > 0 || hasUntaggedSkill) && (
           <>
             <span className="mx-0.5 h-3 w-px bg-border-subtle" />
@@ -1886,18 +2059,21 @@ export function MySkills() {
                         </>
                       )}
                     </div>
-                    <SyncDots
-                      className="shrink-0"
-                      skill={skill}
-                      tools={tools}
-                      limit={6}
-                      onToggle={
-                        isMultiSelect
-                          ? undefined
-                          : (tool, enabled) => handleToggleSkillTarget(skill, tool, enabled)
-                      }
-                      pendingKey={togglingTarget?.skillId === skill.id ? togglingTarget.tool : null}
-                    />
+                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                      {renderNonGlobalScopeBadges(skill)}
+                      <SyncDots
+                        className="shrink-0"
+                        skill={skill}
+                        tools={tools}
+                        limit={6}
+                        onToggle={
+                          isMultiSelect
+                            ? undefined
+                            : (tool, enabled) => handleToggleSkillTarget(skill, tool, enabled)
+                        }
+                        pendingKey={togglingTarget?.skillId === skill.id ? togglingTarget.tool : null}
+                      />
+                    </div>
                   </div>
                 </div>
                 )}
@@ -2011,6 +2187,7 @@ export function MySkills() {
                   <EvaluationGradeBadge summary={evaluationSummaries[skill.id]} />
                   <LocalChangeMarker marker={localMarkers[skill.id]} />
                   <WatchedUpstreamMarker marker={watchedMarkers[skill.id]} />
+                  {renderNonGlobalScopeBadges(skill)}
                   <SyncDots
                     skill={skill}
                     tools={tools}
@@ -2120,7 +2297,7 @@ export function MySkills() {
         onToggleTool={handleToggleSkillTool}
         isActivePreset={Boolean(viewedPreset && viewedPreset.id === activePreset?.id)}
         projects={projects}
-        onProjectsChanged={refreshProjects}
+        onProjectsChanged={refreshManagedSkills}
       />
 
       <HeldUpdateDialog
