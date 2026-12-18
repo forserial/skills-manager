@@ -1,0 +1,6287 @@
+//! Unified Target Discovery, Read-Only Target Scanning, Inbox Review Queue,
+//! and Nested-Path Adopt-and-Link (Stage 2 Track 3 · sm-w5y.5).
+//!
+//! All target scans are strictly read-only on disk (Owner Decision #2), honor
+//! the WSL non-wake invariant (`wsl.exe -l --running`), and serialize DB
+//! persistence per `target_id` inside one write transaction so user
+//! dispositions (`ignored`, `external_owned`) and tracked deployments survive
+//! rescans and offline roots (`CODEX-11`, `CODEX-12`, `CODEX-13`, `M4`).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use crate::core::target_registry::hermes_profiles::{
+    self, BundledManifest, HubLockIndex, ProvenanceHintDto, TargetRootAccessibility,
+};
+use crate::core::target_registry::{
+    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetEntryRecord, TargetKind,
+    UserDisposition,
+};
+use crate::core::{
+    baseline, central_repo, content_hash, error::AppError, file_watcher, path_guard, scanner,
+    skill_metadata, skill_placement,
+    skill_store::{SkillRecord, SkillStore},
+    sync_engine::{self, EntryKind},
+    sync_metadata, target_sync, tool_adapters,
+};
+
+/// Non-dot runtime/dependency directories skipped while scanning any target root.
+const NON_DOT_SCAN_SKIP_DIRS: &[&str] = &["node_modules", "__pycache__", "venv"];
+
+/// Process-wide per-target mutex map serializing `scan -> reconcile` so
+/// concurrent scans of the same target cannot interleave stale observations (M4).
+static TARGET_SCAN_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn target_scan_lock(target_id: &str) -> Arc<Mutex<()>> {
+    let map = TARGET_SCAN_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(target_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+// ── Public DTOs ──
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetScanSummaryDto {
+    pub target_id: String,
+    pub display_name: String,
+    pub kind: TargetKind,
+    pub agent_key: String,
+    pub complete: bool,
+    pub skipped_offline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
+    pub tracked_deployments: usize,
+    pub reconciled_symlinks: usize,
+    pub agent_authored_count: usize,
+    pub vendor_bundled_count: usize,
+    pub vendor_bundled_edited_count: usize,
+    pub library_match_count: usize,
+    pub library_diverged_count: usize,
+    pub third_party_count: usize,
+    pub pruned_entries: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxItemDto {
+    pub id: String,
+    pub target_id: String,
+    pub target_kind: TargetKind,
+    pub target_display_name: String,
+    pub agent_key: String,
+    pub instance_key: Option<String>,
+    pub relative_path: String,
+    pub found_path: String,
+    pub frontmatter_name: Option<String>,
+    pub fingerprint: Option<String>,
+    pub ownership_class: OwnershipClass,
+    pub matched_skill_id: Option<String>,
+    pub matched_skill_name: Option<String>,
+    pub user_disposition: UserDisposition,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceHintDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxTargetSummaryDto {
+    pub target_id: String,
+    pub display_name: String,
+    pub kind: TargetKind,
+    pub agent_key: String,
+    pub instance_key: Option<String>,
+    pub inbox_count: usize,
+    pub agent_authored_count: usize,
+    pub vendor_bundled_edited_count: usize,
+    pub library_diverged_count: usize,
+    pub library_match_count: usize,
+    pub vendor_bundled_count: usize,
+    pub third_party_count: usize,
+    pub ignored_count: usize,
+    pub external_owned_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxListDto {
+    pub items: Vec<InboxItemDto>,
+    pub total_items: usize,
+    pub library_match_count: usize,
+    pub vendor_bundled_count: usize,
+    pub third_party_count: usize,
+    pub ignored_count: usize,
+    pub external_owned_count: usize,
+    pub targets: Vec<InboxTargetSummaryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptResultDto {
+    pub skill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    pub skill_slug: String,
+    pub skill_name: String,
+    pub central_path: String,
+    pub target_id: String,
+    pub target_path: String,
+    pub relative_path: String,
+    pub binding_mode: String,
+    pub ownership_class: OwnershipClass,
+    pub dry_run: bool,
+}
+
+// ── Target discovery & listing ──
+
+pub fn discover_hermes_profiles_internal(
+    store: &SkillStore,
+) -> Result<Vec<DeploymentTargetRecord>, AppError> {
+    hermes_profiles::discover_and_register_hermes_profiles(store).map_err(AppError::io)
+}
+
+pub fn register_agent_instance_target_internal(
+    store: &SkillStore,
+    agent_key: &str,
+    instance_key: &str,
+    display_name: &str,
+    skills_dir: &str,
+    recursive_scan: bool,
+    sync_mode_override: Option<String>,
+) -> Result<DeploymentTargetRecord, AppError> {
+    hermes_profiles::register_agent_instance_target(
+        store,
+        agent_key,
+        instance_key,
+        display_name,
+        skills_dir,
+        recursive_scan,
+        sync_mode_override,
+    )
+    .map_err(|err| AppError::invalid_input(err.to_string()))
+}
+
+pub fn list_deployment_targets_internal(
+    store: &SkillStore,
+    kind: Option<TargetKind>,
+    include_hidden: bool,
+) -> Result<Vec<DeploymentTargetRecord>, AppError> {
+    let targets = match kind {
+        Some(k) => store
+            .list_deployment_targets_by_kind(k)
+            .map_err(AppError::db)?,
+        None => store.list_deployment_targets().map_err(AppError::db)?,
+    };
+
+    Ok(targets
+        .into_iter()
+        .filter(|target| include_hidden || !target.hidden)
+        .collect())
+}
+
+pub fn set_target_auto_link_identical_internal(
+    store: &SkillStore,
+    target_id: &str,
+    enabled: bool,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let updated = store
+        .set_target_auto_link_identical(target_id, enabled)
+        .map_err(AppError::db)?;
+    if !updated {
+        return Err(AppError::not_found(format!(
+            "Deployment target not found: {target_id}"
+        )));
+    }
+    store
+        .get_deployment_target(target_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))
+}
+
+pub fn set_deployment_target_enabled_internal(
+    store: &SkillStore,
+    target_id: &str,
+    enabled: bool,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let updated = store
+        .set_deployment_target_enabled(target_id, enabled)
+        .map_err(AppError::db)?;
+    if !updated {
+        return Err(AppError::not_found(format!(
+            "Deployment target not found: {target_id}"
+        )));
+    }
+    store
+        .get_deployment_target(target_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))
+}
+
+// ── Read-only target scanner & classifier ──
+
+struct ObservedSkill {
+    relative_path: String,
+    found_path: String,
+    leaf_name: String,
+    is_link: bool,
+    mode: &'static str,
+    frontmatter_name: Option<String>,
+    raw_hash: Option<String>,
+    eol_hash: Option<String>,
+}
+
+struct ObservedDangling {
+    relative_path: String,
+    found_path: String,
+}
+
+struct ObservedRedirectedLink {
+    relative_path: String,
+    found_path: String,
+    mode: &'static str,
+}
+
+struct WalkOutcome {
+    skills: Vec<ObservedSkill>,
+    dangling: Vec<ObservedDangling>,
+    redirected_links: Vec<ObservedRedirectedLink>,
+    walk_incomplete: bool,
+}
+
+fn should_skip_scan_name(name: &str) -> bool {
+    name.starts_with('.') || NON_DOT_SCAN_SKIP_DIRS.contains(&name)
+}
+
+fn is_embedded_bundle_container(root: &Path, dir: &Path) -> bool {
+    dir != root && dir.join("skills").is_dir()
+}
+
+fn is_link_kind(kind: EntryKind) -> bool {
+    matches!(kind, EntryKind::Symlink | EntryKind::Junction)
+}
+
+fn exact_rel_key(rel: &str) -> String {
+    target_registry::normalize_relative_path(rel)
+}
+
+/// Bind live observed relative paths to existing records (`TargetEntryRecord` or
+/// enabled `DeploymentRecord`) in two passes:
+///
+/// - **Pass A (exact path first):** Any existing row whose exact normalized path is
+///   still observed on disk binds 1-to-1 to that observation and never participates as
+///   a rename source for a sibling directory.
+/// - **Pass B (unambiguous folded rename fallback, `case_insensitive` only):** Among
+///   vanished existing rows (not matched in Pass A) and unmatched live observations,
+///   carry an existing row across a spelling change only when both the unmatched
+///   existing bucket and eligible unmatched observation bucket for that folded key
+///   have length 1.
+fn match_observed_paths_to_existing<'a, T, F>(
+    skills_root: &Path,
+    observed_exact: &HashSet<String>,
+    exact_reserved: &HashSet<String>,
+    existing: impl IntoIterator<Item = &'a T>,
+    existing_rel: F,
+    case_insensitive: bool,
+) -> HashMap<String, &'a T>
+where
+    F: Fn(&T) -> &str,
+{
+    let mut matched: HashMap<String, &'a T> = HashMap::new();
+    let mut unmatched_existing: Vec<&'a T> = Vec::new();
+
+    for record in existing {
+        let exact = exact_rel_key(existing_rel(record));
+        if observed_exact.contains(&exact) {
+            matched.insert(exact, record);
+        } else {
+            unmatched_existing.push(record);
+        }
+    }
+
+    if !case_insensitive || unmatched_existing.is_empty() {
+        return matched;
+    }
+
+    let mut unmatched_existing_by_fold: HashMap<String, Vec<&'a T>> = HashMap::new();
+    for record in unmatched_existing {
+        let folded = target_registry::fold_relative_path_for_fs(existing_rel(record), true);
+        unmatched_existing_by_fold
+            .entry(folded)
+            .or_default()
+            .push(record);
+    }
+
+    let mut unmatched_obs_by_fold: HashMap<String, Vec<String>> = HashMap::new();
+    for obs_exact in observed_exact {
+        if matched.contains_key(obs_exact) {
+            continue;
+        }
+        let folded = target_registry::fold_relative_path_for_fs(obs_exact, true);
+        unmatched_obs_by_fold
+            .entry(folded)
+            .or_default()
+            .push(obs_exact.clone());
+    }
+
+    for (folded, mut existing_bucket) in unmatched_existing_by_fold {
+        if existing_bucket.len() != 1 {
+            continue;
+        }
+        let Some(obs_bucket) = unmatched_obs_by_fold.remove(&folded) else {
+            continue;
+        };
+        let record = existing_bucket.remove(0);
+        let old_rel = existing_rel(record);
+        // Only carry an existing row's ID/disposition to a differently-spelled
+        // observation if both spellings physically alias the same entry on disk,
+        // or the prior path genuinely vanished from disk (`NotFound`). A still-present
+        // non-skill directory (e.g. `SKILL.md` renamed to `SKILL.saved`) must retain
+        // its own record rather than transferring identity to a folded sibling.
+        let old_path_vanished = matches!(
+            std::fs::symlink_metadata(skills_root.join(exact_rel_key(old_rel))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        let mut eligible: Vec<String> = obs_bucket
+            .into_iter()
+            .filter(|obs_exact| {
+                target_registry::paths_are_physical_aliases_on_disk(
+                    skills_root,
+                    old_rel,
+                    obs_exact,
+                ) || (old_path_vanished && !exact_reserved.contains(obs_exact))
+            })
+            .collect();
+        if eligible.len() == 1 {
+            matched.insert(eligible.remove(0), record);
+        }
+    }
+
+    matched
+}
+
+struct MatchedScanRecords<'a> {
+    dep_by_exact: HashMap<String, &'a DeploymentRecord>,
+    entry_by_exact: HashMap<String, &'a TargetEntryRecord>,
+}
+
+fn match_scan_records<'a>(
+    skills_root: &Path,
+    preclassified: &[PreclassifiedSkill],
+    redirected_links: &[ObservedRedirectedLink],
+    dangling: &[ObservedDangling],
+    existing_deployments: &'a [DeploymentRecord],
+    existing_entries: &'a [TargetEntryRecord],
+    case_insensitive: bool,
+) -> MatchedScanRecords<'a> {
+    let mut observed_exact: HashSet<String> = HashSet::new();
+    for item in preclassified {
+        observed_exact.insert(exact_rel_key(&item.obs.relative_path));
+    }
+    for item in redirected_links {
+        observed_exact.insert(exact_rel_key(&item.relative_path));
+    }
+    for item in dangling {
+        observed_exact.insert(exact_rel_key(&item.relative_path));
+    }
+
+    let exact_entry_matches: HashSet<String> = existing_entries
+        .iter()
+        .map(|e| exact_rel_key(&e.relative_path))
+        .filter(|k| observed_exact.contains(k))
+        .collect();
+    let exact_dep_matches: HashSet<String> = existing_deployments
+        .iter()
+        .filter(|d| d.enabled)
+        .map(|d| exact_rel_key(&d.relative_path))
+        .filter(|k| observed_exact.contains(k))
+        .collect();
+
+    let dep_by_exact = match_observed_paths_to_existing(
+        skills_root,
+        &observed_exact,
+        &exact_entry_matches,
+        existing_deployments.iter().filter(|d| d.enabled),
+        |d| &d.relative_path,
+        case_insensitive,
+    );
+    let entry_by_exact = match_observed_paths_to_existing(
+        skills_root,
+        &observed_exact,
+        &exact_dep_matches,
+        existing_entries.iter(),
+        |e| &e.relative_path,
+        case_insensitive,
+    );
+
+    MatchedScanRecords {
+        dep_by_exact,
+        entry_by_exact,
+    }
+}
+
+fn walk_target_root_readonly(skills_root: &Path, recursive: bool) -> WalkOutcome {
+    let mut outcome = WalkOutcome {
+        skills: Vec::new(),
+        dangling: Vec::new(),
+        redirected_links: Vec::new(),
+        walk_incomplete: false,
+    };
+    let Ok(canon_root) = dunce::canonicalize(skills_root) else {
+        // Root disappeared or became inaccessible between accessibility check
+        // and walk start (`CODEX-W2-12`): mark incomplete so no rows are pruned.
+        outcome.walk_incomplete = true;
+        return outcome;
+    };
+    let mut visited = HashSet::new();
+
+    walk_target_dir_recursive(
+        skills_root,
+        &canon_root,
+        skills_root,
+        recursive,
+        &mut visited,
+        &mut outcome,
+    );
+
+    // Re-confirm root is still present and resolves to the same canonical dir
+    // after walking so mid-walk root removal/swap cannot prune valid records.
+    if dunce::canonicalize(skills_root).ok().as_deref() != Some(canon_root.as_path()) {
+        outcome.walk_incomplete = true;
+    }
+
+    outcome
+        .skills
+        .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    outcome
+}
+
+fn walk_target_dir_recursive(
+    root: &Path,
+    canon_root: &Path,
+    dir: &Path,
+    recursive: bool,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut WalkOutcome,
+) {
+    let canon_dir = match dunce::canonicalize(dir) {
+        Ok(c) => c,
+        Err(_) => {
+            out.walk_incomplete = true;
+            return;
+        }
+    };
+    if !visited.insert(canon_dir) {
+        return;
+    }
+
+    let entries = match std::fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(err) => {
+            // Root disappearance (`NotFound` on `root`) or any non-NotFound I/O
+            // error or vanished root ancestor makes the walk incomplete (`CODEX-W2-12`).
+            if dir == root
+                || err.kind() != std::io::ErrorKind::NotFound
+                || dunce::canonicalize(root).ok().as_deref() != Some(canon_root)
+            {
+                out.walk_incomplete = true;
+            }
+            return;
+        }
+    };
+
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => {
+                out.walk_incomplete = true;
+                continue;
+            }
+        };
+
+        let name = entry.file_name().to_string_lossy().to_string();
+        if should_skip_scan_name(&name) {
+            continue;
+        }
+
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => {
+                out.walk_incomplete = true;
+                continue;
+            }
+        };
+
+        let entry_kind = match sync_engine::entry_kind(&path) {
+            Ok(k) => k,
+            Err(_) => {
+                out.walk_incomplete = true;
+                continue;
+            }
+        };
+
+        let rel_path = path
+            .strip_prefix(root)
+            .ok()
+            .map(|rel| target_registry::normalize_relative_path(&rel.to_string_lossy()))
+            .unwrap_or_default();
+        if rel_path.is_empty() {
+            continue;
+        }
+
+        if is_link_kind(entry_kind) || meta.file_type().is_symlink() {
+            let mode = match entry_kind {
+                EntryKind::Junction => "junction",
+                _ => "symlink",
+            };
+            // Only classify a link as confirmed dangling when `read_link` succeeds
+            // and target resolution fails specifically with `NotFound` (`CODEX-W2-12`).
+            if std::fs::read_link(&path).is_err() {
+                out.walk_incomplete = true;
+                continue;
+            }
+            match std::fs::metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    out.dangling.push(ObservedDangling {
+                        relative_path: rel_path,
+                        found_path: path.to_string_lossy().to_string(),
+                    });
+                }
+                Err(_) => {
+                    out.walk_incomplete = true;
+                }
+                Ok(target_meta) if target_meta.is_dir() => {
+                    if scanner::has_safe_skill_marker(&path)
+                        && skill_metadata::is_valid_skill_dir(&path)
+                    {
+                        let parsed = skill_metadata::parse_skill_md(&path);
+                        let raw_hash = content_hash::hash_directory(&path).ok();
+                        let eol_hash = content_hash::hash_directory_eol_insensitive(&path).ok();
+                        out.skills.push(ObservedSkill {
+                            relative_path: rel_path,
+                            found_path: path.to_string_lossy().to_string(),
+                            leaf_name: name,
+                            is_link: true,
+                            mode,
+                            frontmatter_name: parsed.name,
+                            raw_hash,
+                            eol_hash,
+                        });
+                    } else if recursive {
+                        // Only recurse through an in-tree category symlink strictly inside `root`.
+                        // Never traverse symlinks pointing outside the target root.
+                        let stays_in_root = dunce::canonicalize(&path)
+                            .ok()
+                            .is_some_and(|ct| ct.starts_with(canon_root) && ct != canon_root);
+                        if stays_in_root && !is_embedded_bundle_container(root, &path) {
+                            walk_target_dir_recursive(
+                                root, canon_root, &path, true, visited, out,
+                            );
+                        } else {
+                            out.redirected_links.push(ObservedRedirectedLink {
+                                relative_path: rel_path,
+                                found_path: path.to_string_lossy().to_string(),
+                                mode,
+                            });
+                        }
+                    } else {
+                        out.redirected_links.push(ObservedRedirectedLink {
+                            relative_path: rel_path,
+                            found_path: path.to_string_lossy().to_string(),
+                            mode,
+                        });
+                    }
+                }
+                Ok(_) => {
+                    out.redirected_links.push(ObservedRedirectedLink {
+                        relative_path: rel_path,
+                        found_path: path.to_string_lossy().to_string(),
+                        mode,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+
+        if scanner::has_safe_skill_marker(&path) && skill_metadata::is_valid_skill_dir(&path) {
+            let parsed = skill_metadata::parse_skill_md(&path);
+            let raw_hash = content_hash::hash_directory(&path).ok();
+            let eol_hash = content_hash::hash_directory_eol_insensitive(&path).ok();
+            out.skills.push(ObservedSkill {
+                relative_path: rel_path,
+                found_path: path.to_string_lossy().to_string(),
+                leaf_name: name,
+                is_link: false,
+                mode: "copy",
+                frontmatter_name: parsed.name,
+                raw_hash,
+                eol_hash,
+            });
+            continue;
+        }
+
+        if recursive && !is_embedded_bundle_container(root, &path) {
+            walk_target_dir_recursive(root, canon_root, &path, true, visited, out);
+        }
+    }
+}
+
+/// Precomputed central library index for O(1) symlink containment checks and
+/// real-directory hash/slug classification during target scans.
+struct LibraryIndex<'a> {
+    central_root_canon: Option<PathBuf>,
+    canonical_by_id: HashMap<&'a str, PathBuf>,
+    by_canonical_central: HashMap<PathBuf, &'a SkillRecord>,
+    by_raw_hash: HashMap<&'a str, Vec<&'a SkillRecord>>,
+    by_slug_lower: HashMap<String, Vec<&'a SkillRecord>>,
+    all_managed: &'a [SkillRecord],
+    eol_hashes: HashMap<&'a str, Option<String>>,
+    eol_index_populated: bool,
+    by_eol_hash: HashMap<String, Vec<&'a SkillRecord>>,
+    /// Cached live `(managed_manifest, has_protected_entries)` per skill id so
+    /// `LibraryMatch` is confirmed against live central bytes, `.gitignore`, and
+    /// Unix executable bits (`CODEX-W2-16`).
+    managed_manifests: HashMap<&'a str, Option<(target_sync::DirManifest, bool)>>,
+}
+
+impl<'a> LibraryIndex<'a> {
+    fn new(all_managed: &'a [SkillRecord]) -> Self {
+        let central_root_canon = dunce::canonicalize(central_repo::skills_dir()).ok();
+        let mut canonical_by_id = HashMap::with_capacity(all_managed.len());
+        let mut by_canonical_central = HashMap::with_capacity(all_managed.len());
+        let mut by_raw_hash: HashMap<&'a str, Vec<&'a SkillRecord>> = HashMap::new();
+        let mut by_slug_lower: HashMap<String, Vec<&'a SkillRecord>> = HashMap::new();
+
+        for skill in all_managed {
+            if let Ok(canon) = dunce::canonicalize(&skill.central_path) {
+                canonical_by_id.insert(skill.id.as_str(), canon.clone());
+                by_canonical_central.entry(canon).or_insert(skill);
+            }
+
+            if let Some(hash) = skill.content_hash.as_deref() {
+                by_raw_hash.entry(hash).or_default().push(skill);
+            }
+
+            if let Some(dir_name) = Path::new(&skill.central_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            {
+                by_slug_lower.entry(dir_name).or_default().push(skill);
+            }
+
+            let name_lower = skill.name.trim().to_ascii_lowercase();
+            if !name_lower.is_empty() {
+                let list = by_slug_lower.entry(name_lower).or_default();
+                if !list.iter().any(|s| s.id == skill.id) {
+                    list.push(skill);
+                }
+            }
+
+            if let Some(sanitized) = skill_metadata::sanitize_skill_name(&skill.name) {
+                let sanitized_lower = sanitized.to_ascii_lowercase();
+                let list = by_slug_lower.entry(sanitized_lower).or_default();
+                if !list.iter().any(|s| s.id == skill.id) {
+                    list.push(skill);
+                }
+            }
+        }
+
+        Self {
+            central_root_canon,
+            canonical_by_id,
+            by_canonical_central,
+            by_raw_hash,
+            by_slug_lower,
+            all_managed,
+            eol_hashes: HashMap::new(),
+            eol_index_populated: false,
+            by_eol_hash: HashMap::new(),
+            managed_manifests: HashMap::new(),
+        }
+    }
+
+    fn central_managed_manifest(
+        &mut self,
+        skill: &'a SkillRecord,
+    ) -> Option<(target_sync::DirManifest, bool)> {
+        if let Some(cached) = self.managed_manifests.get(skill.id.as_str()) {
+            return cached.clone();
+        }
+        let captured = target_sync::ObservedSkillDir::capture(Path::new(&skill.central_path), None)
+            .ok()
+            .map(|obs| (obs.managed_manifest, !obs.protected_entries.is_empty()));
+        self.managed_manifests
+            .insert(skill.id.as_str(), captured.clone());
+        captured
+    }
+
+    /// Match a symlink/junction strictly when its canonical destination lies
+    /// inside `central_repo::skills_dir()` and equals a known managed skill.
+    fn match_central_symlink(&self, link_path: &Path) -> Option<&'a SkillRecord> {
+        let central_root = self.central_root_canon.as_ref()?;
+        let resolved = dunce::canonicalize(link_path).ok()?;
+        if !resolved.starts_with(central_root) || resolved == *central_root {
+            return None;
+        }
+        self.by_canonical_central.get(&resolved).copied()
+    }
+
+    fn symlink_matches_skill(&self, link_path: &Path, skill_id: &str) -> bool {
+        let Some(expected) = self.canonical_by_id.get(skill_id) else {
+            return false;
+        };
+        dunce::canonicalize(link_path)
+            .ok()
+            .is_some_and(|resolved| &resolved == expected)
+    }
+
+    fn eol_hash_for_skill(&mut self, skill: &'a SkillRecord) -> Option<String> {
+        if let Some(cached) = self.eol_hashes.get(skill.id.as_str()) {
+            return cached.clone();
+        }
+        let computed = content_hash::hash_directory_eol_insensitive(Path::new(&skill.central_path))
+            .ok();
+        self.eol_hashes.insert(skill.id.as_str(), computed.clone());
+        computed
+    }
+
+    fn ensure_eol_hash_index(&mut self) {
+        if self.eol_index_populated {
+            return;
+        }
+        self.eol_index_populated = true;
+        for skill in self.all_managed {
+            if let Some(hash) = self.eol_hash_for_skill(skill) {
+                self.by_eol_hash.entry(hash).or_default().push(skill);
+            }
+        }
+    }
+
+    fn pick_unique_name_match<'b>(
+        candidates: &[&'b SkillRecord],
+        leaf_name: &str,
+        frontmatter_name: Option<&str>,
+    ) -> Option<&'b SkillRecord> {
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            return Some(candidates[0]);
+        }
+        let leaf_lower = leaf_name.to_ascii_lowercase();
+        let fm_lower = frontmatter_name.map(|n| n.trim().to_ascii_lowercase());
+        let fm_sanitized = frontmatter_name
+            .and_then(skill_metadata::sanitize_skill_name)
+            .map(|s| s.to_ascii_lowercase());
+        let matching: Vec<&'b SkillRecord> = candidates
+            .iter()
+            .copied()
+            .filter(|s| {
+                let dir_matches = Path::new(&s.central_path)
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase() == leaf_lower);
+                let skill_name_lower = s.name.trim().to_ascii_lowercase();
+                let leaf_name_matches = skill_name_lower == leaf_lower;
+                let fm_matches = fm_lower
+                    .as_deref()
+                    .is_some_and(|fm| skill_name_lower == fm)
+                    || fm_sanitized
+                        .as_deref()
+                        .is_some_and(|fm| skill_name_lower == fm);
+                dir_matches || leaf_name_matches || fm_matches
+            })
+            .collect();
+        if matching.len() == 1 {
+            Some(matching[0])
+        } else {
+            None
+        }
+    }
+
+    /// Classify an unmanaged real directory against the central library (`CODEX-W2-16`, `R2-09`):
+    /// - Collects ALL central library skills whose live managed manifest equals
+    ///   the observed entry's managed manifest (covering `.gitignore`, live bytes,
+    ///   Unix executable bits, and protected-entry absence).
+    /// - Exactly 1 exact match (or 1 unambiguous leaf/frontmatter-name match among
+    ///   multiple identical candidates) -> `(OwnershipClass::LibraryMatch, Some(id))`.
+    /// - 2+ ambiguous identical candidates with no unique name match ->
+    ///   `(OwnershipClass::LibraryDiverged, None)` so it stays visible in Inbox
+    ///   and is NEVER auto-linked (`R2-09`).
+    /// - Same slug / frontmatter `name:` (or stale-hash candidate) with any
+    ///   content, `.gitignore`, executable-bit, or protected-entry difference ->
+    ///   `(OwnershipClass::LibraryDiverged, unique_id_or_none)`.
+    /// - No match -> `(OwnershipClass::AgentAuthored, None)`.
+    fn classify_real_dir(&mut self, obs: &ObservedSkill) -> (OwnershipClass, Option<String>) {
+        // Gather slug/frontmatter-name candidates (always checked even when
+        // `skills.content_hash` in SQLite is stale after an external edit).
+        let mut slug_candidates: Vec<&'a SkillRecord> = Vec::new();
+        let push_unique = |dest: &mut Vec<&'a SkillRecord>, list: &[&'a SkillRecord]| {
+            for &skill in list {
+                if !dest.iter().any(|s| s.id == skill.id) {
+                    dest.push(skill);
+                }
+            }
+        };
+
+        let leaf_lower = obs.leaf_name.to_ascii_lowercase();
+        if let Some(list) = self.by_slug_lower.get(&leaf_lower) {
+            push_unique(&mut slug_candidates, list);
+        }
+        if let Some(fm) = obs.frontmatter_name.as_deref() {
+            let fm_lower = fm.trim().to_ascii_lowercase();
+            if let Some(list) = self.by_slug_lower.get(&fm_lower) {
+                push_unique(&mut slug_candidates, list);
+            }
+            if let Some(sanitized) = skill_metadata::sanitize_skill_name(fm) {
+                let s_lower = sanitized.to_ascii_lowercase();
+                if let Some(list) = self.by_slug_lower.get(&s_lower) {
+                    push_unique(&mut slug_candidates, list);
+                }
+            }
+        }
+
+        let mut raw_hash_candidates: Vec<&'a SkillRecord> = Vec::new();
+        if let Some(raw_hash) = obs.raw_hash.as_deref() {
+            if let Some(list) = self.by_raw_hash.get(raw_hash) {
+                push_unique(&mut raw_hash_candidates, list);
+            }
+        }
+
+        let mut eol_candidates: Vec<&'a SkillRecord> = Vec::new();
+        if let Some(obs_eol) = obs.eol_hash.as_deref() {
+            self.ensure_eol_hash_index();
+            if let Some(list) = self.by_eol_hash.get(obs_eol) {
+                push_unique(&mut eol_candidates, list);
+            }
+        }
+
+        // Deduplicated union of ALL candidate library skills so we never pick
+        // the first raw-hash hit while another identical library skill exists (`R2-09`).
+        let mut all_exact_candidates: Vec<&'a SkillRecord> = Vec::new();
+        push_unique(&mut all_exact_candidates, &raw_hash_candidates);
+        push_unique(&mut all_exact_candidates, &slug_candidates);
+        push_unique(&mut all_exact_candidates, &eol_candidates);
+
+        // Capture target managed manifest once lazily if any candidate exists.
+        let obs_path = Path::new(&obs.found_path);
+        let exact_matches: Vec<&'a SkillRecord> = if all_exact_candidates.is_empty() {
+            Vec::new()
+        } else if let Some((obs_manifest, obs_has_protected)) =
+            target_sync::ObservedSkillDir::capture(obs_path, None)
+                .ok()
+                .map(|o| (o.managed_manifest, !o.protected_entries.is_empty()))
+        {
+            if obs_has_protected {
+                Vec::new()
+            } else {
+                let mut exact = Vec::new();
+                for &cand in &all_exact_candidates {
+                    if let Some((central_manifest, central_has_protected)) =
+                        self.central_managed_manifest(cand)
+                    {
+                        if !central_has_protected
+                            && target_sync::manifests_equal(&central_manifest, &obs_manifest)
+                        {
+                            exact.push(cand);
+                        }
+                    }
+                }
+                exact
+            }
+        } else {
+            Vec::new()
+        };
+
+        if exact_matches.len() == 1 {
+            return (OwnershipClass::LibraryMatch, Some(exact_matches[0].id.clone()));
+        }
+        if exact_matches.len() > 1 {
+            if let Some(unique) = Self::pick_unique_name_match(
+                &exact_matches,
+                &obs.leaf_name,
+                obs.frontmatter_name.as_deref(),
+            ) {
+                return (OwnershipClass::LibraryMatch, Some(unique.id.clone()));
+            }
+            let names: Vec<&str> = exact_matches.iter().map(|s| s.name.as_str()).collect();
+            log::debug!(
+                "Ambiguous exact library match for {} (candidates: {}); keeping visible in Inbox without matched_skill_id",
+                obs.relative_path,
+                names.join(", ")
+            );
+            return (OwnershipClass::LibraryDiverged, None);
+        }
+
+        // Same slug/name (or stale-hash) candidate that failed exact manifest equality
+        // must surface in Inbox as `LibraryDiverged`.
+        if !slug_candidates.is_empty() {
+            let best = Self::pick_unique_name_match(
+                &slug_candidates,
+                &obs.leaf_name,
+                obs.frontmatter_name.as_deref(),
+            );
+            return (OwnershipClass::LibraryDiverged, best.map(|s| s.id.clone()));
+        }
+        if !raw_hash_candidates.is_empty() {
+            let best = Self::pick_unique_name_match(
+                &raw_hash_candidates,
+                &obs.leaf_name,
+                obs.frontmatter_name.as_deref(),
+            );
+            return (OwnershipClass::LibraryDiverged, best.map(|s| s.id.clone()));
+        }
+
+        (OwnershipClass::AgentAuthored, None)
+    }
+}
+
+struct PreclassifiedSkill {
+    obs: ObservedSkill,
+    central_link_skill_id: Option<String>,
+    central_link_source_hash: Option<String>,
+    real_dir_class: Option<(OwnershipClass, Option<String>)>,
+}
+
+fn empty_offline_summary(target: &DeploymentTargetRecord, skip_reason: String) -> TargetScanSummaryDto {
+    TargetScanSummaryDto {
+        target_id: target.id.clone(),
+        display_name: target.display_name.clone(),
+        kind: target.kind,
+        agent_key: target.agent_key.clone(),
+        complete: false,
+        skipped_offline: true,
+        skip_reason: Some(skip_reason),
+        tracked_deployments: 0,
+        reconciled_symlinks: 0,
+        agent_authored_count: 0,
+        vendor_bundled_count: 0,
+        vendor_bundled_edited_count: 0,
+        library_match_count: 0,
+        library_diverged_count: 0,
+        third_party_count: 0,
+        pruned_entries: 0,
+    }
+}
+
+fn preclassify_walk(
+    walk: WalkOutcome,
+    skills_root: &Path,
+    index: &mut LibraryIndex<'_>,
+) -> (Vec<PreclassifiedSkill>, Vec<ObservedDangling>, Vec<ObservedRedirectedLink>, bool) {
+    let bundled_manifest = BundledManifest::load(skills_root);
+    let hub_lock = HubLockIndex::load(skills_root);
+
+    let mut preclassified = Vec::with_capacity(walk.skills.len());
+    for obs in walk.skills {
+        if obs.is_link {
+            let matched = index.match_central_symlink(Path::new(&obs.found_path));
+            let central_link_skill_id = matched.map(|m| m.id.clone());
+            let central_link_source_hash = matched.and_then(|m| m.content_hash.clone());
+            preclassified.push(PreclassifiedSkill {
+                obs,
+                central_link_skill_id,
+                central_link_source_hash,
+                real_dir_class: None,
+            });
+        } else {
+            let classification = if let Some(origin_hash) =
+                bundled_manifest.lookup(obs.frontmatter_name.as_deref(), &obs.leaf_name)
+            {
+                let untouched = origin_hash.is_some_and(|hash| {
+                    hermes_profiles::hermes_matches_origin_hash(Path::new(&obs.found_path), hash)
+                });
+                if untouched {
+                    (OwnershipClass::VendorBundled, None)
+                } else {
+                    (OwnershipClass::VendorBundledEdited, None)
+                }
+            } else if hub_lock.is_hub_installed(
+                &obs.relative_path,
+                obs.frontmatter_name.as_deref(),
+                &obs.leaf_name,
+            ) {
+                (OwnershipClass::ThirdParty, None)
+            } else {
+                index.classify_real_dir(&obs)
+            };
+
+            preclassified.push(PreclassifiedSkill {
+                obs,
+                central_link_skill_id: None,
+                central_link_source_hash: None,
+                real_dir_class: Some(classification),
+            });
+        }
+    }
+
+    (
+        preclassified,
+        walk.dangling,
+        walk.redirected_links,
+        !walk.walk_incomplete,
+    )
+}
+
+fn deployment_needs_base_heal(dep: &DeploymentRecord) -> bool {
+    match dep.deployed_tree_oid.as_deref() {
+        None => true,
+        Some(oid) => baseline::read_verified_deployment_tree(&dep.id, oid)
+            .ok()
+            .flatten()
+            .is_none(),
+    }
+}
+
+/// Auto-heal missing/unverified `deployed_tree_oid` on tracked copy deployments
+/// confirmed equal to the central library during an authorized scan (`CODEX-W2-27`).
+///
+/// Runs under `TargetMutationLock` after the scan transaction commits and
+/// re-verifies `FullInventory` so no concurrent edit can be silently absorbed.
+fn auto_heal_equal_legacy_copies(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+    candidate_dep_ids: &[String],
+) {
+    if candidate_dep_ids.is_empty() {
+        return;
+    }
+
+    for dep_id in candidate_dep_ids {
+        let Ok(_lock) = target_sync::TargetMutationLock::acquire(
+            &target.id,
+            "auto-heal equal legacy copy deployment base",
+        ) else {
+            continue;
+        };
+
+        let Ok(Some(dep)) = store.get_deployment(dep_id) else {
+            continue;
+        };
+        if !dep.enabled || dep.mode != "copy" || !deployment_needs_base_heal(&dep) {
+            continue;
+        }
+        let Ok(Some(skill)) = store.get_skill_by_id(&dep.skill_id) else {
+            continue;
+        };
+        let Ok(central_dir) =
+            target_sync::validated_library_dir(&skill.name, &skill.central_path)
+        else {
+            continue;
+        };
+        let Ok(target_dir) =
+            target_sync::validated_target_path(target, &dep.relative_path, &dep.target_path)
+        else {
+            continue;
+        };
+
+        let Ok(central_obs) = target_sync::ObservedSkillDir::capture(&central_dir, None) else {
+            continue;
+        };
+        let Ok(target_obs) = target_sync::ObservedSkillDir::capture(&target_dir, None) else {
+            continue;
+        };
+        if !central_obs.protected_entries.is_empty() || !target_obs.protected_entries.is_empty() {
+            continue;
+        }
+        if !target_sync::manifests_equal(
+            &central_obs.managed_manifest,
+            &target_obs.managed_manifest,
+        ) {
+            continue;
+        }
+
+        let Ok(oid) =
+            baseline::write_deployment_tree_from_entries(&central_obs.managed_tree_entries())
+        else {
+            continue;
+        };
+
+        // Re-verify neither side changed while writing the tree object.
+        let still_equal = target_sync::FullInventory::capture(&central_dir)
+            .ok()
+            .is_some_and(|inv| inv == central_obs.inventory)
+            && target_sync::FullInventory::capture(&target_dir)
+                .ok()
+                .is_some_and(|inv| inv == target_obs.inventory);
+        if !still_equal {
+            continue;
+        }
+
+        let Ok(ref_pin) = baseline::CommittedRefPin::pin(&dep.id, &oid) else {
+            continue;
+        };
+
+        let updated = DeploymentRecord {
+            deployed_tree_oid: Some(oid),
+            ..dep.clone()
+        };
+        if store
+            .update_existing_deployment_atomic(&updated, Some("copy"), false, false)
+            .is_err()
+        {
+            let _ = ref_pin.rollback();
+        } else {
+            ref_pin.finalize();
+        }
+    }
+}
+
+/// Side-effect-free `--dry-run` scan preview of one target (`CODEX-W2-24`).
+/// Never writes to SQLite, `baselines.git`, or disk.
+pub fn scan_deployment_target_preview_internal(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+) -> Result<TargetScanSummaryDto, AppError> {
+    match hermes_profiles::check_target_root_accessibility(&target.skills_dir) {
+        TargetRootAccessibility::WslDistroStopped(distro) => {
+            return Ok(empty_offline_summary(
+                target,
+                format!("wsl_distro_stopped:{distro}"),
+            ));
+        }
+        TargetRootAccessibility::Inaccessible => {
+            return Ok(empty_offline_summary(
+                target,
+                "root_inaccessible".to_string(),
+            ));
+        }
+        TargetRootAccessibility::Accessible => {}
+    }
+
+    let skills_root = Path::new(&target.skills_dir);
+    let recursive = target.recursive_scan || target.agent_key == "hermes";
+    let walk = walk_target_root_readonly(skills_root, recursive);
+    let all_managed = store.get_all_skills().map_err(AppError::db)?;
+    let mut index = LibraryIndex::new(&all_managed);
+    let (preclassified, dangling, redirected, scan_complete) =
+        preclassify_walk(walk, skills_root, &mut index);
+
+    let existing_deployments = store
+        .list_deployments_for_target(&target.id)
+        .map_err(AppError::db)?;
+    let existing_entries = store
+        .list_target_entries(Some(&target.id))
+        .map_err(AppError::db)?;
+    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
+
+    let MatchedScanRecords {
+        dep_by_exact,
+        entry_by_exact,
+    } = match_scan_records(
+        skills_root,
+        &preclassified,
+        &redirected,
+        &dangling,
+        &existing_deployments,
+        &existing_entries,
+        case_insensitive,
+    );
+
+    let mut seen_entry_ids: HashSet<String> = HashSet::new();
+    let mut summary = TargetScanSummaryDto {
+        target_id: target.id.clone(),
+        display_name: target.display_name.clone(),
+        kind: target.kind,
+        agent_key: target.agent_key.clone(),
+        complete: scan_complete,
+        skipped_offline: false,
+        skip_reason: None,
+        tracked_deployments: 0,
+        reconciled_symlinks: 0,
+        agent_authored_count: 0,
+        vendor_bundled_count: 0,
+        vendor_bundled_edited_count: 0,
+        library_match_count: 0,
+        library_diverged_count: 0,
+        third_party_count: 0,
+        pruned_entries: 0,
+    };
+
+    for item in &preclassified {
+        let obs = &item.obs;
+        let exact_key = exact_rel_key(&obs.relative_path);
+        let existing_entry = entry_by_exact.get(&exact_key).copied();
+
+        if dep_by_exact.contains_key(&exact_key) {
+            summary.tracked_deployments += 1;
+            if let Some(entry) = existing_entry.filter(|e| {
+                matches!(
+                    e.user_disposition,
+                    UserDisposition::ExternalOwned | UserDisposition::Ignored
+                )
+            }) {
+                seen_entry_ids.insert(entry.id.clone());
+            }
+            continue;
+        }
+        if let Some(entry) = existing_entry.filter(|e| {
+            matches!(
+                e.user_disposition,
+                UserDisposition::ExternalOwned | UserDisposition::Ignored
+            )
+        }) {
+            seen_entry_ids.insert(entry.id.clone());
+            continue;
+        }
+        if obs.is_link {
+            if item.central_link_skill_id.is_some() {
+                summary.reconciled_symlinks += 1;
+                summary.tracked_deployments += 1;
+            } else {
+                if let Some(entry) = existing_entry {
+                    seen_entry_ids.insert(entry.id.clone());
+                }
+                summary.third_party_count += 1;
+            }
+            continue;
+        }
+        let (ownership_class, _) = item
+            .real_dir_class
+            .clone()
+            .unwrap_or((OwnershipClass::AgentAuthored, None));
+        match ownership_class {
+            OwnershipClass::AgentAuthored => summary.agent_authored_count += 1,
+            OwnershipClass::VendorBundled => summary.vendor_bundled_count += 1,
+            OwnershipClass::VendorBundledEdited => summary.vendor_bundled_edited_count += 1,
+            OwnershipClass::LibraryMatch => summary.library_match_count += 1,
+            OwnershipClass::LibraryDiverged => summary.library_diverged_count += 1,
+            OwnershipClass::ThirdParty => summary.third_party_count += 1,
+            OwnershipClass::Archived | OwnershipClass::Stray => {}
+        }
+        if let Some(entry) = existing_entry {
+            seen_entry_ids.insert(entry.id.clone());
+        }
+    }
+
+    for item in &dangling {
+        let exact_key = exact_rel_key(&item.relative_path);
+        if let Some(entry) = entry_by_exact.get(&exact_key).copied() {
+            seen_entry_ids.insert(entry.id.clone());
+        }
+    }
+
+    if scan_complete {
+        for existing_entry in &existing_entries {
+            if !seen_entry_ids.contains(&existing_entry.id)
+                && existing_entry.user_disposition == UserDisposition::Inbox
+            {
+                summary.pruned_entries += 1;
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+/// Side-effect-free `--dry-run` scan preview of all enabled targets plus any
+/// newly preview-discovered targets (`CODEX-W2-24`).
+pub fn scan_all_deployment_targets_preview_internal(
+    store: &SkillStore,
+    include_hidden: bool,
+    extra_targets: &[DeploymentTargetRecord],
+) -> Result<Vec<TargetScanSummaryDto>, AppError> {
+    let mut targets = list_deployment_targets_internal(store, None, include_hidden)?;
+    let mut known_ids: HashSet<String> = targets.iter().map(|t| t.id.clone()).collect();
+    for extra in extra_targets {
+        if (include_hidden || !extra.hidden) && known_ids.insert(extra.id.clone()) {
+            targets.push(extra.clone());
+        }
+    }
+    let mut results = Vec::with_capacity(targets.len());
+    for target in targets {
+        if !target.enabled {
+            continue;
+        }
+        results.push(scan_deployment_target_preview_internal(store, &target)?);
+    }
+    Ok(results)
+}
+
+/// Strictly read-only scan of one registered `deployment_target` (`Owner Decision #2`).
+///
+/// Never modifies files, directories, or symlinks on disk. Respects the WSL
+/// non-wake rule, fences stale cross-process observations via SQLite's durable
+/// per-target mutation epoch (`AGY-W2-6`, `CODEX-W2-11`), preserves disabled
+/// deployments (`AGY-W2-6`) and incomplete walks (`CODEX-W2-12`), handles
+/// Windows case-only renames in place (`CODEX-W2-13`), and auto-heals equal
+/// legacy copy baselines (`CODEX-W2-27`).
+pub fn scan_deployment_target_internal(
+    store: &SkillStore,
+    target_id: &str,
+) -> Result<TargetScanSummaryDto, AppError> {
+    let lock = target_scan_lock(target_id);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    scan_deployment_target_unlocked(store, target_id, 2)
+}
+
+fn scan_deployment_target_unlocked(
+    store: &SkillStore,
+    target_id: &str,
+    max_attempts: usize,
+) -> Result<TargetScanSummaryDto, AppError> {
+
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        // Atomically snapshot `(target, pre_walk_epoch)` from ONE consistent
+        // SQLite read transaction so a concurrent target relocation or config
+        // change cannot split the two reads (`CODEX-W2-11`, `R2-08`).
+        let (target, pre_walk_epoch) = store
+            .get_deployment_target_with_epoch(target_id)
+            .map_err(AppError::db)?
+            .ok_or_else(|| {
+                AppError::not_found(format!("Deployment target not found: {target_id}"))
+            })?;
+
+        match hermes_profiles::check_target_root_accessibility(&target.skills_dir) {
+            TargetRootAccessibility::WslDistroStopped(distro) => {
+                return Ok(empty_offline_summary(
+                    &target,
+                    format!("wsl_distro_stopped:{distro}"),
+                ));
+            }
+            TargetRootAccessibility::Inaccessible => {
+                return Ok(empty_offline_summary(
+                    &target,
+                    "root_inaccessible".to_string(),
+                ));
+            }
+            TargetRootAccessibility::Accessible => {}
+        }
+
+        let skills_root = Path::new(&target.skills_dir);
+        #[cfg(test)]
+        invoke_after_root_check_hook(skills_root);
+
+        let recursive = target.recursive_scan || target.agent_key == "hermes";
+        let walk = walk_target_root_readonly(skills_root, recursive);
+
+        let all_managed = store.get_all_skills().map_err(AppError::db)?;
+        let mut index = LibraryIndex::new(&all_managed);
+        let case_insensitive =
+            target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
+
+        // Pre-classify each observed skill off the SQLite write lock so disk hashing
+        // never holds the DB mutex.
+        let (preclassified, dangling, redirected_links, scan_complete) =
+            preclassify_walk(walk, skills_root, &mut index);
+
+        #[cfg(test)]
+        invoke_after_scan_walk_hook(&target.id);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut summary = TargetScanSummaryDto {
+            target_id: target.id.clone(),
+            display_name: target.display_name.clone(),
+            kind: target.kind,
+            agent_key: target.agent_key.clone(),
+            complete: scan_complete,
+            skipped_offline: false,
+            skip_reason: None,
+            tracked_deployments: 0,
+            reconciled_symlinks: 0,
+            agent_authored_count: 0,
+            vendor_bundled_count: 0,
+            vendor_bundled_edited_count: 0,
+            library_match_count: 0,
+            library_diverged_count: 0,
+            third_party_count: 0,
+            pruned_entries: 0,
+        };
+
+        enum ScanTxOutcome {
+            StaleEpoch,
+            TargetDeleted,
+            Committed(Vec<String>),
+        }
+
+        let tx_outcome = store
+            .in_write_transaction(|conn| {
+                // Durable cross-process fencing (`AGY-W2-6`, `CODEX-W2-11`, `R2-08`):
+                // reject stale disk observations if another process/scan mutated
+                // this target, relocated its root, or changed its config since
+                // `(target, pre_walk_epoch)` was snapshotted.
+                let current_epoch =
+                    target_registry::read_target_mutation_epoch_in_conn(conn, &target.id)?;
+                let live_target = target_registry::get_deployment_target_in_conn(conn, &target.id)?;
+                let Some(live_target) = live_target else {
+                    return Ok(ScanTxOutcome::TargetDeleted);
+                };
+                if current_epoch != pre_walk_epoch
+                    || live_target.skills_dir != target.skills_dir
+                    || live_target.disabled_dir != target.disabled_dir
+                    || live_target.recursive_scan != target.recursive_scan
+                {
+                    return Ok(ScanTxOutcome::StaleEpoch);
+                }
+
+                let existing_deployments =
+                    target_registry::list_deployments_for_target_in_conn(conn, &target.id)?;
+                let existing_entries =
+                    target_registry::list_target_entries_in_conn(conn, Some(&target.id))?;
+
+                // Exclude disabled deployments (`!dep.enabled`) from active
+                // `skills_dir` matching so toggled-off skills in `skills-disabled`
+                // are never marked `missing` (`AGY-W2-6`). Match exact paths first
+                // and only carry over a vanished row's ID via folded equality when
+                // the rename is unambiguous.
+                let MatchedScanRecords {
+                    dep_by_exact,
+                    entry_by_exact,
+                } = match_scan_records(
+                    skills_root,
+                    &preclassified,
+                    &redirected_links,
+                    &dangling,
+                    &existing_deployments,
+                    &existing_entries,
+                    case_insensitive,
+                );
+
+                let mut seen_deployment_ids: HashSet<String> = HashSet::new();
+                let mut seen_entry_ids: HashSet<String> = HashSet::new();
+                let mut auto_heal_dep_ids: Vec<String> = Vec::new();
+
+                for item in &preclassified {
+                    let obs = &item.obs;
+                    let exact_key = exact_rel_key(&obs.relative_path);
+                    let existing_entry = entry_by_exact.get(&exact_key).copied();
+
+                    // 1. Preserve existing enabled tracked deployments (`CODEX-12`).
+                    if let Some(existing_dep) = dep_by_exact.get(&exact_key).copied() {
+                        seen_deployment_ids.insert(existing_dep.id.clone());
+                        summary.tracked_deployments += 1;
+
+                        let (status, last_error, mode) = if obs.is_link {
+                            if index.symlink_matches_skill(
+                                Path::new(&obs.found_path),
+                                &existing_dep.skill_id,
+                            ) {
+                                ("ok".to_string(), None, obs.mode.to_string())
+                            } else {
+                                (
+                                    "foreign_replaced".to_string(),
+                                    Some(
+                                        "Symlink target no longer points to bound library skill"
+                                            .to_string(),
+                                    ),
+                                    obs.mode.to_string(),
+                                )
+                            }
+                        } else if matches!(existing_dep.mode.as_str(), "symlink" | "junction") {
+                            (
+                                "foreign_replaced".to_string(),
+                                Some(
+                                    "Symlink deployment was replaced by a real directory"
+                                        .to_string(),
+                                ),
+                                existing_dep.mode.clone(),
+                            )
+                        } else {
+                            if deployment_needs_base_heal(existing_dep) {
+                                auto_heal_dep_ids.push(existing_dep.id.clone());
+                            }
+                            ("ok".to_string(), None, "copy".to_string())
+                        };
+
+                        let updated = DeploymentRecord {
+                            id: existing_dep.id.clone(),
+                            skill_id: existing_dep.skill_id.clone(),
+                            target_id: target.id.clone(),
+                            relative_path: existing_dep.relative_path.clone(),
+                            target_path: obs.found_path.clone(),
+                            mode,
+                            enabled: existing_dep.enabled,
+                            status,
+                            synced_at: existing_dep.synced_at,
+                            last_error,
+                            source_hash: existing_dep.source_hash.clone(),
+                            deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
+                        };
+                        target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                            conn, &updated, false,
+                        )?;
+
+                        if let Some(shadow) = existing_entry {
+                            if matches!(
+                                shadow.user_disposition,
+                                UserDisposition::ExternalOwned | UserDisposition::Ignored
+                            ) {
+                                seen_entry_ids.insert(shadow.id.clone());
+                            } else {
+                                target_registry::delete_target_entry_in_conn(conn, &shadow.id)?;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 2. Honor protected user dispositions (`ExternalOwned` / `Ignored`, `CODEX-11`).
+                    if let Some(existing) = existing_entry {
+                        if matches!(
+                            existing.user_disposition,
+                            UserDisposition::ExternalOwned | UserDisposition::Ignored
+                        ) {
+                            seen_entry_ids.insert(existing.id.clone());
+                            let observation = TargetEntryRecord {
+                                id: existing.id.clone(),
+                                target_id: target.id.clone(),
+                                relative_path: obs.relative_path.clone(),
+                                found_path: obs.found_path.clone(),
+                                frontmatter_name: obs
+                                    .frontmatter_name
+                                    .clone()
+                                    .or_else(|| existing.frontmatter_name.clone()),
+                                fingerprint: obs
+                                    .eol_hash
+                                    .clone()
+                                    .or_else(|| obs.raw_hash.clone()),
+                                ownership_class: existing.ownership_class,
+                                matched_skill_id: existing.matched_skill_id.clone(),
+                                user_disposition: existing.user_disposition,
+                                first_seen_at: existing.first_seen_at,
+                                last_seen_at: now,
+                            };
+                            target_registry::upsert_target_entry_observation_in_conn(
+                                conn,
+                                &observation,
+                            )?;
+                            continue;
+                        }
+                    }
+
+                    // 3. Untracked symlink or junction.
+                    if obs.is_link {
+                        if let Some(skill_id) = item.central_link_skill_id.as_deref() {
+                            let dep = DeploymentRecord {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                skill_id: skill_id.to_string(),
+                                target_id: target.id.clone(),
+                                relative_path: obs.relative_path.clone(),
+                                target_path: obs.found_path.clone(),
+                                mode: obs.mode.to_string(),
+                                enabled: true,
+                                status: "ok".to_string(),
+                                synced_at: Some(now),
+                                last_error: None,
+                                source_hash: item.central_link_source_hash.clone(),
+                                deployed_tree_oid: None,
+                            };
+                            let saved =
+                                target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                                    conn, &dep, false,
+                                )?;
+                            seen_deployment_ids.insert(saved.id);
+                            summary.reconciled_symlinks += 1;
+                            summary.tracked_deployments += 1;
+                            if let Some(shadow) = existing_entry {
+                                target_registry::delete_target_entry_in_conn(conn, &shadow.id)?;
+                            }
+                        } else {
+                            // Foreign symlink pointing outside central library: strictly ThirdParty,
+                            // NEVER fall back to name/hash library matching (`CODEX-12`).
+                            if let Some(existing) = existing_entry {
+                                seen_entry_ids.insert(existing.id.clone());
+                            }
+                            summary.third_party_count += 1;
+                            let entry = TargetEntryRecord {
+                                id: existing_entry
+                                    .map(|e| e.id.clone())
+                                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                                target_id: target.id.clone(),
+                                relative_path: obs.relative_path.clone(),
+                                found_path: obs.found_path.clone(),
+                                frontmatter_name: obs.frontmatter_name.clone(),
+                                fingerprint: obs
+                                    .eol_hash
+                                    .clone()
+                                    .or_else(|| obs.raw_hash.clone()),
+                                ownership_class: OwnershipClass::ThirdParty,
+                                matched_skill_id: None,
+                                user_disposition: UserDisposition::Inbox,
+                                first_seen_at: existing_entry
+                                    .map(|e| e.first_seen_at)
+                                    .unwrap_or(now),
+                                last_seen_at: now,
+                            };
+                            target_registry::upsert_target_entry_observation_in_conn(conn, &entry)?;
+                        }
+                        continue;
+                    }
+
+                    // 4. Untracked real directory.
+                    let (ownership_class, matched_skill_id) = item
+                        .real_dir_class
+                        .clone()
+                        .unwrap_or((OwnershipClass::AgentAuthored, None));
+
+                    match ownership_class {
+                        OwnershipClass::AgentAuthored => summary.agent_authored_count += 1,
+                        OwnershipClass::VendorBundled => summary.vendor_bundled_count += 1,
+                        OwnershipClass::VendorBundledEdited => {
+                            summary.vendor_bundled_edited_count += 1
+                        }
+                        OwnershipClass::LibraryMatch => summary.library_match_count += 1,
+                        OwnershipClass::LibraryDiverged => summary.library_diverged_count += 1,
+                        OwnershipClass::ThirdParty => summary.third_party_count += 1,
+                        OwnershipClass::Archived | OwnershipClass::Stray => {}
+                    }
+
+                    if let Some(existing) = existing_entry {
+                        seen_entry_ids.insert(existing.id.clone());
+                    }
+                    let entry = TargetEntryRecord {
+                        id: existing_entry
+                            .map(|e| e.id.clone())
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                        target_id: target.id.clone(),
+                        relative_path: obs.relative_path.clone(),
+                        found_path: obs.found_path.clone(),
+                        frontmatter_name: obs.frontmatter_name.clone(),
+                        fingerprint: obs.eol_hash.clone().or_else(|| obs.raw_hash.clone()),
+                        ownership_class,
+                        matched_skill_id,
+                        user_disposition: UserDisposition::Inbox,
+                        first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
+                        last_seen_at: now,
+                    };
+                    target_registry::upsert_target_entry_observation_in_conn(conn, &entry)?;
+                }
+
+                // 5. Mark redirected non-skill symlinks replacing tracked deployments as `foreign_replaced`.
+                for redirected in &redirected_links {
+                    let exact_key = exact_rel_key(&redirected.relative_path);
+                    if let Some(existing_dep) = dep_by_exact.get(&exact_key).copied() {
+                        if seen_deployment_ids.insert(existing_dep.id.clone()) {
+                            let updated = DeploymentRecord {
+                                id: existing_dep.id.clone(),
+                                skill_id: existing_dep.skill_id.clone(),
+                                target_id: target.id.clone(),
+                                relative_path: existing_dep.relative_path.clone(),
+                                target_path: redirected.found_path.clone(),
+                                mode: redirected.mode.to_string(),
+                                enabled: existing_dep.enabled,
+                                status: "foreign_replaced".to_string(),
+                                synced_at: existing_dep.synced_at,
+                                last_error: Some(
+                                    "Symlink target no longer points to a valid library skill"
+                                        .to_string(),
+                                ),
+                                source_hash: existing_dep.source_hash.clone(),
+                                deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
+                            };
+                            target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                                conn, &updated, false,
+                            )?;
+                        }
+                    }
+                }
+
+                // 6. Mark dangling tracked symlinks/junctions as `missing` (`CODEX-13`).
+                for item in &dangling {
+                    let exact_key = exact_rel_key(&item.relative_path);
+                    if let Some(existing_dep) = dep_by_exact.get(&exact_key).copied() {
+                        if seen_deployment_ids.insert(existing_dep.id.clone()) {
+                            let updated = DeploymentRecord {
+                                id: existing_dep.id.clone(),
+                                skill_id: existing_dep.skill_id.clone(),
+                                target_id: target.id.clone(),
+                                relative_path: existing_dep.relative_path.clone(),
+                                target_path: item.found_path.clone(),
+                                mode: existing_dep.mode.clone(),
+                                enabled: existing_dep.enabled,
+                                status: "missing".to_string(),
+                                synced_at: existing_dep.synced_at,
+                                last_error: Some("Dangling symlink or junction target".to_string()),
+                                source_hash: existing_dep.source_hash.clone(),
+                                deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
+                            };
+                            target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                                conn, &updated, false,
+                            )?;
+                        }
+                    }
+                    if let Some(existing) = entry_by_exact.get(&exact_key).copied() {
+                        seen_entry_ids.insert(existing.id.clone());
+                    }
+                }
+
+                // 7. Only reconcile vanished rows when the scan was 100% accessible & complete (`CODEX-12`, `CODEX-13`).
+                if scan_complete {
+                    for existing_dep in &existing_deployments {
+                        if !existing_dep.enabled {
+                            continue;
+                        }
+                        if !seen_deployment_ids.contains(&existing_dep.id) {
+                            let updated = DeploymentRecord {
+                                id: existing_dep.id.clone(),
+                                skill_id: existing_dep.skill_id.clone(),
+                                target_id: target.id.clone(),
+                                relative_path: existing_dep.relative_path.clone(),
+                                target_path: existing_dep.target_path.clone(),
+                                mode: existing_dep.mode.clone(),
+                                enabled: existing_dep.enabled,
+                                status: "missing".to_string(),
+                                synced_at: existing_dep.synced_at,
+                                last_error: Some("Deployment path missing on disk".to_string()),
+                                source_hash: existing_dep.source_hash.clone(),
+                                deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
+                            };
+                            target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                                conn, &updated, false,
+                            )?;
+                        }
+                    }
+
+                    for existing_entry in &existing_entries {
+                        if seen_entry_ids.contains(&existing_entry.id) {
+                            continue;
+                        }
+                        // Prune vanished Inbox rows; preserve explicit user dispositions (`ExternalOwned`/`Ignored`).
+                        if existing_entry.user_disposition == UserDisposition::Inbox {
+                            target_registry::delete_target_entry_in_conn(conn, &existing_entry.id)?;
+                            summary.pruned_entries += 1;
+                        }
+                    }
+                }
+
+                target_registry::bump_target_mutation_epoch_in_conn(conn, &target.id)?;
+                Ok(ScanTxOutcome::Committed(auto_heal_dep_ids))
+            })
+            .map_err(AppError::db)?;
+
+        match tx_outcome {
+            ScanTxOutcome::TargetDeleted => {
+                return Err(AppError::not_found(format!(
+                    "Deployment target {target_id} was removed while scanning"
+                )));
+            }
+            ScanTxOutcome::StaleEpoch => {
+                if attempt + 1 < attempts {
+                    continue;
+                }
+                summary.complete = false;
+                summary.skip_reason = Some("stale_scan_epoch".to_string());
+                return Ok(summary);
+            }
+            ScanTxOutcome::Committed(auto_heal_dep_ids) => {
+                auto_heal_equal_legacy_copies(store, &target, &auto_heal_dep_ids);
+                return Ok(summary);
+            }
+        }
+    }
+
+    unreachable!("attempts >= 1 always returns inside loop")
+}
+
+pub fn scan_all_deployment_targets_internal(
+    store: &SkillStore,
+    include_hidden: bool,
+) -> Result<Vec<TargetScanSummaryDto>, AppError> {
+    let targets = list_deployment_targets_internal(store, None, include_hidden)?;
+    let mut results = Vec::with_capacity(targets.len());
+    for target in targets {
+        if !target.enabled {
+            continue;
+        }
+        results.push(scan_deployment_target_internal(store, &target.id)?);
+    }
+    Ok(results)
+}
+
+// ── Inbox listing & dispositions ──
+
+fn is_default_inbox_class(class: OwnershipClass) -> bool {
+    matches!(
+        class,
+        OwnershipClass::AgentAuthored
+            | OwnershipClass::VendorBundledEdited
+            | OwnershipClass::LibraryDiverged
+    )
+}
+
+fn entry_leaf_name(relative_path: &str) -> &str {
+    relative_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(relative_path)
+}
+
+/// List unmanaged target entries for the Inbox review queue alongside per-target
+/// summary counts of hidden bundled skills and identical library copies.
+pub fn list_inbox_items_internal(
+    store: &SkillStore,
+    target_id: Option<&str>,
+    include_bundled: bool,
+    include_ignored: bool,
+) -> Result<InboxListDto, AppError> {
+    let targets = store.list_deployment_targets().map_err(AppError::db)?;
+    let target_map: HashMap<String, DeploymentTargetRecord> = targets
+        .into_iter()
+        .map(|t| (t.id.clone(), t))
+        .collect();
+
+    if let Some(tid) = target_id {
+        if !target_map.contains_key(tid) {
+            return Err(AppError::not_found(format!(
+                "Deployment target not found: {tid}"
+            )));
+        }
+    }
+
+    let entries = store
+        .list_target_entries(target_id)
+        .map_err(AppError::db)?;
+    let skills = store.get_all_skills().map_err(AppError::db)?;
+    let skill_names: HashMap<String, String> = skills
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect();
+
+    // Load `.curator_ledger.jsonl` at most once per accessible Hermes target.
+    let mut ledger_cache: HashMap<String, HashMap<String, ProvenanceHintDto>> = HashMap::new();
+    let mut summaries: HashMap<String, InboxTargetSummaryDto> = HashMap::new();
+
+    let mut items = Vec::new();
+    let mut total_library_match = 0usize;
+    let mut total_vendor_bundled = 0usize;
+    let mut total_third_party = 0usize;
+    let mut total_ignored = 0usize;
+    let mut total_external_owned = 0usize;
+
+    for entry in entries {
+        let Some(target) = target_map.get(&entry.target_id) else {
+            continue;
+        };
+
+        let summary = summaries
+            .entry(target.id.clone())
+            .or_insert_with(|| InboxTargetSummaryDto {
+                target_id: target.id.clone(),
+                display_name: target.display_name.clone(),
+                kind: target.kind,
+                agent_key: target.agent_key.clone(),
+                instance_key: target.instance_key.clone(),
+                inbox_count: 0,
+                agent_authored_count: 0,
+                vendor_bundled_edited_count: 0,
+                library_diverged_count: 0,
+                library_match_count: 0,
+                vendor_bundled_count: 0,
+                third_party_count: 0,
+                ignored_count: 0,
+                external_owned_count: 0,
+            });
+
+        match entry.user_disposition {
+            UserDisposition::Ignored => {
+                summary.ignored_count += 1;
+                total_ignored += 1;
+            }
+            UserDisposition::ExternalOwned => {
+                summary.external_owned_count += 1;
+                total_external_owned += 1;
+            }
+            UserDisposition::Inbox => match entry.ownership_class {
+                OwnershipClass::AgentAuthored => {
+                    summary.agent_authored_count += 1;
+                    summary.inbox_count += 1;
+                }
+                OwnershipClass::VendorBundledEdited => {
+                    summary.vendor_bundled_edited_count += 1;
+                    summary.inbox_count += 1;
+                }
+                OwnershipClass::LibraryDiverged => {
+                    summary.library_diverged_count += 1;
+                    summary.inbox_count += 1;
+                }
+                OwnershipClass::LibraryMatch => {
+                    summary.library_match_count += 1;
+                    total_library_match += 1;
+                }
+                OwnershipClass::VendorBundled => {
+                    summary.vendor_bundled_count += 1;
+                    total_vendor_bundled += 1;
+                }
+                OwnershipClass::ThirdParty => {
+                    summary.third_party_count += 1;
+                    total_third_party += 1;
+                }
+                OwnershipClass::Archived | OwnershipClass::Stray => {}
+            },
+        }
+
+        let disposition_visible = match entry.user_disposition {
+            UserDisposition::Inbox => true,
+            UserDisposition::Ignored | UserDisposition::ExternalOwned => include_ignored,
+        };
+        if !disposition_visible {
+            continue;
+        }
+
+        let class_visible = is_default_inbox_class(entry.ownership_class)
+            || (include_bundled && entry.ownership_class == OwnershipClass::VendorBundled)
+            || (include_ignored && entry.user_disposition != UserDisposition::Inbox);
+        if !class_visible {
+            continue;
+        }
+
+        let provenance = if target.agent_key == "hermes" {
+            let ledger = ledger_cache.entry(target.id.clone()).or_insert_with(|| {
+                if hermes_profiles::check_target_root_accessibility(&target.skills_dir)
+                    == TargetRootAccessibility::Accessible
+                {
+                    hermes_profiles::read_curator_ledger(Path::new(&target.skills_dir))
+                } else {
+                    HashMap::new()
+                }
+            });
+            entry
+                .frontmatter_name
+                .as_deref()
+                .and_then(|name| ledger.get(name))
+                .or_else(|| ledger.get(entry_leaf_name(&entry.relative_path)))
+                .cloned()
+        } else {
+            None
+        };
+
+        let matched_skill_name = entry
+            .matched_skill_id
+            .as_deref()
+            .and_then(|id| skill_names.get(id))
+            .cloned();
+
+        items.push(InboxItemDto {
+            id: entry.id,
+            target_id: target.id.clone(),
+            target_kind: target.kind,
+            target_display_name: target.display_name.clone(),
+            agent_key: target.agent_key.clone(),
+            instance_key: target.instance_key.clone(),
+            relative_path: entry.relative_path,
+            found_path: entry.found_path,
+            frontmatter_name: entry.frontmatter_name,
+            fingerprint: entry.fingerprint,
+            ownership_class: entry.ownership_class,
+            matched_skill_id: entry.matched_skill_id,
+            matched_skill_name,
+            user_disposition: entry.user_disposition,
+            first_seen_at: entry.first_seen_at,
+            last_seen_at: entry.last_seen_at,
+            provenance,
+        });
+    }
+
+    let mut target_summaries: Vec<InboxTargetSummaryDto> = summaries.into_values().collect();
+    target_summaries.sort_by(|a, b| a.display_name.cmp(&b.display_name).then(a.target_id.cmp(&b.target_id)));
+
+    let total_items = items.len();
+    Ok(InboxListDto {
+        items,
+        total_items,
+        library_match_count: total_library_match,
+        vendor_bundled_count: total_vendor_bundled,
+        third_party_count: total_third_party,
+        ignored_count: total_ignored,
+        external_owned_count: total_external_owned,
+        targets: target_summaries,
+    })
+}
+
+pub fn set_inbox_entry_disposition_internal(
+    store: &SkillStore,
+    entry_id: &str,
+    disposition: UserDisposition,
+) -> Result<TargetEntryRecord, AppError> {
+    store
+        .set_target_entry_disposition_by_id(entry_id, disposition)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Inbox entry not found: {entry_id}")))
+}
+
+// ── End-to-end nested-path adopt_target_entry ──
+
+fn validate_relative_path(relative_path: &str) -> Result<String, AppError> {
+    let trimmed = relative_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(AppError::invalid_input("Entry relative path is empty"));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return Err(AppError::invalid_input(
+            "Entry relative path must not be absolute",
+        ));
+    }
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::invalid_input(format!(
+                    "Unsafe entry relative path: '{relative_path}'"
+                )));
+            }
+        }
+    }
+    Ok(target_registry::normalize_relative_path(&normalized))
+}
+
+fn validate_source_tree_safety(source_dir: &Path, canon_source: &Path) -> Result<(), AppError> {
+    let mut stack = vec![source_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|err| {
+            AppError::io(format!(
+                "Failed to read source directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(AppError::io)?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(AppError::io)?;
+            let ft = meta.file_type();
+
+            if name.eq_ignore_ascii_case(".git") {
+                return Err(AppError::invalid_input(format!(
+                    "Refusing to adopt {}: contains an unrepresented .git repository",
+                    source_dir.display()
+                )));
+            }
+
+            let kind = sync_engine::entry_kind(&path).map_err(AppError::io)?;
+            if ft.is_symlink() || is_link_kind(kind) {
+                let target_canon = dunce::canonicalize(&path).ok();
+                if target_canon
+                    .as_ref()
+                    .is_none_or(|resolved| !resolved.starts_with(canon_source))
+                {
+                    return Err(AppError::invalid_input(format!(
+                        "Refusing to adopt {}: contains escaping or dangling symlink '{}'",
+                        source_dir.display(),
+                        path.display()
+                    )));
+                }
+                return Err(AppError::invalid_input(format!(
+                    "Refusing to adopt {}: contains symlink '{}' (library skills cannot contain symlinks)",
+                    source_dir.display(),
+                    path.display()
+                )));
+            }
+
+            if ft.is_dir() {
+                stack.push(path);
+            } else if !ft.is_file() {
+                return Err(AppError::invalid_input(format!(
+                    "Refusing to adopt {}: contains unsupported special file '{}'",
+                    source_dir.display(),
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_adopt_source(
+    target: &DeploymentTargetRecord,
+    entry: &TargetEntryRecord,
+) -> Result<(PathBuf, String), AppError> {
+    match hermes_profiles::check_target_root_accessibility(&target.skills_dir) {
+        TargetRootAccessibility::WslDistroStopped(distro) => {
+            return Err(AppError::io(format!(
+                "WSL distribution '{distro}' is not running; start it before adopting this skill"
+            )));
+        }
+        TargetRootAccessibility::Inaccessible => {
+            return Err(AppError::io(format!(
+                "Target skills root is not accessible: {}",
+                target.skills_dir
+            )));
+        }
+        TargetRootAccessibility::Accessible => {}
+    }
+
+    let rel_path = validate_relative_path(&entry.relative_path)?;
+    let target_root = PathBuf::from(&target.skills_dir);
+
+    // Reject symlink or Windows NTFS junction ancestors between `target_root`
+    // and `rel_path` (`AGY-W2-9`).
+    target_sync::ensure_no_symlink_ancestors(&target_root, &rel_path)
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+
+    let expected_path = target_root.join(&rel_path);
+    let source_path = PathBuf::from(&entry.found_path);
+
+    let meta = std::fs::symlink_metadata(&source_path).map_err(|err| {
+        AppError::not_found(format!(
+            "Skill directory no longer exists at {}: {err}",
+            source_path.display()
+        ))
+    })?;
+    let kind = sync_engine::entry_kind(&source_path).map_err(AppError::io)?;
+    if meta.file_type().is_symlink() || is_link_kind(kind) {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to adopt {}: entry is a symlink or junction, not a real directory",
+            source_path.display()
+        )));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to adopt {}: entry is not a directory",
+            source_path.display()
+        )));
+    }
+
+    let canon_root = dunce::canonicalize(&target_root).map_err(AppError::io)?;
+    let canon_source = dunce::canonicalize(&source_path).map_err(AppError::io)?;
+    if !canon_source.starts_with(&canon_root) || canon_source == canon_root {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to adopt {}: path escapes target root {}",
+            source_path.display(),
+            target_root.display()
+        )));
+    }
+
+    // Require `expected_path` to canonicalize and strictly equal `canon_source` (`AGY-W2-9`).
+    let canon_expected = dunce::canonicalize(&expected_path).map_err(|err| {
+        AppError::invalid_input(format!(
+            "Refusing to adopt {}: expected relative path '{}' cannot be resolved ({err})",
+            source_path.display(),
+            rel_path
+        ))
+    })?;
+    if canon_expected != canon_source {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to adopt {}: entry path no longer matches relative path '{}'",
+            source_path.display(),
+            rel_path
+        )));
+    }
+
+    if !scanner::has_safe_skill_marker(&source_path)
+        || !skill_metadata::is_valid_skill_dir(&source_path)
+    {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to adopt {}: missing a valid regular SKILL.md",
+            source_path.display()
+        )));
+    }
+
+    validate_source_tree_safety(&source_path, &canon_source)?;
+    Ok((source_path, rel_path))
+}
+
+fn resolve_adopt_slug(
+    rel_path: &str,
+    name_override: Option<&str>,
+) -> Result<String, AppError> {
+    if let Some(raw) = name_override {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !skill_metadata::is_portable_dir_name(trimmed) {
+            return Err(AppError::invalid_input(format!(
+                "Invalid destination skill slug '{raw}': must be a single portable directory name with no path separators or traversal"
+            )));
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    let leaf = entry_leaf_name(rel_path);
+    if skill_metadata::is_portable_dir_name(leaf) {
+        return Ok(leaf.to_string());
+    }
+
+    skill_metadata::sanitize_skill_name(leaf).ok_or_else(|| {
+        AppError::invalid_input(format!(
+            "Cannot derive a portable skill slug from '{rel_path}'; pass --name <slug>"
+        ))
+    })
+}
+
+fn is_antigravity_project_target(store: &SkillStore, target: &DeploymentTargetRecord) -> bool {
+    if target.kind != TargetKind::ProjectDir {
+        return false;
+    }
+    if target.agent_key == sync_engine::ANTIGRAVITY {
+        return true;
+    }
+    let Some(rel_dir) = target.instance_key.as_deref() else {
+        return false;
+    };
+    let disabled: Vec<String> = store
+        .get_setting("disabled_tools")
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    if disabled.iter().any(|k| k == sync_engine::ANTIGRAVITY) {
+        return false;
+    }
+    tool_adapters::all_tool_adapters(store)
+        .iter()
+        .any(|adapter| {
+            adapter.key == sync_engine::ANTIGRAVITY && adapter.reads_project_relative_dir(rel_dir)
+        })
+}
+
+/// Evaluate live ownership, disposition, and binding-mode policy using live
+/// `.bundled_manifest` / `.hub/lock.json` metadata (`AGY-W2-5`, `CODEX-W2-10`).
+///
+/// Called identically in `--dry-run` preview and under `TargetMutationLock`
+/// after reloading the current `target_entries` row from SQLite.
+fn evaluate_live_adopt_policy(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+    entry: &TargetEntryRecord,
+    rel_path: &str,
+    source_path: &Path,
+    skill_name: &str,
+    prefer_link: Option<bool>,
+) -> Result<(OwnershipClass, &'static str), AppError> {
+    if matches!(
+        entry.user_disposition,
+        UserDisposition::ExternalOwned | UserDisposition::Ignored
+    ) {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to adopt '{}': entry is marked '{}' and cannot be adopted",
+            entry.relative_path,
+            entry.user_disposition.as_str()
+        )));
+    }
+
+    let skills_root = Path::new(&target.skills_dir);
+    let guard = target_sync::TargetProtectionGuard::load(skills_root)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    let protected_reason = guard.protected_reason(rel_path, source_path, Some(skill_name));
+
+    // Derive live effective ownership class from on-disk manifests so metadata
+    // added after the last scan is enforced immediately.
+    let live_class = if let Some(reason) = protected_reason {
+        if reason.contains(".bundled_manifest") {
+            let manifest = BundledManifest::load(skills_root);
+            let parsed_fm = skill_metadata::parse_skill_md(source_path).name;
+            let leaf = entry_leaf_name(rel_path);
+            let untouched = manifest
+                .lookup(parsed_fm.as_deref(), leaf)
+                .or_else(|| manifest.lookup(Some(skill_name), leaf))
+                .and_then(|hash| hash)
+                .is_some_and(|hash| hermes_profiles::hermes_matches_origin_hash(source_path, hash));
+            if untouched {
+                OwnershipClass::VendorBundled
+            } else {
+                OwnershipClass::VendorBundledEdited
+            }
+        } else {
+            OwnershipClass::ThirdParty
+        }
+    } else {
+        entry.ownership_class
+    };
+
+    let is_bundled_stored_or_live = matches!(
+        entry.ownership_class,
+        OwnershipClass::VendorBundled | OwnershipClass::VendorBundledEdited
+    ) || matches!(
+        live_class,
+        OwnershipClass::VendorBundled | OwnershipClass::VendorBundledEdited
+    );
+
+    if is_bundled_stored_or_live {
+        if prefer_link == Some(true) {
+            let kind_label = if entry.ownership_class == OwnershipClass::VendorBundledEdited
+                || live_class == OwnershipClass::VendorBundledEdited
+            {
+                "vendor_bundled_edited"
+            } else {
+                "vendor_bundled"
+            };
+            return Err(AppError::invalid_input(format!(
+                "Cannot link a bundled skill ({kind_label}): Hermes skills_sync.py \
+                 can remove symlinked bundled backups. Adopt in copy mode instead."
+            )));
+        }
+        return Ok((live_class, "copy"));
+    }
+
+    if let Some(reason) = protected_reason {
+        if prefer_link == Some(true) {
+            return Err(AppError::invalid_input(format!(
+                "Cannot link protected skill ({reason}); adopt in copy mode instead."
+            )));
+        }
+        return Ok((live_class, "copy"));
+    }
+
+    if target_registry::is_wsl_unc_path(&target.skills_dir) {
+        if prefer_link == Some(true) {
+            return Err(AppError::invalid_input(
+                "Cannot symlink a WSL UNC target; adopt in copy mode instead.",
+            ));
+        }
+        return Ok((live_class, "copy"));
+    }
+
+    if is_antigravity_project_target(store, target) {
+        if prefer_link == Some(true) {
+            return Err(AppError::invalid_input(
+                "Cannot symlink an Antigravity project skill outside the workspace; adopt in copy mode instead.",
+            ));
+        }
+        return Ok((live_class, "copy"));
+    }
+
+    let default_link = target.sync_mode_override.as_deref() != Some("copy");
+    let use_link = prefer_link.unwrap_or(default_link);
+    Ok((live_class, if use_link { "symlink" } else { "copy" }))
+}
+
+fn check_central_slug_collision(
+    store: &SkillStore,
+    slug: &str,
+    central_path: &Path,
+) -> Result<(), AppError> {
+    let central_root = central_repo::skills_dir();
+    let path_is_contained = if central_root.exists() {
+        path_guard::is_path_safe(&central_root, central_path)
+    } else {
+        skill_metadata::is_portable_dir_name(slug)
+            && central_path.parent() == Some(central_root.as_path())
+    };
+    if !path_is_contained || central_path == central_root {
+        return Err(AppError::invalid_input(format!(
+            "Refusing unsafe library destination: {}",
+            central_path.display()
+        )));
+    }
+
+    let central_str = central_path.to_string_lossy().to_string();
+    let exists_on_disk = central_path.symlink_metadata().is_ok();
+    let exists_in_db = store
+        .get_skill_by_central_path(&central_str)
+        .map_err(AppError::db)?
+        .is_some()
+        || store
+            .get_all_skills()
+            .map_err(AppError::db)?
+            .iter()
+            .any(|skill| target_registry::same_platform_path(&skill.central_path, &central_str));
+
+    if exists_on_disk || exists_in_db {
+        return Err(AppError::invalid_input(format!(
+            "Library skill '{slug}' already exists at {}. Pass --name <new-slug> to adopt without overwriting.",
+            central_path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Copy a validated skill directory faithfully into an owner-only staging
+/// directory, refusing `.git` (case-insensitive), symlinks, Windows junctions,
+/// or special files that appear mid-walk, and preserving Unix permissions so
+/// `FullInventory` matches identically (`AGY-W2-9`, `CODEX-W2-21`).
+fn stage_copy_for_adopt(src: &Path, staged: &Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(staged).map_err(AppError::io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staged, std::fs::Permissions::from_mode(0o700))
+            .map_err(AppError::io)?;
+    }
+    copy_dir_preserving_exec(src, staged)
+}
+
+fn copy_dir_preserving_exec(src: &Path, dst: &Path) -> Result<(), AppError> {
+    for entry_res in std::fs::read_dir(src).map_err(AppError::io)? {
+        let entry = entry_res.map_err(AppError::io)?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.eq_ignore_ascii_case(".git") {
+            return Err(AppError::invalid_input(
+                "Source skill directory gained a .git entry while staging",
+            ));
+        }
+
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path).map_err(AppError::io)?;
+        let ft = meta.file_type();
+        let kind = sync_engine::entry_kind(&src_path).map_err(AppError::io)?;
+        if ft.is_symlink() || is_link_kind(kind) {
+            return Err(AppError::invalid_input(format!(
+                "Refusing to copy symlink or junction '{}' during adopt staging",
+                src_path.display()
+            )));
+        }
+
+        let dst_path = dst.join(&name);
+        if ft.is_dir() {
+            std::fs::create_dir_all(&dst_path).map_err(AppError::io)?;
+            copy_dir_preserving_exec(&src_path, &dst_path)?;
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(&dst_path, meta.permissions()).map_err(AppError::io)?;
+            }
+        } else if ft.is_file() {
+            std::fs::copy(&src_path, &dst_path).map_err(AppError::io)?;
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(&dst_path, meta.permissions()).map_err(AppError::io)?;
+            }
+        } else {
+            return Err(AppError::invalid_input(format!(
+                "Unsupported special file '{}' encountered during adopt staging",
+                src_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Adopt an unmanaged real skill directory from a `deployment_target` into the
+/// central library, seed its `Origin::Checkpoint` baseline, and bind it back at
+/// the exact originating nested `relative_path` (either symlink or copy mode).
+///
+/// Uses `TargetMutationLock` (`RepoLock` -> per-target lock), single-capture
+/// `FullInventory` verification (`.gitignore` + modes + junctions), deferred
+/// set-aside symlink replacement (`CommittedSymlinkSwap`), and a single atomic
+/// SQLite commit (`commit_adopted_deployment_atomic`) so rollback always
+/// restores `source_path` BEFORE removing `central_path` (`AGY-W2-1`,
+/// `CODEX-W2-1`, `CODEX-W2-21`, `AGY-W2-5`, `CODEX-W2-10`, `AGY-W2-9`).
+///
+/// When `dry_run == true`, performs every live safety, containment, ownership,
+/// collision, and mode check without writing anything to disk or SQLite.
+pub fn adopt_target_entry_internal(
+    store: &SkillStore,
+    entry_id: &str,
+    name_override: Option<String>,
+    prefer_link: Option<bool>,
+    dry_run: bool,
+) -> Result<AdoptResultDto, AppError> {
+    let initial_entry = store
+        .get_target_entry(entry_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Inbox entry not found: {entry_id}")))?;
+    let initial_target = store
+        .get_deployment_target(&initial_entry.target_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| {
+            AppError::not_found(format!(
+                "Deployment target not found: {}",
+                initial_entry.target_id
+            ))
+        })?;
+
+    if dry_run {
+        let (source_path, rel_path) = validate_adopt_source(&initial_target, &initial_entry)?;
+        let source_obs = target_sync::ObservedSkillDir::capture(&source_path, None)
+            .map_err(AppError::io)?;
+        source_obs
+            .ensure_no_protected("adopt", &source_path)
+            .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+
+        let slug = resolve_adopt_slug(&rel_path, name_override.as_deref())?;
+        let central_path = central_repo::skills_dir().join(&slug);
+        check_central_slug_collision(store, &slug, &central_path)?;
+
+        let meta = skill_metadata::parse_skill_md(&source_path);
+        let skill_name = meta
+            .name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| slug.clone());
+        let (effective_class, desired_binding_mode) = evaluate_live_adopt_policy(
+            store,
+            &initial_target,
+            &initial_entry,
+            &rel_path,
+            &source_path,
+            &skill_name,
+            prefer_link,
+        )?;
+
+        return Ok(AdoptResultDto {
+            skill_id: None,
+            deployment_id: None,
+            skill_slug: slug,
+            skill_name,
+            central_path: central_path.to_string_lossy().to_string(),
+            target_id: initial_target.id,
+            target_path: source_path.to_string_lossy().to_string(),
+            relative_path: rel_path,
+            binding_mode: desired_binding_mode.to_string(),
+            ownership_class: effective_class,
+            dry_run: true,
+        });
+    }
+
+    // Acquire canonical `RepoLock` -> per-target lock for the full adopt transaction.
+    let _lock = target_sync::TargetMutationLock::acquire(&initial_target.id, "adopt_target_entry")
+        .map_err(AppError::io)?;
+
+    // Reload fresh DB state under lock so concurrent deletion, disposition
+    // changes, or target edits are observed before touching disk (`CODEX-W2-10`).
+    let entry = store
+        .get_target_entry(entry_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Inbox entry not found: {entry_id}")))?;
+    let target = store
+        .get_deployment_target(&entry.target_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| {
+            AppError::not_found(format!("Deployment target not found: {}", entry.target_id))
+        })?;
+
+    let (source_path, rel_path) = validate_adopt_source(&target, &entry)?;
+    let slug = resolve_adopt_slug(&rel_path, name_override.as_deref())?;
+    let central_path = central_repo::skills_dir().join(&slug);
+    check_central_slug_collision(store, &slug, &central_path)?;
+
+    let meta = skill_metadata::parse_skill_md(&source_path);
+    let skill_name = meta
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| slug.clone());
+    let (effective_class, desired_binding_mode) = evaluate_live_adopt_policy(
+        store,
+        &target,
+        &entry,
+        &rel_path,
+        &source_path,
+        &skill_name,
+        prefer_link,
+    )?;
+
+    // Single strict observation covering all regular files, raw `.gitignore`
+    // bytes, file types/junctions, and Unix modes (`CODEX-W2-21`).
+    let source_obs =
+        target_sync::ObservedSkillDir::capture(&source_path, None).map_err(AppError::io)?;
+    source_obs
+        .ensure_no_protected("adopt", &source_path)
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+
+    // Mute watcher before staging so neither library nor target writes echo back.
+    file_watcher::mute_self_writes(&central_path);
+    file_watcher::mute_self_writes(&source_path);
+
+    if let Some(parent) = central_path.parent() {
+        std::fs::create_dir_all(parent).map_err(AppError::io)?;
+    }
+
+    let staged = skill_placement::staged_sibling(&central_path);
+    file_watcher::mute_self_writes(&staged);
+
+    if let Err(err) = stage_copy_for_adopt(&source_path, &staged) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+
+    let staged_inv = match target_sync::FullInventory::capture(&staged) {
+        Ok(inv) => inv,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(AppError::io(err));
+        }
+    };
+    if staged_inv != source_obs.inventory {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(AppError::io(
+            "Source skill directory changed while staging; aborting adopt so no edits are lost",
+        ));
+    }
+
+    let content_hash = match content_hash::hash_directory(&staged) {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(AppError::io(err));
+        }
+    };
+
+    if central_path.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(AppError::invalid_input(format!(
+            "Library skill '{slug}' appeared at {} while staging",
+            central_path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+
+    if let Err(err) = std::fs::rename(&staged, &central_path) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(AppError::io(err));
+    }
+
+    // Safe post-publication cleanup for `central_path` (`R2-01`):
+    // Moves `central_path` to a sibling aside path FIRST, then verifies
+    // `FullInventory::capture(&aside) == source_obs.inventory` BEFORE deleting.
+    // Any edit written through the provisional link or directly to `central_path`
+    // is parked durably under `cache_dir()/adopt-recovery/` and its exact path
+    // is returned to the caller!
+    let remove_or_park_published_central = || -> Option<String> {
+        if central_path.symlink_metadata().is_err() {
+            return None;
+        }
+        let aside = skill_placement::staged_sibling(&central_path);
+        file_watcher::mute_self_writes(&aside);
+        file_watcher::mute_self_writes(&central_path);
+        if let Err(err) = sync_engine::rename_with_retry(&central_path, &aside) {
+            return Some(format!(
+                "could not move published library directory {} aside ({err}); preserved in place",
+                central_path.display()
+            ));
+        }
+        let unchanged = target_sync::FullInventory::capture(&aside)
+            .ok()
+            .is_some_and(|inv| inv == source_obs.inventory);
+        if unchanged {
+            if let Err(err) = std::fs::remove_dir_all(&aside) {
+                log::warn!(
+                    "adopt rollback: could not delete unmodified set-aside {}: {err}",
+                    aside.display()
+                );
+            }
+            None
+        } else {
+            let recovery_path =
+                target_sync::park_recovery_dir(&slug, &aside, "adopt-recovery", "edits");
+            Some(format!(
+                "writes made during adoption rollback were preserved at {}",
+                recovery_path.display()
+            ))
+        }
+    };
+
+    // Confirm central copy matches the exact pre-stage inventory.
+    let central_inv_ok = target_sync::FullInventory::capture(&central_path)
+        .ok()
+        .is_some_and(|inv| inv == source_obs.inventory);
+    if !central_inv_ok {
+        let note = remove_or_park_published_central();
+        let msg = match note {
+            Some(n) => format!(
+                "Central library copy did not match source inventory; aborting adopt ({n})"
+            ),
+            None => "Central library copy did not match source inventory; aborting adopt"
+                .to_string(),
+        };
+        return Err(AppError::io(msg));
+    }
+
+    #[cfg(test)]
+    invoke_after_adopt_stage_hook(&source_path, &central_path);
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let skill_id = uuid::Uuid::new_v4().to_string();
+    let deployment_id = uuid::Uuid::new_v4().to_string();
+
+    // Perform binding preparation:
+    // - For `symlink`: deferred set-aside swap retaining the real directory
+    //   backup on disk until AFTER SQLite commits (`AGY-W2-1`, `CODEX-W2-1`, `R2-01`).
+    // - For `copy`: build the deployment base tree strictly from the immutable
+    //   `source_obs` verified before publication (NEVER from post-publish live
+    //   `central_path`, `R2-11`), re-verify `source_path`, and pin it.
+    let mut committed_swap: Option<target_sync::CommittedSymlinkSwap> = None;
+    let actual_mode: &'static str;
+    let deployed_tree_oid: Option<String>;
+
+    if desired_binding_mode == "symlink" {
+        let fallback = sync_engine::link_fallback_for_tool(&target.agent_key);
+        let swap = match target_sync::swap_dir_with_symlink_deferred(
+            &central_path,
+            &source_path,
+            &source_obs.inventory,
+            fallback,
+        ) {
+            Ok(swap) => swap,
+            Err(err) => {
+                let note = remove_or_park_published_central();
+                let msg = match note {
+                    Some(n) => format!("{err:#} ({n})"),
+                    None => format!("{err:#}"),
+                };
+                return Err(AppError::io(msg));
+            }
+        };
+        actual_mode = swap.link_mode();
+        deployed_tree_oid = None;
+        committed_swap = Some(swap);
+
+        #[cfg(test)]
+        invoke_after_adopt_link_published_hook(&source_path, &central_path);
+    } else {
+        let source_still_unchanged = target_sync::FullInventory::capture(&source_path)
+            .ok()
+            .is_some_and(|inv| inv == source_obs.inventory);
+        if !source_still_unchanged {
+            let note = remove_or_park_published_central();
+            let msg = match note {
+                Some(n) => format!(
+                    "Source skill directory changed while staging; aborting copy adopt so no edits are lost ({n})"
+                ),
+                None => "Source skill directory changed while staging; aborting copy adopt so no edits are lost"
+                    .to_string(),
+            };
+            return Err(AppError::io(msg));
+        }
+
+        let tree_oid = match baseline::write_deployment_tree_from_entries(
+            &source_obs.managed_tree_entries(),
+        ) {
+            Ok(oid) => oid,
+            Err(err) => {
+                let note = remove_or_park_published_central();
+                let msg = match note {
+                    Some(n) => format!("{err:#} ({n})"),
+                    None => format!("{err:#}"),
+                };
+                return Err(AppError::io(msg));
+            }
+        };
+        if let Err(err) = baseline::pin_deployment_tree(&deployment_id, &tree_oid) {
+            let note = remove_or_park_published_central();
+            let msg = match note {
+                Some(n) => format!("{err:#} ({n})"),
+                None => format!("{err:#}"),
+            };
+            return Err(AppError::io(msg));
+        }
+        actual_mode = "copy";
+        deployed_tree_oid = Some(tree_oid);
+    }
+
+    let rollback_all =
+        |swap: &mut Option<target_sync::CommittedSymlinkSwap>,
+         pin_created: bool,
+         checkpoint_created: bool|
+         -> Option<String> {
+            let mut notes = Vec::new();
+            // 1. FIRST restore the real directory at `source_path` so it is
+            //    unlinked from `central_path` before touching `central_path` (`R2-01`).
+            let swap_err = swap.take().and_then(|s| s.rollback().err());
+            if let Some(ref err) = swap_err {
+                notes.push(format!("{err:#}"));
+            }
+            // 2. Remove pinned deployment ref if created.
+            if pin_created {
+                baseline::forget_deployment_tree(&deployment_id);
+            }
+            // 3. Remove Origin::Checkpoint ref if created.
+            if checkpoint_created {
+                let _ = baseline::forget_unlocked(&skill_id);
+            }
+            // 4. ONLY handle `central_path` if `source_path` was unlinked/restored:
+            //    move `central_path` aside FIRST and delete ONLY if unchanged,
+            //    parking any writes made through the provisional link in
+            //    `cache_dir()/adopt-recovery/` (`R2-01`).
+            if swap_err.is_none() {
+                if let Some(recovery_note) = remove_or_park_published_central() {
+                    notes.push(recovery_note);
+                }
+            }
+            if notes.is_empty() {
+                None
+            } else {
+                Some(notes.join("; "))
+            }
+        };
+
+    let checkpoint_note = format!("adopted from {}", target.display_name);
+    if let Err(err) =
+        baseline::record_checkpoint_unlocked(&skill_id, &central_path, Some(&checkpoint_note))
+    {
+        let rb_note = rollback_all(&mut committed_swap, deployed_tree_oid.is_some(), false);
+        let msg = match rb_note {
+            Some(note) => format!("{err:#} (rollback warning: {note})"),
+            None => format!("{err:#}"),
+        };
+        return Err(AppError::io(msg));
+    }
+
+    let record = SkillRecord {
+        id: skill_id.clone(),
+        name: skill_name.clone(),
+        description: meta.description.clone(),
+        source_type: "local".to_string(),
+        source_ref: None,
+        source_ref_resolved: None,
+        source_subpath: None,
+        source_branch: None,
+        source_revision: None,
+        remote_revision: None,
+        central_path: central_path.to_string_lossy().to_string(),
+        content_hash: Some(content_hash.clone()),
+        enabled: true,
+        created_at: now,
+        updated_at: now,
+        status: "ok".to_string(),
+        update_status: "local_only".to_string(),
+        last_checked_at: Some(now),
+        last_check_error: None,
+    };
+
+    let deployment = DeploymentRecord {
+        id: deployment_id.clone(),
+        skill_id: skill_id.clone(),
+        target_id: target.id.clone(),
+        relative_path: rel_path.clone(),
+        target_path: source_path.to_string_lossy().to_string(),
+        mode: actual_mode.to_string(),
+        enabled: true,
+        status: "ok".to_string(),
+        synced_at: Some(now),
+        last_error: None,
+        source_hash: Some(content_hash),
+        deployed_tree_oid: deployed_tree_oid.clone(),
+    };
+
+    // Commit `skills` + `deployments` + legacy `skill_targets` + `DELETE target_entries`
+    // in ONE atomic SQLite transaction (`AGY-W2-1`, `CODEX-W2-1`).
+    let saved_dep = match store.commit_adopted_deployment_atomic(
+        Some(&record),
+        &deployment,
+        &entry.id,
+        true,
+    ) {
+        Ok(saved) => saved,
+        Err(err) => {
+            let rb_note = rollback_all(&mut committed_swap, deployed_tree_oid.is_some(), true);
+            let msg = match rb_note {
+                Some(note) => format!("{err:#} (rollback warning: {note})"),
+                None => format!("{err:#}"),
+            };
+            return Err(AppError::db(msg));
+        }
+    };
+
+    // Only finalize (discard target backup) AFTER SQLite commit succeeded!
+    if let Some(swap) = committed_swap.take() {
+        swap.finalize();
+    }
+
+    if let Err(err) = sync_metadata::write_all_from_db_unlocked(store) {
+        log::warn!(
+            "Adopted skill {} committed to SQLite, but writing sync metadata failed: {err:#}",
+            skill_id
+        );
+    }
+
+    Ok(AdoptResultDto {
+        skill_id: Some(skill_id),
+        deployment_id: Some(saved_dep.id),
+        skill_slug: slug,
+        skill_name,
+        central_path: central_path.to_string_lossy().to_string(),
+        target_id: target.id,
+        target_path: source_path.to_string_lossy().to_string(),
+        relative_path: rel_path,
+        binding_mode: actual_mode.to_string(),
+        ownership_class: effective_class,
+        dry_run: false,
+    })
+}
+
+// ── deterministic test hooks for scan & adopt races ──
+
+#[cfg(test)]
+type AfterRootCheckHookFn = Box<dyn FnMut(&Path)>;
+#[cfg(test)]
+type AfterScanWalkHookFn = Box<dyn FnMut(&str)>;
+#[cfg(test)]
+type AfterAdoptStageHookFn = Box<dyn FnMut(&Path, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_ROOT_CHECK_HOOK: std::cell::RefCell<Option<AfterRootCheckHookFn>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_SCAN_WALK_HOOK: std::cell::RefCell<Option<AfterScanWalkHookFn>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_ADOPT_STAGE_HOOK: std::cell::RefCell<Option<AfterAdoptStageHookFn>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_ADOPT_LINK_PUBLISHED_HOOK: std::cell::RefCell<Option<AfterAdoptStageHookFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct AfterRootCheckHookGuard(());
+
+#[cfg(test)]
+fn on_after_root_check(hook: impl FnMut(&Path) + 'static) -> AfterRootCheckHookGuard {
+    AFTER_ROOT_CHECK_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    AfterRootCheckHookGuard(())
+}
+
+#[cfg(test)]
+impl Drop for AfterRootCheckHookGuard {
+    fn drop(&mut self) {
+        AFTER_ROOT_CHECK_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn invoke_after_root_check_hook(skills_root: &Path) {
+    AFTER_ROOT_CHECK_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(skills_root);
+        }
+    });
+}
+
+#[cfg(test)]
+struct AfterScanWalkHookGuard(());
+
+#[cfg(test)]
+fn on_after_scan_walk(hook: impl FnMut(&str) + 'static) -> AfterScanWalkHookGuard {
+    AFTER_SCAN_WALK_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    AfterScanWalkHookGuard(())
+}
+
+#[cfg(test)]
+impl Drop for AfterScanWalkHookGuard {
+    fn drop(&mut self) {
+        AFTER_SCAN_WALK_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn invoke_after_scan_walk_hook(target_id: &str) {
+    let maybe_hook = AFTER_SCAN_WALK_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = maybe_hook {
+        hook(target_id);
+        AFTER_SCAN_WALK_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+}
+
+#[cfg(test)]
+struct AfterAdoptStageHookGuard(());
+
+#[cfg(test)]
+fn on_after_adopt_stage(hook: impl FnMut(&Path, &Path) + 'static) -> AfterAdoptStageHookGuard {
+    AFTER_ADOPT_STAGE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    AfterAdoptStageHookGuard(())
+}
+
+#[cfg(test)]
+impl Drop for AfterAdoptStageHookGuard {
+    fn drop(&mut self) {
+        AFTER_ADOPT_STAGE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn invoke_after_adopt_stage_hook(source_path: &Path, central_path: &Path) {
+    AFTER_ADOPT_STAGE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(source_path, central_path);
+        }
+    });
+}
+
+#[cfg(test)]
+struct AfterAdoptLinkPublishedHookGuard(());
+
+#[cfg(test)]
+fn on_after_adopt_link_published(
+    hook: impl FnMut(&Path, &Path) + 'static,
+) -> AfterAdoptLinkPublishedHookGuard {
+    AFTER_ADOPT_LINK_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    AfterAdoptLinkPublishedHookGuard(())
+}
+
+#[cfg(test)]
+impl Drop for AfterAdoptLinkPublishedHookGuard {
+    fn drop(&mut self) {
+        AFTER_ADOPT_LINK_PUBLISHED_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn invoke_after_adopt_link_published_hook(source_path: &Path, central_path: &Path) {
+    AFTER_ADOPT_LINK_PUBLISHED_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(source_path, central_path);
+        }
+    });
+}
+
+// ── Tauri command entry points ──
+
+#[tauri::command]
+pub async fn discover_hermes_profiles(
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<Vec<DeploymentTargetRecord>, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || discover_hermes_profiles_internal(&store)).await?
+}
+
+#[tauri::command]
+pub async fn register_agent_instance_target(
+    agent_key: String,
+    instance_key: String,
+    display_name: String,
+    skills_dir: String,
+    recursive_scan: Option<bool>,
+    sync_mode_override: Option<String>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        register_agent_instance_target_internal(
+            &store,
+            &agent_key,
+            &instance_key,
+            &display_name,
+            &skills_dir,
+            recursive_scan.unwrap_or(agent_key == "hermes"),
+            sync_mode_override,
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn list_deployment_targets(
+    kind: Option<String>,
+    include_hidden: Option<bool>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<Vec<DeploymentTargetRecord>, AppError> {
+    let parsed_kind = match kind.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            TargetKind::parse(raw.trim()).map_err(|err| AppError::invalid_input(err.to_string()))?,
+        ),
+        _ => None,
+    };
+    let include_hidden = include_hidden.unwrap_or(false);
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        list_deployment_targets_internal(&store, parsed_kind, include_hidden)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn scan_deployment_target(
+    target_id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<TargetScanSummaryDto, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || scan_deployment_target_internal(&store, &target_id))
+        .await?
+}
+
+#[tauri::command]
+pub async fn scan_all_deployment_targets(
+    include_hidden: Option<bool>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<Vec<TargetScanSummaryDto>, AppError> {
+    let include_hidden = include_hidden.unwrap_or(false);
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_all_deployment_targets_internal(&store, include_hidden)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn list_inbox_items(
+    target_id: Option<String>,
+    include_bundled: Option<bool>,
+    include_ignored: Option<bool>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<InboxListDto, AppError> {
+    let include_bundled = include_bundled.unwrap_or(false);
+    let include_ignored = include_ignored.unwrap_or(false);
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        list_inbox_items_internal(&store, target_id.as_deref(), include_bundled, include_ignored)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn set_inbox_entry_disposition(
+    entry_id: String,
+    disposition: UserDisposition,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<TargetEntryRecord, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_inbox_entry_disposition_internal(&store, &entry_id, disposition)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn adopt_target_entry(
+    entry_id: String,
+    name_override: Option<String>,
+    prefer_link: Option<bool>,
+    dry_run: Option<bool>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<AdoptResultDto, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        adopt_target_entry_internal(
+            &store,
+            &entry_id,
+            name_override,
+            prefer_link,
+            dry_run.unwrap_or(false),
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn set_target_auto_link_identical(
+    target_id: String,
+    enabled: bool,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_target_auto_link_identical_internal(&store, &target_id, enabled)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn set_deployment_target_enabled(
+    target_id: String,
+    enabled: bool,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_deployment_target_enabled_internal(&store, &target_id, enabled)
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::central_repo::Scratch;
+    use crate::core::target_registry::hermes_profiles::set_test_running_wsl_distros;
+    use std::fs;
+
+    fn write_skill(dir: &Path, name: &str, body: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name} desc\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    fn insert_managed_skill(store: &SkillStore, slug: &str, body: &str) -> SkillRecord {
+        let central_dir = central_repo::skills_dir().join(slug);
+        write_skill(&central_dir, slug, body);
+        let hash = content_hash::hash_directory(&central_dir).unwrap();
+        let rec = SkillRecord {
+            id: format!("skill-{slug}"),
+            name: slug.to_string(),
+            description: Some(format!("{slug} desc")),
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: central_dir.to_string_lossy().to_string(),
+            content_hash: Some(hash),
+            enabled: true,
+            created_at: 100,
+            updated_at: 100,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        };
+        store.insert_skill(&rec).unwrap();
+        rec
+    }
+
+    fn create_link_dir(source: &Path, dest: &Path) {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source, dest).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(source, dest).is_err() {
+                junction::create(source, dest).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn scan_classifies_bundled_edited_hub_foreign_links_central_links_library_and_authored() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("inbox.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let lib_same = insert_managed_skill(&store, "lib-same", "# identical body");
+        let lib_div = insert_managed_skill(&store, "lib-diverged", "# library body");
+        let lib_linked = insert_managed_skill(&store, "visual-artifact-pilots", "# linked body");
+        let _lib_foreign_decoy = insert_managed_skill(&store, "cua-driver", "# decoy body");
+
+        let skills_root = scratch.path().join("hermes-profile-skills");
+        fs::create_dir_all(&skills_root).unwrap();
+
+        // 1. Untouched stock bundled skill (BunOK) -> VendorBundled (hidden from default Inbox)
+        let stock_dir = skills_root.join("stock-bundled");
+        write_skill(&stock_dir, "stock-bundled", "# stock");
+        let stock_hash = hermes_profiles::hermes_dir_hash(&stock_dir, "\\", false).unwrap();
+
+        // 2. Modified stock bundled skill (BunMod) -> VendorBundledEdited (shown in Inbox)
+        let edited_dir = skills_root.join("codebase-inspection");
+        write_skill(&edited_dir, "codebase-inspection", "# original");
+        let edited_orig_hash = hermes_profiles::hermes_dir_hash(&edited_dir, "/", false).unwrap();
+        write_skill(&edited_dir, "codebase-inspection", "# original + 1 byte edit!");
+
+        fs::write(
+            skills_root.join(".bundled_manifest"),
+            format!("\u{feff}stock-bundled:{stock_hash}\ncodebase-inspection:{edited_orig_hash}\n"),
+        )
+        .unwrap();
+
+        // 3. Hub-installed skill -> ThirdParty
+        let hub_dir = skills_root.join("community").join("hub-tool");
+        write_skill(&hub_dir, "hub-tool", "# from hub");
+        fs::create_dir_all(skills_root.join(".hub")).unwrap();
+        fs::write(
+            skills_root.join(".hub").join("lock.json"),
+            r#"{"installed":{"acme/hub-tool":{"install_path":"community/hub-tool"}}}"#,
+        )
+        .unwrap();
+
+        // 4. Foreign symlink pointing outside central library (even with identical content/name!) -> ThirdParty (CODEX-12)
+        let external_dir = scratch.path().join("external-cua").join("cua-driver");
+        write_skill(&external_dir, "cua-driver", "# decoy body");
+        create_link_dir(&external_dir, &skills_root.join("cua-driver"));
+
+        // 5. Untracked nested symlink pointing into central library -> reconciled into deployments
+        create_link_dir(
+            Path::new(&lib_linked.central_path),
+            &skills_root.join("creative").join("visual-artifact-pilots"),
+        );
+
+        // 6. Real dir identical to library (with CRLF line endings!) -> LibraryMatch
+        let same_dir = skills_root.join("lib-same");
+        fs::create_dir_all(&same_dir).unwrap();
+        fs::write(
+            same_dir.join("SKILL.md"),
+            "---\r\nname: lib-same\r\ndescription: lib-same desc\r\n---\r\n# identical body\r\n",
+        )
+        .unwrap();
+
+        // 7. Real dir same slug as library with edits -> LibraryDiverged
+        write_skill(&skills_root.join("lib-diverged"), "lib-diverged", "# profile edit");
+
+        // 8. Brand-new self-authored skill with .curator_ledger.jsonl provenance -> AgentAuthored
+        write_skill(
+            &skills_root.join("sanitized-diagnostics-extraction"),
+            "sanitized-diagnostics-extraction",
+            "# authored by hermes",
+        );
+        fs::write(
+            skills_root.join(".curator_ledger.jsonl"),
+            "bad json line\n{\"skill\":\"sanitized-diagnostics-extraction\",\"action\":\"create\",\"ts\":\"2026-12-14T05:31:37Z\"}\n",
+        )
+        .unwrap();
+
+        // 9. Dot-dir (.archive) & embedded plugin bundle must be ignored completely
+        write_skill(&skills_root.join(".archive").join("archived-skill"), "archived-skill", "# old");
+        write_skill(
+            &skills_root
+                .join("plugin-bundle")
+                .join("v1")
+                .join("skills")
+                .join("embedded-skill"),
+            "embedded-skill",
+            "# embedded",
+        );
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:acumatica-dev",
+            "Hermes (acumatica-dev)",
+            &skills_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        let summary = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(summary.complete);
+        assert!(!summary.skipped_offline);
+        assert_eq!(summary.reconciled_symlinks, 1);
+        assert_eq!(summary.vendor_bundled_count, 1);
+        assert_eq!(summary.vendor_bundled_edited_count, 1);
+        assert_eq!(summary.library_match_count, 1);
+        assert_eq!(summary.library_diverged_count, 1);
+        assert_eq!(summary.agent_authored_count, 1);
+        assert_eq!(summary.third_party_count, 2); // hub-tool + foreign symlink cua-driver
+
+        // Central symlink reconciled into deployments with nested relative_path
+        let deps = store.list_deployments_for_target(&target.id).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].skill_id, lib_linked.id);
+        assert_eq!(deps[0].relative_path, "creative/visual-artifact-pilots");
+
+        // Foreign symlink must NOT match central library (`CODEX-12`)
+        let all_entries = store.list_target_entries(Some(&target.id)).unwrap();
+        let cua = all_entries
+            .iter()
+            .find(|e| e.relative_path == "cua-driver")
+            .expect("foreign symlink recorded");
+        assert_eq!(cua.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(cua.matched_skill_id, None);
+
+        let lib_same_entry = all_entries
+            .iter()
+            .find(|e| e.relative_path == "lib-same")
+            .expect("library match recorded");
+        assert_eq!(lib_same_entry.ownership_class, OwnershipClass::LibraryMatch);
+        assert_eq!(lib_same_entry.matched_skill_id.as_deref(), Some(lib_same.id.as_str()));
+
+        // Default Inbox hides VendorBundled, LibraryMatch, and ThirdParty
+        let inbox = list_inbox_items_internal(&store, Some(&target.id), false, false).unwrap();
+        assert_eq!(inbox.total_items, 3);
+        assert_eq!(inbox.vendor_bundled_count, 1);
+        assert_eq!(inbox.library_match_count, 1);
+        assert_eq!(inbox.third_party_count, 2);
+
+        let classes: Vec<OwnershipClass> = inbox.items.iter().map(|i| i.ownership_class).collect();
+        assert!(classes.contains(&OwnershipClass::VendorBundledEdited));
+        assert!(classes.contains(&OwnershipClass::LibraryDiverged));
+        assert!(classes.contains(&OwnershipClass::AgentAuthored));
+
+        let authored = inbox
+            .items
+            .iter()
+            .find(|i| i.relative_path == "sanitized-diagnostics-extraction")
+            .unwrap();
+        assert_eq!(
+            authored.provenance.as_ref().map(|p| p.last_action.as_str()),
+            Some("create")
+        );
+        assert_eq!(
+            authored
+                .provenance
+                .as_ref()
+                .and_then(|p| p.recorded_at.as_deref()),
+            Some("2026-12-14T05:31:37Z")
+        );
+
+        let diverged = inbox
+            .items
+            .iter()
+            .find(|i| i.relative_path == "lib-diverged")
+            .unwrap();
+        assert_eq!(diverged.matched_skill_id.as_deref(), Some(lib_div.id.as_str()));
+
+        // include_bundled = true reveals the untouched stock bundled skill
+        let with_bundled = list_inbox_items_internal(&store, Some(&target.id), true, false).unwrap();
+        assert_eq!(with_bundled.total_items, 4);
+    }
+
+    #[test]
+    fn dispositions_ignored_and_external_owned_survive_rescans() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("disp.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let skills_root = scratch.path().join("hermes-skills");
+        write_skill(&skills_root.join("alpha"), "alpha", "# alpha");
+        write_skill(&skills_root.join("beta"), "beta", "# beta");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:disp",
+            "Hermes (disp)",
+            &skills_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let inbox_before = list_inbox_items_internal(&store, Some(&target.id), false, false).unwrap();
+        assert_eq!(inbox_before.total_items, 2);
+
+        let alpha_id = inbox_before
+            .items
+            .iter()
+            .find(|i| i.relative_path == "alpha")
+            .unwrap()
+            .id
+            .clone();
+        let beta_id = inbox_before
+            .items
+            .iter()
+            .find(|i| i.relative_path == "beta")
+            .unwrap()
+            .id
+            .clone();
+
+        set_inbox_entry_disposition_internal(&store, &alpha_id, UserDisposition::Ignored).unwrap();
+        set_inbox_entry_disposition_internal(&store, &beta_id, UserDisposition::ExternalOwned)
+            .unwrap();
+
+        // Rescan multiple times: dispositions MUST survive untouched.
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+
+        let inbox_after = list_inbox_items_internal(&store, Some(&target.id), false, false).unwrap();
+        assert_eq!(inbox_after.total_items, 0);
+        assert_eq!(inbox_after.ignored_count, 1);
+        assert_eq!(inbox_after.external_owned_count, 1);
+
+        let alpha_row = store.get_target_entry(&alpha_id).unwrap().unwrap();
+        let beta_row = store.get_target_entry(&beta_id).unwrap().unwrap();
+        assert_eq!(alpha_row.user_disposition, UserDisposition::Ignored);
+        assert_eq!(beta_row.user_disposition, UserDisposition::ExternalOwned);
+
+        let with_ignored = list_inbox_items_internal(&store, Some(&target.id), false, true).unwrap();
+        assert_eq!(with_ignored.total_items, 2);
+    }
+
+    #[test]
+    fn stopped_wsl_target_scan_skips_without_pruning_db_rows() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("wsl-scan.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        set_test_running_wsl_distros(Some(vec!["openclaw".to_string()]));
+        let wsl_root = r"\\wsl.localhost\hermes\home\user\.hermes\skills";
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "wsl:hermes",
+            "Hermes (WSL hermes)",
+            wsl_root,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let entry = store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "entry-wsl-1".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "wsl-authored".to_string(),
+                found_path: format!(r"{wsl_root}\wsl-authored"),
+                frontmatter_name: Some("wsl-authored".to_string()),
+                fingerprint: Some("fp1".to_string()),
+                ownership_class: OwnershipClass::AgentAuthored,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                first_seen_at: 100,
+                last_seen_at: 100,
+            })
+            .unwrap();
+
+        let summary = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(summary.skipped_offline);
+        assert!(!summary.complete);
+        assert_eq!(
+            summary.skip_reason.as_deref(),
+            Some("wsl_distro_stopped:hermes")
+        );
+
+        // Pre-existing DB entry must remain untouched.
+        assert!(store.get_target_entry(&entry.id).unwrap().is_some());
+        set_test_running_wsl_distros(None);
+    }
+
+    #[test]
+    fn adopt_flat_symlink_and_nested_copy_and_dry_run_and_guards() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("adopt.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        // 1. Default Windows Hermes target (symlink mode: sync_mode_override = None)
+        let default_hermes_root = scratch.path().join("default-hermes-skills");
+        let flat_dir = default_hermes_root.join("rockfoundry-card-maintenance");
+        write_skill(&flat_dir, "rockfoundry-card-maintenance", "# card rules");
+
+        let default_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: target_registry::global_target_id("hermes"),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "hermes".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Hermes Agent".to_string(),
+                skills_dir: default_hermes_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 100,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        scan_deployment_target_internal(&store, &default_target.id).unwrap();
+        let flat_entry = store
+            .list_target_entries(Some(&default_target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "rockfoundry-card-maintenance")
+            .unwrap();
+
+        // Dry run writes NOTHING to disk or DB (`AGY-1`).
+        let dry = adopt_target_entry_internal(&store, &flat_entry.id, None, None, true).unwrap();
+        assert!(dry.dry_run);
+        assert!(dry.skill_id.is_none());
+        assert_eq!(dry.skill_slug, "rockfoundry-card-maintenance");
+        assert_eq!(dry.binding_mode, "symlink");
+        assert!(!central_repo::skills_dir()
+            .join("rockfoundry-card-maintenance")
+            .exists());
+        assert!(store.get_all_skills().unwrap().is_empty());
+        assert!(store.get_target_entry(&flat_entry.id).unwrap().is_some());
+
+        // Real adopt in symlink mode replaces target dir with link, seeds checkpoint baseline.
+        let adopted = adopt_target_entry_internal(&store, &flat_entry.id, None, None, false).unwrap();
+        assert!(!adopted.dry_run);
+        let flat_skill_id = adopted.skill_id.clone().expect("skill created");
+        assert!(matches!(adopted.binding_mode.as_str(), "symlink" | "junction"));
+        assert!(central_repo::skills_dir()
+            .join("rockfoundry-card-maintenance")
+            .join("SKILL.md")
+            .is_file());
+        assert!(
+            matches!(
+                sync_engine::entry_kind(&flat_dir).unwrap(),
+                EntryKind::Symlink | EntryKind::Junction
+            ),
+            "target path must now be a symlink or junction"
+        );
+        assert!(store.get_target_entry(&flat_entry.id).unwrap().is_none());
+
+        let cp = baseline::load_checkpoint(&flat_skill_id)
+            .unwrap()
+            .expect("Origin::Checkpoint baseline must be seeded");
+        assert_eq!(cp.origin, baseline::Origin::Checkpoint);
+        assert!(cp.tree_id.is_some());
+
+        let deps = store.list_deployments_for_target(&default_target.id).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].relative_path, "rockfoundry-card-maintenance");
+
+        // 2. Copy-mode Hermes profile with nested skill + edited bundled skill + collision skill
+        let profile_root = scratch.path().join("profile-lumen-skills");
+        let nested_dir = profile_root.join("taught").join("smart-home-stack");
+        write_skill(&nested_dir, "smart-home-stack", "# smart home");
+
+        // Edited bundled skill (BunMod) -> MUST refuse prefer_link = Some(true)
+        let bun_mod_dir = profile_root.join("requesting-code-review");
+        write_skill(&bun_mod_dir, "requesting-code-review", "# stock");
+        let orig_md5 = hermes_profiles::hermes_dir_hash(&bun_mod_dir, "/", false).unwrap();
+        write_skill(&bun_mod_dir, "requesting-code-review", "# edited by hermes");
+        fs::write(
+            profile_root.join(".bundled_manifest"),
+            format!("requesting-code-review:{orig_md5}\n"),
+        )
+        .unwrap();
+
+        // Collision candidate sharing slug with already-adopted `rockfoundry-card-maintenance`
+        write_skill(
+            &profile_root.join("rockfoundry-card-maintenance"),
+            "rockfoundry-card-maintenance",
+            "# different variant",
+        );
+
+        let profile_target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:lumen",
+            "Hermes (Lumen)",
+            &profile_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        scan_deployment_target_internal(&store, &profile_target.id).unwrap();
+        let profile_entries = store.list_target_entries(Some(&profile_target.id)).unwrap();
+
+        // Nested copy-mode adopt preserves `taught/smart-home-stack`, keeps real dir, stamps deployed_tree_oid
+        let nested_entry = profile_entries
+            .iter()
+            .find(|e| e.relative_path == "taught/smart-home-stack")
+            .unwrap();
+        let nested_res =
+            adopt_target_entry_internal(&store, &nested_entry.id, None, None, false).unwrap();
+        assert_eq!(nested_res.binding_mode, "copy");
+        assert_eq!(nested_res.relative_path, "taught/smart-home-stack");
+        assert_eq!(nested_res.skill_slug, "smart-home-stack");
+        assert_eq!(sync_engine::entry_kind(&nested_dir).unwrap(), EntryKind::Other);
+        assert!(nested_dir.join("SKILL.md").is_file());
+
+        let profile_deps = store.list_deployments_for_target(&profile_target.id).unwrap();
+        let nested_dep = profile_deps
+            .iter()
+            .find(|d| d.relative_path == "taught/smart-home-stack")
+            .expect("nested deployment recorded");
+        assert_eq!(nested_dep.mode, "copy");
+        assert!(nested_dep.deployed_tree_oid.is_some());
+
+        // VendorBundledEdited MUST refuse --link (`prefer_link = Some(true)`), and default to copy
+        let bun_entry = profile_entries
+            .iter()
+            .find(|e| e.relative_path == "requesting-code-review")
+            .unwrap();
+        assert_eq!(bun_entry.ownership_class, OwnershipClass::VendorBundledEdited);
+        let link_err = adopt_target_entry_internal(&store, &bun_entry.id, None, Some(true), false)
+            .unwrap_err();
+        assert!(link_err.message.contains("vendor_bundled_edited"));
+
+        let bun_copy =
+            adopt_target_entry_internal(&store, &bun_entry.id, None, None, false).unwrap();
+        assert_eq!(bun_copy.binding_mode, "copy");
+        assert_eq!(sync_engine::entry_kind(&bun_mod_dir).unwrap(), EntryKind::Other);
+
+        // Collision without --name MUST fail closed; traversal --name MUST fail closed; valid --name succeeds
+        let collide_entry = profile_entries
+            .iter()
+            .find(|e| e.relative_path == "rockfoundry-card-maintenance")
+            .unwrap();
+        assert!(adopt_target_entry_internal(&store, &collide_entry.id, None, None, false).is_err());
+        assert!(adopt_target_entry_internal(
+            &store,
+            &collide_entry.id,
+            Some("../escape".to_string()),
+            None,
+            true,
+        )
+        .is_err());
+        let renamed = adopt_target_entry_internal(
+            &store,
+            &collide_entry.id,
+            Some("rockfoundry-lumen".to_string()),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(renamed.skill_slug, "rockfoundry-lumen");
+
+        // Rescanning profile after adopt must NOT re-add adopted entries to target_entries
+        scan_deployment_target_internal(&store, &profile_target.id).unwrap();
+        assert!(store.list_target_entries(Some(&profile_target.id)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn adopt_refuses_embedded_git_repo_in_both_dry_run_and_apply() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("git-guard.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let root = scratch.path().join("hermes-skills");
+        let git_skill = root.join("nested-repo-skill");
+        write_skill(&git_skill, "nested-repo-skill", "# body");
+        fs::create_dir_all(git_skill.join(".git")).unwrap();
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:gitcheck",
+            "Hermes (gitcheck)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entry = store.list_target_entries(Some(&target.id)).unwrap().remove(0);
+
+        let dry_err = adopt_target_entry_internal(&store, &entry.id, None, None, true).unwrap_err();
+        assert!(dry_err.message.contains(".git"));
+        let apply_err =
+            adopt_target_entry_internal(&store, &entry.id, None, None, false).unwrap_err();
+        assert!(apply_err.message.contains(".git"));
+
+        // Also verify escaping symlink inside a skill directory is refused identically in dry-run and apply.
+        let outside = scratch.path().join("secret-outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sym_skill = root.join("symlink-escape-skill");
+        write_skill(&sym_skill, "symlink-escape-skill", "# body");
+        create_link_dir(&outside, &sym_skill.join("leak"));
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let sym_entry = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "symlink-escape-skill")
+            .unwrap();
+        let sym_dry_err =
+            adopt_target_entry_internal(&store, &sym_entry.id, None, None, true).unwrap_err();
+        assert!(sym_dry_err.message.contains("symlink"));
+        let sym_apply_err =
+            adopt_target_entry_internal(&store, &sym_entry.id, None, None, false).unwrap_err();
+        assert!(sym_apply_err.message.contains("symlink"));
+    }
+
+    #[test]
+    fn adopt_nested_explicit_link_and_antigravity_project_refuses_link() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("nested-link.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        // 1. Nested skill in a copy-mode local Hermes profile adopted with explicit `prefer_link = Some(true)`
+        let profile_root = scratch.path().join("hermes-profile-skills");
+        let nested_dir = profile_root.join("taught").join("linked-nested");
+        write_skill(&nested_dir, "linked-nested", "# nested linkable");
+
+        let profile_target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:linktest",
+            "Hermes (linktest)",
+            &profile_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        scan_deployment_target_internal(&store, &profile_target.id).unwrap();
+        let entry = store
+            .list_target_entries(Some(&profile_target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "taught/linked-nested")
+            .unwrap();
+
+        let res = adopt_target_entry_internal(&store, &entry.id, None, Some(true), false).unwrap();
+        assert_eq!(res.relative_path, "taught/linked-nested");
+        assert!(matches!(res.binding_mode.as_str(), "symlink" | "junction"));
+        assert!(
+            matches!(
+                sync_engine::entry_kind(&nested_dir).unwrap(),
+                EntryKind::Symlink | EntryKind::Junction
+            ),
+            "nested category path must be replaced by a symlink or junction"
+        );
+        assert!(profile_root.join("taught").is_dir());
+
+        // 2. Antigravity ProjectDir MUST refuse prefer_link = Some(true) and default to copy
+        let proj_root = scratch.path().join("my-project");
+        let proj_skills = proj_root.join(".agents").join("skills");
+        let proj_skill_dir = proj_skills.join("proj-local-skill");
+        write_skill(&proj_skill_dir, "proj-local-skill", "# project skill");
+
+        let proj_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: target_registry::project_dir_target_id("proj-1", ".agents/skills"),
+                kind: TargetKind::ProjectDir,
+                agent_key: "antigravity".to_string(),
+                instance_key: Some(".agents/skills".to_string()),
+                project_id: None,
+                display_name: "my-project (.agents/skills)".to_string(),
+                skills_dir: proj_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "project".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 100,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        scan_deployment_target_internal(&store, &proj_target.id).unwrap();
+        let proj_entry = store
+            .list_target_entries(Some(&proj_target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "proj-local-skill")
+            .unwrap();
+
+        let link_err =
+            adopt_target_entry_internal(&store, &proj_entry.id, None, Some(true), true).unwrap_err();
+        assert!(link_err.message.contains("Antigravity"));
+
+        let dry_copy =
+            adopt_target_entry_internal(&store, &proj_entry.id, None, None, true).unwrap();
+        assert_eq!(dry_copy.binding_mode, "copy");
+    }
+
+    #[test]
+    fn scan_respects_external_owned_central_symlink_and_tracks_redirected_deployments() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("codex-guards.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let lib_skill = insert_managed_skill(&store, "shared-skill", "# central");
+        let external_skill = scratch.path().join("external-replacement");
+        write_skill(&external_skill, "external-replacement", "# foreign");
+
+        let skills_root = scratch.path().join("hermes-skills");
+        let link_path = skills_root.join("shared-skill");
+        create_link_dir(Path::new(&lib_skill.central_path), &link_path);
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:guards",
+            "Hermes (guards)",
+            &skills_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Pre-mark `shared-skill` as ExternalOwned (`CODEX-11`): scan MUST NOT create a deployment!
+        store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "ext-1".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "shared-skill".to_string(),
+                found_path: link_path.to_string_lossy().to_string(),
+                frontmatter_name: Some("shared-skill".to_string()),
+                fingerprint: None,
+                ownership_class: OwnershipClass::ThirdParty,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::ExternalOwned,
+                first_seen_at: 50,
+                last_seen_at: 50,
+            })
+            .unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(
+            store.list_deployments_for_target(&target.id).unwrap().is_empty(),
+            "ExternalOwned disposition must prevent auto-reconciliation into deployments"
+        );
+        let kept = store.get_target_entry("ext-1").unwrap().unwrap();
+        assert_eq!(kept.user_disposition, UserDisposition::ExternalOwned);
+
+        // Now test a tracked deployment whose symlink is redirected to a foreign folder (`CODEX-12`).
+        let redirected_link = skills_root.join("tracked-skill");
+        create_link_dir(&external_skill, &redirected_link);
+        let dep = store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-tracked-1".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: "tracked-skill".to_string(),
+                target_path: redirected_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(50),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let after = store.get_deployment(&dep.id).unwrap().unwrap();
+        assert_eq!(after.id, dep.id);
+        assert_eq!(after.skill_id, lib_skill.id);
+        assert_eq!(after.status, "foreign_replaced");
+    }
+
+    #[test]
+    fn copy_adopt_pins_deployment_base_tree_for_clean_three_way_merge() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("adopt-merge.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let profile_skills = scratch.path().join("hermes-profile-skills");
+        let bundled_dir = profile_skills.join("software-development/codebase-inspection");
+        write_skill(
+            &bundled_dir,
+            "codebase-inspection",
+            "line 1: base intro\nline 2: shared middle\nline 3: base outro",
+        );
+        // Stock hash differs -> classifies as VendorBundledEdited, forcing copy mode on adopt.
+        fs::write(
+            profile_skills.join(".bundled_manifest"),
+            "codebase-inspection:00000000000000000000000000000000\n",
+        )
+        .unwrap();
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:acumatica-dev",
+            "Hermes (acumatica-dev)",
+            &profile_skills.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let inbox = list_inbox_items_internal(&store, Some(&target.id), false, false).unwrap();
+        let entry = inbox
+            .items
+            .iter()
+            .find(|item| item.relative_path == "software-development/codebase-inspection")
+            .expect("edited bundled skill should appear in inbox");
+        assert_eq!(entry.ownership_class, OwnershipClass::VendorBundledEdited);
+
+        let adopted = adopt_target_entry_internal(&store, &entry.id, None, None, false).unwrap();
+        assert_eq!(adopted.binding_mode, "copy");
+        let deployment_id = adopted
+            .deployment_id
+            .clone()
+            .expect("real adopt should return deployment_id");
+
+        let dep = store.get_deployment(&deployment_id).unwrap().unwrap();
+        let tree_oid = dep
+            .deployed_tree_oid
+            .as_deref()
+            .expect("copy adopt must stamp deployed_tree_oid");
+        assert!(
+            baseline::read_deployment_tree(tree_oid).unwrap().is_some(),
+            "pinned deployment tree must be readable via read_deployment_tree"
+        );
+
+        let initial_status =
+            crate::core::target_sync::classify_deployment_sync(&store, &deployment_id).unwrap();
+        assert_eq!(
+            initial_status.state,
+            crate::core::target_sync::TargetSyncState::InSync
+        );
+        assert!(initial_status.has_base_tree);
+
+        // Edit library top line and profile copy bottom line on disjoint lines.
+        let lib_skill_md = PathBuf::from(&adopted.central_path).join("SKILL.md");
+        let target_skill_md = PathBuf::from(&adopted.target_path).join("SKILL.md");
+        fs::write(
+            &lib_skill_md,
+            "---\nname: codebase-inspection\ndescription: codebase-inspection desc\n---\n\
+             line 1: library refined intro\nline 2: shared middle\nline 3: base outro\n",
+        )
+        .unwrap();
+        fs::write(
+            &target_skill_md,
+            "---\nname: codebase-inspection\ndescription: codebase-inspection desc\n---\n\
+             line 1: base intro\nline 2: shared middle\nline 3: hermes profile outro\n",
+        )
+        .unwrap();
+
+        let diverged =
+            crate::core::target_sync::classify_deployment_sync(&store, &deployment_id).unwrap();
+        assert_eq!(
+            diverged.state,
+            crate::core::target_sync::TargetSyncState::Diverged
+        );
+        assert!(diverged.clean_auto_mergeable);
+
+        let merged =
+            crate::core::target_sync::merge_with_target(&store, &deployment_id, None, false)
+                .unwrap();
+        assert!(
+            matches!(
+                merged,
+                crate::core::target_sync::TargetMergeOutcome::Merged { .. }
+            ),
+            "disjoint edits should auto-merge cleanly: {merged:?}"
+        );
+
+        let expected_merged = "---\nname: codebase-inspection\ndescription: codebase-inspection desc\n---\n\
+             line 1: library refined intro\nline 2: shared middle\nline 3: hermes profile outro\n";
+        assert_eq!(fs::read_to_string(&lib_skill_md).unwrap(), expected_merged);
+        assert_eq!(
+            fs::read_to_string(&target_skill_md).unwrap(),
+            expected_merged
+        );
+
+        let after_status =
+            crate::core::target_sync::classify_deployment_sync(&store, &deployment_id).unwrap();
+        assert_eq!(
+            after_status.state,
+            crate::core::target_sync::TargetSyncState::InSync
+        );
+        assert!(after_status.has_base_tree);
+    }
+
+    #[test]
+    fn target_toggle_helpers_update_auto_link_and_enabled_flags() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("toggles.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let profile_skills = scratch.path().join("profile-toggle-skills");
+        fs::create_dir_all(&profile_skills).unwrap();
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:toggles",
+            "Hermes (toggles)",
+            &profile_skills.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        assert!(!target.auto_link_identical);
+        assert!(target.enabled);
+
+        let auto_on = set_target_auto_link_identical_internal(&store, &target.id, true).unwrap();
+        assert!(auto_on.auto_link_identical);
+
+        let disabled = set_deployment_target_enabled_internal(&store, &target.id, false).unwrap();
+        assert!(!disabled.enabled);
+
+        assert!(set_target_auto_link_identical_internal(&store, "missing-target", true).is_err());
+        assert!(set_deployment_target_enabled_internal(&store, "missing-target", true).is_err());
+    }
+
+    // ── Stage 1B Round 1 Regression Tests ──
+
+    #[test]
+    fn r1b_linked_adopt_sqlite_failure_on_deployments_and_target_entries_restores_disk_and_retries() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("adopt-rollback.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let hermes_root = scratch.path().join("hermes-skills");
+        let skill_dir = hermes_root.join("ops/safe-skill");
+        write_skill(&skill_dir, "safe-skill", "# precious user instructions");
+        fs::write(skill_dir.join(".gitignore"), "*.local\nsecret.txt\n").unwrap();
+        let orig_skill_md = fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
+        let orig_gitignore = fs::read_to_string(skill_dir.join(".gitignore")).unwrap();
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:rollback",
+            "Hermes (rollback)",
+            &hermes_root.to_string_lossy(),
+            true,
+            Some("symlink".to_string()),
+        )
+        .unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entry = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "ops/safe-skill")
+            .unwrap();
+
+        // 1. Fail on `BEFORE INSERT ON deployments` (`AGY-W2-1`, `CODEX-W2-1`).
+        store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_dep_insert
+                     BEFORE INSERT ON deployments
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected deployments insert failure');
+                     END;",
+                )
+            })
+            .unwrap();
+
+        let err1 = adopt_target_entry_internal(&store, &entry.id, None, Some(true), false)
+            .expect_err("adopt must fail when deployments insert aborts");
+        assert!(err1.message.contains("injected deployments insert failure"));
+        assert_eq!(
+            sync_engine::entry_kind(&skill_dir).unwrap(),
+            EntryKind::Other,
+            "source_path must be restored as a real directory, not a dangling symlink"
+        );
+        assert_eq!(fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(), orig_skill_md);
+        assert_eq!(fs::read_to_string(skill_dir.join(".gitignore")).unwrap(), orig_gitignore);
+        assert!(!central_repo::skills_dir().join("safe-skill").exists());
+        assert!(store.get_all_skills().unwrap().is_empty());
+        assert!(store.list_deployments_for_target(&target.id).unwrap().is_empty());
+        assert!(store.get_target_entry(&entry.id).unwrap().is_some());
+
+        store
+            .in_write_transaction(|conn| conn.execute_batch("DROP TRIGGER fail_dep_insert;"))
+            .unwrap();
+
+        // 2. Fail on `BEFORE DELETE ON target_entries` (`CODEX-W2-1`).
+        store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_entry_delete
+                     BEFORE DELETE ON target_entries
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected target_entries delete failure');
+                     END;",
+                )
+            })
+            .unwrap();
+
+        let err2 = adopt_target_entry_internal(&store, &entry.id, None, Some(true), false)
+            .expect_err("adopt must fail when target_entries delete aborts");
+        assert!(err2.message.contains("injected target_entries delete failure"));
+        assert_eq!(
+            sync_engine::entry_kind(&skill_dir).unwrap(),
+            EntryKind::Other,
+            "source_path must be restored as a real directory on target_entries delete failure"
+        );
+        assert_eq!(fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(), orig_skill_md);
+        assert_eq!(fs::read_to_string(skill_dir.join(".gitignore")).unwrap(), orig_gitignore);
+        assert!(!central_repo::skills_dir().join("safe-skill").exists());
+        assert!(store.get_all_skills().unwrap().is_empty());
+        assert!(store.list_deployments_for_target(&target.id).unwrap().is_empty());
+        assert!(store.get_target_entry(&entry.id).unwrap().is_some());
+
+        // 3. Drop trigger -> immediate retry succeeds cleanly!
+        store
+            .in_write_transaction(|conn| conn.execute_batch("DROP TRIGGER fail_entry_delete;"))
+            .unwrap();
+
+        let ok = adopt_target_entry_internal(&store, &entry.id, None, Some(true), false).unwrap();
+        assert!(matches!(ok.binding_mode.as_str(), "symlink" | "junction"));
+        assert!(matches!(
+            sync_engine::entry_kind(&skill_dir).unwrap(),
+            EntryKind::Symlink | EntryKind::Junction
+        ));
+        assert_eq!(fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(), orig_skill_md);
+        assert_eq!(fs::read_to_string(skill_dir.join(".gitignore")).unwrap(), orig_gitignore);
+        assert!(store.get_target_entry(&entry.id).unwrap().is_none());
+        assert_eq!(store.list_deployments_for_target(&target.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn r1b_adopt_concurrent_gitignore_edit_aborts_cleanly_for_both_link_and_copy() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("adopt-gitignore-race.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let hermes_root = scratch.path().join("hermes-skills");
+        let link_skill = hermes_root.join("race-link");
+        write_skill(&link_skill, "race-link", "# body");
+        fs::write(link_skill.join(".gitignore"), "a.tmp\n").unwrap();
+
+        let copy_skill = hermes_root.join("race-copy");
+        write_skill(&copy_skill, "race-copy", "# body");
+        fs::write(copy_skill.join(".gitignore"), "b.tmp\n").unwrap();
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:race",
+            "Hermes (race)",
+            &hermes_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entries = store.list_target_entries(Some(&target.id)).unwrap();
+        let link_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "race-link")
+            .unwrap();
+        let copy_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "race-copy")
+            .unwrap();
+
+        // 1. Linked adopt: concurrent `.gitignore`-only edit caught by set-aside FullInventory check.
+        {
+            let _hook = on_after_adopt_stage(|src, _central| {
+                fs::write(src.join(".gitignore"), "a.tmp\nnew-secret.env\n").unwrap();
+            });
+            let err = adopt_target_entry_internal(&store, &link_entry.id, None, Some(true), false)
+                .expect_err("linked adopt must abort on concurrent .gitignore edit");
+            assert!(err.message.contains("changed externally"));
+        }
+        assert_eq!(sync_engine::entry_kind(&link_skill).unwrap(), EntryKind::Other);
+        assert_eq!(
+            fs::read_to_string(link_skill.join(".gitignore")).unwrap(),
+            "a.tmp\nnew-secret.env\n"
+        );
+        assert!(!central_repo::skills_dir().join("race-link").exists());
+
+        // 2. Copy adopt: concurrent `.gitignore`-only edit caught before pinning base tree.
+        {
+            let _hook = on_after_adopt_stage(|src, _central| {
+                fs::write(src.join(".gitignore"), "b.tmp\nadded-rule.env\n").unwrap();
+            });
+            let err = adopt_target_entry_internal(&store, &copy_entry.id, None, Some(false), false)
+                .expect_err("copy adopt must abort on concurrent .gitignore edit");
+            assert!(err.message.contains("changed while staging"));
+        }
+        assert_eq!(
+            fs::read_to_string(copy_skill.join(".gitignore")).unwrap(),
+            "b.tmp\nadded-rule.env\n"
+        );
+        assert!(!central_repo::skills_dir().join("race-copy").exists());
+        assert!(store.get_all_skills().unwrap().is_empty());
+    }
+
+    #[test]
+    fn r1b_adopt_rejects_case_insensitive_git_junction_ancestor_and_missing_expected_path() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("adopt-containment.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let root = scratch.path().join("hermes-skills");
+        // 1. Uppercase `.GIT` directory inside source skill (`AGY-W2-9`).
+        let upper_git = root.join("upper-git-skill");
+        write_skill(&upper_git, "upper-git-skill", "# body");
+        fs::create_dir_all(upper_git.join(".GIT")).unwrap();
+
+        // 2. Intermediate symlink/junction ancestor (`AGY-W2-9`).
+        let real_cat = scratch.path().join("external-cat");
+        let aliased_skill = real_cat.join("aliased-skill");
+        write_skill(&aliased_skill, "aliased-skill", "# aliased");
+        fs::create_dir_all(&root).unwrap();
+        let link_cat = root.join("linked-cat");
+        create_link_dir(&real_cat, &link_cat);
+
+        // 3. Mismatched `expected_path` vs `found_path` where `expected_path` does not exist.
+        let real_other = root.join("real-other");
+        write_skill(&real_other, "real-other", "# real other");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:contain",
+            "Hermes (contain)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+
+        let git_entry = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "upper-git-skill")
+            .unwrap();
+        assert!(adopt_target_entry_internal(&store, &git_entry.id, None, None, true).is_err());
+        assert!(adopt_target_entry_internal(&store, &git_entry.id, None, None, false).is_err());
+
+        // Manually insert an entry pointing beneath the symlink/junction ancestor.
+        let anc_entry = store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "entry-anc-1".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "linked-cat/aliased-skill".to_string(),
+                found_path: link_cat.join("aliased-skill").to_string_lossy().to_string(),
+                frontmatter_name: Some("aliased-skill".to_string()),
+                fingerprint: None,
+                ownership_class: OwnershipClass::AgentAuthored,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        let anc_err = adopt_target_entry_internal(&store, &anc_entry.id, None, None, true)
+            .expect_err("symlink/junction ancestor must be rejected");
+        assert!(
+            anc_err.message.contains("symlink or junction"),
+            "unexpected error: {}",
+            anc_err.message
+        );
+
+        // Manually insert an entry whose `relative_path` does not exist at `expected_path`
+        // while `found_path` points at a different real directory inside `root`.
+        let mismatch_entry = store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "entry-mismatch-1".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "nonexistent-rel".to_string(),
+                found_path: real_other.to_string_lossy().to_string(),
+                frontmatter_name: Some("real-other".to_string()),
+                fingerprint: None,
+                ownership_class: OwnershipClass::AgentAuthored,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        let mis_err = adopt_target_entry_internal(&store, &mismatch_entry.id, None, None, true)
+            .expect_err("unresolvable expected_path must NOT be soft-skipped");
+        assert!(
+            mis_err.message.contains("cannot be resolved"),
+            "unexpected error: {}",
+            mis_err.message
+        );
+    }
+
+    #[test]
+    fn r1b_adopt_enforces_live_bundled_hub_and_disposition_guards_in_dry_run_and_apply() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("adopt-live-guards.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let root = scratch.path().join("hermes-skills");
+        // (a) Stock unmodified VendorBundled skill.
+        let stock_dir = root.join("stock-bundled");
+        write_skill(&stock_dir, "stock-bundled", "# stock");
+        let stock_md5 = hermes_profiles::hermes_dir_hash(&stock_dir, "/", false).unwrap();
+        fs::write(
+            root.join(".bundled_manifest"),
+            format!("\u{feff}stock-bundled:{stock_md5}\n"),
+        )
+        .unwrap();
+
+        // (b) Hub-managed skill listed in `.hub/lock.json`.
+        let hub_dir = root.join("community/hub-skill");
+        write_skill(&hub_dir, "hub-skill", "# from hub");
+        fs::create_dir_all(root.join(".hub")).unwrap();
+        fs::write(
+            root.join(".hub/lock.json"),
+            r#"{"installed":{"acme/hub-skill":{"install_path":"community/hub-skill"}}}"#,
+        )
+        .unwrap();
+
+        // (c) Initially AgentAuthored skills that become bundled/Hub AFTER scan.
+        let late_bundled = root.join("late-bundled");
+        write_skill(&late_bundled, "late-bundled", "# became bundled later");
+        let late_hub = root.join("late-hub");
+        write_skill(&late_hub, "late-hub", "# became hub later");
+
+        // (d) Entry marked ExternalOwned before adopt.
+        let ext_dir = root.join("ext-owned-skill");
+        write_skill(&ext_dir, "ext-owned-skill", "# external");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:liveguard",
+            "Hermes (liveguard)",
+            &root.to_string_lossy(),
+            true,
+            Some("symlink".to_string()),
+        )
+        .unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+
+        let entries = store.list_target_entries(Some(&target.id)).unwrap();
+        let stock_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "stock-bundled")
+            .unwrap();
+        let hub_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "community/hub-skill")
+            .unwrap();
+        let late_bundled_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "late-bundled")
+            .unwrap();
+        let late_hub_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "late-hub")
+            .unwrap();
+        let ext_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "ext-owned-skill")
+            .unwrap();
+
+        assert_eq!(stock_entry.ownership_class, OwnershipClass::VendorBundled);
+        assert_eq!(hub_entry.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(late_bundled_entry.ownership_class, OwnershipClass::AgentAuthored);
+        assert_eq!(late_hub_entry.ownership_class, OwnershipClass::AgentAuthored);
+
+        // (a) Unmodified VendorBundled refuses `--link` and defaults to `copy` even on symlink target.
+        assert!(adopt_target_entry_internal(&store, &stock_entry.id, None, Some(true), true).is_err());
+        assert!(adopt_target_entry_internal(&store, &stock_entry.id, None, Some(true), false).is_err());
+        let stock_dry = adopt_target_entry_internal(&store, &stock_entry.id, None, None, true).unwrap();
+        assert_eq!(stock_dry.binding_mode, "copy");
+
+        // (b) Hub-managed refuses `--link` and defaults to `copy`.
+        assert!(adopt_target_entry_internal(&store, &hub_entry.id, None, Some(true), true).is_err());
+        assert!(adopt_target_entry_internal(&store, &hub_entry.id, None, Some(true), false).is_err());
+        let hub_dry = adopt_target_entry_internal(&store, &hub_entry.id, None, None, true).unwrap();
+        assert_eq!(hub_dry.binding_mode, "copy");
+
+        // (c) Mutate `.bundled_manifest` & `.hub/lock.json` AFTER scan without re-scanning!
+        let late_md5 = hermes_profiles::hermes_dir_hash(&late_bundled, "/", false).unwrap();
+        fs::write(
+            root.join(".bundled_manifest"),
+            format!("\u{feff}stock-bundled:{stock_md5}\nlate-bundled:{late_md5}\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join(".hub/lock.json"),
+            r#"{"installed":{"acme/hub-skill":{"install_path":"community/hub-skill"},"acme/late-hub":{"install_path":"late-hub"}}}"#,
+        )
+        .unwrap();
+
+        // Caught in BOTH `--dry-run` and apply under lock, leaving target dirs untouched.
+        assert!(
+            adopt_target_entry_internal(&store, &late_bundled_entry.id, None, Some(true), true)
+                .is_err()
+        );
+        assert!(
+            adopt_target_entry_internal(&store, &late_bundled_entry.id, None, Some(true), false)
+                .is_err()
+        );
+        assert_eq!(sync_engine::entry_kind(&late_bundled).unwrap(), EntryKind::Other);
+        let late_bundled_dry =
+            adopt_target_entry_internal(&store, &late_bundled_entry.id, None, None, true).unwrap();
+        assert_eq!(late_bundled_dry.binding_mode, "copy");
+        assert_eq!(late_bundled_dry.ownership_class, OwnershipClass::VendorBundled);
+
+        assert!(
+            adopt_target_entry_internal(&store, &late_hub_entry.id, None, Some(true), true)
+                .is_err()
+        );
+        assert!(
+            adopt_target_entry_internal(&store, &late_hub_entry.id, None, Some(true), false)
+                .is_err()
+        );
+        assert_eq!(sync_engine::entry_kind(&late_hub).unwrap(), EntryKind::Other);
+        let late_hub_dry =
+            adopt_target_entry_internal(&store, &late_hub_entry.id, None, None, true).unwrap();
+        assert_eq!(late_hub_dry.binding_mode, "copy");
+        assert_eq!(late_hub_dry.ownership_class, OwnershipClass::ThirdParty);
+
+        // (d) Entry marked ExternalOwned refuses adoption cleanly.
+        set_inbox_entry_disposition_internal(&store, &ext_entry.id, UserDisposition::ExternalOwned)
+            .unwrap();
+        assert!(adopt_target_entry_internal(&store, &ext_entry.id, None, None, true).is_err());
+        assert!(adopt_target_entry_internal(&store, &ext_entry.id, None, None, false).is_err());
+        assert_eq!(sync_engine::entry_kind(&ext_dir).unwrap(), EntryKind::Other);
+    }
+
+    #[test]
+    fn r1b_scan_skips_disabled_deployments_and_fences_stale_cross_process_scans() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("scan-epoch.db");
+        let store_a = SkillStore::new(&db_path).unwrap();
+        let store_b = SkillStore::new(&db_path).unwrap();
+
+        let skill = insert_managed_skill(&store_a, "disabled-skill", "# body");
+        let skills_root = scratch.path().join("proj-skills");
+        let active_dir = skills_root.join("evolving-skill");
+        write_skill(&active_dir, "evolving-skill", "# v1");
+        let vanished_dir = skills_root.join("will-be-pruned");
+        write_skill(&vanished_dir, "will-be-pruned", "# temp");
+
+        let target = register_agent_instance_target_internal(
+            &store_a,
+            "hermes",
+            "profile:epoch",
+            "Hermes (epoch)",
+            &skills_root.to_string_lossy(),
+            true,
+            Some("symlink".to_string()),
+        )
+        .unwrap();
+
+        // 1. Disabled deployment (`enabled = false`, e.g. moved to `skills-disabled`)
+        //    must NEVER be marked `missing` on scan (`AGY-W2-6`).
+        let disabled_dep = store_a
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-disabled-1".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: "disabled-skill".to_string(),
+                target_path: skills_root.join("disabled-skill").to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        scan_deployment_target_internal(&store_a, &target.id).unwrap();
+        let disabled_after = store_a.get_deployment(&disabled_dep.id).unwrap().unwrap();
+        assert_eq!(disabled_after.status, "ok", "disabled deployment must not be marked missing");
+        assert!(!disabled_after.enabled);
+
+        // 2. Cross-process durable scan epoch fencing (`AGY-W2-6`, `CODEX-W2-11`):
+        //    Scan A walks older state (`v1` + `will-be-pruned` present). Before Scan A
+        //    commits, an independent Store B handle (simulating another process / restart)
+        //    mutates disk (`v2`, deletes `will-be-pruned`), marks `evolving-skill` Ignored,
+        //    and commits Scan B.
+        let db_for_hook = db_path.clone();
+        let active_for_hook = active_dir.clone();
+        let vanished_for_hook = vanished_dir.clone();
+        let target_id_for_hook = target.id.clone();
+
+        // First test single-attempt stale abort (`max_attempts = 1`): Scan A must abort
+        // without overwriting Store B's newer fingerprint or resurrecting `will-be-pruned`.
+        {
+            let mut fired = false;
+            let _hook = on_after_scan_walk(move |_tid| {
+                if fired {
+                    return;
+                }
+                fired = true;
+                // Simulate a separate process opening the DB fresh (separate process-local mutex).
+                let fresh_b = SkillStore::new(&db_for_hook).unwrap();
+                write_skill(&active_for_hook, "evolving-skill", "# v2 newer from B");
+                fs::remove_dir_all(&vanished_for_hook).unwrap();
+                scan_deployment_target_unlocked(&fresh_b, &target_id_for_hook, 1).unwrap();
+                let ev = fresh_b
+                    .list_target_entries(Some(&target_id_for_hook))
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.relative_path == "evolving-skill")
+                    .unwrap();
+                set_inbox_entry_disposition_internal(&fresh_b, &ev.id, UserDisposition::Ignored)
+                    .unwrap();
+            });
+
+            let res_a = scan_deployment_target_unlocked(&store_a, &target.id, 1).unwrap();
+            assert!(!res_a.complete);
+            assert_eq!(res_a.skip_reason.as_deref(), Some("stale_scan_epoch"));
+        }
+
+        // Verify Store B's newer state survived completely intact:
+        let entries_after = store_b.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(
+            entries_after.len(),
+            1,
+            "pruned row `will-be-pruned` must NOT be resurrected by stale Scan A"
+        );
+        assert_eq!(entries_after[0].relative_path, "evolving-skill");
+        assert_eq!(entries_after[0].user_disposition, UserDisposition::Ignored);
+        let expected_v2_fp = content_hash::hash_directory_eol_insensitive(&active_dir).unwrap();
+        assert_eq!(
+            entries_after[0].fingerprint.as_deref(),
+            Some(expected_v2_fp.as_str()),
+            "newer v2 fingerprint from Scan B must not be overwritten by stale v1 Scan A"
+        );
+
+        // Now verify default retry (`max_attempts = 2`): Scan A sees stale epoch on attempt 1,
+        // retries fresh walk on attempt 2, and preserves a concurrent linked adopt from Store B!
+        let adopt_dir = skills_root.join("race-adopt");
+        write_skill(&adopt_dir, "race-adopt", "# adoptable");
+        scan_deployment_target_internal(&store_b, &target.id).unwrap();
+        let adopt_entry_id = store_b
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "race-adopt")
+            .unwrap()
+            .id;
+
+        let db_for_hook2 = db_path.clone();
+        {
+            let mut fired = false;
+            let _hook = on_after_scan_walk(move |_tid| {
+                if fired {
+                    return;
+                }
+                fired = true;
+                let fresh_b = SkillStore::new(&db_for_hook2).unwrap();
+                adopt_target_entry_internal(&fresh_b, &adopt_entry_id, None, Some(true), false)
+                    .unwrap();
+            });
+
+            let res = scan_deployment_target_internal(&store_a, &target.id).unwrap();
+            assert!(res.complete);
+        }
+
+        let deps_after = store_b.list_deployments_for_target(&target.id).unwrap();
+        let adopted_dep = deps_after
+            .iter()
+            .find(|d| d.relative_path == "race-adopt")
+            .expect("adopted symlink deployment must survive overlapping scan");
+        assert_eq!(
+            adopted_dep.status, "ok",
+            "stale real-dir observation must NOT mark concurrent symlink adopt as foreign_replaced"
+        );
+    }
+
+    #[test]
+    fn r1b_scan_incomplete_root_disappearance_never_prunes_rows() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("incomplete-walk.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let skill = insert_managed_skill(&store, "kept-dep", "# kept");
+        let skills_root = scratch.path().join("vanishing-root");
+        write_skill(&skills_root.join("kept-entry"), "kept-entry", "# entry");
+        write_skill(&skills_root.join("kept-dep"), "kept-dep", "# kept");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanish",
+            "Hermes (vanish)",
+            &skills_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        let dep = store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-kept-1".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: "kept-dep".to_string(),
+                target_path: skills_root.join("kept-dep").to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert_eq!(store.list_target_entries(Some(&target.id)).unwrap().len(), 1);
+
+        // Simulate target root disappearing AFTER accessibility check and BEFORE walk (`CODEX-W2-12`).
+        {
+            let _hook = on_after_root_check(|root| {
+                fs::remove_dir_all(root).unwrap();
+            });
+            let summary = scan_deployment_target_internal(&store, &target.id).unwrap();
+            assert!(
+                !summary.complete,
+                "disappeared root mid-scan must report complete = false"
+            );
+            assert_eq!(summary.pruned_entries, 0);
+        }
+
+        // Valid deployment and inbox entry must NOT be marked missing or deleted!
+        let dep_after = store.get_deployment(&dep.id).unwrap().unwrap();
+        assert_eq!(dep_after.status, "ok");
+        assert_eq!(store.list_target_entries(Some(&target.id)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn r1b_scan_windows_case_only_rename_updates_in_place_preserving_disposition() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("case-rename.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let root = scratch.path().join("hermes-skills");
+        write_skill(&root.join("Manual"), "Manual", "# manual body");
+        write_skill(&root.join("Sibling"), "Sibling", "# sibling body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:caserename",
+            "Hermes (caserename)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let before = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "Manual")
+            .unwrap();
+        set_inbox_entry_disposition_internal(&store, &before.id, UserDisposition::Ignored).unwrap();
+
+        // Two-step case-only rename (`Manual` -> temp -> `manual`) works on both Windows and POSIX.
+        let tmp_name = root.join("Manual_tmp_rename");
+        fs::rename(root.join("Manual"), &tmp_name).unwrap();
+        fs::rename(&tmp_name, root.join("manual")).unwrap();
+
+        // Re-scan on same store, then reopen a fresh store and scan again (`CODEX-W2-13`).
+        let summary1 = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(summary1.complete);
+
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        let summary2 = scan_deployment_target_internal(&fresh_store, &target.id).unwrap();
+        assert!(summary2.complete);
+
+        let entries = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        let renamed = entries
+            .iter()
+            .find(|e| e.relative_path == "manual")
+            .expect("renamed entry must have updated relative_path = 'manual'");
+        if target_registry::dir_uses_case_insensitive_fs(&target.skills_dir) {
+            assert_eq!(entries.len(), 2);
+            assert_eq!(
+                renamed.id, before.id,
+                "stable id must be preserved across case-only rename on case-insensitive volumes"
+            );
+            assert_eq!(renamed.first_seen_at, before.first_seen_at);
+            assert_eq!(renamed.user_disposition, UserDisposition::Ignored);
+        } else {
+            assert_eq!(entries.len(), 3);
+            assert_eq!(renamed.user_disposition, UserDisposition::Inbox);
+            let old_ignored = entries
+                .iter()
+                .find(|e| e.relative_path == "Manual")
+                .expect("case-sensitive root must preserve old ignored spelling 'Manual'");
+            assert_eq!(old_ignored.id, before.id);
+            assert_eq!(old_ignored.user_disposition, UserDisposition::Ignored);
+        }
+    }
+
+    #[test]
+    fn r1b_scan_exact_library_match_catches_gitignore_and_stale_central_hash_divergence() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("exact-match.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let lib_ign = insert_managed_skill(&store, "ign-skill", "# same body");
+        fs::write(Path::new(&lib_ign.central_path).join(".gitignore"), "*.log\n").unwrap();
+
+        let lib_stale = insert_managed_skill(&store, "stale-skill", "# v1 body");
+        // Externally edit central library WITHOUT updating `skills.content_hash` in SQLite!
+        write_skill(Path::new(&lib_stale.central_path), "stale-skill", "# v2 live central edit");
+
+        let root = scratch.path().join("hermes-skills");
+        // (a) Same SKILL.md bytes as `ign-skill`, but modified `.gitignore`.
+        write_skill(&root.join("ign-skill"), "ign-skill", "# same body");
+        fs::write(root.join("ign-skill/.gitignore"), "*.log\nsecret.env\n").unwrap();
+
+        // (b) Matches stale SQLite `content_hash` of `stale-skill`, but differs from live central files.
+        write_skill(&root.join("stale-skill"), "stale-skill", "# v1 body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:exactmatch",
+            "Hermes (exactmatch)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        let summary = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert_eq!(summary.library_match_count, 0);
+        assert_eq!(summary.library_diverged_count, 2);
+
+        let entries = store.list_target_entries(Some(&target.id)).unwrap();
+        let ign_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "ign-skill")
+            .unwrap();
+        assert_eq!(ign_entry.ownership_class, OwnershipClass::LibraryDiverged);
+        assert_eq!(ign_entry.matched_skill_id.as_deref(), Some(lib_ign.id.as_str()));
+
+        let stale_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "stale-skill")
+            .unwrap();
+        assert_eq!(stale_entry.ownership_class, OwnershipClass::LibraryDiverged);
+        assert_eq!(stale_entry.matched_skill_id.as_deref(), Some(lib_stale.id.as_str()));
+
+        // Both must surface in the default Inbox!
+        let inbox = list_inbox_items_internal(&store, Some(&target.id), false, false).unwrap();
+        assert_eq!(inbox.total_items, 2);
+    }
+
+    #[test]
+    fn r1b_scan_auto_heals_equal_legacy_copy_base_and_preview_stays_readonly() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("auto-heal.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let skill = insert_managed_skill(&store, "legacy-copy", "# v1 body");
+        let root = scratch.path().join("hermes-skills");
+        let target_copy = root.join("legacy-copy");
+        write_skill(&target_copy, "legacy-copy", "# v1 body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:autoheal",
+            "Hermes (autoheal)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Legacy migrated copy deployment with `deployed_tree_oid = None`.
+        let dep = store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-legacy-1".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: "legacy-copy".to_string(),
+                target_path: target_copy.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // 1. Read-only preview scan MUST NOT write `deployed_tree_oid` or git refs.
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert!(
+            store
+                .get_deployment(&dep.id)
+                .unwrap()
+                .unwrap()
+                .deployed_tree_oid
+                .is_none(),
+            "preview scan must remain 100% side-effect-free"
+        );
+
+        // 2. Authorized scan heals `deployed_tree_oid` on equal legacy copy (`CODEX-W2-27`).
+        let summary = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(summary.complete);
+        let healed = store.get_deployment(&dep.id).unwrap().unwrap();
+        let healed_oid = healed
+            .deployed_tree_oid
+            .as_deref()
+            .expect("equal legacy copy must acquire deployed_tree_oid on authorized scan");
+        assert!(
+            baseline::read_verified_deployment_tree(&dep.id, healed_oid)
+                .unwrap()
+                .is_some(),
+            "healed ref must be verified in baselines.git"
+        );
+
+        // 3. Edit ONLY the target copy -> classify returns `TargetEdited` (`has_base_tree = true`),
+        //    and unforced `pull_from_target` succeeds cleanly!
+        write_skill(&target_copy, "legacy-copy", "# v2 target edit");
+        let status = target_sync::classify_deployment_sync(&store, &dep.id).unwrap();
+        assert_eq!(status.state, target_sync::TargetSyncState::TargetEdited);
+        assert!(status.has_base_tree);
+
+        let pulled = target_sync::pull_from_target(&store, &dep.id, false, false).unwrap();
+        assert!(pulled.ok && !pulled.dry_run);
+        assert!(fs::read_to_string(Path::new(&skill.central_path).join("SKILL.md"))
+            .unwrap()
+            .contains("# v2 target edit"));
+    }
+
+    #[test]
+    fn r1b_register_instance_normalizes_relative_path_across_cwd_changes() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("rel-path.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let dir_a = scratch.path().join("cwd-a");
+        let dir_b = scratch.path().join("cwd-b");
+        let rel_skills = dir_a.join("rel-profile").join("skills");
+        write_skill(&rel_skills.join("cwd-skill"), "cwd-skill", "# from cwd-a");
+        fs::create_dir_all(&dir_b).unwrap();
+
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _restore = RestoreCwd(std::env::current_dir().unwrap());
+
+        std::env::set_current_dir(&dir_a).unwrap();
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:relcwd",
+            "Hermes (relcwd)",
+            "./rel-profile/skills",
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        assert!(
+            Path::new(&target.skills_dir).is_absolute(),
+            "registered skills_dir must be normalized to an absolute path: {}",
+            target.skills_dir
+        );
+
+        // Drive-relative Windows path like `C:foo` must be rejected explicitly (`CODEX-W2-15`).
+        assert!(register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:driverel",
+            "Bad Drive Rel",
+            "C:relative\\skills",
+            true,
+            Some("copy".to_string()),
+        )
+        .is_err());
+
+        // WSL UNC path stays purely lexical without waking stopped distros.
+        set_test_running_wsl_distros(Some(vec![]));
+        let wsl = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "wsl:stopped",
+            "Hermes (WSL stopped)",
+            r"\\wsl.localhost\stopped\home\u\.hermes\skills",
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            wsl.skills_dir,
+            r"\\wsl.localhost\stopped\home\u\.hermes\skills"
+        );
+        set_test_running_wsl_distros(None);
+
+        // Switch to an unrelated working directory B and scan: must still find `cwd-skill`!
+        std::env::set_current_dir(&dir_b).unwrap();
+        let summary = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(summary.complete);
+        assert_eq!(summary.agent_authored_count, 1);
+        let entries = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].relative_path, "cwd-skill");
+    }
+
+    // ── Post-Round-2 closed-list regression tests (R2-01, R2-08, R2-09, R2-11, R2-13) ──
+
+    #[test]
+    fn review_r2_failed_adopt_preserves_write_through_published_link() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("r201-adopt-rollback.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let root = scratch.path().join("hermes-r201");
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:r201",
+            "Hermes (r201)",
+            &root.to_string_lossy(),
+            true,
+            None,
+        )
+        .unwrap();
+
+        let cases = [
+            (
+                "fail_deployments_insert",
+                "CREATE TRIGGER fail_deployments_insert
+                 BEFORE INSERT ON deployments
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected deployments insert failure');
+                 END;",
+                "DROP TRIGGER fail_deployments_insert;",
+                "r201-skill-a",
+                "injected deployments insert failure",
+            ),
+            (
+                "fail_target_entries_delete",
+                "CREATE TRIGGER fail_target_entries_delete
+                 BEFORE DELETE ON target_entries
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected target_entries delete failure');
+                 END;",
+                "DROP TRIGGER fail_target_entries_delete;",
+                "r201-skill-b",
+                "injected target_entries delete failure",
+            ),
+        ];
+
+        for (_name, create_trigger, drop_trigger, slug, expected_err) in cases {
+            let source_dir = root.join(slug);
+            write_skill(&source_dir, slug, "# original pre-adopt content");
+            scan_deployment_target_internal(&store, &target.id).unwrap();
+            let entry = store
+                .list_target_entries(Some(&target.id))
+                .unwrap()
+                .into_iter()
+                .find(|e| e.relative_path == slug)
+                .unwrap();
+
+            store
+                .in_write_transaction(|conn| conn.execute_batch(create_trigger))
+                .unwrap();
+
+            // Write a brand-new user note THROUGH the live provisional symlink at
+            // `source_path` before SQLite commits (`R2-01`)!
+            let note_payload = format!("USER NOTE VIA PROVISIONAL LINK for {slug}\n");
+            let note_for_hook = note_payload.clone();
+            let err = {
+                let _hook = on_after_adopt_link_published(move |src, _central| {
+                    assert!(
+                        matches!(
+                            sync_engine::entry_kind(src).unwrap(),
+                            sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+                        ),
+                        "source_path must be a live provisional link at this hook"
+                    );
+                    fs::write(src.join("note.txt"), &note_for_hook).unwrap();
+                });
+                adopt_target_entry_internal(&store, &entry.id, None, Some(true), false)
+                    .expect_err("SQL trigger must fail adoption")
+            };
+
+            store
+                .in_write_transaction(|conn| conn.execute_batch(drop_trigger))
+                .unwrap();
+
+            assert!(
+                err.message.contains(expected_err),
+                "missing SQL failure reason: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("adopt-recovery"),
+                "error must name exact adopt-recovery path for preserved edits: {}",
+                err.message
+            );
+
+            // 1. Original target directory restored cleanly as a real directory.
+            assert_eq!(
+                sync_engine::entry_kind(&source_dir).unwrap(),
+                sync_engine::EntryKind::Other
+            );
+            assert!(
+                fs::read_to_string(source_dir.join("SKILL.md"))
+                    .unwrap()
+                    .contains("# original pre-adopt content")
+            );
+            assert!(!source_dir.join("note.txt").exists());
+
+            // 2. `central_path` was moved aside and is gone from library skills dir.
+            assert!(
+                !central_repo::skills_dir().join(slug).exists(),
+                "central_path must not remain after rollback"
+            );
+
+            // 3. The note written through the provisional link survived intact at
+            //    the reported recovery path under `cache_dir()/adopt-recovery/`!
+            let recovery_root = central_repo::cache_dir().join("adopt-recovery");
+            let recovered = fs::read_dir(&recovery_root)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(slug))
+                })
+                .expect("expected preserved adopt-recovery directory for slug");
+            assert!(
+                err.message.contains(&recovered.to_string_lossy().to_string()),
+                "error must report exact recovery path {}: {}",
+                recovered.display(),
+                err.message
+            );
+            assert_eq!(
+                fs::read_to_string(recovered.join("note.txt")).unwrap(),
+                note_payload
+            );
+
+            // 4. DB is clean (0 skills, 0 deployments, inbox entry intact) and
+            //    BOTH Git ref namespaces (`refs/baselines/*` & `refs/deployments/*`)
+            //    have zero leaked refs!
+            assert!(store.get_all_skills().unwrap().is_empty());
+            assert!(store.list_deployments_for_target(&target.id).unwrap().is_empty());
+            assert!(store
+                .list_target_entries(Some(&target.id))
+                .unwrap()
+                .iter()
+                .any(|e| e.id == entry.id));
+
+            let base_git = central_repo::cache_dir().join("baselines.git");
+            if base_git.join("HEAD").exists() {
+                let repo = git2::Repository::open_bare(&base_git).unwrap();
+                let base_refs = repo.references_glob("refs/baselines/*").unwrap().count();
+                let dep_refs = repo.references_glob("refs/deployments/*").unwrap().count();
+                assert_eq!(base_refs, 0, "refs/baselines/* must have zero leaked refs");
+                assert_eq!(dep_refs, 0, "refs/deployments/* must have zero leaked refs");
+            }
+        }
+    }
+
+    #[test]
+    fn review_r2_scan_discards_walk_of_relocated_target() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("r208-relocate.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let old_root = scratch.path().join("hermes-old");
+        let new_root = scratch.path().join("hermes-new");
+        write_skill(&old_root.join("old-skill"), "old-skill", "# from old root");
+        write_skill(&new_root.join("new-skill"), "new-skill", "# from new root");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:relocate",
+            "Hermes (relocate)",
+            &old_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Between walk and commit on the first scan attempt, re-register the same
+        // target ID at `new_root` via a second `SkillStore` connection (`R2-08`)!
+        let db_for_hook = db_path.clone();
+        let new_root_str = new_root.to_string_lossy().to_string();
+        let relocated_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let relocated_flag = relocated_once.clone();
+        let summary = {
+            let _hook = on_after_scan_walk(move |_tid| {
+                if !relocated_flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let second = SkillStore::new(&db_for_hook).unwrap();
+                    register_agent_instance_target_internal(
+                        &second,
+                        "hermes",
+                        "profile:relocate",
+                        "Hermes (relocate)",
+                        &new_root_str,
+                        true,
+                        Some("copy".to_string()),
+                    )
+                    .unwrap();
+                }
+            });
+            scan_deployment_target_internal(&store, &target.id).unwrap()
+        };
+        assert!(summary.complete, "re-walk after relocation must complete cleanly");
+
+        // Reopen a fresh store: ONLY `new-skill` from `new_root` may exist!
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        let entries = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries.len(), 1, "stale old-root entry must not survive: {entries:?}");
+        assert_eq!(entries[0].relative_path, "new-skill");
+        assert!(
+            entries[0]
+                .found_path
+                .contains("hermes-new"),
+            "found_path must point inside new_root, got {}",
+            entries[0].found_path
+        );
+    }
+
+    #[test]
+    fn review_r2_ambiguous_exact_match_requires_review() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("r209-ambiguous.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        // Two central library skills with identical content (`alpha` and `beta`).
+        let shared_body = "---\nname: shared-doc\ndescription: shared\n---\n# identical body\n";
+        for (slug, id) in [("alpha", "skill-alpha"), ("beta", "skill-beta")] {
+            let dir = central_repo::skills_dir().join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), shared_body).unwrap();
+            let hash = content_hash::hash_directory(&dir).unwrap();
+            store
+                .insert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: slug.to_string(),
+                    description: Some("shared".to_string()),
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: Some(hash),
+                    enabled: true,
+                    created_at: 100,
+                    updated_at: 100,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+
+        let root = scratch.path().join("hermes-r209");
+        // Unrelated folder `manual` matches BOTH `alpha` and `beta` equally -> ambiguous!
+        let manual_dir = root.join("manual");
+        fs::create_dir_all(&manual_dir).unwrap();
+        fs::write(manual_dir.join("SKILL.md"), shared_body).unwrap();
+
+        // Folder `alpha` uniquely matches `skill-alpha` by name -> unambiguous!
+        let named_dir = root.join("alpha");
+        fs::create_dir_all(&named_dir).unwrap();
+        fs::write(named_dir.join("SKILL.md"), shared_body).unwrap();
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:r209",
+            "Hermes (r209)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entries = store.list_target_entries(Some(&target.id)).unwrap();
+        let manual = entries
+            .iter()
+            .find(|e| e.relative_path == "manual")
+            .expect("manual entry must exist");
+        assert_eq!(
+            manual.ownership_class,
+            OwnershipClass::LibraryDiverged,
+            "ambiguous exact match must NOT be classified LibraryMatch"
+        );
+        assert!(
+            manual.matched_skill_id.is_none(),
+            "ambiguous exact match must leave matched_skill_id = None, got {:?}",
+            manual.matched_skill_id
+        );
+
+        let named = entries
+            .iter()
+            .find(|e| e.relative_path == "alpha")
+            .expect("alpha entry must exist");
+        assert_eq!(named.ownership_class, OwnershipClass::LibraryMatch);
+        assert_eq!(named.matched_skill_id.as_deref(), Some("skill-alpha"));
+
+        // `manual` stays visible in the default Inbox for human choice!
+        let inbox = list_inbox_items_internal(&store, Some(&target.id), false, false).unwrap();
+        assert!(
+            inbox.items.iter().any(|i| i.relative_path == "manual"),
+            "ambiguous match must remain visible in default Inbox"
+        );
+
+        // Bulk `link_identical_for_target` converts ONLY `alpha` and leaves `manual`
+        // untouched as an independent real directory!
+        let report = target_sync::link_identical_for_target(&store, Some(&target.id), false).unwrap();
+        assert_eq!(report.linked.len(), 1);
+        assert_eq!(report.linked[0].relative_path, "alpha");
+        assert_eq!(
+            sync_engine::entry_kind(&manual_dir).unwrap(),
+            sync_engine::EntryKind::Other,
+            "ambiguous folder must remain an independent real directory"
+        );
+    }
+
+    #[test]
+    fn review_binding_copy_pins_only_observed_common_bytes() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("r211-copy-adopt.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let root = scratch.path().join("hermes-r211");
+        let source_dir = root.join("copy-skill");
+        write_skill(&source_dir, "copy-skill", "# original common bytes");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:r211",
+            "Hermes (r211)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entry = store.list_target_entries(Some(&target.id)).unwrap().pop().unwrap();
+
+        // Inject a library-only post-publish edit to `central_path` BEFORE copy
+        // adoption pins `deployed_tree_oid` (`R2-11`)!
+        let adopted = {
+            let _hook = on_after_adopt_stage(move |_src, central| {
+                fs::write(
+                    central.join("SKILL.md"),
+                    "---\nname: copy-skill\ndescription: copy-skill desc\n---\n# library-only post-publish edit\n",
+                )
+                .unwrap();
+            });
+            adopt_target_entry_internal(&store, &entry.id, None, Some(false), false).unwrap()
+        };
+
+        let dep_id = adopted.deployment_id.expect("copy adoption must create deployment");
+        let skill_id = adopted.skill_id.expect("copy adoption must create skill");
+        let dep = store.get_deployment(&dep_id).unwrap().unwrap();
+        let skill = store.get_skill_by_id(&skill_id).unwrap().unwrap();
+        let oid = dep
+            .deployed_tree_oid
+            .as_deref()
+            .expect("copy adoption must pin deployed_tree_oid");
+
+        // Verified Git base tree MUST contain ONLY the original common bytes shared
+        // with `source_path` — NEVER the post-publish central-only edit!
+        let tree = baseline::read_verified_deployment_tree(&dep.id, oid)
+            .unwrap()
+            .expect("verified base tree must exist");
+        let base_md = std::str::from_utf8(&tree.blobs["SKILL.md"].bytes).unwrap();
+        assert!(
+            base_md.contains("# original common bytes"),
+            "base tree must pin original common bytes, got: {base_md}"
+        );
+        assert!(
+            !base_md.contains("# library-only post-publish edit"),
+            "base tree must NEVER bake in library-only post-publish edits"
+        );
+
+        // Immediate classification MUST be `LibraryAhead` (NOT `TargetEdited`)!
+        let status = target_sync::classify_deployment_sync_records(&dep, &target, &skill).unwrap();
+        assert_eq!(
+            status.state,
+            target_sync::TargetSyncState::LibraryAhead,
+            "library-only edit must classify as LibraryAhead, not TargetEdited"
+        );
+
+        // Unforced `pull_from_target` MUST refuse so central's edit cannot be overwritten!
+        let pull_err = target_sync::pull_from_target(&store, &dep.id, false, false)
+            .expect_err("unforced pull must refuse when central is ahead");
+        assert!(
+            format!("{pull_err:#}").contains("central library is ahead"),
+            "unexpected pull error: {pull_err:#}"
+        );
+    }
+
+    #[test]
+    fn review_boundary_case_sensitive_store_preserves_ignored_old_spelling() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("r213-case-sensitive.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let root = scratch.path().join("hermes-r213");
+        write_skill(&root.join("Manual"), "Manual", "# manual body");
+        write_skill(&root.join("Sibling"), "Sibling", "# sibling body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:r213cs",
+            "Hermes (r213cs)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Force case-sensitive filesystem policy so the Linux ext4 branch is
+        // exercised deterministically on Windows/macOS as well as Linux CI (`R2-13`).
+        let _cs_guard = target_registry::set_test_case_insensitive_override(|_| Some(false));
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let before = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "Manual")
+            .unwrap();
+        set_inbox_entry_disposition_internal(&store, &before.id, UserDisposition::Ignored).unwrap();
+
+        let tmp_name = root.join("Manual_tmp_rename");
+        fs::rename(root.join("Manual"), &tmp_name).unwrap();
+        fs::rename(&tmp_name, root.join("manual")).unwrap();
+
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        assert!(scan_deployment_target_internal(&fresh_store, &target.id).unwrap().complete);
+
+        let entries = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries.len(), 3, "case-sensitive scan must keep ignored 'Manual' + track 'manual' + 'Sibling'");
+        let old = entries.iter().find(|e| e.relative_path == "Manual").unwrap();
+        assert_eq!(old.id, before.id);
+        assert_eq!(old.first_seen_at, before.first_seen_at);
+        assert_eq!(old.user_disposition, UserDisposition::Ignored);
+        let new_lower = entries.iter().find(|e| e.relative_path == "manual").unwrap();
+        assert_eq!(new_lower.user_disposition, UserDisposition::Inbox);
+        let sib = entries.iter().find(|e| e.relative_path == "Sibling").unwrap();
+        assert_eq!(sib.user_disposition, UserDisposition::Inbox);
+    }
+
+    #[test]
+    fn signoff_nfc_nfd_rename_preserves_ignored_disposition() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("signoff-nfc-nfd.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let nfc_name = "caf\u{00e9}";
+        let nfd_name = "cafe\u{0301}";
+        let root = scratch.path().join("hermes-nfc-nfd");
+        write_skill(&root.join(nfc_name), "cafe", "# cafe body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:nfcnfd",
+            "Hermes (nfcnfd)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Force case-insensitive / normalizing volume policy (`R2-03`).
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entries_before = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries_before.len(), 1);
+        let before = entries_before[0].clone();
+        set_inbox_entry_disposition_internal(&store, &before.id, UserDisposition::Ignored).unwrap();
+
+        let tmp_name = root.join("cafe_tmp_rename");
+        fs::rename(root.join(&before.relative_path), &tmp_name).unwrap();
+        fs::rename(&tmp_name, root.join(nfd_name)).unwrap();
+
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        assert!(scan_deployment_target_internal(&fresh_store, &target.id).unwrap().complete);
+
+        let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(
+            entries_after.len(),
+            1,
+            "NFC -> NFD rename on an insensitive volume must update the single row in place, got: {:?}",
+            entries_after
+                .iter()
+                .map(|e| (&e.relative_path, e.user_disposition))
+                .collect::<Vec<_>>()
+        );
+        let after = &entries_after[0];
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.first_seen_at, before.first_seen_at);
+        assert_eq!(after.user_disposition, UserDisposition::Ignored);
+        assert_eq!(
+            target_registry::fold_relative_path_for_fs(&after.relative_path, true),
+            target_registry::fold_relative_path_for_fs(nfc_name, true)
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(after.relative_path, nfd_name);
+    }
+
+    #[test]
+    fn signoff_coexisting_nfc_and_nfd_dirs_preserve_both_ids_and_dispositions() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("signoff-coexist-nfc-nfd.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let nfc_name = "caf\u{00e9}";
+        let nfd_name = "cafe\u{0301}";
+        let root = scratch.path().join("hermes-coexist-nfc-nfd");
+        write_skill(&root.join(nfc_name), "cafe-nfc", "# nfc body");
+        write_skill(&root.join(nfd_name), "cafe-nfd", "# nfd body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:coexist-nfcnfd",
+            "Hermes (coexist-nfcnfd)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // On Windows NTFS, `dir_uses_case_insensitive_fs` is naturally `true`; on
+        // non-Windows, force `true` so Linux CI exercises the same folded-collision branch.
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        let initial = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(initial.complete);
+        let entries_before = store.list_target_entries(Some(&target.id)).unwrap();
+        #[cfg(target_os = "macos")]
+        if entries_before.len() < 2 {
+            // APFS normalizes NFC and NFD onto one directory entry, so coexistence is impossible.
+            return;
+        }
+        assert_eq!(
+            entries_before.len(),
+            2,
+            "both NFC and NFD directories must coexist as separate target_entries"
+        );
+        let nfc_before = entries_before
+            .iter()
+            .find(|e| e.relative_path == nfc_name)
+            .expect("NFC entry must exist")
+            .clone();
+        let nfd_before = entries_before
+            .iter()
+            .find(|e| e.relative_path == nfd_name)
+            .expect("NFD entry must exist")
+            .clone();
+        assert_ne!(nfc_before.id, nfd_before.id);
+
+        set_inbox_entry_disposition_internal(&store, &nfc_before.id, UserDisposition::Ignored)
+            .unwrap();
+        set_inbox_entry_disposition_internal(
+            &store,
+            &nfd_before.id,
+            UserDisposition::ExternalOwned,
+        )
+        .unwrap();
+
+        // Preview and unchanged rescan must preserve both rows without pruning either.
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert_eq!(preview.pruned_entries, 0);
+
+        let rescan = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(rescan.complete);
+        assert_eq!(rescan.pruned_entries, 0);
+
+        // Reopen SQLite and verify both original IDs and dispositions survive intact.
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries_after.len(), 2);
+        let nfc_after = entries_after
+            .iter()
+            .find(|e| e.relative_path == nfc_name)
+            .expect("NFC entry must survive rescan");
+        let nfd_after = entries_after
+            .iter()
+            .find(|e| e.relative_path == nfd_name)
+            .expect("NFD entry must survive rescan");
+        assert_eq!(nfc_after.id, nfc_before.id);
+        assert_eq!(nfc_after.first_seen_at, nfc_before.first_seen_at);
+        assert_eq!(nfc_after.user_disposition, UserDisposition::Ignored);
+        assert_eq!(nfd_after.id, nfd_before.id);
+        assert_eq!(nfd_after.first_seen_at, nfd_before.first_seen_at);
+        assert_eq!(nfd_after.user_disposition, UserDisposition::ExternalOwned);
+    }
+
+    #[test]
+    fn signoff_coexisting_eszett_and_ss_dirs_preserve_both_ids_and_dispositions() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("signoff-coexist-eszett.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let root = scratch.path().join("hermes-coexist-eszett");
+        write_skill(&root.join(eszett), "strasse-eszett", "# eszett body");
+        write_skill(&root.join(ss_upper), "strasse-upper", "# upper body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:coexist-eszett",
+            "Hermes (coexist-eszett)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        let initial = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(initial.complete);
+        let entries_before = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(
+            entries_before.len(),
+            2,
+            "both Straße and STRASSE directories must coexist as separate target_entries"
+        );
+        let eszett_before = entries_before
+            .iter()
+            .find(|e| e.relative_path == eszett)
+            .expect("Straße entry must exist")
+            .clone();
+        let ss_before = entries_before
+            .iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE entry must exist")
+            .clone();
+        assert_ne!(eszett_before.id, ss_before.id);
+
+        set_inbox_entry_disposition_internal(&store, &eszett_before.id, UserDisposition::Ignored)
+            .unwrap();
+        set_inbox_entry_disposition_internal(
+            &store,
+            &ss_before.id,
+            UserDisposition::ExternalOwned,
+        )
+        .unwrap();
+
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert_eq!(preview.pruned_entries, 0);
+
+        let rescan = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(rescan.complete);
+        assert_eq!(rescan.pruned_entries, 0);
+
+        // Reopen SQLite and verify both original IDs and dispositions survive intact.
+        {
+            let fresh_store = SkillStore::new(&db_path).unwrap();
+            let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+            assert_eq!(entries_after.len(), 2);
+            let eszett_after = entries_after
+                .iter()
+                .find(|e| e.relative_path == eszett)
+                .expect("Straße entry must survive rescan");
+            let ss_after = entries_after
+                .iter()
+                .find(|e| e.relative_path == ss_upper)
+                .expect("STRASSE entry must survive rescan");
+            assert_eq!(eszett_after.id, eszett_before.id);
+            assert_eq!(eszett_after.first_seen_at, eszett_before.first_seen_at);
+            assert_eq!(eszett_after.user_disposition, UserDisposition::Ignored);
+            assert_eq!(ss_after.id, ss_before.id);
+            assert_eq!(ss_after.first_seen_at, ss_before.first_seen_at);
+            assert_eq!(ss_after.user_disposition, UserDisposition::ExternalOwned);
+        }
+
+        // Verify `link_identical_for_target` on coexisting `Straße` + `STRASSE`:
+        // 1. Linking library-matched `Straße` respects `STRASSE`'s separate ExternalOwned identity.
+        let lib_skill = insert_managed_skill(&store, "strasse-lib", "# shared strasse content");
+        let link_root_a = scratch.path().join("hermes-link-a");
+        write_skill(&link_root_a.join(eszett), "strasse-lib", "# shared strasse content");
+        write_skill(&link_root_a.join(ss_upper), "strasse-lib", "# shared strasse content");
+        let target_a = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:coexist-link-a",
+            "Hermes (coexist-link-a)",
+            &link_root_a.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_a.id).unwrap().complete);
+        let a_entries = store.list_target_entries(Some(&target_a.id)).unwrap();
+        assert_eq!(a_entries.len(), 2);
+        let a_ss = a_entries
+            .iter()
+            .find(|e| e.relative_path == ss_upper)
+            .unwrap()
+            .clone();
+        set_inbox_entry_disposition_internal(&store, &a_ss.id, UserDisposition::ExternalOwned)
+            .unwrap();
+
+        let report_a = target_sync::link_identical_for_target(&store, Some(&target_a.id), false)
+            .unwrap();
+        assert!(report_a.ok, "link_identical failed: {:?}", report_a.failed);
+        assert_eq!(report_a.linked.len(), 1);
+        assert_eq!(report_a.linked[0].relative_path, eszett);
+        assert!(matches!(
+            sync_engine::entry_kind(&link_root_a.join(eszett)).unwrap(),
+            sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+        ));
+        assert_eq!(
+            sync_engine::entry_kind(&link_root_a.join(ss_upper)).unwrap(),
+            sync_engine::EntryKind::Other,
+            "STRASSE must remain an untouched real directory"
+        );
+        let a_entries_after = store.list_target_entries(Some(&target_a.id)).unwrap();
+        assert_eq!(a_entries_after.len(), 1);
+        assert_eq!(a_entries_after[0].id, a_ss.id);
+        assert_eq!(a_entries_after[0].relative_path, ss_upper);
+        assert_eq!(
+            a_entries_after[0].user_disposition,
+            UserDisposition::ExternalOwned
+        );
+
+        // Rescanning after linking must keep both the `Straße` deployment and `STRASSE` entry.
+        assert!(scan_deployment_target_internal(&store, &target_a.id).unwrap().complete);
+        let a_deps_after = store.list_deployments_for_target(&target_a.id).unwrap();
+        assert_eq!(a_deps_after.len(), 1);
+        assert_eq!(a_deps_after[0].relative_path, eszett);
+        assert_eq!(a_deps_after[0].status, "ok");
+        let a_entries_rescan = store.list_target_entries(Some(&target_a.id)).unwrap();
+        assert_eq!(a_entries_rescan.len(), 1);
+        assert_eq!(a_entries_rescan[0].id, a_ss.id);
+        assert_eq!(
+            a_entries_rescan[0].user_disposition,
+            UserDisposition::ExternalOwned
+        );
+
+        // 2. Vice versa: tracked copy `STRASSE` converts while coexisting `Straße` stays Ignored,
+        //    and an unmanaged Inbox `STRASSE` is not suppressed by a coexisting `Straße` deployment.
+        let link_root_b = scratch.path().join("hermes-link-b");
+        write_skill(&link_root_b.join(eszett), "strasse-lib", "# shared strasse content");
+        write_skill(&link_root_b.join(ss_upper), "strasse-lib", "# shared strasse content");
+        let target_b = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:coexist-link-b",
+            "Hermes (coexist-link-b)",
+            &link_root_b.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-coexist-ss".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target_b.id.clone(),
+                relative_path: ss_upper.to_string(),
+                target_path: link_root_b.join(ss_upper).to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_b.id).unwrap().complete);
+        let b_entries = store.list_target_entries(Some(&target_b.id)).unwrap();
+        assert_eq!(b_entries.len(), 1);
+        assert_eq!(b_entries[0].relative_path, eszett);
+        let b_eszett_id = b_entries[0].id.clone();
+        set_inbox_entry_disposition_internal(&store, &b_eszett_id, UserDisposition::Ignored)
+            .unwrap();
+
+        let report_b = target_sync::link_identical_for_target(&store, Some(&target_b.id), false)
+            .unwrap();
+        assert!(report_b.ok, "link_identical failed: {:?}", report_b.failed);
+        assert_eq!(report_b.linked.len(), 1);
+        assert_eq!(report_b.linked[0].relative_path, ss_upper);
+        assert!(matches!(
+            sync_engine::entry_kind(&link_root_b.join(ss_upper)).unwrap(),
+            sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+        ));
+        assert_eq!(
+            sync_engine::entry_kind(&link_root_b.join(eszett)).unwrap(),
+            sync_engine::EntryKind::Other,
+            "Ignored Straße must remain untouched when tracked copy STRASSE is linked"
+        );
+        let b_entries_after = store.list_target_entries(Some(&target_b.id)).unwrap();
+        assert_eq!(b_entries_after.len(), 1);
+        assert_eq!(b_entries_after[0].id, b_eszett_id);
+        assert_eq!(b_entries_after[0].user_disposition, UserDisposition::Ignored);
+
+        // Now flip `Straße` back to Inbox and verify `link_identical_for_target` does not
+        // suppress it behind the coexisting `STRASSE` symlink deployment.
+        set_inbox_entry_disposition_internal(&store, &b_eszett_id, UserDisposition::Inbox).unwrap();
+        let report_b2 = target_sync::link_identical_for_target(&store, Some(&target_b.id), false)
+            .unwrap();
+        assert!(report_b2.ok, "second link_identical failed: {:?}", report_b2.failed);
+        assert_eq!(report_b2.linked.len(), 1);
+        assert_eq!(report_b2.linked[0].relative_path, eszett);
+        let b_deps_both = store.list_deployments_for_target(&target_b.id).unwrap();
+        assert_eq!(
+            b_deps_both.len(),
+            2,
+            "both Straße and STRASSE deployments must coexist in SQLite"
+        );
+    }
+
+    #[test]
+    fn signoff_still_present_non_skill_dir_does_not_transfer_ignored_to_folded_sibling() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("signoff-non-skill-sibling.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let root = scratch.path().join("hermes-non-skill-sibling");
+        write_skill(&root.join(eszett), "strasse-eszett", "# eszett body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:non-skill-sibling",
+            "Hermes (non-skill-sibling)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+        let initial_entries = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(initial_entries.len(), 1);
+        let before_eszett = initial_entries[0].clone();
+        assert_eq!(before_eszett.relative_path, eszett);
+        set_inbox_entry_disposition_internal(&store, &before_eszett.id, UserDisposition::Ignored)
+            .unwrap();
+
+        // Rename `Straße/SKILL.md` -> `Straße/SKILL.saved` so `Straße/` stays on disk
+        // as a non-skill directory, then add a separate valid `STRASSE/SKILL.md`.
+        fs::rename(
+            root.join(eszett).join("SKILL.md"),
+            root.join(eszett).join("SKILL.saved"),
+        )
+        .unwrap();
+        write_skill(&root.join(ss_upper), "strasse-upper", "# upper body");
+
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert_eq!(preview.pruned_entries, 0);
+
+        let rescan = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(rescan.complete);
+        assert_eq!(rescan.pruned_entries, 0);
+
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(
+            entries_after.len(),
+            2,
+            "still-present non-skill Straße must keep its Ignored row while STRASSE gets a new Inbox row, got: {:?}",
+            entries_after
+                .iter()
+                .map(|e| (&e.id, &e.relative_path, e.user_disposition))
+                .collect::<Vec<_>>()
+        );
+
+        let eszett_after = entries_after
+            .iter()
+            .find(|e| e.relative_path == eszett)
+            .expect("Straße row must survive intact");
+        let ss_after = entries_after
+            .iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE row must be created");
+        assert_eq!(eszett_after.id, before_eszett.id);
+        assert_eq!(eszett_after.first_seen_at, before_eszett.first_seen_at);
+        assert_eq!(eszett_after.user_disposition, UserDisposition::Ignored);
+        assert_ne!(ss_after.id, before_eszett.id);
+        assert_eq!(ss_after.user_disposition, UserDisposition::Inbox);
+    }
+
+    #[test]
+    fn signoff_removing_one_folded_deployment_sibling_keeps_survivor_ok_and_marks_removed_missing() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("signoff-folded-dep-remove.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let lib_skill = insert_managed_skill(&store, "strasse-dep-lib", "# shared dep content");
+        let root = scratch.path().join("hermes-folded-dep-remove");
+        write_skill(&root.join(eszett), "strasse-dep-lib", "# shared dep content");
+        write_skill(&root.join(ss_upper), "strasse-dep-lib", "# shared dep content");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:folded-dep-remove",
+            "Hermes (folded-dep-remove)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-surviving".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: eszett.to_string(),
+                target_path: root.join(eszett).to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-removed".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: ss_upper.to_string(),
+                target_path: root.join(ss_upper).to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let initial_deps = store.list_deployments_for_target(&target.id).unwrap();
+        assert_eq!(initial_deps.len(), 2);
+
+        // Remove only `STRASSE` from disk, leaving `Straße/SKILL.md` intact.
+        fs::remove_dir_all(root.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+
+        {
+            let fresh_store = SkillStore::new(&db_path).unwrap();
+            let deps_after_one = fresh_store.list_deployments_for_target(&target.id).unwrap();
+            assert_eq!(
+                deps_after_one.len(),
+                2,
+                "both deployment rows must survive when one folded sibling is removed: {:?}",
+                deps_after_one
+                    .iter()
+                    .map(|d| (&d.id, &d.relative_path, &d.status))
+                    .collect::<Vec<_>>()
+            );
+            let surviving = deps_after_one
+                .iter()
+                .find(|d| d.relative_path == eszett)
+                .expect("Straße deployment must remain");
+            let removed = deps_after_one
+                .iter()
+                .find(|d| d.relative_path == ss_upper)
+                .expect("STRASSE deployment must remain");
+            assert_eq!(surviving.id, "dep-surviving");
+            assert_eq!(surviving.status, "ok");
+            assert_eq!(removed.id, "dep-removed");
+            assert_eq!(removed.status, "missing");
+        }
+
+        // Remove the surviving `Straße` as well; both rows must stay intact and become `missing`.
+        fs::remove_dir_all(root.join(eszett)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+
+        let fresh_store_both = SkillStore::new(&db_path).unwrap();
+        let deps_after_both = fresh_store_both
+            .list_deployments_for_target(&target.id)
+            .unwrap();
+        assert_eq!(
+            deps_after_both.len(),
+            2,
+            "removing both folded deployment siblings must not delete either row"
+        );
+        let surviving_both = deps_after_both
+            .iter()
+            .find(|d| d.relative_path == eszett)
+            .expect("Straße deployment must remain when both are missing");
+        let removed_both = deps_after_both
+            .iter()
+            .find(|d| d.relative_path == ss_upper)
+            .expect("STRASSE deployment must remain when both are missing");
+        assert_eq!(surviving_both.id, "dep-surviving");
+        assert_eq!(surviving_both.status, "missing");
+        assert_eq!(removed_both.id, "dep-removed");
+        assert_eq!(removed_both.status, "missing");
+    }
+
+    #[test]
+    fn signoff_vanished_protected_folded_sibling_survives_and_does_not_block_live_link_or_adopt() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let db_path = scratch.path().join("signoff-vanished-protected-sibling.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let lib_skill = insert_managed_skill(&store, "strasse-vanished-lib", "# vanished test body");
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+
+        // 1. Unmanaged Inbox `Straße` links cleanly while vanished `ExternalOwned` `STRASSE` survives.
+        let root_inbox_link = scratch.path().join("hermes-vanished-inbox-link");
+        write_skill(
+            &root_inbox_link.join(eszett),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        write_skill(
+            &root_inbox_link.join(ss_upper),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        let target_inbox_link = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanished-inbox-link",
+            "Hermes (vanished-inbox-link)",
+            &root_inbox_link.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target_inbox_link.skills_dir
+        ));
+
+        assert!(scan_deployment_target_internal(&store, &target_inbox_link.id).unwrap().complete);
+        let ss_entry_1 = store
+            .list_target_entries(Some(&target_inbox_link.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE entry must exist");
+        set_inbox_entry_disposition_internal(
+            &store,
+            &ss_entry_1.id,
+            UserDisposition::ExternalOwned,
+        )
+        .unwrap();
+        fs::remove_dir_all(root_inbox_link.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_inbox_link.id).unwrap().complete);
+
+        let link_report_1 =
+            target_sync::link_identical_for_target(&store, Some(&target_inbox_link.id), false)
+                .unwrap();
+        assert!(link_report_1.ok, "link_identical failed: {:?}", link_report_1.failed);
+        assert_eq!(link_report_1.linked.len(), 1);
+        assert_eq!(link_report_1.linked[0].relative_path, eszett);
+        assert!(matches!(
+            sync_engine::entry_kind(&root_inbox_link.join(eszett)).unwrap(),
+            sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+        ));
+
+        // 2. Tracked copy deployment `Straße` converts cleanly while vanished `Ignored` `STRASSE` survives.
+        let root_copy_link = scratch.path().join("hermes-vanished-copy-link");
+        write_skill(
+            &root_copy_link.join(eszett),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        write_skill(
+            &root_copy_link.join(ss_upper),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        let target_copy_link = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanished-copy-link",
+            "Hermes (vanished-copy-link)",
+            &root_copy_link.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-live-eszett".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target_copy_link.id.clone(),
+                relative_path: eszett.to_string(),
+                target_path: root_copy_link.join(eszett).to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_copy_link.id).unwrap().complete);
+        let ss_entry_2 = store
+            .list_target_entries(Some(&target_copy_link.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE entry must exist");
+        set_inbox_entry_disposition_internal(&store, &ss_entry_2.id, UserDisposition::Ignored)
+            .unwrap();
+        fs::remove_dir_all(root_copy_link.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_copy_link.id).unwrap().complete);
+
+        let link_report_2 =
+            target_sync::link_identical_for_target(&store, Some(&target_copy_link.id), false)
+                .unwrap();
+        assert!(link_report_2.ok, "link_identical failed: {:?}", link_report_2.failed);
+        assert_eq!(link_report_2.linked.len(), 1);
+        assert_eq!(link_report_2.linked[0].relative_path, eszett);
+        assert!(link_report_2.skipped_diverged.is_empty());
+
+        // 3. Vanished `missing` deployment `STRASSE` does not suppress live unmanaged Inbox `Straße`.
+        let root_vanished_dep = scratch.path().join("hermes-vanished-dep-suppress");
+        write_skill(
+            &root_vanished_dep.join(eszett),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        write_skill(
+            &root_vanished_dep.join(ss_upper),
+            "strasse-vanished-lib",
+            "# vanished test body",
+        );
+        let target_vanished_dep = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanished-dep-suppress",
+            "Hermes (vanished-dep-suppress)",
+            &root_vanished_dep.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-vanished-ss".to_string(),
+                skill_id: lib_skill.id.clone(),
+                target_id: target_vanished_dep.id.clone(),
+                relative_path: ss_upper.to_string(),
+                target_path: root_vanished_dep
+                    .join(ss_upper)
+                    .to_string_lossy()
+                    .to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: lib_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_vanished_dep.id).unwrap().complete);
+        fs::remove_dir_all(root_vanished_dep.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_vanished_dep.id).unwrap().complete);
+
+        let link_report_3 =
+            target_sync::link_identical_for_target(&store, Some(&target_vanished_dep.id), false)
+                .unwrap();
+        assert!(link_report_3.ok, "link_identical failed: {:?}", link_report_3.failed);
+        assert_eq!(link_report_3.linked.len(), 1);
+        assert_eq!(link_report_3.linked[0].relative_path, eszett);
+
+        // 4. Adopting live `Straße` succeeds while vanished `Ignored` `STRASSE` survives intact.
+        let root_adopt = scratch.path().join("hermes-vanished-adopt");
+        write_skill(&root_adopt.join(eszett), "adopt-eszett", "# unique adopt body");
+        write_skill(&root_adopt.join(ss_upper), "adopt-upper", "# upper adopt body");
+        let target_adopt = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:vanished-adopt",
+            "Hermes (vanished-adopt)",
+            &root_adopt.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_adopt.id).unwrap().complete);
+        let adopt_entries = store.list_target_entries(Some(&target_adopt.id)).unwrap();
+        let ss_adopt_entry = adopt_entries
+            .iter()
+            .find(|e| e.relative_path == ss_upper)
+            .expect("STRASSE adopt entry must exist")
+            .clone();
+        set_inbox_entry_disposition_internal(&store, &ss_adopt_entry.id, UserDisposition::Ignored)
+            .unwrap();
+        fs::remove_dir_all(root_adopt.join(ss_upper)).unwrap();
+        assert!(scan_deployment_target_internal(&store, &target_adopt.id).unwrap().complete);
+
+        let eszett_adopt_entry = store
+            .list_target_entries(Some(&target_adopt.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == eszett)
+            .expect("live Straße Inbox entry must exist");
+        let adopted = adopt_target_entry_internal(
+            &store,
+            &eszett_adopt_entry.id,
+            Some("adopted-strasse-live".to_string()),
+            Some(false),
+            false,
+        )
+        .unwrap();
+        assert!(adopted.skill_id.is_some());
+        assert!(adopted.deployment_id.is_some());
+
+        // Reopen SQLite and verify every preserved vanished row & live deployment survived intact.
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+
+        let entries_1 = fresh_store
+            .list_target_entries(Some(&target_inbox_link.id))
+            .unwrap();
+        assert_eq!(entries_1.len(), 1);
+        assert_eq!(entries_1[0].id, ss_entry_1.id);
+        assert_eq!(entries_1[0].relative_path, ss_upper);
+        assert_eq!(entries_1[0].user_disposition, UserDisposition::ExternalOwned);
+
+        let entries_2 = fresh_store
+            .list_target_entries(Some(&target_copy_link.id))
+            .unwrap();
+        assert_eq!(entries_2.len(), 1);
+        assert_eq!(entries_2[0].id, ss_entry_2.id);
+        assert_eq!(entries_2[0].relative_path, ss_upper);
+        assert_eq!(entries_2[0].user_disposition, UserDisposition::Ignored);
+        let deps_2 = fresh_store
+            .list_deployments_for_target(&target_copy_link.id)
+            .unwrap();
+        assert_eq!(deps_2.len(), 1);
+        assert_eq!(deps_2[0].id, "dep-live-eszett");
+        assert_eq!(deps_2[0].mode, "symlink");
+
+        let deps_3 = fresh_store
+            .list_deployments_for_target(&target_vanished_dep.id)
+            .unwrap();
+        assert_eq!(deps_3.len(), 2);
+        assert!(deps_3
+            .iter()
+            .any(|d| d.id == "dep-vanished-ss" && d.status == "missing"));
+        assert!(deps_3
+            .iter()
+            .any(|d| d.relative_path == eszett && d.mode == "symlink" && d.status == "ok"));
+
+        let entries_4 = fresh_store
+            .list_target_entries(Some(&target_adopt.id))
+            .unwrap();
+        assert_eq!(entries_4.len(), 1);
+        assert_eq!(entries_4[0].id, ss_adopt_entry.id);
+        assert_eq!(entries_4[0].relative_path, ss_upper);
+        assert_eq!(entries_4[0].user_disposition, UserDisposition::Ignored);
+        let deps_4 = fresh_store
+            .list_deployments_for_target(&target_adopt.id)
+            .unwrap();
+        assert_eq!(deps_4.len(), 1);
+        assert_eq!(deps_4[0].relative_path, eszett);
+        assert_eq!(deps_4[0].status, "ok");
+    }
+}

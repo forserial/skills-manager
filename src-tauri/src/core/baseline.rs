@@ -33,10 +33,10 @@
 //! possibly changed locally.
 
 use anyhow::{bail, Context, Result};
-use git2::{Oid, Repository, Sort};
+use git2::{ObjectType, Oid, Repository, Sort, TreeWalkMode, TreeWalkResult};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::fork_files::{self, ForkConcern};
@@ -357,7 +357,7 @@ pub(crate) fn is_git_source(source_type: &str) -> bool {
     matches!(source_type, "git" | "skillssh")
 }
 
-pub(crate) fn is_checkpoint_source(source_type: &str) -> bool {
+pub fn is_checkpoint_source(source_type: &str) -> bool {
     matches!(source_type, "local" | "import")
 }
 
@@ -889,6 +889,43 @@ fn base_ref(skill_id: &str) -> String {
     format!("refs/baselines/{skill_id}")
 }
 
+fn validate_deployment_id(deployment_id: &str) -> Result<()> {
+    let valid_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if deployment_id.is_empty()
+        || !deployment_id.chars().all(valid_char)
+        || deployment_id.starts_with('.')
+        || deployment_id.ends_with('.')
+        || deployment_id.contains("..")
+        || deployment_id.ends_with(".lock")
+    {
+        bail!("invalid deployment id for base store ref: {deployment_id:?}");
+    }
+    Ok(())
+}
+
+fn deployment_ref(deployment_id: &str) -> Result<String> {
+    validate_deployment_id(deployment_id)?;
+    Ok(format!("refs/deployments/{deployment_id}"))
+}
+
+/// One file stored in a per-deployment base tree snapshot (`refs/deployments/<id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentTreeBlob {
+    pub bytes: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Manifests and raw blobs reconstructed from a `deployed_tree_oid` in `baselines.git`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentTreeData {
+    /// Content files (excluding `.gitignore`), sorted by POSIX relative path.
+    pub content_manifest: Vec<BaselineFile>,
+    /// `.gitignore` files, sorted by POSIX relative path.
+    pub ignore_manifest: Vec<BaselineFile>,
+    /// All blobs in the snapshot (content files and `.gitignore` files), keyed by POSIX relative path.
+    pub blobs: BTreeMap<String, DeploymentTreeBlob>,
+}
+
 struct BaseStore {
     repo: Repository,
 }
@@ -949,6 +986,234 @@ impl BaseStore {
         Ok(())
     }
 
+    /// Write every content file and `.gitignore` file under `dir` into `baselines.git`
+    /// (preserving Unix executable bits `100755`/`100644`) and return the resulting tree OID.
+    fn write_dir_tree(&self, dir: &Path) -> Result<Oid> {
+        let content_entries = content_hash::list_content_files_strict(dir)?;
+        let ignore_paths = ignore_file_paths(dir)?;
+        if content_entries.is_empty() && ignore_paths.is_empty() {
+            bail!("no content files under {}", dir.display());
+        }
+
+        let mut tree = TreeNode::default();
+        for entry in &content_entries {
+            validate_manifest_rel_path(&entry.relative_path)?;
+            let bytes = std::fs::read(&entry.path)
+                .with_context(|| format!("failed to read {}", entry.path.display()))?;
+            let oid = self
+                .repo
+                .blob(&bytes)
+                .with_context(|| format!("failed to store blob for {}", entry.relative_path))?;
+            tree.insert(&entry.relative_path, oid, entry.is_executable());
+        }
+        for rel in &ignore_paths {
+            validate_ignore_rel_path(rel)?;
+            let full = dir.join(rel);
+            let bytes = std::fs::read(&full)
+                .with_context(|| format!("failed to read {}", full.display()))?;
+            let oid = self
+                .repo
+                .blob(&bytes)
+                .with_context(|| format!("failed to store blob for {rel}"))?;
+            tree.insert(rel, oid, false);
+        }
+
+        tree.write(&self.repo)
+    }
+
+    /// Write an explicit set of managed files (regular content + `.gitignore`)
+    /// directly into `baselines.git` without reading mutable disk paths.
+    fn write_entries_tree(&self, entries: &[ManagedTreeEntry]) -> Result<Oid> {
+        if entries.is_empty() {
+            bail!("cannot write empty deployment tree");
+        }
+        let mut tree = TreeNode::default();
+        for entry in entries {
+            if entry.path == GITIGNORE || entry.path.ends_with(&format!("/{GITIGNORE}")) {
+                validate_ignore_rel_path(&entry.path)?;
+            } else {
+                validate_manifest_rel_path(&entry.path)?;
+            }
+            let oid = self
+                .repo
+                .blob(&entry.bytes)
+                .with_context(|| format!("failed to store blob for {}", entry.path))?;
+            tree.insert(&entry.path, oid, entry.executable);
+        }
+        tree.write(&self.repo)
+    }
+
+    fn read_deployment_ref_commit(&self, deployment_id: &str) -> Result<Option<Oid>> {
+        let ref_name = deployment_ref(deployment_id)?;
+        match self.repo.find_reference(&ref_name) {
+            Ok(reference) => {
+                let target = reference.target().with_context(|| {
+                    format!("deployment ref {ref_name} has no direct OID target")
+                })?;
+                Ok(Some(target))
+            }
+            Err(err) if err.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("failed to read deployment ref {ref_name}")),
+        }
+    }
+
+    fn pinned_deployment_tree_oid(&self, deployment_id: &str) -> Result<Option<Oid>> {
+        let ref_name = deployment_ref(deployment_id)?;
+        let Ok(reference) = self.repo.find_reference(&ref_name) else {
+            return Ok(None);
+        };
+        let Ok(commit) = reference.peel_to_commit() else {
+            return Ok(None);
+        };
+        Ok(Some(commit.tree_id()))
+    }
+
+    fn restore_deployment_ref_commit(&self, deployment_id: &str, previous: Option<Oid>) -> Result<()> {
+        let ref_name = deployment_ref(deployment_id)?;
+        match previous {
+            Some(oid) => {
+                self.repo
+                    .reference(&ref_name, oid, true, "restore previous deployment ref")
+                    .with_context(|| {
+                        format!("failed to restore deployment ref {ref_name} to {oid}")
+                    })?;
+                let verified = self
+                    .repo
+                    .find_reference(&ref_name)
+                    .with_context(|| format!("deployment ref {ref_name} missing after restore"))?
+                    .target();
+                if verified != Some(oid) {
+                    bail!(
+                        "deployment ref {ref_name} resolved to {:?} after restore, expected {oid}",
+                        verified
+                    );
+                }
+            }
+            None => match self.repo.find_reference(&ref_name) {
+                Ok(mut reference) => {
+                    reference.delete().with_context(|| {
+                        format!("failed to delete deployment ref {ref_name} during rollback")
+                    })?;
+                    match self.repo.find_reference(&ref_name) {
+                        Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                        Ok(_) => bail!("deployment ref {ref_name} still exists after delete"),
+                        Err(err) => {
+                            return Err(err).with_context(|| {
+                                format!("failed to verify deletion of deployment ref {ref_name}")
+                            });
+                        }
+                    }
+                }
+                Err(err) if err.code() == git2::ErrorCode::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to inspect deployment ref {ref_name} during rollback")
+                    });
+                }
+            },
+        }
+        Ok(())
+    }
+
+    /// Pin an existing tree OID under `refs/deployments/<deployment_id>` and verify
+    /// that the ref resolves back to `tree_oid`.
+    fn pin_deployment_tree(&self, deployment_id: &str, tree_oid: Oid) -> Result<()> {
+        let ref_name = deployment_ref(deployment_id)?;
+        let tree = self
+            .repo
+            .find_tree(tree_oid)
+            .with_context(|| format!("deployment tree {tree_oid} not found in local base store"))?;
+        let sig = git2::Signature::new(
+            "skills-manager",
+            "skills-manager@local",
+            &git2::Time::new(0, 0),
+        )?;
+        let commit = self.repo.commit(
+            None,
+            &sig,
+            &sig,
+            &format!("deployment {deployment_id}\n"),
+            &tree,
+            &[],
+        )?;
+        self.repo
+            .reference(&ref_name, commit, true, "record deployment snapshot")?;
+        let verified_commit = self
+            .repo
+            .find_reference(&ref_name)
+            .with_context(|| format!("deployment ref {ref_name} missing after write"))?
+            .peel_to_commit()
+            .with_context(|| format!("deployment ref {ref_name} did not resolve to a commit"))?;
+        if verified_commit.tree_id() != tree_oid {
+            bail!(
+                "deployment ref {ref_name} points to tree {}, expected {tree_oid}",
+                verified_commit.tree_id()
+            );
+        }
+        Ok(())
+    }
+
+    /// Load manifests, blobs, and executable modes from a deployment tree OID.
+    fn read_deployment_tree(&self, tree_id: &str) -> Result<Option<DeploymentTreeData>> {
+        let Ok(oid) = Oid::from_str(tree_id) else {
+            return Ok(None);
+        };
+        let Ok(tree) = self.repo.find_tree(oid) else {
+            return Ok(None);
+        };
+
+        let mut content_manifest = Vec::new();
+        let mut ignore_manifest = Vec::new();
+        let mut blobs = BTreeMap::new();
+        let mut walk_err: Option<anyhow::Error> = None;
+
+        tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
+            if entry.kind() != Some(ObjectType::Blob) {
+                return TreeWalkResult::Ok;
+            }
+            let Some(name) = entry.name() else {
+                return TreeWalkResult::Ok;
+            };
+            let rel = format!("{dir}{name}");
+            if let Err(err) = validate_manifest_rel_path(&rel) {
+                walk_err = Some(err);
+                return TreeWalkResult::Abort;
+            }
+            match self.repo.find_blob(entry.id()) {
+                Ok(blob) => {
+                    let bytes = blob.content().to_vec();
+                    let executable = entry.filemode() == 0o100755;
+                    let file = BaselineFile {
+                        path: rel.clone(),
+                        sha256: folded_sha256(&bytes),
+                    };
+                    if rel == GITIGNORE || rel.ends_with(&format!("/{GITIGNORE}")) {
+                        ignore_manifest.push(file);
+                    } else {
+                        content_manifest.push(file);
+                    }
+                    blobs.insert(rel, DeploymentTreeBlob { bytes, executable });
+                    TreeWalkResult::Ok
+                }
+                Err(err) => {
+                    walk_err = Some(err.into());
+                    TreeWalkResult::Abort
+                }
+            }
+        })?;
+        if let Some(err) = walk_err {
+            return Err(err);
+        }
+
+        content_manifest.sort_by(|a, b| a.path.cmp(&b.path));
+        ignore_manifest.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(Some(DeploymentTreeData {
+            content_manifest,
+            ignore_manifest,
+            blobs,
+        }))
+    }
+
     fn read_ref_target(&self, skill_id: &str) -> Option<Oid> {
         self.repo
             .find_reference(&base_ref(skill_id))
@@ -993,34 +1258,424 @@ impl BaseStore {
     }
 }
 
-/// Drop base-store refs whose skill is gone. Best-effort.
+/// One managed file (tracked content or `.gitignore`) written directly into a
+/// deployment tree in `baselines.git`.
+#[derive(Debug, Clone)]
+pub(crate) struct ManagedTreeEntry {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Write an explicit list of managed entries into `baselines.git` without
+/// touching live disk or pinning a ref yet.
+pub(crate) fn write_deployment_tree_from_entries(entries: &[ManagedTreeEntry]) -> Result<String> {
+    let store = BaseStore::open().context("failed to open local baseline object store")?;
+    let oid = store.write_entries_tree(entries)?;
+    Ok(oid.to_string())
+}
+
+/// Write a directory's managed tree (excluding local-only ignored files while
+/// keeping `.gitignore` rules and Unix executable bits) into `baselines.git`.
+pub(crate) fn write_managed_deployment_tree(dir: &Path) -> Result<String> {
+    let local_only: HashSet<String> =
+        crate::core::skill_update_merge::exposure::local_only_files(dir, None)?
+            .into_iter()
+            .collect();
+    let content_entries = content_hash::list_content_files_strict(dir)?;
+    let ignore_paths = ignore_file_paths(dir)?;
+    let mut entries = Vec::with_capacity(content_entries.len() + ignore_paths.len());
+    for entry in content_entries {
+        if local_only.contains(&entry.relative_path) {
+            continue;
+        }
+        let executable = entry.is_executable();
+        let bytes = std::fs::read(&entry.path)
+            .with_context(|| format!("failed to read {}", entry.path.display()))?;
+        entries.push(ManagedTreeEntry {
+            path: entry.relative_path,
+            bytes,
+            executable,
+        });
+    }
+    for rel in ignore_paths {
+        let full = dir.join(&rel);
+        let bytes = std::fs::read(&full)
+            .with_context(|| format!("failed to read {}", full.display()))?;
+        entries.push(ManagedTreeEntry {
+            path: rel,
+            bytes,
+            executable: false,
+        });
+    }
+    write_deployment_tree_from_entries(&entries)
+}
+
+/// Write a directory snapshot (content files, Unix executable bits, and `.gitignore`
+/// files) into `baselines.git` without pinning a ref yet. Call [`pin_deployment_tree`]
+/// once the deployment id is known.
+pub fn write_deployment_tree(dir: &Path) -> Result<String> {
+    let store = BaseStore::open().context("failed to open local baseline object store")?;
+    let oid = store.write_dir_tree(dir)?;
+    Ok(oid.to_string())
+}
+
+/// Read the current commit target OID of `refs/deployments/<deployment_id>`, if any.
+/// Distinguishes an absent ref (`Ok(None)`) from a repo/ref read failure (`Err`, `R2-05`).
+pub(crate) fn read_deployment_ref_commit(deployment_id: &str) -> Result<Option<String>> {
+    validate_deployment_id(deployment_id)?;
+    let path = base_store_path();
+    if !path.join("HEAD").exists() {
+        return Ok(None);
+    }
+    let repo = Repository::open_bare(&path)
+        .context("failed to open local baseline object store")?;
+    Ok(BaseStore { repo }
+        .read_deployment_ref_commit(deployment_id)?
+        .map(|oid| oid.to_string()))
+}
+
+/// Restore `refs/deployments/<deployment_id>` to `previous_commit` (or delete it
+/// when `None`) and verify the resulting ref state (`R2-05`).
+pub(crate) fn restore_deployment_ref_commit(
+    deployment_id: &str,
+    previous_commit: Option<&str>,
+) -> Result<()> {
+    validate_deployment_id(deployment_id)?;
+    let path = base_store_path();
+    if !path.join("HEAD").exists() {
+        if let Some(prev) = previous_commit {
+            bail!(
+                "cannot restore deployment ref for {deployment_id} to {prev}: local baseline store is absent"
+            );
+        }
+        return Ok(());
+    }
+    let repo = Repository::open_bare(&path)
+        .context("failed to open local baseline object store")?;
+    let parsed = match previous_commit {
+        Some(raw) => Some(
+            Oid::from_str(raw)
+                .with_context(|| format!("invalid previous deployment commit OID {raw:?}"))?,
+        ),
+        None => None,
+    };
+    BaseStore { repo }.restore_deployment_ref_commit(deployment_id, parsed)
+}
+
+/// RAII guard covering a `refs/deployments/<id>` advance through SQLite commit (`R2-05`).
+///
+/// Captures the prior ref target BEFORE pinning and rolls the ref back with
+/// verified restoration if dropped unfinalized or explicitly rolled back.
+pub(crate) struct CommittedRefPin {
+    deployment_id: String,
+    previous_commit: Option<String>,
+    finalized: bool,
+}
+
+impl CommittedRefPin {
+    pub(crate) fn pin(deployment_id: &str, tree_oid: &str) -> Result<Self> {
+        let previous_commit = read_deployment_ref_commit(deployment_id)?;
+        if let Err(err) = pin_deployment_tree(deployment_id, tree_oid) {
+            return match restore_deployment_ref_commit(deployment_id, previous_commit.as_deref()) {
+                Ok(()) => Err(err),
+                Err(rb_err) => Err(err.context(format!(
+                    "deployment ref rollback failed for {deployment_id}: {rb_err:#}"
+                ))),
+            };
+        }
+        Ok(Self {
+            deployment_id: deployment_id.to_string(),
+            previous_commit,
+            finalized: false,
+        })
+    }
+
+    pub(crate) fn finalize(mut self) {
+        self.finalized = true;
+    }
+
+    pub(crate) fn rollback(mut self) -> Result<()> {
+        self.finalized = true;
+        restore_deployment_ref_commit(&self.deployment_id, self.previous_commit.as_deref())
+    }
+}
+
+impl Drop for CommittedRefPin {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            if let Err(err) =
+                restore_deployment_ref_commit(&self.deployment_id, self.previous_commit.as_deref())
+            {
+                log::error!(
+                    "CommittedRefPin auto-rollback failed for {}: {err:#}",
+                    self.deployment_id
+                );
+            }
+        }
+    }
+}
+
+/// Return the tree OID pinned by `refs/deployments/<deployment_id>`, if present.
+#[allow(dead_code)]
+pub(crate) fn pinned_deployment_tree_oid(deployment_id: &str) -> Result<Option<String>> {
+    let path = base_store_path();
+    if !path.join("HEAD").exists() {
+        return Ok(None);
+    }
+    let repo = Repository::open_bare(&path)
+        .context("failed to open local baseline object store")?;
+    Ok(BaseStore { repo }
+        .pinned_deployment_tree_oid(deployment_id)?
+        .map(|oid| oid.to_string()))
+}
+
+/// Pin an existing tree OID in `baselines.git` under `refs/deployments/<deployment_id>`.
+pub fn pin_deployment_tree(deployment_id: &str, tree_id: &str) -> Result<()> {
+    let oid = Oid::from_str(tree_id)
+        .with_context(|| format!("invalid deployment tree id {tree_id:?}"))?;
+    let store = BaseStore::open().context("failed to open local baseline object store")?;
+    store.pin_deployment_tree(deployment_id, oid)
+}
+
+/// Snapshot `dir` (content files, executable bits, and `.gitignore` files) into
+/// `baselines.git` and pin it under `refs/deployments/<deployment_id>`.
+pub fn snapshot_deployment_tree(deployment_id: &str, dir: &Path) -> Result<String> {
+    validate_deployment_id(deployment_id)?;
+    let store = BaseStore::open().context("failed to open local baseline object store")?;
+    let oid = store.write_dir_tree(dir)?;
+    store.pin_deployment_tree(deployment_id, oid)?;
+    Ok(oid.to_string())
+}
+
+/// Read manifests, blobs, and Unix executable modes for a `deployed_tree_oid`
+/// ONLY when `refs/deployments/<deployment_id>` is pinned to `expected_tree_oid`.
+/// Returns `Ok(None)` when the ref is missing, points to a different tree, or
+/// the base store is absent (`CODEX-W2-20`).
+pub fn read_verified_deployment_tree(
+    deployment_id: &str,
+    expected_tree_oid: &str,
+) -> Result<Option<DeploymentTreeData>> {
+    let path = base_store_path();
+    if !path.join("HEAD").exists() {
+        return Ok(None);
+    }
+    let Ok(expected) = Oid::from_str(expected_tree_oid) else {
+        return Ok(None);
+    };
+    let repo = Repository::open_bare(&path)
+        .context("failed to open local baseline object store")?;
+    let store = BaseStore { repo };
+    let Some(pinned) = store.pinned_deployment_tree_oid(deployment_id)? else {
+        return Ok(None);
+    };
+    if pinned != expected {
+        return Ok(None);
+    }
+    store.read_deployment_tree(expected_tree_oid)
+}
+
+/// Read manifests, blobs, and Unix executable modes for a `deployed_tree_oid`.
+/// Returns `Ok(None)` when the base store or tree object is absent.
+pub fn read_deployment_tree(tree_id: &str) -> Result<Option<DeploymentTreeData>> {
+    let path = base_store_path();
+    if !path.join("HEAD").exists() {
+        return Ok(None);
+    }
+    let repo = Repository::open_bare(&path)
+        .context("failed to open local baseline object store")?;
+    BaseStore { repo }.read_deployment_tree(tree_id)
+}
+
+/// Remove the `refs/deployments/<deployment_id>` ref from `baselines.git`. Best-effort.
+pub fn forget_deployment_tree(deployment_id: &str) {
+    let Ok(ref_name) = deployment_ref(deployment_id) else {
+        return;
+    };
+    let path = base_store_path();
+    if !path.join("HEAD").exists() {
+        return;
+    }
+    if let Ok(repo) = Repository::open_bare(&path) {
+        if let Ok(mut reference) = repo.find_reference(&ref_name) {
+            let _ = reference.delete();
+        }
+    }
+}
+
+/// Outcome of reconciling `refs/deployments/*` against SQLite `deployments` (`R2-04`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeploymentRefSweepReport {
+    /// Orphan or irrecoverable refs removed from `baselines.git`.
+    pub pruned: usize,
+    /// Missing or drifted refs recreated/re-pinned from verified recorded trees.
+    pub repaired: usize,
+    /// Deployment IDs whose recorded `deployed_tree_oid` was missing or unreadable
+    /// in `baselines.git` and had to be cleared.
+    pub irrecoverable: Vec<String>,
+}
+
+/// Reconcile `refs/deployments/*` against SQLite `deployments` while the caller
+/// ALREADY holds `RepoLock` (iterating `DB deployments ∪ Git refs`, `R2-04`).
+pub(crate) fn sweep_deployment_refs_unlocked(
+    store: &SkillStore,
+) -> Result<DeploymentRefSweepReport> {
+    let path = base_store_path();
+    if !path.join("HEAD").exists() {
+        return Ok(DeploymentRefSweepReport::default());
+    }
+    let live = store.list_all_deployment_tree_oids()?;
+    let repo = Repository::open_bare(&path)
+        .context("failed to open local baseline object store")?;
+    let refs = repo
+        .references_glob("refs/deployments/*")
+        .context("failed to enumerate refs/deployments/*")?;
+    let git_dep_ids: Vec<String> = refs
+        .flatten()
+        .filter_map(|r| {
+            r.name()
+                .and_then(|n| n.strip_prefix("refs/deployments/"))
+                .map(str::to_string)
+        })
+        .collect();
+
+    let mut all_dep_ids: BTreeSet<String> = live.keys().cloned().collect();
+    all_dep_ids.extend(git_dep_ids);
+
+    let base_store = BaseStore { repo };
+    let mut report = DeploymentRefSweepReport::default();
+    let mut repair_errors: Vec<String> = Vec::new();
+
+    for dep_id in all_dep_ids {
+        // Re-read the live row under RepoLock before mutating/deleting its ref (`R2-04`).
+        let expected_oid = store
+            .get_deployment(&dep_id)?
+            .and_then(|dep| dep.deployed_tree_oid);
+        let Ok(ref_name) = deployment_ref(&dep_id) else {
+            continue;
+        };
+
+        match expected_oid {
+            None => {
+                if let Ok(mut reference) = base_store.repo.find_reference(&ref_name) {
+                    if reference.delete().is_ok() {
+                        report.pruned += 1;
+                    }
+                }
+            }
+            Some(expected_oid) => {
+                let pinned = base_store
+                    .pinned_deployment_tree_oid(&dep_id)
+                    .ok()
+                    .flatten()
+                    .map(|oid| oid.to_string());
+                if pinned.as_deref() == Some(expected_oid.as_str()) {
+                    continue;
+                }
+
+                let valid_tree_oid = Oid::from_str(&expected_oid).ok().filter(|_| {
+                    base_store
+                        .read_deployment_tree(&expected_oid)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                });
+
+                if let Some(oid) = valid_tree_oid {
+                    match base_store.pin_deployment_tree(&dep_id, oid) {
+                        Ok(()) => {
+                            report.repaired += 1;
+                        }
+                        Err(err) => {
+                            // Valid readable tree object in `baselines.git`, but writing
+                            // the ref failed (e.g. transient ref-lock contention): keep
+                            // the valid recorded OID in SQLite and report the failure so
+                            // a subsequent sweep can retry pin repair cleanly (`R2-04`).
+                            repair_errors.push(format!(
+                                "deployment {dep_id} (tree {expected_oid}): {err:#}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                // Recorded tree OID is missing or corrupt in `baselines.git`:
+                // remove any bad ref, clear SQLite's unbacked OID, and report it.
+                if let Ok(mut reference) = base_store.repo.find_reference(&ref_name) {
+                    if reference.delete().is_ok() {
+                        report.pruned += 1;
+                    }
+                }
+                let _ = store.clear_deployment_tree_oid(&dep_id);
+                report.irrecoverable.push(dep_id);
+            }
+        }
+    }
+
+    if !repair_errors.is_empty() {
+        bail!(
+            "failed to repair {} deployment ref pin(s) while retaining valid recorded OIDs: {}",
+            repair_errors.len(),
+            repair_errors.join("; ")
+        );
+    }
+
+    Ok(report)
+}
+
+/// Lock-serialized reconciliation of `refs/deployments/*` against SQLite
+/// `deployments` over the full union `(DB deployments ∪ Git refs)` (`R2-04`).
+pub fn sweep_deployment_refs_detailed(store: &SkillStore) -> Result<DeploymentRefSweepReport> {
+    let _repo_lock = super::repo_lock::RepoLock::acquire_foreground("sweep deployment refs")?;
+    sweep_deployment_refs_unlocked(store)
+}
+
+/// Prune orphan/irrecoverable `refs/deployments/<id>` refs and recreate any
+/// missing or drifted pins whose recorded `deployed_tree_oid` is still readable
+/// in `baselines.git`, serialized under `RepoLock` (`R2-04`).
+/// Returns the number of pruned refs.
+pub fn sweep_deployment_refs(store: &SkillStore) -> usize {
+    match sweep_deployment_refs_detailed(store) {
+        Ok(report) => report.pruned,
+        Err(err) => {
+            log::warn!("deployment ref sweep skipped: {err:#}");
+            0
+        }
+    }
+}
+
+/// Drop base-store refs whose skill or deployment is gone and repair missing
+/// deployment pins under `RepoLock` (`R2-04`). Best-effort.
 pub fn sweep_base_store(store: &SkillStore) {
     let path = base_store_path();
     if !path.join("HEAD").exists() {
         return;
     }
-    let Ok(live) = store.get_all_skills() else {
+    let Ok(_repo_lock) = super::repo_lock::RepoLock::acquire_foreground("sweep base store") else {
+        log::warn!("base store sweep skipped: could not acquire repo lock");
         return;
     };
-    let live: HashSet<String> = live.into_iter().map(|s| s.id).collect();
-    let Ok(repo) = Repository::open_bare(&path) else {
-        return;
-    };
-    let Ok(refs) = repo.references_glob("refs/baselines/*") else {
-        return;
-    };
-    let gone: Vec<String> = refs
-        .flatten()
-        .filter_map(|r| r.name().map(str::to_string))
-        .filter(|name| {
-            name.strip_prefix("refs/baselines/")
-                .is_some_and(|id| !live.contains(id))
-        })
-        .collect();
-    for name in gone {
-        if let Ok(mut reference) = repo.find_reference(&name) {
-            let _ = reference.delete();
+    if let (Ok(live), Ok(repo)) = (store.get_all_skills(), Repository::open_bare(&path)) {
+        let live: HashSet<String> = live.into_iter().map(|s| s.id).collect();
+        if let Ok(refs) = repo.references_glob("refs/baselines/*") {
+            let gone: Vec<String> = refs
+                .flatten()
+                .filter_map(|r| r.name().map(str::to_string))
+                .filter(|name| {
+                    name.strip_prefix("refs/baselines/")
+                        .is_some_and(|id| !live.contains(id))
+                })
+                .collect();
+            for name in gone {
+                if let Ok(mut reference) = repo.find_reference(&name) {
+                    let _ = reference.delete();
+                }
+            }
         }
+    }
+    if let Err(err) = sweep_deployment_refs_unlocked(store) {
+        log::warn!("deployment ref sweep failed inside sweep_base_store: {err:#}");
     }
 }
 

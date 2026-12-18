@@ -379,6 +379,7 @@ fn render_local_edits(out: &mut String, report: &HealthReport) {
     if edits.uncheckpointed_local_skills.is_empty()
         && edits.unannotated_git_skills.is_empty()
         && edits.unseeded_local_count == 0
+        && edits.inbox_pending_count == 0
     {
         return;
     }
@@ -418,6 +419,13 @@ fn render_local_edits(out: &mut String, report: &HealthReport) {
             out,
             "  Unseeded local/import skills: {} (run `skills checkpoint --seed-missing` to track edits)",
             edits.unseeded_local_count
+        );
+    }
+    if edits.inbox_pending_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Pending inbox items: {} (run `inbox list` to review)",
+            edits.inbox_pending_count
         );
     }
 }
@@ -514,6 +522,7 @@ mod local_edits_render_tests {
                 checkpoint_note: None,
             }],
             unseeded_local_count: 3,
+            inbox_pending_count: 2,
         };
 
         let rendered = Rendered {
@@ -537,5 +546,8 @@ mod local_edits_render_tests {
         assert!(rendered
             .output
             .contains("Unseeded local/import skills: 3 (run `skills checkpoint --seed-missing` to track edits)"));
+        assert!(rendered
+            .output
+            .contains("Pending inbox items: 2 (run `inbox list` to review)"));
     }
 }

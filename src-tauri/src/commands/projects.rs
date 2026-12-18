@@ -22,7 +22,7 @@ use crate::core::target_registry::{
 };
 use crate::core::timing::should_log_first_or_slow;
 use crate::core::{
-    error::AppError, file_manager, installer, project_scanner, sync_engine,
+    baseline, error::AppError, file_manager, installer, project_scanner, sync_engine, target_sync,
     tool_adapters, tool_service,
 };
 
@@ -2015,6 +2015,69 @@ pub async fn get_project_skills(
     .await?
 }
 
+/// Populate `tags`, legacy `sync_status`, and additive unified `deployment_id` +
+/// `exact_sync_state` (`sm-w5y.6`) on scanned project skills.
+fn enrich_project_skills_with_sync_state(
+    store: &SkillStore,
+    record: &ProjectRecord,
+    skills: &mut [project_scanner::ProjectSkillInfo],
+    index: &CenterSkillIndex<'_>,
+    tags_map: &HashMap<String, Vec<String>>,
+) {
+    let project_targets = store
+        .list_deployment_targets_for_project(&record.id)
+        .unwrap_or_default();
+    let deployments_by_target: Vec<(DeploymentTargetRecord, Vec<DeploymentRecord>)> =
+        project_targets
+            .into_iter()
+            .map(|target| {
+                let deps = store
+                    .list_deployments_for_target(&target.id)
+                    .unwrap_or_default();
+                (target, deps)
+            })
+            .collect();
+
+    for skill in skills {
+        let matched = skill
+            .center_skill_id
+            .as_deref()
+            .and_then(|id| index.by_id(id));
+        skill.tags = skill
+            .center_skill_id
+            .as_ref()
+            .and_then(|skill_id| tags_map.get(skill_id).cloned())
+            .unwrap_or_default();
+        skill.sync_status = classify_sync_status(skill, matched);
+
+        let matched_deployment = deployments_by_target.iter().find_map(|(target, deps)| {
+            deps.iter()
+                .find(|dep| target_registry::same_platform_path(&dep.target_path, &skill.path))
+                .map(|dep| (target, dep))
+        });
+        if let Some((target, dep)) = matched_deployment {
+            skill.deployment_id = Some(dep.id.clone());
+            // Derive exact sync state against the deployment's bound `dep.skill_id`
+            // (falling back to `matched` only if needed) so redirected tracked
+            // symlinks — whose `center_skill_id` was intentionally cleared during
+            // reconciliation — still report `foreign_replaced` (`CODEX-W2-22`).
+            let dep_managed = index.by_id(&dep.skill_id).or(matched);
+            skill.exact_sync_state = if dep.enabled {
+                dep_managed
+                    .and_then(|managed| {
+                        target_sync::classify_deployment_sync_records(dep, target, managed).ok()
+                    })
+                    .map(|status| status.state.as_str().to_string())
+            } else {
+                None
+            };
+        } else {
+            skill.deployment_id = None;
+            skill.exact_sync_state = None;
+        }
+    }
+}
+
 pub fn get_project_skills_internal(
     store: &SkillStore,
     project_id: String,
@@ -2030,18 +2093,7 @@ pub fn get_project_skills_internal(
     let tags_map = store.get_tags_map().unwrap_or_default();
 
     let mut scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
-    for skill in &mut scan.skills {
-        let matched = skill
-            .center_skill_id
-            .as_deref()
-            .and_then(|id| index.by_id(id));
-        skill.tags = skill
-            .center_skill_id
-            .as_ref()
-            .and_then(|skill_id| tags_map.get(skill_id).cloned())
-            .unwrap_or_default();
-        skill.sync_status = classify_sync_status(skill, matched);
-    }
+    enrich_project_skills_with_sync_state(store, &record, &mut scan.skills, &index, &tags_map);
 
     Ok(scan.skills)
 }
@@ -2076,18 +2128,7 @@ pub fn get_project_detail_internal(
     let tags_map = store.get_tags_map().unwrap_or_default();
 
     let mut scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
-    for skill in &mut scan.skills {
-        let matched = skill
-            .center_skill_id
-            .as_deref()
-            .and_then(|id| index.by_id(id));
-        skill.tags = skill
-            .center_skill_id
-            .as_ref()
-            .and_then(|skill_id| tags_map.get(skill_id).cloned())
-            .unwrap_or_default();
-        skill.sync_status = classify_sync_status(skill, matched);
-    }
+    enrich_project_skills_with_sync_state(store, &record, &mut scan.skills, &index, &tags_map);
 
     let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
         .map_err(AppError::db)?;
@@ -3025,10 +3066,16 @@ pub fn apply_project_deploy(
     store: &SkillStore,
     plan: &[ProjectDeployTarget],
 ) -> Result<(), AppError> {
+    // Serialize project deployment, reconciliation, ref pinning, and SQLite
+    // persistence under `RepoLock` so a concurrent `sweep_deployment_refs`
+    // cannot observe a freshly pinned ref before `deployed_tree_oid` is
+    // committed (`R2-04`).
+    let _repo_lock = RepoLock::acquire_foreground("apply project deploy").map_err(AppError::io)?;
     let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
     // Two agents can resolve to the same project skills root; write it once.
     let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut touched_projects: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pending_copy_trees: Vec<(String, PathBuf, String)> = Vec::new();
     for target in plan
         .iter()
         .filter(|target| target.state == ProjectDeployState::Create)
@@ -3041,19 +3088,119 @@ pub fn apply_project_deploy(
             std::fs::create_dir_all(parent)?;
         }
         let mode = project_sync_mode(store, &target.agent, configured_mode.as_deref());
-        sync_engine::sync_skill(
+        let deployed = sync_engine::deploy_skill_with_fallback(
             &target.source,
             &target_dir,
             mode,
             sync_engine::ReplacePolicy::NoClobber,
+            sync_engine::link_fallback_for_tool(&target.agent),
         )
         .map_err(AppError::io)?;
         if !target.project_id.is_empty() {
             touched_projects.insert(target.project_id.clone());
+            if deployed.mode == sync_engine::SyncMode::Copy {
+                let can_pin = {
+                    #[cfg(test)]
+                    {
+                        crate::core::central_repo::base_dir_override_active()
+                    }
+                    #[cfg(not(test))]
+                    {
+                        true
+                    }
+                };
+                match deployed.written_tree_oid {
+                    Some(tree_oid) => {
+                        pending_copy_trees.push((target.project_id.clone(), target_dir, tree_oid));
+                    }
+                    None if can_pin => {
+                        return Err(AppError::io(format!(
+                            "Deployed project copy at {} without a baseline tree snapshot",
+                            target_dir.display()
+                        )));
+                    }
+                    None => {}
+                }
+            }
         }
     }
     for project_id in touched_projects {
         reconcile_project_by_id(store, &project_id)?;
+    }
+    for (project_id, target_dir, tree_oid) in pending_copy_trees {
+        let target_str = target_dir.to_string_lossy();
+        let targets = store
+            .list_deployment_targets_for_project(&project_id)
+            .map_err(AppError::db)?;
+        // Collect ALL project reader deployments sharing this physical skill
+        // directory (not just the first matching reader, `R2-06`).
+        let mut matched_deps = Vec::new();
+        for t in targets {
+            let deps = store
+                .list_deployments_for_target(&t.id)
+                .map_err(AppError::db)?;
+            for dep in deps {
+                if target_registry::same_platform_path(&dep.target_path, &target_str) {
+                    matched_deps.push(dep);
+                }
+            }
+        }
+        if matched_deps.is_empty() {
+            return Err(AppError::internal(format!(
+                "Deployed project copy at {} could not be matched to a reconciled deployment record to pin its base tree",
+                target_dir.display()
+            )));
+        }
+
+        // Pin and persist every sharing reader's deployment, reconciling and
+        // surfacing any per-reader pin/DB/ref-rollback failure (`CODEX-W2-5`, `R2-05`, `R2-06`).
+        let mut reader_errors = Vec::new();
+        for mut dep in matched_deps {
+            let ref_pin = match baseline::CommittedRefPin::pin(&dep.id, &tree_oid) {
+                Ok(pin) => pin,
+                Err(err) => {
+                    let _ = store.clear_deployment_tree_oid(&dep.id);
+                    reader_errors.push(format!(
+                        "deployment {} (target {}): failed to pin base tree: {err:#}",
+                        dep.id, dep.target_id
+                    ));
+                    continue;
+                }
+            };
+            dep.deployed_tree_oid = Some(tree_oid.clone());
+            #[cfg(test)]
+            if let Err(err) = crate::core::target_sync::safety::invoke_before_db_commit_hook() {
+                let rb_note = match ref_pin.rollback() {
+                    Ok(()) => String::new(),
+                    Err(rb_err) => format!(" (ref rollback failed: {rb_err:#})"),
+                };
+                reader_errors.push(format!(
+                    "deployment {} (target {}): failed before persist: {err:#}{rb_note}",
+                    dep.id, dep.target_id
+                ));
+                continue;
+            }
+            if let Err(err) = store.upsert_deployment(&dep) {
+                let rb_note = match ref_pin.rollback() {
+                    Ok(()) => String::new(),
+                    Err(rb_err) => format!(" (ref rollback failed: {rb_err:#})"),
+                };
+                reader_errors.push(format!(
+                    "deployment {} (target {}): failed to persist base tree: {err:#}{rb_note}",
+                    dep.id, dep.target_id
+                ));
+                continue;
+            }
+            ref_pin.finalize();
+        }
+        if !reader_errors.is_empty() {
+            return Err(AppError::db(format!(
+                "Deployed project copy at {}, but base-tree persistence failed for {} reader(s): {}",
+                target_dir.display(),
+                reader_errors.len(),
+                reader_errors.join("; ")
+            )));
+        }
     }
     Ok(())
 }
@@ -3475,6 +3622,8 @@ mod tests {
             in_center: true,
             sync_status: "project_only".to_string(),
             center_skill_id: Some("skill-1".to_string()),
+            deployment_id: None,
+            exact_sync_state: None,
             last_modified_at,
             content_hash,
         }
@@ -3502,6 +3651,8 @@ mod tests {
             in_center: false,
             sync_status: "project_only".to_string(),
             center_skill_id: None,
+            deployment_id: None,
+            exact_sync_state: None,
             last_modified_at: Some(1_000),
             content_hash,
         }
@@ -5417,5 +5568,244 @@ mod project_plan_tests {
             last_checked_at: None,
             last_check_error: None,
         }
+    }
+
+    #[test]
+    fn r1b_redirected_project_symlink_retains_foreign_replaced_exact_sync_state() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = central_repo::skills_dir().join("redir-skill");
+        write_skill(&skill_dir, "redir-skill", "# library version");
+        let skill = make_library_record("s-redir", "redir-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let proj_id = fx.project_id.clone();
+
+        // Deploy in symlink mode to `.claude/skills/redir-skill`.
+        fx.store.set_setting("sync_mode", "symlink").unwrap();
+        let plan = plan_project_deploy(
+            &fx.store,
+            &proj_id,
+            &[skill.id.clone()],
+            &["claude_code".to_string()],
+        )
+        .unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+
+        let detail_before = get_project_detail_internal(&fx.store, &proj_id).unwrap();
+        assert_eq!(detail_before.skills.len(), 1);
+        assert_eq!(
+            detail_before.skills[0].exact_sync_state.as_deref(),
+            Some("linked_in_sync")
+        );
+        assert_eq!(
+            detail_before.skills[0].center_skill_id.as_deref(),
+            Some(skill.id.as_str())
+        );
+
+        // Redirect the tracked project symlink to a foreign directory outside central library (`CODEX-W2-22`).
+        let foreign_dir = fx._tmp.path().join("foreign-override");
+        write_skill(&foreign_dir, "redir-skill", "# foreign override");
+        let deployed_link = fx.repo.join(".claude/skills/redir-skill");
+        sync_engine::remove_target(&deployed_link).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&foreign_dir, &deployed_link).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&foreign_dir, &deployed_link).is_err() {
+                junction::create(&foreign_dir, &deployed_link).unwrap();
+            }
+        }
+
+        let detail_after = get_project_detail_internal(&fx.store, &proj_id).unwrap();
+        assert_eq!(detail_after.skills.len(), 1);
+        let item = &detail_after.skills[0];
+        assert!(
+            item.center_skill_id.is_none(),
+            "scanner must still clear center_skill_id for redirected foreign link"
+        );
+        assert!(!item.in_center);
+        assert!(
+            item.deployment_id.is_some(),
+            "tracked deployment_id must remain attached"
+        );
+        assert_eq!(
+            item.exact_sync_state.as_deref(),
+            Some("foreign_replaced"),
+            "exact_sync_state must report foreign_replaced using dep.skill_id"
+        );
+    }
+
+    #[test]
+    fn r1b_project_deploy_surfaces_error_and_reconciles_ref_on_db_pin_failure() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = central_repo::skills_dir().join("pin-fail-skill");
+        write_skill(&skill_dir, "pin-fail-skill", "# copy deploy");
+        let skill = make_library_record("s-pinfail", "pin-fail-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let proj_id = fx.project_id.clone();
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let plan = plan_project_deploy(
+            &fx.store,
+            &proj_id,
+            &[skill.id.clone()],
+            &["claude_code".to_string()],
+        )
+        .unwrap();
+
+        // Inject a failure specifically when `apply_project_deploy` tries to persist
+        // `deployed_tree_oid` on the reconciled deployment (`CODEX-W2-5`).
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_dep_oid_update
+                     BEFORE UPDATE OF deployed_tree_oid ON deployments
+                     WHEN NEW.deployed_tree_oid IS NOT NULL
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected deployed_tree_oid persist failure');
+                     END;",
+                )
+            })
+            .unwrap();
+
+        let err = apply_project_deploy(&fx.store, &plan)
+            .expect_err("apply_project_deploy must surface DB pin persistence failure");
+        assert!(
+            err.message
+                .contains("injected deployed_tree_oid persist failure"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        let deps = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert_eq!(deps.len(), 1);
+        assert!(
+            deps[0].deployed_tree_oid.is_none(),
+            "deployed_tree_oid must remain NULL after failed persist"
+        );
+        assert!(
+            baseline::pinned_deployment_tree_oid(&deps[0].id)
+                .unwrap()
+                .is_none(),
+            "git deployment ref must be restored/cleared when SQLite persist fails"
+        );
+    }
+
+    #[test]
+    fn review_r2_shared_project_dir_pins_all_readers() {
+        // `codex` and `warp` both read `.agents/skills` in project scope (`R2-06`).
+        let fx = fixture(&["codex", "warp"]);
+        let skill_dir = central_repo::skills_dir().join("shared-proj-skill");
+        write_skill(&skill_dir, "shared-proj-skill", "# shared project copy");
+        let skill = make_library_record("s-shared-proj", "shared-proj-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let proj_id = fx.project_id.clone();
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let plan = plan_project_deploy(
+            &fx.store,
+            &proj_id,
+            &[skill.id.clone()],
+            &["codex".to_string(), "warp".to_string()],
+        )
+        .unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+
+        let deps = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert!(
+            deps.len() >= 2,
+            "expected at least 2 sharing project reader deployments, got {}",
+            deps.len()
+        );
+        let first_oid = deps[0]
+            .deployed_tree_oid
+            .as_deref()
+            .expect("first sharing deployment must have deployed_tree_oid");
+        for dep in &deps {
+            assert_eq!(
+                dep.deployed_tree_oid.as_deref(),
+                Some(first_oid),
+                "every sharing project reader deployment ({}) must pin deployed_tree_oid",
+                dep.id
+            );
+            assert_eq!(
+                baseline::pinned_deployment_tree_oid(&dep.id)
+                    .unwrap()
+                    .as_deref(),
+                Some(first_oid),
+                "every sharing project reader deployment ({}) must have a verified Git ref pin",
+                dep.id
+            );
+        }
+    }
+
+    #[test]
+    fn signoff_project_deploy_serializes_with_concurrent_sweep() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = central_repo::skills_dir().join("sweep-race-skill");
+        write_skill(&skill_dir, "sweep-race-skill", "# project sweep race");
+        let skill = make_library_record("s-sweep-race", "sweep-race-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let proj_id = fx.project_id.clone();
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let plan = plan_project_deploy(
+            &fx.store,
+            &proj_id,
+            &[skill.id.clone()],
+            &["claude_code".to_string()],
+        )
+        .unwrap();
+
+        let db_path = fx._tmp.path().join("skills.db");
+        let sweep_handle: std::sync::Arc<
+            std::sync::Mutex<Option<std::thread::JoinHandle<baseline::DeploymentRefSweepReport>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let sweep_handle_hook = std::sync::Arc::clone(&sweep_handle);
+
+        {
+            let _hook = crate::core::target_sync::safety::on_before_db_commit(move || {
+                let db_for_thread = db_path.clone();
+                let handle = std::thread::spawn(move || {
+                    let second_store = SkillStore::new(&db_for_thread).unwrap();
+                    baseline::sweep_deployment_refs_detailed(&second_store).unwrap()
+                });
+                // Give the sweep thread a head-start to hit `RepoLock` before SQLite writes.
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                *sweep_handle_hook.lock().unwrap() = Some(handle);
+                Ok(())
+            });
+            apply_project_deploy(&fx.store, &plan).unwrap();
+        }
+
+        let report = sweep_handle
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook should have spawned concurrent sweep thread")
+            .join()
+            .unwrap();
+        assert_eq!(
+            report.pruned, 0,
+            "concurrent sweep must wait for apply_project_deploy's RepoLock and never prune its pin"
+        );
+        assert!(report.irrecoverable.is_empty());
+
+        let deps = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert_eq!(deps.len(), 1);
+        let committed_oid = deps[0]
+            .deployed_tree_oid
+            .as_deref()
+            .expect("project deployment must persist deployed_tree_oid");
+        assert_eq!(
+            baseline::pinned_deployment_tree_oid(&deps[0].id)
+                .unwrap()
+                .as_deref(),
+            Some(committed_oid),
+            "project deployment ref pin must survive concurrent sweep"
+        );
     }
 }

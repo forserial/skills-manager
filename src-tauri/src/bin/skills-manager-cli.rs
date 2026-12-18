@@ -30,6 +30,15 @@ use orphans_cli::{run_orphans, OrphansArgs};
 #[path = "../cli/checkpoints.rs"]
 mod checkpoints_cli;
 use checkpoints_cli::{run_checkpoint, run_revert, CheckpointArgs, RevertArgs};
+#[path = "../cli/targets.rs"]
+mod targets_cli;
+use targets_cli::{run_targets, TargetsArgs};
+#[path = "../cli/inbox.rs"]
+mod inbox_cli;
+use inbox_cli::{run_inbox, InboxArgs};
+#[path = "../cli/sync_targets.rs"]
+mod sync_targets_cli;
+use sync_targets_cli::{run_sync_targets, SyncTargetsArgs};
 use app_lib::core::pinning;
 use app_lib::core::source_state; // sm-2eo.4
 use app_lib::core::update_outcome::UpdateOutcome;
@@ -58,9 +67,23 @@ enum Commands {
     Presets(PresetArgs),
     Git(GitArgs),
     Projects(ProjectsArgs),
+    /// Manage unified deployment targets (global agents, Hermes profiles/WSL, projects) (`sm-w5y.6`)
+    Targets(TargetsArgs),
+    /// Review, adopt, or ignore unmanaged skills discovered inside deployment targets (`sm-w5y.6`)
+    Inbox(InboxArgs),
+    /// Two-way copy sync & 3-way merge across copy-mode deployments (`sm-w5y.6`)
+    Sync(SyncTargetsArgs),
     /// Whether anything needs the owner: updates, backup, remotes and
     /// automatic rounds, from recorded state (sm-2eo.7)
     Health(HealthArgs),
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillScopeArg {
+    All,
+    Global,
+    Instance,
+    Project,
 }
 
 #[derive(Args, Debug)]
@@ -145,6 +168,12 @@ enum SkillsCommand {
         /// Only pinned skills
         #[arg(long)]
         pinned: bool,
+        /// Filter to skills with an active deployment in this scope (`all`, `global`, `instance`, `project`)
+        #[arg(long, value_enum, default_value_t = SkillScopeArg::All)]
+        scope: SkillScopeArg,
+        /// Only `local`/`import` skills that are unseeded or have uncheckpointed edits
+        #[arg(long)]
+        uncheckpointed: bool,
     },
     Show {
         reference: String,
@@ -1193,9 +1222,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let store = match &cli.skills_root {
-        Some(root) => app_state::initialize_external_cli_store(root)?,
-        None => app_state::initialize_cli_store()?,
+    let store = if is_wave2_dry_run(&cli.command) {
+        app_state::initialize_cli_store_dry_run(cli.skills_root.as_deref())?
+    } else {
+        match &cli.skills_root {
+            Some(root) => app_state::initialize_external_cli_store(root)?,
+            None => app_state::initialize_cli_store()?,
+        }
     };
 
     match cli.command {
@@ -1205,8 +1238,32 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Presets(args) => run_presets(args, &store, cli.json),
         Commands::Git(args) => run_git(args, &store, cli.skills_root.is_some(), cli.json),
         Commands::Projects(args) => run_projects(args, &store, cli.json),
+        Commands::Targets(args) => run_targets(args, &store, cli.json),
+        Commands::Inbox(args) => run_inbox(args, &store, cli.json),
+        Commands::Sync(args) => run_sync_targets(args, &store, cli.json),
         Commands::Health(args) => run_health(args, &store, cli.json),
     }
+}
+
+fn is_wave2_dry_run(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Targets(TargetsArgs {
+            command: targets_cli::TargetsCommand::Scan { dry_run: true, .. }
+                | targets_cli::TargetsCommand::AddInstance { dry_run: true, .. }
+                | targets_cli::TargetsCommand::AutoLink { dry_run: true, .. }
+                | targets_cli::TargetsCommand::LinkIdentical { dry_run: true, .. }
+                | targets_cli::TargetsCommand::ConvertToSymlink { dry_run: true, .. }
+                | targets_cli::TargetsCommand::ForgetDeployment { dry_run: true, .. }
+        }) | Commands::Inbox(InboxArgs {
+            command: inbox_cli::InboxCommand::Adopt { dry_run: true, .. }
+                | inbox_cli::InboxCommand::Ignore { dry_run: true, .. }
+        }) | Commands::Sync(SyncTargetsArgs {
+            command: sync_targets_cli::SyncTargetsCommand::Pull { dry_run: true, .. }
+                | sync_targets_cli::SyncTargetsCommand::Push { dry_run: true, .. }
+                | sync_targets_cli::SyncTargetsCommand::Merge { dry_run: true, .. }
+        })
+    )
 }
 
 /// `health` (sm-2eo.7): the report is printed before the exit code says
@@ -1339,13 +1396,16 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             source,
             modified,
             pinned,
+            scope,
+            uncheckpointed,
         } => {
-            let summaries: Vec<SkillSummary> = list_skills_filtered(
+            let summaries: Vec<SkillSummary> = list_skills_filtered_with_scope(
                 store,
                 query.as_deref(),
                 &tags,
                 preset.as_deref(),
                 deployed_to.as_deref(),
+                scope,
                 untagged,
                 no_preset,
                 source.as_deref(),
@@ -1353,7 +1413,10 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             .into_iter()
             .filter(|skill| !pinned || pinning::holds_for(&skill.id, &skill.source_type))
             .collect();
-            print_json(&list_with_local_changes(store, summaries, modified)?, json)
+            print_json(
+                &list_with_local_changes(store, summaries, modified, uncheckpointed)?,
+                json,
+            )
         }
         SkillsCommand::Show { reference } => print_json(&show_skill(store, &reference)?, json),
         SkillsCommand::Export {
@@ -1714,7 +1777,9 @@ fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
 
 enum DeployedToFilter {
     Adapter(tool_adapters::ToolAdapter),
-    RegisteredTarget(String),
+    TargetId(String),
+    AgentKey(String),
+    ProjectId(String),
 }
 
 fn resolve_deployed_to_filter(
@@ -1724,17 +1789,85 @@ fn resolve_deployed_to_filter(
     if let Some(adapter) = tool_adapters::find_adapter_with_store(store, raw_agent) {
         return Ok(DeployedToFilter::Adapter(adapter));
     }
+
     let trimmed = raw_agent.trim();
-    if !trimmed.is_empty() {
-        let targets = store.list_deployment_targets()?;
-        if targets
+    if trimmed.is_empty() {
+        return Err(anyhow!("unknown agent: {raw_agent}"));
+    }
+
+    let targets = store.list_deployment_targets()?;
+
+    // 1. Exact `deployment_targets.id` (`instance:hermes:profile:dev`, `global:hermes`, `project:...`).
+    if let Some(exact) = targets.iter().find(|t| t.id == trimmed) {
+        return Ok(DeployedToFilter::TargetId(exact.id.clone()));
+    }
+
+    // 2. Documented profile/instance alias (`hermes:profile:<name>` -> `instance:hermes:profile:<name>`
+    //    or case-insensitive `<agent_key>:<instance_key>`).
+    let instance_id = format!("instance:{trimmed}");
+    if let Some(inst) = targets.iter().find(|t| t.id == instance_id) {
+        return Ok(DeployedToFilter::TargetId(inst.id.clone()));
+    }
+    let agent_instance_matches: Vec<&app_lib::core::target_registry::DeploymentTargetRecord> =
+        targets
             .iter()
-            .any(|target| target.agent_key.eq_ignore_ascii_case(trimmed) || target.id == trimmed)
-        {
-            return Ok(DeployedToFilter::RegisteredTarget(trimmed.to_string()));
+            .filter(|t| {
+                t.instance_key
+                    .as_deref()
+                    .is_some_and(|inst| format!("{}:{inst}", t.agent_key).eq_ignore_ascii_case(trimmed))
+            })
+            .collect();
+    match agent_instance_matches.as_slice() {
+        [one] => return Ok(DeployedToFilter::TargetId(one.id.clone())),
+        [] => {}
+        many => {
+            bail!(
+                "deployment target selector '{trimmed}' is ambiguous; use an exact target id. Candidates: {}",
+                many.iter()
+                    .map(|t| format!("{} ({})", t.id, t.display_name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
     }
-    Err(anyhow!("unknown agent: {raw_agent}"))
+
+    // 3. Registered project by exact `id` or unambiguous case-insensitive `name` (`CODEX-W2-25`).
+    let projects = store.get_all_projects()?;
+    if let Some(proj) = projects.iter().find(|p| p.id == trimmed) {
+        return Ok(DeployedToFilter::ProjectId(proj.id.clone()));
+    }
+    let project_name_matches: Vec<_> = projects
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match project_name_matches.as_slice() {
+        [one] => return Ok(DeployedToFilter::ProjectId(one.id.clone())),
+        [] => {}
+        many => {
+            bail!(
+                "project selector '{trimmed}' is ambiguous; use an exact project id. Candidates: {}",
+                many.iter()
+                    .map(|p| format!("{} ({})", p.id, p.path))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+
+    // 4. Registered target agent key (for targets whose agent isn't a built-in adapter).
+    if targets
+        .iter()
+        .any(|target| target.agent_key.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(DeployedToFilter::AgentKey(trimmed.to_string()));
+    }
+
+    // 5. Fallback to shared unique target resolver (`profile:<name>`, display name, etc.).
+    if let Ok(resolved) = targets_cli::resolve_target_ref_in_list(&targets, trimmed) {
+        return Ok(DeployedToFilter::TargetId(resolved.id));
+    }
+
+    Err(anyhow!("unknown agent, target, or project: {raw_agent}"))
 }
 
 fn deployment_matches_filter(
@@ -1758,12 +1891,15 @@ fn deployment_matches_filter(
                         .is_some_and(|rel_dir| adapter.reads_project_relative_dir(rel_dir))
             }
         },
-        DeployedToFilter::RegisteredTarget(query) => {
-            proj.agent_key.eq_ignore_ascii_case(query) || proj.target_id == *query
+        DeployedToFilter::TargetId(id) => proj.target_id == *id,
+        DeployedToFilter::AgentKey(agent) => proj.agent_key.eq_ignore_ascii_case(agent),
+        DeployedToFilter::ProjectId(project_id) => {
+            proj.project_id.as_deref() == Some(project_id.as_str())
         }
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn list_skills_filtered(
     store: &SkillStore,
@@ -1775,6 +1911,33 @@ fn list_skills_filtered(
     no_preset: bool,
     source: Option<&str>,
 ) -> anyhow::Result<Vec<SkillSummary>> {
+    list_skills_filtered_with_scope(
+        store,
+        query,
+        tags,
+        preset_ref,
+        deployed_to,
+        SkillScopeArg::All,
+        untagged,
+        no_preset,
+        source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_skills_filtered_with_scope(
+    store: &SkillStore,
+    query: Option<&str>,
+    tags: &[String],
+    preset_ref: Option<&str>,
+    deployed_to: Option<&str>,
+    scope: SkillScopeArg,
+    untagged: bool,
+    no_preset: bool,
+    source: Option<&str>,
+) -> anyhow::Result<Vec<SkillSummary>> {
+    use app_lib::core::target_registry::TargetKind;
+
     project_cmd::ensure_projects_reconciled_if_needed(store);
     let preset_id = preset_ref
         .map(|reference| resolve_scenario(store, reference).map(|preset| preset.id))
@@ -1782,18 +1945,43 @@ fn list_skills_filtered(
     let deployed_filter = deployed_to
         .map(|agent| resolve_deployed_to_filter(store, agent))
         .transpose()?;
+    let projections = if deployed_filter.is_some() || scope != SkillScopeArg::All {
+        Some(store.list_all_skill_deployment_projections()?)
+    } else {
+        None
+    };
     let unified_deployed_skill_ids: Option<std::collections::HashSet<String>> =
-        if let Some(ref filter) = deployed_filter {
-            let projections = store.list_all_skill_deployment_projections()?;
+        deployed_filter.as_ref().map(|filter| {
+            projections
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|proj| deployment_matches_filter(proj, filter))
+                .map(|proj| proj.skill_id.clone())
+                .collect()
+        });
+    let scoped_skill_ids: Option<std::collections::HashSet<String>> =
+        if scope == SkillScopeArg::All {
+            None
+        } else {
             Some(
                 projections
-                    .into_iter()
-                    .filter(|proj| deployment_matches_filter(proj, filter))
-                    .map(|proj| proj.skill_id)
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|proj| proj.is_effectively_enabled() && proj.status == "ok")
+                    .filter(|proj| match scope {
+                        SkillScopeArg::All => true,
+                        SkillScopeArg::Global => proj.target_kind == TargetKind::GlobalAgent,
+                        SkillScopeArg::Instance => proj.target_kind == TargetKind::AgentInstance,
+                        SkillScopeArg::Project => matches!(
+                            proj.target_kind,
+                            TargetKind::ProjectDir | TargetKind::LinkedWorkspace
+                        ),
+                    })
+                    .map(|proj| proj.skill_id.clone())
                     .collect(),
             )
-        } else {
-            None
         };
     let query = query
         .map(str::trim)
@@ -1833,6 +2021,11 @@ fn list_skills_filtered(
         })
         .filter(|skill| {
             unified_deployed_skill_ids
+                .as_ref()
+                .map_or(true, |ids| ids.contains(&skill.id))
+        })
+        .filter(|skill| {
+            scoped_skill_ids
                 .as_ref()
                 .map_or(true, |ids| ids.contains(&skill.id))
         })
@@ -1963,6 +2156,7 @@ fn list_with_local_changes(
     store: &SkillStore,
     summaries: Vec<SkillSummary>,
     modified_only: bool,
+    uncheckpointed_only: bool,
 ) -> anyhow::Result<Vec<ListedSkill>> {
     let wanted: std::collections::HashSet<&str> =
         summaries.iter().map(|s| s.id.as_str()).collect();
@@ -1972,20 +2166,46 @@ fn list_with_local_changes(
         .filter(|skill| wanted.contains(skill.id.as_str()))
         .collect();
     let changes = app_lib::core::baseline::local_changes_for(store, &records)?;
-    Ok(join_local_changes(summaries, &changes, modified_only))
+    Ok(join_local_changes_filtered(
+        summaries,
+        &changes,
+        modified_only,
+        uncheckpointed_only,
+    ))
 }
 
+#[cfg(test)]
 fn join_local_changes(
     summaries: Vec<SkillSummary>,
     changes: &std::collections::HashMap<String, app_lib::core::baseline::LocalChanges>,
     modified_only: bool,
 ) -> Vec<ListedSkill> {
+    join_local_changes_filtered(summaries, changes, modified_only, false)
+}
+
+fn join_local_changes_filtered(
+    summaries: Vec<SkillSummary>,
+    changes: &std::collections::HashMap<String, app_lib::core::baseline::LocalChanges>,
+    modified_only: bool,
+    uncheckpointed_only: bool,
+) -> Vec<ListedSkill> {
+    use app_lib::core::baseline::{is_checkpoint_source, LocalState};
+
     summaries
         .into_iter()
         .filter_map(|skill| {
             let found = changes.get(&skill.id);
             if modified_only && !found.is_some_and(|c| c.is_changed()) {
                 return None;
+            }
+            if uncheckpointed_only {
+                let needs_checkpoint = is_checkpoint_source(&skill.source_type)
+                    && found.is_some_and(|c| {
+                        matches!(c.state, LocalState::Untracked | LocalState::Changed)
+                    });
+                if !needs_checkpoint {
+                    return None;
+                }
             }
             Some(ListedSkill {
                 local_change_count: found.and_then(|c| c.change_count()),
@@ -7122,5 +7342,214 @@ mod project_tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("unknown agent"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn r1b_deployed_to_resolves_hermes_profile_alias_project_name_project_id_and_rejects_ambiguous()
+    {
+        let fx = fixture();
+        let seed_extra_skill = |id: &str, name: &str| {
+            let dir = fx.tmp.path().join("central").join(name);
+            write_skill(&dir, name, &format!("# {name}"));
+            let hash = app_lib::core::content_hash::hash_directory(&dir).unwrap();
+            let rec = SkillRecord {
+                id: id.to_string(),
+                name: name.to_string(),
+                description: None,
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: dir.to_string_lossy().to_string(),
+                content_hash: Some(hash),
+                enabled: true,
+                created_at: 10,
+                updated_at: 10,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            };
+            fx.store.insert_skill(&rec).unwrap();
+            rec
+        };
+
+        let profile_skill = seed_extra_skill("skill-profile-only", "profile-only");
+        let proj_skill = seed_extra_skill("skill-proj-only", "proj-only");
+
+        // 1. Register Hermes named profile (`instance:hermes:profile:dev`) and deploy `profile-only`.
+        let hermes_dir = fx.tmp.path().join("hermes-dev-skills");
+        let deployed_profile_dir = hermes_dir.join("profile-only");
+        write_skill(&deployed_profile_dir, "profile-only", "# profile-only");
+        let hermes_target = app_lib::commands::inbox::register_agent_instance_target_internal(
+            &fx.store,
+            "hermes",
+            "profile:dev",
+            "Hermes (dev)",
+            &hermes_dir.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        fx.store
+            .upsert_deployment(&app_lib::core::target_registry::DeploymentRecord {
+                id: "dep-hermes-dev".to_string(),
+                skill_id: profile_skill.id.clone(),
+                target_id: hermes_target.id.clone(),
+                relative_path: "profile-only".to_string(),
+                target_path: deployed_profile_dir.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: profile_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // 2. Register a project (`proj-alpha`, name `AlphaRepo`) and deploy `proj-only` into it.
+        let proj_dir = fx.tmp.path().join("alpha-repo");
+        let proj_skill_dir = proj_dir.join(".claude/skills/proj-only");
+        write_skill(&proj_skill_dir, "proj-only", "# proj-only");
+        fx.store
+            .insert_project(&app_lib::core::skill_store::ProjectRecord {
+                id: "proj-alpha".to_string(),
+                name: "AlphaRepo".to_string(),
+                path: proj_dir.to_string_lossy().to_string(),
+                workspace_type: "project".to_string(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                disabled_path: None,
+                sort_order: 0,
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+        let proj_target = fx
+            .store
+            .upsert_deployment_target(&app_lib::core::target_registry::DeploymentTargetRecord {
+                id: app_lib::core::target_registry::project_dir_target_id(
+                    "proj-alpha",
+                    ".claude/skills",
+                ),
+                kind: app_lib::core::target_registry::TargetKind::ProjectDir,
+                agent_key: "claude_code".to_string(),
+                instance_key: Some(".claude/skills".to_string()),
+                project_id: Some("proj-alpha".to_string()),
+                display_name: "AlphaRepo (.claude/skills)".to_string(),
+                skills_dir: proj_dir.join(".claude/skills").to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "project".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+        fx.store
+            .upsert_deployment(&app_lib::core::target_registry::DeploymentRecord {
+                id: "dep-proj-alpha".to_string(),
+                skill_id: proj_skill.id.clone(),
+                target_id: proj_target.id.clone(),
+                relative_path: "proj-only".to_string(),
+                target_path: proj_skill_dir.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: proj_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Mark v10 reconciled so list_skills_filtered uses our seeded targets directly.
+        fx.store.set_setting("projects_v10_reconciled", "1").unwrap();
+
+        // (a) Documented Hermes profile alias: `--deployed-to hermes:profile:dev` (`CODEX-W2-25`).
+        let by_profile_alias = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("hermes:profile:dev"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_profile_alias.len(), 1);
+        assert_eq!(by_profile_alias[0].id, profile_skill.id);
+
+        // (b) Project by unambiguous name: `--deployed-to AlphaRepo` (case-insensitive).
+        let by_proj_name = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("alpharepo"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_proj_name.len(), 1);
+        assert_eq!(by_proj_name[0].id, proj_skill.id);
+
+        // (c) Project by exact ID: `--deployed-to proj-alpha`.
+        let by_proj_id = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("proj-alpha"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_proj_id.len(), 1);
+        assert_eq!(by_proj_id[0].id, proj_skill.id);
+
+        // (d) Ambiguous project name refusal: add a second project sharing name `AlphaRepo`.
+        let proj_dir_2 = fx.tmp.path().join("alpha-repo-2");
+        std::fs::create_dir_all(&proj_dir_2).unwrap();
+        fx.store
+            .insert_project(&app_lib::core::skill_store::ProjectRecord {
+                id: "proj-alpha-2".to_string(),
+                name: "AlphaRepo".to_string(),
+                path: proj_dir_2.to_string_lossy().to_string(),
+                workspace_type: "project".to_string(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                disabled_path: None,
+                sort_order: 1,
+                created_at: 11,
+                updated_at: 11,
+            })
+            .unwrap();
+        let ambig_err = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("AlphaRepo"),
+            false,
+            false,
+            None,
+        )
+        .expect_err("ambiguous project name must be rejected")
+        .to_string();
+        assert!(
+            ambig_err.contains("ambiguous"),
+            "unexpected error: {ambig_err}"
+        );
     }
 }

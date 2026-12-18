@@ -919,6 +919,8 @@ mod tests {
                 "project_only".to_string()
             },
             center_skill_id: center_skill_id.map(str::to_string),
+            deployment_id: None,
+            exact_sync_state: None,
             last_modified_at: Some(100),
             content_hash: None,
         }

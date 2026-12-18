@@ -7,6 +7,9 @@ use crate::core::{
     error::AppError, installer, scanner, skill_store::SkillStore, sync_metadata, tool_adapters,
 };
 
+#[path = "inbox.rs"]
+pub mod inbox;
+
 fn canonicalize_lossy(path: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
 }

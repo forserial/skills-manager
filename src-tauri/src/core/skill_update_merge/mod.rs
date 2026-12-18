@@ -40,8 +40,11 @@ mod plan;
 mod staging;
 
 pub use build::{build, merge_text, BaseContent, MergeResult};
+pub(crate) use build::{to_crlf, uses_crlf};
 pub use pending::{PendingConflict, PendingMerge, Resolution, Take};
-pub use plan::{plan, plan_manifests, FileAction, MergePlan, PlanEntry};
+pub(crate) use pending::has_conflict_markers;
+pub use plan::{plan, plan_manifests, plan_manifests_with_modes, FileAction, MergePlan, PlanEntry};
+pub(crate) use plan::is_text;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};

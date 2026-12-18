@@ -1,11 +1,15 @@
 use anyhow::{bail, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use unicode_normalization::UnicodeNormalization;
 
 use super::skill_store::{SkillStore, SkillTargetRecord};
 use super::tool_adapters::{self, CustomToolDef};
+
+#[path = "hermes_profiles.rs"]
+pub mod hermes_profiles;
 
 /// Classification of a skill deployment root on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -797,6 +801,193 @@ pub fn linked_workspace_target_id(project_id: &str) -> String {
     format!("linked:{project_id}")
 }
 
+/// Deterministic `deployment_targets.id` for an agent instance (e.g. Hermes profile or WSL instance).
+pub fn agent_instance_target_id(agent_key: &str, instance_key: &str) -> String {
+    format!("instance:{agent_key}:{instance_key}")
+}
+
+/// True when `raw` is a WSL UNC path (`\\wsl.localhost\<distro>\...`, `\\wsl$\<distro>\...`,
+/// or forward-slash equivalents). Purely lexical — never touches the filesystem or wakes WSL.
+pub fn is_wsl_unc_path(raw: &str) -> bool {
+    matches!(split_lexical_path(raw.trim()).0, LexicalPathFlavor::WslUnc)
+}
+
+/// Extract the WSL distribution name from a WSL UNC path (purely lexical, never wakes WSL).
+pub fn wsl_distro_from_unc_path(raw: &str) -> Option<String> {
+    let (flavor, prefix, _, _) = split_lexical_path(raw.trim());
+    if flavor != LexicalPathFlavor::WslUnc {
+        return None;
+    }
+    let parts: Vec<&str> = prefix
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    parts.get(1).map(|distro| (*distro).to_string())
+}
+
+/// Purely lexical check for whether segments beneath `root_path` use native
+/// Windows case-insensitive path spelling (`C:\...`, `\\server\share\...`).
+/// Prefer [`dir_uses_case_insensitive_fs`] when operating on real local directories.
+pub(crate) fn path_uses_case_insensitive_segments(root_path: &str) -> bool {
+    split_lexical_path(root_path.trim())
+        .0
+        .segments_case_insensitive()
+}
+
+#[cfg(test)]
+type CaseInsensitiveOverrideFn = Box<dyn Fn(&str) -> Option<bool>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CASE_INSENSITIVE_OVERRIDE: std::cell::RefCell<Option<CaseInsensitiveOverrideFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct CaseInsensitiveOverrideGuard(());
+
+#[cfg(test)]
+impl Drop for CaseInsensitiveOverrideGuard {
+    fn drop(&mut self) {
+        TEST_CASE_INSENSITIVE_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Scoped test hook for simulating case-insensitive APFS, case-sensitive Linux,
+/// or mixed sensitive-cache / insensitive-target volumes on any OS (`R2-03`).
+#[cfg(test)]
+pub(crate) fn set_test_case_insensitive_override(
+    f: impl Fn(&str) -> Option<bool> + 'static,
+) -> CaseInsensitiveOverrideGuard {
+    TEST_CASE_INSENSITIVE_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+    CaseInsensitiveOverrideGuard(())
+}
+
+fn toggle_first_ascii_alpha(input: &str) -> Option<String> {
+    let mut chars = input.chars();
+    let mut prefix = String::with_capacity(input.len());
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphabetic() {
+            let flipped = if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+            prefix.push(flipped);
+            prefix.push_str(chars.as_str());
+            return Some(prefix);
+        }
+        prefix.push(ch);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn paths_share_unix_inode(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta_a = std::fs::symlink_metadata(a).ok()?;
+    let Ok(meta_b) = std::fs::symlink_metadata(b) else {
+        return Some(false);
+    };
+    Some(meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino())
+}
+
+/// Read-only, zero-disk-write probe of whether a local POSIX path resides on a
+/// case-insensitive filesystem (such as default macOS APFS or a casefold mount).
+fn probe_posix_case_insensitivity(path: &std::path::Path) -> bool {
+    let mut existing = Some(path);
+    while let Some(candidate) = existing {
+        if std::fs::symlink_metadata(candidate)
+            .is_ok_and(|meta| meta.file_type().is_dir())
+        {
+            break;
+        }
+        existing = candidate.parent();
+    }
+    let Some(existing_dir) = existing else {
+        return cfg!(target_os = "macos");
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let existing_dev = std::fs::symlink_metadata(existing_dir)
+            .ok()
+            .map(|meta| meta.dev());
+
+        // Probe children inside `existing_dir` first so a bare mountpoint root
+        // (e.g. a case-sensitive volume mounted under case-insensitive `/Volumes`)
+        // tests its own filesystem before walking upward.
+        if let Ok(entries) = std::fs::read_dir(existing_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(toggled) = toggle_first_ascii_alpha(name) {
+                        let alt = existing_dir.join(toggled);
+                        if let Some(same) = paths_share_unix_inode(&entry.path(), &alt) {
+                            return same;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cursor = Some(existing_dir);
+        while let Some(cur) = cursor {
+            if let (Some(parent), Some(name)) =
+                (cur.parent(), cur.file_name().and_then(|n| n.to_str()))
+            {
+                // Stop before crossing a mountpoint boundary onto a parent volume
+                // with a different device ID.
+                if let (Some(dev), Ok(parent_meta)) =
+                    (existing_dev, std::fs::symlink_metadata(parent))
+                {
+                    if parent_meta.dev() != dev {
+                        break;
+                    }
+                }
+                if let Some(toggled) = toggle_first_ascii_alpha(name) {
+                    let alt = parent.join(toggled);
+                    if let Some(same) = paths_share_unix_inode(cur, &alt) {
+                        return same;
+                    }
+                }
+            }
+            cursor = cur.parent();
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = (existing_dir, toggle_first_ascii_alpha("a"));
+
+    cfg!(target_os = "macos")
+}
+
+/// Volume-aware, non-waking case-insensitivity check for a directory path (`R2-03`):
+/// - WSL UNC paths (`\\wsl.localhost\...`, `\\wsl$\...`) NEVER wake stopped distros
+///   and treat Linux subpaths as case-sensitive (`false`).
+/// - Native Windows drives and SMB UNC shares return `true`.
+/// - Local POSIX paths run a zero-write read-only inode probe on the deepest existing
+///   directory (falling back to `cfg!(target_os = "macos")` if no ASCII-letter
+///   component exists to probe).
+pub(crate) fn dir_uses_case_insensitive_fs(root_path: &str) -> bool {
+    let trimmed = root_path.trim();
+    #[cfg(test)]
+    if let Some(override_val) = TEST_CASE_INSENSITIVE_OVERRIDE
+        .with(|slot| slot.borrow().as_ref().and_then(|f| f(trimmed)))
+    {
+        return override_val;
+    }
+
+    match split_lexical_path(trimmed).0 {
+        LexicalPathFlavor::WslUnc => false,
+        LexicalPathFlavor::WindowsDrive | LexicalPathFlavor::WindowsUnc => true,
+        LexicalPathFlavor::Posix | LexicalPathFlavor::Relative => {
+            probe_posix_case_insensitivity(std::path::Path::new(trimmed))
+        }
+    }
+}
+
 /// List all `global_agent` target rows for `tool`, primary (`global:<tool>`) first.
 fn list_global_agent_targets_for_tool_in_conn(
     conn: &Connection,
@@ -908,6 +1099,27 @@ pub(crate) fn sync_global_target_deployment(
     specs: &HashMap<String, GlobalToolSpec>,
     now: i64,
 ) -> Result<()> {
+    let _ = sync_global_target_deployment_with_oid(
+        conn,
+        target,
+        previous_target_path,
+        specs,
+        now,
+        None,
+        false,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn sync_global_target_deployment_with_oid(
+    conn: &Connection,
+    target: &SkillTargetRecord,
+    previous_target_path: Option<&str>,
+    specs: &HashMap<String, GlobalToolSpec>,
+    now: i64,
+    deployed_tree_oid: Option<&str>,
+    overwrite_tree_oid: bool,
+) -> Result<DeploymentRecord> {
     let spec = specs.get(&target.tool);
     let (target_id, skills_dir) = resolve_global_target_for_path(conn, target, spec, now)?;
     let relative_path = derive_relative_path(&skills_dir, &target.target_path);
@@ -934,13 +1146,14 @@ pub(crate) fn sync_global_target_deployment(
                 conn,
                 &target.skill_id,
                 &target_id,
+                Some(std::path::Path::new(&skills_dir)),
                 &relative_path,
                 case_insensitive,
             )?;
         }
     }
 
-    upsert_deployment_in_conn(
+    let saved = upsert_deployment_in_conn(
         conn,
         &DeploymentRecord {
             id: target.id.clone(),
@@ -954,13 +1167,13 @@ pub(crate) fn sync_global_target_deployment(
             synced_at: target.synced_at,
             last_error: target.last_error.clone(),
             source_hash: target.source_hash.clone(),
-            deployed_tree_oid: None,
+            deployed_tree_oid: deployed_tree_oid.map(str::to_string),
         },
-        false,
+        overwrite_tree_oid,
     )?;
 
     prune_empty_secondary_global_targets_in_conn(conn, &target.tool)?;
-    Ok(())
+    Ok(saved)
 }
 
 /// Ensure the logical `global:<tool>` row exists in `deployment_targets`.
@@ -1116,18 +1329,187 @@ pub(crate) fn delete_global_target_deployment(
     Ok(())
 }
 
-fn same_relative_path(a: &str, b: &str, case_insensitive: bool) -> bool {
+/// Canonical lookup key for a skill's relative path under a target root (`R2-03`).
+///
+/// Normalizes `\` to `/` and trims surrounding slashes. When `case_insensitive`
+/// is `true`, applies Unicode NFC normalization followed by Unicode case folding
+/// (`caseless::default_case_fold_str`), matching `merge_plan::fold_merge_path`.
+pub(crate) fn fold_relative_path_for_fs(rel: &str, case_insensitive: bool) -> String {
+    let normalized = normalize_relative_path(rel);
     if case_insensitive {
-        a.to_lowercase() == b.to_lowercase()
+        let nfc: String = normalized.nfc().collect();
+        caseless::default_case_fold_str(&nfc)
     } else {
-        a == b
+        normalized
     }
+}
+
+/// Compares physical directory identity for two normalized relative paths under `skills_dir`.
+///
+/// - Returns `Some(true)` when `norm_a == norm_b` or both exist on disk and refer to the
+///   same physical directory entry (e.g. `Manual` vs `manual` on NTFS, or NFC vs NFD on APFS).
+/// - Returns `Some(false)` when both exist as distinct entries (e.g. coexisting NTFS `Straße`
+///   vs `STRASSE` or NFC `caf\u{e9}` vs NFD `cafe\u{301}`), OR when one path exists and the
+///   other returns `NotFound` (proving the live volume does not alias the two spellings).
+/// - Returns `None` only when both paths are absent or a non-`NotFound` I/O error occurs.
+fn physical_entry_identity_on_disk(
+    skills_dir: &std::path::Path,
+    norm_a: &str,
+    norm_b: &str,
+) -> Option<bool> {
+    if norm_a == norm_b {
+        return Some(true);
+    }
+
+    let path_a = skills_dir.join(norm_a);
+    let path_b = skills_dir.join(norm_b);
+    let (meta_a, meta_b) = match (
+        std::fs::symlink_metadata(&path_a),
+        std::fs::symlink_metadata(&path_b),
+    ) {
+        (Ok(meta_a), Ok(meta_b)) => (meta_a, meta_b),
+        (Ok(_), Err(err)) | (Err(err), Ok(_))
+            if err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Some(false);
+        }
+        _ => return None,
+    };
+
+    let is_link = |path: &std::path::Path, meta: &std::fs::Metadata| {
+        meta.file_type().is_symlink()
+            || matches!(
+                super::sync_engine::entry_kind(path),
+                Ok(super::sync_engine::EntryKind::Symlink
+                    | super::sync_engine::EntryKind::Junction)
+            )
+    };
+
+    // For symlinks/junctions, `canonicalize` follows link targets and could conflate
+    // two distinct links pointing at the same central library skill. Compare their
+    // canonical parent directory and on-disk directory entry names instead.
+    if is_link(&path_a, &meta_a) || is_link(&path_b, &meta_b) {
+        let (Some(parent_a), Some(parent_b), Some(name_a), Some(name_b)) = (
+            path_a.parent(),
+            path_b.parent(),
+            path_a.file_name().and_then(|n| n.to_str()),
+            path_b.file_name().and_then(|n| n.to_str()),
+        ) else {
+            return None;
+        };
+        let (Ok(canon_parent_a), Ok(canon_parent_b)) =
+            (dunce::canonicalize(parent_a), dunce::canonicalize(parent_b))
+        else {
+            return None;
+        };
+        if canon_parent_a != canon_parent_b {
+            return Some(false);
+        }
+        if name_a == name_b {
+            return Some(true);
+        }
+        if let Ok(entries) = std::fs::read_dir(&canon_parent_a) {
+            let mut saw_a = false;
+            let mut saw_b = false;
+            for entry in entries.flatten() {
+                if let Some(entry_name) = entry.file_name().to_str() {
+                    if entry_name == name_a {
+                        saw_a = true;
+                    }
+                    if entry_name == name_b {
+                        saw_b = true;
+                    }
+                }
+            }
+            if saw_a && saw_b {
+                return Some(false);
+            }
+        }
+        return Some(true);
+    }
+
+    match (dunce::canonicalize(&path_a), dunce::canonicalize(&path_b)) {
+        (Ok(canon_a), Ok(canon_b)) => Some(canon_a == canon_b),
+        _ => None,
+    }
+}
+
+/// Returns `true` when both `a` and `b` exist under `skills_dir` and resolve to the
+/// same physical directory entry (e.g. `Manual` vs `manual` on NTFS), and `false`
+/// when either is absent or they are distinct coexisting directories.
+pub(crate) fn paths_are_physical_aliases_on_disk(
+    skills_dir: &std::path::Path,
+    a: &str,
+    b: &str,
+) -> bool {
+    let norm_a = normalize_relative_path(a);
+    let norm_b = normalize_relative_path(b);
+    physical_entry_identity_on_disk(skills_dir, &norm_a, &norm_b) == Some(true)
+}
+
+/// Returns `true` when `a` and `b` are exact normalized matches, or (under
+/// `case_insensitive`) share a folded key AND `skills_dir` confirms on disk that
+/// both spellings alias the exact same physical directory entry (`Some(true)`).
+///
+/// Unlike `same_target_relative_path`, this never falls back to `true` when
+/// `skills_dir` is `None` or either path is absent/unreadable, so vanished or
+/// offline differently-spelled siblings never collide.
+pub(crate) fn exact_or_confirmed_physical_alias(
+    skills_dir: Option<&std::path::Path>,
+    a: &str,
+    b: &str,
+    case_insensitive: bool,
+) -> bool {
+    let norm_a = normalize_relative_path(a);
+    let norm_b = normalize_relative_path(b);
+    if norm_a == norm_b {
+        return true;
+    }
+    if !case_insensitive {
+        return false;
+    }
+    if fold_relative_path_for_fs(&norm_a, true) != fold_relative_path_for_fs(&norm_b, true) {
+        return false;
+    }
+    skills_dir
+        .is_some_and(|root| physical_entry_identity_on_disk(root, &norm_a, &norm_b) == Some(true))
+}
+
+/// Returns `true` if `a` and `b` refer to the same skill slot under `skills_dir`.
+///
+/// Exact normalized paths always match. Under `case_insensitive`, differently-spelled
+/// paths with the same folded key check physical directory identity on disk so
+/// distinct coexisting or one-absent NTFS/APFS siblings (`Straße` vs `STRASSE`,
+/// NFC `caf\u{e9}` vs NFD `cafe\u{301}`) return `false`, falling back to `true`
+/// only when `skills_dir` is unavailable or both paths are absent/unreadable.
+pub(crate) fn same_target_relative_path(
+    skills_dir: Option<&std::path::Path>,
+    a: &str,
+    b: &str,
+    case_insensitive: bool,
+) -> bool {
+    let norm_a = normalize_relative_path(a);
+    let norm_b = normalize_relative_path(b);
+    if norm_a == norm_b {
+        return true;
+    }
+    if !case_insensitive {
+        return false;
+    }
+    if fold_relative_path_for_fs(&norm_a, true) != fold_relative_path_for_fs(&norm_b, true) {
+        return false;
+    }
+    let Some(root) = skills_dir else {
+        return true;
+    };
+    physical_entry_identity_on_disk(root, &norm_a, &norm_b).unwrap_or(true)
 }
 
 fn delete_non_matching_deployments_in_target(
     conn: &Connection,
     skill_id: &str,
     target_id: &str,
+    skills_dir: Option<&std::path::Path>,
     keep_relative_path: &str,
     case_insensitive: bool,
 ) -> rusqlite::Result<()> {
@@ -1148,7 +1530,7 @@ fn delete_non_matching_deployments_in_target(
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .filter(|(_, rel)| !same_relative_path(rel, keep_relative_path, true))
+            .filter(|(_, rel)| !same_target_relative_path(skills_dir, rel, keep_relative_path, true))
             .map(|(id, _)| id)
             .collect()
     };
@@ -1164,9 +1546,7 @@ fn deployment_uses_case_insensitive_rel_paths(
 ) -> bool {
     let target_path = deployment.target_path.trim();
     if !target_path.is_empty() {
-        return split_lexical_path(target_path)
-            .0
-            .segments_case_insensitive();
+        return dir_uses_case_insensitive_fs(target_path);
     }
     conn.query_row(
         "SELECT skills_dir FROM deployment_targets WHERE id = ?1",
@@ -1176,7 +1556,7 @@ fn deployment_uses_case_insensitive_rel_paths(
     .optional()
     .ok()
     .flatten()
-    .is_some_and(|skills_dir| split_lexical_path(&skills_dir).0.segments_case_insensitive())
+    .is_some_and(|skills_dir| dir_uses_case_insensitive_fs(&skills_dir))
 }
 
 pub(crate) fn upsert_deployment_in_conn(
@@ -1197,7 +1577,15 @@ pub(crate) fn upsert_deployment_in_conn(
         )
         .optional()?
     } else {
-        let mut candidates: Vec<(String, String, Option<String>)> = {
+        let skills_dir: Option<String> = conn
+            .query_row(
+                "SELECT skills_dir FROM deployment_targets WHERE id = ?1",
+                params![deployment.target_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let skills_root = skills_dir.as_deref().map(std::path::Path::new);
+        let mut all_rows: Vec<(String, String, Option<String>)> = {
             let mut stmt = conn.prepare(
                 "SELECT id, relative_path, deployed_tree_oid
                  FROM deployments
@@ -1212,22 +1600,37 @@ pub(crate) fn upsert_deployment_in_conn(
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|(_, rel, _)| same_relative_path(rel, &relative_path, true))
-                .collect()
         };
-        if candidates.is_empty() {
-            None
-        } else {
-            // Prefer exact-case match first, then matching incoming id, else first row.
-            let winner_idx = candidates
-                .iter()
-                .position(|(_, rel, _)| rel == &relative_path)
-                .or_else(|| candidates.iter().position(|(id, _, _)| id == &deployment.id))
-                .unwrap_or(0);
-            let (winner_id, _, winner_oid) = candidates.remove(winner_idx);
-            let duplicate_ids: Vec<String> = candidates.into_iter().map(|(id, _, _)| id).collect();
+
+        // Match exact normalized relative_path first, then exact deployment.id within
+        // the same `(skill_id, target_id)`, and fall back to a differently-spelled row
+        // only when disk confirms both spellings alias the same physical directory.
+        let winner_idx = all_rows
+            .iter()
+            .position(|(_, rel, _)| normalize_relative_path(rel) == relative_path)
+            .or_else(|| {
+                (!deployment.id.is_empty())
+                    .then(|| all_rows.iter().position(|(id, _, _)| id == &deployment.id))
+                    .flatten()
+            })
+            .or_else(|| {
+                all_rows.iter().position(|(_, rel, _)| {
+                    exact_or_confirmed_physical_alias(skills_root, rel, &relative_path, true)
+                })
+            });
+
+        if let Some(idx) = winner_idx {
+            let (winner_id, _, winner_oid) = all_rows.remove(idx);
+            let duplicate_ids: Vec<String> = all_rows
+                .into_iter()
+                .filter(|(_, rel, _)| {
+                    exact_or_confirmed_physical_alias(skills_root, rel, &relative_path, true)
+                })
+                .map(|(id, _, _)| id)
+                .collect();
             Some((winner_id, winner_oid, duplicate_ids))
+        } else {
+            None
         }
     };
 
@@ -1262,6 +1665,7 @@ pub(crate) fn upsert_deployment_in_conn(
         updated.id = existing_id;
         updated.relative_path = relative_path;
         updated.deployed_tree_oid = tree_oid;
+        bump_target_mutation_epoch_in_conn(conn, &updated.target_id)?;
         return Ok(updated);
     }
 
@@ -1301,7 +1705,65 @@ pub(crate) fn upsert_deployment_in_conn(
     let mut inserted = deployment.clone();
     inserted.id = persisted_id;
     inserted.relative_path = relative_path;
+    bump_target_mutation_epoch_in_conn(conn, &inserted.target_id)?;
     Ok(inserted)
+}
+
+/// Upsert a deployment and, when its parent target is a `global_agent`,
+/// keep the legacy `skill_targets` projection synchronized inside the same transaction.
+pub(crate) fn upsert_deployment_with_legacy_sync_in_conn(
+    conn: &Connection,
+    deployment: &DeploymentRecord,
+    overwrite_tree_oid: bool,
+) -> rusqlite::Result<DeploymentRecord> {
+    let saved = upsert_deployment_in_conn(conn, deployment, overwrite_tree_oid).map_err(|err| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(err.to_string())))
+    })?;
+
+    let global_agent: Option<String> = conn
+        .query_row(
+            "SELECT agent_key FROM deployment_targets WHERE id = ?1 AND kind = 'global_agent'",
+            params![saved.target_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(tool) = global_agent {
+        // Legacy `skill_targets.mode` only models `"symlink"` and `"copy"`;
+        // project `"junction"` -> `"symlink"` while preserving `"junction"` in
+        // unified `deployments.mode` (`AGY-W2-7`).
+        let legacy_mode = if saved.mode == "junction" {
+            "symlink"
+        } else {
+            saved.mode.as_str()
+        };
+        conn.execute(
+            "INSERT INTO skill_targets (
+                id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(skill_id, tool) DO UPDATE SET
+                target_path = excluded.target_path,
+                mode = excluded.mode,
+                status = excluded.status,
+                synced_at = excluded.synced_at,
+                last_error = excluded.last_error,
+                source_hash = excluded.source_hash",
+            params![
+                saved.id,
+                saved.skill_id,
+                tool,
+                saved.target_path,
+                legacy_mode,
+                saved.status,
+                saved.synced_at,
+                saved.last_error,
+                saved.source_hash,
+            ],
+        )?;
+    }
+
+    Ok(saved)
 }
 
 fn map_target_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeploymentTargetRecord> {
@@ -1532,6 +1994,9 @@ pub(crate) fn upsert_deployment_target_in_conn(
                 existing_id,
             ],
         )?;
+        // Bump mutation epoch on every target root/config update so in-flight
+        // scans against a previous root/configuration are fenced (`R2-08`).
+        bump_target_mutation_epoch_in_conn(conn, &existing_id)?;
         let mut saved = target.clone();
         saved.id = existing_id;
         saved.skills_dir = display_skills_dir;
@@ -1567,9 +2032,96 @@ pub(crate) fn upsert_deployment_target_in_conn(
             target.updated_at,
         ],
     )?;
+    bump_target_mutation_epoch_in_conn(conn, &target.id)?;
     let mut saved = target.clone();
     saved.skills_dir = display_skills_dir;
     Ok(saved)
+}
+
+/// Upsert an auto-discovered target while preserving existing user toggles
+/// (`enabled`, `auto_link_identical`, `hidden`, `sync_mode_override`) when the
+/// row already exists in SQLite.
+pub(crate) fn upsert_discovered_target_preserving_prefs_in_conn(
+    conn: &Connection,
+    target: &DeploymentTargetRecord,
+) -> rusqlite::Result<DeploymentTargetRecord> {
+    let display_skills_dir = trim_display_dir(&target.skills_dir);
+    let normalized_skills_dir = normalize_platform_dir_key(&display_skills_dir);
+
+    let existing: Option<DeploymentTargetRecord> = conn
+        .query_row(
+            &format!("SELECT {TARGET_COLUMNS} FROM deployment_targets WHERE id = ?1"),
+            params![target.id],
+            map_target_row,
+        )
+        .optional()?
+        .or_else(|| {
+            conn.query_row(
+                &format!(
+                    "SELECT {TARGET_COLUMNS}
+                     FROM deployment_targets
+                     WHERE kind = ?1 AND agent_key = ?2
+                       AND COALESCE(instance_key, '') = COALESCE(?3, '')
+                       AND COALESCE(project_id, '') = COALESCE(?4, '')"
+                ),
+                params![
+                    target.kind.as_str(),
+                    target.agent_key,
+                    target.instance_key,
+                    target.project_id,
+                ],
+                map_target_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+    if let Some(prev) = existing {
+        if prev.kind != target.kind || prev.project_id != target.project_id {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing cross-kind/cross-project target overwrite for '{}' ({} -> {})",
+                        prev.id,
+                        prev.kind.as_str(),
+                        target.kind.as_str()
+                    ),
+                ),
+            )));
+        }
+        let config_changed = prev.skills_dir != display_skills_dir
+            || prev.disabled_dir != target.disabled_dir
+            || prev.recursive_scan != target.recursive_scan;
+        conn.execute(
+            "UPDATE deployment_targets
+             SET display_name = ?1, skills_dir = ?2, normalized_skills_dir = ?3,
+                 disabled_dir = ?4, recursive_scan = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                target.display_name,
+                display_skills_dir,
+                normalized_skills_dir,
+                target.disabled_dir,
+                i32::from(target.recursive_scan),
+                target.updated_at,
+                prev.id,
+            ],
+        )?;
+        if config_changed {
+            bump_target_mutation_epoch_in_conn(conn, &prev.id)?;
+        }
+        let mut saved = prev;
+        saved.display_name = target.display_name.clone();
+        saved.skills_dir = display_skills_dir;
+        saved.disabled_dir = target.disabled_dir.clone();
+        saved.recursive_scan = target.recursive_scan;
+        saved.updated_at = target.updated_at;
+        return Ok(saved);
+    }
+
+    upsert_deployment_target_in_conn(conn, target)
 }
 
 pub(crate) fn delete_deployment_target_in_conn(
@@ -1643,7 +2195,22 @@ pub(crate) fn delete_deployment_target_in_conn(
         }
     }
     let changed = conn.execute("DELETE FROM deployment_targets WHERE id = ?1", params![id])?;
+    if changed > 0 {
+        bump_target_mutation_epoch_in_conn(conn, id)?;
+    }
     Ok(changed > 0)
+}
+
+pub(crate) fn get_deployment_target_in_conn(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<DeploymentTargetRecord>> {
+    conn.query_row(
+        &format!("SELECT {TARGET_COLUMNS} FROM deployment_targets WHERE id = ?1"),
+        params![id],
+        map_target_row,
+    )
+    .optional()
 }
 
 pub(crate) fn list_deployments_for_target_in_conn(
@@ -1659,22 +2226,62 @@ pub(crate) fn list_deployments_for_target_in_conn(
     Ok(rows)
 }
 
+const TARGET_MUTATION_EPOCH_PREFIX: &str = "target_mutation_epoch:";
+
+fn target_mutation_epoch_key(target_id: &str) -> String {
+    format!("{TARGET_MUTATION_EPOCH_PREFIX}{target_id}")
+}
+
+/// Read the durable cross-process monotonic mutation epoch for `target_id`
+/// from SQLite `settings` (`AGY-W2-6`, `CODEX-W2-11`).
+pub(crate) fn read_target_mutation_epoch_in_conn(
+    conn: &Connection,
+    target_id: &str,
+) -> rusqlite::Result<u64> {
+    let key = target_mutation_epoch_key(target_id);
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0))
+}
+
+/// Increment and persist the durable cross-process mutation epoch for
+/// `target_id` inside the active SQLite write transaction (`AGY-W2-6`, `CODEX-W2-11`).
+pub(crate) fn bump_target_mutation_epoch_in_conn(
+    conn: &Connection,
+    target_id: &str,
+) -> rusqlite::Result<u64> {
+    let current = read_target_mutation_epoch_in_conn(conn, target_id)?;
+    let next = current.saturating_add(1);
+    let key = target_mutation_epoch_key(target_id);
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, next.to_string()],
+    )?;
+    Ok(next)
+}
+
 pub(crate) fn delete_deployment_in_conn(
     conn: &Connection,
     deployment_id: &str,
 ) -> rusqlite::Result<bool> {
-    let existing: Option<(String, String, String)> = conn
+    let existing: Option<(String, String, String, String)> = conn
         .query_row(
-            "SELECT d.skill_id, t.agent_key, t.kind
+            "SELECT d.skill_id, d.target_id, t.agent_key, t.kind
              FROM deployments d
              INNER JOIN deployment_targets t ON t.id = d.target_id
              WHERE d.id = ?1",
             params![deployment_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
-    let Some((skill_id, agent_key, kind)) = existing else {
+    let Some((skill_id, target_id, agent_key, kind)) = existing else {
         return Ok(false);
     };
 
@@ -1685,6 +2292,7 @@ pub(crate) fn delete_deployment_in_conn(
             params![skill_id, agent_key],
         )?;
     }
+    bump_target_mutation_epoch_in_conn(conn, &target_id)?;
     Ok(true)
 }
 
@@ -1714,6 +2322,10 @@ pub(crate) fn list_target_entries_in_conn(
 /// Scanner-side entry upsert: updates observed disk metadata atomically in SQL
 /// while preserving any existing `user_disposition` (`external_owned`, `ignored`),
 /// `first_seen_at`, and `third_party` ownership for externally owned entries.
+///
+/// Updates an existing row in place by `(id, target_id)` first so platform
+/// case-only renames (e.g. `Manual` -> `manual` on Windows, `CODEX-W2-13`)
+/// update `relative_path` without colliding on `PRIMARY KEY (id)`.
 pub(crate) fn upsert_target_entry_observation_in_conn(
     conn: &Connection,
     entry: &TargetEntryRecord,
@@ -1724,6 +2336,56 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
     } else {
         entry.id.clone()
     };
+
+    let existing_by_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM target_entries WHERE id = ?1 AND target_id = ?2",
+            params![persisted_id, entry.target_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(existing_id) = existing_by_id {
+        // If another stale row somehow already occupies the new spelling, drop it
+        // before updating our canonical row in place so `UNIQUE(target_id, relative_path)` holds.
+        conn.execute(
+            "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2 AND id != ?3",
+            params![entry.target_id, relative_path, existing_id],
+        )?;
+        conn.execute(
+            "UPDATE target_entries
+             SET relative_path = ?1,
+                 found_path = ?2,
+                 frontmatter_name = COALESCE(?3, frontmatter_name),
+                 fingerprint = ?4,
+                 ownership_class = CASE
+                     WHEN user_disposition = 'external_owned' THEN ownership_class
+                     ELSE ?5
+                 END,
+                 matched_skill_id = CASE
+                     WHEN user_disposition = 'external_owned' THEN matched_skill_id
+                     ELSE ?6
+                 END,
+                 last_seen_at = ?7
+             WHERE id = ?8",
+            params![
+                relative_path,
+                entry.found_path,
+                entry.frontmatter_name,
+                entry.fingerprint,
+                entry.ownership_class.as_str(),
+                entry.matched_skill_id,
+                entry.last_seen_at,
+                existing_id,
+            ],
+        )?;
+        bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
+        return conn.query_row(
+            &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
+            params![existing_id],
+            map_entry_row,
+        );
+    }
 
     conn.execute(
         "INSERT INTO target_entries (
@@ -1740,7 +2402,11 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
                     THEN target_entries.ownership_class
                 ELSE excluded.ownership_class
             END,
-            matched_skill_id = COALESCE(excluded.matched_skill_id, target_entries.matched_skill_id),
+            matched_skill_id = CASE
+                WHEN target_entries.user_disposition = 'external_owned'
+                    THEN target_entries.matched_skill_id
+                ELSE excluded.matched_skill_id
+            END,
             last_seen_at = excluded.last_seen_at",
         params![
             persisted_id,
@@ -1756,6 +2422,7 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
             entry.last_seen_at,
         ],
     )?;
+    bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
 
     conn.query_row(
         &format!(
@@ -1770,7 +2437,19 @@ pub(crate) fn delete_target_entry_in_conn(
     conn: &Connection,
     entry_id: &str,
 ) -> rusqlite::Result<bool> {
+    let target_id: Option<String> = conn
+        .query_row(
+            "SELECT target_id FROM target_entries WHERE id = ?1",
+            params![entry_id],
+            |row| row.get(0),
+        )
+        .optional()?;
     let changed = conn.execute("DELETE FROM target_entries WHERE id = ?1", params![entry_id])?;
+    if changed > 0 {
+        if let Some(tid) = target_id {
+            bump_target_mutation_epoch_in_conn(conn, &tid)?;
+        }
+    }
     Ok(changed > 0)
 }
 
@@ -1784,7 +2463,97 @@ pub(crate) fn delete_target_entry_by_path_in_conn(
         "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
         params![target_id, normalized],
     )?;
+    if changed > 0 {
+        bump_target_mutation_epoch_in_conn(conn, target_id)?;
+    }
     Ok(changed > 0)
+}
+
+pub(crate) fn delete_target_entry_by_path_platform_in_conn(
+    conn: &Connection,
+    target_id: &str,
+    skills_dir: Option<&std::path::Path>,
+    relative_path: &str,
+    case_insensitive: bool,
+) -> rusqlite::Result<usize> {
+    let normalized = normalize_relative_path(relative_path);
+    if !case_insensitive {
+        let changed = conn.execute(
+            "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
+            params![target_id, normalized],
+        )?;
+        if changed > 0 {
+            bump_target_mutation_epoch_in_conn(conn, target_id)?;
+        }
+        return Ok(changed);
+    }
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, relative_path FROM target_entries WHERE target_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![target_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(_, rel)| exact_or_confirmed_physical_alias(skills_dir, rel, &normalized, true))
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let mut removed = 0;
+    for id in ids {
+        removed += conn.execute("DELETE FROM target_entries WHERE id = ?1", params![id])?;
+    }
+    if removed > 0 {
+        bump_target_mutation_epoch_in_conn(conn, target_id)?;
+    }
+    Ok(removed)
+}
+
+pub(crate) fn protected_target_entry_disposition_in_conn(
+    conn: &Connection,
+    target_id: &str,
+    skills_dir: Option<&std::path::Path>,
+    relative_path: &str,
+    case_insensitive: bool,
+) -> rusqlite::Result<Option<UserDisposition>> {
+    let normalized = normalize_relative_path(relative_path);
+    let mut stmt = conn.prepare(
+        "SELECT relative_path, user_disposition FROM target_entries WHERE target_id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![target_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    // Exact normalized path match takes precedence over folded sibling lookups.
+    for (rel, disp_raw) in &rows {
+        if normalize_relative_path(rel) == normalized {
+            if let Ok(disp) = UserDisposition::parse(disp_raw) {
+                if matches!(disp, UserDisposition::ExternalOwned | UserDisposition::Ignored) {
+                    return Ok(Some(disp));
+                }
+            }
+            return Ok(None);
+        }
+    }
+
+    if !case_insensitive {
+        return Ok(None);
+    }
+
+    for (rel, disp_raw) in &rows {
+        if !exact_or_confirmed_physical_alias(skills_dir, rel, &normalized, true) {
+            continue;
+        }
+        if let Ok(disp) = UserDisposition::parse(disp_raw) {
+            if matches!(disp, UserDisposition::ExternalOwned | UserDisposition::Ignored) {
+                return Ok(Some(disp));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Reconcile `global_agent` rows in `deployment_targets`, `deployments`, and
@@ -1988,18 +2757,82 @@ impl SkillStore {
         self.in_write_transaction(|conn| upsert_deployment_target_in_conn(conn, target))
     }
 
+    /// Upsert an auto-discovered target while preserving user-controlled toggles
+    /// (`enabled`, `auto_link_identical`, `hidden`, `sync_mode_override`) if the
+    /// target row already exists in SQLite.
+    pub fn upsert_discovered_target_preserving_prefs(
+        &self,
+        target: &DeploymentTargetRecord,
+    ) -> Result<DeploymentTargetRecord> {
+        self.in_write_transaction(|conn| {
+            upsert_discovered_target_preserving_prefs_in_conn(conn, target)
+        })
+    }
+
     pub fn delete_deployment_target(&self, id: &str) -> Result<bool> {
         self.in_write_transaction(|conn| delete_deployment_target_in_conn(conn, id))
     }
 
     pub fn set_target_auto_link_identical(&self, target_id: &str, enabled: bool) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().timestamp_millis();
-        let changed = conn.execute(
-            "UPDATE deployment_targets SET auto_link_identical = ?1, updated_at = ?2 WHERE id = ?3",
-            params![i32::from(enabled), now, target_id],
+        self.in_write_transaction(|conn| {
+            let changed = conn.execute(
+                "UPDATE deployment_targets SET auto_link_identical = ?1, updated_at = ?2 WHERE id = ?3",
+                params![i32::from(enabled), now, target_id],
+            )?;
+            if changed > 0 {
+                bump_target_mutation_epoch_in_conn(conn, target_id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn set_deployment_target_enabled(&self, target_id: &str, enabled: bool) -> Result<bool> {
+        let now = chrono::Utc::now().timestamp_millis();
+        self.in_write_transaction(|conn| {
+            let changed = conn.execute(
+                "UPDATE deployment_targets SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+                params![i32::from(enabled), now, target_id],
+            )?;
+            if changed > 0 {
+                bump_target_mutation_epoch_in_conn(conn, target_id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    /// Atomically snapshot `(DeploymentTargetRecord, target_mutation_epoch)` from
+    /// one consistent SQLite read transaction (`R2-08`).
+    pub(crate) fn get_deployment_target_with_epoch(
+        &self,
+        id: &str,
+    ) -> Result<Option<(DeploymentTargetRecord, u64)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let target = get_deployment_target_in_conn(&tx, id)?;
+        let result = match target {
+            Some(target) => {
+                let epoch = read_target_mutation_epoch_in_conn(&tx, &target.id)?;
+                Some((target, epoch))
+            }
+            None => None,
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Fast SQLite-only count of pending Inbox review entries (zero disk/network I/O).
+    pub fn count_pending_inbox_entries(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM target_entries
+             WHERE user_disposition = 'inbox'
+               AND ownership_class IN ('agent_authored', 'vendor_bundled_edited', 'library_diverged')",
+            [],
+            |row| row.get(0),
         )?;
-        Ok(changed > 0)
+        Ok(count.max(0) as usize)
     }
 
     pub fn get_deployment(&self, id: &str) -> Result<Option<DeploymentRecord>> {
@@ -2028,6 +2861,15 @@ impl SkillStore {
     pub fn list_deployments_for_target(&self, target_id: &str) -> Result<Vec<DeploymentRecord>> {
         let conn = self.conn.lock().unwrap();
         Ok(list_deployments_for_target_in_conn(&conn, target_id)?)
+    }
+
+    pub(crate) fn list_all_deployment_tree_oids(&self) -> Result<HashMap<String, Option<String>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, deployed_tree_oid FROM deployments")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Fetch every deployment across all skills joined with its target and project
@@ -2061,50 +2903,441 @@ impl SkillStore {
     /// the legacy `skill_targets` projection synchronized inside the same transaction.
     pub fn upsert_deployment(&self, deployment: &DeploymentRecord) -> Result<DeploymentRecord> {
         let saved = self.in_write_transaction(|conn| {
-            let saved = upsert_deployment_in_conn(conn, deployment, true).map_err(|err| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                    err.to_string(),
-                )))
-            })?;
+            upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)
+        })?;
+        Ok(saved)
+    }
 
-            let global_agent: Option<String> = conn
+    /// Persist a legacy global `skill_targets` row together with its unified
+    /// `deployments` row and optional `deployed_tree_oid` in one atomic SQLite
+    /// transaction, returning the saved `DeploymentRecord` (`AGY-W2-8`, `CODEX-W2-5`).
+    ///
+    /// Preserves `SkillStore::insert_target`'s `RAISE(FAIL)` trigger contract:
+    /// when `write_legacy` is the very first write in a top-level `BEGIN IMMEDIATE`
+    /// transaction and fails, committing preserves trigger-only side effects without
+    /// writing `skill_targets` or `deployments`, while any failure in unified sync
+    /// rolls back both tables.
+    pub(crate) fn insert_target_and_sync_deployment(
+        &self,
+        target: &SkillTargetRecord,
+        deployed_tree_oid: Option<&str>,
+        overwrite_tree_oid: bool,
+    ) -> Result<DeploymentRecord> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the database connection is poisoned"))?;
+
+        let read_previous_path = |conn: &Connection| -> rusqlite::Result<Option<String>> {
+            conn.query_row(
+                "SELECT target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                params![target.skill_id, target.tool],
+                |row| row.get(0),
+            )
+            .optional()
+        };
+
+        let legacy_mode = if target.mode == "junction" {
+            "symlink"
+        } else {
+            target.mode.as_str()
+        };
+
+        let write_legacy = |conn: &Connection| -> rusqlite::Result<()> {
+            conn.execute(
+                "INSERT OR REPLACE INTO skill_targets (
+                    id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    target.id,
+                    target.skill_id,
+                    target.tool,
+                    target.target_path,
+                    legacy_mode,
+                    target.status,
+                    target.synced_at,
+                    target.last_error,
+                    target.source_hash,
+                ],
+            )?;
+            Ok(())
+        };
+
+        let sync_unified =
+            |conn: &Connection, previous_path: Option<&str>| -> rusqlite::Result<DeploymentRecord> {
+                let specs = load_global_tool_specs(conn).map_err(|err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })?;
+                let now = chrono::Utc::now().timestamp_millis();
+                sync_global_target_deployment_with_oid(
+                    conn,
+                    target,
+                    previous_path,
+                    &specs,
+                    now,
+                    deployed_tree_oid,
+                    overwrite_tree_oid,
+                )
+                .map_err(|err| {
+                    rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                        err.to_string(),
+                    )))
+                })
+            };
+
+        if !conn.is_autocommit() {
+            let savepoint = conn.savepoint_with_name("sm_target_dep")?;
+            let previous_path = read_previous_path(&savepoint)?;
+            write_legacy(&savepoint)?;
+            let saved = sync_unified(&savepoint, previous_path.as_deref())?;
+            savepoint.commit()?;
+            return Ok(saved);
+        }
+
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let previous_path = match read_previous_path(&conn) {
+            Ok(prev) => prev,
+            Err(err) => {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                }
+                return Err(err.into());
+            }
+        };
+
+        if let Err(err) = write_legacy(&conn) {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("COMMIT;");
+            }
+            return Err(err.into());
+        }
+
+        let saved = match sync_unified(&conn, previous_path.as_deref()) {
+            Ok(saved) => saved,
+            Err(err) => {
+                if !conn.is_autocommit() {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                }
+                return Err(err.into());
+            }
+        };
+
+        conn.execute_batch("COMMIT;")?;
+        Ok(saved)
+    }
+
+    /// Clear `deployed_tree_oid` on a deployment row (used to reconcile DB when
+    /// `baseline::pin_deployment_tree` fails after insert).
+    pub(crate) fn clear_deployment_tree_oid(&self, deployment_id: &str) -> Result<()> {
+        self.in_write_transaction(|conn| {
+            conn.execute(
+                "UPDATE deployments SET deployed_tree_oid = NULL WHERE id = ?1",
+                params![deployment_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Compare-and-swap transactional update of an existing `deployments` row
+    /// plus its legacy `skill_targets` projection (and optional platform-case-aware
+    /// `target_entries` cleanup) inside one `BEGIN IMMEDIATE` transaction
+    /// (`CODEX-W2-17`, `CODEX-W2-20`, `CODEX-W2-23`).
+    ///
+    /// Fails if the deployment row was concurrently forgotten/deleted, if its
+    /// mode changed away from `expected_mode`, or if `forbid_protected_entry_disposition`
+    /// is set and a matching `target_entries` row is marked `external_owned` or `ignored`.
+    pub(crate) fn update_existing_deployment_atomic(
+        &self,
+        deployment: &DeploymentRecord,
+        expected_mode: Option<&str>,
+        delete_matching_target_entry: bool,
+        forbid_protected_entry_disposition: bool,
+    ) -> Result<DeploymentRecord> {
+        self.in_write_transaction(|conn| {
+            let existing: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT agent_key FROM deployment_targets WHERE id = ?1 AND kind = 'global_agent'",
-                    params![saved.target_id],
-                    |row| row.get(0),
+                    "SELECT d.mode, t.skills_dir
+                     FROM deployments d
+                     INNER JOIN deployment_targets t ON t.id = d.target_id
+                     WHERE d.id = ?1",
+                    params![deployment.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
 
-            if let Some(tool) = global_agent {
+            let Some((current_mode, skills_dir)) = existing else {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "deployment {} no longer exists (it may have been forgotten concurrently)",
+                        deployment.id
+                    )),
+                )));
+            };
+
+            if let Some(expected) = expected_mode {
+                if current_mode != expected {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other(format!(
+                            "deployment {} mode changed concurrently from {expected:?} to {current_mode:?}",
+                            deployment.id
+                        )),
+                    )));
+                }
+            }
+
+            let skills_root = std::path::Path::new(&skills_dir);
+            let case_insensitive = dir_uses_case_insensitive_fs(&skills_dir);
+            if forbid_protected_entry_disposition {
+                if let Some(disp) = protected_target_entry_disposition_in_conn(
+                    conn,
+                    &deployment.target_id,
+                    Some(skills_root),
+                    &deployment.relative_path,
+                    case_insensitive,
+                )? {
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                        std::io::Error::other(format!(
+                            "refusing conversion for {}: target entry is marked {:?}",
+                            deployment.relative_path, disp
+                        )),
+                    )));
+                }
+            }
+
+            let saved = upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)?;
+            if delete_matching_target_entry {
+                delete_target_entry_by_path_platform_in_conn(
+                    conn,
+                    &saved.target_id,
+                    Some(skills_root),
+                    &saved.relative_path,
+                    case_insensitive,
+                )?;
+            }
+            Ok(saved)
+        })
+    }
+
+    /// Atomically promote an `Inbox` `target_entries` row into a linked
+    /// `deployments` row (+ legacy `skill_targets` projection) and delete the
+    /// inbox entry in one `BEGIN IMMEDIATE` transaction (`CODEX-W2-17`, `R2-07`).
+    ///
+    /// Re-verifies target, relative path (volume-case-aware), `Inbox` disposition,
+    /// `LibraryMatch` ownership class, `matched_skill_id`, and `fingerprint`
+    /// inside the transaction so any concurrent reclassification aborts the
+    /// promotion and lets the caller roll back disk.
+    pub(crate) fn commit_linked_inbox_entry_atomic(
+        &self,
+        expected_entry: &TargetEntryRecord,
+        deployment: &DeploymentRecord,
+    ) -> Result<DeploymentRecord> {
+        let entry_id = expected_entry.id.as_str();
+        self.in_write_transaction(|conn| {
+            let live_entry: Option<TargetEntryRecord> = conn
+                .query_row(
+                    &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
+                    params![entry_id],
+                    map_entry_row,
+                )
+                .optional()?;
+
+            let Some(live_entry) = live_entry else {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} no longer exists"
+                    )),
+                )));
+            };
+
+            let skills_dir: Option<String> = conn
+                .query_row(
+                    "SELECT skills_dir FROM deployment_targets WHERE id = ?1",
+                    params![deployment.target_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let skills_root = skills_dir.as_deref().map(std::path::Path::new);
+            let case_insensitive = skills_dir
+                .as_deref()
+                .is_some_and(dir_uses_case_insensitive_fs);
+
+            if live_entry.target_id != expected_entry.target_id
+                || live_entry.target_id != deployment.target_id
+            {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} target changed concurrently"
+                    )),
+                )));
+            }
+            if !same_target_relative_path(
+                skills_root,
+                &live_entry.relative_path,
+                &expected_entry.relative_path,
+                case_insensitive,
+            ) {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} path changed concurrently from {:?} to {:?}",
+                        expected_entry.relative_path, live_entry.relative_path
+                    )),
+                )));
+            }
+            if live_entry.user_disposition != UserDisposition::Inbox {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} disposition changed concurrently to {:?}",
+                        live_entry.user_disposition.as_str()
+                    )),
+                )));
+            }
+            if live_entry.ownership_class != OwnershipClass::LibraryMatch {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} ownership changed concurrently to {:?}",
+                        live_entry.ownership_class.as_str()
+                    )),
+                )));
+            }
+            if live_entry.matched_skill_id.as_deref() != Some(deployment.skill_id.as_str()) {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} matched_skill_id changed concurrently from {:?} to {:?}",
+                        Some(deployment.skill_id.as_str()),
+                        live_entry.matched_skill_id
+                    )),
+                )));
+            }
+            if live_entry.fingerprint != expected_entry.fingerprint {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} fingerprint changed concurrently"
+                    )),
+                )));
+            }
+
+            let saved = upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)?;
+            delete_target_entry_in_conn(conn, entry_id)?;
+            delete_target_entry_by_path_platform_in_conn(
+                conn,
+                &saved.target_id,
+                skills_root,
+                &saved.relative_path,
+                case_insensitive,
+            )?;
+            Ok(saved)
+        })
+    }
+
+    /// Atomically commit an adopted skill (`skills` row if new, `deployments` +
+    /// legacy `skill_targets`, and `target_entries` deletion) inside one
+    /// `BEGIN IMMEDIATE` transaction (`AGY-W2-1`, `CODEX-W2-1`, `CODEX-W2-17`).
+    pub(crate) fn commit_adopted_deployment_atomic(
+        &self,
+        skill: Option<&crate::core::skill_store::SkillRecord>,
+        deployment: &DeploymentRecord,
+        entry_id: &str,
+        require_adoptable_disposition: bool,
+    ) -> Result<DeploymentRecord> {
+        self.in_write_transaction(|conn| {
+            let entry_disp: Option<String> = conn
+                .query_row(
+                    "SELECT user_disposition FROM target_entries WHERE id = ?1",
+                    params![entry_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(disp_raw) = entry_disp else {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} no longer exists"
+                    )),
+                )));
+            };
+            if require_adoptable_disposition && matches!(disp_raw.as_str(), "external_owned" | "ignored") {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} is marked {disp_raw:?} and cannot be adopted"
+                    )),
+                )));
+            }
+
+            if let Some(skill) = skill {
                 conn.execute(
-                    "INSERT INTO skill_targets (
-                        id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+                    "INSERT INTO skills (
+                        id, name, description, source_type, source_ref, source_ref_resolved, source_subpath,
+                        source_branch, source_revision, remote_revision, central_path, content_hash, enabled,
+                        created_at, updated_at, status, update_status, last_checked_at, last_check_error
                      )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(skill_id, tool) DO UPDATE SET
-                        target_path = excluded.target_path,
-                        mode = excluded.mode,
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        description = excluded.description,
+                        source_type = excluded.source_type,
+                        source_ref = excluded.source_ref,
+                        source_ref_resolved = excluded.source_ref_resolved,
+                        source_subpath = excluded.source_subpath,
+                        source_branch = excluded.source_branch,
+                        source_revision = excluded.source_revision,
+                        remote_revision = excluded.remote_revision,
+                        central_path = excluded.central_path,
+                        content_hash = excluded.content_hash,
+                        enabled = excluded.enabled,
+                        updated_at = excluded.updated_at,
                         status = excluded.status,
-                        synced_at = excluded.synced_at,
-                        last_error = excluded.last_error,
-                        source_hash = excluded.source_hash",
+                        update_status = excluded.update_status,
+                        last_checked_at = excluded.last_checked_at,
+                        last_check_error = excluded.last_check_error",
                     params![
-                        saved.id,
-                        saved.skill_id,
-                        tool,
-                        saved.target_path,
-                        saved.mode,
-                        saved.status,
-                        saved.synced_at,
-                        saved.last_error,
-                        saved.source_hash,
+                        skill.id,
+                        skill.name,
+                        skill.description,
+                        skill.source_type,
+                        skill.source_ref,
+                        skill.source_ref_resolved,
+                        skill.source_subpath,
+                        skill.source_branch,
+                        skill.source_revision,
+                        skill.remote_revision,
+                        skill.central_path,
+                        skill.content_hash,
+                        i32::from(skill.enabled),
+                        skill.created_at,
+                        skill.updated_at,
+                        skill.status,
+                        skill.update_status,
+                        skill.last_checked_at,
+                        skill.last_check_error,
                     ],
                 )?;
             }
 
+            let skills_dir: Option<String> = conn
+                .query_row(
+                    "SELECT skills_dir FROM deployment_targets WHERE id = ?1",
+                    params![deployment.target_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let skills_root = skills_dir.as_deref().map(std::path::Path::new);
+            let case_insensitive = skills_dir
+                .as_deref()
+                .is_some_and(dir_uses_case_insensitive_fs);
+
+            let saved = upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)?;
+            delete_target_entry_in_conn(conn, entry_id)?;
+            delete_target_entry_by_path_platform_in_conn(
+                conn,
+                &saved.target_id,
+                skills_root,
+                &saved.relative_path,
+                case_insensitive,
+            )?;
             Ok(saved)
-        })?;
-        Ok(saved)
+        })
     }
 
     pub fn delete_deployment(&self, deployment_id: &str) -> Result<bool> {
@@ -2184,6 +3417,7 @@ impl SkillStore {
                 )?;
             }
 
+            bump_target_mutation_epoch_in_conn(conn, &deployment.target_id)?;
             Ok(Some(deployment))
         })
     }
@@ -2218,6 +3452,9 @@ impl SkillStore {
                  WHERE target_id = ?3 AND relative_path = ?4",
                 params![disposition.as_str(), now, target_id, normalized],
             )?;
+            if changed > 0 {
+                bump_target_mutation_epoch_in_conn(conn, target_id)?;
+            }
             Ok(changed > 0)
         })
     }
@@ -2302,6 +3539,7 @@ impl SkillStore {
                 saved.id = existing_id;
                 saved.relative_path = relative_path;
                 saved.first_seen_at = first_seen_at;
+                bump_target_mutation_epoch_in_conn(conn, &saved.target_id)?;
                 return Ok(saved);
             }
 
@@ -2330,10 +3568,58 @@ impl SkillStore {
                     entry.last_seen_at,
                 ],
             )?;
+            bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
             let mut saved = entry.clone();
             saved.id = persisted_id;
             saved.relative_path = relative_path;
             Ok(saved)
+        })
+    }
+
+    pub fn get_target_entry(&self, entry_id: &str) -> Result<Option<TargetEntryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
+                params![entry_id],
+                map_entry_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn set_target_entry_disposition_by_id(
+        &self,
+        entry_id: &str,
+        disposition: UserDisposition,
+    ) -> Result<Option<TargetEntryRecord>> {
+        self.in_write_transaction(|conn| {
+            let now = chrono::Utc::now().timestamp_millis();
+            let changed = conn.execute(
+                "UPDATE target_entries
+                 SET user_disposition = ?1,
+                     ownership_class = CASE
+                         WHEN ?1 = 'external_owned' THEN 'third_party'
+                         ELSE ownership_class
+                     END,
+                     last_seen_at = ?2
+                 WHERE id = ?3",
+                params![disposition.as_str(), now, entry_id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            let updated = conn
+                .query_row(
+                    &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
+                    params![entry_id],
+                    map_entry_row,
+                )
+                .optional()?;
+            if let Some(ref entry) = updated {
+                bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
+            }
+            Ok(updated)
         })
     }
 

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::Emitter;
 
-use super::{central_repo, skill_store::SkillStore, tool_adapters};
+use super::{central_repo, skill_store::SkillStore, target_registry, tool_adapters};
 
 const APP_FS_CHANGED_EVENT: &str = "app-files-changed";
 const WATCH_RESCAN_INTERVAL: Duration = Duration::from_secs(3);
@@ -163,12 +163,19 @@ fn collect_watch_paths(store: &SkillStore) -> Vec<PathBuf> {
         let adapters = tool_adapters::all_tool_adapters(store);
         let mut seen_dirs = std::collections::HashSet::new();
         for project in projects {
+            // Never probe or watch WSL UNC project roots so stopped WSL
+            // distributions are never woken by watcher enumeration.
+            if target_registry::is_wsl_unc_path(&project.path) {
+                continue;
+            }
             if project.workspace_type == "linked" {
                 let skills_dir = PathBuf::from(&project.path);
                 paths.push(skills_dir);
                 if let Some(disabled_path) = project.disabled_path {
-                    let disabled_dir = PathBuf::from(disabled_path);
-                    paths.push(disabled_dir);
+                    if !target_registry::is_wsl_unc_path(&disabled_path) {
+                        let disabled_dir = PathBuf::from(disabled_path);
+                        paths.push(disabled_dir);
+                    }
                 }
                 continue;
             }
@@ -200,12 +207,43 @@ fn collect_watch_paths(store: &SkillStore) -> Vec<PathBuf> {
         }
     }
 
+    if let Ok(instances) =
+        store.list_deployment_targets_by_kind(target_registry::TargetKind::AgentInstance)
+    {
+        for target in instances {
+            if !target.enabled || target.hidden {
+                continue;
+            }
+            if target_registry::is_wsl_unc_path(&target.skills_dir) {
+                continue;
+            }
+            let skills_dir = PathBuf::from(&target.skills_dir);
+            if dir_has_entries(&skills_dir) {
+                paths.push(skills_dir);
+            }
+            if let Some(disabled) = target.disabled_dir.as_deref() {
+                if !target_registry::is_wsl_unc_path(disabled) {
+                    let disabled_dir = PathBuf::from(disabled);
+                    if dir_has_entries(&disabled_dir) {
+                        paths.push(disabled_dir);
+                    }
+                }
+            }
+        }
+    }
+
+    // Never register or stat WSL UNC shares (`\\wsl.localhost\...`, `\\wsl$\...`)
+    // so dormant WSL distributions are never woken by OS file watchers.
+    paths.retain(|p| !target_registry::is_wsl_unc_path(&p.to_string_lossy()));
     paths.sort();
     paths.dedup();
     paths
 }
 
 fn watch_target(path: &Path) -> Option<PathBuf> {
+    if target_registry::is_wsl_unc_path(&path.to_string_lossy()) {
+        return None;
+    }
     if path.exists() {
         Some(path.to_path_buf())
     } else {
@@ -214,9 +252,31 @@ fn watch_target(path: &Path) -> Option<PathBuf> {
 }
 
 fn dir_has_entries(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if target_registry::is_wsl_unc_path(&raw) {
+        return false;
+    }
+    #[cfg(test)]
+    record_watch_dir_probe(path);
     std::fs::read_dir(path)
         .map(|mut iter| iter.next().is_some())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static WATCH_DIR_PROBES: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_watch_dir_probe(path: &Path) {
+    WATCH_DIR_PROBES.with(|probes| probes.borrow_mut().push(path.to_path_buf()));
+}
+
+#[cfg(test)]
+fn take_watch_dir_probes() -> Vec<PathBuf> {
+    WATCH_DIR_PROBES.with(|probes| std::mem::take(&mut *probes.borrow_mut()))
 }
 
 fn sync_watch_set(
@@ -559,5 +619,123 @@ mod tests {
             "non-empty skills dir not watched"
         );
         assert!(!paths.contains(&agent_dir), "agent parent dir watched");
+    }
+
+    #[test]
+    fn watches_active_local_agent_instances_and_never_watches_wsl_unc() {
+        use super::watch_target;
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let _scratch = Scratch::new();
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("watcher-instances.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let active_dir = tmp.path().join("hermes").join("profiles").join("lumen").join("skills");
+        fs::create_dir_all(active_dir.join("smart-home")).unwrap();
+        fs::write(active_dir.join("smart-home").join("SKILL.md"), "---\nname: smart-home\n---\n")
+            .unwrap();
+
+        let hidden_dir = tmp.path().join("hermes").join("profiles").join("pilot").join("skills");
+        fs::create_dir_all(hidden_dir.join("test-skill")).unwrap();
+
+        let wsl_unc = r"\\wsl.localhost\hermes-dormant\home\user\.hermes\skills";
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:profile:lumen".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("profile:lumen".to_string()),
+                project_id: None,
+                display_name: "Hermes (Lumen)".to_string(),
+                skills_dir: active_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "hermes_profile".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 100,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:profile:pilot".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("profile:pilot".to_string()),
+                project_id: None,
+                display_name: "Hermes (Pilot)".to_string(),
+                skills_dir: hidden_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "hermes_profile".to_string(),
+                enabled: true,
+                hidden: true,
+                created_at: 100,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:wsl:hermes-dormant".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("wsl:hermes-dormant".to_string()),
+                project_id: None,
+                display_name: "Hermes (WSL dormant)".to_string(),
+                skills_dir: wsl_unc.to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "wsl_manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 100,
+                updated_at: 100,
+            })
+            .unwrap();
+
+        let paths = collect_watch_paths(&store);
+        assert!(paths.contains(&active_dir), "active profile skills dir must be watched");
+        assert!(!paths.contains(&hidden_dir), "hidden profile must not be watched");
+        assert!(
+            !paths.iter().any(|p| p.to_string_lossy().contains("wsl.localhost")),
+            "WSL UNC share must never be watched"
+        );
+        assert_eq!(watch_target(std::path::Path::new(wsl_unc)), None);
+    }
+
+    #[test]
+    fn project_root_enumeration_skips_wsl_unc_with_zero_read_dir_syscalls() {
+        let _scratch = Scratch::new();
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("watcher-wsl-project.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let wsl_project = std::path::PathBuf::from(r"\\wsl.localhost\stopped-distro\home\alice\repo");
+        insert_non_linked_project(&store, &wsl_project);
+
+        // Drain any prior probes, then collect watch paths.
+        let _ = super::take_watch_dir_probes();
+        let paths = collect_watch_paths(&store);
+        let probes = super::take_watch_dir_probes();
+
+        assert!(
+            !paths.iter().any(|p| p.to_string_lossy().contains("stopped-distro")),
+            "stopped WSL project root must never appear in watched paths"
+        );
+        assert!(
+            !probes.iter().any(|p| p.to_string_lossy().contains("stopped-distro")),
+            "watcher must issue ZERO read_dir probes against WSL UNC project roots: {probes:?}"
+        );
     }
 }

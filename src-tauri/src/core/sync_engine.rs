@@ -136,7 +136,7 @@ impl ReplacePolicy<'_> {
                 // Our own link can dangle after the library moves, so a
                 // symlink row still authorizes replacing a link. A copy row
                 // does not: something turned our directory into a link.
-                ReplacePolicy::Recorded { mode } => *mode == "symlink",
+                ReplacePolicy::Recorded { mode } => matches!(*mode, "symlink" | "junction"),
                 ReplacePolicy::UserConfirmed => true,
             },
             TargetState::RealDir => match self {
@@ -532,6 +532,11 @@ pub struct Deployment {
     /// `None` after a link, when the target was already current, or when the
     /// digest could not be taken.
     pub written_digest: Option<String>,
+    /// For a copy written by this call, the tree OID written into
+    /// `cache_dir()/baselines.git` from the private staged copy before swap,
+    /// ready to be pinned under `refs/deployments/<deployment_id>`.
+    /// `None` for symlinks, no-ops, or when `BaseStore` is unavailable.
+    pub written_tree_oid: Option<String>,
 }
 
 /// [`sync_skill_with_fallback`] for a caller that journals the copy it writes
@@ -544,6 +549,91 @@ pub fn deploy_skill_with_fallback(
     fallback: LinkFallback,
 ) -> Result<Deployment> {
     deploy(source, target, mode, policy, fallback, true)
+}
+
+/// Deploy `source` into the location named by `deployment`, snapshot any
+/// written copy into `baselines.git` (`refs/deployments/<deployment_id>`),
+/// and persist the updated `deployments` row (`mode`, `source_hash`,
+/// `deployed_tree_oid`, `synced_at`, `status = "ok"`).
+pub fn deploy_and_record_deployment(
+    store: &crate::core::skill_store::SkillStore,
+    deployment: &crate::core::target_registry::DeploymentRecord,
+    source: &Path,
+    mode: SyncMode,
+    policy: ReplacePolicy<'_>,
+    fallback: LinkFallback,
+    source_hash: Option<String>,
+) -> Result<crate::core::target_registry::DeploymentRecord> {
+    let target = Path::new(&deployment.target_path);
+    let deployed = deploy_skill_with_fallback(source, target, mode, policy, fallback)?;
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let mut updated = deployment.clone();
+    updated.mode = deployed.mode.as_str().to_string();
+    updated.status = "ok".to_string();
+    updated.last_error = None;
+    updated.synced_at = Some(now);
+    updated.source_hash = source_hash;
+
+    if deployed.mode == SyncMode::Copy {
+        let tree_oid = match deployed.written_tree_oid {
+            Some(oid) => Some(oid),
+            None if can_use_base_store() => {
+                Some(crate::core::baseline::write_managed_deployment_tree(target).with_context(
+                    || {
+                        format!(
+                            "Could not snapshot copy deployment {} into base store",
+                            target.display()
+                        )
+                    },
+                )?)
+            }
+            None => None,
+        };
+        updated.deployed_tree_oid = tree_oid.clone();
+        let saved = store.upsert_deployment(&updated)?;
+        if let Some(oid) = &tree_oid {
+            if let Err(err) = crate::core::baseline::pin_deployment_tree(&saved.id, oid) {
+                let _ = store.clear_deployment_tree_oid(&saved.id);
+                return Err(err.context(format!(
+                    "Could not pin deployment base tree {oid} for {}",
+                    saved.id
+                )));
+            }
+        }
+        Ok(saved)
+    } else {
+        updated.deployed_tree_oid = None;
+        let saved = store.upsert_deployment(&updated)?;
+        if can_use_base_store() {
+            crate::core::baseline::forget_deployment_tree(&saved.id);
+        }
+        Ok(saved)
+    }
+}
+
+/// Typed error marker attached when a copy deployment fails to snapshot into
+/// the local `baselines.git` object store before swap (`R2-06`).
+#[derive(Debug)]
+pub(crate) struct CopySnapshotError(pub(crate) String);
+
+impl std::fmt::Display for CopySnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CopySnapshotError {}
+
+fn can_use_base_store() -> bool {
+    #[cfg(test)]
+    {
+        crate::core::central_repo::base_dir_override_active()
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 fn deploy(
@@ -567,6 +657,7 @@ fn deploy(
         return Ok(Deployment {
             mode,
             written_digest: None,
+            written_tree_oid: None,
         });
     }
 
@@ -601,10 +692,25 @@ fn deploy(
     #[cfg(test)]
     swap_step(SwapStep::Staged, target);
     // Taken while the copy is still private: once it is at the target, any
-    // program can change it before the caller looks.
+    // program can change it before the caller looks. Fail closed BEFORE swap if
+    // snapshotting the staged copy into the local base store fails (`R2-06`).
     let written_digest = (digest_copy && written == SyncMode::Copy)
         .then(|| staged_digest(&staged, target))
         .flatten();
+    let written_tree_oid = if digest_copy && written == SyncMode::Copy && can_use_base_store() {
+        match crate::core::baseline::write_managed_deployment_tree(&staged) {
+            Ok(oid) => Some(oid),
+            Err(err) => {
+                discard_staged(&staged);
+                return Err(err.context(CopySnapshotError(format!(
+                    "Failed to snapshot copy deployment staged for {} into local base store; the existing target was left as it was",
+                    target.display()
+                ))));
+            }
+        }
+    } else {
+        None
+    };
     if let Err(err) = swap_into_place(source, target, state, policy, &staged) {
         discard_staged(&staged);
         return Err(err);
@@ -614,6 +720,7 @@ fn deploy(
     Ok(Deployment {
         mode: written,
         written_digest,
+        written_tree_oid,
     })
 }
 
@@ -627,6 +734,84 @@ fn staged_digest(staged: &Path, target: &Path) -> Option<String> {
             );
             None
         }
+    }
+}
+
+/// Create a directory link (symlink, or Windows directory junction when
+/// `fallback == LinkFallback::JunctionThenCopy` and symlink privilege is absent)
+/// at `at`, never silently falling back to a copy.
+pub(crate) fn create_dir_link_only(
+    source: &Path,
+    at: &Path,
+    fallback: LinkFallback,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = fallback;
+        std::os::unix::fs::symlink(source, at)
+            .with_context(|| format!("Failed to create symlink {:?} -> {:?}", at, source))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        match create_dir_symlink(source, at) {
+            Ok(()) => Ok(()),
+            Err(err) if fallback == LinkFallback::Copy => Err(anyhow::Error::from(err).context(
+                format!(
+                    "Failed to create directory symlink {:?} -> {:?} (junction fallback is disallowed for this target)",
+                    at, source
+                ),
+            )),
+            Err(err) => junction::create(source, at).with_context(|| {
+                format!(
+                    "Failed to create directory symlink ({err}) or junction {:?} -> {:?}",
+                    at, source
+                )
+            }),
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = (source, at, fallback);
+        anyhow::bail!("Directory symlinks are not supported on this platform");
+    }
+}
+
+/// Bounded rename retry for transient Windows sharing-violation / antivirus
+/// locks during directory swaps (sm-5qn).
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const MAX_ATTEMPTS: usize = 6;
+        const BACKOFF_MS: u64 = 40;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let retryable = err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(
+                            err.raw_os_error(),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED)
+                        );
+                    if !retryable || attempt + 1 == MAX_ATTEMPTS {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        BACKOFF_MS * (attempt as u64 + 1),
+                    ));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
     }
 }
 
@@ -824,7 +1009,7 @@ fn put_back(backup: &Path, target: &Path) -> Result<()> {
 /// `std::fs::rename` replaces a file or a link at the destination (on Unix,
 /// an empty directory too), which would let a deployment overwrite whatever
 /// another program put at the path while it was being made.
-fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::MoveFileExW;

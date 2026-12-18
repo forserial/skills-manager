@@ -109,6 +109,25 @@ pub fn plan_manifests(
     upstream: &[BaselineFile],
     both_text: impl Fn(&str) -> Result<bool>,
 ) -> Result<MergePlan> {
+    plan_manifests_with_modes(base, local, upstream, None, None, None, both_text)
+}
+
+/// [`plan_manifests`] with optional per-path Unix executable bits (`CODEX-W2-19`).
+///
+/// When executable-bit maps are supplied, a mode-only change counts as a
+/// modification: changing a file's executable bit on one side while deleting it
+/// on the other produces `Hold(DeletedUpstream | DeletedLocally)` rather than a
+/// silent deletion, and adding identical bytes with different executable bits
+/// produces `Hold(AddedBoth)`.
+pub fn plan_manifests_with_modes(
+    base: &[BaselineFile],
+    local: &[BaselineFile],
+    upstream: &[BaselineFile],
+    base_exec: Option<&BTreeMap<String, bool>>,
+    local_exec: Option<&BTreeMap<String, bool>>,
+    upstream_exec: Option<&BTreeMap<String, bool>>,
+    both_text: impl Fn(&str) -> Result<bool>,
+) -> Result<MergePlan> {
     let index = |files: &[BaselineFile]| -> BTreeMap<String, String> {
         files
             .iter()
@@ -122,28 +141,49 @@ pub fn plan_manifests(
         .chain(upstream.keys())
         .collect();
 
+    let exec_eq = |left: Option<&BTreeMap<String, bool>>,
+                   right: Option<&BTreeMap<String, bool>>,
+                   path: &str|
+     -> bool {
+        match (left, right) {
+            (Some(l), Some(r)) => {
+                l.get(path).copied().unwrap_or(false) == r.get(path).copied().unwrap_or(false)
+            }
+            _ => true,
+        }
+    };
+
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
+        let local_same_exec = exec_eq(base_exec, local_exec, path);
+        let upstream_same_exec = exec_eq(base_exec, upstream_exec, path);
+        let sides_same_exec = exec_eq(local_exec, upstream_exec, path);
+
         let action = match (base.get(path), local.get(path), upstream.get(path)) {
-            (Some(b), Some(l), Some(u)) => match (l == b, u == b) {
-                (true, true) => FileAction::Keep,
-                (true, false) => FileAction::TakeUpstream,
-                (false, true) => FileAction::KeepLocal,
-                (false, false) if l == u => FileAction::TakeEither,
-                (false, false) if both_text(path)? => FileAction::Merge,
-                (false, false) => FileAction::Hold(ConflictKind::Binary),
-            },
+            (Some(b), Some(l), Some(u)) => {
+                let local_unchanged = l == b && local_same_exec;
+                let upstream_unchanged = u == b && upstream_same_exec;
+                match (local_unchanged, upstream_unchanged) {
+                    (true, true) => FileAction::Keep,
+                    (true, false) => FileAction::TakeUpstream,
+                    (false, true) => FileAction::KeepLocal,
+                    (false, false) if l == u && sides_same_exec => FileAction::TakeEither,
+                    (false, false) if l == u => FileAction::KeepLocal,
+                    (false, false) if both_text(path)? => FileAction::Merge,
+                    (false, false) => FileAction::Hold(ConflictKind::Binary),
+                }
+            }
             // Deleted upstream.
-            (Some(b), Some(l), None) if l == b => FileAction::Delete,
+            (Some(b), Some(l), None) if l == b && local_same_exec => FileAction::Delete,
             (Some(_), Some(_), None) => FileAction::Hold(ConflictKind::DeletedUpstream),
             // Deleted locally.
-            (Some(b), None, Some(u)) if u == b => FileAction::StaysDeleted,
+            (Some(b), None, Some(u)) if u == b && upstream_same_exec => FileAction::StaysDeleted,
             (Some(_), None, Some(_)) => FileAction::Hold(ConflictKind::DeletedLocally),
             (Some(_), None, None) => FileAction::BothDeleted,
             // Not in the baseline.
             (None, None, Some(_)) => FileAction::TakeUpstream,
             (None, Some(_), None) => FileAction::KeepLocal,
-            (None, Some(l), Some(u)) if l == u => FileAction::TakeEither,
+            (None, Some(l), Some(u)) if l == u && sides_same_exec => FileAction::TakeEither,
             (None, Some(_), Some(_)) => FileAction::Hold(ConflictKind::AddedBoth),
             (None, None, None) => continue,
         };

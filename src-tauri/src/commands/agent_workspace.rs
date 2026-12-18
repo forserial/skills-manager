@@ -931,6 +931,8 @@ mod tests {
             in_center: false,
             sync_status: "project_only".to_string(),
             center_skill_id: None,
+            deployment_id: None,
+            exact_sync_state: None,
             last_modified_at: None,
             content_hash: Some("same-hash".to_string()),
         };

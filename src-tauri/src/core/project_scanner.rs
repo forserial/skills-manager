@@ -53,6 +53,13 @@ pub struct ProjectSkillInfo {
     pub sync_status: String,
     #[serde(default)]
     pub center_skill_id: Option<String>,
+    /// Unified `deployments.id` when this project skill is tracked in `deployments`.
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    /// Exact sync classification from `target_sync::classify_deployment_sync`
+    /// (preserves legacy `sync_status` alongside it until Wave 3 UI migration).
+    #[serde(default)]
+    pub exact_sync_state: Option<String>,
     #[serde(skip_serializing)]
     pub last_modified_at: Option<i64>,
     #[serde(skip_serializing)]
@@ -458,6 +465,8 @@ fn read_skills_from_dir_recursive(
                 in_center: false,
                 sync_status: "project_only".to_string(),
                 center_skill_id: None,
+                deployment_id: None,
+                exact_sync_state: None,
                 last_modified_at,
                 content_hash,
             });
