@@ -107,7 +107,11 @@ pub fn read_linked_workspace_skills(
 
 fn should_skip_dir(root: &Path, dir: &Path) -> bool {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name.starts_with('.') {
+    if name.starts_with('.')
+        || name == "node_modules"
+        || name == "__pycache__"
+        || name == "venv"
+    {
         return true;
     }
 
@@ -165,7 +169,16 @@ fn read_skills_from_dir_recursive(
             continue;
         }
 
-        if skill_metadata::is_valid_skill_dir(&path) {
+        let dir_name_str = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if dir_name_str.starts_with('.')
+            || dir_name_str == "node_modules"
+            || dir_name_str == "__pycache__"
+            || dir_name_str == "venv"
+        {
+            continue;
+        }
+
+        if super::scanner::has_safe_skill_marker(&path) && skill_metadata::is_valid_skill_dir(&path) {
             let dir_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())

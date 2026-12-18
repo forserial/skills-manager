@@ -106,6 +106,29 @@ impl ToolAdapter {
             .unwrap_or(&self.relative_skills_dir)
     }
 
+    /// Whether this adapter reads workspace skills from `relative_dir` (normalized
+    /// with POSIX `/`), either as its primary project skills root or via the
+    /// cross-agent `.agents/skills` convention.
+    pub fn reads_project_relative_dir(&self, relative_dir: &str) -> bool {
+        let normalized = relative_dir.replace('\\', "/");
+        let normalized = normalized.trim_matches('/');
+        if normalized.is_empty() {
+            return false;
+        }
+        let primary = self.project_relative_skills_dir().replace('\\', "/");
+        if primary.trim_matches('/') == normalized {
+            return true;
+        }
+        if normalized == ".agents/skills" {
+            return self
+                .additional_scan_dirs
+                .iter()
+                .any(|dir| dir.replace('\\', "/").trim_matches('/') == ".agents/skills")
+                || self.key == "gemini_cli";
+        }
+        false
+    }
+
     /// Returns all directories to scan for skills: the primary skills_dir plus any additional scan dirs.
     pub fn all_scan_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.skills_dir()];
@@ -1074,6 +1097,18 @@ pub fn find_adapter_with_store(
         .map(custom_tool_adapter)
 }
 
+/// Returns all agent keys from `adapters` that read project skills from
+/// `relative_dir` (preserving adapter order, deduplicated).
+pub fn agents_reading_project_dir(adapters: &[ToolAdapter], relative_dir: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for adapter in adapters {
+        if adapter.reads_project_relative_dir(relative_dir) && !keys.contains(&adapter.key) {
+            keys.push(adapter.key.clone());
+        }
+    }
+    keys
+}
+
 /// Returns adapters that are installed and not in the disabled list.
 pub fn enabled_installed_adapters(
     store: &crate::core::skill_store::SkillStore,
@@ -1379,5 +1414,45 @@ mod tests {
         assert!(!adapter.is_custom);
         assert!(!adapter.recursive_scan);
         assert!(adapter.additional_scan_dirs.is_empty());
+    }
+
+    #[test]
+    fn agents_reading_project_dir_maps_shared_agents_dir_and_private_dirs() {
+        let mut adapters = default_tool_adapters();
+        adapters.push(super::custom_tool_adapter(CustomToolDef {
+            key: "freehand".to_string(),
+            display_name: "Freehand".to_string(),
+            skills_dir: "/tmp/freehand/skills".to_string(),
+            project_relative_skills_dir: Some(".freehand/skills".to_string()),
+            category: ToolCategory::Coding,
+            icon: None,
+        }));
+
+        let shared = super::agents_reading_project_dir(&adapters, ".agents/skills");
+        for expected in ["antigravity", "cline", "warp", "gitlab_duo", "codex", "gemini_cli"] {
+            assert!(
+                shared.contains(&expected.to_string()),
+                "expected {expected} to read .agents/skills, got {shared:?}"
+            );
+        }
+        assert!(!shared.contains(&"claude_code".to_string()));
+        assert!(!shared.contains(&"freehand".to_string()));
+
+        assert_eq!(
+            super::agents_reading_project_dir(&adapters, ".claude/skills"),
+            vec!["claude_code".to_string()]
+        );
+        assert_eq!(
+            super::agents_reading_project_dir(&adapters, ".freehand/skills"),
+            vec!["freehand".to_string()]
+        );
+        assert_eq!(
+            super::agents_reading_project_dir(&adapters, ".codex/skills"),
+            vec!["codex".to_string()]
+        );
+        assert_eq!(
+            super::agents_reading_project_dir(&adapters, ".gemini/skills"),
+            vec!["gemini_cli".to_string()]
+        );
     }
 }

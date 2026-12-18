@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 
 /// Current schema version. Bump this when adding a new migration.
-const LATEST_VERSION: u32 = 9;
+const LATEST_VERSION: u32 = 10;
 
 /// Run all pending migrations on the database.
 ///
@@ -56,6 +56,7 @@ fn migrate_step(conn: &Connection, from_version: u32) -> Result<()> {
         6 => migrate_v6_to_v7(conn),
         7 => migrate_v7_to_v8(conn),
         8 => migrate_v8_to_v9(conn),
+        9 => migrate_v9_to_v10(conn),
         _ => bail!("unknown migration version: {from_version}"),
     }
 }
@@ -338,6 +339,243 @@ fn migrate_v8_to_v9(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v9 → v10: additive, strictly device-local unified target schema
+/// (`deployment_targets`, `deployments`, `target_entries`) with deterministic
+/// backfill from `skill_targets` and linked `projects` rows. Never touches disk
+/// and keeps `skill_targets` intact for backward compatibility.
+fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
+    use super::target_registry::{
+        derive_global_skills_dir, derive_relative_path, ensure_global_deployment_target,
+        linked_workspace_target_id, load_global_tool_specs,
+    };
+    use std::collections::BTreeMap;
+
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS deployment_targets (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            agent_key TEXT NOT NULL,
+            instance_key TEXT,
+            project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+            display_name TEXT NOT NULL,
+            skills_dir TEXT NOT NULL UNIQUE,
+            disabled_dir TEXT,
+            recursive_scan INTEGER NOT NULL DEFAULT 0,
+            sync_mode_override TEXT,
+            auto_link_identical INTEGER NOT NULL DEFAULT 0,
+            discovery_source TEXT NOT NULL DEFAULT 'builtin',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_deployment_targets_kind ON deployment_targets(kind);
+        CREATE INDEX IF NOT EXISTS idx_deployment_targets_project ON deployment_targets(project_id);
+
+        CREATE TABLE IF NOT EXISTS deployments (
+            id TEXT PRIMARY KEY,
+            skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+            target_id TEXT NOT NULL REFERENCES deployment_targets(id) ON DELETE CASCADE,
+            relative_path TEXT NOT NULL,
+            target_path TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            status TEXT NOT NULL DEFAULT 'ok',
+            synced_at INTEGER,
+            last_error TEXT,
+            source_hash TEXT,
+            deployed_tree_oid TEXT,
+            UNIQUE(skill_id, target_id, relative_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_deployments_skill ON deployments(skill_id);
+        CREATE INDEX IF NOT EXISTS idx_deployments_target ON deployments(target_id);
+        CREATE INDEX IF NOT EXISTS idx_deployments_target_path ON deployments(target_path);
+
+        CREATE TABLE IF NOT EXISTS target_entries (
+            id TEXT PRIMARY KEY,
+            target_id TEXT NOT NULL REFERENCES deployment_targets(id) ON DELETE CASCADE,
+            relative_path TEXT NOT NULL,
+            found_path TEXT NOT NULL,
+            frontmatter_name TEXT,
+            fingerprint TEXT,
+            ownership_class TEXT NOT NULL,
+            matched_skill_id TEXT REFERENCES skills(id) ON DELETE SET NULL,
+            user_disposition TEXT NOT NULL DEFAULT 'inbox',
+            first_seen_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            UNIQUE(target_id, relative_path)
+        );
+        CREATE INDEX IF NOT EXISTS idx_target_entries_disposition
+            ON target_entries(user_disposition, ownership_class);
+        ",
+    )?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let specs = load_global_tool_specs(conn)?;
+
+    let has_skill_targets: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_targets')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_skill_targets {
+        struct LegacyRow {
+            id: String,
+            skill_id: String,
+            tool: String,
+            target_path: String,
+            mode: String,
+            status: String,
+            synced_at: Option<i64>,
+            last_error: Option<String>,
+            source_hash: Option<String>,
+        }
+
+        let legacy_rows: Vec<LegacyRow> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, skill_id, tool, target_path, mode, COALESCE(status, 'ok'),
+                        synced_at, last_error, source_hash
+                 FROM skill_targets
+                 ORDER BY tool ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(LegacyRow {
+                    id: row.get(0)?,
+                    skill_id: row.get(1)?,
+                    tool: row.get(2)?,
+                    target_path: row.get(3)?,
+                    mode: row.get(4)?,
+                    status: row.get(5)?,
+                    synced_at: row.get(6)?,
+                    last_error: row.get(7)?,
+                    source_hash: row.get(8)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let mut by_tool: BTreeMap<String, Vec<LegacyRow>> = BTreeMap::new();
+        for row in legacy_rows {
+            by_tool.entry(row.tool.clone()).or_default().push(row);
+        }
+
+        for (tool, rows) in by_tool {
+            let spec = specs.get(&tool);
+            let paths: Vec<&str> = rows.iter().map(|r| r.target_path.as_str()).collect();
+            let skills_dir = derive_global_skills_dir(&tool, spec, &paths);
+            let target_id = ensure_global_deployment_target(conn, &tool, spec, &skills_dir, now)?;
+
+            for row in rows {
+                let relative_path = derive_relative_path(&skills_dir, &row.target_path);
+                conn.execute(
+                    "INSERT INTO deployments (
+                        id, skill_id, target_id, relative_path, target_path, mode,
+                        enabled, status, synced_at, last_error, source_hash, deployed_tree_oid
+                     )
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, NULL)
+                     ON CONFLICT(skill_id, target_id, relative_path) DO UPDATE SET
+                        target_path = excluded.target_path,
+                        mode = excluded.mode,
+                        status = excluded.status,
+                        synced_at = excluded.synced_at,
+                        last_error = excluded.last_error,
+                        source_hash = excluded.source_hash",
+                    rusqlite::params![
+                        row.id,
+                        row.skill_id,
+                        target_id,
+                        relative_path,
+                        row.target_path,
+                        row.mode,
+                        row.status,
+                        row.synced_at,
+                        row.last_error,
+                        row.source_hash,
+                    ],
+                )?;
+            }
+        }
+    }
+
+    let has_projects: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_projects {
+        struct LinkedProjectRow {
+            id: String,
+            name: String,
+            path: String,
+            linked_agent_key: Option<String>,
+            linked_agent_name: Option<String>,
+            disabled_path: Option<String>,
+            created_at: Option<i64>,
+            updated_at: Option<i64>,
+        }
+
+        let linked_rows: Vec<LinkedProjectRow> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, path, linked_agent_key, linked_agent_name,
+                        disabled_path, created_at, updated_at
+                 FROM projects
+                 WHERE workspace_type = 'linked'
+                 ORDER BY sort_order ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(LinkedProjectRow {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    linked_agent_key: row.get(3)?,
+                    linked_agent_name: row.get(4)?,
+                    disabled_path: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        for row in linked_rows {
+            let target_id = linked_workspace_target_id(&row.id);
+            let agent_key = row
+                .linked_agent_key
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| row.name.to_lowercase());
+            let display_name = row
+                .linked_agent_name
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(row.name);
+            let created_at = row.created_at.unwrap_or(now);
+            let updated_at = row.updated_at.unwrap_or(created_at);
+
+            conn.execute(
+                "INSERT OR IGNORE INTO deployment_targets (
+                    id, kind, agent_key, instance_key, project_id, display_name,
+                    skills_dir, disabled_dir, recursive_scan, sync_mode_override,
+                    auto_link_identical, discovery_source, enabled, hidden,
+                    created_at, updated_at
+                 )
+                 VALUES (?1, 'linked_workspace', ?2, NULL, ?3, ?4, ?5, ?6, 1, NULL, 0, 'linked', 1, 0, ?7, ?8)",
+                rusqlite::params![
+                    target_id,
+                    agent_key,
+                    row.id,
+                    display_name,
+                    row.path,
+                    row.disabled_path,
+                    created_at,
+                    updated_at,
+                ],
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
 // ── Helpers ──
 
 fn add_column_if_missing(
@@ -406,6 +644,9 @@ mod tests {
         assert!(tables.contains(&"skill_tags".to_string()));
         assert!(tables.contains(&"scenario_skill_tools".to_string()));
         assert!(tables.contains(&"audit_log".to_string()));
+        assert!(tables.contains(&"deployment_targets".to_string()));
+        assert!(tables.contains(&"deployments".to_string()));
+        assert!(tables.contains(&"target_entries".to_string()));
     }
 
     #[test]
@@ -597,5 +838,205 @@ mod tests {
             msg.contains("newer than this app supports"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn v9_to_v10_backfills_nested_hermes_paths_and_linked_projects() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+
+        // Build a realistic v9 database by stepping v0..v9 without v10.
+        for version in 0..9 {
+            migrate_step(&conn, version).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9).unwrap();
+
+        conn.execute_batch(
+            r#"
+            INSERT INTO skills (id, name, source_type, central_path, enabled, created_at, updated_at, status)
+            VALUES
+                ('s-axolotl', 'axolotl', 'git', 'C:\center\axolotl', 1, 10, 10, 'ok'),
+                ('s-visual', 'visual-artifact-pilots', 'local', 'C:\center\visual-artifact-pilots', 1, 10, 10, 'ok'),
+                ('s-claude', 'grill-me', 'git', 'C:\center\grill-me', 1, 10, 10, 'ok');
+
+            INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, source_hash)
+            VALUES
+                ('t-h1', 's-axolotl', 'hermes', 'C:\Users\me\AppData\Local\hermes\skills\mlops\evaluation\axolotl', 'symlink', 'ok', 100, 'h1'),
+                ('t-h2', 's-visual', 'hermes', 'C:\Users\me\AppData\Local\hermes\skills\creative\visual-artifact-pilots', 'symlink', 'ok', 101, 'h2'),
+                ('t-c1', 's-claude', 'claude_code', 'C:\Users\me\.claude\skills\grill-me', 'symlink', 'ok', 102, 'h3');
+
+            INSERT INTO projects (id, name, path, workspace_type, linked_agent_key, linked_agent_name, disabled_path, sort_order, created_at, updated_at)
+            VALUES
+                ('p-proj', 'lingotorte', 'C:\workspace\lingotorte', 'project', NULL, NULL, NULL, 0, 50, 50),
+                ('p-linked', 'WSL Hermes', '\\wsl.localhost\openclaw\home\openclaw\.hermes\skills', 'linked', 'wsl-hermes', 'WSL Hermes', '\\wsl.localhost\openclaw\home\openclaw\.hermes\skills-disabled', 1, 60, 60);
+            "#,
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
+
+        // Hermes root must be the skills root, never `...\mlops\evaluation`.
+        let (hermes_dir, hermes_recursive, hermes_auto_link): (String, i32, i32) = conn
+            .query_row(
+                "SELECT skills_dir, recursive_scan, auto_link_identical
+                 FROM deployment_targets WHERE id = 'global:hermes'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(hermes_dir, r"C:\Users\me\AppData\Local\hermes\skills");
+        assert_eq!(hermes_recursive, 1);
+        assert_eq!(hermes_auto_link, 0);
+
+        // Nested relative paths are preserved verbatim with POSIX `/`.
+        let axolotl_rel: String = conn
+            .query_row(
+                "SELECT relative_path FROM deployments WHERE skill_id = 's-axolotl' AND target_id = 'global:hermes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(axolotl_rel, "mlops/evaluation/axolotl");
+
+        let visual_rel: String = conn
+            .query_row(
+                "SELECT relative_path FROM deployments WHERE skill_id = 's-visual' AND target_id = 'global:hermes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(visual_rel, "creative/visual-artifact-pilots");
+
+        // Flat global tool backfilled cleanly.
+        let (claude_dir, claude_rel): (String, String) = conn
+            .query_row(
+                "SELECT t.skills_dir, d.relative_path
+                 FROM deployments d JOIN deployment_targets t ON t.id = d.target_id
+                 WHERE d.skill_id = 's-claude'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(claude_dir, r"C:\Users\me\.claude\skills");
+        assert_eq!(claude_rel, "grill-me");
+
+        // Linked workspace backfilled; ordinary project waits for lazy reconcile.
+        let linked_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deployment_targets WHERE kind = 'linked_workspace' AND project_id = 'p-linked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked_count, 1);
+        let proj_target_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deployment_targets WHERE project_id = 'p-proj'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(proj_target_count, 0);
+
+        // Legacy skill_targets stays intact.
+        let legacy_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM skill_targets", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(legacy_count, 3);
+
+        // Re-running v9 -> v10 step is idempotent.
+        migrate_v9_to_v10(&conn).unwrap();
+        let dep_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM deployments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(dep_count, 3);
+
+        // Deleting a skill cascades its deployments.
+        conn.execute("DELETE FROM skills WHERE id = 's-axolotl'", [])
+            .unwrap();
+        let remaining_axolotl: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deployments WHERE skill_id = 's-axolotl'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_axolotl, 0);
+
+        // Deleting a linked project cascades its deployment_target.
+        conn.execute("DELETE FROM projects WHERE id = 'p-linked'", [])
+            .unwrap();
+        let remaining_linked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deployment_targets WHERE project_id = 'p-linked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_linked, 0);
+    }
+
+    #[test]
+    fn v9_to_v10_handles_single_nested_hermes_path_and_shared_global_root() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        for version in 0..9 {
+            migrate_step(&conn, version).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9).unwrap();
+
+        conn.execute_batch(
+            r#"
+            INSERT INTO skills (id, name, source_type, central_path, enabled, created_at, updated_at, status)
+            VALUES
+                ('s-only', 'foo', 'local', 'C:\center\foo', 1, 10, 10, 'ok'),
+                ('s-shared', 'shared', 'local', 'C:\center\shared', 1, 10, 10, 'ok');
+
+            INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at)
+            VALUES
+                ('t-h-only', 's-only', 'hermes', 'C:\Users\me\AppData\Local\hermes\skills\mlops\evaluation\foo', 'symlink', 'ok', 100),
+                ('t-cline', 's-shared', 'cline', 'C:\Users\me\.agents\skills\shared', 'symlink', 'ok', 100),
+                ('t-warp', 's-shared', 'warp', 'C:\Users\me\.agents\skills\shared', 'symlink', 'ok', 100);
+            "#,
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        let (skills_dir, rel): (String, String) = conn
+            .query_row(
+                "SELECT t.skills_dir, d.relative_path
+                 FROM deployments d JOIN deployment_targets t ON t.id = d.target_id
+                 WHERE d.skill_id = 's-only'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(skills_dir, r"C:\Users\me\AppData\Local\hermes\skills");
+        assert_eq!(rel, "mlops/evaluation/foo");
+
+        // Shared global root (cline + warp -> .agents/skills) maps to one deployment_target
+        // without violating UNIQUE(skills_dir) or UNIQUE(skill_id, target_id, relative_path).
+        let shared_targets: i64 = conn
+            .query_row(
+                r#"SELECT COUNT(*) FROM deployment_targets WHERE skills_dir = 'C:\Users\me\.agents\skills'"#,
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(shared_targets, 1);
+        let shared_deps: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deployments WHERE skill_id = 's-shared'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(shared_deps, 1);
     }
 }
