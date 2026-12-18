@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use super::project_scanner::ProjectSkillInfo;
+use super::scanner;
 use super::skill_metadata;
 use super::skill_store::{ProjectRecord, SkillRecord, SkillStore};
-use super::target_registry::{SkillDeploymentProjection, TargetKind};
+use super::target_registry::{self, SkillDeploymentProjection, TargetKind};
 use super::tool_adapters::{self, ToolAdapter};
 
 /// Diagnostic warning when a skill deployed into a project directory is also
@@ -75,6 +76,15 @@ struct ActiveProjectEntry {
     readers: Vec<String>,
 }
 
+/// One proposed skill deployment inside a `plan_project_deploy` batch.
+pub struct PlannedDeployCandidate<'a> {
+    pub skill: &'a SkillRecord,
+    pub agent_group: &'a str,
+    pub relative_dir: &'a str,
+    pub relative_path: &'a str,
+    pub target_path: &'a str,
+}
+
 fn normalized_frontmatter_key(name: &str) -> String {
     name.trim().to_ascii_lowercase()
 }
@@ -87,20 +97,53 @@ fn resolve_skill_frontmatter_name(dir: &Path, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.trim().to_string())
 }
 
+fn canonical_entry_identity(raw: &str) -> Option<(std::path::PathBuf, String)> {
+    let path = Path::new(raw);
+    let parent = path.parent()?;
+    let leaf = path.file_name()?.to_string_lossy().to_string();
+    let canon_parent = dunce::canonicalize(parent).ok()?;
+    #[cfg(windows)]
+    let leaf = leaf.to_lowercase();
+    Some((canon_parent, leaf))
+}
+
+/// True when `a` and `b` name the same directory entry on disk (including parent-dir
+/// aliases like macOS `/var` vs `/private/var` or Windows casing/separators),
+/// WITHOUT following the leaf symlink — so two distinct symlinks in global and
+/// project roots that both target the same central skill are still recognized as
+/// distinct entries (a real global+project double-load overlap).
+fn paths_refer_to_same_dir(a: &str, b: &str) -> bool {
+    if target_registry::same_platform_path(a, b) {
+        return true;
+    }
+    match (canonical_entry_identity(a), canonical_entry_identity(b)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        _ => false,
+    }
+}
+
 fn build_global_surfaces(
     global_deployments: &[SkillDeploymentProjection],
     skills_by_id: &HashMap<&str, &SkillRecord>,
 ) -> HashMap<String, Vec<GlobalSkillSurface>> {
     let mut by_agent: HashMap<String, Vec<GlobalSkillSurface>> = HashMap::new();
     for dep in global_deployments {
-        if dep.target_kind != TargetKind::GlobalAgent || !dep.enabled {
+        if dep.target_kind != TargetKind::GlobalAgent || !dep.enabled || dep.status != "ok" {
             continue;
         }
         let Some(skill) = skills_by_id.get(dep.skill_id.as_str()) else {
             continue;
         };
-        let frontmatter_name =
-            resolve_skill_frontmatter_name(Path::new(&skill.central_path), &skill.name);
+        let target_dir = Path::new(&dep.target_path);
+        // Only active global deployments present on disk with a valid skill marker
+        // can actually be loaded by the agent (`CODEX-19`).
+        if !target_dir.is_dir() || !scanner::has_safe_skill_marker(target_dir) {
+            continue;
+        }
+        // Read the live deployed `SKILL.md` frontmatter `name:` so an independently
+        // renamed global copy is detected accurately, falling back to the library
+        // name only when frontmatter `name:` is absent or unreadable.
+        let frontmatter_name = resolve_skill_frontmatter_name(target_dir, &skill.name);
         let normalized_name = normalized_frontmatter_key(&frontmatter_name);
         by_agent
             .entry(dep.agent_key.clone())
@@ -218,8 +261,159 @@ pub fn diagnose_project_skills_with_context(
     }
 }
 
+/// Non-blocking overlap and frontmatter name-collision warnings evaluated over
+/// the effective combined read set (existing active project skills + all proposed
+/// deployments in the current plan batch) (`CODEX-19`, `AGY-4`).
+pub fn diagnose_planned_deploy_batch(
+    project: &ProjectRecord,
+    existing_skills: &[ProjectSkillInfo],
+    all_managed: &[SkillRecord],
+    adapters: &[ToolAdapter],
+    all_deployments: &[SkillDeploymentProjection],
+    candidates: &[PlannedDeployCandidate<'_>],
+) -> Vec<Vec<String>> {
+    let skills_by_id: HashMap<&str, &SkillRecord> = all_managed
+        .iter()
+        .map(|skill| (skill.id.as_str(), skill))
+        .collect();
+    let global_by_agent = build_global_surfaces(all_deployments, &skills_by_id);
+
+    // Build effective active project entries: existing active skills + all proposed batch entries.
+    let mut effective_entries: Vec<ActiveProjectEntry> = existing_skills
+        .iter()
+        .filter(|skill| skill.enabled)
+        .map(|skill| {
+            let relative_dir = resolve_project_relative_dir(project, &skill.agent, adapters);
+            let readers = resolve_reading_agents(project, &skill.agent, &relative_dir, adapters);
+            let frontmatter_name =
+                resolve_skill_frontmatter_name(Path::new(&skill.path), &skill.name);
+            let normalized_name = normalized_frontmatter_key(&frontmatter_name);
+            ActiveProjectEntry {
+                agent_group: skill.agent.clone(),
+                relative_dir,
+                relative_path: skill.relative_path.clone(),
+                path: skill.path.clone(),
+                skill_id: skill.center_skill_id.clone(),
+                frontmatter_name,
+                normalized_name,
+                readers,
+            }
+        })
+        .collect();
+
+    let mut candidate_meta: Vec<(String, String, Vec<String>)> =
+        Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let candidate_name = resolve_skill_frontmatter_name(
+            Path::new(&candidate.skill.central_path),
+            &candidate.skill.name,
+        );
+        let candidate_norm = normalized_frontmatter_key(&candidate_name);
+        let readers = resolve_reading_agents(
+            project,
+            candidate.agent_group,
+            candidate.relative_dir,
+            adapters,
+        );
+        let already_in_effective = effective_entries
+            .iter()
+            .any(|e| paths_refer_to_same_dir(&e.path, candidate.target_path));
+        if !already_in_effective {
+            effective_entries.push(ActiveProjectEntry {
+                agent_group: candidate.agent_group.to_string(),
+                relative_dir: candidate.relative_dir.to_string(),
+                relative_path: candidate.relative_path.to_string(),
+                path: candidate.target_path.to_string(),
+                skill_id: Some(candidate.skill.id.clone()),
+                frontmatter_name: candidate_name.clone(),
+                normalized_name: candidate_norm.clone(),
+                readers: readers.clone(),
+            });
+        }
+        candidate_meta.push((candidate_name, candidate_norm, readers));
+    }
+
+    candidates
+        .iter()
+        .zip(candidate_meta)
+        .map(|(candidate, (candidate_name, candidate_norm, readers))| {
+            let mut warnings = Vec::new();
+            let mut same_skill_agents: Vec<String> = Vec::new();
+            let mut cross_name_agents: Vec<String> = Vec::new();
+
+            for agent_key in &readers {
+                let Some(globals) = global_by_agent.get(agent_key) else {
+                    continue;
+                };
+                for global in globals {
+                    if paths_refer_to_same_dir(candidate.target_path, &global.target_path) {
+                        continue;
+                    }
+                    if global.skill_id == candidate.skill.id {
+                        if !same_skill_agents.contains(agent_key) {
+                            same_skill_agents.push(agent_key.clone());
+                        }
+                    } else if !candidate_norm.is_empty()
+                        && global.normalized_name == candidate_norm
+                        && !cross_name_agents.contains(agent_key)
+                    {
+                        cross_name_agents.push(agent_key.clone());
+                    }
+                }
+            }
+
+            if !same_skill_agents.is_empty() {
+                warnings.push(format!(
+                    "Global + project overlap: \"{}\" is already deployed globally for {}",
+                    candidate_name,
+                    same_skill_agents.join(", ")
+                ));
+            }
+            if !cross_name_agents.is_empty() {
+                warnings.push(format!(
+                    "Cross-scope frontmatter name collision: \"{}\" matches a different global skill for {}",
+                    candidate_name,
+                    cross_name_agents.join(", ")
+                ));
+            }
+
+            if !candidate_norm.is_empty() {
+                let reader_set: BTreeSet<&str> = readers.iter().map(String::as_str).collect();
+                let mut colliding_paths: Vec<String> = Vec::new();
+                for other in &effective_entries {
+                    if paths_refer_to_same_dir(&other.path, candidate.target_path) {
+                        continue;
+                    }
+                    if other.normalized_name != candidate_norm {
+                        continue;
+                    }
+                    let shares_agent = other.relative_dir == candidate.relative_dir
+                        || other
+                            .readers
+                            .iter()
+                            .any(|agent| reader_set.contains(agent.as_str()));
+                    if shares_agent && !colliding_paths.contains(&other.relative_path) {
+                        colliding_paths.push(other.relative_path.clone());
+                    }
+                }
+                if !colliding_paths.is_empty() {
+                    colliding_paths.sort();
+                    warnings.push(format!(
+                        "Frontmatter name collision: \"{}\" matches active/planned project skill(s): {}",
+                        candidate_name,
+                        colliding_paths.join(", ")
+                    ));
+                }
+            }
+
+            warnings
+        })
+        .collect()
+}
+
 /// Non-blocking overlap and frontmatter name-collision warnings for a single
 /// candidate skill deployment during `plan_project_deploy`.
+#[allow(clippy::too_many_arguments)]
 pub fn diagnose_planned_deploy_warnings(
     project: &ProjectRecord,
     existing_skills: &[ProjectSkillInfo],
@@ -231,81 +425,28 @@ pub fn diagnose_planned_deploy_warnings(
     candidate_relative_dir: &str,
     candidate_target_path: &str,
 ) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let skills_by_id: HashMap<&str, &SkillRecord> = all_managed
-        .iter()
-        .map(|skill| (skill.id.as_str(), skill))
-        .collect();
-    let global_by_agent = build_global_surfaces(all_deployments, &skills_by_id);
-
-    let candidate_name = resolve_skill_frontmatter_name(
-        Path::new(&candidate_skill.central_path),
-        &candidate_skill.name,
-    );
-    let candidate_norm = normalized_frontmatter_key(&candidate_name);
-    let readers = resolve_reading_agents(
+    let rel_path = Path::new(candidate_target_path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| candidate_skill.name.clone());
+    let candidate = PlannedDeployCandidate {
+        skill: candidate_skill,
+        agent_group: candidate_agent_group,
+        relative_dir: candidate_relative_dir,
+        relative_path: &rel_path,
+        target_path: candidate_target_path,
+    };
+    diagnose_planned_deploy_batch(
         project,
-        candidate_agent_group,
-        candidate_relative_dir,
+        existing_skills,
+        all_managed,
         adapters,
-    );
-
-    let mut overlapping_agents: Vec<String> = Vec::new();
-    for agent_key in &readers {
-        let Some(globals) = global_by_agent.get(agent_key) else {
-            continue;
-        };
-        let has_overlap = globals.iter().any(|g| {
-            g.skill_id == candidate_skill.id
-                || (!candidate_norm.is_empty() && g.normalized_name == candidate_norm)
-        });
-        if has_overlap && !overlapping_agents.contains(agent_key) {
-            overlapping_agents.push(agent_key.clone());
-        }
-    }
-    if !overlapping_agents.is_empty() {
-        warnings.push(format!(
-            "Global + project overlap: \"{}\" is already deployed globally for {}",
-            candidate_name,
-            overlapping_agents.join(", ")
-        ));
-    }
-
-    if !candidate_norm.is_empty() {
-        let reader_set: BTreeSet<&str> = readers.iter().map(String::as_str).collect();
-        let mut colliding_paths: Vec<String> = Vec::new();
-        for existing in existing_skills.iter().filter(|s| s.enabled) {
-            if existing.path == candidate_target_path {
-                continue;
-            }
-            let existing_name =
-                resolve_skill_frontmatter_name(Path::new(&existing.path), &existing.name);
-            if normalized_frontmatter_key(&existing_name) != candidate_norm {
-                continue;
-            }
-            let existing_rel_dir =
-                resolve_project_relative_dir(project, &existing.agent, adapters);
-            let existing_readers =
-                resolve_reading_agents(project, &existing.agent, &existing_rel_dir, adapters);
-            let shares_agent = existing_rel_dir == candidate_relative_dir
-                || existing_readers
-                    .iter()
-                    .any(|agent| reader_set.contains(agent.as_str()));
-            if shares_agent && !colliding_paths.contains(&existing.relative_path) {
-                colliding_paths.push(existing.relative_path.clone());
-            }
-        }
-        if !colliding_paths.is_empty() {
-            colliding_paths.sort();
-            warnings.push(format!(
-                "Frontmatter name collision: \"{}\" matches existing project skill(s): {}",
-                candidate_name,
-                colliding_paths.join(", ")
-            ));
-        }
-    }
-
-    warnings
+        all_deployments,
+        &[candidate],
+    )
+    .into_iter()
+    .next()
+    .unwrap_or_default()
 }
 
 fn compute_overlaps(
@@ -321,6 +462,11 @@ fn compute_overlaps(
                 continue;
             };
             for global in globals {
+                // Never report a linked workspace or project pointing at a global
+                // root as overlapping with itself (`AGY-4`).
+                if paths_refer_to_same_dir(&entry.path, &global.target_path) {
+                    continue;
+                }
                 let same_skill = entry.skill_id.as_deref() == Some(global.skill_id.as_str());
                 let same_name = !entry.normalized_name.is_empty()
                     && entry.normalized_name == global.normalized_name;
@@ -329,8 +475,8 @@ fn compute_overlaps(
                 }
                 let dedup_key = (
                     agent_key.clone(),
-                    entry.path.clone(),
-                    global.target_path.clone(),
+                    target_registry::normalize_platform_dir_key(&entry.path),
+                    target_registry::normalize_platform_dir_key(&global.target_path),
                 );
                 if !seen.insert(dedup_key) {
                     continue;
@@ -591,16 +737,19 @@ mod tests {
         store.insert_skill(&fh_skill).unwrap();
 
         // Global deployments: ux-skill in antigravity + codex, fh-skill in freehand.
+        let global_ag = scratch.path().join("global/antigravity/skills/ux-skill");
+        let global_codex = scratch.path().join("global/codex/skills/ux-skill");
+        let global_fh = freehand_global.join("fh-skill");
+        write_skill(&global_ag, "ux-skill", "# ux");
+        write_skill(&global_codex, "ux-skill", "# ux");
+        write_skill(&global_fh, "fh-skill", "# fh");
+
         store
             .insert_target(&SkillTargetRecord {
                 id: "t-ag".to_string(),
                 skill_id: "s-ux".to_string(),
                 tool: "antigravity".to_string(),
-                target_path: scratch
-                    .path()
-                    .join("global/antigravity/skills/ux-skill")
-                    .to_string_lossy()
-                    .to_string(),
+                target_path: global_ag.to_string_lossy().to_string(),
                 mode: "symlink".to_string(),
                 status: "ok".to_string(),
                 synced_at: Some(10),
@@ -613,11 +762,7 @@ mod tests {
                 id: "t-codex".to_string(),
                 skill_id: "s-ux".to_string(),
                 tool: "codex".to_string(),
-                target_path: scratch
-                    .path()
-                    .join("global/codex/skills/ux-skill")
-                    .to_string_lossy()
-                    .to_string(),
+                target_path: global_codex.to_string_lossy().to_string(),
                 mode: "symlink".to_string(),
                 status: "ok".to_string(),
                 synced_at: Some(10),
@@ -630,7 +775,7 @@ mod tests {
                 id: "t-fh".to_string(),
                 skill_id: "s-fh".to_string(),
                 tool: "freehand".to_string(),
-                target_path: freehand_global.join("fh-skill").to_string_lossy().to_string(),
+                target_path: global_fh.to_string_lossy().to_string(),
                 mode: "copy".to_string(),
                 status: "ok".to_string(),
                 synced_at: Some(10),
@@ -719,5 +864,248 @@ mod tests {
             .map(|e| e.relative_path.as_str())
             .collect();
         assert_eq!(rels, vec!["handoff", "handoff-2"]);
+    }
+
+    #[test]
+    fn r1_agy4_shared_global_roots_report_both_readers_and_skip_self_overlap() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let shared_center = scratch.path().join("center/shared-skill");
+        write_skill(&shared_center, "shared-skill", "# shared");
+        let shared_skill = make_skill_record("s-shared", "shared-skill", &shared_center);
+        store.insert_skill(&shared_skill).unwrap();
+
+        // Deploy globally to BOTH `cline` and `warp` at the exact same `~/.agents/skills/shared-skill`.
+        let shared_global_root = scratch.path().join("home/.agents/skills");
+        let shared_global_skill = shared_global_root.join("shared-skill");
+        write_skill(&shared_global_skill, "shared-skill", "# shared");
+        for (id, tool) in [("t-cline", "cline"), ("t-warp", "warp")] {
+            store
+                .insert_target(&SkillTargetRecord {
+                    id: id.to_string(),
+                    skill_id: "s-shared".to_string(),
+                    tool: tool.to_string(),
+                    target_path: shared_global_skill.to_string_lossy().to_string(),
+                    mode: "symlink".to_string(),
+                    status: "ok".to_string(),
+                    synced_at: Some(10),
+                    last_error: None,
+                    source_hash: None,
+                })
+                .unwrap();
+        }
+
+        // Project copy in `.agents/skills/shared-skill` must report BOTH `cline` AND `warp`.
+        let repo = scratch.path().join("repo");
+        let proj_skill = repo.join(".agents/skills/shared-skill");
+        write_skill(&proj_skill, "shared-skill", "# shared");
+        let project = ProjectRecord {
+            id: "p-shared".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            workspace_type: "project".to_string(),
+            linked_agent_key: None,
+            linked_agent_name: None,
+            disabled_path: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let diag = diagnose_project_skills(
+            &store,
+            &project,
+            &[make_project_skill(
+                &proj_skill,
+                "shared-skill",
+                "shared-skill",
+                "antigravity",
+                Some("s-shared"),
+                true,
+            )],
+            std::slice::from_ref(&shared_skill),
+        )
+        .unwrap();
+        let agents: Vec<&str> = diag.overlaps.iter().map(|o| o.agent_key.as_str()).collect();
+        assert!(agents.contains(&"cline"), "expected cline overlap, got {agents:?}");
+        assert!(agents.contains(&"warp"), "expected warp overlap, got {agents:?}");
+
+        // Linked workspace pointing directly at `shared_global_root` must NOT report self-overlaps.
+        let linked = ProjectRecord {
+            id: "p-linked".to_string(),
+            name: "Cline Global".to_string(),
+            path: shared_global_root.to_string_lossy().to_string(),
+            workspace_type: "linked".to_string(),
+            linked_agent_key: Some("cline".to_string()),
+            linked_agent_name: Some("Cline Global".to_string()),
+            disabled_path: None,
+            sort_order: 1,
+            created_at: 2,
+            updated_at: 2,
+        };
+        let linked_diag = diagnose_project_skills(
+            &store,
+            &linked,
+            &[make_project_skill(
+                &shared_global_skill,
+                "shared-skill",
+                "shared-skill",
+                "cline",
+                Some("s-shared"),
+                true,
+            )],
+            &[shared_skill],
+        )
+        .unwrap();
+        assert!(
+            linked_diag.overlaps.is_empty(),
+            "linked workspace pointing at global root must not self-overlap: {:?}",
+            linked_diag.overlaps
+        );
+    }
+
+    #[test]
+    fn r1_codex19_excludes_inactive_global_reads_live_frontmatter_and_catches_batch_collisions() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let center_a = scratch.path().join("center/handoff");
+        let center_b = scratch.path().join("center/handoff-2");
+        let center_g = scratch.path().join("center/global-orig");
+        write_skill(&center_a, "handoff", "# A");
+        write_skill(&center_b, "handoff", "# B");
+        write_skill(&center_g, "global-orig", "# G");
+
+        let skill_a = make_skill_record("s-a", "handoff", &center_a);
+        let skill_b = make_skill_record("s-b", "handoff-2", &center_b);
+        let skill_g = make_skill_record("s-g", "global-orig", &center_g);
+        store.insert_skill(&skill_a).unwrap();
+        store.insert_skill(&skill_b).unwrap();
+        store.insert_skill(&skill_g).unwrap();
+
+        // 1. Inactive global deployment (missing on disk) must NOT trigger overlap warnings.
+        let missing_global = scratch.path().join("global/claude/skills/handoff");
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-missing".to_string(),
+                skill_id: "s-a".to_string(),
+                tool: "claude_code".to_string(),
+                target_path: missing_global.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        // 2. Active global copy independently renamed on disk to `name: handoff` (while central is `global-orig`).
+        let live_renamed_global = scratch.path().join("global/cursor/skills/global-orig");
+        write_skill(&live_renamed_global, "handoff", "# Renamed live on disk");
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-live-renamed".to_string(),
+                skill_id: "s-g".to_string(),
+                tool: "cursor".to_string(),
+                target_path: live_renamed_global.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let repo = scratch.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let project = ProjectRecord {
+            id: "p-1".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            workspace_type: "project".to_string(),
+            linked_agent_key: None,
+            linked_agent_name: None,
+            disabled_path: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let adapters = tool_adapters::all_tool_adapters(&store);
+        let all_deployments = store.list_all_skill_deployment_projections().unwrap();
+        let all_managed = vec![skill_a.clone(), skill_b.clone(), skill_g.clone()];
+
+        // 3. Batch plan deploying `handoff` + `handoff-2` together to `.claude/skills`:
+        //    - NO global overlap (claude global is missing on disk).
+        //    - BOTH entries get frontmatter name collision warnings against each other!
+        let target_a = repo.join(".claude/skills/handoff").to_string_lossy().to_string();
+        let target_b = repo.join(".claude/skills/handoff-2").to_string_lossy().to_string();
+        let batch_warnings = diagnose_planned_deploy_batch(
+            &project,
+            &[],
+            &all_managed,
+            &adapters,
+            &all_deployments,
+            &[
+                PlannedDeployCandidate {
+                    skill: &skill_a,
+                    agent_group: "claude_code",
+                    relative_dir: ".claude/skills",
+                    relative_path: "handoff",
+                    target_path: &target_a,
+                },
+                PlannedDeployCandidate {
+                    skill: &skill_b,
+                    agent_group: "claude_code",
+                    relative_dir: ".claude/skills",
+                    relative_path: "handoff-2",
+                    target_path: &target_b,
+                },
+            ],
+        );
+        assert_eq!(batch_warnings.len(), 2);
+        assert!(
+            !batch_warnings[0].iter().any(|w| w.contains("Global + project overlap")),
+            "missing global path must not trigger overlap: {:?}",
+            batch_warnings[0]
+        );
+        assert!(
+            batch_warnings[0]
+                .iter()
+                .any(|w| w.contains("Frontmatter name collision") && w.contains("handoff-2")),
+            "first batch item must warn about second: {:?}",
+            batch_warnings[0]
+        );
+        assert!(
+            batch_warnings[1]
+                .iter()
+                .any(|w| w.contains("Frontmatter name collision") && w.contains("handoff")),
+            "second batch item must warn about first: {:?}",
+            batch_warnings[1]
+        );
+
+        // 4. Planning `skill_a` (`name: handoff`) for `cursor` detects the cross-scope
+        //    frontmatter collision with `skill_g`'s live-renamed global copy!
+        let cursor_target = repo.join(".cursor/skills/handoff").to_string_lossy().to_string();
+        let cursor_warnings = diagnose_planned_deploy_batch(
+            &project,
+            &[],
+            &all_managed,
+            &adapters,
+            &all_deployments,
+            &[PlannedDeployCandidate {
+                skill: &skill_a,
+                agent_group: "cursor",
+                relative_dir: ".cursor/skills",
+                relative_path: "handoff",
+                target_path: &cursor_target,
+            }],
+        );
+        assert!(
+            cursor_warnings[0]
+                .iter()
+                .any(|w| w.contains("Cross-scope frontmatter name collision") && w.contains("cursor")),
+            "expected cross-scope collision from live-renamed global copy: {:?}",
+            cursor_warnings[0]
+        );
     }
 }

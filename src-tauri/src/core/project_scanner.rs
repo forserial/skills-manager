@@ -42,37 +42,177 @@ pub struct ProjectSkillInfo {
     pub content_hash: Option<String>,
 }
 
-/// Read skills from all configured agents' project-level skill directories.
-pub fn read_project_skills(
+/// A broken symlink or NTFS junction discovered inside a project or linked
+/// skills directory whose target no longer resolves on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DanglingSkillEntry {
+    pub agent: String,
+    pub relative_path: String,
+    pub path: String,
+    pub enabled: bool,
+}
+
+/// Scan completeness report for one agent skills directory pair (`skills` + `skills-disabled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirScanReport {
+    pub agent: String,
+    pub relative_skills_dir: String,
+    /// True only when both the enabled and disabled directories were read without
+    /// I/O errors (a cleanly absent directory `NotFound` counts as complete).
+    pub complete: bool,
+    pub error: Option<String>,
+}
+
+/// Complete workspace scan result distinguishing offline/unreadable roots and
+/// dangling links from genuinely empty directories so reconciliation never prunes
+/// durable records on partial or offline scans.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceScanReport {
+    pub root_accessible: bool,
+    pub skills: Vec<ProjectSkillInfo>,
+    pub dangling_links: Vec<DanglingSkillEntry>,
+    pub dir_reports: Vec<DirScanReport>,
+}
+
+impl WorkspaceScanReport {
+    pub fn is_agent_dir_complete(&self, agent: &str) -> bool {
+        self.root_accessible
+            && self
+                .dir_reports
+                .iter()
+                .find(|r| r.agent == agent)
+                .is_some_and(|r| r.complete)
+    }
+}
+
+fn is_windows_junction(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        junction::exists(path).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Scan all configured agents' project-level skill directories and report scan
+/// completeness alongside any dangling symlinks or junctions.
+pub fn scan_project_workspace(
     project_path: &Path,
     agent_configs: &[AgentSkillConfig],
-) -> Vec<ProjectSkillInfo> {
-    let mut skills = Vec::new();
+) -> WorkspaceScanReport {
+    if std::fs::read_dir(project_path).is_err() {
+        return WorkspaceScanReport {
+            root_accessible: false,
+            ..Default::default()
+        };
+    }
+
+    let mut report = WorkspaceScanReport {
+        root_accessible: true,
+        ..Default::default()
+    };
 
     for config in agent_configs {
         let skills_dir = project_path.join(&config.relative_skills_dir);
         let disabled_dir = project_path.join(format!("{}-disabled", &config.relative_skills_dir));
 
-        read_skills_from_dir(
+        let enabled_err = read_skills_from_dir_detailed(
             &skills_dir,
             true,
             &config.key,
             &config.display_name,
-            &mut skills,
+            &mut report.skills,
+            &mut report.dangling_links,
             true,
         );
-        read_skills_from_dir(
+        let disabled_err = read_skills_from_dir_detailed(
             &disabled_dir,
             false,
             &config.key,
             &config.display_name,
-            &mut skills,
+            &mut report.skills,
+            &mut report.dangling_links,
             true,
         );
+        let error = enabled_err.or(disabled_err);
+        report.dir_reports.push(DirScanReport {
+            agent: config.key.clone(),
+            relative_skills_dir: config.relative_skills_dir.clone(),
+            complete: error.is_none(),
+            error,
+        });
     }
 
-    skills.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    skills
+    report
+        .skills
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    report
+}
+
+/// Scan a linked workspace root (and optional disabled root) with completeness
+/// and dangling-link reporting.
+pub fn scan_linked_workspace(
+    skills_root: &Path,
+    disabled_root: Option<&Path>,
+    agent_key: &str,
+    agent_display_name: &str,
+    recursive: bool,
+) -> WorkspaceScanReport {
+    if std::fs::read_dir(skills_root).is_err() {
+        return WorkspaceScanReport {
+            root_accessible: false,
+            ..Default::default()
+        };
+    }
+
+    let mut report = WorkspaceScanReport {
+        root_accessible: true,
+        ..Default::default()
+    };
+
+    let enabled_err = read_skills_from_dir_detailed(
+        skills_root,
+        true,
+        agent_key,
+        agent_display_name,
+        &mut report.skills,
+        &mut report.dangling_links,
+        recursive,
+    );
+    let disabled_err = disabled_root.and_then(|root| {
+        read_skills_from_dir_detailed(
+            root,
+            false,
+            agent_key,
+            agent_display_name,
+            &mut report.skills,
+            &mut report.dangling_links,
+            recursive,
+        )
+    });
+    let error = enabled_err.or(disabled_err);
+    report.dir_reports.push(DirScanReport {
+        agent: agent_key.to_string(),
+        relative_skills_dir: skills_root.to_string_lossy().to_string(),
+        complete: error.is_none(),
+        error,
+    });
+
+    report
+        .skills
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    report
+}
+
+/// Read skills from all configured agents' project-level skill directories.
+pub fn read_project_skills(
+    project_path: &Path,
+    agent_configs: &[AgentSkillConfig],
+) -> Vec<ProjectSkillInfo> {
+    scan_project_workspace(project_path, agent_configs).skills
 }
 
 pub fn read_linked_workspace_skills(
@@ -82,27 +222,14 @@ pub fn read_linked_workspace_skills(
     agent_display_name: &str,
     recursive: bool,
 ) -> Vec<ProjectSkillInfo> {
-    let mut skills = Vec::new();
-    read_skills_from_dir(
+    scan_linked_workspace(
         skills_root,
-        true,
+        disabled_root,
         agent_key,
         agent_display_name,
-        &mut skills,
         recursive,
-    );
-    if let Some(disabled_root) = disabled_root {
-        read_skills_from_dir(
-            disabled_root,
-            false,
-            agent_key,
-            agent_display_name,
-            &mut skills,
-            recursive,
-        );
-    }
-    skills.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    skills
+    )
+    .skills
 }
 
 fn should_skip_dir(root: &Path, dir: &Path) -> bool {
@@ -122,21 +249,32 @@ fn should_skip_dir(root: &Path, dir: &Path) -> bool {
     dir != root && dir.join("skills").is_dir()
 }
 
-fn read_skills_from_dir(
+fn read_skills_from_dir_detailed(
     dir: &Path,
     enabled: bool,
     agent: &str,
     agent_display_name: &str,
     skills: &mut Vec<ProjectSkillInfo>,
+    dangling_links: &mut Vec<DanglingSkillEntry>,
     recursive: bool,
-) {
+) -> Option<String> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => return Some(format!("failed to inspect {}: {err}", dir.display())),
+    };
     if !dir.is_dir() {
-        return;
+        if meta.file_type().is_symlink() || is_windows_junction(dir) {
+            return Some(format!("dangling skills root symlink: {}", dir.display()));
+        }
+        return Some(format!("skills root is not a directory: {}", dir.display()));
     }
+
     let mut visited = std::collections::HashSet::new();
     if let Ok(canon) = std::fs::canonicalize(dir) {
         visited.insert(canon);
     }
+    let mut first_error: Option<String> = None;
     read_skills_from_dir_recursive(
         dir,
         dir,
@@ -144,11 +282,15 @@ fn read_skills_from_dir(
         agent,
         agent_display_name,
         skills,
+        dangling_links,
         &mut visited,
         recursive,
+        &mut first_error,
     );
+    first_error
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_skills_from_dir_recursive(
     root: &Path,
     current: &Path,
@@ -156,25 +298,70 @@ fn read_skills_from_dir_recursive(
     agent: &str,
     agent_display_name: &str,
     skills: &mut Vec<ProjectSkillInfo>,
+    dangling_links: &mut Vec<DanglingSkillEntry>,
     visited: &mut std::collections::HashSet<PathBuf>,
     recursive: bool,
+    first_error: &mut Option<String>,
 ) {
-    let Ok(entries) = std::fs::read_dir(current) else {
-        return;
+    let entries = match std::fs::read_dir(current) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if first_error.is_none() {
+                *first_error = Some(format!("failed to read {}: {err}", current.display()));
+            }
+            return;
+        }
     };
 
-    for entry in entries.filter_map(|e| e.ok()) {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                if first_error.is_none() {
+                    *first_error = Some(format!("failed to read entry in {}: {err}", current.display()));
+                }
+                continue;
+            }
+        };
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
         let dir_name_str = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if dir_name_str.starts_with('.')
             || dir_name_str == "node_modules"
             || dir_name_str == "__pycache__"
             || dir_name_str == "venv"
         {
+            continue;
+        }
+
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                if first_error.is_none() {
+                    *first_error = Some(format!("failed to stat {}: {err}", path.display()));
+                }
+                continue;
+            }
+        };
+
+        let is_link = meta.file_type().is_symlink() || is_windows_junction(&path);
+        if is_link && !path.is_dir() {
+            if !path.exists() {
+                let relative_path = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                dangling_links.push(DanglingSkillEntry {
+                    agent: agent.to_string(),
+                    relative_path,
+                    path: path.to_string_lossy().to_string(),
+                    enabled,
+                });
+            }
+            continue;
+        }
+
+        if !path.is_dir() {
             continue;
         }
 
@@ -236,7 +423,12 @@ fn read_skills_from_dir_recursive(
 
         let canon = match std::fs::canonicalize(&path) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(err) => {
+                if first_error.is_none() {
+                    *first_error = Some(format!("failed to resolve {}: {err}", path.display()));
+                }
+                continue;
+            }
         };
         if !visited.insert(canon) {
             continue;
@@ -248,8 +440,10 @@ fn read_skills_from_dir_recursive(
             agent,
             agent_display_name,
             skills,
+            dangling_links,
             visited,
             recursive,
+            first_error,
         );
     }
 }
