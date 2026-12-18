@@ -7,6 +7,9 @@ use std::collections::HashMap;
 use super::skill_store::{SkillStore, SkillTargetRecord};
 use super::tool_adapters::{self, CustomToolDef};
 
+#[path = "hermes_profiles.rs"]
+pub mod hermes_profiles;
+
 /// Classification of a skill deployment root on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -797,6 +800,39 @@ pub fn linked_workspace_target_id(project_id: &str) -> String {
     format!("linked:{project_id}")
 }
 
+/// Deterministic `deployment_targets.id` for an agent instance (e.g. Hermes profile or WSL instance).
+pub fn agent_instance_target_id(agent_key: &str, instance_key: &str) -> String {
+    format!("instance:{agent_key}:{instance_key}")
+}
+
+/// True when `raw` is a WSL UNC path (`\\wsl.localhost\<distro>\...`, `\\wsl$\<distro>\...`,
+/// or forward-slash equivalents). Purely lexical — never touches the filesystem or wakes WSL.
+pub fn is_wsl_unc_path(raw: &str) -> bool {
+    matches!(split_lexical_path(raw.trim()).0, LexicalPathFlavor::WslUnc)
+}
+
+/// Extract the WSL distribution name from a WSL UNC path (purely lexical, never wakes WSL).
+pub fn wsl_distro_from_unc_path(raw: &str) -> Option<String> {
+    let (flavor, prefix, _, _) = split_lexical_path(raw.trim());
+    if flavor != LexicalPathFlavor::WslUnc {
+        return None;
+    }
+    let parts: Vec<&str> = prefix
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    parts.get(1).map(|distro| (*distro).to_string())
+}
+
+/// True when relative paths beneath `root_path` should be compared case-insensitively
+/// (native Windows drives and SMB UNC shares; false for POSIX and WSL Linux paths).
+pub(crate) fn path_uses_case_insensitive_segments(root_path: &str) -> bool {
+    split_lexical_path(root_path.trim())
+        .0
+        .segments_case_insensitive()
+}
+
 /// List all `global_agent` target rows for `tool`, primary (`global:<tool>`) first.
 fn list_global_agent_targets_for_tool_in_conn(
     conn: &Connection,
@@ -1304,6 +1340,55 @@ pub(crate) fn upsert_deployment_in_conn(
     Ok(inserted)
 }
 
+/// Upsert a deployment and, when its parent target is a `global_agent`,
+/// keep the legacy `skill_targets` projection synchronized inside the same transaction.
+pub(crate) fn upsert_deployment_with_legacy_sync_in_conn(
+    conn: &Connection,
+    deployment: &DeploymentRecord,
+    overwrite_tree_oid: bool,
+) -> rusqlite::Result<DeploymentRecord> {
+    let saved = upsert_deployment_in_conn(conn, deployment, overwrite_tree_oid).map_err(|err| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(err.to_string())))
+    })?;
+
+    let global_agent: Option<String> = conn
+        .query_row(
+            "SELECT agent_key FROM deployment_targets WHERE id = ?1 AND kind = 'global_agent'",
+            params![saved.target_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(tool) = global_agent {
+        conn.execute(
+            "INSERT INTO skill_targets (
+                id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(skill_id, tool) DO UPDATE SET
+                target_path = excluded.target_path,
+                mode = excluded.mode,
+                status = excluded.status,
+                synced_at = excluded.synced_at,
+                last_error = excluded.last_error,
+                source_hash = excluded.source_hash",
+            params![
+                saved.id,
+                saved.skill_id,
+                tool,
+                saved.target_path,
+                saved.mode,
+                saved.status,
+                saved.synced_at,
+                saved.last_error,
+                saved.source_hash,
+            ],
+        )?;
+    }
+
+    Ok(saved)
+}
+
 fn map_target_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeploymentTargetRecord> {
     let kind_raw: String = row.get(1)?;
     let kind = TargetKind::parse(&kind_raw).map_err(|err| {
@@ -1570,6 +1655,86 @@ pub(crate) fn upsert_deployment_target_in_conn(
     let mut saved = target.clone();
     saved.skills_dir = display_skills_dir;
     Ok(saved)
+}
+
+/// Upsert an auto-discovered target while preserving existing user toggles
+/// (`enabled`, `auto_link_identical`, `hidden`, `sync_mode_override`) when the
+/// row already exists in SQLite.
+pub(crate) fn upsert_discovered_target_preserving_prefs_in_conn(
+    conn: &Connection,
+    target: &DeploymentTargetRecord,
+) -> rusqlite::Result<DeploymentTargetRecord> {
+    let display_skills_dir = trim_display_dir(&target.skills_dir);
+    let normalized_skills_dir = normalize_platform_dir_key(&display_skills_dir);
+
+    let existing: Option<DeploymentTargetRecord> = conn
+        .query_row(
+            &format!("SELECT {TARGET_COLUMNS} FROM deployment_targets WHERE id = ?1"),
+            params![target.id],
+            map_target_row,
+        )
+        .optional()?
+        .or_else(|| {
+            conn.query_row(
+                &format!(
+                    "SELECT {TARGET_COLUMNS}
+                     FROM deployment_targets
+                     WHERE kind = ?1 AND agent_key = ?2
+                       AND COALESCE(instance_key, '') = COALESCE(?3, '')
+                       AND COALESCE(project_id, '') = COALESCE(?4, '')"
+                ),
+                params![
+                    target.kind.as_str(),
+                    target.agent_key,
+                    target.instance_key,
+                    target.project_id,
+                ],
+                map_target_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+        });
+
+    if let Some(prev) = existing {
+        if prev.kind != target.kind || prev.project_id != target.project_id {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing cross-kind/cross-project target overwrite for '{}' ({} -> {})",
+                        prev.id,
+                        prev.kind.as_str(),
+                        target.kind.as_str()
+                    ),
+                ),
+            )));
+        }
+        conn.execute(
+            "UPDATE deployment_targets
+             SET display_name = ?1, skills_dir = ?2, normalized_skills_dir = ?3,
+                 disabled_dir = ?4, recursive_scan = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                target.display_name,
+                display_skills_dir,
+                normalized_skills_dir,
+                target.disabled_dir,
+                i32::from(target.recursive_scan),
+                target.updated_at,
+                prev.id,
+            ],
+        )?;
+        let mut saved = prev;
+        saved.display_name = target.display_name.clone();
+        saved.skills_dir = display_skills_dir;
+        saved.disabled_dir = target.disabled_dir.clone();
+        saved.recursive_scan = target.recursive_scan;
+        saved.updated_at = target.updated_at;
+        return Ok(saved);
+    }
+
+    upsert_deployment_target_in_conn(conn, target)
 }
 
 pub(crate) fn delete_deployment_target_in_conn(
@@ -1988,6 +2153,18 @@ impl SkillStore {
         self.in_write_transaction(|conn| upsert_deployment_target_in_conn(conn, target))
     }
 
+    /// Upsert an auto-discovered target while preserving user-controlled toggles
+    /// (`enabled`, `auto_link_identical`, `hidden`, `sync_mode_override`) if the
+    /// target row already exists in SQLite.
+    pub fn upsert_discovered_target_preserving_prefs(
+        &self,
+        target: &DeploymentTargetRecord,
+    ) -> Result<DeploymentTargetRecord> {
+        self.in_write_transaction(|conn| {
+            upsert_discovered_target_preserving_prefs_in_conn(conn, target)
+        })
+    }
+
     pub fn delete_deployment_target(&self, id: &str) -> Result<bool> {
         self.in_write_transaction(|conn| delete_deployment_target_in_conn(conn, id))
     }
@@ -2061,48 +2238,7 @@ impl SkillStore {
     /// the legacy `skill_targets` projection synchronized inside the same transaction.
     pub fn upsert_deployment(&self, deployment: &DeploymentRecord) -> Result<DeploymentRecord> {
         let saved = self.in_write_transaction(|conn| {
-            let saved = upsert_deployment_in_conn(conn, deployment, true).map_err(|err| {
-                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
-                    err.to_string(),
-                )))
-            })?;
-
-            let global_agent: Option<String> = conn
-                .query_row(
-                    "SELECT agent_key FROM deployment_targets WHERE id = ?1 AND kind = 'global_agent'",
-                    params![saved.target_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-
-            if let Some(tool) = global_agent {
-                conn.execute(
-                    "INSERT INTO skill_targets (
-                        id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
-                     )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(skill_id, tool) DO UPDATE SET
-                        target_path = excluded.target_path,
-                        mode = excluded.mode,
-                        status = excluded.status,
-                        synced_at = excluded.synced_at,
-                        last_error = excluded.last_error,
-                        source_hash = excluded.source_hash",
-                    params![
-                        saved.id,
-                        saved.skill_id,
-                        tool,
-                        saved.target_path,
-                        saved.mode,
-                        saved.status,
-                        saved.synced_at,
-                        saved.last_error,
-                        saved.source_hash,
-                    ],
-                )?;
-            }
-
-            Ok(saved)
+            upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)
         })?;
         Ok(saved)
     }
@@ -2334,6 +2470,48 @@ impl SkillStore {
             saved.id = persisted_id;
             saved.relative_path = relative_path;
             Ok(saved)
+        })
+    }
+
+    pub fn get_target_entry(&self, entry_id: &str) -> Result<Option<TargetEntryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
+                params![entry_id],
+                map_entry_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn set_target_entry_disposition_by_id(
+        &self,
+        entry_id: &str,
+        disposition: UserDisposition,
+    ) -> Result<Option<TargetEntryRecord>> {
+        self.in_write_transaction(|conn| {
+            let now = chrono::Utc::now().timestamp_millis();
+            let changed = conn.execute(
+                "UPDATE target_entries
+                 SET user_disposition = ?1,
+                     ownership_class = CASE
+                         WHEN ?1 = 'external_owned' THEN 'third_party'
+                         ELSE ownership_class
+                     END,
+                     last_seen_at = ?2
+                 WHERE id = ?3",
+                params![disposition.as_str(), now, entry_id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            conn.query_row(
+                &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
+                params![entry_id],
+                map_entry_row,
+            )
+            .optional()
         })
     }
 
