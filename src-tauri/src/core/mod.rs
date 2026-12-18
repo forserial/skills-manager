@@ -15,6 +15,7 @@ pub mod clone_metadata_carry;
 pub mod content_hash;
 pub mod copy_journal;
 pub mod crypto;
+pub mod deployment_diagnostics;
 pub mod error;
 pub mod evaluation;
 pub mod evaluation_incoming;

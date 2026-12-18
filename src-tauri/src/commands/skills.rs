@@ -435,6 +435,9 @@ pub struct ManagedSkillDto {
     pub updated_at: i64,
     pub status: String,
     pub targets: Vec<TargetDto>,
+    /// Unified deployments across all scopes (global agents, agent instances,
+    /// project directories, and linked workspaces) (F7).
+    pub deployments: Vec<SkillDeploymentDto>,
     pub preset_ids: Vec<String>,
     pub tags: Vec<String>,
     /// Set while the skill is pinned (sm-69q.5).
@@ -454,6 +457,61 @@ pub struct TargetDto {
     pub mode: String,
     pub status: String,
     pub synced_at: Option<i64>,
+}
+
+/// Additive unified deployment projection on [`ManagedSkillDto`] covering
+/// global agents, agent instances, project directories, and linked workspaces.
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillDeploymentDto {
+    pub id: String,
+    pub target_id: String,
+    pub target_kind: String,
+    pub agent_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_key: Option<String>,
+    pub display_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    pub relative_path: String,
+    pub target_path: String,
+    pub mode: String,
+    pub enabled: bool,
+    pub status: String,
+    pub synced_at: Option<i64>,
+}
+
+impl From<crate::core::target_registry::SkillDeploymentProjection> for SkillDeploymentDto {
+    fn from(proj: crate::core::target_registry::SkillDeploymentProjection) -> Self {
+        Self {
+            id: proj.id,
+            target_id: proj.target_id,
+            target_kind: proj.target_kind.as_str().to_string(),
+            agent_key: proj.agent_key,
+            instance_key: proj.instance_key,
+            display_name: proj.display_name,
+            project_id: proj.project_id,
+            project_name: proj.project_name,
+            relative_path: proj.relative_path,
+            target_path: proj.target_path,
+            mode: proj.mode,
+            enabled: proj.enabled,
+            status: proj.status,
+            synced_at: proj.synced_at,
+        }
+    }
+}
+
+fn group_deployment_projections(
+    projections: Vec<crate::core::target_registry::SkillDeploymentProjection>,
+) -> HashMap<String, Vec<SkillDeploymentDto>> {
+    let mut map: HashMap<String, Vec<SkillDeploymentDto>> = HashMap::new();
+    for proj in projections {
+        let skill_id = proj.skill_id.clone();
+        map.entry(skill_id).or_default().push(proj.into());
+    }
+    map
 }
 
 #[derive(Debug, Serialize)]
@@ -557,28 +615,40 @@ impl Drop for CancelRegistrationGuard {
 
 static GET_MANAGED_SKILLS_FIRST_CALL: AtomicBool = AtomicBool::new(true);
 
+pub fn get_managed_skills_internal(store: &SkillStore) -> Result<Vec<ManagedSkillDto>, AppError> {
+    let start = Instant::now();
+    let skills = store.get_all_skills().map_err(AppError::db)?;
+    let all_targets = store.get_all_targets().map_err(AppError::db)?;
+    let deployments_map = group_deployment_projections(
+        store
+            .list_all_skill_deployment_projections()
+            .map_err(AppError::db)?,
+    );
+    let tags_map = store.get_tags_map().map_err(AppError::db)?;
+    let count = skills.len();
+    let dtos: Vec<ManagedSkillDto> = skills
+        .into_iter()
+        .map(|skill| {
+            let deployments = deployments_map
+                .get(&skill.id)
+                .cloned()
+                .unwrap_or_default();
+            managed_skill_to_dto(store, skill, &all_targets, deployments, &tags_map)
+        })
+        .collect();
+    let elapsed_ms = start.elapsed().as_millis();
+    if should_log_first_or_slow(&GET_MANAGED_SKILLS_FIRST_CALL, elapsed_ms, 100) {
+        log::info!("get_managed_skills: {count} skills in {elapsed_ms} ms");
+    }
+    Ok(dtos)
+}
+
 #[tauri::command]
 pub async fn get_managed_skills(
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<Vec<ManagedSkillDto>, AppError> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let start = Instant::now();
-        let skills = store.get_all_skills().map_err(AppError::db)?;
-        let all_targets = store.get_all_targets().map_err(AppError::db)?;
-        let tags_map = store.get_tags_map().map_err(AppError::db)?;
-        let count = skills.len();
-        let dtos: Vec<ManagedSkillDto> = skills
-            .into_iter()
-            .map(|skill| managed_skill_to_dto(&store, skill, &all_targets, &tags_map))
-            .collect();
-        let elapsed_ms = start.elapsed().as_millis();
-        if should_log_first_or_slow(&GET_MANAGED_SKILLS_FIRST_CALL, elapsed_ms, 100) {
-            log::info!("get_managed_skills: {count} skills in {elapsed_ms} ms");
-        }
-        Ok(dtos)
-    })
-    .await?
+    tauri::async_runtime::spawn_blocking(move || get_managed_skills_internal(&store)).await?
 }
 
 #[tauri::command]
@@ -592,11 +662,22 @@ pub async fn get_skills_for_preset(
             .get_skills_for_scenario(&preset_id)
             .map_err(AppError::db)?;
         let all_targets = store.get_all_targets().map_err(AppError::db)?;
+        let deployments_map = group_deployment_projections(
+            store
+                .list_all_skill_deployment_projections()
+                .map_err(AppError::db)?,
+        );
         let tags_map = store.get_tags_map().map_err(AppError::db)?;
 
         Ok(skills
             .into_iter()
-            .map(|skill| managed_skill_to_dto(&store, skill, &all_targets, &tags_map))
+            .map(|skill| {
+                let deployments = deployments_map
+                    .get(&skill.id)
+                    .cloned()
+                    .unwrap_or_default();
+                managed_skill_to_dto(&store, skill, &all_targets, deployments, &tags_map)
+            })
             .collect())
     })
     .await?
@@ -2470,6 +2551,7 @@ fn managed_skill_to_dto(
     store: &SkillStore,
     skill: SkillRecord,
     all_targets: &[SkillTargetRecord],
+    deployments: Vec<SkillDeploymentDto>,
     tags_map: &std::collections::HashMap<String, Vec<String>>,
 ) -> ManagedSkillDto {
     let targets = all_targets
@@ -2520,6 +2602,7 @@ fn managed_skill_to_dto(
         updated_at: skill.updated_at,
         status: skill.status,
         targets,
+        deployments,
         preset_ids,
         tags,
         pin,
@@ -2536,8 +2619,20 @@ pub fn managed_skill_by_id(
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found("Skill not found"))?;
     let all_targets = store.get_all_targets().map_err(AppError::db)?;
+    let deployments: Vec<SkillDeploymentDto> = store
+        .list_skill_deployment_projections_for_skill(&skill.id)
+        .map_err(AppError::db)?
+        .into_iter()
+        .map(Into::into)
+        .collect();
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
-    Ok(managed_skill_to_dto(store, skill, &all_targets, &tags_map))
+    Ok(managed_skill_to_dto(
+        store,
+        skill,
+        &all_targets,
+        deployments,
+        &tags_map,
+    ))
 }
 
 /// Update an installed git-sourced skill.

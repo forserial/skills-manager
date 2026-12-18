@@ -30,8 +30,45 @@ pub struct DiscoveredLocation {
     pub found_path: String,
 }
 
-/// Directories to skip during recursive scans (internal/tool-specific metadata).
-const RECURSIVE_SCAN_SKIP_DIRS: &[&str] = &[".hub", ".git", "node_modules"];
+/// Non-dot directories to skip during scans (dependency/runtime caches).
+/// All dot-prefixed directories (`.archive`, `.curator_backups`, `.hub`,
+/// `.locks`, `.git`, `.trash`, `.system`, `.venv`, etc.) are skipped
+/// unconditionally by [`should_skip_scan_entry_name`].
+const NON_DOT_SCAN_SKIP_DIRS: &[&str] = &["node_modules", "__pycache__", "venv"];
+
+fn should_skip_scan_entry_name(name: &str) -> bool {
+    name.starts_with('.') || NON_DOT_SCAN_SKIP_DIRS.contains(&name)
+}
+
+/// Ignore embedded plugin/cache bundle containers such as
+/// `<bundle>/<version>/skills/<skill>/SKILL.md` while allowing the scan root
+/// itself to be named `skills`.
+fn is_embedded_bundle_container(root: &Path, dir: &Path) -> bool {
+    dir != root && dir.join("skills").is_dir()
+}
+
+/// Verify that `dir` contains a regular `SKILL.md` or `skill.md` file without
+/// opening special files (such as Unix FIFOs/named pipes) that could block.
+pub(crate) fn has_safe_skill_marker(dir: &Path) -> bool {
+    for candidate in ["SKILL.md", "skill.md"] {
+        let path = dir.join(candidate);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_file() {
+            return true;
+        }
+        if ft.is_symlink() {
+            if let Ok(target_meta) = std::fs::metadata(&path) {
+                if target_meta.file_type().is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 fn is_symlink_to_central(path: &Path) -> bool {
     if let Ok(target) = std::fs::read_link(path) {
@@ -42,16 +79,20 @@ fn is_symlink_to_central(path: &Path) -> bool {
 }
 
 /// Recursively walk `dir` and return all subdirectories that contain SKILL.md.
-/// Stops descending when a skill dir is found (skills don't nest). Skips
-/// `.git` / `node_modules` / `.hub` and guards against symlink cycles.
+/// Stops descending when a skill dir is found (skills don't nest). Skips all
+/// dot-prefixed directories (`.archive`, `.curator_backups`, `.hub`, `.locks`,
+/// `.git`, `.trash`, `.system`, `.venv`, ...), cache directories (`node_modules`,
+/// `__pycache__`, `venv`), embedded plugin `skills/` bundle containers, and
+/// symlink cycles.
 pub fn collect_skill_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let mut visited = HashSet::new();
-    collect_skill_dirs_recursive(dir, &mut visited, &mut results);
+    collect_skill_dirs_recursive(dir, dir, &mut visited, &mut results);
     results
 }
 
 fn collect_skill_dirs_recursive(
+    root: &Path,
     dir: &Path,
     visited: &mut HashSet<PathBuf>,
     results: &mut Vec<PathBuf>,
@@ -71,17 +112,20 @@ fn collect_skill_dirs_recursive(
         }
         let dir_name = entry.file_name();
         let dir_name_str = dir_name.to_string_lossy();
-        if RECURSIVE_SCAN_SKIP_DIRS.iter().any(|s| dir_name_str == *s) {
+        if should_skip_scan_entry_name(&dir_name_str) {
             continue;
         }
         if is_symlink_to_central(&path) {
             continue;
         }
-        if skill_metadata::is_valid_skill_dir(&path) {
+        if has_safe_skill_marker(&path) && skill_metadata::is_valid_skill_dir(&path) {
             results.push(path);
             continue;
         }
-        collect_skill_dirs_recursive(&path, visited, results);
+        if is_embedded_bundle_container(root, &path) {
+            continue;
+        }
+        collect_skill_dirs_recursive(root, &path, visited, results);
     }
 }
 
@@ -134,7 +178,15 @@ fn scan_flat_dir(
         if !path.is_dir() && !path.is_symlink() {
             continue;
         }
-        if is_symlink_to_central(&path) || !skill_metadata::is_valid_skill_dir(&path) {
+        let dir_name = entry.file_name();
+        let dir_name_str = dir_name.to_string_lossy();
+        if should_skip_scan_entry_name(&dir_name_str) {
+            continue;
+        }
+        if is_symlink_to_central(&path)
+            || !has_safe_skill_marker(&path)
+            || !skill_metadata::is_valid_skill_dir(&path)
+        {
             continue;
         }
         push_discovered(adapter_key, path, managed_paths, discovered);
@@ -149,7 +201,7 @@ fn scan_recursive_dir(
 ) {
     let mut skill_dirs = Vec::new();
     let mut visited = HashSet::new();
-    collect_skill_dirs_recursive(scan_dir, &mut visited, &mut skill_dirs);
+    collect_skill_dirs_recursive(scan_dir, scan_dir, &mut visited, &mut skill_dirs);
     for path in skill_dirs {
         push_discovered(adapter_key, path, managed_paths, discovered);
     }
@@ -270,7 +322,7 @@ mod tests {
     fn run(root: &Path) -> Vec<PathBuf> {
         let mut results = Vec::new();
         let mut visited = HashSet::new();
-        collect_skill_dirs_recursive(root, &mut visited, &mut results);
+        collect_skill_dirs_recursive(root, root, &mut visited, &mut results);
         results.sort();
         results
     }
@@ -310,11 +362,94 @@ mod tests {
         write_skill(&tmp.path().join(".git/bogus"));
         write_skill(&tmp.path().join("node_modules/pkg"));
         write_skill(&tmp.path().join(".hub/hidden"));
+        write_skill(&tmp.path().join(".archive/pruned-skill"));
+        write_skill(&tmp.path().join(".curator_backups/old-skill"));
+        write_skill(&tmp.path().join(".locks/lock-skill"));
+        write_skill(&tmp.path().join(".trash/trashed-skill"));
+        write_skill(&tmp.path().join(".system/sys-skill"));
+        write_skill(&tmp.path().join("__pycache__/cached-skill"));
+        write_skill(&tmp.path().join(".venv/venv-skill"));
+        write_skill(&tmp.path().join("venv/venv-skill-2"));
         write_skill(&tmp.path().join("real-category/real-skill"));
 
         let results = run(tmp.path());
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].file_name().unwrap(), "real-skill");
+    }
+
+    #[test]
+    fn recursive_skips_embedded_plugin_skills_bundles() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("skills");
+        write_skill(&root.join("top-level-skill"));
+        write_skill(
+            &root
+                .join("understand-anything")
+                .join("311f2ad1aca5")
+                .join("skills")
+                .join("nested-plugin-skill"),
+        );
+
+        let results = run(&root);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].file_name().unwrap(), "top-level-skill");
+    }
+
+    #[test]
+    fn flat_scan_skips_dot_dirs() {
+        let tmp = tempdir().unwrap();
+        write_skill(&tmp.path().join(".archive"));
+        write_skill(&tmp.path().join("real-skill"));
+
+        let adapter = tool_adapters::ToolAdapter {
+            key: "test".into(),
+            display_name: "Test".into(),
+            relative_skills_dir: String::new(),
+            relative_detect_dir: String::new(),
+            additional_scan_dirs: vec![],
+            override_skills_dir: Some(tmp.path().to_string_lossy().to_string()),
+            is_custom: true,
+            recursive_scan: false,
+            project_relative_skills_dir: None,
+            category: Default::default(),
+        };
+
+        let plan = scan_local_skills_with_adapters(&[], &[adapter]).unwrap();
+        assert_eq!(plan.skills_found, 1);
+        assert_eq!(
+            plan.discovered[0].found_path,
+            tmp.path().join("real-skill").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn has_safe_skill_marker_rejects_non_file_marker() {
+        let tmp = tempdir().unwrap();
+        let fake_dir = tmp.path().join("fake-skill");
+        // A directory named SKILL.md is not a regular file.
+        fs::create_dir_all(fake_dir.join("SKILL.md")).unwrap();
+        assert!(!has_safe_skill_marker(&fake_dir));
+
+        let real_dir = tmp.path().join("real-skill");
+        write_skill(&real_dir);
+        assert!(has_safe_skill_marker(&real_dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_safe_skill_marker_skips_fifo_without_blocking() {
+        let tmp = tempdir().unwrap();
+        let fifo_dir = tmp.path().join("fifo-skill");
+        fs::create_dir_all(&fifo_dir).unwrap();
+        let fifo_path = fifo_dir.join("SKILL.md");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo should exist on Unix");
+        assert!(status.success());
+
+        assert!(!has_safe_skill_marker(&fifo_dir));
+        assert!(run(tmp.path()).is_empty());
     }
 
     #[test]
