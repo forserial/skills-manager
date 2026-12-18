@@ -1393,11 +1393,19 @@ fn copy_target_has_protected_metadata(target_path: &Path) -> bool {
         let Ok(entry) = entry else {
             return true;
         };
-        if entry.file_name() == ".git" {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        {
             return true;
         }
         let ft = entry.file_type();
         if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+            return true;
+        }
+        #[cfg(windows)]
+        if ft.is_dir() && junction::exists(entry.path()).unwrap_or(false) {
             return true;
         }
     }

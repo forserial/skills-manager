@@ -154,6 +154,7 @@ fn build_global_surfaces(
     // Index registered `global_agent` targets first so disabled targets (M7) and
     // explicitly relocated roots take precedence over adapter defaults.
     let mut registered_agents: HashSet<&str> = HashSet::new();
+    let mut disabled_target_agents: HashSet<&str> = HashSet::new();
     let mut readers_by_norm_dir: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
     for target in global_targets {
@@ -161,7 +162,11 @@ fn build_global_surfaces(
             continue;
         }
         registered_agents.insert(target.agent_key.as_str());
-        if !target.enabled || disabled_tools.contains(&target.agent_key) {
+        if !target.enabled {
+            disabled_target_agents.insert(target.agent_key.as_str());
+            continue;
+        }
+        if disabled_tools.contains(&target.agent_key) {
             continue;
         }
         let norm_dir = target_registry::normalize_platform_dir_key(&target.skills_dir);
@@ -174,10 +179,19 @@ fn build_global_surfaces(
         }
     }
 
+    // Also record disabled parent targets observed on deployment projections so
+    // callers that pass projections without `global_targets` still honor M7.
+    for dep in global_deployments {
+        if dep.target_kind == TargetKind::GlobalAgent && !dep.target_enabled {
+            disabled_target_agents.insert(dep.agent_key.as_str());
+        }
+    }
+
     // Also include enabled adapters pointing at the same physical global directory
     // even if they do not yet have a `deployment_targets` row of their own (M10).
     for adapter in adapters {
         if registered_agents.contains(adapter.key.as_str())
+            || disabled_target_agents.contains(adapter.key.as_str())
             || disabled_tools.contains(&adapter.key)
         {
             continue;
@@ -203,11 +217,10 @@ fn build_global_surfaces(
     let mut emitted: HashSet<(String, String)> = HashSet::new();
 
     for dep in global_deployments {
-        if dep.target_kind != TargetKind::GlobalAgent
-            || !dep.is_effectively_enabled()
-            || disabled_tools.contains(&dep.agent_key)
-            || dep.status != "ok"
-        {
+        // Gate on the physical deployment's own active status (`dep.enabled` + `status == "ok"`),
+        // NOT `dep.target_enabled`, so disabling only the tracked owning reader still preserves
+        // the live on-disk physical copy as evidence for other enabled readers sharing the root (M10).
+        if dep.target_kind != TargetKind::GlobalAgent || !dep.enabled || dep.status != "ok" {
             continue;
         }
         let Some(skill) = skills_by_id.get(dep.skill_id.as_str()) else {
@@ -243,7 +256,10 @@ fn build_global_surfaces(
                 });
         };
 
-        push_surface(dep.agent_key.clone(), dep.target_id.clone());
+        // Emit the owning reader only if that reader itself is enabled (M7).
+        if dep.target_enabled && !disabled_tools.contains(&dep.agent_key) {
+            push_surface(dep.agent_key.clone(), dep.target_id.clone());
+        }
 
         // Expand across all enabled global readers sharing this physical global root (M10).
         let physical_root = if !dep.target_skills_dir.trim().is_empty() {
@@ -1539,6 +1555,132 @@ mod tests {
         assert!(
             !after_agents.contains(&"warp"),
             "disabled shared-root reader must not receive overlap warnings: {after_agents:?}"
+        );
+    }
+
+    #[test]
+    fn r2_signoff_m10_disabling_tracked_owner_still_warns_enabled_shared_reader() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let center = scratch.path().join("center/shared-skill");
+        write_skill(&center, "shared-skill", "# Shared");
+        let skill = make_skill_record("s-shared", "shared-skill", &center);
+        store.insert_skill(&skill).unwrap();
+
+        // Both `cline` and `warp` share the same global root, with ONLY ONE tracked
+        // `cline` deployment row and a valid skill on disk.
+        let shared_global_root = scratch.path().join("home/.agents/skills");
+        let shared_global_skill = shared_global_root.join("shared-skill");
+        write_skill(&shared_global_skill, "shared-skill", "# Shared");
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({
+                    "cline": shared_global_root,
+                    "warp": shared_global_root,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "t-cline-owner".to_string(),
+                skill_id: "s-shared".to_string(),
+                tool: "cline".to_string(),
+                target_path: shared_global_skill.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        // Disable ONLY the owning `global:cline` parent target while leaving `warp` enabled.
+        let mut cline_target = store.get_deployment_target("global:cline").unwrap().unwrap();
+        cline_target.enabled = false;
+        store.upsert_deployment_target(&cline_target).unwrap();
+
+        let repo = scratch.path().join("repo");
+        let proj_skill = repo.join(".agents/skills/shared-skill");
+        write_skill(&proj_skill, "shared-skill", "# Shared");
+        let project = ProjectRecord {
+            id: "p-m10-owner-disabled".to_string(),
+            name: "repo".to_string(),
+            path: repo.to_string_lossy().to_string(),
+            workspace_type: "project".to_string(),
+            linked_agent_key: None,
+            linked_agent_name: None,
+            disabled_path: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let diag = diagnose_project_skills(
+            &store,
+            &project,
+            &[make_project_skill(
+                &proj_skill,
+                "shared-skill",
+                "shared-skill",
+                "antigravity",
+                Some("s-shared"),
+                true,
+            )],
+            std::slice::from_ref(&skill),
+        )
+        .unwrap();
+        let agents: Vec<&str> = diag.overlaps.iter().map(|o| o.agent_key.as_str()).collect();
+        assert!(
+            !agents.contains(&"cline"),
+            "disabled owning reader cline must be omitted, got {agents:?}"
+        );
+        assert!(
+            agents.contains(&"warp"),
+            "enabled shared reader warp must still receive overlap warning, got {agents:?}"
+        );
+
+        // Disabling `warp` as well removes ALL overlap warnings (M7).
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:warp".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "warp".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Warp".to_string(),
+                skills_dir: shared_global_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: false,
+                hidden: false,
+                created_at: 1,
+                updated_at: 2,
+            })
+            .unwrap();
+        let both_disabled = diagnose_project_skills(
+            &store,
+            &project,
+            &[make_project_skill(
+                &proj_skill,
+                "shared-skill",
+                "shared-skill",
+                "antigravity",
+                Some("s-shared"),
+                true,
+            )],
+            &[skill],
+        )
+        .unwrap();
+        assert!(
+            both_disabled.overlaps.is_empty(),
+            "both readers disabled must produce zero overlap warnings: {:?}",
+            both_disabled.overlaps
         );
     }
 }

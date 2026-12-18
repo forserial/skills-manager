@@ -1,13 +1,23 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use super::{content_hash, skill_metadata};
 
 static NEXT_SCAN_GENERATION: AtomicU64 = AtomicU64::new(1);
+static PROCESS_BOOT_ID: OnceLock<String> = OnceLock::new();
 
 fn next_scan_generation() -> u64 {
     NEXT_SCAN_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Unique boot identifier for the current process so scan generations are only
+/// compared within the same process, never across restarts or CLI invocations (M4).
+pub fn process_boot_id() -> &'static str {
+    PROCESS_BOOT_ID
+        .get_or_init(|| uuid::Uuid::new_v4().to_string())
+        .as_str()
 }
 
 /// Lightweight config describing where an agent keeps project-level skills.
@@ -76,9 +86,14 @@ pub struct DirScanReport {
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceScanReport {
     pub root_accessible: bool,
+    /// Process-unique boot token scoping `observed_gen` to one process lifetime (M4).
+    pub process_boot_id: String,
     /// Monotonic scan generation captured before observing the filesystem so
     /// reconciliation rejects stale scans that finish after newer commits (M4).
     pub observed_gen: u64,
+    /// Durable per-project DB reconciliation epoch read before observing disk,
+    /// used to detect concurrent cross-process commits while scanning (M4).
+    pub pre_scan_db_epoch: Option<u64>,
     /// Wall-clock timestamp (ms) captured before observing the filesystem.
     pub observed_at_ms: i64,
     pub skills: Vec<ProjectSkillInfo>,
@@ -121,11 +136,13 @@ pub fn scan_project_workspace(
     project_path: &Path,
     agent_configs: &[AgentSkillConfig],
 ) -> WorkspaceScanReport {
+    let boot_id = process_boot_id().to_string();
     let observed_gen = next_scan_generation();
     let observed_at_ms = chrono::Utc::now().timestamp_millis();
     if std::fs::read_dir(project_path).is_err() {
         return WorkspaceScanReport {
             root_accessible: false,
+            process_boot_id: boot_id,
             observed_gen,
             observed_at_ms,
             ..Default::default()
@@ -134,6 +151,7 @@ pub fn scan_project_workspace(
 
     let mut report = WorkspaceScanReport {
         root_accessible: true,
+        process_boot_id: boot_id,
         observed_gen,
         observed_at_ms,
         ..Default::default()
@@ -185,11 +203,13 @@ pub fn scan_linked_workspace(
     agent_display_name: &str,
     recursive: bool,
 ) -> WorkspaceScanReport {
+    let boot_id = process_boot_id().to_string();
     let observed_gen = next_scan_generation();
     let observed_at_ms = chrono::Utc::now().timestamp_millis();
     if std::fs::read_dir(skills_root).is_err() {
         return WorkspaceScanReport {
             root_accessible: false,
+            process_boot_id: boot_id,
             observed_gen,
             observed_at_ms,
             ..Default::default()
@@ -198,6 +218,7 @@ pub fn scan_linked_workspace(
 
     let mut report = WorkspaceScanReport {
         root_accessible: true,
+        process_boot_id: boot_id,
         observed_gen,
         observed_at_ms,
         ..Default::default()

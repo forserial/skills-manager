@@ -800,8 +800,60 @@ fn project_reconcile_lock(project_id: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
-fn project_reconcile_gen_key(project_id: &str) -> String {
+fn project_reconcile_epoch_key(project_id: &str) -> String {
+    format!("project_reconcile_epoch:{project_id}")
+}
+
+fn project_reconcile_proc_key(project_id: &str) -> String {
+    format!("project_reconcile_proc:{project_id}")
+}
+
+fn legacy_project_reconcile_gen_key(project_id: &str) -> String {
     format!("project_reconcile_gen:{project_id}")
+}
+
+fn read_project_reconcile_epoch(store: &SkillStore, project_id: &str) -> u64 {
+    store
+        .get_setting(&project_reconcile_epoch_key(project_id))
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn parse_proc_reconcile_token(raw: &str) -> Option<(&str, u64)> {
+    let (boot_id, gen_str) = raw.rsplit_once(':')?;
+    let gen = gen_str.parse::<u64>().ok()?;
+    Some((boot_id, gen))
+}
+
+fn write_project_reconcile_markers(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    next_epoch: u64,
+    process_boot_id: &str,
+    observed_gen: u64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![project_reconcile_epoch_key(project_id), next_epoch.to_string()],
+    )?;
+    if !process_boot_id.is_empty() && observed_gen > 0 {
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![
+                project_reconcile_proc_key(project_id),
+                format!("{process_boot_id}:{observed_gen}"),
+            ],
+        )?;
+    }
+    conn.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        rusqlite::params![legacy_project_reconcile_gen_key(project_id)],
+    )?;
+    Ok(())
 }
 
 /// Serialize filesystem observation and DB reconciliation for one project (M4).
@@ -813,7 +865,9 @@ fn scan_and_reconcile_project(
 ) -> Result<project_scanner::WorkspaceScanReport, AppError> {
     let lock = project_reconcile_lock(&record.id);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let pre_scan_epoch = read_project_reconcile_epoch(store, &record.id);
     let mut scan = scan_workspace_with_report(record, configs);
+    scan.pre_scan_db_epoch = Some(pre_scan_epoch);
     reconcile_project_deployments_from_scan(store, record, &mut scan, index, configs)?;
     Ok(scan)
 }
@@ -834,30 +888,53 @@ pub(crate) fn reconcile_project_deployments_from_scan(
     }
 
     let now = chrono::Utc::now().timestamp_millis();
-    let gen_key = project_reconcile_gen_key(&record.id);
+    let epoch_key = project_reconcile_epoch_key(&record.id);
+    let proc_key = project_reconcile_proc_key(&record.id);
     let mut resolved_matches: HashMap<usize, Option<String>> =
         HashMap::with_capacity(scan.skills.len());
     let mut skipped_stale = false;
 
     store
         .in_write_transaction(|conn| {
-            // Reject stale scans captured before a newer reconciliation already committed (M4).
-            if scan.observed_gen > 0 {
-                let committed_gen: u64 = conn
-                    .query_row(
-                        "SELECT value FROM settings WHERE key = ?1",
-                        rusqlite::params![&gen_key],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                if committed_gen > scan.observed_gen {
-                    skipped_stale = true;
-                    return Ok(());
-                }
+            // Reject stale scans ONLY when:
+            // 1. A concurrent DB commit advanced `project_reconcile_epoch:<id>` after
+            //    this scan started (cross-process or intra-process race), OR
+            // 2. An earlier raw scan from the SAME process (`process_boot_id`) arrives
+            //    after a newer scan in this same process already committed (M4).
+            let current_db_epoch: u64 = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![&epoch_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let last_proc: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    rusqlite::params![&proc_key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+
+            let epoch_stale = scan
+                .pre_scan_db_epoch
+                .is_some_and(|pre| pre < current_db_epoch);
+            let same_proc_stale = !scan.process_boot_id.is_empty()
+                && scan.observed_gen > 0
+                && last_proc
+                    .as_deref()
+                    .and_then(parse_proc_reconcile_token)
+                    .is_some_and(|(last_boot, last_gen)| {
+                        last_boot == scan.process_boot_id && last_gen > scan.observed_gen
+                    });
+            if epoch_stale || same_proc_stale {
+                skipped_stale = true;
+                return Ok(());
             }
 
+            let next_epoch = current_db_epoch.saturating_add(1);
             let existing_targets =
                 target_registry::list_deployment_targets_for_project_in_conn(conn, &record.id)?;
 
@@ -899,13 +976,13 @@ pub(crate) fn reconcile_project_deployments_from_scan(
                     now,
                     &mut resolved_matches,
                 )?;
-                if scan.observed_gen > 0 {
-                    conn.execute(
-                        "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        rusqlite::params![&gen_key, scan.observed_gen.to_string()],
-                    )?;
-                }
+                write_project_reconcile_markers(
+                    conn,
+                    &record.id,
+                    next_epoch,
+                    &scan.process_boot_id,
+                    scan.observed_gen,
+                )?;
                 return Ok(());
             }
 
@@ -1032,24 +1109,27 @@ pub(crate) fn reconcile_project_deployments_from_scan(
                 }
             }
 
-            if scan.observed_gen > 0 {
-                conn.execute(
-                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    rusqlite::params![&gen_key, scan.observed_gen.to_string()],
-                )?;
-            }
+            write_project_reconcile_markers(
+                conn,
+                &record.id,
+                next_epoch,
+                &scan.process_boot_id,
+                scan.observed_gen,
+            )?;
 
             Ok(())
         })
         .map_err(AppError::db)?;
 
-    if !skipped_stale {
-        for (idx, skill) in scan.skills.iter_mut().enumerate() {
-            let matched_id = resolved_matches.remove(&idx).flatten();
-            skill.in_center = matched_id.is_some();
-            skill.center_skill_id = matched_id;
-        }
+    for (idx, skill) in scan.skills.iter_mut().enumerate() {
+        let matched_id = if !skipped_stale {
+            resolved_matches.remove(&idx).flatten()
+        } else {
+            let mode = detect_deployment_mode(Path::new(&skill.path));
+            index.match_skill(skill, mode).map(|m| m.id.clone())
+        };
+        skill.in_center = matched_id.is_some();
+        skill.center_skill_id = matched_id;
     }
 
     Ok(())
@@ -1817,6 +1897,17 @@ pub async fn remove_project(store: State<'_, Arc<SkillStore>>, id: String) -> Re
 }
 
 pub fn remove_project_internal(store: &SkillStore, id: String) -> Result<(), AppError> {
+    let _ = store.in_write_transaction(|conn| {
+        conn.execute(
+            "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
+            rusqlite::params![
+                project_reconcile_epoch_key(&id),
+                project_reconcile_proc_key(&id),
+                legacy_project_reconcile_gen_key(&id),
+            ],
+        )?;
+        Ok(())
+    });
     store.delete_project(&id).map_err(AppError::db)
 }
 
@@ -5151,6 +5242,96 @@ mod project_plan_tests {
             "older empty scan must preserve the newer committed deployment"
         );
         assert_eq!(remaining[0].relative_path, "fresh-skill");
+    }
+
+    #[test]
+    fn r2_signoff_m4_fresh_process_after_high_prior_generation_reconciles_and_populates_center_ids() {
+        let fx = fixture(&["claude_code"]);
+        let skill_dir = fx._tmp.path().join("center/restart-skill");
+        write_skill(&skill_dir, "restart-skill", "# Restart");
+        let skill = make_library_record("s-restart", "restart-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        // Process 1 runs 10 detail reads, leaving durable epoch = 10 and proc gen = 11.
+        for _ in 0..10 {
+            get_project_detail_internal(&fx.store, &fx.project_id).unwrap();
+        }
+        fx.store
+            .set_setting(
+                &project_reconcile_proc_key(&fx.project_id),
+                "prior-process-boot-id:11",
+            )
+            .unwrap();
+        fx.store
+            .set_setting(&legacy_project_reconcile_gen_key(&fx.project_id), "11")
+            .unwrap();
+
+        // Add a matching skill on disk after Process 1 exited.
+        write_skill(
+            &fx.repo.join(".claude/skills/restart-skill"),
+            "restart-skill",
+            "# Restart",
+        );
+
+        // Re-open the same on-disk SQLite DB and simulate Process 2 with a fresh
+        // `process_boot_id` and `observed_gen = 1` (much lower than Process 1's 11).
+        let reopened = SkillStore::new(&fx._tmp.path().join("skills.db")).unwrap();
+        let record = reopened.get_project_by_id(&fx.project_id).unwrap().unwrap();
+        let configs = agent_skill_configs(&reopened);
+        let all_managed = reopened.get_all_skills_strict().unwrap();
+        let index = CenterSkillIndex::new(&all_managed);
+
+        let mut fresh_proc_scan = scan_workspace_with_report(&record, &configs);
+        fresh_proc_scan.process_boot_id = "fresh-process-boot-id".to_string();
+        fresh_proc_scan.observed_gen = 1;
+        fresh_proc_scan.pre_scan_db_epoch =
+            Some(read_project_reconcile_epoch(&reopened, &record.id));
+
+        reconcile_project_deployments_from_scan(
+            &reopened,
+            &record,
+            &mut fresh_proc_scan,
+            &index,
+            &configs,
+        )
+        .unwrap();
+
+        assert_eq!(fresh_proc_scan.skills.len(), 1);
+        assert!(
+            fresh_proc_scan.skills[0].in_center,
+            "fresh process scan must populate in_center = true"
+        );
+        assert_eq!(
+            fresh_proc_scan.skills[0].center_skill_id.as_deref(),
+            Some("s-restart")
+        );
+        let deps = reopened.list_deployments_for_skill("s-restart").unwrap();
+        assert_eq!(
+            deps.len(),
+            1,
+            "fresh process with low observed_gen must reconcile and persist deployment"
+        );
+
+        // Also verify a concurrent cross-process commit (`pre_scan_db_epoch < current_db_epoch`)
+        // skips pruning the committed row while still populating `in_center` on the scan.
+        let mut raced_scan = scan_workspace_with_report(&record, &configs);
+        raced_scan.process_boot_id = "third-process-boot-id".to_string();
+        raced_scan.observed_gen = 1;
+        raced_scan.pre_scan_db_epoch = Some(0); // older than current_db_epoch
+        raced_scan.skills.clear();
+        reconcile_project_deployments_from_scan(
+            &reopened,
+            &record,
+            &mut raced_scan,
+            &index,
+            &configs,
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.list_deployments_for_skill("s-restart").unwrap().len(),
+            1,
+            "concurrent cross-process stale scan must not prune newer committed deployment"
+        );
     }
 
     #[test]

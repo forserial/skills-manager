@@ -797,6 +797,108 @@ pub fn linked_workspace_target_id(project_id: &str) -> String {
     format!("linked:{project_id}")
 }
 
+/// List all `global_agent` target rows for `tool`, primary (`global:<tool>`) first.
+fn list_global_agent_targets_for_tool_in_conn(
+    conn: &Connection,
+    tool: &str,
+) -> rusqlite::Result<Vec<DeploymentTargetRecord>> {
+    let primary_id = global_target_id(tool);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TARGET_COLUMNS}
+         FROM deployment_targets
+         WHERE kind = 'global_agent' AND agent_key = ?1
+         ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END, id ASC"
+    ))?;
+    let rows = stmt.query_map(params![tool, primary_id], map_target_row)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+}
+
+/// Remove secondary (`instance_key IS NOT NULL`) `global_agent` targets for
+/// `tool` once they hold no remaining deployments or tracked entries.
+fn prune_empty_secondary_global_targets_in_conn(
+    conn: &Connection,
+    tool: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM deployment_targets
+         WHERE kind = 'global_agent'
+           AND agent_key = ?1
+           AND instance_key IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM deployments d WHERE d.target_id = deployment_targets.id)
+           AND NOT EXISTS (SELECT 1 FROM target_entries e WHERE e.target_id = deployment_targets.id)",
+        params![tool],
+    )?;
+    Ok(())
+}
+
+/// Resolve which `global_agent` target row (`(target_id, skills_dir)`) owns
+/// `target.target_path` without overwriting `global:<tool>.skills_dir` out from
+/// under other skills that live on a different volume/root (M5).
+fn resolve_global_target_for_path(
+    conn: &Connection,
+    target: &SkillTargetRecord,
+    spec: Option<&GlobalToolSpec>,
+    now: i64,
+) -> Result<(String, String)> {
+    let primary_id = global_target_id(&target.tool);
+    let existing_targets = list_global_agent_targets_for_tool_in_conn(conn, &target.tool)?;
+    let primary = existing_targets.iter().find(|t| t.id == primary_id);
+
+    // 1. If the primary target already contains this path, keep its root intact.
+    if let Some(primary) = primary {
+        if strip_lexical_prefix(&target.target_path, &primary.skills_dir).is_some() {
+            let id = ensure_global_deployment_target(
+                conn,
+                &target.tool,
+                spec,
+                &primary.skills_dir,
+                now,
+            )?;
+            return Ok((id, primary.skills_dir.clone()));
+        }
+    }
+
+    // 2. If an existing secondary legacy target already contains this path, keep it
+    //    bound there without mutating the primary target's root.
+    if let Some(secondary) = existing_targets
+        .iter()
+        .filter(|t| t.id != primary_id)
+        .find(|t| strip_lexical_prefix(&target.target_path, &t.skills_dir).is_some())
+    {
+        let id = ensure_secondary_legacy_global_target(
+            conn,
+            &target.tool,
+            spec,
+            &secondary.skills_dir,
+            now,
+        )?;
+        return Ok((id, secondary.skills_dir.clone()));
+    }
+
+    // 3. Otherwise derive the root from the incoming path. Only rewrite `global:<tool>`
+    //    if no other skill remains deployed on `global:<tool>` outside the new root.
+    let derived_dir =
+        derive_global_skills_dir(&target.tool, spec, &[target.target_path.as_str()]);
+    let primary_has_other_outside_skill = if let Some(primary) = primary {
+        list_deployments_for_target_in_conn(conn, &primary.id)?
+            .into_iter()
+            .any(|dep| {
+                dep.skill_id != target.skill_id
+                    && strip_lexical_prefix(&dep.target_path, &derived_dir).is_none()
+            })
+    } else {
+        false
+    };
+
+    if primary_has_other_outside_skill {
+        let id = ensure_secondary_legacy_global_target(conn, &target.tool, spec, &derived_dir, now)?;
+        return Ok((id, derived_dir));
+    }
+
+    let id = ensure_global_deployment_target(conn, &target.tool, spec, &derived_dir, now)?;
+    Ok((id, derived_dir))
+}
+
 /// Ensure a `deployment_targets` row exists for a global agent tool and upsert
 /// the corresponding `deployments` row inside an active SQLite transaction.
 pub(crate) fn sync_global_target_deployment(
@@ -807,12 +909,11 @@ pub(crate) fn sync_global_target_deployment(
     now: i64,
 ) -> Result<()> {
     let spec = specs.get(&target.tool);
-    let skills_dir = derive_global_skills_dir(&target.tool, spec, &[target.target_path.as_str()]);
-    let target_id = ensure_global_deployment_target(conn, &target.tool, spec, &skills_dir, now)?;
+    let (target_id, skills_dir) = resolve_global_target_for_path(conn, target, spec, now)?;
     let relative_path = derive_relative_path(&skills_dir, &target.target_path);
 
-    // Clean up any stale deployment row on a secondary legacy global target for
-    // the same `(skill_id, tool)` when the legacy row moves back to the primary root.
+    // Clean up any stale deployment row on another `global_agent` target for
+    // the same `(skill_id, tool)` when the legacy row moves to a different root.
     conn.execute(
         "DELETE FROM deployments
          WHERE skill_id = ?1
@@ -858,6 +959,7 @@ pub(crate) fn sync_global_target_deployment(
         false,
     )?;
 
+    prune_empty_secondary_global_targets_in_conn(conn, &target.tool)?;
     Ok(())
 }
 
@@ -1010,6 +1112,7 @@ pub(crate) fn delete_global_target_deployment(
            )",
         params![skill_id, tool],
     )?;
+    prune_empty_secondary_global_targets_in_conn(conn, tool)?;
     Ok(())
 }
 
@@ -1473,26 +1576,56 @@ pub(crate) fn delete_deployment_target_in_conn(
     conn: &Connection,
     id: &str,
 ) -> rusqlite::Result<bool> {
-    let existing: Option<(String, String, Option<String>)> = conn
+    let existing: Option<(String, String, String)> = conn
         .query_row(
-            "SELECT kind, agent_key, instance_key FROM deployment_targets WHERE id = ?1",
+            "SELECT kind, agent_key, skills_dir FROM deployment_targets WHERE id = ?1",
             params![id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let Some((kind, agent_key, instance_key)) = existing else {
+    let Some((kind, agent_key, skills_dir)) = existing else {
         return Ok(false);
     };
     if kind == TargetKind::GlobalAgent.as_str() {
-        if instance_key.is_some() {
-            conn.execute(
-                "DELETE FROM skill_targets
-                 WHERE tool = ?1
-                   AND skill_id IN (SELECT skill_id FROM deployments WHERE target_id = ?2)",
-                params![agent_key, id],
-            )?;
-        } else {
+        // Scope legacy `skill_targets` deletion strictly to registrations owned
+        // by this target so deleting one volume's target never wipes sibling
+        // `global_agent` targets for the same tool on other volumes (M5).
+        conn.execute(
+            "DELETE FROM skill_targets
+             WHERE tool = ?1
+               AND skill_id IN (SELECT skill_id FROM deployments WHERE target_id = ?2)",
+            params![agent_key, id],
+        )?;
+
+        let has_sibling_global_target: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM deployment_targets
+                WHERE kind = 'global_agent' AND agent_key = ?1 AND id != ?2
+            )",
+            params![agent_key, id],
+            |row| row.get(0),
+        )?;
+
+        if !has_sibling_global_target {
             conn.execute("DELETE FROM skill_targets WHERE tool = ?1", params![agent_key])?;
+        } else if !skills_dir.trim().is_empty() {
+            let scoped_ids: Vec<String> = {
+                let mut stmt =
+                    conn.prepare("SELECT id, target_path FROM skill_targets WHERE tool = ?1")?;
+                let rows = stmt.query_map(params![agent_key], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|(_, target_path)| {
+                        strip_lexical_prefix(target_path, &skills_dir).is_some()
+                    })
+                    .map(|(row_id, _)| row_id)
+                    .collect()
+            };
+            for row_id in scoped_ids {
+                conn.execute("DELETE FROM skill_targets WHERE id = ?1", params![row_id])?;
+            }
         }
     }
     let changed = conn.execute("DELETE FROM deployment_targets WHERE id = ?1", params![id])?;
@@ -3270,5 +3403,103 @@ mod tests {
         store.insert_target(&rf_rec).unwrap();
         assert_eq!(store.get_targets_for_skill("s-wal-rf").unwrap().len(), 1);
         assert_eq!(store.list_deployments_for_skill("s-wal-rf").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn r2_signoff_m5_multi_volume_reinsert_and_single_target_delete_preserve_other_volume_rows() {
+        fn build_migrated_multi_volume_db(db_path: &std::path::PathBuf) -> SkillStore {
+            let seed = SkillStore::new(db_path).unwrap();
+            drop(seed);
+            {
+                let conn = rusqlite::Connection::open(db_path).unwrap();
+                conn.execute_batch(
+                    "PRAGMA foreign_keys=OFF;
+                     DROP TABLE target_entries;
+                     DROP TABLE deployments;
+                     DROP TABLE deployment_targets;
+                     PRAGMA user_version = 9;
+                     PRAGMA foreign_keys=ON;
+
+                     INSERT INTO skills (id, name, source_type, central_path, enabled, created_at, updated_at, status)
+                     VALUES
+                         ('s-one', 'one', 'local', 'C:\\center\\one', 1, 10, 10, 'ok'),
+                         ('s-two', 'two', 'local', 'C:\\center\\two', 1, 10, 10, 'ok');
+
+                     INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at)
+                     VALUES
+                         ('t-1', 's-one', 'claude_code', 'C:/old/skills/one', 'symlink', 'ok', 100),
+                         ('t-2', 's-two', 'claude_code', 'D:/new/skills/two', 'symlink', 'ok', 200);",
+                )
+                .unwrap();
+            }
+            SkillStore::new(db_path).unwrap()
+        }
+
+        let scratch = Scratch::new();
+
+        // 1. Re-inserting unchanged D-drive record via `insert_target` must NOT rewrite
+        //    `global:claude_code`'s C-drive root or corrupt `s-one`'s physical reconstruction.
+        let store_reinsert =
+            build_migrated_multi_volume_db(&scratch.path().join("m5-reinsert.db"));
+        store_reinsert
+            .insert_target(&SkillTargetRecord {
+                id: "t-2".to_string(),
+                skill_id: "s-two".to_string(),
+                tool: "claude_code".to_string(),
+                target_path: "D:/new/skills/two".to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(300),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let projections = store_reinsert.list_all_skill_deployment_projections().unwrap();
+        assert_eq!(projections.len(), 2);
+        for proj in &projections {
+            let reconstructed = format!(
+                "{}/{}",
+                proj.target_skills_dir.trim_end_matches(['/', '\\']),
+                proj.relative_path.trim_start_matches(['/', '\\'])
+            );
+            assert!(
+                same_platform_path(&reconstructed, &proj.target_path),
+                "reconstructed {reconstructed} != recorded {} for {}",
+                proj.target_path,
+                proj.skill_id
+            );
+        }
+        let primary = store_reinsert
+            .get_deployment_target("global:claude_code")
+            .unwrap()
+            .unwrap();
+        assert!(same_platform_path(&primary.skills_dir, "C:/old/skills"));
+
+        // 2. Deleting ONLY `global:claude_code` must keep `s-two` intact in BOTH
+        //    unified `deployments` and legacy `skill_targets`.
+        let store_delete = build_migrated_multi_volume_db(&scratch.path().join("m5-delete.db"));
+        assert!(store_delete
+            .delete_deployment_target("global:claude_code")
+            .unwrap());
+
+        let remaining_unified = store_delete.list_all_skill_deployment_projections().unwrap();
+        let remaining_legacy = store_delete.get_all_targets().unwrap();
+        assert_eq!(remaining_unified.len(), 1);
+        assert_eq!(remaining_unified[0].skill_id, "s-two");
+        assert!(same_platform_path(
+            &remaining_unified[0].target_path,
+            "D:/new/skills/two"
+        ));
+        assert_eq!(
+            remaining_legacy.len(),
+            1,
+            "deleting primary global target must preserve other-volume legacy skill_targets row"
+        );
+        assert_eq!(remaining_legacy[0].skill_id, "s-two");
+        assert!(same_platform_path(
+            &remaining_legacy[0].target_path,
+            "D:/new/skills/two"
+        ));
     }
 }
