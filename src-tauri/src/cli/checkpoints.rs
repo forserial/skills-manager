@@ -43,6 +43,12 @@ pub(crate) fn run_checkpoint(
     if args.seed_missing {
         let report = baseline::seed_missing_local_checkpoints(store, args.dry_run)?;
         print_json(&report, json);
+        if report.failed > 0 {
+            anyhow::bail!(
+                "checkpoint seeding failed for {} skill(s); see report above for details",
+                report.failed
+            );
+        }
         return Ok(());
     }
     let reference = args
@@ -276,5 +282,94 @@ mod tests {
                 .state,
             LocalState::Clean
         );
+    }
+
+    #[test]
+    fn codex22_cli_seed_missing_exits_nonzero_on_per_skill_failure_json_and_plain() {
+        let root = tempdir().unwrap();
+        let name = format!(
+            "{}::probe_seed_missing_nonzero_exit",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(PROBE_ENV, root.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "probe: run by codex22_cli_seed_missing_exits_nonzero_on_per_skill_failure_json_and_plain"]
+    fn probe_seed_missing_nonzero_exit() {
+        let Some(root) = std::env::var_os(PROBE_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let base = root.join("base");
+        let skills = root.join("skills");
+        central_repo::set_runtime_base_dir_override(Some(base.clone()));
+        central_repo::set_runtime_skills_dir_override(Some(skills.clone()));
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&skills).unwrap();
+        let store = SkillStore::new(&base.join("skills.db")).unwrap();
+
+        let good_dir = skills.join("good-local");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::write(good_dir.join("SKILL.md"), "---\nname: good-local\n---\nv1\n").unwrap();
+        let missing_dir = skills.join("missing-local");
+        for (id, dir) in [("good-id", &good_dir), ("missing-id", &missing_dir)] {
+            store
+                .insert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: None,
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: None,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+
+        // Both JSON (`json = true`) and plain (`json = false`) modes must fail
+        // with a non-zero outcome when `report.failed > 0`, after printing the report.
+        for (json_mode, dry_run) in [(true, true), (false, true), (true, false), (false, false)] {
+            let err = run_checkpoint(
+                &store,
+                CheckpointArgs {
+                    reference: None,
+                    note: None,
+                    seed_missing: true,
+                    dry_run,
+                },
+                json_mode,
+            )
+            .expect_err("seed_missing with failed > 0 must return Err");
+            assert!(
+                err.to_string().contains("failed for 1 skill(s)"),
+                "json={json_mode}, dry_run={dry_run}: {err}"
+            );
+        }
+
+        // Good skill was still seeded during the non-dry-run pass while missing failed.
+        assert!(baseline::load_checkpoint("good-id").unwrap().is_some());
+        assert!(baseline::load_checkpoint("missing-id").unwrap().is_none());
     }
 }
