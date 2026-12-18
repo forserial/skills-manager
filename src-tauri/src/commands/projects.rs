@@ -3094,8 +3094,27 @@ pub fn apply_project_deploy(
         if !target.project_id.is_empty() {
             touched_projects.insert(target.project_id.clone());
             if deployed.mode == sync_engine::SyncMode::Copy {
-                if let Some(tree_oid) = deployed.written_tree_oid {
-                    pending_copy_trees.push((target.project_id.clone(), target_dir, tree_oid));
+                let can_pin = {
+                    #[cfg(test)]
+                    {
+                        crate::core::central_repo::base_dir_override_active()
+                    }
+                    #[cfg(not(test))]
+                    {
+                        true
+                    }
+                };
+                match deployed.written_tree_oid {
+                    Some(tree_oid) => {
+                        pending_copy_trees.push((target.project_id.clone(), target_dir, tree_oid));
+                    }
+                    None if can_pin => {
+                        return Err(AppError::io(format!(
+                            "Deployed project copy at {} without a baseline tree snapshot",
+                            target_dir.display()
+                        )));
+                    }
+                    None => {}
                 }
             }
         }
@@ -3108,44 +3127,61 @@ pub fn apply_project_deploy(
         let targets = store
             .list_deployment_targets_for_project(&project_id)
             .map_err(AppError::db)?;
-        let mut matched_dep = None;
+        // Collect ALL project reader deployments sharing this physical skill
+        // directory (not just the first matching reader, `R2-06`).
+        let mut matched_deps = Vec::new();
         for t in targets {
             let deps = store
                 .list_deployments_for_target(&t.id)
                 .map_err(AppError::db)?;
-            if let Some(dep) = deps
-                .into_iter()
-                .find(|d| target_registry::same_platform_path(&d.target_path, &target_str))
-            {
-                matched_dep = Some(dep);
-                break;
+            for dep in deps {
+                if target_registry::same_platform_path(&dep.target_path, &target_str) {
+                    matched_deps.push(dep);
+                }
             }
         }
-        let Some(mut dep) = matched_dep else {
+        if matched_deps.is_empty() {
             return Err(AppError::internal(format!(
                 "Deployed project copy at {} could not be matched to a reconciled deployment record to pin its base tree",
                 target_dir.display()
             )));
-        };
-
-        // Reconcile and surface errors instead of silently swallowing pin/DB
-        // failures (`CODEX-W2-5`).
-        let prev_commit = baseline::read_deployment_ref_commit(&dep.id);
-        if let Err(err) = baseline::pin_deployment_tree(&dep.id, &tree_oid) {
-            let _ = store.clear_deployment_tree_oid(&dep.id);
-            return Err(AppError::io(format!(
-                "Deployed project copy at {}, but failed to pin deployment base tree {}: {err:#}",
-                target_dir.display(),
-                dep.id
-            )));
         }
-        dep.deployed_tree_oid = Some(tree_oid.clone());
-        if let Err(err) = store.upsert_deployment(&dep) {
-            baseline::restore_deployment_ref_commit(&dep.id, prev_commit.as_deref());
+
+        // Pin and persist every sharing reader's deployment, reconciling and
+        // surfacing any per-reader pin/DB/ref-rollback failure (`CODEX-W2-5`, `R2-05`, `R2-06`).
+        let mut reader_errors = Vec::new();
+        for mut dep in matched_deps {
+            let ref_pin = match baseline::CommittedRefPin::pin(&dep.id, &tree_oid) {
+                Ok(pin) => pin,
+                Err(err) => {
+                    let _ = store.clear_deployment_tree_oid(&dep.id);
+                    reader_errors.push(format!(
+                        "deployment {} (target {}): failed to pin base tree: {err:#}",
+                        dep.id, dep.target_id
+                    ));
+                    continue;
+                }
+            };
+            dep.deployed_tree_oid = Some(tree_oid.clone());
+            if let Err(err) = store.upsert_deployment(&dep) {
+                let rb_note = match ref_pin.rollback() {
+                    Ok(()) => String::new(),
+                    Err(rb_err) => format!(" (ref rollback failed: {rb_err:#})"),
+                };
+                reader_errors.push(format!(
+                    "deployment {} (target {}): failed to persist base tree: {err:#}{rb_note}",
+                    dep.id, dep.target_id
+                ));
+                continue;
+            }
+            ref_pin.finalize();
+        }
+        if !reader_errors.is_empty() {
             return Err(AppError::db(format!(
-                "Deployed project copy at {}, but failed to persist deployment base tree {}: {err:#}",
+                "Deployed project copy at {}, but base-tree persistence failed for {} reader(s): {}",
                 target_dir.display(),
-                dep.id
+                reader_errors.len(),
+                reader_errors.join("; ")
             )));
         }
     }
@@ -5637,5 +5673,54 @@ mod project_plan_tests {
                 .is_none(),
             "git deployment ref must be restored/cleared when SQLite persist fails"
         );
+    }
+
+    #[test]
+    fn review_r2_shared_project_dir_pins_all_readers() {
+        // `codex` and `warp` both read `.agents/skills` in project scope (`R2-06`).
+        let fx = fixture(&["codex", "warp"]);
+        let skill_dir = central_repo::skills_dir().join("shared-proj-skill");
+        write_skill(&skill_dir, "shared-proj-skill", "# shared project copy");
+        let skill = make_library_record("s-shared-proj", "shared-proj-skill", &skill_dir);
+        fx.store.insert_skill(&skill).unwrap();
+
+        let proj_id = fx.project_id.clone();
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let plan = plan_project_deploy(
+            &fx.store,
+            &proj_id,
+            &[skill.id.clone()],
+            &["codex".to_string(), "warp".to_string()],
+        )
+        .unwrap();
+        apply_project_deploy(&fx.store, &plan).unwrap();
+
+        let deps = fx.store.list_deployments_for_skill(&skill.id).unwrap();
+        assert!(
+            deps.len() >= 2,
+            "expected at least 2 sharing project reader deployments, got {}",
+            deps.len()
+        );
+        let first_oid = deps[0]
+            .deployed_tree_oid
+            .as_deref()
+            .expect("first sharing deployment must have deployed_tree_oid");
+        for dep in &deps {
+            assert_eq!(
+                dep.deployed_tree_oid.as_deref(),
+                Some(first_oid),
+                "every sharing project reader deployment ({}) must pin deployed_tree_oid",
+                dep.id
+            );
+            assert_eq!(
+                baseline::pinned_deployment_tree_oid(&dep.id)
+                    .unwrap()
+                    .as_deref(),
+                Some(first_oid),
+                "every sharing project reader deployment ({}) must have a verified Git ref pin",
+                dep.id
+            );
+        }
     }
 }

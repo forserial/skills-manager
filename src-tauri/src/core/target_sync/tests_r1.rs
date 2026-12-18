@@ -304,7 +304,10 @@ fn r1_edit_between_authorization_and_staging_is_caught_and_refused() {
         let err = convert_copy_to_symlink(&fx.store, &dep.id, false).unwrap_err();
         assert!(format!("{err:#}").contains("changed externally"), "{err:#}");
     }
-    assert!(!fs::symlink_metadata(&dep.target_path).unwrap().file_type().is_symlink());
+    assert_eq!(
+        sync_engine::entry_kind(Path::new(&dep.target_path)).unwrap(),
+        sync_engine::EntryKind::Other
+    );
     assert_eq!(
         fs::read_to_string(&target_md).unwrap(),
         "# edited before symlink swap\n"
@@ -501,8 +504,14 @@ fn r1_bom_prefixed_bundled_manifest_and_hub_lock_refuse_conversion() {
     let real = link_identical_for_target(&fx.store, Some(&target.id), false).unwrap();
     assert!(real.linked.is_empty());
     assert_eq!(real.skipped_bundled_or_hub.len(), 2);
-    assert!(!fs::symlink_metadata(&dep_foo.target_path).unwrap().file_type().is_symlink());
-    assert!(!fs::symlink_metadata(&dep_hub.target_path).unwrap().file_type().is_symlink());
+    assert_eq!(
+        sync_engine::entry_kind(Path::new(&dep_foo.target_path)).unwrap(),
+        sync_engine::EntryKind::Other
+    );
+    assert_eq!(
+        sync_engine::entry_kind(Path::new(&dep_hub.target_path)).unwrap(),
+        sync_engine::EntryKind::Other
+    );
 }
 
 // ── 8. Two-phase merge rollback preserves post-phase-1 central edits (CODEX-W2-14) ──
@@ -711,7 +720,9 @@ fn r1_sqlite_commit_failure_rolls_back_disk_and_git_ref_and_verified_base() {
     let target = fx.create_target("t-atom", TargetKind::AgentInstance, "hermes", &target_root, Some("copy"), false);
     let dep = fx.deploy_copy("dep-atom", &skill, &target, "atom-skill");
     let orig_oid = dep.deployed_tree_oid.clone().unwrap();
-    let orig_ref_commit = baseline::read_deployment_ref_commit(&dep.id).unwrap();
+    let orig_ref_commit = baseline::read_deployment_ref_commit(&dep.id)
+        .unwrap()
+        .unwrap();
 
     // 1. Push with injected SQLite failure -> disk & Git ref MUST roll back cleanly!
     fs::write(PathBuf::from(&skill.central_path).join("SKILL.md"), "# v2 lib\n").unwrap();
@@ -726,7 +737,9 @@ fn r1_sqlite_commit_failure_rolls_back_disk_and_git_ref_and_verified_base() {
         "target disk copy must be rolled back on SQLite commit failure"
     );
     assert_eq!(
-        baseline::read_deployment_ref_commit(&dep.id).as_deref(),
+        baseline::read_deployment_ref_commit(&dep.id)
+            .unwrap()
+            .as_deref(),
         Some(orig_ref_commit.as_str()),
         "Git deployment ref must be restored on SQLite commit failure"
     );
@@ -783,7 +796,10 @@ fn r1_sqlite_commit_failure_rolls_back_disk_and_git_ref_and_verified_base() {
     }
     // Original real directory MUST be restored, and deployment MUST NOT be resurrected!
     assert!(fs::symlink_metadata(&dep.target_path).unwrap().file_type().is_dir());
-    assert!(!fs::symlink_metadata(&dep.target_path).unwrap().file_type().is_symlink());
+    assert_eq!(
+        sync_engine::entry_kind(Path::new(&dep.target_path)).unwrap(),
+        sync_engine::EntryKind::Other
+    );
     assert_eq!(
         fs::read_to_string(PathBuf::from(&dep.target_path).join("SKILL.md")).unwrap(),
         "# v2 lib\n"
@@ -866,9 +882,18 @@ fn r1_bulk_link_identical_respects_external_owned_and_ignored_shadow_disposition
     assert_eq!(real.linked[0].relative_path, "ok-skill");
     assert_eq!(real.skipped_diverged.len(), 2);
 
-    assert!(!fs::symlink_metadata(&dep_ext.target_path).unwrap().file_type().is_symlink());
-    assert!(!fs::symlink_metadata(&dep_ign.target_path).unwrap().file_type().is_symlink());
-    assert!(fs::symlink_metadata(&dep_ok.target_path).unwrap().file_type().is_symlink());
+    assert_eq!(
+        sync_engine::entry_kind(Path::new(&dep_ext.target_path)).unwrap(),
+        sync_engine::EntryKind::Other
+    );
+    assert_eq!(
+        sync_engine::entry_kind(Path::new(&dep_ign.target_path)).unwrap(),
+        sync_engine::EntryKind::Other
+    );
+    assert!(matches!(
+        sync_engine::entry_kind(Path::new(&dep_ok.target_path)).unwrap(),
+        sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+    ));
 }
 
 // ── 13. Global copy OID pinning, refresh & legacy junction projection (AGY-W2-7, AGY-W2-8, CODEX-W2-5) ──

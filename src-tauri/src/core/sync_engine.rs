@@ -576,22 +576,20 @@ pub fn deploy_and_record_deployment(
     updated.source_hash = source_hash;
 
     if deployed.mode == SyncMode::Copy {
-        let tree_oid = deployed.written_tree_oid.or_else(|| {
-            if can_use_base_store() {
-                match crate::core::baseline::write_managed_deployment_tree(target) {
-                    Ok(oid) => Some(oid),
-                    Err(err) => {
-                        log::warn!(
-                            "Could not snapshot copy deployment {} into base store: {err:#}",
+        let tree_oid = match deployed.written_tree_oid {
+            Some(oid) => Some(oid),
+            None if can_use_base_store() => {
+                Some(crate::core::baseline::write_managed_deployment_tree(target).with_context(
+                    || {
+                        format!(
+                            "Could not snapshot copy deployment {} into base store",
                             target.display()
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
+                        )
+                    },
+                )?)
             }
-        });
+            None => None,
+        };
         updated.deployed_tree_oid = tree_oid.clone();
         let saved = store.upsert_deployment(&updated)?;
         if let Some(oid) = &tree_oid {
@@ -613,6 +611,19 @@ pub fn deploy_and_record_deployment(
         Ok(saved)
     }
 }
+
+/// Typed error marker attached when a copy deployment fails to snapshot into
+/// the local `baselines.git` object store before swap (`R2-06`).
+#[derive(Debug)]
+pub(crate) struct CopySnapshotError(pub(crate) String);
+
+impl std::fmt::Display for CopySnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CopySnapshotError {}
 
 fn can_use_base_store() -> bool {
     #[cfg(test)]
@@ -681,13 +692,25 @@ fn deploy(
     #[cfg(test)]
     swap_step(SwapStep::Staged, target);
     // Taken while the copy is still private: once it is at the target, any
-    // program can change it before the caller looks.
+    // program can change it before the caller looks. Fail closed BEFORE swap if
+    // snapshotting the staged copy into the local base store fails (`R2-06`).
     let written_digest = (digest_copy && written == SyncMode::Copy)
         .then(|| staged_digest(&staged, target))
         .flatten();
-    let written_tree_oid = (digest_copy && written == SyncMode::Copy && can_use_base_store())
-        .then(|| staged_tree_oid(&staged, target))
-        .flatten();
+    let written_tree_oid = if digest_copy && written == SyncMode::Copy && can_use_base_store() {
+        match crate::core::baseline::write_managed_deployment_tree(&staged) {
+            Ok(oid) => Some(oid),
+            Err(err) => {
+                discard_staged(&staged);
+                return Err(err.context(CopySnapshotError(format!(
+                    "Failed to snapshot copy deployment staged for {} into local base store; the existing target was left as it was",
+                    target.display()
+                ))));
+            }
+        }
+    } else {
+        None
+    };
     if let Err(err) = swap_into_place(source, target, state, policy, &staged) {
         discard_staged(&staged);
         return Err(err);
@@ -707,19 +730,6 @@ fn staged_digest(staged: &Path, target: &Path) -> Option<String> {
         Err(err) => {
             log::warn!(
                 "Cannot take the digest of the copy staged for {}: {err:#}",
-                target.display()
-            );
-            None
-        }
-    }
-}
-
-fn staged_tree_oid(staged: &Path, target: &Path) -> Option<String> {
-    match crate::core::baseline::write_managed_deployment_tree(staged) {
-        Ok(oid) => Some(oid),
-        Err(err) => {
-            log::warn!(
-                "Cannot snapshot copy deployment staged for {} into base store: {err:#}",
                 target.display()
             );
             None

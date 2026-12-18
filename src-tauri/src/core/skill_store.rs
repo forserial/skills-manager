@@ -13,6 +13,9 @@ const SENSITIVE_KEYS: &[&str] = &["proxy_url", "git_backup_remote_url"];
 pub struct SkillStore {
     /// Visible to `core` so fork-owned tables (`fork_schema`) can keep their
     /// store methods in their own file.
+    ///
+    /// Declared BEFORE `_ro_snapshot_dir` so SQLite closes its file handles
+    /// before any temporary read-only snapshot directory is removed on drop.
     pub(super) conn: Mutex<Connection>,
     secret_key: [u8; 32],
     /// The directory holding the database, where the library keeps its other
@@ -21,6 +24,9 @@ pub struct SkillStore {
     /// This store's claim on the audit rows its update attempts keep as
     /// intents when they decide them (sm-2eo.2).
     pub(super) audit_owner: super::audit_log::AuditOwner,
+    /// Temporary directory owning the private copy opened by `open_read_only`
+    /// so WAL recovery never creates `-shm` sidecars in the live library (`R2-14`).
+    _ro_snapshot_dir: Option<tempfile::TempDir>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,6 +208,7 @@ impl SkillStore {
             secret_key,
             state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
             audit_owner: Default::default(),
+            _ro_snapshot_dir: None,
         };
         // Audit rows journaled or kept as intents but not written, as when
         // the app stopped after an update decided (sm-2eo.2).
@@ -225,30 +232,48 @@ impl SkillStore {
             secret_key: [0u8; 32],
             state_dir: PathBuf::new(),
             audit_owner: Default::default(),
+            _ro_snapshot_dir: None,
         })
     }
 
     /// Open an existing SQLite database strictly read-only without running
-    /// migrations, WAL pragmas, `.secret.key` creation, or audit recovery so
-    /// `--dry-run` leaves directory entries and DB bytes untouched (`CODEX-W2-24`).
+    /// migrations, WAL pragmas, `.secret.key` creation, audit recovery, or
+    /// creating `-shm` sidecars in the live library (`CODEX-W2-24`, `R2-14`).
+    ///
+    /// Copies the database file (and any `-wal`/`-shm` sidecars) into an
+    /// auto-deleted temp directory and enforces `PRAGMA query_only = ON` so
+    /// committed WAL frames are readable while the real `--skills-root`
+    /// directory gains zero files.
     pub fn open_read_only(db_path: &Path) -> Result<Self> {
-        let mut wal_os = db_path.as_os_str().to_os_string();
-        wal_os.push("-wal");
-        let has_wal = PathBuf::from(wal_os).exists();
+        let snapshot_dir = tempfile::Builder::new()
+            .prefix("skills-manager-ro-")
+            .tempdir()?;
+        let db_file_name = db_path
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("invalid database path: {}", db_path.display()))?;
+        let snapshot_db = snapshot_dir.path().join(db_file_name);
+        std::fs::copy(db_path, &snapshot_db)?;
 
-        let conn = if has_wal {
-            Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?
-        } else {
-            let uri = sqlite_immutable_ro_uri(db_path);
-            Connection::open_with_flags(
-                uri,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-            )
-            .or_else(|_| {
-                Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            })?
-        };
+        for suffix in ["-wal", "-shm"] {
+            let mut src_os = db_path.as_os_str().to_os_string();
+            src_os.push(suffix);
+            let src_sidecar = PathBuf::from(src_os);
+            if src_sidecar.exists() {
+                let mut dst_os = snapshot_db.as_os_str().to_os_string();
+                dst_os.push(suffix);
+                std::fs::copy(&src_sidecar, PathBuf::from(dst_os))?;
+            }
+        }
+
+        // Open the private snapshot copy read-write solely so SQLite can
+        // recover committed `-wal` frames into a temp `-shm` inside
+        // `snapshot_dir`, then lock the connection with `PRAGMA query_only`.
+        let conn = Connection::open_with_flags(
+            &snapshot_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
 
         let key_path = db_path
             .parent()
@@ -265,6 +290,7 @@ impl SkillStore {
             secret_key,
             state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
             audit_owner: Default::default(),
+            _ro_snapshot_dir: Some(snapshot_dir),
         })
     }
 
@@ -2201,25 +2227,6 @@ pub(crate) fn skills_in(db_path: &Path) -> Result<Vec<SkillRecord>> {
     let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     all_skills_strict(&conn)
-}
-
-fn sqlite_immutable_ro_uri(db_path: &Path) -> String {
-    let raw = db_path.to_string_lossy().replace('\\', "/");
-    let mut encoded = String::with_capacity(raw.len() + 32);
-    encoded.push_str("file:");
-    if !raw.starts_with('/') {
-        encoded.push('/');
-    }
-    for ch in raw.chars() {
-        match ch {
-            '?' => encoded.push_str("%3F"),
-            '#' => encoded.push_str("%23"),
-            '%' => encoded.push_str("%25"),
-            _ => encoded.push(ch),
-        }
-    }
-    encoded.push_str("?mode=ro&immutable=1");
-    encoded
 }
 
 fn map_skill_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillRecord> {

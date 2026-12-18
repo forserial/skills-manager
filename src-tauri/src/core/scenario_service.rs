@@ -1312,8 +1312,16 @@ fn persist_global_target_with_base(
     };
     if deployed.mode == sync_engine::SyncMode::Copy {
         let oid = deployed.written_tree_oid.as_deref();
+        if can_pin && oid.is_none() {
+            return Err(AppError::io(format!(
+                "Copy deployment for skill {} / {} completed without a baseline tree snapshot",
+                target_record.skill_id, target_record.tool
+            )));
+        }
+        // Always overwrite `deployed_tree_oid` on copy writes so an obsolete prior
+        // base OID can never survive a refresh (`R2-06`).
         let saved = store
-            .insert_target_and_sync_deployment(target_record, oid, oid.is_some())
+            .insert_target_and_sync_deployment(target_record, oid, true)
             .map_err(AppError::db)?;
         if let Some(oid) = oid {
             if can_pin {
@@ -1364,8 +1372,7 @@ fn record_shared_mode(
             continue;
         }
         let mode_changed = row.mode != actual.as_str();
-        let refresh_copy_base =
-            actual == sync_engine::SyncMode::Copy && deployed.written_tree_oid.is_some();
+        let refresh_copy_base = actual == sync_engine::SyncMode::Copy;
         if mode_changed || refresh_copy_base {
             row.mode = actual.as_str().to_string();
             row.source_hash = source_hash.map(str::to_string);
@@ -2666,6 +2673,9 @@ fn apply_add(
     let mut synced = 0usize;
     let mut failed = 0usize;
     let mut left = 0usize;
+    let mut snapshot_errors: Vec<String> = Vec::new();
+    let mut batch_deployments: HashMap<(String, PathBuf), sync_engine::Deployment> =
+        HashMap::new();
     for pair in &plan {
         let PlannedPair {
             skill,
@@ -2677,7 +2687,7 @@ fn apply_add(
         let skill_id = &skill.id;
         // Several tools can resolve to one skills directory, so two pairs of
         // this batch may name the same path. It is written once, for all of
-        // them, and every later pair records that write.
+        // them, and every later pair records that write (including base OID).
         if let Some(written) = evidence.written_mode(skill_id, target) {
             let record = adopted_target_record(
                 skill_id,
@@ -2686,7 +2696,11 @@ fn apply_add(
                 written.as_str().to_string(),
                 skill.content_hash.clone(),
             );
-            match store.insert_target(&record) {
+            let persist_res = match batch_deployments.get(&(skill_id.clone(), target.clone())) {
+                Some(dep) => persist_global_target_with_base(store, &record, dep),
+                None => store.insert_target(&record).map_err(AppError::db),
+            };
+            match persist_res {
                 Ok(()) => {
                     synced += 1;
                     outcome.written.insert((skill_id.clone(), tool_key.clone()));
@@ -2726,6 +2740,7 @@ fn apply_add(
             Ok(deployed) => {
                 let actual_mode = deployed.mode;
                 evidence.wrote(skill_id, target, actual_mode);
+                batch_deployments.insert((skill_id.clone(), target.clone()), deployed.clone());
                 journal_written_copy(
                     store,
                     &mut evidence,
@@ -2769,6 +2784,9 @@ fn apply_add(
                         "apply_skills_to_tools: failed to insert target for skill {skill_id} / {tool_key}: {e}"
                     );
                     failed += 1;
+                    if e.message.contains("baseline tree") || e.message.contains("pin deployment base tree") {
+                        snapshot_errors.push(format!("{tool_key} ({}): {e}", target.display()));
+                    }
                 } else {
                     synced += 1;
                     outcome.written.insert((skill_id.clone(), tool_key.clone()));
@@ -2781,6 +2799,13 @@ fn apply_add(
                     skill.name,
                     target.display()
                 );
+                if e.downcast_ref::<sync_engine::CopySnapshotError>().is_some() {
+                    snapshot_errors.push(format!(
+                        "{} -> {}: {e:#}",
+                        skill.name,
+                        target.display()
+                    ));
+                }
             }
         }
     }
@@ -2790,6 +2815,13 @@ fn apply_add(
         skill_ids.len(),
         adapters.len(),
     );
+    if purpose == AddPurpose::Deploy && !snapshot_errors.is_empty() {
+        return Err(AppError::io(format!(
+            "Failed to snapshot/pin copy deployment base for {} target(s): {}",
+            snapshot_errors.len(),
+            snapshot_errors.join("; ")
+        )));
+    }
     Ok(outcome)
 }
 

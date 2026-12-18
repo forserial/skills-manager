@@ -9,17 +9,22 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 use super::safety::{
-    apply_file_executable_bit, fold_name, DirManifest, ObservedSkillDir,
+    compute_file_unix_mode, write_file_preserving_mode, DirManifest, FullInventory,
+    ObservedSkillDir,
 };
 use super::{TargetMergeConflictDto, TargetResolutionChoice};
-use crate::core::baseline::{slash_path, DeploymentTreeData, GITIGNORE};
+use crate::core::baseline::{
+    folded_sha256, slash_path, BaselineFile, DeploymentTreeData, ManagedTreeEntry, GITIGNORE,
+};
 use crate::core::skill_update_merge::{self, ConflictKind};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone)]
 struct SideFile {
     path: String,
     folded_sha256: String,
     executable: bool,
+    unix_mode: Option<u32>,
     bytes: Vec<u8>,
 }
 
@@ -29,6 +34,7 @@ pub(crate) struct PlannedFileWrite {
     pub(crate) path: String,
     pub(crate) bytes: Vec<u8>,
     pub(crate) executable: bool,
+    pub(crate) unix_mode: Option<u32>,
 }
 
 /// One unresolved conflict identified during 3-way target merge planning.
@@ -63,6 +69,7 @@ fn collect_base_side(base_tree: &DeploymentTreeData, base_manifest: &DirManifest
                 path: file.path.clone(),
                 folded_sha256: file.sha256.clone(),
                 executable: blob.executable,
+                unix_mode: None,
                 bytes: blob.bytes.clone(),
             });
         }
@@ -73,6 +80,7 @@ fn collect_base_side(base_tree: &DeploymentTreeData, base_manifest: &DirManifest
                 path: file.path.clone(),
                 folded_sha256: file.sha256.clone(),
                 executable: false,
+                unix_mode: None,
                 bytes: blob.bytes.clone(),
             });
         }
@@ -94,6 +102,7 @@ fn collect_observed_side(obs: &ObservedSkillDir) -> Vec<SideFile> {
                     .get(&file.path)
                     .copied()
                     .unwrap_or(false),
+                unix_mode: obs.file_modes.get(&file.path).copied(),
                 bytes: bytes.clone(),
             });
         }
@@ -104,6 +113,7 @@ fn collect_observed_side(obs: &ObservedSkillDir) -> Vec<SideFile> {
                 path: file.path.clone(),
                 folded_sha256: file.sha256.clone(),
                 executable: false,
+                unix_mode: obs.file_modes.get(&file.path).copied(),
                 bytes: bytes.clone(),
             });
         }
@@ -115,12 +125,95 @@ fn is_ignore_path(path: &str) -> bool {
     path == GITIGNORE || path.ends_with(&format!("/{GITIGNORE}"))
 }
 
-fn group_key(path: &str, case_insensitive: bool) -> String {
+/// Canonical alias key for merge conflict grouping (`CODEX-W2-3`, `R2-03`).
+///
+/// On case-insensitive volumes (NTFS, SMB, default macOS APFS), normalizes
+/// Unicode NFC/NFD canonically AND case-folds so both case variants (`Notes.md`
+/// vs `notes.md`) and normalization aliases (`caf\u{00e9}.md` vs `cafe\u{0301}.md`)
+/// collide into the same resolvable conflict group.
+pub(crate) fn fold_merge_path(path: &str, case_insensitive: bool) -> String {
     if case_insensitive {
-        fold_name(path)
+        let nfc: String = path.nfc().collect();
+        caseless::default_case_fold_str(&nfc)
+    } else if cfg!(target_os = "macos") {
+        path.nfc().collect()
     } else {
         path.to_string()
     }
+}
+
+fn group_key(path: &str, case_insensitive: bool) -> String {
+    fold_merge_path(path, case_insensitive)
+}
+
+/// Build an immutable [`ObservedSkillDir`] directly from the verified merge
+/// plan's managed writes (`R2-10`), preserving previously-shipped files even
+/// when a newly merged `.gitignore` rule now matches them while never including
+/// destination-only private files.
+pub(crate) fn observed_from_planned_writes(
+    writes: &BTreeMap<String, PlannedFileWrite>,
+    inventory: FullInventory,
+) -> ObservedSkillDir {
+    let mut content = Vec::new();
+    let mut ignores = Vec::new();
+    let mut executables = BTreeMap::new();
+    let mut raw_files = BTreeMap::new();
+    let mut file_modes = BTreeMap::new();
+
+    for (path, write) in writes {
+        let bf = BaselineFile {
+            path: path.clone(),
+            sha256: folded_sha256(&write.bytes),
+        };
+        if is_ignore_path(path) {
+            ignores.push(bf);
+        } else {
+            content.push(bf);
+            executables.insert(path.clone(), write.executable);
+        }
+        raw_files.insert(path.clone(), write.bytes.clone());
+        if let Some(mode) = write.unix_mode {
+            file_modes.insert(path.clone(), compute_file_unix_mode(Some(mode), write.executable));
+        }
+    }
+
+    content.sort_by(|a, b| a.path.cmp(&b.path));
+    ignores.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let managed_manifest = DirManifest {
+        content: content.clone(),
+        ignores: ignores.clone(),
+        executables: executables.clone(),
+    };
+    let full_manifest = DirManifest {
+        content,
+        ignores,
+        executables,
+    };
+
+    ObservedSkillDir {
+        inventory,
+        protected_entries: Vec::new(),
+        local_only_files: Vec::new(),
+        managed_manifest,
+        full_manifest,
+        raw_files,
+        file_modes,
+    }
+}
+
+/// Build direct `baselines.git` managed entries from `writes` (`R2-10`).
+pub(crate) fn managed_tree_entries_from_writes(
+    writes: &BTreeMap<String, PlannedFileWrite>,
+) -> Vec<ManagedTreeEntry> {
+    writes
+        .values()
+        .map(|w| ManagedTreeEntry {
+            path: w.path.clone(),
+            bytes: w.bytes.clone(),
+            executable: !is_ignore_path(&w.path) && w.executable,
+        })
+        .collect()
 }
 
 /// Plan a 3-way merge between `base_tree`, `center_obs` (library), and
@@ -291,6 +384,7 @@ fn plan_single_spelling(
                             path: l.path,
                             bytes: l.bytes,
                             executable: l.executable,
+                            unix_mode: l.unix_mode.or(t.unix_mode),
                         },
                     );
                 }
@@ -302,6 +396,7 @@ fn plan_single_spelling(
                             path: t.path,
                             bytes: t.bytes,
                             executable: t.executable,
+                            unix_mode: t.unix_mode.or(l.unix_mode),
                         },
                     );
                 }
@@ -313,6 +408,7 @@ fn plan_single_spelling(
                             path: l.path,
                             bytes: l.bytes,
                             executable: l.executable,
+                            unix_mode: l.unix_mode.or(t.unix_mode),
                         },
                     );
                 }
@@ -331,6 +427,7 @@ fn plan_single_spelling(
                             path: l.path,
                             bytes: l.bytes,
                             executable: merged_exec,
+                            unix_mode: l.unix_mode.or(t.unix_mode),
                         },
                     );
                 }
@@ -370,6 +467,7 @@ fn plan_single_spelling(
                                     path: l.path,
                                     bytes: merged,
                                     executable: merged_exec,
+                                    unix_mode: l.unix_mode.or(t.unix_mode),
                                 },
                             );
                         }
@@ -437,6 +535,7 @@ fn plan_single_spelling(
                     path: l.path,
                     bytes: l.bytes,
                     executable: l.executable,
+                    unix_mode: l.unix_mode,
                 },
             );
         }
@@ -448,6 +547,7 @@ fn plan_single_spelling(
                     path: t.path,
                     bytes: t.bytes,
                     executable: t.executable,
+                    unix_mode: t.unix_mode,
                 },
             );
         }
@@ -459,6 +559,7 @@ fn plan_single_spelling(
                         path: l.path,
                         bytes: l.bytes,
                         executable: l.executable,
+                        unix_mode: l.unix_mode.or(t.unix_mode),
                     },
                 );
             } else {
@@ -508,6 +609,7 @@ fn plan_case_alias_group(
                         path: l.path,
                         bytes: l.bytes,
                         executable: l.executable,
+                        unix_mode: l.unix_mode.or(t.unix_mode),
                     },
                 );
                 return;
@@ -521,6 +623,7 @@ fn plan_case_alias_group(
                         path: t.path,
                         bytes: t.bytes,
                         executable: t.executable,
+                        unix_mode: t.unix_mode.or(l.unix_mode),
                     },
                 );
                 return;
@@ -533,6 +636,7 @@ fn plan_case_alias_group(
                         path: l.path,
                         bytes: l.bytes,
                         executable: l.executable,
+                        unix_mode: l.unix_mode.or(t.unix_mode),
                     },
                 );
                 return;
@@ -624,6 +728,7 @@ fn plan_case_alias_group(
                     path: l.path,
                     bytes: l.bytes,
                     executable: l.executable,
+                    unix_mode: l.unix_mode,
                 },
             );
         }
@@ -635,6 +740,7 @@ fn plan_case_alias_group(
                     path: t.path,
                     bytes: t.bytes,
                     executable: t.executable,
+                    unix_mode: t.unix_mode,
                 },
             );
         }
@@ -694,7 +800,7 @@ fn detect_structural_collisions(
                 }
                 prefix.push_str(seg);
                 dir_spellings
-                    .entry(fold_name(&prefix))
+                    .entry(fold_merge_path(&prefix, true))
                     .or_default()
                     .entry(prefix.clone())
                     .or_default()
@@ -760,6 +866,7 @@ pub(crate) fn apply_resolution_to_writes(
                             path: lib_path.to_string(),
                             bytes: bytes.clone(),
                             executable,
+                            unix_mode: center_obs.file_modes.get(lib_path).copied(),
                         },
                     );
                 }
@@ -780,6 +887,7 @@ pub(crate) fn apply_resolution_to_writes(
                             path: tgt_path.to_string(),
                             bytes: bytes.clone(),
                             executable,
+                            unix_mode: target_obs.file_modes.get(tgt_path).copied(),
                         },
                     );
                 }
@@ -803,12 +911,23 @@ pub(crate) fn apply_resolution_to_writes(
                         .and_then(|p| target_obs.managed_manifest.executables.get(p).copied())
                 })
                 .unwrap_or(false);
+            let unix_mode = conflict
+                .library_path
+                .as_deref()
+                .and_then(|p| center_obs.file_modes.get(p).copied())
+                .or_else(|| {
+                    conflict
+                        .target_path
+                        .as_deref()
+                        .and_then(|p| target_obs.file_modes.get(p).copied())
+                });
             writes.insert(
                 conflict.path.clone(),
                 PlannedFileWrite {
                     path: conflict.path.clone(),
                     bytes: content.as_bytes().to_vec(),
                     executable,
+                    unix_mode,
                 },
             );
         }
@@ -884,22 +1003,20 @@ pub(crate) fn materialize_and_verify_merged_dir(
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, &write.bytes)
-            .with_context(|| format!("failed to write {}", dest.display()))?;
-        apply_file_executable_bit(&dest, write.executable)?;
+        write_file_preserving_mode(&dest, &write.bytes, write.unix_mode, write.executable)?;
     }
 
     verify_staged_merged_dir(writes, merged_dir)
 }
 
 /// Walk `merged_dir` reading actual directory entries on disk and verify that
-/// exact path count, spellings, raw hashes, and (on Unix) executable bits match
-/// `expected`.
+/// exact path count, spellings, raw hashes, and (on Unix) exact file modes
+/// match `expected` (`CODEX-W2-3`, `R2-03`, `R2-12`).
 pub(crate) fn verify_staged_merged_dir(
     expected: &BTreeMap<String, PlannedFileWrite>,
     merged_dir: &Path,
 ) -> Result<()> {
-    let mut actual: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let mut actual: BTreeMap<String, (String, u32)> = BTreeMap::new();
     for entry in WalkDir::new(merged_dir).min_depth(1).follow_links(false) {
         let entry = entry.with_context(|| format!("failed to verify {}", merged_dir.display()))?;
         let ft = entry.file_type();
@@ -917,13 +1034,13 @@ pub(crate) fn verify_staged_merged_dir(
             .with_context(|| format!("failed to read staged file {}", entry.path().display()))?;
         let hash = hex::encode(Sha256::digest(&bytes));
         #[cfg(unix)]
-        let exec = {
+        let mode = {
             use std::os::unix::fs::PermissionsExt;
-            (entry.metadata()?.permissions().mode() & 0o111) != 0
+            entry.metadata()?.permissions().mode() & 0o777
         };
         #[cfg(not(unix))]
-        let exec = false;
-        actual.insert(rel, (hash, exec));
+        let mode = 0u32;
+        actual.insert(rel, (hash, mode));
     }
 
     if actual.len() != expected.len() {
@@ -935,7 +1052,7 @@ pub(crate) fn verify_staged_merged_dir(
     }
 
     for (path, planned) in expected {
-        let Some((actual_hash, _actual_exec)) = actual.get(path) else {
+        let Some((actual_hash, _actual_mode)) = actual.get(path) else {
             bail!(
                 "staged merge verification failed: expected exact spelling {path:?} is missing on disk"
             );
@@ -947,10 +1064,15 @@ pub(crate) fn verify_staged_merged_dir(
             );
         }
         #[cfg(unix)]
-        if !is_ignore_path(path) && *_actual_exec != planned.executable {
-            bail!(
-                "staged merge verification failed: staged executable bit for {path:?} does not match the merge plan"
-            );
+        {
+            let expected_mode = compute_file_unix_mode(planned.unix_mode, planned.executable);
+            if *_actual_mode != expected_mode {
+                bail!(
+                    "staged merge verification failed: staged mode {:04o} for {path:?} does not match planned mode {:04o}",
+                    _actual_mode,
+                    expected_mode
+                );
+            }
         }
     }
 

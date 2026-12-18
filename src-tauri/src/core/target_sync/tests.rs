@@ -923,3 +923,6 @@ fn pull_and_commands_wrappers_enforce_central_exposure_and_gitignore_merge() {
 
 #[path = "tests_r1.rs"]
 mod tests_r1;
+
+#[path = "tests_r2.rs"]
+mod tests_r2;

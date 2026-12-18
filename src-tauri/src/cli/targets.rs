@@ -1147,4 +1147,243 @@ mod tests {
             "dry-run verbs must leave SQLite DB bytes 100% unchanged"
         );
     }
+
+    const WAL_AND_PREVIEW_PROBE_ENV: &str = "SKILLS_MANAGER_CLI_R214_PROBE";
+
+    #[test]
+    fn review_r2_read_only_wal_preview_leaves_sidecar_set_unchanged() {
+        let root = tempdir().unwrap();
+        let fake_home = root.path().join("home");
+        let fake_local_appdata = fake_home.join("AppData").join("Local");
+        fs::create_dir_all(&fake_local_appdata).unwrap();
+        let name = format!(
+            "{}::probe_r214_wal_and_sync_preview_zero_footprint",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(WAL_AND_PREVIEW_PROBE_ENV, root.path())
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .env("LOCALAPPDATA", &fake_local_appdata)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "probe: run by review_r2_read_only_wal_preview_leaves_sidecar_set_unchanged"]
+    fn probe_r214_wal_and_sync_preview_zero_footprint() {
+        let Some(root) = std::env::var_os(WAL_AND_PREVIEW_PROBE_ENV).map(PathBuf::from) else {
+            return;
+        };
+
+        let snapshot_recursive = |dir: &Path| -> Vec<String> {
+            let mut out = Vec::new();
+            for entry in walkdir::WalkDir::new(dir).min_depth(1) {
+                let entry = entry.unwrap();
+                let rel = entry
+                    .path()
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push(rel);
+            }
+            out.sort();
+            out
+        };
+
+        // 1. Quiescent WAL-only snapshot (`.db` + `.db-wal`, NO `.db-shm`) (`R2-14`):
+        //    create a live WAL DB with an uncheckpointed committed write, copy
+        //    ONLY `.db` + `.db-wal` into a clean `--skills-root` (no `.db-shm`),
+        //    and verify `--dry-run` reads the WAL-committed setting while leaving
+        //    the recursive directory listing 100% identical (zero `.db-shm` created!).
+        let src_dir = root.join("wal-source");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_db = src_dir.join("skills-manager.db");
+        let live_store = SkillStore::new(&src_db).unwrap();
+        // Hold a read lock on a second connection so SQLite writes into `-wal`
+        // without auto-checkpointing it back into the main DB file!
+        let reader_conn = rusqlite::Connection::open(&src_db).unwrap();
+        reader_conn.execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM settings;").unwrap();
+        live_store.set_setting("r214_wal_marker", "committed_in_wal").unwrap();
+        let src_wal = src_dir.join("skills-manager.db-wal");
+        assert!(
+            src_wal.exists() && fs::metadata(&src_wal).unwrap().len() > 0,
+            "expected non-empty WAL sidecar for test setup"
+        );
+
+        let wal_skills_root = root.join("wal-only-skills-root");
+        fs::create_dir_all(&wal_skills_root).unwrap();
+        fs::copy(&src_db, wal_skills_root.join("skills-manager.db")).unwrap();
+        fs::copy(&src_wal, wal_skills_root.join("skills-manager.db-wal")).unwrap();
+        let _ = reader_conn.execute_batch("ROLLBACK;");
+        drop(reader_conn);
+        drop(live_store);
+
+        assert!(
+            !wal_skills_root.join("skills-manager.db-shm").exists(),
+            "test fixture must start without -shm sidecar"
+        );
+
+        let before_wal = snapshot_recursive(&wal_skills_root);
+        // Verify `SkillStore::open_read_only` sees the WAL-committed marker AND creates zero sidecars!
+        {
+            let ro_store = SkillStore::open_read_only(&wal_skills_root.join("skills-manager.db")).unwrap();
+            assert_eq!(
+                ro_store.get_setting("r214_wal_marker").unwrap().as_deref(),
+                Some("committed_in_wal"),
+                "read-only WAL snapshot must read committed WAL data"
+            );
+        }
+        // Also run full CLI `targets scan --dry-run` against the WAL-only root.
+        let cli_wal = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "--skills-root",
+            wal_skills_root.to_str().unwrap(),
+            "targets",
+            "scan",
+            "--no-discover-hermes",
+            "--dry-run",
+        ])
+        .unwrap();
+        run(cli_wal).unwrap();
+
+        let after_wal = snapshot_recursive(&wal_skills_root);
+        assert_eq!(
+            after_wal, before_wal,
+            "read-only WAL preview must not create -shm or any other file in --skills-root"
+        );
+
+        // 2. Sync preview (`sync push --dry-run` and `sync merge --dry-run`) on an
+        //    edited copy MUST leave zero new directories under `--skills-root` (`R2-14`)!
+        let sync_skills_root = root.join("sync-preview-root");
+        fs::create_dir_all(&sync_skills_root).unwrap();
+        let profile_dir = root.join("hermes-preview-skills");
+        fs::create_dir_all(&profile_dir).unwrap();
+
+        // Seed via real CLI registration, then create a managed skill + copy deployment.
+        let cli_init = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "--skills-root",
+            sync_skills_root.to_str().unwrap(),
+            "targets",
+            "add-instance",
+            "--agent",
+            "hermes",
+            "--name",
+            "profile:prev",
+            "--path",
+            profile_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        run(cli_init).unwrap();
+
+        let dep_id = {
+            let store = SkillStore::new(&central_repo::db_path()).unwrap();
+            let skill_dir = central_repo::skills_dir().join("prev-skill");
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(skill_dir.join("SKILL.md"), "top\na\nb\nc\nd\nbottom\n").unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            let hash = app_lib::core::content_hash::hash_directory(&skill_dir).unwrap();
+            store
+                .insert_skill(&SkillRecord {
+                    id: "s-prev".to_string(),
+                    name: "prev-skill".to_string(),
+                    description: None,
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: skill_dir.to_string_lossy().to_string(),
+                    content_hash: Some(hash.clone()),
+                    enabled: true,
+                    created_at: now,
+                    updated_at: now,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+
+            let target = store
+                .list_deployment_targets()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.instance_key.as_deref() == Some("profile:prev"))
+                .unwrap();
+            let copy_dir = profile_dir.join("prev-skill");
+            fs::create_dir_all(&copy_dir).unwrap();
+            fs::write(copy_dir.join("SKILL.md"), "top\na\nb\nc\nd\nbottom\n").unwrap();
+            let oid = baseline::snapshot_deployment_tree("dep-prev", &copy_dir).unwrap();
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: "dep-prev".to_string(),
+                    skill_id: "s-prev".to_string(),
+                    target_id: target.id,
+                    relative_path: "prev-skill".to_string(),
+                    target_path: copy_dir.to_string_lossy().to_string(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(now),
+                    last_error: None,
+                    source_hash: Some(hash),
+                    deployed_tree_oid: Some(oid),
+                })
+                .unwrap();
+            // Edit both sides cleanly so BOTH `push --force --dry-run` and `merge --dry-run` require staging!
+            fs::write(skill_dir.join("SKILL.md"), "top-lib\na\nb\nc\nd\nbottom\n").unwrap();
+            fs::write(copy_dir.join("SKILL.md"), "top\na\nb\nc\nd\nbottom-tgt\n").unwrap();
+            "dep-prev".to_string()
+        };
+
+        // Wait for DB drop, then snapshot entire `--skills-root` before dry-runs.
+        let before_sync = snapshot_recursive(&sync_skills_root);
+
+        for argv in [
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                sync_skills_root.to_str().unwrap(),
+                "sync",
+                "push",
+                &dep_id,
+                "--force",
+                "--dry-run",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                sync_skills_root.to_str().unwrap(),
+                "sync",
+                "merge",
+                &dep_id,
+                "--dry-run",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            run(parsed).unwrap();
+        }
+
+        let after_sync = snapshot_recursive(&sync_skills_root);
+        assert_eq!(
+            after_sync, before_sync,
+            "sync push/merge --dry-run must add ZERO files or cache dirs under --skills-root"
+        );
+    }
 }

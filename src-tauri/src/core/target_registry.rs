@@ -1,8 +1,9 @@
 use anyhow::{bail, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use unicode_normalization::UnicodeNormalization;
 
 use super::skill_store::{SkillStore, SkillTargetRecord};
 use super::tool_adapters::{self, CustomToolDef};
@@ -825,12 +826,149 @@ pub fn wsl_distro_from_unc_path(raw: &str) -> Option<String> {
     parts.get(1).map(|distro| (*distro).to_string())
 }
 
-/// True when relative paths beneath `root_path` should be compared case-insensitively
-/// (native Windows drives and SMB UNC shares; false for POSIX and WSL Linux paths).
+/// Purely lexical check for whether segments beneath `root_path` use native
+/// Windows case-insensitive path spelling (`C:\...`, `\\server\share\...`).
+/// Prefer [`dir_uses_case_insensitive_fs`] when operating on real local directories.
 pub(crate) fn path_uses_case_insensitive_segments(root_path: &str) -> bool {
     split_lexical_path(root_path.trim())
         .0
         .segments_case_insensitive()
+}
+
+#[cfg(test)]
+type CaseInsensitiveOverrideFn = Box<dyn Fn(&str) -> Option<bool>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CASE_INSENSITIVE_OVERRIDE: std::cell::RefCell<Option<CaseInsensitiveOverrideFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct CaseInsensitiveOverrideGuard(());
+
+#[cfg(test)]
+impl Drop for CaseInsensitiveOverrideGuard {
+    fn drop(&mut self) {
+        TEST_CASE_INSENSITIVE_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// Scoped test hook for simulating case-insensitive APFS, case-sensitive Linux,
+/// or mixed sensitive-cache / insensitive-target volumes on any OS (`R2-03`).
+#[cfg(test)]
+pub(crate) fn set_test_case_insensitive_override(
+    f: impl Fn(&str) -> Option<bool> + 'static,
+) -> CaseInsensitiveOverrideGuard {
+    TEST_CASE_INSENSITIVE_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(Box::new(f)));
+    CaseInsensitiveOverrideGuard(())
+}
+
+fn toggle_first_ascii_alpha(input: &str) -> Option<String> {
+    let mut chars = input.chars();
+    let mut prefix = String::with_capacity(input.len());
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphabetic() {
+            let flipped = if ch.is_ascii_lowercase() {
+                ch.to_ascii_uppercase()
+            } else {
+                ch.to_ascii_lowercase()
+            };
+            prefix.push(flipped);
+            prefix.push_str(chars.as_str());
+            return Some(prefix);
+        }
+        prefix.push(ch);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn paths_share_unix_inode(a: &std::path::Path, b: &std::path::Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta_a = std::fs::symlink_metadata(a).ok()?;
+    let Ok(meta_b) = std::fs::symlink_metadata(b) else {
+        return Some(false);
+    };
+    Some(meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino())
+}
+
+/// Read-only, zero-disk-write probe of whether a local POSIX path resides on a
+/// case-insensitive filesystem (such as default macOS APFS or a casefold mount).
+fn probe_posix_case_insensitivity(path: &std::path::Path) -> bool {
+    let mut existing = Some(path);
+    while let Some(candidate) = existing {
+        if std::fs::symlink_metadata(candidate)
+            .is_ok_and(|meta| meta.file_type().is_dir())
+        {
+            break;
+        }
+        existing = candidate.parent();
+    }
+    let Some(existing_dir) = existing else {
+        return cfg!(target_os = "macos");
+    };
+
+    #[cfg(unix)]
+    {
+        let mut cursor = Some(existing_dir);
+        while let Some(cur) = cursor {
+            if let (Some(parent), Some(name)) =
+                (cur.parent(), cur.file_name().and_then(|n| n.to_str()))
+            {
+                if let Some(toggled) = toggle_first_ascii_alpha(name) {
+                    let alt = parent.join(toggled);
+                    if let Some(same) = paths_share_unix_inode(cur, &alt) {
+                        return same;
+                    }
+                }
+            }
+            cursor = cur.parent();
+        }
+
+        if let Ok(entries) = std::fs::read_dir(existing_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(toggled) = toggle_first_ascii_alpha(name) {
+                        let alt = existing_dir.join(toggled);
+                        if let Some(same) = paths_share_unix_inode(&entry.path(), &alt) {
+                            return same;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = (existing_dir, toggle_first_ascii_alpha("a"));
+
+    cfg!(target_os = "macos")
+}
+
+/// Volume-aware, non-waking case-insensitivity check for a directory path (`R2-03`):
+/// - WSL UNC paths (`\\wsl.localhost\...`, `\\wsl$\...`) NEVER wake stopped distros
+///   and treat Linux subpaths as case-sensitive (`false`).
+/// - Native Windows drives and SMB UNC shares return `true`.
+/// - Local POSIX paths run a zero-write read-only inode probe on the deepest existing
+///   directory (falling back to `cfg!(target_os = "macos")` if no ASCII-letter
+///   component exists to probe).
+pub(crate) fn dir_uses_case_insensitive_fs(root_path: &str) -> bool {
+    let trimmed = root_path.trim();
+    #[cfg(test)]
+    if let Some(override_val) = TEST_CASE_INSENSITIVE_OVERRIDE
+        .with(|slot| slot.borrow().as_ref().and_then(|f| f(trimmed)))
+    {
+        return override_val;
+    }
+
+    match split_lexical_path(trimmed).0 {
+        LexicalPathFlavor::WslUnc => false,
+        LexicalPathFlavor::WindowsDrive | LexicalPathFlavor::WindowsUnc => true,
+        LexicalPathFlavor::Posix | LexicalPathFlavor::Relative => {
+            probe_posix_case_insensitivity(std::path::Path::new(trimmed))
+        }
+    }
 }
 
 /// List all `global_agent` target rows for `tool`, primary (`global:<tool>`) first.
@@ -1175,7 +1313,9 @@ pub(crate) fn delete_global_target_deployment(
 
 fn same_relative_path(a: &str, b: &str, case_insensitive: bool) -> bool {
     if case_insensitive {
-        a.to_lowercase() == b.to_lowercase()
+        let a_nfc: String = a.nfc().collect();
+        let b_nfc: String = b.nfc().collect();
+        a_nfc.to_lowercase() == b_nfc.to_lowercase()
     } else {
         a == b
     }
@@ -1221,9 +1361,7 @@ fn deployment_uses_case_insensitive_rel_paths(
 ) -> bool {
     let target_path = deployment.target_path.trim();
     if !target_path.is_empty() {
-        return split_lexical_path(target_path)
-            .0
-            .segments_case_insensitive();
+        return dir_uses_case_insensitive_fs(target_path);
     }
     conn.query_row(
         "SELECT skills_dir FROM deployment_targets WHERE id = ?1",
@@ -1233,7 +1371,7 @@ fn deployment_uses_case_insensitive_rel_paths(
     .optional()
     .ok()
     .flatten()
-    .is_some_and(|skills_dir| split_lexical_path(&skills_dir).0.segments_case_insensitive())
+    .is_some_and(|skills_dir| dir_uses_case_insensitive_fs(&skills_dir))
 }
 
 pub(crate) fn upsert_deployment_in_conn(
@@ -1648,6 +1786,9 @@ pub(crate) fn upsert_deployment_target_in_conn(
                 existing_id,
             ],
         )?;
+        // Bump mutation epoch on every target root/config update so in-flight
+        // scans against a previous root/configuration are fenced (`R2-08`).
+        bump_target_mutation_epoch_in_conn(conn, &existing_id)?;
         let mut saved = target.clone();
         saved.id = existing_id;
         saved.skills_dir = display_skills_dir;
@@ -1683,6 +1824,7 @@ pub(crate) fn upsert_deployment_target_in_conn(
             target.updated_at,
         ],
     )?;
+    bump_target_mutation_epoch_in_conn(conn, &target.id)?;
     let mut saved = target.clone();
     saved.skills_dir = display_skills_dir;
     Ok(saved)
@@ -1741,6 +1883,9 @@ pub(crate) fn upsert_discovered_target_preserving_prefs_in_conn(
                 ),
             )));
         }
+        let config_changed = prev.skills_dir != display_skills_dir
+            || prev.disabled_dir != target.disabled_dir
+            || prev.recursive_scan != target.recursive_scan;
         conn.execute(
             "UPDATE deployment_targets
              SET display_name = ?1, skills_dir = ?2, normalized_skills_dir = ?3,
@@ -1756,6 +1901,9 @@ pub(crate) fn upsert_discovered_target_preserving_prefs_in_conn(
                 prev.id,
             ],
         )?;
+        if config_changed {
+            bump_target_mutation_epoch_in_conn(conn, &prev.id)?;
+        }
         let mut saved = prev;
         saved.display_name = target.display_name.clone();
         saved.skills_dir = display_skills_dir;
@@ -1839,7 +1987,22 @@ pub(crate) fn delete_deployment_target_in_conn(
         }
     }
     let changed = conn.execute("DELETE FROM deployment_targets WHERE id = ?1", params![id])?;
+    if changed > 0 {
+        bump_target_mutation_epoch_in_conn(conn, id)?;
+    }
     Ok(changed > 0)
+}
+
+pub(crate) fn get_deployment_target_in_conn(
+    conn: &Connection,
+    id: &str,
+) -> rusqlite::Result<Option<DeploymentTargetRecord>> {
+    conn.query_row(
+        &format!("SELECT {TARGET_COLUMNS} FROM deployment_targets WHERE id = ?1"),
+        params![id],
+        map_target_row,
+    )
+    .optional()
 }
 
 pub(crate) fn list_deployments_for_target_in_conn(
@@ -2273,11 +2436,6 @@ pub(crate) fn remap_global_agent_targets_in_conn(
 }
 
 impl SkillStore {
-    pub(crate) fn read_target_mutation_epoch(&self, target_id: &str) -> Result<u64> {
-        let conn = self.conn.lock().unwrap();
-        Ok(read_target_mutation_epoch_in_conn(&conn, target_id)?)
-    }
-
     pub fn list_deployment_targets(&self) -> Result<Vec<DeploymentTargetRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
@@ -2388,23 +2546,51 @@ impl SkillStore {
     }
 
     pub fn set_target_auto_link_identical(&self, target_id: &str, enabled: bool) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().timestamp_millis();
-        let changed = conn.execute(
-            "UPDATE deployment_targets SET auto_link_identical = ?1, updated_at = ?2 WHERE id = ?3",
-            params![i32::from(enabled), now, target_id],
-        )?;
-        Ok(changed > 0)
+        self.in_write_transaction(|conn| {
+            let changed = conn.execute(
+                "UPDATE deployment_targets SET auto_link_identical = ?1, updated_at = ?2 WHERE id = ?3",
+                params![i32::from(enabled), now, target_id],
+            )?;
+            if changed > 0 {
+                bump_target_mutation_epoch_in_conn(conn, target_id)?;
+            }
+            Ok(changed > 0)
+        })
     }
 
     pub fn set_deployment_target_enabled(&self, target_id: &str, enabled: bool) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
         let now = chrono::Utc::now().timestamp_millis();
-        let changed = conn.execute(
-            "UPDATE deployment_targets SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
-            params![i32::from(enabled), now, target_id],
-        )?;
-        Ok(changed > 0)
+        self.in_write_transaction(|conn| {
+            let changed = conn.execute(
+                "UPDATE deployment_targets SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+                params![i32::from(enabled), now, target_id],
+            )?;
+            if changed > 0 {
+                bump_target_mutation_epoch_in_conn(conn, target_id)?;
+            }
+            Ok(changed > 0)
+        })
+    }
+
+    /// Atomically snapshot `(DeploymentTargetRecord, target_mutation_epoch)` from
+    /// one consistent SQLite read transaction (`R2-08`).
+    pub(crate) fn get_deployment_target_with_epoch(
+        &self,
+        id: &str,
+    ) -> Result<Option<(DeploymentTargetRecord, u64)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let target = get_deployment_target_in_conn(&tx, id)?;
+        let result = match target {
+            Some(target) => {
+                let epoch = read_target_mutation_epoch_in_conn(&tx, &target.id)?;
+                Some((target, epoch))
+            }
+            None => None,
+        };
+        tx.commit()?;
+        Ok(result)
     }
 
     /// Fast SQLite-only count of pending Inbox review entries (zero disk/network I/O).
@@ -2674,7 +2860,7 @@ impl SkillStore {
                 }
             }
 
-            let case_insensitive = path_uses_case_insensitive_segments(&skills_dir);
+            let case_insensitive = dir_uses_case_insensitive_fs(&skills_dir);
             if forbid_protected_entry_disposition {
                 if let Some(disp) = protected_target_entry_disposition_in_conn(
                     conn,
@@ -2706,38 +2892,34 @@ impl SkillStore {
 
     /// Atomically promote an `Inbox` `target_entries` row into a linked
     /// `deployments` row (+ legacy `skill_targets` projection) and delete the
-    /// inbox entry in one `BEGIN IMMEDIATE` transaction (`CODEX-W2-17`).
+    /// inbox entry in one `BEGIN IMMEDIATE` transaction (`CODEX-W2-17`, `R2-07`).
+    ///
+    /// Re-verifies target, relative path (volume-case-aware), `Inbox` disposition,
+    /// `LibraryMatch` ownership class, `matched_skill_id`, and `fingerprint`
+    /// inside the transaction so any concurrent reclassification aborts the
+    /// promotion and lets the caller roll back disk.
     pub(crate) fn commit_linked_inbox_entry_atomic(
         &self,
-        entry_id: &str,
+        expected_entry: &TargetEntryRecord,
         deployment: &DeploymentRecord,
     ) -> Result<DeploymentRecord> {
+        let entry_id = expected_entry.id.as_str();
         self.in_write_transaction(|conn| {
-            let entry_disp: Option<String> = conn
+            let live_entry: Option<TargetEntryRecord> = conn
                 .query_row(
-                    "SELECT user_disposition FROM target_entries WHERE id = ?1",
+                    &format!("SELECT {ENTRY_COLUMNS} FROM target_entries WHERE id = ?1"),
                     params![entry_id],
-                    |row| row.get(0),
+                    map_entry_row,
                 )
                 .optional()?;
 
-            match entry_disp.as_deref() {
-                Some("inbox") => {}
-                Some(other) => {
-                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                        std::io::Error::other(format!(
-                            "target entry {entry_id} disposition changed concurrently to {other:?}"
-                        )),
-                    )));
-                }
-                None => {
-                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                        std::io::Error::other(format!(
-                            "target entry {entry_id} no longer exists"
-                        )),
-                    )));
-                }
-            }
+            let Some(live_entry) = live_entry else {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} no longer exists"
+                    )),
+                )));
+            };
 
             let skills_dir: Option<String> = conn
                 .query_row(
@@ -2748,7 +2930,61 @@ impl SkillStore {
                 .optional()?;
             let case_insensitive = skills_dir
                 .as_deref()
-                .is_some_and(path_uses_case_insensitive_segments);
+                .is_some_and(dir_uses_case_insensitive_fs);
+
+            if live_entry.target_id != expected_entry.target_id
+                || live_entry.target_id != deployment.target_id
+            {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} target changed concurrently"
+                    )),
+                )));
+            }
+            if !same_relative_path(
+                &live_entry.relative_path,
+                &expected_entry.relative_path,
+                case_insensitive,
+            ) {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} path changed concurrently from {:?} to {:?}",
+                        expected_entry.relative_path, live_entry.relative_path
+                    )),
+                )));
+            }
+            if live_entry.user_disposition != UserDisposition::Inbox {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} disposition changed concurrently to {:?}",
+                        live_entry.user_disposition.as_str()
+                    )),
+                )));
+            }
+            if live_entry.ownership_class != OwnershipClass::LibraryMatch {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} ownership changed concurrently to {:?}",
+                        live_entry.ownership_class.as_str()
+                    )),
+                )));
+            }
+            if live_entry.matched_skill_id.as_deref() != Some(deployment.skill_id.as_str()) {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} matched_skill_id changed concurrently from {:?} to {:?}",
+                        Some(deployment.skill_id.as_str()),
+                        live_entry.matched_skill_id
+                    )),
+                )));
+            }
+            if live_entry.fingerprint != expected_entry.fingerprint {
+                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                    std::io::Error::other(format!(
+                        "target entry {entry_id} fingerprint changed concurrently"
+                    )),
+                )));
+            }
 
             let saved = upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)?;
             delete_target_entry_in_conn(conn, entry_id)?;
@@ -2854,7 +3090,7 @@ impl SkillStore {
                 .optional()?;
             let case_insensitive = skills_dir
                 .as_deref()
-                .is_some_and(path_uses_case_insensitive_segments);
+                .is_some_and(dir_uses_case_insensitive_fs);
 
             let saved = upsert_deployment_with_legacy_sync_in_conn(conn, deployment, true)?;
             delete_target_entry_in_conn(conn, entry_id)?;

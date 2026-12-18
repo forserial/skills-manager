@@ -469,6 +469,9 @@ pub(crate) struct ObservedSkillDir {
     #[allow(dead_code)]
     pub(crate) full_manifest: DirManifest,
     pub(crate) raw_files: BTreeMap<String, Vec<u8>>,
+    /// Observed Unix permission bits (`mode & 0o777`) for regular files so
+    /// staging preserves restrictive permissions (`0600`, `0700`, etc., `R2-12`).
+    pub(crate) file_modes: BTreeMap<String, u32>,
 }
 
 impl ObservedSkillDir {
@@ -482,6 +485,7 @@ impl ObservedSkillDir {
         let mut ignores = Vec::new();
         let mut all_executables = BTreeMap::new();
         let mut raw_files = BTreeMap::new();
+        let mut file_modes = BTreeMap::new();
 
         let mut iter = WalkDir::new(dir).min_depth(1).follow_links(false).into_iter();
         while let Some(entry_res) = iter.next() {
@@ -574,6 +578,9 @@ impl ObservedSkillDir {
                 continue;
             }
 
+            if let Some(mode) = unix_mode {
+                file_modes.insert(rel.clone(), mode);
+            }
             if file_name == GITIGNORE {
                 ignores.push(BaselineFile {
                     path: rel.clone(),
@@ -636,6 +643,7 @@ impl ObservedSkillDir {
             managed_manifest,
             full_manifest,
             raw_files,
+            file_modes,
         })
     }
 
@@ -686,8 +694,9 @@ impl ObservedSkillDir {
     }
 
     /// Materialize ONLY the observed managed files (regular tracked content +
-    /// `.gitignore`, NEVER local-only ignored files) into `dst`, preserving Unix
-    /// executable bits without re-reading the live source directory.
+    /// `.gitignore`, NEVER local-only ignored files) into `dst`, preserving full
+    /// Unix file modes (`0600`, `0700`, etc.) without re-reading the live source
+    /// directory (`R2-12`).
     pub(crate) fn write_managed_to(&self, dst: &Path) -> Result<()> {
         std::fs::create_dir_all(dst)
             .with_context(|| format!("failed to create {}", dst.display()))?;
@@ -696,9 +705,8 @@ impl ObservedSkillDir {
             if let Some(parent) = out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(&out, &entry.bytes)
-                .with_context(|| format!("failed to write {}", out.display()))?;
-            apply_file_executable_bit(&out, entry.executable)?;
+            let unix_mode = self.file_modes.get(&entry.path).copied();
+            write_file_preserving_mode(&out, &entry.bytes, unix_mode, entry.executable)?;
         }
         Ok(())
     }
@@ -829,7 +837,7 @@ impl TargetProtectionGuard {
     /// skill is never silently symlinked (`AGY-W2-3`, `CODEX-W2-9`).
     pub(crate) fn load(skills_dir: &Path) -> Result<Self> {
         let case_insensitive =
-            target_registry::path_uses_case_insensitive_segments(&skills_dir.to_string_lossy());
+            target_registry::dir_uses_case_insensitive_fs(&skills_dir.to_string_lossy());
         let mut guard = Self {
             case_insensitive,
             bundled_names: HashSet::new(),
@@ -1078,15 +1086,34 @@ pub(crate) fn fold_name(name: &str) -> String {
 // ── staging, file copying, local-only preservation & permissions ──
 
 /// Owns a private staging directory.
+/// - `new_preview_temp()` creates an OS temp directory completely outside
+///   `--skills-root` / `cache_dir()` so `--dry-run` adds zero files or folders
+///   to the library (`R2-14`).
 /// - `new_private_outside()` creates a `0700` dir under `cache_dir()/target-sync-staging/`
-///   so `--dry-run` NEVER writes inside `central_repo::skills_dir()` or `target.skills_dir` (`AGY-1`).
+///   and removes the parent directory on drop when empty.
 /// - `new_sibling(dest)` mutes `file_watcher` BEFORE creating the sibling staging dir beside `dest`.
 pub(crate) struct StagedTargetSync {
     pub(crate) root: PathBuf,
     mute_on_drop: bool,
+    remove_empty_parent: bool,
+    _temp_dir: Option<tempfile::TempDir>,
 }
 
 impl StagedTargetSync {
+    pub(crate) fn new_preview_temp() -> Result<Self> {
+        let temp_dir = tempfile::Builder::new()
+            .prefix("skills-manager-preview-")
+            .tempdir()
+            .context("failed to create temporary preview staging directory")?;
+        let root = temp_dir.path().to_path_buf();
+        Ok(Self {
+            root,
+            mute_on_drop: false,
+            remove_empty_parent: false,
+            _temp_dir: Some(temp_dir),
+        })
+    }
+
     pub(crate) fn new_private_outside() -> Result<Self> {
         let parent = central_repo::cache_dir().join("target-sync-staging");
         std::fs::create_dir_all(&parent)
@@ -1097,6 +1124,8 @@ impl StagedTargetSync {
         Ok(Self {
             root,
             mute_on_drop: false,
+            remove_empty_parent: true,
+            _temp_dir: None,
         })
     }
 
@@ -1112,6 +1141,8 @@ impl StagedTargetSync {
         Ok(Self {
             root,
             mute_on_drop: true,
+            remove_empty_parent: false,
+            _temp_dir: None,
         })
     }
 
@@ -1122,12 +1153,20 @@ impl StagedTargetSync {
 
 impl Drop for StagedTargetSync {
     fn drop(&mut self) {
+        if self._temp_dir.is_some() {
+            return;
+        }
         if self.root.symlink_metadata().is_ok() {
             if self.mute_on_drop {
                 file_watcher::mute_self_writes(&self.root);
             }
             if let Err(err) = std::fs::remove_dir_all(&self.root) {
                 log::warn!("could not remove staging dir {}: {err}", self.root.display());
+            }
+        }
+        if self.remove_empty_parent {
+            if let Some(parent) = self.root.parent() {
+                let _ = std::fs::remove_dir(parent);
             }
         }
     }
@@ -1142,25 +1181,6 @@ fn create_owner_only_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn create_owner_only_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir(dir)
-}
-
-/// Copy every content file and `.gitignore` file from `src` into `dst`,
-/// preserving Unix executable bits (`0o755`/`0o644` or source mode).
-pub(crate) fn copy_content_and_ignores(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst)
-        .with_context(|| format!("failed to create {}", dst.display()))?;
-    for entry in content_hash::list_content_files_strict(src)? {
-        validate_manifest_rel_path(&entry.relative_path)?;
-        let out = dst.join(&entry.relative_path);
-        copy_single_file(&entry.path, &out)?;
-    }
-    for rel in baseline::ignore_file_paths(src)? {
-        validate_manifest_rel_path(&rel)?;
-        let src_file = src.join(&rel);
-        let out = dst.join(&rel);
-        copy_single_file(&src_file, &out)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn copy_single_file(src: &Path, dst: &Path) -> Result<()> {
@@ -1239,19 +1259,20 @@ pub(crate) fn preserve_shared_dir_modes(_existing: &Path, _staged: &Path) -> Res
     Ok(())
 }
 
-#[cfg(unix)]
-pub(crate) fn apply_file_executable_bit(dest: &Path, executable: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let existing_mode = std::fs::symlink_metadata(dest)
-        .ok()
-        .map(|m| m.permissions().mode() & 0o777);
-    let target_mode = match existing_mode {
+/// Compute the intended Unix permission bits (`0o777` mask) for a staged file
+/// from an optional observed `source_mode` and target `executable` flag (`R2-12`).
+///
+/// Preserves restrictive permissions (`0600`, `0700`, `0640`) verbatim without
+/// widening group/other bits when toggling execute permissions.
+pub(crate) fn compute_file_unix_mode(source_mode: Option<u32>, executable: bool) -> u32 {
+    match source_mode {
         Some(mode) => {
+            let perms = mode & 0o777;
             if executable {
-                let exec_mask = (mode & 0o444) >> 2;
-                mode | exec_mask | 0o100
+                let exec_mask = (perms & 0o444) >> 2;
+                perms | exec_mask | 0o100
             } else {
-                mode & !0o111
+                perms & !0o111
             }
         }
         None => {
@@ -1261,13 +1282,44 @@ pub(crate) fn apply_file_executable_bit(dest: &Path, executable: bool) -> Result
                 0o644
             }
         }
-    };
-    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(target_mode))?;
+    }
+}
+
+/// Write `bytes` to `dest` preserving observed Unix permissions (`0600`, `0700`,
+/// etc.) regardless of process `umask` (`R2-12`).
+#[cfg(unix)]
+pub(crate) fn write_file_preserving_mode(
+    dest: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+    executable: bool,
+) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let target_mode = compute_file_unix_mode(unix_mode, executable);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(target_mode)
+        .open(dest)
+        .with_context(|| format!("failed to create {}", dest.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("failed to write {}", dest.display()))?;
+    drop(file);
+    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(target_mode))
+        .with_context(|| format!("failed to set permissions on {}", dest.display()))?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-pub(crate) fn apply_file_executable_bit(_dest: &Path, _executable: bool) -> Result<()> {
+pub(crate) fn write_file_preserving_mode(
+    dest: &Path,
+    bytes: &[u8],
+    _unix_mode: Option<u32>,
+    _executable: bool,
+) -> Result<()> {
+    std::fs::write(dest, bytes).with_context(|| format!("failed to write {}", dest.display()))?;
     Ok(())
 }
 
@@ -1360,26 +1412,46 @@ fn backup_sibling(dest: &Path) -> PathBuf {
     dest.with_file_name(format!(".{name}.backup-{}", uuid::Uuid::new_v4()))
 }
 
-/// Move `backup` into a durable non-clobbering recovery directory beside the
-/// library cache so a partial rollback never discards the pre-merge backup
-/// (`CODEX-W2-14`). Falls back to keeping `backup` in place if moving fails.
+/// Move `source` into a durable non-clobbering recovery directory under
+/// `cache_dir()/<subdir>/` so a partial rollback never discards user edits or
+/// backups (`CODEX-W2-14`, `R2-01`, `R2-02`). Falls back to keeping `source`
+/// in place if moving fails.
+pub(crate) fn park_recovery_dir(
+    name_hint: &str,
+    source: &Path,
+    subdir: &str,
+    label: &str,
+) -> PathBuf {
+    let ts = chrono::Utc::now().timestamp_millis();
+    let nonce = uuid::Uuid::new_v4();
+    let recovery_root = central_repo::cache_dir().join(subdir);
+    if std::fs::create_dir_all(&recovery_root).is_ok() {
+        let candidate = recovery_root.join(format!("{name_hint}-{label}-{ts}-{nonce}"));
+        if sync_engine::rename_with_retry(source, &candidate).is_ok() {
+            return candidate;
+        }
+        if copy_dir_recursive_for_recovery(source, &candidate).is_ok() {
+            let _ = std::fs::remove_dir_all(source);
+            return candidate;
+        }
+    }
+    source.to_path_buf()
+}
+
 fn park_recovery_backup(dest: &Path, backup: &Path) -> PathBuf {
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "skill".to_string());
-    let recovery_root = central_repo::cache_dir().join("merge-recovery");
-    if std::fs::create_dir_all(&recovery_root).is_ok() {
-        let candidate = recovery_root.join(format!("{name}-pre-merge-{}", uuid::Uuid::new_v4()));
-        if sync_engine::rename_with_retry(backup, &candidate).is_ok() {
-            return candidate;
-        }
-        if copy_dir_recursive_for_recovery(backup, &candidate).is_ok() {
-            let _ = std::fs::remove_dir_all(backup);
-            return candidate;
-        }
-    }
-    backup.to_path_buf()
+    park_recovery_dir(&name, backup, "merge-recovery", "pre-merge")
+}
+
+fn park_recovery_modified(dest: &Path, aside: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "skill".to_string());
+    park_recovery_dir(&name, aside, "merge-recovery", "post-publish-edits")
 }
 
 fn copy_dir_recursive_for_recovery(src: &Path, dst: &Path) -> Result<()> {
@@ -1398,10 +1470,14 @@ fn copy_dir_recursive_for_recovery(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Safe rollback helper for a directory that has already been published:
-/// verifies `live == published_inv` BEFORE discarding `dest`. If an editor
-/// wrote to `dest` after publication, leaves `dest` intact and parks `backup`
-/// in a durable recovery directory, returning an actionable error (`CODEX-W2-14`).
+/// Safe rollback helper for a directory that has already been published
+/// (`CODEX-W2-14`, `R2-02`):
+/// 1. Fast pre-check: if `dest` was already modified externally, preserve `dest`
+///    in place and park `backup` in `cache_dir()/merge-recovery/`.
+/// 2. Otherwise, move `dest` to a sibling aside path FIRST, restore `backup -> dest`,
+///    and THEN verify `FullInventory::capture(&aside) == *published_inv` BEFORE
+///    deleting `aside`. Any edit landing between pre-check and move-aside is
+///    parked durably in `cache_dir()/merge-recovery/` and reported in the error!
 fn rollback_published_dir(
     dest: &Path,
     backup: Option<&Path>,
@@ -1431,12 +1507,16 @@ fn rollback_published_dir(
         };
     }
 
+    #[cfg(test)]
+    invoke_before_rollback_set_aside_hook(dest);
+
+    let rollback_aside = backup_sibling(dest);
+    file_watcher::mute_self_writes(&rollback_aside);
+    file_watcher::mute_self_writes(dest);
+
     match backup {
         Some(backup_path) => {
-            let rollback_scratch = backup_sibling(dest);
-            file_watcher::mute_self_writes(&rollback_scratch);
-            file_watcher::mute_self_writes(dest);
-            if let Err(err) = sync_engine::rename_with_retry(dest, &rollback_scratch) {
+            if let Err(err) = sync_engine::rename_with_retry(dest, &rollback_aside) {
                 let preserved = park_recovery_backup(dest, backup_path);
                 return Err(format!(
                     "{action} rollback failed while moving {} aside ({err}); \
@@ -1446,7 +1526,7 @@ fn rollback_published_dir(
                 ));
             }
             if let Err(err) = sync_engine::rename_with_retry(backup_path, dest) {
-                let _ = sync_engine::rename_with_retry(&rollback_scratch, dest);
+                let _ = sync_engine::rename_with_retry(&rollback_aside, dest);
                 let preserved = park_recovery_backup(dest, backup_path);
                 return Err(format!(
                     "{action} rollback failed while restoring {} ({err}); \
@@ -1455,21 +1535,53 @@ fn rollback_published_dir(
                     preserved.display()
                 ));
             }
-            if let Err(err) = std::fs::remove_dir_all(&rollback_scratch) {
+
+            // Race-free check on the set-aside directory BEFORE deleting it (`R2-02`).
+            let aside_unchanged = FullInventory::capture(&rollback_aside)
+                .map(|aside_inv| aside_inv == *published_inv)
+                .unwrap_or(false);
+            if !aside_unchanged {
+                let preserved = park_recovery_modified(dest, &rollback_aside);
+                return Err(format!(
+                    "{action} partial rollback: {} was restored to its pre-operation state, \
+                     but edits written after publication were detected and preserved at {}",
+                    dest.display(),
+                    preserved.display()
+                ));
+            }
+
+            if let Err(err) = std::fs::remove_dir_all(&rollback_aside) {
                 log::warn!(
                     "{action}: restored {}, but scratch {} could not be removed: {err}",
                     dest.display(),
-                    rollback_scratch.display()
+                    rollback_aside.display()
                 );
             }
             Ok(())
         }
         None => {
-            file_watcher::mute_self_writes(dest);
-            std::fs::remove_dir_all(dest).map_err(|err| {
-                format!(
-                    "{action} rollback failed while removing newly placed {}: {err}",
+            if let Err(err) = sync_engine::rename_with_retry(dest, &rollback_aside) {
+                return Err(format!(
+                    "{action} rollback failed while moving newly placed {} aside ({err})",
                     dest.display()
+                ));
+            }
+            let aside_unchanged = FullInventory::capture(&rollback_aside)
+                .map(|aside_inv| aside_inv == *published_inv)
+                .unwrap_or(false);
+            if !aside_unchanged {
+                let preserved = park_recovery_modified(dest, &rollback_aside);
+                return Err(format!(
+                    "{action} partial rollback: newly placed {} received edits before rollback; \
+                     edits preserved at {}",
+                    dest.display(),
+                    preserved.display()
+                ));
+            }
+            std::fs::remove_dir_all(&rollback_aside).map_err(|err| {
+                format!(
+                    "{action} rollback failed while removing set-aside {}: {err}",
+                    rollback_aside.display()
                 )
             })
         }
@@ -1844,26 +1956,50 @@ pub(crate) fn two_phase_swap_dirs_deferred(
         }
     }
 
+    #[cfg(test)]
+    invoke_before_target_place_hook(target_staged, target_dest, &target_backup);
+
     if let Err(err) = sync_engine::rename_with_retry(target_staged, target_dest) {
-        let _ = sync_engine::rename_with_retry(&target_backup, target_dest);
-        return match rollback_published_dir(
+        let target_restore = sync_engine::rename_with_retry(&target_backup, target_dest);
+        let central_rb = rollback_published_dir(
             central_dest,
             Some(&central_backup),
             &published_central_inv,
             action,
-        ) {
-            Ok(()) => Err(err).with_context(|| {
+        );
+        return match (target_restore, central_rb) {
+            (Ok(()), Ok(())) => Err(err).with_context(|| {
                 format!(
                     "{action}: failed to place {} (library and target rolled back)",
                     target_dest.display()
                 )
             }),
-            Err(partial_msg) => Err(err).with_context(|| {
+            (Ok(()), Err(partial_msg)) => Err(err).with_context(|| {
                 format!(
-                    "{action}: failed to place {}; {partial_msg}",
+                    "{action}: failed to place {} (target restored); {partial_msg}",
                     target_dest.display()
                 )
             }),
+            (Err(t_err), Ok(())) => {
+                let preserved = park_recovery_backup(target_dest, &target_backup);
+                Err(err).with_context(|| {
+                    format!(
+                        "{action}: failed to place {} (library rolled back, but target restore failed: {t_err}; target backup preserved at {})",
+                        target_dest.display(),
+                        preserved.display()
+                    )
+                })
+            }
+            (Err(t_err), Err(partial_msg)) => {
+                let preserved = park_recovery_backup(target_dest, &target_backup);
+                Err(err).with_context(|| {
+                    format!(
+                        "{action}: failed to place {} (target restore failed: {t_err}, target backup preserved at {}); {partial_msg}",
+                        target_dest.display(),
+                        preserved.display()
+                    )
+                })
+            }
         };
     }
 
@@ -2061,6 +2197,10 @@ type AfterCentralPublishHookFn = Box<dyn FnMut(&Path, &Path)>;
 type AfterAuthHookFn = Box<dyn FnMut(&Path, &Path)>;
 #[cfg(test)]
 type BeforeDbCommitHookFn = Box<dyn FnMut() -> Result<()>>;
+#[cfg(test)]
+type BeforeRollbackSetAsideHookFn = Box<dyn FnMut(&Path)>;
+#[cfg(test)]
+type BeforeTargetPlaceHookFn = Box<dyn FnMut(&Path, &Path, &Path)>;
 
 #[cfg(test)]
 thread_local! {
@@ -2071,6 +2211,10 @@ thread_local! {
     static AFTER_AUTH_HOOK: std::cell::RefCell<Option<AfterAuthHookFn>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_DB_COMMIT_HOOK: std::cell::RefCell<Option<BeforeDbCommitHookFn>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_ROLLBACK_SET_ASIDE_HOOK: std::cell::RefCell<Option<BeforeRollbackSetAsideHookFn>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_TARGET_PLACE_HOOK: std::cell::RefCell<Option<BeforeTargetPlaceHookFn>> =
         const { std::cell::RefCell::new(None) };
     static FS_PROBES: std::cell::RefCell<Vec<PathBuf>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -2180,6 +2324,60 @@ pub(crate) fn invoke_before_db_commit_hook() -> Result<()> {
             Ok(())
         }
     })
+}
+
+#[cfg(test)]
+pub(crate) struct BeforeRollbackSetAsideHook(());
+
+#[cfg(test)]
+pub(crate) fn on_before_rollback_set_aside(
+    hook: impl FnMut(&Path) + 'static,
+) -> BeforeRollbackSetAsideHook {
+    BEFORE_ROLLBACK_SET_ASIDE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    BeforeRollbackSetAsideHook(())
+}
+
+#[cfg(test)]
+impl Drop for BeforeRollbackSetAsideHook {
+    fn drop(&mut self) {
+        BEFORE_ROLLBACK_SET_ASIDE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn invoke_before_rollback_set_aside_hook(dest: &Path) {
+    BEFORE_ROLLBACK_SET_ASIDE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(dest);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) struct BeforeTargetPlaceHook(());
+
+#[cfg(test)]
+pub(crate) fn on_before_target_place(
+    hook: impl FnMut(&Path, &Path, &Path) + 'static,
+) -> BeforeTargetPlaceHook {
+    BEFORE_TARGET_PLACE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    BeforeTargetPlaceHook(())
+}
+
+#[cfg(test)]
+impl Drop for BeforeTargetPlaceHook {
+    fn drop(&mut self) {
+        BEFORE_TARGET_PLACE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn invoke_before_target_place_hook(target_staged: &Path, target_dest: &Path, target_backup: &Path) {
+    BEFORE_TARGET_PLACE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(target_staged, target_dest, target_backup);
+        }
+    });
 }
 
 #[cfg(test)]

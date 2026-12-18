@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::core::audit_log::AuditDraft;
 use crate::core::baseline::{
     self, is_checkpoint_source, record_checkpoint_unlocked, validate_manifest_rel_path,
-    BaselineFile, DeploymentTreeData, IgnoreFile,
+    BaselineFile, CommittedRefPin, DeploymentTreeData, IgnoreFile,
 };
 use crate::core::change_notes::MAX_NOTE_CHARS;
 use crate::core::skill_store::{SkillRecord, SkillStore};
@@ -35,15 +35,16 @@ use crate::core::{content_hash, file_watcher, sync_engine, tool_service};
 #[allow(unused_imports)]
 pub(crate) use safety::{
     capture_managed_manifest, ensure_no_symlink_ancestors, inspect_protected_entries,
-    manifests_equal, swap_dir_with_symlink_deferred, unsupported_symlink_target_reason,
-    validated_library_dir, validated_target_path, CommittedSymlinkSwap, DirManifest, FullInventory,
-    ObservedSkillDir, TargetMutationLock, TargetProtectionGuard,
+    manifests_equal, park_recovery_dir, swap_dir_with_symlink_deferred,
+    unsupported_symlink_target_reason, validated_library_dir, validated_target_path,
+    CommittedSymlinkSwap, DirManifest, FullInventory, ObservedSkillDir, TargetMutationLock,
+    TargetProtectionGuard,
 };
 
 use safety::{
-    carry_over_local_only_files, copy_content_and_ignores, fold_name, manifest_from_tree_data,
-    place_new_dir_checked_deferred, preserve_shared_dir_modes, swap_dir_checked_deferred,
-    two_phase_swap_dirs_deferred, StagedTargetSync,
+    carry_over_local_only_files, manifest_from_tree_data, place_new_dir_checked_deferred,
+    preserve_shared_dir_modes, swap_dir_checked_deferred, two_phase_swap_dirs_deferred,
+    StagedTargetSync,
 };
 
 // ── public DTOs ──
@@ -535,8 +536,8 @@ pub fn classify_deployment_sync_records(
 }
 
 fn publication_is_case_insensitive(central_dir: &Path, target_dir: &Path) -> bool {
-    target_registry::path_uses_case_insensitive_segments(&central_dir.to_string_lossy())
-        || target_registry::path_uses_case_insensitive_segments(&target_dir.to_string_lossy())
+    target_registry::dir_uses_case_insensitive_fs(&central_dir.to_string_lossy())
+        || target_registry::dir_uses_case_insensitive_fs(&target_dir.to_string_lossy())
 }
 
 // ── pull_from_target ──
@@ -678,7 +679,7 @@ pub fn pull_from_target(
     let base_content_manifest = base_tree.as_ref().map(|t| t.content_manifest.as_slice());
 
     let stage = if dry_run {
-        StagedTargetSync::new_private_outside()?
+        StagedTargetSync::new_preview_temp()?
     } else {
         StagedTargetSync::new_sibling(&central_dir)?
     };
@@ -766,7 +767,9 @@ pub fn pull_from_target(
     }
 
     let tree_oid = pre_carryover_tree_oid.expect("non-dry-run computed pre_carryover_tree_oid");
-    let prev_ref_commit = baseline::read_deployment_ref_commit(&deployment.id);
+    // Compute fallible post-stage hash BEFORE swapping directories or advancing
+    // `refs/deployments/<id>` so no post-pin fallible work can bypass rollback (`R2-05`).
+    let live_hash = content_hash::hash_directory(&staged)?;
 
     let committed = swap_dir_checked_deferred(
         &staged,
@@ -776,12 +779,13 @@ pub fn pull_from_target(
     )?;
     drop(stage);
 
-    let live_hash = content_hash::hash_directory(&central_dir)?;
-    if let Err(err) = baseline::pin_deployment_tree(&deployment.id, &tree_oid) {
-        baseline::restore_deployment_ref_commit(&deployment.id, prev_ref_commit.as_deref());
-        let rb = committed.rollback();
-        return Err(attach_rollback_error(err, rb));
-    }
+    let ref_pin = match CommittedRefPin::pin(&deployment.id, &tree_oid) {
+        Ok(pin) => pin,
+        Err(err) => {
+            let disk_rb = committed.rollback();
+            return Err(attach_rollback_error(err, disk_rb));
+        }
+    };
 
     let updated_dep = DeploymentRecord {
         synced_at: Some(chrono::Utc::now().timestamp_millis()),
@@ -799,10 +803,11 @@ pub fn pull_from_target(
         Ok(())
     })();
     if let Err(err) = db_result {
-        baseline::restore_deployment_ref_commit(&deployment.id, prev_ref_commit.as_deref());
-        let rb = committed.rollback();
-        return Err(attach_rollback_error(err, rb));
+        let ref_rb = ref_pin.rollback();
+        let disk_rb = committed.rollback();
+        return Err(attach_rollback_errors(err, ref_rb, disk_rb));
     }
+    ref_pin.finalize();
     committed.finalize();
 
     refresh_skill_content_hash(store, &skill, &live_hash)?;
@@ -988,7 +993,7 @@ pub fn push_to_target(
     let base_content_manifest = base_tree.as_ref().map(|t| t.content_manifest.as_slice());
 
     let stage = if dry_run {
-        StagedTargetSync::new_private_outside()?
+        StagedTargetSync::new_preview_temp()?
     } else {
         let target_root = Path::new(&target.skills_dir);
         ensure_no_symlink_ancestors(target_root, &deployment.relative_path)?;
@@ -1076,7 +1081,9 @@ pub fn push_to_target(
 
     let _ = validated_target_path(&target, &deployment.relative_path, &deployment.target_path)?;
     let tree_oid = pre_carryover_tree_oid.expect("non-dry-run computed pre_carryover_tree_oid");
-    let prev_ref_commit = baseline::read_deployment_ref_commit(&deployment.id);
+    // Compute fallible source hash BEFORE swapping directories or advancing
+    // `refs/deployments/<id>` (`R2-05`).
+    let source_hash = content_hash::hash_directory(&central_dir)?;
 
     let committed = match target_obs {
         Some(ref t_obs) => {
@@ -1086,13 +1093,14 @@ pub fn push_to_target(
     };
     drop(stage);
 
-    if let Err(err) = baseline::pin_deployment_tree(&deployment.id, &tree_oid) {
-        baseline::restore_deployment_ref_commit(&deployment.id, prev_ref_commit.as_deref());
-        let rb = committed.rollback();
-        return Err(attach_rollback_error(err, rb));
-    }
+    let ref_pin = match CommittedRefPin::pin(&deployment.id, &tree_oid) {
+        Ok(pin) => pin,
+        Err(err) => {
+            let disk_rb = committed.rollback();
+            return Err(attach_rollback_error(err, disk_rb));
+        }
+    };
 
-    let source_hash = content_hash::hash_directory(&central_dir)?;
     let updated_dep = DeploymentRecord {
         synced_at: Some(chrono::Utc::now().timestamp_millis()),
         status: "ok".to_string(),
@@ -1108,10 +1116,11 @@ pub fn push_to_target(
         Ok(())
     })();
     if let Err(err) = db_result {
-        baseline::restore_deployment_ref_commit(&deployment.id, prev_ref_commit.as_deref());
-        let rb = committed.rollback();
-        return Err(attach_rollback_error(err, rb));
+        let ref_rb = ref_pin.rollback();
+        let disk_rb = committed.rollback();
+        return Err(attach_rollback_errors(err, ref_rb, disk_rb));
     }
+    ref_pin.finalize();
     committed.finalize();
 
     store.log_audit(
@@ -1313,7 +1322,8 @@ fn merge_with_target_with_options(
         for (supplied_path, choice) in &resolution_map {
             let matches = conflict.alias_paths.iter().any(|alias| {
                 if case_insensitive {
-                    fold_name(alias) == fold_name(supplied_path)
+                    merge_plan::fold_merge_path(alias, true)
+                        == merge_plan::fold_merge_path(supplied_path, true)
                 } else {
                     alias == supplied_path
                 }
@@ -1376,31 +1386,41 @@ fn merge_with_target_with_options(
 
     // Materialize merged managed tree into an empty staging dir and verify
     // exact file count, exact spellings, hashes, and modes BEFORE either swap (`CODEX-W2-3`).
-    let merge_stage = StagedTargetSync::new_private_outside()?;
+    let merge_stage = if dry_run {
+        StagedTargetSync::new_preview_temp()?
+    } else {
+        StagedTargetSync::new_private_outside()?
+    };
     let merged_dir = merge_stage.contents();
     merge_plan::materialize_and_verify_merged_dir(&plan.writes, &merged_dir)?;
 
-    let merged_obs = ObservedSkillDir::capture(&merged_dir, None)?;
+    // Build `merged_obs` and `pre_carryover_tree_oid` directly from the verified
+    // merge plan's managed entries so previously-shipped files newly matched by
+    // `.gitignore` stay in `deployed_tree_oid` and reach eligible siblings (`R2-10`).
+    let merged_obs =
+        merge_plan::observed_from_planned_writes(&plan.writes, FullInventory::capture(&merged_dir)?);
     let pre_carryover_tree_oid = if dry_run {
         None
     } else {
         Some(baseline::write_deployment_tree_from_entries(
-            &merged_obs.managed_tree_entries(),
+            &merge_plan::managed_tree_entries_from_writes(&plan.writes),
         )?)
     };
 
-    // Build per-side final staged candidates (each side preserves its own
-    // non-colliding local-only ignored files and directory modes).
+    // Build AND verify each final destination stage directly on its destination
+    // filesystem before carrying over local-only files or publishing either side
+    // (`R2-03`, `R2-12`).
     let base_ignore_files = ignore_files_from_tree(&base_tree);
     let base_content_manifest = base_tree.content_manifest.as_slice();
 
     let central_stage = if dry_run {
-        StagedTargetSync::new_private_outside()?
+        StagedTargetSync::new_preview_temp()?
     } else {
         StagedTargetSync::new_sibling(&central_dir)?
     };
     let central_staged = central_stage.contents();
-    copy_content_and_ignores(&merged_dir, &central_staged)?;
+    merge_plan::materialize_and_verify_merged_dir(&plan.writes, &central_staged)
+        .context("Merge with target (library stage verification)")?;
     let preserved_library_local_only =
         carry_over_local_only_files(&central_dir, &central_staged, &center_obs.local_only_files)?;
     preserve_shared_dir_modes(&central_dir, &central_staged)?;
@@ -1413,12 +1433,13 @@ fn merge_with_target_with_options(
     .context("Merge with target (library)")?;
 
     let target_stage = if dry_run {
-        StagedTargetSync::new_private_outside()?
+        StagedTargetSync::new_preview_temp()?
     } else {
         StagedTargetSync::new_sibling(&target_dir)?
     };
     let target_staged = target_stage.contents();
-    copy_content_and_ignores(&merged_dir, &target_staged)?;
+    merge_plan::materialize_and_verify_merged_dir(&plan.writes, &target_staged)
+        .context("Merge with target (target stage verification)")?;
     let preserved_target_local_only =
         carry_over_local_only_files(&target_dir, &target_staged, &target_obs.local_only_files)?;
     preserve_shared_dir_modes(&target_dir, &target_staged)?;
@@ -1480,7 +1501,8 @@ fn merge_with_target_with_options(
     }
 
     let tree_oid = pre_carryover_tree_oid.expect("non-dry-run computed pre_carryover_tree_oid");
-    let prev_ref_commit = baseline::read_deployment_ref_commit(&deployment.id);
+    // Compute fallible post-merge hash BEFORE swapping or pinning (`R2-05`).
+    let live_hash = content_hash::hash_directory(&central_staged)?;
 
     let committed = two_phase_swap_dirs_deferred(
         &central_staged,
@@ -1495,13 +1517,14 @@ fn merge_with_target_with_options(
     drop(target_stage);
     drop(merge_stage);
 
-    if let Err(err) = baseline::pin_deployment_tree(&deployment.id, &tree_oid) {
-        baseline::restore_deployment_ref_commit(&deployment.id, prev_ref_commit.as_deref());
-        let rb = committed.rollback();
-        return Err(attach_rollback_error(err, rb));
-    }
+    let ref_pin = match CommittedRefPin::pin(&deployment.id, &tree_oid) {
+        Ok(pin) => pin,
+        Err(err) => {
+            let disk_rb = committed.rollback();
+            return Err(attach_rollback_error(err, disk_rb));
+        }
+    };
 
-    let live_hash = content_hash::hash_directory(&central_dir)?;
     let updated_dep = DeploymentRecord {
         synced_at: Some(chrono::Utc::now().timestamp_millis()),
         status: "ok".to_string(),
@@ -1517,10 +1540,11 @@ fn merge_with_target_with_options(
         Ok(())
     })();
     if let Err(err) = db_result {
-        baseline::restore_deployment_ref_commit(&deployment.id, prev_ref_commit.as_deref());
-        let rb = committed.rollback();
-        return Err(attach_rollback_error(err, rb));
+        let ref_rb = ref_pin.rollback();
+        let disk_rb = committed.rollback();
+        return Err(attach_rollback_errors(err, ref_rb, disk_rb));
     }
+    ref_pin.finalize();
     committed.finalize();
 
     refresh_skill_content_hash(store, &skill, &live_hash)?;
@@ -1650,6 +1674,9 @@ pub fn convert_copy_to_symlink(
         );
     }
 
+    let center_obs = observed
+        .center_obs
+        .context("central library observation missing")?;
     let target_obs = observed
         .target_obs
         .context("target copy observation missing")?;
@@ -1705,6 +1732,20 @@ pub fn convert_copy_to_symlink(
         &target_obs.inventory,
         fallback,
     )?;
+
+    // Re-verify BOTH sides of exact-equality authorization (library inventory
+    // AND live protection metadata) while the real target backup is retained (`R2-07`).
+    if let Err(err) = revalidate_conversion_binding(
+        Path::new(&target.skills_dir),
+        &deployment.relative_path,
+        &central_dir,
+        &center_obs.inventory,
+        &target_dir,
+        &skill.name,
+    ) {
+        let rb = committed.rollback();
+        return Err(attach_rollback_error(err, rb));
+    }
 
     let updated = DeploymentRecord {
         mode: "symlink".to_string(),
@@ -1862,9 +1903,9 @@ pub fn link_identical_for_target(
             }
         };
 
-        // Gate relative-path folding on target filesystem semantics (`AGY-W2-10 part 2`).
+        // Gate relative-path folding on target filesystem semantics (`AGY-W2-10`, `R2-03`).
         let case_insensitive =
-            target_registry::path_uses_case_insensitive_segments(&target.skills_dir);
+            target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
 
         // Load protected `target_entries` dispositions (`ExternalOwned` / `Ignored`)
         // BEFORE Pass 1 so tracked copies with shadow dispositions are skipped (`CODEX-W2-23`).
@@ -1965,10 +2006,11 @@ pub fn link_identical_for_target(
                 continue;
             }
 
-            let Some(target_obs) = observed.target_obs else {
+            let (Some(center_obs), Some(target_obs)) = (observed.center_obs, observed.target_obs)
+            else {
                 report.failed.push(base_item_raw(
                     target_path_str,
-                    Some("target observation unavailable".to_string()),
+                    Some("observation unavailable".to_string()),
                 ));
                 continue;
             };
@@ -2016,6 +2058,17 @@ pub fn link_identical_for_target(
                     &target_obs.inventory,
                     fallback,
                 )?;
+                if let Err(err) = revalidate_conversion_binding(
+                    Path::new(&target.skills_dir),
+                    &dep.relative_path,
+                    &central_dir,
+                    &center_obs.inventory,
+                    &target_dir,
+                    &skill.name,
+                ) {
+                    let rb = committed.rollback();
+                    return Err(attach_rollback_error(err, rb));
+                }
                 let updated = DeploymentRecord {
                     mode: "symlink".to_string(),
                     status: "ok".to_string(),
@@ -2208,6 +2261,17 @@ pub fn link_identical_for_target(
                     &target_obs.inventory,
                     fallback,
                 )?;
+                if let Err(err) = revalidate_conversion_binding(
+                    Path::new(&target.skills_dir),
+                    &entry.relative_path,
+                    &central_dir,
+                    &center_obs.inventory,
+                    &target_dir,
+                    &skill.name,
+                ) {
+                    let rb = committed.rollback();
+                    return Err(attach_rollback_error(err, rb));
+                }
                 let now = chrono::Utc::now().timestamp_millis();
                 let source_hash = content_hash::hash_directory(&central_dir).ok();
                 let new_dep = DeploymentRecord {
@@ -2227,7 +2291,7 @@ pub fn link_identical_for_target(
                 let saved = (|| -> Result<DeploymentRecord> {
                     #[cfg(test)]
                     safety::invoke_before_db_commit_hook()?;
-                    store.commit_linked_inbox_entry_atomic(&entry.id, &new_dep)
+                    store.commit_linked_inbox_entry_atomic(&entry, &new_dep)
                 })();
                 match saved {
                     Ok(saved) => {
@@ -2468,7 +2532,6 @@ fn apply_sibling_copy_refreshes(
                 CheckFiles::ReplacedOrDeleted,
             )?;
 
-            let prev_ref_commit = baseline::read_deployment_ref_commit(&fresh_dep.id);
             let committed = swap_dir_checked_deferred(
                 &staged,
                 &item.target_dir,
@@ -2477,11 +2540,13 @@ fn apply_sibling_copy_refreshes(
             )?;
             drop(stage);
 
-            if let Err(err) = baseline::pin_deployment_tree(&fresh_dep.id, managed_tree_oid) {
-                baseline::restore_deployment_ref_commit(&fresh_dep.id, prev_ref_commit.as_deref());
-                let rb = committed.rollback();
-                return Err(attach_rollback_error(err, rb));
-            }
+            let ref_pin = match CommittedRefPin::pin(&fresh_dep.id, managed_tree_oid) {
+                Ok(pin) => pin,
+                Err(err) => {
+                    let disk_rb = committed.rollback();
+                    return Err(attach_rollback_error(err, disk_rb));
+                }
+            };
 
             let updated = DeploymentRecord {
                 synced_at: Some(chrono::Utc::now().timestamp_millis()),
@@ -2494,10 +2559,11 @@ fn apply_sibling_copy_refreshes(
             if let Err(err) =
                 store.update_existing_deployment_atomic(&updated, Some("copy"), false, false)
             {
-                baseline::restore_deployment_ref_commit(&fresh_dep.id, prev_ref_commit.as_deref());
-                let rb = committed.rollback();
-                return Err(attach_rollback_error(err, rb));
+                let ref_rb = ref_pin.rollback();
+                let disk_rb = committed.rollback();
+                return Err(attach_rollback_errors(err, ref_rb, disk_rb));
             }
+            ref_pin.finalize();
             committed.finalize();
             Ok(())
         })();
@@ -2523,10 +2589,58 @@ fn apply_sibling_copy_refreshes(
     Ok((refreshed, skipped))
 }
 
+fn revalidate_conversion_binding(
+    skills_dir: &Path,
+    relative_path: &str,
+    central_dir: &Path,
+    expected_central_inv: &FullInventory,
+    target_dir: &Path,
+    skill_name: &str,
+) -> Result<()> {
+    let live_central_inv = FullInventory::capture(central_dir).with_context(|| {
+        format!(
+            "Convert to symlink stopped: failed to re-verify library directory {}",
+            central_dir.display()
+        )
+    })?;
+    if live_central_inv != *expected_central_inv {
+        bail!(
+            "Convert to symlink stopped: library directory {} changed externally after authorization; original target copy restored",
+            central_dir.display()
+        );
+    }
+    let live_guard = TargetProtectionGuard::load(skills_dir)?;
+    if let Some(reason) = live_guard.protected_reason(relative_path, target_dir, Some(skill_name)) {
+        bail!(
+            "Convert to symlink stopped: skill {skill_name} is now protected ({reason}); original target copy restored"
+        );
+    }
+    Ok(())
+}
+
 fn attach_rollback_error(primary: anyhow::Error, rollback: Result<()>) -> anyhow::Error {
     match rollback {
         Ok(()) => primary,
         Err(rb_err) => primary.context(format!("rollback warning: {rb_err:#}")),
+    }
+}
+
+fn attach_rollback_errors(
+    primary: anyhow::Error,
+    ref_rollback: Result<()>,
+    disk_rollback: Result<()>,
+) -> anyhow::Error {
+    let mut warnings = Vec::new();
+    if let Err(err) = ref_rollback {
+        warnings.push(format!("deployment ref rollback failed: {err:#}"));
+    }
+    if let Err(err) = disk_rollback {
+        warnings.push(format!("disk rollback warning: {err:#}"));
+    }
+    if warnings.is_empty() {
+        primary
+    } else {
+        primary.context(warnings.join("; "))
     }
 }
 
@@ -2616,10 +2730,9 @@ fn heal_in_sync_deployment_tree(
     obs: &ObservedSkillDir,
 ) -> Result<String> {
     let tree_oid = baseline::write_deployment_tree_from_entries(&obs.managed_tree_entries())?;
-    let prev_ref_commit = baseline::read_deployment_ref_commit(&deployment.id);
-    baseline::pin_deployment_tree(&deployment.id, &tree_oid)?;
-
     let source_hash = content_hash::hash_directory(central_dir).ok();
+    let ref_pin = CommittedRefPin::pin(&deployment.id, &tree_oid)?;
+
     let updated = DeploymentRecord {
         synced_at: Some(chrono::Utc::now().timestamp_millis()),
         status: "ok".to_string(),
@@ -2629,9 +2742,10 @@ fn heal_in_sync_deployment_tree(
         ..deployment.clone()
     };
     if let Err(err) = store.update_existing_deployment_atomic(&updated, Some("copy"), false, false) {
-        baseline::restore_deployment_ref_commit(&deployment.id, prev_ref_commit.as_deref());
-        return Err(err);
+        let ref_rb = ref_pin.rollback();
+        return Err(attach_rollback_error(err, ref_rb));
     }
+    ref_pin.finalize();
     Ok(tree_oid)
 }
 

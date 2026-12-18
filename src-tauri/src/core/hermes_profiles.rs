@@ -1081,7 +1081,7 @@ impl HubLockIndex {
     /// tracking platform path case sensitivity for `skills_dir`).
     pub fn parse(content: &str, skills_dir: &Path) -> Self {
         let case_insensitive =
-            crate::core::target_registry::path_uses_case_insensitive_segments(
+            crate::core::target_registry::dir_uses_case_insensitive_fs(
                 &skills_dir.to_string_lossy(),
             );
         let trimmed_bom = content.trim_start_matches('\u{feff}');
@@ -1129,7 +1129,7 @@ impl HubLockIndex {
         let Some(bytes) = read_regular_file_capped(&path, MAX_METADATA_FILE_BYTES) else {
             return Self {
                 case_insensitive:
-                    crate::core::target_registry::path_uses_case_insensitive_segments(
+                    crate::core::target_registry::dir_uses_case_insensitive_fs(
                         &skills_dir.to_string_lossy(),
                     ),
                 ..Self::default()
