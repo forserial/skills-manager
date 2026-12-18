@@ -223,7 +223,10 @@ fn overridden_below(
 
 /// The files of `dir` that the rules in force ignore and that are not
 /// upstream's unchanged files. Sorted.
-fn local_only_files(dir: &Path, baseline_files: Option<&[BaselineFile]>) -> Result<Vec<String>> {
+pub(crate) fn local_only_files(
+    dir: &Path,
+    baseline_files: Option<&[BaselineFile]>,
+) -> Result<Vec<String>> {
     let shipped: HashMap<&str, &str> = baseline_files
         .unwrap_or_default()
         .iter()

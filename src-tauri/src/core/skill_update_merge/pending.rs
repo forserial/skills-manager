@@ -313,7 +313,7 @@ pub(crate) fn save_hold(
 
 /// Conflict markers in supplied content: a line starting `<<<<<<< ` and one
 /// starting `>>>>>>> `. A setext heading's `=======` alone is fine.
-fn has_conflict_markers(content: &[u8]) -> bool {
+pub(crate) fn has_conflict_markers(content: &[u8]) -> bool {
     let text = String::from_utf8_lossy(content);
     let starts = |marker: &str| text.lines().any(|line| line.starts_with(marker));
     starts("<<<<<<<") && starts(">>>>>>>")
