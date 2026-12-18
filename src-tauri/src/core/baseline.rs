@@ -357,7 +357,7 @@ pub(crate) fn is_git_source(source_type: &str) -> bool {
     matches!(source_type, "git" | "skillssh")
 }
 
-pub(crate) fn is_checkpoint_source(source_type: &str) -> bool {
+pub fn is_checkpoint_source(source_type: &str) -> bool {
     matches!(source_type, "local" | "import")
 }
 

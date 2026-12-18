@@ -67,6 +67,21 @@ pub enum TargetSyncState {
     ForeignReplaced,
 }
 
+impl TargetSyncState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinkedInSync => "linked_in_sync",
+            Self::InSync => "in_sync",
+            Self::TargetEdited => "target_edited",
+            Self::LibraryAhead => "library_ahead",
+            Self::Diverged => "diverged",
+            Self::DivergedNoBase => "diverged_no_base",
+            Self::Missing => "missing",
+            Self::ForeignReplaced => "foreign_replaced",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentSyncStatus {
     pub deployment_id: String,

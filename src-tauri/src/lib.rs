@@ -1176,6 +1176,24 @@ pub fn run() {
             commands::evaluation::get_skill_evaluations,
             commands::evaluation::get_evaluation_summaries,
             commands::evaluation::list_agent_runners,
+            // Unified targets, inbox & two-way target sync (Stage 2 Track 3, sm-w5y.4/5/6)
+            commands::target_sync::classify_deployment_sync,
+            commands::target_sync::classify_target_deployments,
+            commands::target_sync::pull_from_target,
+            commands::target_sync::push_to_target,
+            commands::target_sync::merge_with_target,
+            commands::target_sync::convert_copy_to_symlink,
+            commands::target_sync::link_identical_for_target,
+            commands::inbox::discover_hermes_profiles,
+            commands::inbox::register_agent_instance_target,
+            commands::inbox::list_deployment_targets,
+            commands::inbox::scan_deployment_target,
+            commands::inbox::scan_all_deployment_targets,
+            commands::inbox::list_inbox_items,
+            commands::inbox::set_inbox_entry_disposition,
+            commands::inbox::adopt_target_entry,
+            commands::inbox::set_target_auto_link_identical,
+            commands::inbox::set_deployment_target_enabled,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

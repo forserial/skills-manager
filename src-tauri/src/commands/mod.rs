@@ -9,6 +9,7 @@ pub mod orphaned_folders; // sm-69q.16
 pub mod projects;
 pub mod pinning;
 pub mod scan;
+pub use scan::inbox;
 pub mod presets;
 pub mod settings;
 pub mod skill_update_merge;

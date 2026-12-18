@@ -123,6 +123,8 @@ pub struct InboxListDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdoptResultDto {
     pub skill_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
     pub skill_slug: String,
     pub skill_name: String,
     pub central_path: String,
@@ -179,6 +181,44 @@ pub fn list_deployment_targets_internal(
         .into_iter()
         .filter(|target| include_hidden || !target.hidden)
         .collect())
+}
+
+pub fn set_target_auto_link_identical_internal(
+    store: &SkillStore,
+    target_id: &str,
+    enabled: bool,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let updated = store
+        .set_target_auto_link_identical(target_id, enabled)
+        .map_err(AppError::db)?;
+    if !updated {
+        return Err(AppError::not_found(format!(
+            "Deployment target not found: {target_id}"
+        )));
+    }
+    store
+        .get_deployment_target(target_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))
+}
+
+pub fn set_deployment_target_enabled_internal(
+    store: &SkillStore,
+    target_id: &str,
+    enabled: bool,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let updated = store
+        .set_deployment_target_enabled(target_id, enabled)
+        .map_err(AppError::db)?;
+    if !updated {
+        return Err(AppError::not_found(format!(
+            "Deployment target not found: {target_id}"
+        )));
+    }
+    store
+        .get_deployment_target(target_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))
 }
 
 // ── Read-only target scanner & classifier ──
@@ -1572,7 +1612,13 @@ fn check_central_slug_collision(
     central_path: &Path,
 ) -> Result<(), AppError> {
     let central_root = central_repo::skills_dir();
-    if !path_guard::is_path_safe(&central_root, central_path) || central_path == central_root {
+    let path_is_contained = if central_root.exists() {
+        path_guard::is_path_safe(&central_root, central_path)
+    } else {
+        skill_metadata::is_portable_dir_name(slug)
+            && central_path.parent() == Some(central_root.as_path())
+    };
+    if !path_is_contained || central_path == central_root {
         return Err(AppError::invalid_input(format!(
             "Refusing unsafe library destination: {}",
             central_path.display()
@@ -1703,6 +1749,7 @@ pub fn adopt_target_entry_internal(
     if dry_run {
         return Ok(AdoptResultDto {
             skill_id: None,
+            deployment_id: None,
             skill_slug: slug,
             skill_name,
             central_path: central_path.to_string_lossy().to_string(),
@@ -1801,17 +1848,12 @@ pub fn adopt_target_entry_internal(
         }
 
         let checkpoint_note = format!("adopted from {}", target.display_name);
-        let checkpoint_baseline = match baseline::record_checkpoint_unlocked(
-            &skill_id,
-            &central_path,
-            Some(&checkpoint_note),
-        ) {
-            Ok(b) => b,
-            Err(err) => {
-                skill_placement::undo_new_install(store, Some(inserted_row), &central_path, true);
-                return Err(err);
-            }
-        };
+        if let Err(err) =
+            baseline::record_checkpoint_unlocked(&skill_id, &central_path, Some(&checkpoint_note))
+        {
+            skill_placement::undo_new_install(store, Some(inserted_row), &central_path, true);
+            return Err(err);
+        }
 
         let rollback_central = || {
             let _ = baseline::forget_unlocked(&skill_id);
@@ -1865,14 +1907,21 @@ pub fn adopt_target_entry_internal(
             "copy"
         };
 
+        let deployment_id = uuid::Uuid::new_v4().to_string();
         let deployed_tree_oid = if actual_mode == "copy" {
-            checkpoint_baseline.tree_id.clone()
+            match baseline::snapshot_deployment_tree(&deployment_id, &central_path) {
+                Ok(oid) => Some(oid),
+                Err(err) => {
+                    rollback_central();
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
 
         let deployment = DeploymentRecord {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: deployment_id.clone(),
             skill_id: skill_id.clone(),
             target_id: target.id.clone(),
             relative_path: rel_path.clone(),
@@ -1886,11 +1935,18 @@ pub fn adopt_target_entry_internal(
             deployed_tree_oid,
         };
 
-        store.upsert_deployment(&deployment)?;
+        if let Err(err) = store.upsert_deployment(&deployment) {
+            if actual_mode == "copy" {
+                let _ = baseline::forget_deployment_tree(&deployment_id);
+            }
+            rollback_central();
+            return Err(err);
+        }
         store.delete_target_entry(&entry.id)?;
 
         Ok(AdoptResultDto {
             skill_id: Some(skill_id),
+            deployment_id: Some(deployment_id),
             skill_slug: slug,
             skill_name,
             central_path: central_path.to_string_lossy().to_string(),
@@ -2029,6 +2085,32 @@ pub async fn adopt_target_entry(
             prefer_link,
             dry_run.unwrap_or(false),
         )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn set_target_auto_link_identical(
+    target_id: String,
+    enabled: bool,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_target_auto_link_identical_internal(&store, &target_id, enabled)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn set_deployment_target_enabled(
+    target_id: String,
+    enabled: bool,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<DeploymentTargetRecord, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        set_deployment_target_enabled_internal(&store, &target_id, enabled)
     })
     .await?
 }
@@ -2773,5 +2855,153 @@ mod tests {
         assert_eq!(after.id, dep.id);
         assert_eq!(after.skill_id, lib_skill.id);
         assert_eq!(after.status, "foreign_replaced");
+    }
+
+    #[test]
+    fn copy_adopt_pins_deployment_base_tree_for_clean_three_way_merge() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("adopt-merge.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let profile_skills = scratch.path().join("hermes-profile-skills");
+        let bundled_dir = profile_skills.join("software-development/codebase-inspection");
+        write_skill(
+            &bundled_dir,
+            "codebase-inspection",
+            "line 1: base intro\nline 2: shared middle\nline 3: base outro",
+        );
+        // Stock hash differs -> classifies as VendorBundledEdited, forcing copy mode on adopt.
+        fs::write(
+            profile_skills.join(".bundled_manifest"),
+            "codebase-inspection:00000000000000000000000000000000\n",
+        )
+        .unwrap();
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:acumatica-dev",
+            "Hermes (acumatica-dev)",
+            &profile_skills.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let inbox = list_inbox_items_internal(&store, Some(&target.id), false, false).unwrap();
+        let entry = inbox
+            .items
+            .iter()
+            .find(|item| item.relative_path == "software-development/codebase-inspection")
+            .expect("edited bundled skill should appear in inbox");
+        assert_eq!(entry.ownership_class, OwnershipClass::VendorBundledEdited);
+
+        let adopted = adopt_target_entry_internal(&store, &entry.id, None, None, false).unwrap();
+        assert_eq!(adopted.binding_mode, "copy");
+        let deployment_id = adopted
+            .deployment_id
+            .clone()
+            .expect("real adopt should return deployment_id");
+
+        let dep = store.get_deployment(&deployment_id).unwrap().unwrap();
+        let tree_oid = dep
+            .deployed_tree_oid
+            .as_deref()
+            .expect("copy adopt must stamp deployed_tree_oid");
+        assert!(
+            baseline::read_deployment_tree(tree_oid).unwrap().is_some(),
+            "pinned deployment tree must be readable via read_deployment_tree"
+        );
+
+        let initial_status =
+            crate::core::target_sync::classify_deployment_sync(&store, &deployment_id).unwrap();
+        assert_eq!(
+            initial_status.state,
+            crate::core::target_sync::TargetSyncState::InSync
+        );
+        assert!(initial_status.has_base_tree);
+
+        // Edit library top line and profile copy bottom line on disjoint lines.
+        let lib_skill_md = PathBuf::from(&adopted.central_path).join("SKILL.md");
+        let target_skill_md = PathBuf::from(&adopted.target_path).join("SKILL.md");
+        fs::write(
+            &lib_skill_md,
+            "---\nname: codebase-inspection\ndescription: codebase-inspection desc\n---\n\
+             line 1: library refined intro\nline 2: shared middle\nline 3: base outro\n",
+        )
+        .unwrap();
+        fs::write(
+            &target_skill_md,
+            "---\nname: codebase-inspection\ndescription: codebase-inspection desc\n---\n\
+             line 1: base intro\nline 2: shared middle\nline 3: hermes profile outro\n",
+        )
+        .unwrap();
+
+        let diverged =
+            crate::core::target_sync::classify_deployment_sync(&store, &deployment_id).unwrap();
+        assert_eq!(
+            diverged.state,
+            crate::core::target_sync::TargetSyncState::Diverged
+        );
+        assert!(diverged.clean_auto_mergeable);
+
+        let merged =
+            crate::core::target_sync::merge_with_target(&store, &deployment_id, None, false)
+                .unwrap();
+        assert!(
+            matches!(
+                merged,
+                crate::core::target_sync::TargetMergeOutcome::Merged { .. }
+            ),
+            "disjoint edits should auto-merge cleanly: {merged:?}"
+        );
+
+        let expected_merged = "---\nname: codebase-inspection\ndescription: codebase-inspection desc\n---\n\
+             line 1: library refined intro\nline 2: shared middle\nline 3: hermes profile outro\n";
+        assert_eq!(fs::read_to_string(&lib_skill_md).unwrap(), expected_merged);
+        assert_eq!(
+            fs::read_to_string(&target_skill_md).unwrap(),
+            expected_merged
+        );
+
+        let after_status =
+            crate::core::target_sync::classify_deployment_sync(&store, &deployment_id).unwrap();
+        assert_eq!(
+            after_status.state,
+            crate::core::target_sync::TargetSyncState::InSync
+        );
+        assert!(after_status.has_base_tree);
+    }
+
+    #[test]
+    fn target_toggle_helpers_update_auto_link_and_enabled_flags() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("toggles.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let profile_skills = scratch.path().join("profile-toggle-skills");
+        fs::create_dir_all(&profile_skills).unwrap();
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:toggles",
+            "Hermes (toggles)",
+            &profile_skills.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        assert!(!target.auto_link_identical);
+        assert!(target.enabled);
+
+        let auto_on = set_target_auto_link_identical_internal(&store, &target.id, true).unwrap();
+        assert!(auto_on.auto_link_identical);
+
+        let disabled = set_deployment_target_enabled_internal(&store, &target.id, false).unwrap();
+        assert!(!disabled.enabled);
+
+        assert!(set_target_auto_link_identical_internal(&store, "missing-target", true).is_err());
+        assert!(set_deployment_target_enabled_internal(&store, "missing-target", true).is_err());
     }
 }

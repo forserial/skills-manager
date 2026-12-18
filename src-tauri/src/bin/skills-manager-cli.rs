@@ -30,6 +30,15 @@ use orphans_cli::{run_orphans, OrphansArgs};
 #[path = "../cli/checkpoints.rs"]
 mod checkpoints_cli;
 use checkpoints_cli::{run_checkpoint, run_revert, CheckpointArgs, RevertArgs};
+#[path = "../cli/targets.rs"]
+mod targets_cli;
+use targets_cli::{run_targets, TargetsArgs};
+#[path = "../cli/inbox.rs"]
+mod inbox_cli;
+use inbox_cli::{run_inbox, InboxArgs};
+#[path = "../cli/sync_targets.rs"]
+mod sync_targets_cli;
+use sync_targets_cli::{run_sync_targets, SyncTargetsArgs};
 use app_lib::core::pinning;
 use app_lib::core::source_state; // sm-2eo.4
 use app_lib::core::update_outcome::UpdateOutcome;
@@ -58,9 +67,23 @@ enum Commands {
     Presets(PresetArgs),
     Git(GitArgs),
     Projects(ProjectsArgs),
+    /// Manage unified deployment targets (global agents, Hermes profiles/WSL, projects) (`sm-w5y.6`)
+    Targets(TargetsArgs),
+    /// Review, adopt, or ignore unmanaged skills discovered inside deployment targets (`sm-w5y.6`)
+    Inbox(InboxArgs),
+    /// Two-way copy sync & 3-way merge across copy-mode deployments (`sm-w5y.6`)
+    Sync(SyncTargetsArgs),
     /// Whether anything needs the owner: updates, backup, remotes and
     /// automatic rounds, from recorded state (sm-2eo.7)
     Health(HealthArgs),
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillScopeArg {
+    All,
+    Global,
+    Instance,
+    Project,
 }
 
 #[derive(Args, Debug)]
@@ -145,6 +168,12 @@ enum SkillsCommand {
         /// Only pinned skills
         #[arg(long)]
         pinned: bool,
+        /// Filter to skills with an active deployment in this scope (`all`, `global`, `instance`, `project`)
+        #[arg(long, value_enum, default_value_t = SkillScopeArg::All)]
+        scope: SkillScopeArg,
+        /// Only `local`/`import` skills that are unseeded or have uncheckpointed edits
+        #[arg(long)]
+        uncheckpointed: bool,
     },
     Show {
         reference: String,
@@ -1205,6 +1234,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Presets(args) => run_presets(args, &store, cli.json),
         Commands::Git(args) => run_git(args, &store, cli.skills_root.is_some(), cli.json),
         Commands::Projects(args) => run_projects(args, &store, cli.json),
+        Commands::Targets(args) => run_targets(args, &store, cli.json),
+        Commands::Inbox(args) => run_inbox(args, &store, cli.json),
+        Commands::Sync(args) => run_sync_targets(args, &store, cli.json),
         Commands::Health(args) => run_health(args, &store, cli.json),
     }
 }
@@ -1339,13 +1371,16 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             source,
             modified,
             pinned,
+            scope,
+            uncheckpointed,
         } => {
-            let summaries: Vec<SkillSummary> = list_skills_filtered(
+            let summaries: Vec<SkillSummary> = list_skills_filtered_with_scope(
                 store,
                 query.as_deref(),
                 &tags,
                 preset.as_deref(),
                 deployed_to.as_deref(),
+                scope,
                 untagged,
                 no_preset,
                 source.as_deref(),
@@ -1353,7 +1388,10 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             .into_iter()
             .filter(|skill| !pinned || pinning::holds_for(&skill.id, &skill.source_type))
             .collect();
-            print_json(&list_with_local_changes(store, summaries, modified)?, json)
+            print_json(
+                &list_with_local_changes(store, summaries, modified, uncheckpointed)?,
+                json,
+            )
         }
         SkillsCommand::Show { reference } => print_json(&show_skill(store, &reference)?, json),
         SkillsCommand::Export {
@@ -1764,6 +1802,7 @@ fn deployment_matches_filter(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn list_skills_filtered(
     store: &SkillStore,
@@ -1775,6 +1814,33 @@ fn list_skills_filtered(
     no_preset: bool,
     source: Option<&str>,
 ) -> anyhow::Result<Vec<SkillSummary>> {
+    list_skills_filtered_with_scope(
+        store,
+        query,
+        tags,
+        preset_ref,
+        deployed_to,
+        SkillScopeArg::All,
+        untagged,
+        no_preset,
+        source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_skills_filtered_with_scope(
+    store: &SkillStore,
+    query: Option<&str>,
+    tags: &[String],
+    preset_ref: Option<&str>,
+    deployed_to: Option<&str>,
+    scope: SkillScopeArg,
+    untagged: bool,
+    no_preset: bool,
+    source: Option<&str>,
+) -> anyhow::Result<Vec<SkillSummary>> {
+    use app_lib::core::target_registry::TargetKind;
+
     project_cmd::ensure_projects_reconciled_if_needed(store);
     let preset_id = preset_ref
         .map(|reference| resolve_scenario(store, reference).map(|preset| preset.id))
@@ -1782,18 +1848,43 @@ fn list_skills_filtered(
     let deployed_filter = deployed_to
         .map(|agent| resolve_deployed_to_filter(store, agent))
         .transpose()?;
+    let projections = if deployed_filter.is_some() || scope != SkillScopeArg::All {
+        Some(store.list_all_skill_deployment_projections()?)
+    } else {
+        None
+    };
     let unified_deployed_skill_ids: Option<std::collections::HashSet<String>> =
-        if let Some(ref filter) = deployed_filter {
-            let projections = store.list_all_skill_deployment_projections()?;
+        deployed_filter.as_ref().map(|filter| {
+            projections
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .filter(|proj| deployment_matches_filter(proj, filter))
+                .map(|proj| proj.skill_id.clone())
+                .collect()
+        });
+    let scoped_skill_ids: Option<std::collections::HashSet<String>> =
+        if scope == SkillScopeArg::All {
+            None
+        } else {
             Some(
                 projections
-                    .into_iter()
-                    .filter(|proj| deployment_matches_filter(proj, filter))
-                    .map(|proj| proj.skill_id)
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|proj| proj.is_effectively_enabled() && proj.status == "ok")
+                    .filter(|proj| match scope {
+                        SkillScopeArg::All => true,
+                        SkillScopeArg::Global => proj.target_kind == TargetKind::GlobalAgent,
+                        SkillScopeArg::Instance => proj.target_kind == TargetKind::AgentInstance,
+                        SkillScopeArg::Project => matches!(
+                            proj.target_kind,
+                            TargetKind::ProjectDir | TargetKind::LinkedWorkspace
+                        ),
+                    })
+                    .map(|proj| proj.skill_id.clone())
                     .collect(),
             )
-        } else {
-            None
         };
     let query = query
         .map(str::trim)
@@ -1833,6 +1924,11 @@ fn list_skills_filtered(
         })
         .filter(|skill| {
             unified_deployed_skill_ids
+                .as_ref()
+                .map_or(true, |ids| ids.contains(&skill.id))
+        })
+        .filter(|skill| {
+            scoped_skill_ids
                 .as_ref()
                 .map_or(true, |ids| ids.contains(&skill.id))
         })
@@ -1963,6 +2059,7 @@ fn list_with_local_changes(
     store: &SkillStore,
     summaries: Vec<SkillSummary>,
     modified_only: bool,
+    uncheckpointed_only: bool,
 ) -> anyhow::Result<Vec<ListedSkill>> {
     let wanted: std::collections::HashSet<&str> =
         summaries.iter().map(|s| s.id.as_str()).collect();
@@ -1972,20 +2069,46 @@ fn list_with_local_changes(
         .filter(|skill| wanted.contains(skill.id.as_str()))
         .collect();
     let changes = app_lib::core::baseline::local_changes_for(store, &records)?;
-    Ok(join_local_changes(summaries, &changes, modified_only))
+    Ok(join_local_changes_filtered(
+        summaries,
+        &changes,
+        modified_only,
+        uncheckpointed_only,
+    ))
 }
 
+#[cfg(test)]
 fn join_local_changes(
     summaries: Vec<SkillSummary>,
     changes: &std::collections::HashMap<String, app_lib::core::baseline::LocalChanges>,
     modified_only: bool,
 ) -> Vec<ListedSkill> {
+    join_local_changes_filtered(summaries, changes, modified_only, false)
+}
+
+fn join_local_changes_filtered(
+    summaries: Vec<SkillSummary>,
+    changes: &std::collections::HashMap<String, app_lib::core::baseline::LocalChanges>,
+    modified_only: bool,
+    uncheckpointed_only: bool,
+) -> Vec<ListedSkill> {
+    use app_lib::core::baseline::{is_checkpoint_source, LocalState};
+
     summaries
         .into_iter()
         .filter_map(|skill| {
             let found = changes.get(&skill.id);
             if modified_only && !found.is_some_and(|c| c.is_changed()) {
                 return None;
+            }
+            if uncheckpointed_only {
+                let needs_checkpoint = is_checkpoint_source(&skill.source_type)
+                    && found.is_some_and(|c| {
+                        matches!(c.state, LocalState::Untracked | LocalState::Changed)
+                    });
+                if !needs_checkpoint {
+                    return None;
+                }
             }
             Some(ListedSkill {
                 local_change_count: found.and_then(|c| c.change_count()),

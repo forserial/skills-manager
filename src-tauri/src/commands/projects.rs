@@ -22,7 +22,7 @@ use crate::core::target_registry::{
 };
 use crate::core::timing::should_log_first_or_slow;
 use crate::core::{
-    error::AppError, file_manager, installer, project_scanner, sync_engine,
+    baseline, error::AppError, file_manager, installer, project_scanner, sync_engine, target_sync,
     tool_adapters, tool_service,
 };
 
@@ -2015,6 +2015,64 @@ pub async fn get_project_skills(
     .await?
 }
 
+/// Populate `tags`, legacy `sync_status`, and additive unified `deployment_id` +
+/// `exact_sync_state` (`sm-w5y.6`) on scanned project skills.
+fn enrich_project_skills_with_sync_state(
+    store: &SkillStore,
+    record: &ProjectRecord,
+    skills: &mut [project_scanner::ProjectSkillInfo],
+    index: &CenterSkillIndex<'_>,
+    tags_map: &HashMap<String, Vec<String>>,
+) {
+    let project_targets = store
+        .list_deployment_targets_for_project(&record.id)
+        .unwrap_or_default();
+    let deployments_by_target: Vec<(DeploymentTargetRecord, Vec<DeploymentRecord>)> =
+        project_targets
+            .into_iter()
+            .map(|target| {
+                let deps = store
+                    .list_deployments_for_target(&target.id)
+                    .unwrap_or_default();
+                (target, deps)
+            })
+            .collect();
+
+    for skill in skills {
+        let matched = skill
+            .center_skill_id
+            .as_deref()
+            .and_then(|id| index.by_id(id));
+        skill.tags = skill
+            .center_skill_id
+            .as_ref()
+            .and_then(|skill_id| tags_map.get(skill_id).cloned())
+            .unwrap_or_default();
+        skill.sync_status = classify_sync_status(skill, matched);
+
+        let matched_deployment = deployments_by_target.iter().find_map(|(target, deps)| {
+            deps.iter()
+                .find(|dep| target_registry::same_platform_path(&dep.target_path, &skill.path))
+                .map(|dep| (target, dep))
+        });
+        if let Some((target, dep)) = matched_deployment {
+            skill.deployment_id = Some(dep.id.clone());
+            skill.exact_sync_state = if dep.enabled {
+                matched
+                    .and_then(|managed| {
+                        target_sync::classify_deployment_sync_records(dep, target, managed).ok()
+                    })
+                    .map(|status| status.state.as_str().to_string())
+            } else {
+                None
+            };
+        } else {
+            skill.deployment_id = None;
+            skill.exact_sync_state = None;
+        }
+    }
+}
+
 pub fn get_project_skills_internal(
     store: &SkillStore,
     project_id: String,
@@ -2030,18 +2088,7 @@ pub fn get_project_skills_internal(
     let tags_map = store.get_tags_map().unwrap_or_default();
 
     let mut scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
-    for skill in &mut scan.skills {
-        let matched = skill
-            .center_skill_id
-            .as_deref()
-            .and_then(|id| index.by_id(id));
-        skill.tags = skill
-            .center_skill_id
-            .as_ref()
-            .and_then(|skill_id| tags_map.get(skill_id).cloned())
-            .unwrap_or_default();
-        skill.sync_status = classify_sync_status(skill, matched);
-    }
+    enrich_project_skills_with_sync_state(store, &record, &mut scan.skills, &index, &tags_map);
 
     Ok(scan.skills)
 }
@@ -2076,18 +2123,7 @@ pub fn get_project_detail_internal(
     let tags_map = store.get_tags_map().unwrap_or_default();
 
     let mut scan = scan_and_reconcile_project(store, &record, &index, &configs)?;
-    for skill in &mut scan.skills {
-        let matched = skill
-            .center_skill_id
-            .as_deref()
-            .and_then(|id| index.by_id(id));
-        skill.tags = skill
-            .center_skill_id
-            .as_ref()
-            .and_then(|skill_id| tags_map.get(skill_id).cloned())
-            .unwrap_or_default();
-        skill.sync_status = classify_sync_status(skill, matched);
-    }
+    enrich_project_skills_with_sync_state(store, &record, &mut scan.skills, &index, &tags_map);
 
     let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
         .map_err(AppError::db)?;
@@ -3029,6 +3065,7 @@ pub fn apply_project_deploy(
     // Two agents can resolve to the same project skills root; write it once.
     let mut written: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut touched_projects: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pending_copy_trees: Vec<(String, PathBuf, String)> = Vec::new();
     for target in plan
         .iter()
         .filter(|target| target.state == ProjectDeployState::Create)
@@ -3041,19 +3078,44 @@ pub fn apply_project_deploy(
             std::fs::create_dir_all(parent)?;
         }
         let mode = project_sync_mode(store, &target.agent, configured_mode.as_deref());
-        sync_engine::sync_skill(
+        let deployed = sync_engine::deploy_skill_with_fallback(
             &target.source,
             &target_dir,
             mode,
             sync_engine::ReplacePolicy::NoClobber,
+            sync_engine::link_fallback_for_tool(&target.agent),
         )
         .map_err(AppError::io)?;
         if !target.project_id.is_empty() {
             touched_projects.insert(target.project_id.clone());
+            if deployed.mode == sync_engine::SyncMode::Copy {
+                if let Some(tree_oid) = deployed.written_tree_oid {
+                    pending_copy_trees.push((target.project_id.clone(), target_dir, tree_oid));
+                }
+            }
         }
     }
     for project_id in touched_projects {
         reconcile_project_by_id(store, &project_id)?;
+    }
+    for (project_id, target_dir, tree_oid) in pending_copy_trees {
+        let target_str = target_dir.to_string_lossy();
+        let targets = store
+            .list_deployment_targets_for_project(&project_id)
+            .unwrap_or_default();
+        for t in targets {
+            let deps = store.list_deployments_for_target(&t.id).unwrap_or_default();
+            if let Some(mut dep) = deps
+                .into_iter()
+                .find(|d| target_registry::same_platform_path(&d.target_path, &target_str))
+            {
+                if baseline::pin_deployment_tree(&dep.id, &tree_oid).is_ok() {
+                    dep.deployed_tree_oid = Some(tree_oid.clone());
+                    let _ = store.upsert_deployment(&dep);
+                }
+                break;
+            }
+        }
     }
     Ok(())
 }
@@ -3475,6 +3537,8 @@ mod tests {
             in_center: true,
             sync_status: "project_only".to_string(),
             center_skill_id: Some("skill-1".to_string()),
+            deployment_id: None,
+            exact_sync_state: None,
             last_modified_at,
             content_hash,
         }
@@ -3502,6 +3566,8 @@ mod tests {
             in_center: false,
             sync_status: "project_only".to_string(),
             center_skill_id: None,
+            deployment_id: None,
+            exact_sync_state: None,
             last_modified_at: Some(1_000),
             content_hash,
         }

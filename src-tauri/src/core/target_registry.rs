@@ -2179,6 +2179,30 @@ impl SkillStore {
         Ok(changed > 0)
     }
 
+    pub fn set_deployment_target_enabled(&self, target_id: &str, enabled: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let changed = conn.execute(
+            "UPDATE deployment_targets SET enabled = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i32::from(enabled), now, target_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Fast SQLite-only count of pending Inbox review entries (zero disk/network I/O).
+    pub fn count_pending_inbox_entries(&self) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM target_entries
+             WHERE user_disposition = 'inbox'
+               AND ownership_class IN ('agent_authored', 'vendor_bundled_edited', 'library_diverged')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
     pub fn get_deployment(&self, id: &str) -> Result<Option<DeploymentRecord>> {
         let conn = self.conn.lock().unwrap();
         let row = conn

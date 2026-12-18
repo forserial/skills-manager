@@ -93,6 +93,11 @@ pub struct LocalEditsHealthSummary {
     /// Legacy `local` / `import` skills that do not yet have a checkpoint
     /// baseline (`LocalState::Untracked`).
     pub unseeded_local_count: usize,
+    /// Pure SQLite count of `target_entries` awaiting Inbox review
+    /// (`user_disposition == 'inbox'` and `ownership_class` in
+    /// `agent_authored`, `vendor_bundled_edited`, `library_diverged`).
+    /// Strictly informational; never triggers disk/network I/O or `needs_owner`.
+    pub inbox_pending_count: usize,
 }
 
 /// One skill appearing in [`LocalEditsHealthSummary`].
@@ -577,6 +582,10 @@ fn local_edits_health(store: &SkillStore, skills: &[SkillRecord]) -> LocalEditsH
     };
     summary.uncheckpointed_local_skills.sort_by(order);
     summary.unannotated_git_skills.sort_by(order);
+    summary.inbox_pending_count = store.count_pending_inbox_entries().unwrap_or_else(|err| {
+        log::warn!("health report: could not count pending inbox entries: {err:#}");
+        0
+    });
     summary
 }
 
@@ -1578,5 +1587,76 @@ mod local_edits_tests {
         let after = build(store).unwrap();
         assert!(!after.needs_owner);
         assert!(after.local_edits.uncheckpointed_local_skills.is_empty());
+    }
+
+    #[test]
+    fn health_report_counts_pending_inbox_entries_purely_in_sqlite_without_tripping_needs_owner() {
+        use crate::core::target_registry::{
+            DeploymentTargetRecord, OwnershipClass, TargetEntryRecord, TargetKind, UserDisposition,
+        };
+
+        let scratch = central_repo::Scratch::new();
+        let store = &SkillStore::new(&scratch.path().join("inbox-health.db")).unwrap();
+
+        let target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:profile:offline-test".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("profile:offline-test".to_string()),
+                project_id: None,
+                display_name: "Hermes (offline-test)".to_string(),
+                // Non-existent path proves health_report does zero disk scan.
+                skills_dir: scratch
+                    .path()
+                    .join("nonexistent-hermes-dir")
+                    .to_string_lossy()
+                    .to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "hermes_profile".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let cases = [
+            ("e1", OwnershipClass::AgentAuthored, UserDisposition::Inbox),
+            ("e2", OwnershipClass::VendorBundledEdited, UserDisposition::Inbox),
+            ("e3", OwnershipClass::LibraryDiverged, UserDisposition::Inbox),
+            ("e4", OwnershipClass::VendorBundled, UserDisposition::Inbox),
+            ("e5", OwnershipClass::LibraryMatch, UserDisposition::Inbox),
+            ("e6", OwnershipClass::ThirdParty, UserDisposition::Inbox),
+            ("e7", OwnershipClass::AgentAuthored, UserDisposition::Ignored),
+            ("e8", OwnershipClass::VendorBundledEdited, UserDisposition::ExternalOwned),
+        ];
+        for (id, class, disp) in cases {
+            store
+                .upsert_target_entry(&TargetEntryRecord {
+                    id: id.to_string(),
+                    target_id: target.id.clone(),
+                    relative_path: id.to_string(),
+                    found_path: format!("/nonexistent/{id}"),
+                    frontmatter_name: Some(id.to_string()),
+                    fingerprint: None,
+                    ownership_class: class,
+                    matched_skill_id: None,
+                    user_disposition: disp,
+                    first_seen_at: 1,
+                    last_seen_at: 1,
+                })
+                .unwrap();
+        }
+
+        let report = build(store).unwrap();
+        assert!(
+            !report.needs_owner,
+            "pending inbox entries are informational only and must never flip needs_owner"
+        );
+        assert_eq!(report.local_edits.inbox_pending_count, 3);
     }
 }
