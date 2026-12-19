@@ -15,9 +15,6 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
-#[path = "target_deploy.rs"]
-pub mod target_deploy;
-
 use crate::core::ownership_classifier::{
     self, OwnershipContext, UnmanagedEntryInput, OWNER_HINT_BROKEN_LINK, OWNER_HINT_HINDSIGHT,
 };

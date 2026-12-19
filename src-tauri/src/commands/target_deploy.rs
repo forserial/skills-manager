@@ -1,11 +1,6 @@
 //! Tauri IPC command wrappers for unified multi-instance target deployment,
 //! shared `~/.agents/skills` registration, non-waking running-WSL discovery,
-//! and library/target skill identity auditing (Stage 2 Track 1 · `W2-B`).
-//!
-//! Currently wired into the crate via `commands::inbox::target_deploy` to keep
-//! Wave 2 Lane B strictly file-disjoint from `commands/mod.rs` and `lib.rs`.
-//! Wave 2 Lane C promotes this module to `commands/mod.rs` and registers the
-//! `#[tauri::command]` handlers in `src-tauri/src/lib.rs`.
+//! and library/target skill identity auditing (Stage 2 Track 1 · `W2-B`/`W2-C`).
 
 use std::path::Path;
 use std::sync::Arc;

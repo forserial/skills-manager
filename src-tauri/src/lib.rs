@@ -1197,6 +1197,22 @@ pub fn run() {
             commands::inbox::bind_diverged_inbox_entry_as_copy,
             commands::inbox::set_target_auto_link_identical,
             commands::inbox::set_deployment_target_enabled,
+            // Effective load, pointer reconciliation & multi-instance target deploy (Stage 2 Track 1, Wave 2)
+            commands::effective_load::list_effective_load_surfaces,
+            commands::effective_load::evaluate_effective_load_surface,
+            commands::effective_load::evaluate_all_effective_load_surfaces,
+            commands::effective_load::preview_effective_load_delta,
+            commands::effective_load::save_surface_readset_overrides,
+            commands::effective_load::reset_surface_readset_override,
+            commands::inbox::reconcile_global_deployment_pointers,
+            commands::inbox::remove_broken_link_entry,
+            commands::target_deploy::deploy_skill_to_target,
+            commands::target_deploy::undeploy_skill_from_target,
+            commands::target_deploy::batch_deploy_to_target,
+            commands::target_deploy::ensure_shared_user_agents_target,
+            commands::target_deploy::discover_wsl_targets,
+            commands::target_deploy::audit_library_skill_identity,
+            commands::target_deploy::check_target_deploy_identity,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

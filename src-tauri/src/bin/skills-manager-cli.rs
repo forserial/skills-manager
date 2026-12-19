@@ -4,15 +4,20 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use app_lib::commands::{
-    git_backup as git_cmd, pinning as pin_cmd, presets as preset_cmd, projects as project_cmd,
-    skill_update_merge as merge_cmd, skills as cmd, tools as tool_cmd,
+    git_backup as git_cmd, inbox as inbox_cmd, pinning as pin_cmd, presets as preset_cmd,
+    projects as project_cmd, skill_update_merge as merge_cmd, skills as cmd,
+    target_deploy as target_deploy_cmd, tools as tool_cmd,
 };
 use app_lib::core::{
     agent_runner, app_state, audit_log::AuditDraft, central_repo, error::AppError, evaluation,
-    git_backup, git_fetcher,
-    installer, repo_lock::RepoLock, scenario_service, skill_metadata,
-    skill_store::SkillStore, skillssh_api, sync_engine, sync_metadata, tool_adapters, tool_service,
-    well_known,
+    git_backup, git_fetcher, installer, repo_lock::RepoLock, scenario_service,
+    skill_identity::IdentityCollisionWarningDto, skill_metadata, skill_store::SkillStore,
+    skillssh_api, sync_engine, sync_metadata,
+    target_deploy::{
+        BatchTargetDeployOutcome, TargetDeployOptions, TargetUndeployOptions,
+        TargetUndeployOutcome,
+    },
+    tool_adapters, tool_service, well_known,
 };
 use app_lib::core::watched_upstreams;
 use app_lib::core::reindex_guard; // sm-69q.18
@@ -33,6 +38,10 @@ use checkpoints_cli::{run_checkpoint, run_revert, CheckpointArgs, RevertArgs};
 #[path = "../cli/targets.rs"]
 mod targets_cli;
 use targets_cli::{run_targets, TargetsArgs};
+#[path = "../cli/effective_load.rs"]
+mod effective_load_cli;
+#[path = "../cli/identity.rs"]
+mod identity_cli;
 #[path = "../cli/inbox.rs"]
 mod inbox_cli;
 use inbox_cli::{run_inbox, InboxArgs};
@@ -233,24 +242,62 @@ enum SkillsCommand {
     Disable {
         references: Vec<String>,
     },
-    /// Deploy library skills to one or more agents' global skill directories.
+    /// Deploy library skills to global agents (`--agent`) and/or unified deployment targets (`--target`).
     Deploy {
         #[arg(required = true)]
         references: Vec<String>,
-        #[arg(long = "agent", alias = "to", value_name = "AGENT", required = true)]
+        #[arg(
+            long = "agent",
+            alias = "to",
+            value_name = "AGENT",
+            required_unless_present = "targets"
+        )]
         agents: Vec<String>,
+        /// Unified deployment target ref(s): `global:*`, `shared:user_agents`, `shared`, `instance:*`, `project:*`, `<agent>:<instance>`, or unique display name.
+        #[arg(
+            long = "target",
+            value_name = "TARGET",
+            required_unless_present = "agents"
+        )]
+        targets: Vec<String>,
+        /// Optional POSIX category subdirectory inside recursive `--target` roots (e.g. `mlops/evaluation`).
+        #[arg(long, value_name = "REL_DIR")]
+        category: Option<String>,
+        /// Explicit deployment mode override for `--target` (`copy` or `symlink`).
+        #[arg(long, value_name = "MODE")]
+        mode: Option<String>,
+        /// Overwrite an existing copy deployment on `--target` even when it has unpushed target edits.
+        #[arg(long)]
+        force_overwrite_diverged: bool,
         #[arg(long)]
         dry_run: bool,
     },
-    /// Remove managed deployments from one or more agents.
+    /// Remove managed deployments from global agents (`--agent`) and/or unified deployment targets (`--target`).
     Undeploy {
         #[arg(required = true)]
         references: Vec<String>,
-        #[arg(long = "agent", alias = "from", value_name = "AGENT", required = true)]
+        #[arg(
+            long = "agent",
+            alias = "from",
+            value_name = "AGENT",
+            required_unless_present = "targets"
+        )]
         agents: Vec<String>,
+        /// Unified deployment target ref(s): `global:*`, `shared:user_agents`, `shared`, `instance:*`, `project:*`, `<agent>:<instance>`, or unique display name.
+        #[arg(
+            long = "target",
+            value_name = "TARGET",
+            required_unless_present = "agents"
+        )]
+        targets: Vec<String>,
+        /// Allow removing a managed copy deployment on `--target` that has unpushed local target edits.
+        #[arg(long)]
+        discard_unpushed_copy_edits: bool,
         #[arg(long)]
         dry_run: bool,
     },
+    /// Audit library-wide frontmatter `name:` collisions and folder-slug mismatches (B-11).
+    Identity(identity_cli::IdentityArgs),
     /// Show preset membership and actual per-agent deployment state.
     Status {
         reference: String,
@@ -834,6 +881,16 @@ struct SkillAgentStatus {
     target_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SkillStatusIdentityWarning {
+    kind: String,
+    frontmatter_name: String,
+    folder_slug: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    colliding_skill_ids: Vec<String>,
+    message: String,
+}
+
 #[derive(Debug, Serialize)]
 struct SkillStatusReport {
     #[serde(flatten)]
@@ -848,6 +905,53 @@ struct SkillStatusReport {
     local_changes: Option<app_lib::core::baseline::LocalChanges>,
     /// Set while the skill is pinned (sm-69q.5).
     pin: Option<pinning::PinState>,
+    /// Frontmatter slug-mismatch or duplicate-name warnings for this skill (B-11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    identity_warnings: Vec<SkillStatusIdentityWarning>,
+    /// Live pointer drift observations (e.g. `foreign_replaced` link target / owner hint, A-5/F5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pointer_issues: Vec<inbox_cmd::PointerReconcileItemDto>,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillTargetDeploymentReport {
+    ok: bool,
+    action: String,
+    dry_run: bool,
+    skill_count: usize,
+    skills: Vec<String>,
+    targets: Vec<String>,
+    changed_count: usize,
+    failed_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_report: Option<SkillDeploymentReport>,
+    target_results: Vec<BatchTargetDeployOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    identity_warnings: Vec<IdentityCollisionWarningDto>,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillTargetUndeployFailure {
+    skill_id: String,
+    target_id: String,
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SkillTargetUndeployReport {
+    ok: bool,
+    action: String,
+    dry_run: bool,
+    skill_count: usize,
+    skills: Vec<String>,
+    targets: Vec<String>,
+    changed_count: usize,
+    failed_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_report: Option<SkillDeploymentReport>,
+    undeployed: Vec<TargetUndeployOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    failed: Vec<SkillTargetUndeployFailure>,
 }
 
 #[derive(Debug, Serialize)]
@@ -897,6 +1001,9 @@ struct SkillDetail {
     files: Vec<String>,
     markdown: String,
     baseline: Option<app_lib::core::baseline::BaselineSummary>,
+    /// Frontmatter slug-mismatch or duplicate-name warnings for this skill (B-11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    identity_warnings: Vec<SkillStatusIdentityWarning>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1222,7 +1329,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let store = if is_wave2_dry_run(&cli.command) {
+    let store = if uses_read_only_cli_store(&cli.command) {
         app_state::initialize_cli_store_dry_run(cli.skills_root.as_deref())?
     } else {
         match &cli.skills_root {
@@ -1245,7 +1352,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
-fn is_wave2_dry_run(command: &Commands) -> bool {
+fn uses_read_only_cli_store(command: &Commands) -> bool {
     matches!(
         command,
         Commands::Targets(TargetsArgs {
@@ -1255,6 +1362,14 @@ fn is_wave2_dry_run(command: &Commands) -> bool {
                 | targets_cli::TargetsCommand::LinkIdentical { dry_run: true, .. }
                 | targets_cli::TargetsCommand::ConvertToSymlink { dry_run: true, .. }
                 | targets_cli::TargetsCommand::ForgetDeployment { dry_run: true, .. }
+                | targets_cli::TargetsCommand::EffectiveLoad(_)
+                | targets_cli::TargetsCommand::Discover { dry_run: true, .. }
+                | targets_cli::TargetsCommand::Reconcile { dry_run: true, .. }
+                | targets_cli::TargetsCommand::CleanBroken { dry_run: true, .. }
+        }) | Commands::Skills(SkillsArgs {
+            command: SkillsCommand::Identity(_)
+                | SkillsCommand::Deploy { dry_run: true, .. }
+                | SkillsCommand::Undeploy { dry_run: true, .. }
         }) | Commands::Inbox(InboxArgs {
             command: inbox_cli::InboxCommand::Adopt { dry_run: true, .. }
                 | inbox_cli::InboxCommand::Ignore { dry_run: true, .. }
@@ -1488,18 +1603,79 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
         SkillsCommand::Deploy {
             references,
             agents,
+            targets,
+            category,
+            mode,
+            force_overwrite_diverged,
             dry_run,
         } => {
-            let report = run_skill_deployment(store, &references, &agents, true, dry_run)?;
-            print_json(&report, json);
+            if targets.is_empty() {
+                if category.is_some() || mode.is_some() || force_overwrite_diverged {
+                    return Err(map_app_err(AppError::invalid_input(
+                        "`--category`, `--mode`, and `--force-overwrite-diverged` require `--target`",
+                    )));
+                }
+                let report = run_skill_deployment(store, &references, &agents, true, dry_run)?;
+                print_json(&report, json);
+            } else {
+                let report = run_skill_target_deployment(
+                    store,
+                    &references,
+                    &agents,
+                    &targets,
+                    TargetDeployOptions {
+                        category_rel_dir: category,
+                        mode_override: mode,
+                        dry_run,
+                        force_overwrite_diverged,
+                    },
+                )?;
+                print_skill_target_deploy_report(&report, json);
+                if report.failed_count > 0 {
+                    bail!(
+                        "target deploy failed for {} item(s); see report above for details",
+                        report.failed_count
+                    );
+                }
+            }
         }
         SkillsCommand::Undeploy {
             references,
             agents,
+            targets,
+            discard_unpushed_copy_edits,
             dry_run,
         } => {
-            let report = run_skill_deployment(store, &references, &agents, false, dry_run)?;
-            print_json(&report, json);
+            if targets.is_empty() {
+                if discard_unpushed_copy_edits {
+                    return Err(map_app_err(AppError::invalid_input(
+                        "`--discard-unpushed-copy-edits` requires `--target`",
+                    )));
+                }
+                let report = run_skill_deployment(store, &references, &agents, false, dry_run)?;
+                print_json(&report, json);
+            } else {
+                let report = run_skill_target_undeploy(
+                    store,
+                    &references,
+                    &agents,
+                    &targets,
+                    TargetUndeployOptions {
+                        dry_run,
+                        allow_discard_unpushed_copy_edits: discard_unpushed_copy_edits,
+                    },
+                )?;
+                print_skill_target_undeploy_report(&report, json);
+                if report.failed_count > 0 {
+                    bail!(
+                        "target undeploy failed for {} item(s); see report above for details",
+                        report.failed_count
+                    );
+                }
+            }
+        }
+        SkillsCommand::Identity(args) => {
+            identity_cli::run_skills_identity(args, store, json)?;
         }
         SkillsCommand::Status { reference } => {
             print_json(&skill_status(store, &reference)?, json);
@@ -2187,6 +2363,78 @@ fn list_skills_filtered_with_scope(
         .collect())
 }
 
+fn collect_skill_identity_warnings(
+    store: &SkillStore,
+    skill_id: &str,
+) -> Vec<SkillStatusIdentityWarning> {
+    let Ok(audit) = target_deploy_cmd::audit_library_skill_identity_internal(store) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for mismatch in audit
+        .slug_name_mismatches
+        .into_iter()
+        .filter(|m| m.skill_id == skill_id)
+    {
+        warnings.push(SkillStatusIdentityWarning {
+            kind: "slug_name_mismatch".to_string(),
+            frontmatter_name: mismatch.frontmatter_name.clone(),
+            folder_slug: mismatch.folder_slug.clone(),
+            colliding_skill_ids: mismatch.collides_with_skill_ids.clone(),
+            message: format!(
+                "Folder slug '{}' differs from SKILL.md frontmatter name '{}'",
+                mismatch.folder_slug, mismatch.frontmatter_name
+            ),
+        });
+    }
+    for group in audit.duplicate_frontmatter_groups {
+        let Some(me) = group.members.iter().find(|m| m.skill_id == skill_id) else {
+            continue;
+        };
+        let siblings: Vec<String> = group
+            .members
+            .iter()
+            .filter(|m| m.skill_id != skill_id)
+            .map(|m| m.skill_id.clone())
+            .collect();
+        let sibling_slugs: Vec<String> = group
+            .members
+            .iter()
+            .filter(|m| m.skill_id != skill_id)
+            .map(|m| m.folder_slug.clone())
+            .collect();
+        warnings.push(SkillStatusIdentityWarning {
+            kind: "duplicate_frontmatter_name".to_string(),
+            frontmatter_name: group.frontmatter_name.clone(),
+            folder_slug: me.folder_slug.clone(),
+            colliding_skill_ids: siblings,
+            message: format!(
+                "Frontmatter name '{}' collides with library sibling(s): {}",
+                group.frontmatter_name,
+                sibling_slugs.join(", ")
+            ),
+        });
+    }
+    warnings
+}
+
+fn collect_skill_pointer_issues(
+    store: &SkillStore,
+    skill_id: &str,
+) -> Vec<inbox_cmd::PointerReconcileItemDto> {
+    let Ok(report) = inbox_cmd::reconcile_global_deployment_pointers_internal(store, None, true)
+    else {
+        return Vec::new();
+    };
+    report
+        .items
+        .into_iter()
+        .filter(|item| {
+            item.skill_id == skill_id && (item.observed_status != "ok" || item.is_broken_link)
+        })
+        .collect()
+}
+
 fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail> {
     project_cmd::ensure_projects_reconciled_if_needed(store);
     let skill = resolve_skill(store, reference)?;
@@ -2208,6 +2456,7 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
         .into_iter()
         .map(cmd::SkillDeploymentDto::from)
         .collect();
+    let identity_warnings = collect_skill_identity_warnings(store, &skill.id);
 
     Ok(SkillDetail {
         summary,
@@ -2219,6 +2468,7 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
         // belong to local/import skills. A leftover upstream baseline on a local
         // skill (sm-2eo.4) is ignored.
         baseline: app_lib::core::baseline::summary_for_skill(&skill),
+        identity_warnings,
     })
 }
 
@@ -2264,6 +2514,8 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
         .into_iter()
         .map(cmd::SkillDeploymentDto::from)
         .collect();
+    let identity_warnings = collect_skill_identity_warnings(store, &skill.id);
+    let pointer_issues = collect_skill_pointer_issues(store, &skill.id);
 
     Ok(SkillStatusReport {
         skill: summary,
@@ -2275,6 +2527,8 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
         baseline: app_lib::core::baseline::summary_for_skill(&skill),
         local_changes: local_changes_report(store, &skill),
         pin: pinning::active_for(&skill.id, &skill.source_type),
+        identity_warnings,
+        pointer_issues,
     })
 }
 
@@ -2844,6 +3098,261 @@ fn run_skill_deployment(
         preserved,
         conversions,
     })
+}
+
+fn resolve_unique_deploy_targets(
+    store: &SkillStore,
+    raw_targets: &[String],
+) -> anyhow::Result<Vec<app_lib::core::target_registry::DeploymentTargetRecord>> {
+    let mut resolved = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for raw in raw_targets {
+        let target = targets_cli::resolve_deploy_target_ref(store, raw)?;
+        if seen_ids.insert(target.id.clone()) {
+            resolved.push(target);
+        }
+    }
+    Ok(resolved)
+}
+
+fn run_skill_target_deployment(
+    store: &SkillStore,
+    references: &[String],
+    requested_agents: &[String],
+    requested_targets: &[String],
+    opts: TargetDeployOptions,
+) -> anyhow::Result<SkillTargetDeploymentReport> {
+    let skills = resolve_skill_references(store, references)?;
+    let skill_ids: Vec<String> = skills.iter().map(|skill| skill.id.clone()).collect();
+    let targets = resolve_unique_deploy_targets(store, requested_targets)?;
+
+    let agent_report = if requested_agents.is_empty() {
+        None
+    } else {
+        Some(run_skill_deployment(
+            store,
+            references,
+            requested_agents,
+            true,
+            opts.dry_run,
+        )?)
+    };
+
+    let mut target_results = Vec::with_capacity(targets.len());
+    let mut identity_warnings = Vec::new();
+    let mut changed_count = agent_report.as_ref().map_or(0, |r| r.changed_pairs);
+    let mut failed_count = 0usize;
+
+    for target in &targets {
+        let batch = target_deploy_cmd::batch_deploy_to_target_internal(
+            store,
+            &skill_ids,
+            &target.id,
+            opts.clone(),
+        )
+        .map_err(map_app_err)?;
+        for outcome in &batch.deployed {
+            if outcome.changed {
+                changed_count += 1;
+                if !opts.dry_run {
+                    store.log_audit(
+                        AuditDraft::new("deploy")
+                            .skill(outcome.skill_id.clone(), outcome.skill_name.clone())
+                            .tool(outcome.target_id.clone())
+                            .ok(),
+                    );
+                }
+            }
+            for warning in &outcome.identity_warnings {
+                if !identity_warnings.contains(warning) {
+                    identity_warnings.push(warning.clone());
+                }
+            }
+        }
+        failed_count += batch.failed.len();
+        target_results.push(batch);
+    }
+
+    Ok(SkillTargetDeploymentReport {
+        ok: failed_count == 0,
+        action: "deploy".to_string(),
+        dry_run: opts.dry_run,
+        skill_count: skills.len(),
+        skills: skills.into_iter().map(|s| s.name).collect(),
+        targets: targets.into_iter().map(|t| t.id).collect(),
+        changed_count,
+        failed_count,
+        agent_report,
+        target_results,
+        identity_warnings,
+    })
+}
+
+fn print_skill_target_deploy_report(report: &SkillTargetDeploymentReport, json: bool) {
+    if json {
+        print_json(report, true);
+        return;
+    }
+
+    let mode_tag = if report.dry_run { " [dry-run]" } else { "" };
+    println!(
+        "Deploy{mode_tag}: {} skill(s) -> {} target(s) ({} changed, {} failed)",
+        report.skill_count,
+        report.targets.len(),
+        report.changed_count,
+        report.failed_count
+    );
+    if let Some(ref agent_rep) = report.agent_report {
+        println!(
+            "  Global agents: {} ({} changed)",
+            agent_rep.agents.join(", "),
+            agent_rep.changed_pairs
+        );
+    }
+    for batch in &report.target_results {
+        println!("  Target {}:", batch.target_id);
+        for item in &batch.deployed {
+            let state = if item.changed { "deploy" } else { "unchanged" };
+            println!(
+                "    - {} -> {} [{} · {}]",
+                item.skill_name, item.target_path, item.mode, state
+            );
+        }
+        for failure in &batch.failed {
+            println!(
+                "    ! {} failed ({}): {}",
+                failure.skill_id, failure.error_kind, failure.message
+            );
+        }
+    }
+    if !report.identity_warnings.is_empty() {
+        println!(
+            "  Identity warnings ({}):",
+            report.identity_warnings.len()
+        );
+        for warning in &report.identity_warnings {
+            println!(
+                "    ! [{}] {} ({} collides with {})",
+                warning.target_id,
+                warning.message,
+                warning.candidate_relative_path,
+                warning.colliding_relative_path
+            );
+            eprintln!("warning: [{}] {}", warning.target_id, warning.message);
+        }
+    }
+}
+
+fn run_skill_target_undeploy(
+    store: &SkillStore,
+    references: &[String],
+    requested_agents: &[String],
+    requested_targets: &[String],
+    opts: TargetUndeployOptions,
+) -> anyhow::Result<SkillTargetUndeployReport> {
+    let skills = resolve_skill_references(store, references)?;
+    let targets = resolve_unique_deploy_targets(store, requested_targets)?;
+
+    let agent_report = if requested_agents.is_empty() {
+        None
+    } else {
+        Some(run_skill_deployment(
+            store,
+            references,
+            requested_agents,
+            false,
+            opts.dry_run,
+        )?)
+    };
+
+    let mut undeployed = Vec::new();
+    let mut failed = Vec::new();
+    let mut changed_count = agent_report.as_ref().map_or(0, |r| r.changed_pairs);
+
+    for target in &targets {
+        for skill in &skills {
+            match target_deploy_cmd::undeploy_skill_from_target_internal(
+                store,
+                &skill.id,
+                &target.id,
+                opts.clone(),
+            ) {
+                Ok(outcome) => {
+                    if outcome.changed {
+                        changed_count += 1;
+                        if !opts.dry_run {
+                            store.log_audit(
+                                AuditDraft::new("undeploy")
+                                    .skill(outcome.skill_id.clone(), outcome.skill_name.clone())
+                                    .tool(outcome.target_id.clone())
+                                    .ok(),
+                            );
+                        }
+                    }
+                    undeployed.push(outcome);
+                }
+                Err(err) => {
+                    failed.push(SkillTargetUndeployFailure {
+                        skill_id: skill.id.clone(),
+                        target_id: target.id.clone(),
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let failed_count = failed.len();
+    Ok(SkillTargetUndeployReport {
+        ok: failed_count == 0,
+        action: "undeploy".to_string(),
+        dry_run: opts.dry_run,
+        skill_count: skills.len(),
+        skills: skills.into_iter().map(|s| s.name).collect(),
+        targets: targets.into_iter().map(|t| t.id).collect(),
+        changed_count,
+        failed_count,
+        agent_report,
+        undeployed,
+        failed,
+    })
+}
+
+fn print_skill_target_undeploy_report(report: &SkillTargetUndeployReport, json: bool) {
+    if json {
+        print_json(report, true);
+        return;
+    }
+
+    let mode_tag = if report.dry_run { " [dry-run]" } else { "" };
+    println!(
+        "Undeploy{mode_tag}: {} skill(s) from {} target(s) ({} changed, {} failed)",
+        report.skill_count,
+        report.targets.len(),
+        report.changed_count,
+        report.failed_count
+    );
+    if let Some(ref agent_rep) = report.agent_report {
+        println!(
+            "  Global agents: {} ({} changed)",
+            agent_rep.agents.join(", "),
+            agent_rep.changed_pairs
+        );
+    }
+    for item in &report.undeployed {
+        let state = if item.changed { "undeploy" } else { "unchanged" };
+        let path = item.target_path.as_deref().unwrap_or("(not deployed)");
+        println!(
+            "  - [{}] {} ({}) -> {}",
+            item.target_id, item.skill_name, state, path
+        );
+    }
+    for failure in &report.failed {
+        println!(
+            "  ! [{}] {} failed: {}",
+            failure.target_id, failure.skill_id, failure.message
+        );
+    }
 }
 
 /// A pair rewritten for its mode alone succeeded only if its write returned

@@ -122,6 +122,7 @@ pub fn render_plain(report: &HealthReport) -> String {
     render_remotes(&mut out, &report.remotes);
     render_rounds(&mut out, report);
     render_local_edits(&mut out, report);
+    render_deployment_integrity(&mut out, report);
     out.trim_end().to_string()
 }
 
@@ -430,6 +431,103 @@ fn render_local_edits(out: &mut String, report: &HealthReport) {
     }
 }
 
+/// Informational deployment integrity & skill-identity summary (Stage 2 Track 1).
+/// Omitted when all tracked integrity signals are zero; never affects `needs_owner`.
+fn render_deployment_integrity(out: &mut String, report: &HealthReport) {
+    let integrity = &report.deployment_integrity;
+    if integrity.foreign_replaced_count == 0
+        && integrity.broken_link_count == 0
+        && integrity.identity_collision_count == 0
+        && integrity.hindsight_diverged_count == 0
+    {
+        return;
+    }
+
+    out.push_str("\nDeployment Integrity (review only; does not require owner action):\n");
+
+    if integrity.foreign_replaced_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Foreign-replaced deployments ({}):",
+            integrity.foreign_replaced_count
+        );
+        for item in &integrity.foreign_replaced {
+            let mut line = format!(
+                "    - {} ({}) on {}",
+                item.skill_name, item.deployment_id, item.target_label
+            );
+            if let Some(ref actual) = item.actual_link_target {
+                let _ = write!(line, " -> {actual}");
+            }
+            if let Some(ref owner) = item.owner_hint {
+                let _ = write!(line, " [owner: {owner}]");
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        out.push_str("    Hint: run `targets reconcile` or `targets forget-deployment <id>`\n");
+    }
+
+    if integrity.missing_deployment_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Missing deployments ({}):",
+            integrity.missing_deployment_count
+        );
+        for item in &integrity.missing_deployments {
+            let _ = writeln!(
+                out,
+                "    - {} ({}) on {} ({})",
+                item.skill_name, item.deployment_id, item.target_label, item.target_path
+            );
+        }
+    }
+
+    if integrity.broken_link_count > 0 {
+        let _ = writeln!(out, "  Broken links ({}):", integrity.broken_link_count);
+        for item in &integrity.broken_links {
+            let mut line = format!(
+                "    - {} ({}) on {}",
+                item.relative_path, item.entry_id, item.target_label
+            );
+            if let Some(ref target) = item.link_target {
+                let _ = write!(line, " -> {target}");
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        out.push_str("    Hint: run `targets clean-broken <entry_id>`\n");
+    }
+
+    if integrity.identity_collision_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Identity collisions ({} group(s), {} slug mismatch(es)):",
+            integrity.identity_collision_count, integrity.slug_mismatch_count
+        );
+        for group in &integrity.identity_report.duplicate_frontmatter_groups {
+            let members: Vec<String> = group
+                .members
+                .iter()
+                .map(|m| format!("{} ({})", m.folder_slug, m.skill_id))
+                .collect();
+            let _ = writeln!(
+                out,
+                "    - '{}': {}",
+                group.frontmatter_name,
+                members.join(", ")
+            );
+        }
+        out.push_str("    Hint: run `skills identity`\n");
+    }
+
+    if integrity.hindsight_diverged_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Diverged Hindsight copies: {}",
+            integrity.hindsight_diverged_count
+        );
+    }
+}
+
 fn preview_paths(paths: &[String]) -> String {
     const MAX_SHOWN: usize = 5;
     let shown: Vec<&str> = paths.iter().take(MAX_SHOWN).map(String::as_str).collect();
@@ -550,5 +648,94 @@ mod local_edits_render_tests {
         assert!(rendered
             .output
             .contains("Pending inbox items: 2 (run `inbox list` to review)"));
+    }
+
+    #[test]
+    fn render_plain_renders_deployment_integrity_when_non_empty_without_tripping_needs_owner() {
+        let clean = empty_report();
+        assert!(
+            !render_plain(&clean).contains("Deployment Integrity"),
+            "clean report must omit Deployment Integrity section"
+        );
+
+        let mut report = empty_report();
+        report.deployment_integrity = health_report::DeploymentIntegrityReport {
+            foreign_replaced_count: 1,
+            foreign_replaced: vec![health_report::DeploymentIntegrityItem {
+                deployment_id: "dep-orca".to_string(),
+                skill_id: "sk-orca".to_string(),
+                skill_name: "orca-cli".to_string(),
+                target_id: "global:claude_code".to_string(),
+                target_label: "Claude Code".to_string(),
+                target_path: "/home/user/.claude/skills/orca-cli".to_string(),
+                actual_link_target: Some("/home/user/.agents/skills/orca-cli".to_string()),
+                owner_hint: Some("orca".to_string()),
+            }],
+            missing_deployment_count: 0,
+            missing_deployments: Vec::new(),
+            broken_link_count: 1,
+            broken_links: vec![health_report::BrokenLinkIntegrityItem {
+                entry_id: "entry-broken".to_string(),
+                target_id: "global:codex".to_string(),
+                target_label: "Codex".to_string(),
+                relative_path: "stale-link".to_string(),
+                path: "/home/user/.codex/skills/stale-link".to_string(),
+                link_target: Some("/missing/target".to_string()),
+            }],
+            identity_collision_count: 1,
+            slug_mismatch_count: 1,
+            identity_report: serde_json::from_value(serde_json::json!({
+                "total_skills_scanned": 2,
+                "duplicate_frontmatter_groups": [{
+                    "frontmatter_name": "handoff",
+                    "normalized_key": "handoff",
+                    "members": [
+                        {
+                            "skill_id": "sk-1",
+                            "name": "handoff",
+                            "folder_slug": "handoff",
+                            "frontmatter_name": "handoff",
+                            "central_path": "/lib/handoff",
+                            "active_deployment_count": 1
+                        },
+                        {
+                            "skill_id": "sk-2",
+                            "name": "handoff-2",
+                            "folder_slug": "handoff-2",
+                            "frontmatter_name": "handoff",
+                            "central_path": "/lib/handoff-2",
+                            "active_deployment_count": 1
+                        }
+                    ]
+                }],
+                "slug_name_mismatches": []
+            }))
+            .unwrap(),
+            hindsight_diverged_count: 1,
+        };
+
+        let rendered = Rendered {
+            output: render_plain(&report),
+            report,
+        };
+        assert!(rendered.finish().is_ok());
+        assert!(rendered
+            .output
+            .contains("Deployment Integrity (review only; does not require owner action):"));
+        assert!(rendered.output.contains("Foreign-replaced deployments (1):"));
+        assert!(rendered
+            .output
+            .contains("orca-cli (dep-orca) on Claude Code -> /home/user/.agents/skills/orca-cli [owner: orca]"));
+        assert!(rendered.output.contains("Broken links (1):"));
+        assert!(rendered
+            .output
+            .contains("stale-link (entry-broken) on Codex -> /missing/target"));
+        assert!(rendered
+            .output
+            .contains("Identity collisions (1 group(s), 1 slug mismatch(es)):"));
+        assert!(rendered
+            .output
+            .contains("'handoff': handoff (sk-1), handoff-2 (sk-2)"));
+        assert!(rendered.output.contains("Diverged Hindsight copies: 1"));
     }
 }

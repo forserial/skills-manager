@@ -6,12 +6,15 @@
 //! target resolution, dispatch, and JSON/human output.
 
 use super::*;
-use app_lib::commands::{inbox as inbox_cmd, target_sync as target_sync_cmd};
+use app_lib::commands::{
+    inbox as inbox_cmd, target_deploy as target_deploy_cmd, target_sync as target_sync_cmd,
+};
 use app_lib::core::hermes_profiles;
 use app_lib::core::target_registry::{
     DeploymentTargetRecord, TargetKind, SHARED_USER_AGENTS_KEY, SHARED_USER_AGENTS_TARGET_ID,
 };
 use app_lib::core::target_sync;
+use app_lib::core::wsl_discovery::WslDiscoveryReportDto;
 use clap::ValueEnum;
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +148,49 @@ pub(crate) enum TargetsCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Evaluate effective skill load, precedence shadowing, and context-budget estimates per agent surface.
+    EffectiveLoad(effective_load_cli::EffectiveLoadArgs),
+    /// Discover local Hermes profiles and/or opt-in running WSL agent skill targets (never wakes stopped WSL).
+    Discover {
+        /// Discover local Hermes named profiles (default when neither `--hermes` nor `--wsl` is passed).
+        #[arg(long)]
+        hermes: bool,
+        /// Opt-in: probe currently running WSL distributions for agent skill roots (never wakes stopped distros).
+        #[arg(long)]
+        wsl: bool,
+        /// Preview discovered targets without writing any rows to SQLite.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Fast pointer-only reconciliation across global/shared targets to detect foreign-replaced or missing links.
+    Reconcile {
+        /// Limit reconciliation to one target (id, agent key, instance key, or display name).
+        #[arg(long)]
+        target: Option<String>,
+        /// Inspect live pointers without updating SQLite status rows.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Safely remove one verified dangling symlink/junction recorded as a `broken_link` target entry.
+    CleanBroken {
+        /// Target entry id of the broken link (from `inbox list` or `health`).
+        entry_id: String,
+        /// Validate safety gates and preview cleanup without mutating disk or SQLite.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct TargetsDiscoverReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub checked_hermes: bool,
+    pub checked_wsl: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hermes_profiles: Option<Vec<DeploymentTargetRecord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wsl: Option<WslDiscoveryReportDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -285,6 +331,39 @@ pub(crate) fn resolve_target_ref(
     resolve_target_ref_in_list(&targets, reference)
 }
 
+/// Resolve a target reference for `skills deploy --target` / `skills undeploy --target`.
+///
+/// Mirrors [`resolve_target_ref`], and additionally resolves `shared:user_agents`
+/// (or unambiguous `shared` / `agents_shared` when no existing target claims
+/// that alias) to an in-memory preview of `shared:user_agents` even before
+/// `shared:user_agents` has been seeded into `deployment_targets`.
+pub(crate) fn resolve_deploy_target_ref(
+    store: &SkillStore,
+    reference: &str,
+) -> anyhow::Result<DeploymentTargetRecord> {
+    let targets = store.list_deployment_targets()?;
+    match resolve_target_ref_in_list(&targets, reference) {
+        Ok(found) => Ok(found),
+        Err(err) => {
+            let trimmed = reference.trim();
+            let already_has_shared = targets
+                .iter()
+                .any(|t| t.id == SHARED_USER_AGENTS_TARGET_ID || t.kind == TargetKind::SharedDir);
+            if !already_has_shared
+                && (trimmed.eq_ignore_ascii_case(SHARED_USER_AGENTS_TARGET_ID)
+                    || trimmed.eq_ignore_ascii_case("shared")
+                    || trimmed.eq_ignore_ascii_case(SHARED_USER_AGENTS_KEY))
+            {
+                let preview = app_lib::core::target_registry::preview_shared_user_agents_target()?;
+                let mut with_shared = targets;
+                with_shared.push(preview);
+                return resolve_target_ref_in_list(&with_shared, reference);
+            }
+            Err(err)
+        }
+    }
+}
+
 fn pick_unique_target(
     query: &str,
     candidates: &[&DeploymentTargetRecord],
@@ -358,6 +437,47 @@ fn resolve_deployment_for_convert(
     }
 
     bail!("deployment not found: {reference}")
+}
+
+fn execute_targets_discover<F>(
+    store: &SkillStore,
+    hermes: bool,
+    wsl: bool,
+    dry_run: bool,
+    wsl_discover: F,
+) -> anyhow::Result<TargetsDiscoverReport>
+where
+    F: FnOnce(&SkillStore, bool) -> anyhow::Result<WslDiscoveryReportDto>,
+{
+    // Default when neither flag is passed: local Hermes profile discovery ONLY
+    // so `--wsl` stays strictly opt-in.
+    let run_hermes = hermes || !wsl;
+    let run_wsl = wsl;
+
+    let hermes_profiles = if run_hermes {
+        Some(if dry_run {
+            hermes_profiles::preview_hermes_profiles(store)?
+        } else {
+            inbox_cmd::discover_hermes_profiles_internal(store).map_err(map_app_err)?
+        })
+    } else {
+        None
+    };
+
+    let wsl_report = if run_wsl {
+        Some(wsl_discover(store, dry_run)?)
+    } else {
+        None
+    };
+
+    Ok(TargetsDiscoverReport {
+        ok: true,
+        dry_run,
+        checked_hermes: run_hermes,
+        checked_wsl: run_wsl,
+        hermes_profiles,
+        wsl: wsl_report,
+    })
 }
 
 pub(crate) fn run_targets(args: TargetsArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
@@ -575,6 +695,40 @@ pub(crate) fn run_targets(args: TargetsArgs, store: &SkillStore, json: bool) -> 
                 },
                 json,
             );
+        }
+        TargetsCommand::EffectiveLoad(args) => {
+            effective_load_cli::run_effective_load(args, store, json)?;
+        }
+        TargetsCommand::Discover {
+            hermes,
+            wsl,
+            dry_run,
+        } => {
+            let report =
+                execute_targets_discover(store, hermes, wsl, dry_run, |store, dry_run| {
+                    target_deploy_cmd::discover_wsl_targets_internal(store, dry_run)
+                        .map_err(map_app_err)
+                })?;
+            print_json(&report, json);
+        }
+        TargetsCommand::Reconcile { target, dry_run } => {
+            let target_id = match target {
+                Some(raw) => Some(resolve_target_ref(store, &raw)?.id),
+                None => None,
+            };
+            let report = inbox_cmd::reconcile_global_deployment_pointers_internal(
+                store,
+                target_id.as_deref(),
+                dry_run,
+            )
+            .map_err(map_app_err)?;
+            print_json(&report, json);
+        }
+        TargetsCommand::CleanBroken { entry_id, dry_run } => {
+            let outcome =
+                inbox_cmd::remove_broken_link_entry_internal(store, entry_id.trim(), dry_run)
+                    .map_err(map_app_err)?;
+            print_json(&outcome, json);
         }
     }
     Ok(())
@@ -1562,5 +1716,907 @@ mod tests {
                 shared
             );
         }
+    }
+
+    #[test]
+    fn w2c_cli_argument_parsing_and_read_only_store_routing() {
+        // 1. `skills deploy` requires at least one of `--agent` or `--target`.
+        assert!(Cli::try_parse_from(["skills-manager-cli", "skills", "deploy", "alpha"]).is_err());
+        assert!(Cli::try_parse_from(["skills-manager-cli", "skills", "undeploy", "alpha"]).is_err());
+
+        // 2. `skills deploy --target` with category, mode, force-overwrite-diverged, dry-run.
+        let deploy_dry = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "skills",
+            "deploy",
+            "alpha",
+            "beta",
+            "--target",
+            "shared:user_agents",
+            "--category",
+            "mlops/eval",
+            "--mode",
+            "copy",
+            "--force-overwrite-diverged",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(uses_read_only_cli_store(&deploy_dry.command));
+        assert!(matches!(
+            deploy_dry.command,
+            Commands::Skills(SkillsArgs {
+                command: SkillsCommand::Deploy {
+                    ref references,
+                    ref agents,
+                    ref targets,
+                    category: Some(ref cat),
+                    mode: Some(ref m),
+                    force_overwrite_diverged: true,
+                    dry_run: true,
+                }
+            }) if references == &vec!["alpha", "beta"]
+                && agents.is_empty()
+                && targets == &vec!["shared:user_agents"]
+                && cat == "mlops/eval"
+                && m == "copy"
+        ));
+
+        let deploy_live = Cli::try_parse_from([
+            "skills-manager-cli",
+            "skills",
+            "deploy",
+            "alpha",
+            "--agent",
+            "codex",
+            "--target",
+            "shared",
+        ])
+        .unwrap();
+        assert!(!uses_read_only_cli_store(&deploy_live.command));
+
+        // 3. `skills undeploy --target --discard-unpushed-copy-edits --dry-run`.
+        let undeploy_dry = Cli::try_parse_from([
+            "skills-manager-cli",
+            "skills",
+            "undeploy",
+            "alpha",
+            "--target",
+            "shared",
+            "--discard-unpushed-copy-edits",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(uses_read_only_cli_store(&undeploy_dry.command));
+
+        // 4. `skills identity --collisions-only` is always read-only.
+        let identity_cli = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "skills",
+            "identity",
+            "--collisions-only",
+        ])
+        .unwrap();
+        assert!(uses_read_only_cli_store(&identity_cli.command));
+        assert!(matches!(
+            identity_cli.command,
+            Commands::Skills(SkillsArgs {
+                command: SkillsCommand::Identity(identity_cli::IdentityArgs {
+                    collisions_only: true
+                })
+            })
+        ));
+
+        // 5. `targets effective-load` is always read-only.
+        let eff_cli = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "targets",
+            "effective-load",
+            "antigravity_cli",
+            "--project",
+            "my-app",
+            "--no-vendor-tiers",
+            "--only-issues",
+            "--include-hidden",
+        ])
+        .unwrap();
+        assert!(uses_read_only_cli_store(&eff_cli.command));
+        assert!(matches!(
+            eff_cli.command,
+            Commands::Targets(TargetsArgs {
+                command: TargetsCommand::EffectiveLoad(effective_load_cli::EffectiveLoadArgs {
+                    surface_id: Some(ref s),
+                    project: Some(ref p),
+                    no_vendor_tiers: true,
+                    only_issues: true,
+                    include_hidden: true,
+                })
+            }) if s == "antigravity_cli" && p == "my-app"
+        ));
+
+        // 6. `targets discover`, `targets reconcile`, `targets clean-broken` dry-run vs live routing.
+        let discover_dry = Cli::try_parse_from([
+            "skills-manager-cli",
+            "targets",
+            "discover",
+            "--hermes",
+            "--wsl",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(uses_read_only_cli_store(&discover_dry.command));
+        let discover_live =
+            Cli::try_parse_from(["skills-manager-cli", "targets", "discover"]).unwrap();
+        assert!(!uses_read_only_cli_store(&discover_live.command));
+
+        let reconcile_dry = Cli::try_parse_from([
+            "skills-manager-cli",
+            "targets",
+            "reconcile",
+            "--target",
+            "global:claude_code",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(uses_read_only_cli_store(&reconcile_dry.command));
+        let reconcile_live =
+            Cli::try_parse_from(["skills-manager-cli", "targets", "reconcile"]).unwrap();
+        assert!(!uses_read_only_cli_store(&reconcile_live.command));
+
+        let clean_dry = Cli::try_parse_from([
+            "skills-manager-cli",
+            "targets",
+            "clean-broken",
+            "entry-1",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(uses_read_only_cli_store(&clean_dry.command));
+        let clean_live = Cli::try_parse_from([
+            "skills-manager-cli",
+            "targets",
+            "clean-broken",
+            "entry-1",
+        ])
+        .unwrap();
+        assert!(!uses_read_only_cli_store(&clean_live.command));
+    }
+
+    const W2C_PROBE_ENV: &str = "SKILLS_MANAGER_CLI_W2C_PROBE";
+
+    #[test]
+    fn w2c_cli_end_to_end_wave2_verbs_on_scratch_library() {
+        let root = tempdir().unwrap();
+        let name = format!(
+            "{}::probe_w2c_cli_end_to_end_wave2_verbs",
+            module_path!().split_once("::").unwrap().1
+        );
+        let fake_home = root.path().join("home");
+        let fake_local_appdata = fake_home.join("AppData").join("Local");
+        fs::create_dir_all(&fake_local_appdata).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
+            .env(W2C_PROBE_ENV, root.path())
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .env("LOCALAPPDATA", &fake_local_appdata)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn create_test_dir_link(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_err() {
+                junction::create(target, link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "probe: run by w2c_cli_end_to_end_wave2_verbs_on_scratch_library in a child process"]
+    fn probe_w2c_cli_end_to_end_wave2_verbs() {
+        let Some(root) = std::env::var_os(W2C_PROBE_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let base = root.join("base");
+        let skills = root.join("skills");
+        let fake_home = root.join("home");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&skills).unwrap();
+        fs::create_dir_all(fake_home.join(".claude").join("skills")).unwrap();
+        fs::create_dir_all(fake_home.join(".gemini").join("skills")).unwrap();
+        fs::create_dir_all(fake_home.join(".agents").join("skills")).unwrap();
+        central_repo::set_runtime_home_dir_override(Some(fake_home.clone()));
+        central_repo::set_runtime_base_dir_override(Some(base.clone()));
+        central_repo::set_runtime_skills_dir_override(Some(skills.clone()));
+
+        let store = SkillStore::new(&base.join("skills.db")).unwrap();
+
+        let seed_skill = |id: &str, slug: &str, fm_name: &str, desc: &str| {
+            let dir = skills.join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {fm_name}\ndescription: {desc}\n---\n# {slug}\n"),
+            )
+            .unwrap();
+            let hash = app_lib::core::content_hash::hash_directory(&dir).unwrap();
+            store
+                .insert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: slug.to_string(),
+                    description: Some(desc.to_string()),
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: Some(hash),
+                    enabled: true,
+                    created_at: 10,
+                    updated_at: 10,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        };
+
+        seed_skill("sk-clean", "clean-skill", "clean-skill", "clean desc");
+        seed_skill("sk-handoff-1", "handoff", "handoff", "primary handoff");
+        seed_skill("sk-handoff-2", "handoff-2", "handoff", "secondary handoff");
+
+        // ── A. skills deploy/undeploy --target (unseeded shared, Hermes profile, project, intra-batch identity warnings) ──
+
+        // A1. Unseeded `shared:user_agents` dry-run must leave deployment_targets unseeded and disk untouched.
+        assert!(store
+            .get_deployment_target(SHARED_USER_AGENTS_TARGET_ID)
+            .unwrap()
+            .is_none());
+        let dry_shared = run_skill_target_deployment(
+            &store,
+            &["handoff".to_string(), "handoff-2".to_string()],
+            &[],
+            &["shared".to_string()],
+            TargetDeployOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry_shared.ok && dry_shared.dry_run);
+        assert_eq!(dry_shared.targets, vec![SHARED_USER_AGENTS_TARGET_ID]);
+        assert!(
+            dry_shared
+                .identity_warnings
+                .iter()
+                .any(|w| w.frontmatter_name == "handoff"),
+            "dry-run batch deploy must report intra-batch frontmatter name collision: {:?}",
+            dry_shared.identity_warnings
+        );
+        assert!(
+            store
+                .get_deployment_target(SHARED_USER_AGENTS_TARGET_ID)
+                .unwrap()
+                .is_none(),
+            "dry-run deploy to unseeded shared target must NOT seed DB row"
+        );
+        assert!(!fake_home.join(".agents/skills/handoff").exists());
+
+        // A2. Live deploy to `shared` auto-seeds `shared:user_agents`, writes both skills, and emits identity warnings.
+        let live_shared = run_skill_target_deployment(
+            &store,
+            &["handoff".to_string(), "handoff-2".to_string()],
+            &[],
+            &["shared".to_string()],
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(live_shared.ok && !live_shared.dry_run && live_shared.changed_count == 2);
+        assert!(live_shared
+            .identity_warnings
+            .iter()
+            .any(|w| w.frontmatter_name == "handoff"));
+        assert!(store
+            .get_deployment_target(SHARED_USER_AGENTS_TARGET_ID)
+            .unwrap()
+            .is_some());
+        assert!(fake_home.join(".agents/skills/handoff/SKILL.md").exists());
+        assert!(fake_home.join(".agents/skills/handoff-2/SKILL.md").exists());
+
+        // A3. Undeploy from `shared` dry-run -> live.
+        let dry_un = run_skill_target_undeploy(
+            &store,
+            &["handoff-2".to_string()],
+            &[],
+            &["shared:user_agents".to_string()],
+            TargetUndeployOptions {
+                dry_run: true,
+                allow_discard_unpushed_copy_edits: false,
+            },
+        )
+        .unwrap();
+        assert!(dry_un.ok && dry_un.changed_count == 1);
+        assert!(fake_home.join(".agents/skills/handoff-2/SKILL.md").exists());
+
+        let live_un = run_skill_target_undeploy(
+            &store,
+            &["handoff-2".to_string()],
+            &[],
+            &["shared:user_agents".to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(live_un.ok && live_un.changed_count == 1);
+        assert!(!fake_home.join(".agents/skills/handoff-2").exists());
+
+        // A4. Hermes profile instance target with `--category` and `--mode copy`.
+        let hermes_profile_dir = root.join("hermes-work-skills");
+        fs::create_dir_all(&hermes_profile_dir).unwrap();
+        inbox_cmd::register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:work",
+            "Hermes Work",
+            &hermes_profile_dir.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        let hermes_deploy = run_skill_target_deployment(
+            &store,
+            &["clean-skill".to_string()],
+            &[],
+            &["profile:work".to_string()],
+            TargetDeployOptions {
+                category_rel_dir: Some("mlops".to_string()),
+                mode_override: Some("copy".to_string()),
+                dry_run: false,
+                force_overwrite_diverged: false,
+            },
+        )
+        .unwrap();
+        assert!(hermes_deploy.ok && hermes_deploy.changed_count == 1);
+        assert!(hermes_profile_dir
+            .join("mlops")
+            .join("clean-skill")
+            .join("SKILL.md")
+            .exists());
+        let hermes_un = run_skill_target_undeploy(
+            &store,
+            &["clean-skill".to_string()],
+            &[],
+            &["instance:hermes:profile:work".to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(hermes_un.ok && hermes_un.changed_count == 1);
+        assert!(!hermes_profile_dir.join("mlops/clean-skill").exists());
+
+        // A5. Project target deploy & undeploy via `--target`.
+        let proj_dir = root.join("DemoProject");
+        fs::create_dir_all(proj_dir.join(".claude").join("skills")).unwrap();
+        let proj =
+            project_cmd::add_project_internal(&store, proj_dir.to_string_lossy().to_string())
+                .unwrap();
+        let proj_target_id = format!("project:{}:claude_code", proj.id);
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: proj_target_id.clone(),
+                kind: TargetKind::ProjectDir,
+                agent_key: "claude_code".to_string(),
+                instance_key: Some(".claude/skills".to_string()),
+                project_id: Some(proj.id.clone()),
+                display_name: "DemoProject · Claude Code".to_string(),
+                skills_dir: proj_dir.join(".claude/skills").to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "project_scan".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+        let proj_dep = run_skill_target_deployment(
+            &store,
+            &["clean-skill".to_string()],
+            &[],
+            &[proj_target_id.clone()],
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(proj_dep.ok && proj_dep.changed_count == 1);
+        assert!(proj_dir.join(".claude/skills/clean-skill/SKILL.md").exists());
+        let proj_un = run_skill_target_undeploy(
+            &store,
+            &["clean-skill".to_string()],
+            &[],
+            &[proj_target_id],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(proj_un.ok && proj_un.changed_count == 1);
+
+        // A6. Reject target-only flags when `--target` is omitted.
+        let bad_flag_err = run_skills(
+            SkillsArgs {
+                command: SkillsCommand::Deploy {
+                    references: vec!["clean-skill".to_string()],
+                    agents: vec!["claude_code".to_string()],
+                    targets: vec![],
+                    category: Some("mlops".to_string()),
+                    mode: None,
+                    force_overwrite_diverged: false,
+                    dry_run: true,
+                },
+            },
+            &store,
+            true,
+        )
+        .unwrap_err();
+        assert!(bad_flag_err.to_string().contains("require `--target`"));
+
+        // ── B. targets effective-load (single/all, --project, --no-vendor-tiers, --only-issues, --include-hidden) ──
+
+        // Place a shadowed duplicate of `handoff` inside `~/.gemini/skills/handoff`
+        // (remember `~/.agents/skills/handoff` already exists and outranks `~/.gemini/skills` on `gemini_cli`).
+        let gemini_shadow = fake_home.join(".gemini/skills/handoff");
+        fs::create_dir_all(&gemini_shadow).unwrap();
+        fs::write(
+            gemini_shadow.join("SKILL.md"),
+            "---\nname: handoff\ndescription: shadowed copy\n---\n# shadowed\n",
+        )
+        .unwrap();
+
+        // Single surface + case-insensitive project name + `--only-issues` + `--no-vendor-tiers`.
+        let eff_reports = effective_load_cli::evaluate_effective_load_reports(
+            &effective_load_cli::EffectiveLoadArgs {
+                surface_id: Some("GEMINI_CLI".to_string()),
+                project: Some("demoproject".to_string()),
+                no_vendor_tiers: true,
+                only_issues: true,
+                include_hidden: false,
+            },
+            &store,
+        )
+        .unwrap();
+        assert_eq!(eff_reports.len(), 1);
+        let rep = &eff_reports[0];
+        assert_eq!(rep.surface_id, "gemini_cli");
+        assert_eq!(rep.project_id.as_deref(), Some(proj.id.as_str()));
+        assert!(!rep.include_vendor_tiers);
+        assert_eq!(rep.counts.active_visible, 1);
+        assert_eq!(rep.counts.shadowed, 1);
+        assert_eq!(rep.entries.len(), 1, "--only-issues should keep only issue entries");
+        assert_eq!(
+            rep.entries[0].status,
+            app_lib::core::effective_load::EffectiveEntryStatus::Shadowed
+        );
+        let plain_eff = effective_load_cli::render_effective_load_plain(&eff_reports, true);
+        assert!(plain_eff.contains("Gemini CLI (gemini_cli)"));
+        assert!(plain_eff.contains("+ Project DemoProject"));
+        assert!(plain_eff.contains("SHADOWED"));
+        assert!(plain_eff.contains("Precedence roots:"));
+
+        // Unmatched `--project` fails cleanly with `ErrorKind::NotFound`.
+        let missing_proj = effective_load_cli::resolve_project_ref_for_effective_load(
+            &store,
+            "does-not-exist",
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing_proj.downcast_ref::<AppError>().map(|e| &e.kind),
+            Some(&app_lib::core::error::ErrorKind::NotFound),
+            "missing project must fail with ErrorKind::NotFound"
+        );
+
+        // Hide `antigravity_ide` via override and verify `--include-hidden`.
+        let mut overrides = app_lib::core::agent_surfaces::SurfaceOverridesMap::new();
+        overrides.insert(
+            "antigravity_ide".to_string(),
+            app_lib::core::agent_surfaces::SurfaceOverrideConfig {
+                hidden: Some(true),
+                ceiling_tokens_override: None,
+                extra_read_roots: Vec::new(),
+            },
+        );
+        app_lib::commands::effective_load::save_surface_readset_overrides_internal(
+            &store, &overrides,
+        )
+        .unwrap();
+        let all_visible = effective_load_cli::evaluate_effective_load_reports(
+            &effective_load_cli::EffectiveLoadArgs {
+                surface_id: None,
+                project: None,
+                no_vendor_tiers: false,
+                only_issues: false,
+                include_hidden: false,
+            },
+            &store,
+        )
+        .unwrap();
+        assert!(!all_visible
+            .iter()
+            .any(|r| r.surface_id == "antigravity_ide"));
+        let all_with_hidden = effective_load_cli::evaluate_effective_load_reports(
+            &effective_load_cli::EffectiveLoadArgs {
+                surface_id: None,
+                project: None,
+                no_vendor_tiers: false,
+                only_issues: false,
+                include_hidden: true,
+            },
+            &store,
+        )
+        .unwrap();
+        assert!(all_with_hidden
+            .iter()
+            .any(|r| r.surface_id == "antigravity_ide"));
+
+        // ── C. targets discover (default Hermes-only does NOT touch WSL; `--wsl` dry-run vs live) ──
+
+        let wsl_called = std::sync::atomic::AtomicBool::new(false);
+        let default_discover = execute_targets_discover(&store, false, false, true, |_, _| {
+            wsl_called.store(true, std::sync::atomic::Ordering::SeqCst);
+            unreachable!("default targets discover must NEVER invoke WSL discovery")
+        })
+        .unwrap();
+        assert!(default_discover.checked_hermes);
+        assert!(!default_discover.checked_wsl);
+        assert!(!wsl_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(default_discover.wsl.is_none());
+
+        // Verify injected WSL provider dry-run -> live registration cleanly via `execute_targets_discover`.
+        let wsl_sim = root.join("wsl-cli-sim");
+        fs::create_dir_all(wsl_sim.join("openclaw/home/dev/.codex/skills")).unwrap();
+        let wsl_dry_report = execute_targets_discover(&store, false, true, true, |s, dry| {
+            app_lib::core::wsl_discovery::discover_wsl_targets_with_provider(
+                s,
+                &["openclaw".to_string()],
+                |d| wsl_sim.join(d),
+                app_lib::core::wsl_discovery::WslDiscoveryOptions { dry_run: dry },
+            )
+            .map_err(map_app_err)
+        })
+        .unwrap();
+        assert!(!wsl_dry_report.checked_hermes);
+        assert!(wsl_dry_report.checked_wsl);
+        let wsl_dry = wsl_dry_report.wsl.unwrap();
+        assert_eq!(wsl_dry.discovered.len(), 1);
+        assert_eq!(wsl_dry.discovered[0].status, "would_create");
+        assert!(store
+            .get_deployment_target(&wsl_dry.discovered[0].target.id)
+            .unwrap()
+            .is_none());
+
+        let wsl_live_report = execute_targets_discover(&store, true, true, false, |s, dry| {
+            app_lib::core::wsl_discovery::discover_wsl_targets_with_provider(
+                s,
+                &["openclaw".to_string()],
+                |d| wsl_sim.join(d),
+                app_lib::core::wsl_discovery::WslDiscoveryOptions { dry_run: dry },
+            )
+            .map_err(map_app_err)
+        })
+        .unwrap();
+        assert!(wsl_live_report.checked_hermes && wsl_live_report.checked_wsl);
+        let wsl_live = wsl_live_report.wsl.unwrap();
+        assert_eq!(wsl_live.discovered[0].status, "created");
+        assert!(store
+            .get_deployment_target(&wsl_live.discovered[0].target.id)
+            .unwrap()
+            .is_some());
+
+        // ── D. targets reconcile & targets clean-broken & skills status pointer_issues / identity_warnings ──
+
+        // Create a managed global:claude_code deployment for `orca-cli`, then re-point it to `~/.agents/skills/orca-cli`.
+        seed_skill("sk-orca", "orca-cli", "orca-cli", "orca cli");
+        let orca_agents_dir = fake_home.join(".agents/skills/orca-cli");
+        fs::create_dir_all(&orca_agents_dir).unwrap();
+        fs::write(
+            orca_agents_dir.join("SKILL.md"),
+            "---\nname: orca-cli\ndescription: external orca\n---\n# orca\n",
+        )
+        .unwrap();
+        let claude_skills_dir = fake_home.join(".claude/skills");
+        let claude_orca_link = claude_skills_dir.join("orca-cli");
+        create_test_dir_link(&orca_agents_dir, &claude_orca_link);
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_skills_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-orca-claude".to_string(),
+                skill_id: "sk-orca".to_string(),
+                target_id: "global:claude_code".to_string(),
+                relative_path: "orca-cli".to_string(),
+                target_path: claude_orca_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                source_hash: None,
+                last_error: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // D1. `targets reconcile --dry-run` keeps DB status `ok`; live flips to `foreign_replaced`.
+        let rec_dry = inbox_cmd::reconcile_global_deployment_pointers_internal(
+            &store,
+            Some("global:claude_code"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rec_dry.foreign_replaced_count, 1);
+        assert_eq!(
+            store.get_deployment("dep-orca-claude").unwrap().unwrap().status,
+            "ok"
+        );
+
+        run_targets(
+            TargetsArgs {
+                command: TargetsCommand::Reconcile {
+                    target: Some("global:claude_code".to_string()),
+                    dry_run: false,
+                },
+            },
+            &store,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            store.get_deployment("dep-orca-claude").unwrap().unwrap().status,
+            "foreign_replaced"
+        );
+
+        // D2. `skills status` surfaces `pointer_issues` on `orca-cli`, `identity_warnings` on `handoff-2`, and omits both on `clean-skill`.
+        let orca_status = skill_status(&store, "orca-cli").unwrap();
+        assert_eq!(orca_status.pointer_issues.len(), 1);
+        assert_eq!(
+            orca_status.pointer_issues[0].observed_status,
+            "foreign_replaced"
+        );
+        assert!(orca_status.pointer_issues[0].actual_link_target.is_some());
+
+        let handoff2_status = skill_status(&store, "handoff-2").unwrap();
+        assert!(handoff2_status
+            .identity_warnings
+            .iter()
+            .any(|w| w.kind == "slug_name_mismatch"));
+        assert!(handoff2_status
+            .identity_warnings
+            .iter()
+            .any(|w| w.kind == "duplicate_frontmatter_name"));
+
+        let clean_status_json = serde_json::to_value(skill_status(&store, "clean-skill").unwrap()).unwrap();
+        assert!(clean_status_json.get("identity_warnings").is_none());
+        assert!(clean_status_json.get("pointer_issues").is_none());
+
+        // D3. `skills identity` & `--collisions-only`.
+        let full_id_audit =
+            target_deploy_cmd::audit_library_skill_identity_internal(&store).unwrap();
+        assert_eq!(full_id_audit.duplicate_frontmatter_groups.len(), 1);
+        assert_eq!(full_id_audit.slug_name_mismatches.len(), 1);
+        let plain_id = identity_cli::render_identity_plain(&full_id_audit, false);
+        assert!(plain_id.contains("Duplicate frontmatter names (1 group(s)):"));
+        assert!(plain_id.contains("Slug/frontmatter mismatches (1):"));
+        let plain_coll_only = identity_cli::render_identity_plain(&full_id_audit, true);
+        assert!(plain_coll_only.contains("Duplicate frontmatter names"));
+        assert!(!plain_coll_only.contains("Slug/frontmatter mismatches"));
+        identity_cli::run_skills_identity(
+            identity_cli::IdentityArgs {
+                collisions_only: true,
+            },
+            &store,
+            true,
+        )
+        .unwrap();
+
+        // D4. `targets clean-broken` dry-run -> live on dangling link, and refuses valid link.
+        let dangling_target = root.join("vanished-skill-dir");
+        fs::create_dir_all(&dangling_target).unwrap();
+        let broken_link = claude_skills_dir.join("dangling-skill");
+        create_test_dir_link(&dangling_target, &broken_link);
+        fs::remove_dir_all(&dangling_target).unwrap();
+
+        inbox_cmd::scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+        let broken_entry = store
+            .list_target_entries(Some("global:claude_code"))
+            .unwrap()
+            .into_iter()
+            .find(|e| {
+                e.relative_path == "dangling-skill"
+                    && e.ownership_class == OwnershipClass::BrokenLink
+            })
+            .expect("scan must record dangling link as BrokenLink");
+
+        run_targets(
+            TargetsArgs {
+                command: TargetsCommand::CleanBroken {
+                    entry_id: broken_entry.id.clone(),
+                    dry_run: true,
+                },
+            },
+            &store,
+            true,
+        )
+        .unwrap();
+        assert!(fs::symlink_metadata(&broken_link).is_ok());
+
+        run_targets(
+            TargetsArgs {
+                command: TargetsCommand::CleanBroken {
+                    entry_id: broken_entry.id.clone(),
+                    dry_run: false,
+                },
+            },
+            &store,
+            true,
+        )
+        .unwrap();
+        assert!(fs::symlink_metadata(&broken_link).is_err());
+
+        // Refusing a valid (non-dangling) link even if recorded as BrokenLink.
+        let valid_target = root.join("still-alive-dir");
+        fs::create_dir_all(&valid_target).unwrap();
+        let valid_link = claude_skills_dir.join("valid-link");
+        create_test_dir_link(&valid_target, &valid_link);
+        let stale_broken_entry = app_lib::core::target_registry::TargetEntryRecord {
+            id: "entry-valid-refuse".to_string(),
+            target_id: "global:claude_code".to_string(),
+            relative_path: "valid-link".to_string(),
+            found_path: valid_link.to_string_lossy().to_string(),
+            frontmatter_name: None,
+            fingerprint: None,
+            ownership_class: OwnershipClass::BrokenLink,
+            matched_skill_id: None,
+            user_disposition: UserDisposition::Inbox,
+            owner_hint: Some("broken_link".to_string()),
+            link_target: Some(valid_target.to_string_lossy().to_string()),
+            first_seen_at: 10,
+            last_seen_at: 10,
+        };
+        store.upsert_target_entry(&stale_broken_entry).unwrap();
+        let refuse_valid = run_targets(
+            TargetsArgs {
+                command: TargetsCommand::CleanBroken {
+                    entry_id: stale_broken_entry.id,
+                    dry_run: false,
+                },
+            },
+            &store,
+            true,
+        );
+        assert!(
+            refuse_valid.is_err(),
+            "targets clean-broken must refuse a live non-dangling link"
+        );
+        assert!(fs::symlink_metadata(&valid_link).is_ok());
+
+        // ── E. Zero-footprint proof for `targets effective-load` & `skills identity` on unmigrated v10 DB ──
+
+        drop(store);
+        let v10_skills_root = root.join("v10-external-skills");
+        fs::create_dir_all(&v10_skills_root).unwrap();
+        let v10_canon = dunce::canonicalize(&v10_skills_root).unwrap();
+        let v10_base = central_repo::external_base_dir(&v10_canon);
+        fs::create_dir_all(&v10_base).unwrap();
+        let v10_db_path = v10_base.join("skills.db");
+        {
+            let _init = SkillStore::new(&v10_db_path).unwrap();
+        }
+        // Downgrade DB explicitly to unmigrated v10 (no `owner_hint`/`link_target`, journal_mode=DELETE).
+        {
+            let conn = rusqlite::Connection::open(&v10_db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA journal_mode = DELETE;
+                 ALTER TABLE target_entries DROP COLUMN owner_hint;
+                 ALTER TABLE target_entries DROP COLUMN link_target;
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        }
+        let _ = fs::remove_file(v10_base.join("skills.db-wal"));
+        let _ = fs::remove_file(v10_base.join("skills.db-shm"));
+
+        let v10_bytes_before = fs::read(&v10_db_path).unwrap();
+        let v10_entries_before: Vec<String> = {
+            let mut names: Vec<String> = fs::read_dir(&v10_base)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+
+        for argv in [
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                v10_skills_root.to_str().unwrap(),
+                "targets",
+                "effective-load",
+                "gemini_cli",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                v10_skills_root.to_str().unwrap(),
+                "skills",
+                "identity",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            run(parsed).unwrap();
+        }
+
+        let v10_bytes_after = fs::read(&v10_db_path).unwrap();
+        let v10_entries_after: Vec<String> = {
+            let mut names: Vec<String> = fs::read_dir(&v10_base)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            v10_entries_after, v10_entries_before,
+            "read-only Wave 2 CLI verbs must leave ZERO new sidecars in v10 DB dir"
+        );
+        assert_eq!(
+            v10_bytes_after, v10_bytes_before,
+            "read-only Wave 2 CLI verbs must leave unmigrated v10 DB bytes 100% unchanged"
+        );
+        let check_conn = rusqlite::Connection::open_with_flags(
+            &v10_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let version: i64 = check_conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 10, "unmigrated v10 DB must remain at user_version 10");
     }
 }

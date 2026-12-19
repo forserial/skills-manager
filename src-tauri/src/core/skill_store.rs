@@ -2797,6 +2797,7 @@ mod active_scenario_tests {
 
     #[test]
     fn open_read_only_migrates_disposable_v10_snapshot_without_touching_live_db() {
+        let _scratch = crate::core::central_repo::Scratch::new();
         let tmp = tempdir().unwrap();
         let live_dir = tmp.path().join("v10-live");
         std::fs::create_dir_all(&live_dir).unwrap();
@@ -2956,6 +2957,7 @@ mod active_scenario_tests {
             }
         }
 
+        let _scratch = crate::core::central_repo::Scratch::new();
         let tmp = tempdir().unwrap();
         let live_dir = tmp.path().join("v10-ro-live");
         std::fs::create_dir_all(&live_dir).unwrap();
