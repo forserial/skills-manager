@@ -1778,6 +1778,7 @@
       "thirdParty": "第三方",
       "vendorBundled": "原版内置"
     },
+    "classificationIncompleteWarning": "无法检查 {{count}} 个目标的已跟踪副本，列表可能不完整。",
     "customSlugLabel": "中央库目录名",
     "diff": {
       "binaryNotice": "中央库与目标侧的二进制文件内容不同。",

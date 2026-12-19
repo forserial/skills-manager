@@ -2732,12 +2732,27 @@ pub fn remove_redundant_project_skill_internal(
         RepoLock::acquire_foreground("remove redundant project skill").map_err(AppError::io)?;
 
     let record = get_project_record(store, project_id)?;
+    // Non-waking lexical WSL guard BEFORE any filesystem access (`M4`).
+    target_registry::hermes_profiles::ensure_wsl_path_running(&record.path)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    if let Some(disabled_path) = record.disabled_path.as_deref() {
+        target_registry::hermes_profiles::ensure_wsl_path_running(disabled_path)
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+    }
     ensure_workspace_path_exists(&record)?;
 
     let group = project_agent_group(store, &record, agent)
         .ok_or_else(|| AppError::not_found(format!("Unknown agent: {agent}")))?;
+    target_registry::hermes_profiles::ensure_wsl_path_running(&group.skills_root)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    if let Some(disabled_root) = group.disabled_root.as_deref() {
+        target_registry::hermes_profiles::ensure_wsl_path_running(&disabled_root.to_string_lossy())
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+    }
     let skills_root = PathBuf::from(&group.skills_root);
     let target_path = skills_root.join(skill_relative_path);
+    target_registry::hermes_profiles::ensure_wsl_path_running(&target_path.to_string_lossy())
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
     ensure_dir_within_root(&target_path, &skills_root)?;
     target_sync::ensure_no_symlink_ancestors(&skills_root, skill_relative_path)
         .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
@@ -2745,6 +2760,11 @@ pub fn remove_redundant_project_skill_internal(
     if std::fs::symlink_metadata(&target_path).is_err() {
         return Err(AppError::not_found("Skill directory not found"));
     }
+
+    // Refuse unconditionally before scanning or deleting if destination coincides
+    // with, resides inside, or encompasses central library storage (`B1`).
+    deployment_diagnostics::ensure_removal_preserves_central_library(&target_path, None)
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
 
     let configs = agent_skill_configs(store);
     let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
@@ -2836,6 +2856,18 @@ pub fn remove_redundant_project_skill_internal(
         .iter()
         .find(|s| s.id == overlap_skill_id)
         .ok_or_else(|| AppError::not_found("Overlapping central skill not found"))?;
+
+    // Re-verify against the resolved central library skill directory itself (`B1`)
+    // and ensure the matched deployment/target paths are not on a stopped WSL distro (`M4`).
+    target_registry::hermes_profiles::ensure_wsl_path_running(&target_rec.skills_dir)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    target_registry::hermes_profiles::ensure_wsl_path_running(&dep_rec.target_path)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    deployment_diagnostics::ensure_removal_preserves_central_library(
+        &target_path,
+        Some(Path::new(&skill_rec.central_path)),
+    )
+    .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
 
     let observed = target_sync::observe_deployment_for_redundancy(&dep_rec, &target_rec, skill_rec)
         .map_err(|err| AppError::io(format!("{err:#}")))?;
@@ -6398,5 +6430,173 @@ mod project_plan_tests {
         assert_eq!(linked_committed.len(), 1);
         assert_eq!(linked_committed[0].agent_key, "my-custom-agent");
         assert_eq!(linked_committed[0].relative_path, "demo");
+    }
+
+    #[test]
+    fn remove_redundant_project_skill_refuses_coincident_central_library_source_b1() {
+        let fx = fixture(&["claude_code"]);
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let shared = library_skill(&fx, "s-b1-shared", "shared-skill", "# Library Source\n");
+        let lib_skill_dir = PathBuf::from(&shared.central_path);
+        let extra_file = lib_skill_dir.join("notes.txt");
+        fs::write(&extra_file, "precious library source data\n").unwrap();
+
+        // Deploy a separate ordinary copy into the global `claude_code` target.
+        let claude_global_dir = fx._tmp.path().join("home/.claude/skills");
+        let global_shared_path = claude_global_dir.join("shared-skill");
+        fs::create_dir_all(&global_shared_path).unwrap();
+        fs::copy(lib_skill_dir.join("SKILL.md"), global_shared_path.join("SKILL.md")).unwrap();
+        fs::copy(&extra_file, global_shared_path.join("notes.txt")).unwrap();
+
+        let global_target = DeploymentTargetRecord {
+            id: target_registry::global_target_id("claude_code"),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "claude_code".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Claude Code".to_string(),
+            skills_dir: claude_global_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "adapter".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&global_target).unwrap();
+        fx.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-global-b1".to_string(),
+                skill_id: shared.id.clone(),
+                target_id: global_target.id.clone(),
+                relative_path: "shared-skill".to_string(),
+                target_path: global_shared_path.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Register a linked workspace pointing directly at `central_repo::skills_dir()`
+        // with linked_agent_key = "claude_code" so it shares global readers.
+        let linked_rec = ProjectRecord {
+            id: "p-linked-central".to_string(),
+            name: "Central Skills Dir".to_string(),
+            path: central_repo::skills_dir().to_string_lossy().to_string(),
+            workspace_type: "linked".to_string(),
+            linked_agent_key: Some("claude_code".to_string()),
+            linked_agent_name: Some("Claude Code".to_string()),
+            disabled_path: None,
+            sort_order: 2,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.insert_project(&linked_rec).unwrap();
+
+        // Diagnostics must NOT emit a removable `same_skill` overlap for central library storage.
+        let detail = get_project_detail_internal(&fx.store, &linked_rec.id).unwrap();
+        assert!(
+            !detail
+                .overlaps
+                .iter()
+                .any(|ov| ov.match_reason == "same_skill" && ov.project_relative_path == "shared-skill"),
+            "coincident central library directory must not produce a removable same_skill overlap: {:?}",
+            detail.overlaps
+        );
+
+        // Both allow_discard_edits = false and true MUST refuse and keep central files intact.
+        for allow_discard in [false, true] {
+            let err = remove_redundant_project_skill_internal(
+                &fx.store,
+                &linked_rec.id,
+                "shared-skill",
+                "claude_code",
+                allow_discard,
+            )
+            .expect_err("must refuse removing central library source directory");
+            assert!(
+                err.message.to_lowercase().contains("central library"),
+                "expected central library refusal for allow_discard={allow_discard}, got: {}",
+                err.message
+            );
+            assert!(lib_skill_dir.is_dir(), "central skill directory must remain intact");
+            assert_eq!(
+                fs::read_to_string(&extra_file).unwrap(),
+                "precious library source data\n",
+                "central skill files must remain untouched"
+            );
+        }
+
+        // Ordinary external project symlink/copy overlapping the global deployment still removes cleanly.
+        fx.store.set_setting("sync_mode", "symlink").unwrap();
+        export_skill_to_project_internal(
+            &fx.store,
+            shared.id.clone(),
+            fx.project_id.clone(),
+            Some(vec!["claude_code".into()]),
+        )
+        .unwrap();
+        let external_link = fx.repo.join(".claude/skills/shared-skill");
+        assert!(fs::symlink_metadata(&external_link).is_ok());
+        remove_redundant_project_skill_internal(
+            &fx.store,
+            &fx.project_id,
+            "shared-skill",
+            "claude_code",
+            false,
+        )
+        .unwrap();
+        assert!(fs::symlink_metadata(&external_link).is_err());
+        assert!(lib_skill_dir.is_dir(), "central library must survive external symlink removal");
+        assert!(extra_file.is_file());
+    }
+
+    #[test]
+    fn remove_redundant_project_skill_blocks_stopped_wsl_before_fs_access_m4() {
+        let fx = fixture(&["claude_code"]);
+        struct ResetWsl;
+        impl Drop for ResetWsl {
+            fn drop(&mut self) {
+                target_registry::hermes_profiles::set_test_running_wsl_distros(None);
+            }
+        }
+        target_registry::hermes_profiles::set_test_running_wsl_distros(Some(vec![]));
+        let _wsl_guard = ResetWsl;
+
+        let wsl_project = ProjectRecord {
+            id: "p-wsl-stopped".to_string(),
+            name: "Stopped WSL Workspace".to_string(),
+            path: r"\\wsl.localhost\dormant-distro\home\dev\repo".to_string(),
+            workspace_type: "linked".to_string(),
+            linked_agent_key: Some("claude_code".to_string()),
+            linked_agent_name: Some("Claude Code".to_string()),
+            disabled_path: None,
+            sort_order: 3,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.insert_project(&wsl_project).unwrap();
+
+        let err = remove_redundant_project_skill_internal(
+            &fx.store,
+            &wsl_project.id,
+            "demo-skill",
+            "claude_code",
+            false,
+        )
+        .expect_err("stopped WSL workspace must fail lexically before any FS probe");
+        assert!(
+            err.message.contains("dormant-distro") && err.message.to_lowercase().contains("stopped"),
+            "expected non-waking stopped-WSL error (not path-does-not-exist), got: {}",
+            err.message
+        );
     }
 }

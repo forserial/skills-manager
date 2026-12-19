@@ -921,4 +921,170 @@ describe("ProjectDetail overlaps, collisions, and exact two-way sync / 3-way mer
 
     unsub();
   });
+
+  it("never falls back to legacy writers for tracked deployments with null exact_sync_state in either batch direction (M1)", async () => {
+    const m1Fixture: ProjectDetailDto = {
+      ...DETAIL_FIXTURE,
+      skills: [
+        // (a1) Tracked deployment with null exact_sync_state + legacy center_newer (must NEVER hit legacy writer!)
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "null-state-center-newer",
+          dir_name: "null-state-center-newer",
+          relative_path: "null-state-center-newer",
+          path: "C:\\Users\\me\\repo\\.claude\\skills\\null-state-center-newer",
+          enabled: true,
+          sync_status: "center_newer",
+          deployment_id: "dep-null-state",
+          exact_sync_state: null,
+        },
+        // (a2) Tracked deployment with null exact_sync_state + legacy project_newer (must NEVER hit legacy writer!)
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "null-state-proj-newer",
+          dir_name: "null-state-proj-newer",
+          relative_path: "null-state-proj-newer",
+          path: "C:\\Users\\me\\repo\\.claude\\skills\\null-state-proj-newer",
+          enabled: true,
+          sync_status: "project_newer",
+          deployment_id: "dep-null-proj-newer",
+          exact_sync_state: null,
+        },
+        // (b1) Eligible tracked library_ahead deployment
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "tracked-ahead",
+          dir_name: "tracked-ahead",
+          relative_path: "tracked-ahead",
+          path: "C:\\Users\\me\\repo\\.claude\\skills\\tracked-ahead",
+          enabled: true,
+          sync_status: "center_newer",
+          deployment_id: "dep-lib-ahead",
+          exact_sync_state: "library_ahead",
+        },
+        // (b2) Eligible tracked target_edited deployment
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "tracked-edited",
+          dir_name: "tracked-edited",
+          relative_path: "tracked-edited",
+          path: "C:\\Users\\me\\repo\\.claude\\skills\\tracked-edited",
+          enabled: true,
+          sync_status: "project_newer",
+          deployment_id: "dep-target-edited",
+          exact_sync_state: "target_edited",
+        },
+        // (c1) Genuinely untracked center_newer variant (deployment_id: null)
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "untracked-center-newer",
+          dir_name: "untracked-center-newer",
+          relative_path: "untracked-center-newer",
+          path: "C:\\Users\\me\\repo\\.claude\\skills\\untracked-center-newer",
+          enabled: true,
+          in_center: true,
+          center_skill_id: "skill-untracked-1",
+          sync_status: "center_newer",
+          deployment_id: null,
+          exact_sync_state: null,
+        },
+        // (c2) Genuinely untracked project_newer variant (deployment_id: null)
+        {
+          ...DETAIL_FIXTURE.skills[0],
+          name: "untracked-proj-newer",
+          dir_name: "untracked-proj-newer",
+          relative_path: "untracked-proj-newer",
+          path: "C:\\Users\\me\\repo\\.claude\\skills\\untracked-proj-newer",
+          enabled: true,
+          in_center: true,
+          center_skill_id: "skill-untracked-2",
+          sync_status: "project_newer",
+          deployment_id: null,
+          exact_sync_state: null,
+        },
+      ],
+      overlaps: [],
+      name_collisions: [],
+    };
+
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_project_detail") return m1Fixture;
+      if (cmd === "get_settings") return null;
+      if (cmd === "push_to_target" || cmd === "pull_from_target") return { ok: true, changed: true };
+      return {};
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/project/proj-1"]}>
+        <Routes>
+          <Route path="/project/:id" element={<ProjectDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // Enter multi-select and select all skills.
+    invoke.mockClear();
+    await act(async () => {
+      findButton(node, "project.selectMode").click();
+    });
+    await act(async () => {
+      findButton(node, "project.selectAll").click();
+    });
+
+    // 1. Batch Update Project (Library -> Project)
+    await act(async () => {
+      findButton(node, "project.batchUpdateProject").click();
+    });
+    expect(invoke).toHaveBeenCalledWith("push_to_target", {
+      deploymentId: "dep-lib-ahead",
+      force: false,
+      dryRun: false,
+    });
+    expect(invoke).toHaveBeenCalledWith("update_project_skill_from_center", {
+      projectId: "proj-1",
+      skillRelativePath: "untracked-center-newer",
+      agent: "freehand",
+    });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "update_project_skill_from_center",
+      expect.objectContaining({ skillRelativePath: "null-state-center-newer" })
+    );
+    expect(invoke).not.toHaveBeenCalledWith(
+      "update_project_skill_from_center",
+      expect.objectContaining({ skillRelativePath: "null-state-proj-newer" })
+    );
+    expect(invoke).not.toHaveBeenCalledWith(
+      "push_to_target",
+      expect.objectContaining({ deploymentId: "dep-null-state" })
+    );
+
+    // 2. Batch Update Center (Project -> Library)
+    invoke.mockClear();
+    await act(async () => {
+      findButton(node, "project.batchUpdateCenter").click();
+    });
+    expect(invoke).toHaveBeenCalledWith("pull_from_target", {
+      deploymentId: "dep-target-edited",
+      force: false,
+      dryRun: false,
+    });
+    expect(invoke).toHaveBeenCalledWith("update_project_skill_to_center", {
+      projectId: "proj-1",
+      skillRelativePath: "untracked-proj-newer",
+      agent: "freehand",
+    });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "update_project_skill_to_center",
+      expect.objectContaining({ skillRelativePath: "null-state-proj-newer" })
+    );
+    expect(invoke).not.toHaveBeenCalledWith(
+      "update_project_skill_to_center",
+      expect.objectContaining({ skillRelativePath: "null-state-center-newer" })
+    );
+    expect(invoke).not.toHaveBeenCalledWith(
+      "pull_from_target",
+      expect.objectContaining({ deploymentId: "dep-null-proj-newer" })
+    );
+  });
 });

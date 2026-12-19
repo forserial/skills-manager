@@ -73,6 +73,7 @@ import {
   formatVariantTargetLabel,
   getExactSyncBadgeMeta,
   getSkillDiagnosticsFlags,
+  isTrackedDeploymentVariant,
   pickPrimarySyncVariant,
   resolveGroupExactSyncState,
 } from "./project-detail/projectSyncHelpers";
@@ -565,18 +566,17 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
       .map((centerId) => byId.get(centerId))
       .filter((skill): skill is ManagedSkill => !!skill);
   }, [managedSkills, selectedSkills]);
-  // Counts, not booleans: for tracked deployments, only safe fast-forward
-  // exact states qualify for batch operations (never silently overwrite diverged
-  // or target_edited copies). Legacy untracked rows retain legacy eligibility.
-  const isVariantTracked = (variant: ProjectSkillWithSync) =>
-    Boolean(variant.deployment_id && variant.exact_sync_state);
-
+  // Counts, not booleans: tracking is determined strictly by `deployment_id` (`M1`).
+  // Tracked deployments require both enablement and an eligible exact sync state
+  // and must never fall back to legacy mtime writers when `exact_sync_state` is null.
   const updatableCenterCount = useMemo(
     () =>
       selectedSkills.filter((skill) => {
-        const tracked = skill.variants.filter(isVariantTracked);
+        const tracked = skill.variants.filter(isTrackedDeploymentVariant);
         if (tracked.length > 0) {
-          return tracked.some((v) => v.exact_sync_state === "target_edited");
+          return tracked.some(
+            (v) => v.enabled && v.exact_sync_state === "target_edited"
+          );
         }
         return (
           skill.status === "project_only" ||
@@ -589,10 +589,10 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
   const updatableProjectCount = useMemo(
     () =>
       selectedSkills.filter((skill) => {
-        const tracked = skill.variants.filter(isVariantTracked);
-        const untracked = skill.variants.filter((v) => !isVariantTracked(v));
+        const tracked = skill.variants.filter(isTrackedDeploymentVariant);
+        const untracked = skill.variants.filter((v) => !isTrackedDeploymentVariant(v));
         const hasEligibleTracked = tracked.some(
-          (v) => v.exact_sync_state === "library_ahead"
+          (v) => v.enabled && v.exact_sync_state === "library_ahead"
         );
         const hasEligibleUntracked = untracked.some(
           (v) =>
@@ -665,12 +665,19 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
   ): Promise<{ alignFailed: number; conflicting: number }> => {
     if (!id) return { alignFailed: 0, conflicting: 0 };
 
-    const unproven = skill.variants.filter((v) => v.sync_status !== "in_sync");
+    const untrackedVariants = skill.variants.filter(
+      (v) => !isTrackedDeploymentVariant(v)
+    );
+    if (untrackedVariants.length === 0) {
+      return { alignFailed: 0, conflicting: 0 };
+    }
+
+    const unproven = untrackedVariants.filter((v) => v.sync_status !== "in_sync");
     if (unproven.length > 1) {
       return { alignFailed: 0, conflicting: unproven.length };
     }
 
-    const winner = unproven[0] ?? skill.primaryVariant;
+    const winner = unproven[0] ?? untrackedVariants[0];
     await api.updateProjectSkillToCenter(id, winner.relative_path, winner.agent);
 
     // Every remaining variant is in_sync, so pulling the freshly written center
@@ -680,7 +687,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
     // onto one real directory, and each realign removes and rebuilds its
     // target, so concurrent calls on one path make a call fail for no reason.
     let alignFailed = 0;
-    for (const variant of skill.variants.filter((v) => v !== winner)) {
+    for (const variant of untrackedVariants.filter((v) => v !== winner)) {
       try {
         await api.updateProjectSkillFromCenter(id, variant.relative_path, variant.agent);
       } catch {
@@ -716,10 +723,14 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
 
   const handleUpdateProject = async (skill: ProjectSkillGroup) => {
     if (!id) return;
+    const untrackedVariants = skill.variants.filter(
+      (v) => !isTrackedDeploymentVariant(v)
+    );
+    if (untrackedVariants.length === 0) return;
     setUpdatingProjectSkill(getSkillKey(skill));
     try {
       await Promise.all(
-        skill.variants.map((variant) =>
+        untrackedVariants.map((variant) =>
           api.updateProjectSkillFromCenter(id, variant.relative_path, variant.agent)
         )
       );
@@ -931,10 +942,10 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
       let skippedUnsafe = 0;
 
       for (const skill of selectedSkills) {
-        const tracked = skill.variants.filter(isVariantTracked);
+        const tracked = skill.variants.filter(isTrackedDeploymentVariant);
         if (tracked.length > 0) {
           const targetEdited = tracked.filter(
-            (v) => v.exact_sync_state === "target_edited" && v.deployment_id
+            (v) => v.enabled && v.exact_sync_state === "target_edited"
           );
           const divergedTracked = tracked.filter(
             (v) =>
@@ -950,7 +961,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
           }
           if (targetEdited.length === 1) {
             try {
-              await pullFromTarget(targetEdited[0].deployment_id!, { force: false });
+              await pullFromTarget(targetEdited[0].deployment_id, { force: false });
               updated += 1;
             } catch {
               failed += 1;
@@ -1014,11 +1025,11 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
       let skippedUnsafe = 0;
 
       for (const skill of selectedSkills) {
-        const tracked = skill.variants.filter(isVariantTracked);
-        const untracked = skill.variants.filter((v) => !isVariantTracked(v));
+        const tracked = skill.variants.filter(isTrackedDeploymentVariant);
+        const untracked = skill.variants.filter((v) => !isTrackedDeploymentVariant(v));
 
         const eligibleTracked = tracked.filter(
-          (v) => v.exact_sync_state === "library_ahead" && v.deployment_id
+          (v) => v.enabled && v.exact_sync_state === "library_ahead"
         );
         const unsafeTracked = tracked.filter(
           (v) =>
@@ -1044,7 +1055,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         let skillFailed = false;
         for (const variant of eligibleTracked) {
           try {
-            await pushToTarget(variant.deployment_id!, { force: false });
+            await pushToTarget(variant.deployment_id, { force: false });
             skillUpdated = true;
           } catch {
             skillFailed = true;
@@ -1656,7 +1667,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
       );
     }
 
-    if (skill.primarySyncVariant?.deployment_id && skill.exactSyncState) {
+    if (skill.variants.some(isTrackedDeploymentVariant)) {
       return null;
     }
 

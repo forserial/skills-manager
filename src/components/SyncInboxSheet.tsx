@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import {
+  AlertTriangle,
   CheckCircle2,
   Inbox,
   Loader2,
@@ -70,6 +71,23 @@ type ReconcileConfirmState =
       direction: "pull" | "push";
       item: InboxItemDto;
     };
+
+interface LoadedInboxPayload {
+  filterKey: string;
+  inbox: InboxListDto;
+  trackedDeployments: DeploymentSyncStatus[];
+  classificationFailures: number;
+}
+
+interface FilterLoadError {
+  filterKey: string;
+  message: string;
+}
+
+interface FilterOrigin {
+  filterKey: string;
+  epoch: number;
+}
 
 export interface SyncInboxSheetProps {
   open: boolean;
@@ -141,6 +159,12 @@ function SyncInboxSheetBody({
     includeBundled,
     includeIgnored,
   });
+  const filterEpochRef = useRef(0);
+  const prevFilterKeyRef = useRef(filterKey);
+  if (prevFilterKeyRef.current !== filterKey) {
+    prevFilterKeyRef.current = filterKey;
+    filterEpochRef.current += 1;
+  }
   const activeFilterRef = useRef({
     targetId: selectedTargetId,
     includeBundled,
@@ -154,15 +178,15 @@ function SyncInboxSheetBody({
     key: filterKey,
   };
 
-  const [inbox, setInbox] = useState<InboxListDto | null>(null);
-  const [trackedDeployments, setTrackedDeployments] = useState<DeploymentSyncStatus[]>([]);
-  const [loadedFilterKey, setLoadedFilterKey] = useState<string | null>(null);
+  // Bind the last successful payload strictly to its own `filterKey` so a failed
+  // reload on Target B can never render or expose actionable controls from Target A (`M2`).
+  const [payload, setPayload] = useState<LoadedInboxPayload | null>(null);
+  const [loadError, setLoadError] = useState<FilterLoadError | null>(null);
   const [targets, setTargets] = useState<DeploymentTargetRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
   const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
   const [busyDeploymentId, setBusyDeploymentId] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [diffModalState, setDiffModalState] = useState<TargetDiffModalState | null>(null);
   const [mergeConflictState, setMergeConflictState] = useState<MergeConflictState | null>(null);
@@ -172,6 +196,7 @@ function SyncInboxSheetBody({
   const loadReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
   const mergeRevisionRef = useRef(0);
+  const mergeConflictOriginRef = useRef<FilterOrigin | null>(null);
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -180,36 +205,52 @@ function SyncInboxSheetBody({
     const seq = ++loadReqSeqRef.current;
     setLoading(true);
     try {
+      let targetsLoadFailed = false;
       const [nextInbox, nextTargets] = await Promise.all([
         listInboxItems({
           targetId: filter.targetId || null,
           includeBundled: filter.includeBundled,
           includeIgnored: filter.includeIgnored,
         }),
-        listDeploymentTargets({ includeHidden: true }).catch(
-          () => [] as DeploymentTargetRecord[]
-        ),
+        listDeploymentTargets({ includeHidden: true }).catch(() => {
+          targetsLoadFailed = true;
+          return [] as DeploymentTargetRecord[];
+        }),
       ]);
 
+      // In All Targets view, classify all enabled non-offline targets across every
+      // target kind (including ordinary projects & linked workspaces with null
+      // sync_mode_override that still carry copy deployments, `M3`).
       const targetsToClassify = filter.targetId
         ? [filter.targetId]
         : nextTargets
             .filter(
               (target) =>
                 target.enabled &&
-                (target.kind === "agent_instance" || target.sync_mode_override === "copy")
+                (target as DeploymentTargetRecord & { last_scan_status?: string })
+                  .last_scan_status !== "offline"
             )
             .map((target) => target.id);
 
-      const classifiedGroups = await Promise.all(
-        targetsToClassify.map((targetId) =>
-          classifyTargetDeployments(targetId).catch(() => [] as DeploymentSyncStatus[])
-        )
+      const settled = await Promise.allSettled(
+        targetsToClassify.map((targetId) => classifyTargetDeployments(targetId))
       );
-      const nextTracked = classifiedGroups
-        .flat()
-        .filter((dep) => ACTIONABLE_TRACKED_STATES.has(dep.state))
-        .sort((a, b) => a.skill_name.localeCompare(b.skill_name));
+      const nextTracked: DeploymentSyncStatus[] = [];
+      let classificationFailures = targetsLoadFailed && !filter.targetId ? 1 : 0;
+      for (const result of settled) {
+        if (result.status === "fulfilled") {
+          if (Array.isArray(result.value)) {
+            for (const dep of result.value) {
+              if (ACTIONABLE_TRACKED_STATES.has(dep.state)) {
+                nextTracked.push(dep);
+              }
+            }
+          }
+        } else {
+          classificationFailures += 1;
+        }
+      }
+      nextTracked.sort((a, b) => a.skill_name.localeCompare(b.skill_name));
 
       if (
         !aliveRef.current ||
@@ -219,10 +260,13 @@ function SyncInboxSheetBody({
         return;
       }
 
-      setInbox(nextInbox);
+      setPayload({
+        filterKey: filter.key,
+        inbox: nextInbox,
+        trackedDeployments: nextTracked,
+        classificationFailures,
+      });
       setTargets(nextTargets);
-      setTrackedDeployments(nextTracked);
-      setLoadedFilterKey(filter.key);
       setLoadError(null);
     } catch (error) {
       if (
@@ -232,8 +276,10 @@ function SyncInboxSheetBody({
       ) {
         return;
       }
-      setLoadError(getErrorMessage(error, tRef.current("common.error")));
-      setLoadedFilterKey(filter.key);
+      setLoadError({
+        filterKey: filter.key,
+        message: getErrorMessage(error, tRef.current("common.error")),
+      });
     } finally {
       if (
         aliveRef.current &&
@@ -246,6 +292,12 @@ function SyncInboxSheetBody({
   }, []);
 
   useEffect(() => {
+    // Switching filters invalidates any open filter-scoped modal/dialog (`M2`).
+    diffReqSeqRef.current += 1;
+    setDiffModalState(null);
+    setMergeConflictState(null);
+    mergeConflictOriginRef.current = null;
+    setReconcileConfirm(null);
     void reloadActiveFilter();
   }, [filterKey, reloadActiveFilter]);
 
@@ -271,12 +323,17 @@ function SyncInboxSheetBody({
     return map;
   }, [targets]);
 
+  const activePayload = payload && payload.filterKey === filterKey ? payload : null;
+  const activeLoadError =
+    loadError && loadError.filterKey === filterKey ? loadError.message : null;
+  const isFilterReady = activePayload !== null;
+
   const targetFilterOptions = useMemo(() => {
     const map = new Map<string, { id: string; label: string }>();
     for (const target of targets) {
       map.set(target.id, { id: target.id, label: target.display_name });
     }
-    for (const summary of inbox?.targets ?? []) {
+    for (const summary of payload?.inbox.targets ?? []) {
       if (!map.has(summary.target_id)) {
         map.set(summary.target_id, {
           id: summary.target_id,
@@ -285,12 +342,10 @@ function SyncInboxSheetBody({
       }
     }
     return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
-  }, [targets, inbox]);
-
-  const isFilterReady = loadedFilterKey === filterKey;
+  }, [targets, payload]);
 
   const tabCounts = useMemo(() => {
-    if (!isFilterReady) {
+    if (!activePayload) {
       return {
         all: 0,
         agent_authored: 0,
@@ -298,7 +353,7 @@ function SyncInboxSheetBody({
         library_diverged: 0,
       };
     }
-    const items = inbox?.items ?? [];
+    const items = activePayload.inbox.items;
     const actionable = items.filter((item) => item.user_disposition === "inbox");
     const agentAuthored = actionable.filter(
       (item) => item.ownership_class === "agent_authored"
@@ -309,7 +364,7 @@ function SyncInboxSheetBody({
     const divergedInbox = actionable.filter(
       (item) => item.ownership_class === "library_diverged"
     ).length;
-    const trackedCount = trackedDeployments.length;
+    const trackedCount = activePayload.trackedDeployments.length;
 
     return {
       all: agentAuthored + editedBundled + divergedInbox + trackedCount,
@@ -317,22 +372,22 @@ function SyncInboxSheetBody({
       vendor_bundled_edited: editedBundled,
       library_diverged: divergedInbox + trackedCount,
     };
-  }, [inbox, trackedDeployments, isFilterReady]);
+  }, [activePayload]);
 
   const filteredItems = useMemo(() => {
-    if (!isFilterReady) return [];
-    const items = inbox?.items ?? [];
+    if (!activePayload) return [];
+    const items = activePayload.inbox.items;
     if (activeTab === "all") return items;
     return items.filter((item) => item.ownership_class === activeTab);
-  }, [inbox, activeTab, isFilterReady]);
+  }, [activePayload, activeTab]);
 
   const visibleTrackedDeployments = useMemo(() => {
-    if (!isFilterReady) return [];
+    if (!activePayload) return [];
     if (activeTab === "all" || activeTab === "library_diverged") {
-      return trackedDeployments;
+      return activePayload.trackedDeployments;
     }
     return [];
-  }, [trackedDeployments, activeTab, isFilterReady]);
+  }, [activePayload, activeTab]);
 
   const handleScan = async () => {
     const targetIdAtClick = activeFilterRef.current.targetId;
@@ -492,6 +547,8 @@ function SyncInboxSheetBody({
     params: { deploymentId?: string; inboxEntryId?: string }
   ) => {
     const seq = ++diffReqSeqRef.current;
+    const originFilterKey = activeFilterRef.current.key;
+    const originEpoch = filterEpochRef.current;
     setDiffModalState({
       title,
       loading: true,
@@ -500,7 +557,14 @@ function SyncInboxSheetBody({
     });
     try {
       const diff = await getTargetEntryOrDeploymentDiff(params);
-      if (!aliveRef.current || diffReqSeqRef.current !== seq) return;
+      if (
+        !aliveRef.current ||
+        diffReqSeqRef.current !== seq ||
+        activeFilterRef.current.key !== originFilterKey ||
+        filterEpochRef.current !== originEpoch
+      ) {
+        return;
+      }
       setDiffModalState({
         title: diff.skill_name || title,
         loading: false,
@@ -508,7 +572,14 @@ function SyncInboxSheetBody({
         diff,
       });
     } catch (error) {
-      if (!aliveRef.current || diffReqSeqRef.current !== seq) return;
+      if (
+        !aliveRef.current ||
+        diffReqSeqRef.current !== seq ||
+        activeFilterRef.current.key !== originFilterKey ||
+        filterEpochRef.current !== originEpoch
+      ) {
+        return;
+      }
       setDiffModalState({
         title,
         loading: false,
@@ -572,11 +643,22 @@ function SyncInboxSheetBody({
   };
 
   const handleMergeTracked = async (deployment: DeploymentSyncStatus) => {
+    const originFilterKey = activeFilterRef.current.key;
+    const originEpoch = filterEpochRef.current;
     setBusyDeploymentId(deployment.deployment_id);
     try {
       const outcome = await mergeWithTarget(deployment.deployment_id);
       if (!aliveRef.current) return;
+      const filterChanged =
+        activeFilterRef.current.key !== originFilterKey ||
+        filterEpochRef.current !== originEpoch;
       if (outcome.status === "conflicts") {
+        // Fence late merge conflict dialogs by the filter generation that opened them (`M2`).
+        if (filterChanged) return;
+        mergeConflictOriginRef.current = {
+          filterKey: originFilterKey,
+          epoch: originEpoch,
+        };
         setMergeConflictState({
           deploymentId: outcome.deployment_id,
           skillName: outcome.skill_name || deployment.skill_name,
@@ -616,6 +698,16 @@ function SyncInboxSheetBody({
     expectedWitness: string | null
   ) => {
     if (!mergeConflictState || !aliveRef.current) return;
+    const origin = mergeConflictOriginRef.current;
+    if (
+      !origin ||
+      origin.filterKey !== activeFilterRef.current.key ||
+      origin.epoch !== filterEpochRef.current
+    ) {
+      setMergeConflictState(null);
+      mergeConflictOriginRef.current = null;
+      return;
+    }
     const currentState = mergeConflictState;
     setSubmittingMerge(true);
     try {
@@ -624,7 +716,15 @@ function SyncInboxSheetBody({
         expectedWitness,
       });
       if (!aliveRef.current) return;
+      const filterChanged =
+        activeFilterRef.current.key !== origin.filterKey ||
+        filterEpochRef.current !== origin.epoch;
       if (outcome.status === "conflicts") {
+        if (filterChanged) {
+          setMergeConflictState(null);
+          mergeConflictOriginRef.current = null;
+          return;
+        }
         setMergeConflictState({
           deploymentId: outcome.deployment_id,
           skillName: outcome.skill_name || currentState.skillName,
@@ -650,6 +750,7 @@ function SyncInboxSheetBody({
       }
       const mergedName = outcome.skill_name || currentState.skillName;
       setMergeConflictState(null);
+      mergeConflictOriginRef.current = null;
       toast.success(
         t("syncInbox.mergedToast", {
           defaultValue: "Merged {{name}} cleanly between library and {{target}}",
@@ -785,8 +886,13 @@ function SyncInboxSheetBody({
           target: reconcileDialogTarget,
         });
 
+  const classificationFailures = activePayload?.classificationFailures ?? 0;
   const isEmptyView =
-    isFilterReady && filteredItems.length === 0 && visibleTrackedDeployments.length === 0;
+    isFilterReady &&
+    !activeLoadError &&
+    classificationFailures === 0 &&
+    filteredItems.length === 0 &&
+    visibleTrackedDeployments.length === 0;
 
   return createPortal(
     <div
@@ -894,8 +1000,9 @@ function SyncInboxSheetBody({
               <select
                 id="sync-inbox-target-filter"
                 value={selectedTargetId}
+                disabled={Boolean(mergeConflictState)}
                 onChange={(e) => setSelectedTargetId(e.target.value)}
-                className="app-input h-8 min-w-[180px] py-0 text-[12px]"
+                className="app-input h-8 min-w-[180px] py-0 text-[12px] disabled:opacity-50"
               >
                 <option value="">
                   {t("syncInbox.allTargets", { defaultValue: "All targets" })}
@@ -920,7 +1027,7 @@ function SyncInboxSheetBody({
               <span>
                 {t("syncInbox.toggles.includeBundled", {
                   defaultValue: "Show untouched stock bundled ({{count}})",
-                  count: isFilterReady ? (inbox?.vendor_bundled_count ?? 0) : 0,
+                  count: activePayload?.inbox.vendor_bundled_count ?? 0,
                 })}
               </span>
             </label>
@@ -935,8 +1042,8 @@ function SyncInboxSheetBody({
               <span>
                 {t("syncInbox.toggles.includeIgnored", {
                   defaultValue: "Show ignored / external-owned ({{count}})",
-                  count: isFilterReady
-                    ? (inbox?.ignored_count ?? 0) + (inbox?.external_owned_count ?? 0)
+                  count: activePayload
+                    ? activePayload.inbox.ignored_count + activePayload.inbox.external_owned_count
                     : 0,
                 })}
               </span>
@@ -946,13 +1053,21 @@ function SyncInboxSheetBody({
 
         {/* Body */}
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-          {loadError && isFilterReady && (
-            <div className="mb-4 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-[13px] text-primary">
-              {loadError}
+          {activeLoadError ? (
+            <div
+              data-testid="sync-inbox-load-error"
+              className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-[13px] text-primary"
+            >
+              <span>{activeLoadError}</span>
+              <button
+                type="button"
+                onClick={() => void reloadActiveFilter()}
+                className="app-toolbar-button app-toolbar-button-secondary shrink-0 px-2.5 py-1 text-[12px]"
+              >
+                {t("common.retry", { defaultValue: "Retry" })}
+              </button>
             </div>
-          )}
-
-          {!isFilterReady || (loading && !inbox) ? (
+          ) : !isFilterReady || (loading && !activePayload) ? (
             <div className="flex items-center justify-center gap-2 py-16 text-[13px] text-muted">
               <Loader2 className="h-4 w-4 animate-spin" />
               {t("common.loading")}
@@ -972,6 +1087,31 @@ function SyncInboxSheetBody({
             </div>
           ) : (
             <div className="space-y-3 pb-6">
+              {classificationFailures > 0 && (
+                <div
+                  data-testid="sync-inbox-classification-warning"
+                  className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-[13px] text-primary"
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <span>
+                      {t("syncInbox.classificationIncompleteWarning", {
+                        defaultValue:
+                          "Could not check tracked copies for {{count}} target(s). Inventory may be incomplete.",
+                        count: classificationFailures,
+                      })}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void reloadActiveFilter()}
+                    className="app-toolbar-button app-toolbar-button-secondary shrink-0 px-2.5 py-1 text-[12px]"
+                  >
+                    {t("common.retry", { defaultValue: "Retry" })}
+                  </button>
+                </div>
+              )}
+
               {visibleTrackedDeployments.map((deployment) => (
                 <TrackedDeploymentCard
                   key={deployment.deployment_id}
@@ -1037,7 +1177,10 @@ function SyncInboxSheetBody({
       <MergeConflictDialog
         state={mergeConflictState}
         submitting={submittingMerge}
-        onClose={() => setMergeConflictState(null)}
+        onClose={() => {
+          setMergeConflictState(null);
+          mergeConflictOriginRef.current = null;
+        }}
         onSubmitResolutions={handleSubmitMergeResolutions}
       />
 

@@ -359,10 +359,16 @@ pub fn classify_target_deployments(
     let target = store
         .get_deployment_target(target_id)?
         .with_context(|| format!("deployment target not found: {target_id}"))?;
+    if !target.enabled {
+        return Ok(Vec::new());
+    }
+    let deployments = store.list_deployments_for_target(target_id)?;
+    if deployments.is_empty() {
+        return Ok(Vec::new());
+    }
     // Lexical non-waking WSL check BEFORE touching disk (`AGY-W2-2`, `CODEX-W2-8`).
     hermes_profiles::ensure_wsl_path_running(&target.skills_dir)?;
 
-    let deployments = store.list_deployments_for_target(target_id)?;
     let mut statuses = Vec::with_capacity(deployments.len());
     for deployment in deployments {
         let skill = store

@@ -1784,6 +1784,7 @@
       "thirdParty": "Third-Party",
       "vendorBundled": "Stock Bundled"
     },
+    "classificationIncompleteWarning": "Could not check tracked copies for {{count}} target(s). Inventory may be incomplete.",
     "customSlugLabel": "Library slug",
     "diff": {
       "binaryNotice": "Binary file differs between Library and Target.",

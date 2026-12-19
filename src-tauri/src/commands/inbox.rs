@@ -2243,6 +2243,32 @@ fn evaluate_inbox_link_eligibility(
     unsupported_cache: &mut HashMap<String, Option<String>>,
     guard_cache: &mut HashMap<String, Option<Result<target_sync::TargetProtectionGuard, String>>>,
 ) -> (bool, Option<String>, String) {
+    // Purely lexical containment check against the target's CURRENT root BEFORE
+    // touching disk or inspecting `entry.found_path` (`M5`). If a target root was
+    // moved/re-registered without rescanning yet, existing rows still carry the
+    // previous `found_path` and must be treated as stale pending rescan.
+    let expected_rel = validate_relative_path(&entry.relative_path).ok();
+    let lexically_in_current_root = expected_rel.as_deref().is_some_and(|rel| {
+        target_registry::strip_lexical_prefix(&entry.found_path, &target.skills_dir).is_some_and(
+            |stripped| {
+                let case_insensitive =
+                    target_registry::path_uses_case_insensitive_segments(&target.skills_dir);
+                if case_insensitive {
+                    stripped.eq_ignore_ascii_case(rel)
+                } else {
+                    stripped == rel
+                }
+            },
+        )
+    });
+    if !lexically_in_current_root {
+        return (
+            false,
+            Some("stale_entry_pending_rescan".to_string()),
+            "copy".to_string(),
+        );
+    }
+
     match entry.ownership_class {
         OwnershipClass::VendorBundled => {
             return (
@@ -2285,6 +2311,14 @@ fn evaluate_inbox_link_eligibility(
         .clone();
     if let Some(reason) = unsupported_reason {
         return (false, Some(reason), "copy".to_string());
+    }
+
+    // Non-waking lexical WSL guard on both current root and entry path BEFORE
+    // constructing `TargetProtectionGuard` or reading frontmatter on disk (`M5`).
+    if hermes_profiles::ensure_wsl_path_running(&target.skills_dir).is_err()
+        || hermes_profiles::ensure_wsl_path_running(&entry.found_path).is_err()
+    {
+        return (false, Some("wsl_offline".to_string()), "copy".to_string());
     }
 
     // Check live `.bundled_manifest` / `.hub/lock.json` on accessible local targets.
@@ -6823,5 +6857,131 @@ mod tests {
         assert!(fs::read_to_string(lib_dir.join("SKILL.md"))
             .unwrap()
             .contains("profile diverged edit"));
+    }
+
+    #[test]
+    fn list_inbox_items_marks_moved_root_entries_stale_without_probing_old_root_m5() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        struct ResetWsl;
+        impl Drop for ResetWsl {
+            fn drop(&mut self) {
+                hermes_profiles::set_test_running_wsl_distros(None);
+            }
+        }
+        hermes_profiles::set_test_running_wsl_distros(Some(vec![]));
+        let _wsl_guard = ResetWsl;
+
+        // Case A: Target initially registered on a stopped WSL UNC root, then re-registered
+        // to an accessible local root B without rescanning yet.
+        let root_b = scratch.path().join("local-root-b/skills");
+        fs::create_dir_all(&root_b).unwrap();
+        let wsl_root_a = r"\\wsl.localhost\stopped-m5\home\u\.hermes\skills";
+        let moved_wsl_target = hermes_profiles::register_agent_instance_target(
+            &store,
+            "hermes",
+            "m5-wsl-moved",
+            "Hermes WSL Moved",
+            wsl_root_a,
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "e-m5-wsl-stale".to_string(),
+                target_id: moved_wsl_target.id.clone(),
+                relative_path: "wsl-only".to_string(),
+                found_path: format!("{wsl_root_a}\\wsl-only"),
+                frontmatter_name: Some("wsl-only".to_string()),
+                fingerprint: None,
+                ownership_class: OwnershipClass::AgentAuthored,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        // Re-register same (agent_key, instance_key) to local Root B without rescanning.
+        hermes_profiles::register_agent_instance_target(
+            &store,
+            "hermes",
+            "m5-wsl-moved",
+            "Hermes WSL Moved",
+            &root_b.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Case B: Target moved from local Root A (whose SKILL.md would match a bundled name
+        // in Root B's `.bundled_manifest` if Root A were read on disk!) to local Root B.
+        let local_root_a = scratch.path().join("local-root-a/skills");
+        let old_skill_a = local_root_a.join("moved-skill");
+        write_skill(&old_skill_a, "bundled-trap", "# Root A content\n");
+        let local_root_b = scratch.path().join("local-root-b-2/skills");
+        fs::create_dir_all(&local_root_b).unwrap();
+        fs::write(local_root_b.join(".bundled_manifest"), "bundled-trap\n").unwrap();
+
+        let moved_local_target = hermes_profiles::register_agent_instance_target(
+            &store,
+            "hermes",
+            "m5-local-moved",
+            "Hermes Local Moved",
+            &local_root_a.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "e-m5-local-stale".to_string(),
+                target_id: moved_local_target.id.clone(),
+                relative_path: "moved-skill".to_string(),
+                found_path: old_skill_a.to_string_lossy().to_string(),
+                frontmatter_name: Some("moved-skill".to_string()),
+                fingerprint: None,
+                ownership_class: OwnershipClass::AgentAuthored,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        hermes_profiles::register_agent_instance_target(
+            &store,
+            "hermes",
+            "m5-local-moved",
+            "Hermes Local Moved",
+            &local_root_b.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        let listed = list_inbox_items_internal(&store, None, true, false).unwrap();
+        let wsl_item = listed
+            .items
+            .iter()
+            .find(|item| item.id == "e-m5-wsl-stale")
+            .expect("stale WSL entry must still appear in inbox list");
+        assert!(!wsl_item.can_link);
+        assert_eq!(
+            wsl_item.cannot_link_reason.as_deref(),
+            Some("stale_entry_pending_rescan")
+        );
+
+        let local_item = listed
+            .items
+            .iter()
+            .find(|item| item.id == "e-m5-local-stale")
+            .expect("stale moved-local entry must still appear in inbox list");
+        assert!(!local_item.can_link);
+        assert_eq!(
+            local_item.cannot_link_reason.as_deref(),
+            Some("stale_entry_pending_rescan"),
+            "must fail lexically as stale_entry_pending_rescan without probing old Root A SKILL.md"
+        );
     }
 }

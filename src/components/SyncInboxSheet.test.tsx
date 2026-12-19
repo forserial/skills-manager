@@ -672,4 +672,262 @@ describe("SyncInboxSheet", () => {
     expect(hubCard.textContent).toContain("Adopt (Keep Copy)");
     expect(hubCard.textContent).not.toContain("Adopt & Link");
   });
+
+  it("hides previous target cards when switching to a target whose load rejects (M2)", async () => {
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_deployment_targets") {
+        return Promise.resolve([HERMES_GLOBAL_TARGET, HERMES_PROFILE_TARGET]);
+      }
+      if (cmd === "classify_target_deployments") return Promise.resolve([]);
+      if (cmd === "list_inbox_items") {
+        if (args?.targetId === HERMES_PROFILE_TARGET.id) {
+          return Promise.reject(new Error("profile database offline"));
+        }
+        return Promise.resolve(makeInbox([NEW_SKILL_ITEM]));
+      }
+      return Promise.resolve({});
+    });
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet
+          open={true}
+          initialTargetId={HERMES_GLOBAL_TARGET.id}
+          onClose={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    expect(document.body.querySelector('[data-inbox-item="entry-new"]')).not.toBeNull();
+
+    // Switch filter to Hermes profile, which fails to load.
+    const select = document.body.querySelector<HTMLSelectElement>("#sync-inbox-target-filter")!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(select, HERMES_PROFILE_TARGET.id);
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {});
+
+    const errorBanner = document.body.querySelector<HTMLElement>(
+      '[data-testid="sync-inbox-load-error"]'
+    );
+    expect(errorBanner).not.toBeNull();
+    expect(errorBanner?.textContent).toContain("profile database offline");
+    expect(errorBanner?.textContent).toContain("Retry");
+    // Zero Global Hermes cards or Ignore buttons remain actionable under the profile filter!
+    expect(document.body.querySelector('[data-inbox-item="entry-new"]')).toBeNull();
+    expect(
+      Array.from(document.body.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Ignore")
+      )
+    ).toBeUndefined();
+  });
+
+  it("discards a late merge conflict dialog when the target filter changes while mergeWithTarget is pending (M2)", async () => {
+    let resolveGlobalMerge!: (value: unknown) => void;
+    const GLOBAL_DIVERGED = {
+      deployment_id: "dep-global-div",
+      skill_id: "skill-global-div",
+      skill_name: "global-skill",
+      target_id: HERMES_GLOBAL_TARGET.id,
+      target_display_name: HERMES_GLOBAL_TARGET.display_name,
+      relative_path: "global-skill",
+      target_path: `${HERMES_GLOBAL_TARGET.skills_dir}\\global-skill`,
+      mode: "copy",
+      state: "diverged" as const,
+      has_base_tree: true,
+      deployed_tree_oid: "oid-base",
+      clean_auto_mergeable: false,
+      differing_files: ["SKILL.md"],
+      library_changed_files: ["SKILL.md"],
+      target_changed_files: ["SKILL.md"],
+      conflicting_files: ["SKILL.md"],
+    };
+
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_deployment_targets") {
+        return Promise.resolve([HERMES_GLOBAL_TARGET, HERMES_PROFILE_TARGET]);
+      }
+      if (cmd === "list_inbox_items") {
+        if (args?.targetId === HERMES_PROFILE_TARGET.id) {
+          return Promise.resolve(makeInbox([EDITED_BUNDLED_ITEM]));
+        }
+        return Promise.resolve(makeInbox([]));
+      }
+      if (cmd === "classify_target_deployments") {
+        if (args?.targetId === HERMES_GLOBAL_TARGET.id) {
+          return Promise.resolve([GLOBAL_DIVERGED]);
+        }
+        return Promise.resolve([]);
+      }
+      if (cmd === "merge_with_target") {
+        return new Promise((resolve) => {
+          resolveGlobalMerge = resolve;
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet
+          open={true}
+          initialTargetId={HERMES_GLOBAL_TARGET.id}
+          onClose={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    const trackedCard = document.body.querySelector<HTMLElement>(
+      '[data-tracked-deployment="dep-global-div"]'
+    )!;
+    expect(trackedCard).not.toBeNull();
+
+    // Start 3-Way Merge on Global Hermes (held pending).
+    await act(async () => {
+      findButton(trackedCard, "3-Way Merge").click();
+    });
+
+    // Switch filter to Hermes profile before mergeWithTarget settles.
+    const select = document.body.querySelector<HTMLSelectElement>("#sync-inbox-target-filter")!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+    await act(async () => {
+      setter.call(select, HERMES_PROFILE_TARGET.id);
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {});
+    expect(document.body.querySelector('[data-inbox-item="entry-bunmod"]')).not.toBeNull();
+
+    // Now resolve the deferred Global Hermes mergeWithTarget with conflicts.
+    await act(async () => {
+      resolveGlobalMerge({
+        status: "conflicts",
+        deployment_id: "dep-global-div",
+        skill_id: "skill-global-div",
+        skill_name: "global-skill",
+        target_id: HERMES_GLOBAL_TARGET.id,
+        dry_run: false,
+        merge_witness: "w-stale-global",
+        witness_stale: false,
+        auto_merged_files: [],
+        conflicts: [
+          {
+            path: "SKILL.md",
+            kind: "text",
+            description: "changed on both sides",
+            base_content: "# Base",
+            library_content: "# Lib",
+            target_content: "# Global",
+            base_present: true,
+            library_present: true,
+            target_present: true,
+            is_binary: false,
+          },
+        ],
+      });
+    });
+    await act(async () => {});
+
+    // MergeConflictDialog MUST NOT open over the profile view!
+    expect(document.body.querySelector('[data-testid="merge-conflict-dialog"]')).toBeNull();
+  });
+
+  it("includes tracked project copy deployments with null sync_mode_override in All Targets view (M3)", async () => {
+    const PROJECT_TARGET: DeploymentTargetRecord = {
+      id: "project:proj-1:.claude/skills",
+      kind: "project_dir",
+      agent_key: "claude_code",
+      instance_key: ".claude/skills",
+      project_id: "proj-1",
+      display_name: "demo-app (.claude/skills)",
+      skills_dir: "C:\\Users\\me\\demo-app\\.claude\\skills",
+      disabled_dir: "C:\\Users\\me\\demo-app\\.claude\\skills-disabled",
+      recursive_scan: true,
+      sync_mode_override: null,
+      auto_link_identical: false,
+      discovery_source: "project",
+      enabled: true,
+      hidden: false,
+      created_at: 1,
+      updated_at: 2,
+    };
+
+    const PROJECT_EDITED_COPY = {
+      deployment_id: "dep-proj-edited",
+      skill_id: "skill-proj-1",
+      skill_name: "project-copy-skill",
+      target_id: PROJECT_TARGET.id,
+      target_display_name: PROJECT_TARGET.display_name,
+      relative_path: "project-copy-skill",
+      target_path: `${PROJECT_TARGET.skills_dir}\\project-copy-skill`,
+      mode: "copy",
+      state: "target_edited" as const,
+      has_base_tree: true,
+      deployed_tree_oid: "oid-proj-base",
+      clean_auto_mergeable: true,
+      differing_files: ["SKILL.md"],
+      library_changed_files: [],
+      target_changed_files: ["SKILL.md"],
+      conflicting_files: [],
+    };
+
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_inbox_items") return makeInbox([]);
+      if (cmd === "list_deployment_targets") return [HERMES_GLOBAL_TARGET, PROJECT_TARGET];
+      if (cmd === "classify_target_deployments") {
+        if (args?.targetId === PROJECT_TARGET.id) return [PROJECT_EDITED_COPY];
+        return [];
+      }
+      return {};
+    });
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet open={true} onClose={vi.fn()} />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    const trackedCard = document.body.querySelector<HTMLElement>(
+      '[data-tracked-deployment="dep-proj-edited"]'
+    );
+    expect(trackedCard).not.toBeNull();
+    expect(trackedCard?.textContent).toContain("project-copy-skill");
+    expect(trackedCard?.textContent).toContain("Pull");
+    expect(document.body.textContent).not.toContain("Nothing waiting in this view");
+  });
+
+  it("surfaces incomplete-classification warning in All Targets when a target classification rejects (M3)", async () => {
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_inbox_items") return makeInbox([]);
+      if (cmd === "list_deployment_targets") {
+        return [HERMES_GLOBAL_TARGET, HERMES_PROFILE_TARGET];
+      }
+      if (cmd === "classify_target_deployments") {
+        if (args?.targetId === HERMES_PROFILE_TARGET.id) {
+          throw new Error("WSL distro offline");
+        }
+        return [];
+      }
+      return {};
+    });
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet open={true} onClose={vi.fn()} />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    const warning = document.body.querySelector<HTMLElement>(
+      '[data-testid="sync-inbox-classification-warning"]'
+    );
+    expect(warning).not.toBeNull();
+    expect(warning?.textContent).toContain("1 target(s)");
+    expect(warning?.textContent).toContain("Retry");
+    expect(document.body.textContent).not.toContain("Nothing waiting in this view");
+  });
 });

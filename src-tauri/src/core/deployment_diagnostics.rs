@@ -3,10 +3,12 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+use super::central_repo;
 use super::project_scanner::ProjectSkillInfo;
 use super::scanner;
 use super::skill_metadata;
 use super::skill_store::{ProjectRecord, SkillRecord, SkillStore};
+use super::sync_engine;
 use super::target_registry::{
     self, DeploymentTargetRecord, SkillDeploymentProjection, TargetKind,
 };
@@ -123,6 +125,158 @@ fn paths_refer_to_same_dir(a: &str, b: &str) -> bool {
         (Some(ia), Some(ib)) => ia == ib,
         _ => false,
     }
+}
+
+fn path_coincides_or_inside(path: &Path, root: &Path) -> bool {
+    let p_str = path.to_string_lossy();
+    let r_str = root.to_string_lossy();
+    if target_registry::same_platform_path(&p_str, &r_str)
+        || target_registry::strip_lexical_prefix(&p_str, &r_str).is_some()
+    {
+        return true;
+    }
+    if let (Ok(cp), Ok(cr)) = (dunce::canonicalize(path), dunce::canonicalize(root)) {
+        let cp_str = cp.to_string_lossy();
+        let cr_str = cr.to_string_lossy();
+        if target_registry::same_platform_path(&cp_str, &cr_str)
+            || target_registry::strip_lexical_prefix(&cp_str, &cr_str).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn paths_overlap_storage(path: &Path, root: &Path) -> bool {
+    path_coincides_or_inside(path, root) || path_coincides_or_inside(root, path)
+}
+
+fn is_symlink_or_junction(path: &Path) -> bool {
+    let kind_is_link = matches!(
+        sync_engine::entry_kind(path),
+        Ok(sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction)
+    );
+    let meta_is_link = std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+    kind_is_link || meta_is_link
+}
+
+fn protected_central_roots(library_skill_dir: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut roots = vec![central_repo::base_dir(), central_repo::skills_dir()];
+    if let Some(lib_dir) = library_skill_dir {
+        roots.push(lib_dir.to_path_buf());
+    }
+    roots
+}
+
+/// True when `skill_dir` cannot safely be treated as a removable external
+/// project entry because its parent resides inside or coincides with central
+/// library storage (for any entry kind), or because it is a real directory that
+/// coincides with, resides inside, or encompasses central library storage (`B1`).
+///
+/// External symlinks/junctions living outside central library storage whose link
+/// target points into `central_repo::skills_dir()` return `false` because
+/// unlinking the external link leaves the library untouched.
+pub(crate) fn entry_targets_central_library_storage(
+    skill_dir: &Path,
+    library_skill_dir: Option<&Path>,
+) -> bool {
+    let protected = protected_central_roots(library_skill_dir);
+    let Some(parent) = skill_dir.parent() else {
+        return true;
+    };
+
+    if protected
+        .iter()
+        .any(|root| path_coincides_or_inside(parent, root))
+    {
+        return true;
+    }
+
+    let skill_str = skill_dir.to_string_lossy();
+    if protected
+        .iter()
+        .any(|root| target_registry::same_platform_path(&skill_str, &root.to_string_lossy()))
+    {
+        return true;
+    }
+
+    if is_symlink_or_junction(skill_dir) {
+        return false;
+    }
+
+    protected
+        .iter()
+        .any(|root| paths_overlap_storage(skill_dir, root))
+}
+
+/// Fail-closed pre-removal guard ensuring `skill_dir` can never remove or
+/// unlink inside central library storage, regardless of discard confirmation (`B1`).
+pub(crate) fn ensure_removal_preserves_central_library(
+    skill_dir: &Path,
+    library_skill_dir: Option<&Path>,
+) -> Result<()> {
+    let parent = skill_dir.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Refusing to remove '{}': path has no parent directory",
+            skill_dir.display()
+        )
+    })?;
+
+    let kind = sync_engine::entry_kind(skill_dir)?;
+    let meta = std::fs::symlink_metadata(skill_dir)?;
+    let is_link = matches!(
+        kind,
+        sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+    ) || meta.file_type().is_symlink();
+
+    let canon_parent = dunce::canonicalize(parent)?;
+    let canon_target = if is_link {
+        None
+    } else {
+        Some(dunce::canonicalize(skill_dir)?)
+    };
+
+    if entry_targets_central_library_storage(skill_dir, library_skill_dir) {
+        anyhow::bail!(
+            "Refusing to remove '{}': destination coincides with, resides inside, or encompasses central library storage",
+            skill_dir.display()
+        );
+    }
+
+    let protected = protected_central_roots(library_skill_dir);
+    for root in &protected {
+        let Ok(canon_root) = dunce::canonicalize(root) else {
+            continue;
+        };
+        let cr_str = canon_root.to_string_lossy();
+        let cp_str = canon_parent.to_string_lossy();
+        if target_registry::same_platform_path(&cp_str, &cr_str)
+            || target_registry::strip_lexical_prefix(&cp_str, &cr_str).is_some()
+        {
+            anyhow::bail!(
+                "Refusing to remove '{}': parent resolves inside central library storage ({})",
+                skill_dir.display(),
+                root.display()
+            );
+        }
+        if let Some(ref ct) = canon_target {
+            let ct_str = ct.to_string_lossy();
+            if target_registry::same_platform_path(&ct_str, &cr_str)
+                || target_registry::strip_lexical_prefix(&ct_str, &cr_str).is_some()
+                || target_registry::strip_lexical_prefix(&cr_str, &ct_str).is_some()
+            {
+                anyhow::bail!(
+                    "Refusing to remove '{}': real directory overlaps central library storage ({})",
+                    skill_dir.display(),
+                    root.display()
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Pre-loaded global diagnostic context shared across batched project reads (M7, M10).
@@ -417,7 +571,7 @@ fn diagnose_project_skills_inner(
         })
         .collect();
 
-    let overlaps = compute_overlaps(&active_entries, &global_by_agent);
+    let overlaps = compute_overlaps(&active_entries, &global_by_agent, &skills_by_id);
     let name_collisions = compute_name_collisions(&active_entries);
 
     ProjectDiagnosticsDto {
@@ -669,11 +823,17 @@ pub fn diagnose_planned_deploy_warnings(
 fn compute_overlaps(
     active_entries: &[ActiveProjectEntry],
     global_by_agent: &HashMap<String, Vec<GlobalSkillSurface>>,
+    skills_by_id: &HashMap<&str, &SkillRecord>,
 ) -> Vec<DeploymentOverlapDto> {
     let mut overlaps = Vec::new();
     let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
 
     for entry in active_entries {
+        let library_skill_dir = entry
+            .skill_id
+            .as_deref()
+            .and_then(|id| skills_by_id.get(id))
+            .map(|skill| Path::new(&skill.central_path));
         for agent_key in &entry.readers {
             let Some(globals) = global_by_agent.get(agent_key) else {
                 continue;
@@ -685,6 +845,17 @@ fn compute_overlaps(
                     continue;
                 }
                 let same_skill = entry.skill_id.as_deref() == Some(global.skill_id.as_str());
+                // Never emit a removable `same_skill` overlap when the project or
+                // linked-workspace entry itself lives inside or encompasses central
+                // library storage (`B1`).
+                if same_skill
+                    && entry_targets_central_library_storage(
+                        Path::new(&entry.path),
+                        library_skill_dir,
+                    )
+                {
+                    continue;
+                }
                 let same_name = !entry.normalized_name.is_empty()
                     && entry.normalized_name == global.normalized_name;
                 if !same_skill && !same_name {

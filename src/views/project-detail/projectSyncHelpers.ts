@@ -79,6 +79,16 @@ export function resolveGroupExactSyncState(
   return null;
 }
 
+/** True whenever a variant is bound to a tracked deployment record (`M1`).
+ *  Tracking is determined strictly by `deployment_id`, never by whether exact
+ *  classification succeeded (`exact_sync_state` may be null when disabled or
+ *  when classification failed). */
+export function isTrackedDeploymentVariant(
+  variant: ProjectSkillWithSync
+): variant is ProjectSkillWithSync & { deployment_id: string } {
+  return Boolean(variant.deployment_id);
+}
+
 /** Find the first tracked deployment variant matching the group's priority exact state. */
 export function pickPrimarySyncVariant(
   variants: ProjectSkillWithSync[]
