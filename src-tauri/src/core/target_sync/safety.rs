@@ -1041,8 +1041,9 @@ impl TargetProtectionGuard {
         };
 
         let manifest_path = skills_dir.join(".bundled_manifest");
-        if let Some(bytes) = hermes_profiles::read_regular_file_strict_capped(
-            &manifest_path,
+        if let Some(bytes) = hermes_profiles::read_target_metadata_file_non_waking(
+            skills_dir,
+            &[".bundled_manifest"],
             hermes_profiles::MAX_METADATA_FILE_BYTES,
         )
         .with_context(|| {
@@ -1066,8 +1067,9 @@ impl TargetProtectionGuard {
         }
 
         let lock_path = skills_dir.join(".hub").join("lock.json");
-        if let Some(bytes) = hermes_profiles::read_regular_file_strict_capped(
-            &lock_path,
+        if let Some(bytes) = hermes_profiles::read_target_metadata_file_non_waking(
+            skills_dir,
+            &[".hub", "lock.json"],
             hermes_profiles::MAX_METADATA_FILE_BYTES,
         )
         .with_context(|| {

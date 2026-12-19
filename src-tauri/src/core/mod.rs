@@ -17,6 +17,7 @@ pub mod content_hash;
 pub mod copy_journal;
 pub mod crypto;
 pub mod deployment_diagnostics;
+pub mod effective_load;
 pub mod error;
 pub mod evaluation;
 pub mod evaluation_incoming;

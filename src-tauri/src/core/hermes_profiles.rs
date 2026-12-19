@@ -17,10 +17,13 @@ use std::path::{Component, Path, PathBuf};
 use crate::core::central_repo;
 #[cfg(all(windows, not(test)))]
 use crate::core::process;
+use crate::core::skill_identity::{self, NonWakingPathStatus};
 use crate::core::skill_store::SkillStore;
+use crate::core::sync_engine::EntryKind;
 use crate::core::target_registry::{
-    agent_instance_target_id, global_target_id, is_wsl_unc_path, normalize_relative_path,
-    strip_lexical_prefix, wsl_distro_from_unc_path, DeploymentTargetRecord, TargetKind,
+    agent_instance_target_id, effective_home_dir, global_target_id, is_wsl_unc_path,
+    normalize_relative_path, strip_lexical_prefix, wsl_distro_from_unc_path,
+    DeploymentTargetRecord, TargetKind,
 };
 use crate::core::tool_adapters;
 
@@ -308,26 +311,52 @@ pub fn ensure_wsl_path_running(path: &str) -> Result<()> {
 }
 
 /// Check whether `skills_dir` can be read right now without waking a dormant WSL
-/// distribution. Always inspects WSL UNC prefixes lexically before any OS call.
+/// distribution. Always validates component-by-component via the non-waking
+/// resolver before issuing any directory read.
 pub fn check_target_root_accessibility(skills_dir: &str) -> TargetRootAccessibility {
     if let Some(distro) = wsl_distro_from_unc_path(skills_dir) {
         if !is_wsl_distro_running(&distro) {
             return TargetRootAccessibility::WslDistroStopped(distro);
         }
     }
-    if std::fs::read_dir(skills_dir).is_ok() {
-        TargetRootAccessibility::Accessible
-    } else {
-        TargetRootAccessibility::Inaccessible
+    match skill_identity::resolve_path_non_waking(Path::new(skills_dir), true, false) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => {
+            if std::fs::read_dir(&resolved_path).is_ok() {
+                TargetRootAccessibility::Accessible
+            } else {
+                TargetRootAccessibility::Inaccessible
+            }
+        }
+        NonWakingPathStatus::UnavailableOffline { .. } => {
+            if let Some(distro) = wsl_distro_from_unc_path(skills_dir) {
+                TargetRootAccessibility::WslDistroStopped(distro)
+            } else {
+                TargetRootAccessibility::Inaccessible
+            }
+        }
+        _ => TargetRootAccessibility::Inaccessible,
     }
 }
 
 // ── Hermes home root & named profile auto-discovery ──
 
 fn safe_home_dir() -> Option<PathBuf> {
-    central_repo::home_base_dir()
-        .parent()
-        .map(Path::to_path_buf)
+    effective_home_dir().or_else(|| {
+        central_repo::home_base_dir()
+            .parent()
+            .map(Path::to_path_buf)
+    })
+}
+
+fn dir_exists_non_waking(path: &Path) -> bool {
+    matches!(
+        skill_identity::resolve_path_non_waking(path, true, false),
+        NonWakingPathStatus::Resolved { is_dir: true, .. }
+    )
 }
 
 /// Resolve the active Hermes default `skills` directory, honoring Settings
@@ -356,20 +385,20 @@ pub fn resolve_hermes_skills_dir(store: &SkillStore) -> Option<PathBuf> {
         .join("Local")
         .join("hermes")
         .join("skills");
-    if windows_local.is_dir() {
+    if dir_exists_non_waking(&windows_local) {
         return Some(windows_local);
     }
 
     #[cfg(all(windows, not(test)))]
     if let Some(local_data) = dirs::data_local_dir() {
         let candidate = local_data.join("hermes").join("skills");
-        if candidate.is_dir() {
+        if dir_exists_non_waking(&candidate) {
             return Some(candidate);
         }
     }
 
     let dot_hermes = home.join(".hermes").join("skills");
-    if dot_hermes.is_dir() {
+    if dir_exists_non_waking(&dot_hermes) {
         return Some(dot_hermes);
     }
 
@@ -377,33 +406,79 @@ pub fn resolve_hermes_skills_dir(store: &SkillStore) -> Option<PathBuf> {
 }
 
 /// Derive the Hermes home root (`<skills_dir>/..`). Returns `None` for WSL UNC
-/// roots whose distribution is stopped so discovery never wakes a dormant distro.
+/// roots whose distribution is stopped, offline roots, or paths whose ancestors
+/// Resolve the effective Hermes home root (parent of `skills_dir`) without
+/// waking stopped WSL distros (`CODEX-W8-W2-7`).
 pub fn resolve_hermes_home_root(store: &SkillStore) -> Option<PathBuf> {
-    let skills_dir = resolve_hermes_skills_dir(store)?;
-    let raw = skills_dir.to_string_lossy();
-    if let Some(distro) = wsl_distro_from_unc_path(&raw) {
-        if !is_wsl_distro_running(&distro) {
-            return None;
-        }
-    }
-    skills_dir.parent().map(Path::to_path_buf)
+    resolve_hermes_home_root_with_policy(store, false)
 }
 
-/// Strictly read a regular file up to `max_bytes`. Returns `Ok(None)` only when
-/// `path` does not exist; fails closed on symlinks, FIFOs/special files,
-/// directories, I/O errors, or files exceeding `max_bytes`.
-pub(crate) fn read_regular_file_strict_capped(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
-        }
-    };
+/// Policy-aware Hermes home root resolution (`local_only = true` rejects any
+/// WSL path lexically before any OS filesystem call, `CODEX-W8-W2-7`).
+pub fn resolve_hermes_home_root_with_policy(
+    store: &SkillStore,
+    local_only: bool,
+) -> Option<PathBuf> {
+    let skills_dir = resolve_hermes_skills_dir(store)?;
+    let raw = skills_dir.to_string_lossy();
+    if local_only && skill_identity::is_any_wsl_path_lexical(&raw).is_some() {
+        return None;
+    }
+    if skill_identity::is_offline_or_stopped_wsl_path(&raw).is_some() {
+        return None;
+    }
+    let home_root = skills_dir.parent().map(Path::to_path_buf)?;
+    if !matches!(
+        skill_identity::resolve_path_non_waking_with_policy(&home_root, true, false, local_only),
+        NonWakingPathStatus::Resolved { is_dir: true, .. }
+    ) {
+        return None;
+    }
+    Some(home_root)
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular_file_non_blocking(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NONBLOCK on Linux (x86_64 & aarch64) prevents blocking if `path`
+    // swaps to a FIFO/named pipe between stat and open.
+    const O_NONBLOCK_LINUX: i32 = 0o4000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK_LINUX)
+        .open(path)
+}
+
+#[cfg(target_os = "macos")]
+fn open_regular_file_non_blocking(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NONBLOCK on macOS (Darwin).
+    const O_NONBLOCK_MACOS: i32 = 0x0004;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK_MACOS)
+        .open(path)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn open_regular_file_non_blocking(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+fn open_and_read_regular_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
     if !meta.file_type().is_file() {
         bail!("{} is not a regular file", path.display());
     }
-    let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let file = open_regular_file_non_blocking(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    let open_meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat open handle for {}", path.display()))?;
+    if !open_meta.file_type().is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -414,18 +489,236 @@ pub(crate) fn read_regular_file_strict_capped(path: &Path, max_bytes: u64) -> Re
             path.display()
         );
     }
-    Ok(Some(buf))
+    Ok(buf)
+}
+
+/// Read a metadata file located at `rel_segments` beneath `skills_dir` (for
+/// example `[".bundled_manifest"]` or `[".hub", "lock.json"]`) using the
+/// component-by-component non-waking resolver (`CODEX-W8-W2-7`).
+///
+/// Returns `Ok(None)` only when `skills_dir` or an intermediate directory/leaf
+/// is genuinely absent. Fails closed (`Err`) on offline/stopped WSL roots,
+/// >16-hop symlink chains or loops, broken intermediate links, non-regular
+/// leaves (symlinks, junctions, directories, FIFOs), I/O errors, or oversized
+/// files — performing zero OS syscalls against any offline root.
+pub(crate) fn read_target_metadata_file_non_waking(
+    skills_dir: &Path,
+    rel_segments: &[&str],
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    if rel_segments.is_empty() {
+        bail!("empty metadata relative path");
+    }
+
+    let mut cur = match skill_identity::resolve_path_non_waking(skills_dir, true, true) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => resolved_path,
+        NonWakingPathStatus::MissingTail { .. } => return Ok(None),
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            bail!("target root '{}' is offline: {reason}", skills_dir.display());
+        }
+        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            bail!(
+                "target root '{}' exceeds symlink traversal limit or contains a loop",
+                skills_dir.display()
+            );
+        }
+        NonWakingPathStatus::Broken { .. } => {
+            bail!(
+                "target root '{}' traverses a broken link or non-directory ancestor",
+                skills_dir.display()
+            );
+        }
+        NonWakingPathStatus::Resolved { is_dir: false, .. } => {
+            bail!("target root '{}' is not a directory", skills_dir.display());
+        }
+        NonWakingPathStatus::IoError(msg) => {
+            bail!("failed to inspect target root '{}': {msg}", skills_dir.display());
+        }
+    };
+
+    for seg in &rel_segments[..rel_segments.len() - 1] {
+        cur = cur.join(seg);
+        match skill_identity::resolve_path_non_waking(&cur, false, true) {
+            NonWakingPathStatus::MissingTail { .. } => return Ok(None),
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                bail!("metadata directory '{}' is offline: {reason}", cur.display());
+            }
+            NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                bail!(
+                    "metadata directory '{}' exceeds symlink traversal limit or contains a loop",
+                    cur.display()
+                );
+            }
+            NonWakingPathStatus::Broken { .. } => {
+                bail!(
+                    "metadata directory '{}' traverses a broken link or non-directory ancestor",
+                    cur.display()
+                );
+            }
+            NonWakingPathStatus::IoError(msg) => {
+                bail!("failed to inspect metadata directory '{}': {msg}", cur.display());
+            }
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind,
+                is_dir,
+                ..
+            } => {
+                if matches!(entry_kind, EntryKind::Symlink | EntryKind::Junction) {
+                    match skill_identity::resolve_path_non_waking(&resolved_path, true, false) {
+                        NonWakingPathStatus::Resolved {
+                            resolved_path: linked_dir,
+                            is_dir: true,
+                            ..
+                        } => cur = linked_dir,
+                        NonWakingPathStatus::UnavailableOffline { reason } => {
+                            bail!(
+                                "metadata directory link '{}' points into an offline root: {reason}",
+                                cur.display()
+                            );
+                        }
+                        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                            bail!(
+                                "metadata directory link '{}' exceeds symlink traversal limit or loops",
+                                cur.display()
+                            );
+                        }
+                        NonWakingPathStatus::Broken { .. }
+                        | NonWakingPathStatus::MissingTail { .. } => {
+                            bail!("metadata directory link '{}' is broken", cur.display());
+                        }
+                        NonWakingPathStatus::Resolved { is_dir: false, .. } => {
+                            bail!(
+                                "metadata directory link '{}' does not resolve to a directory",
+                                cur.display()
+                            );
+                        }
+                        NonWakingPathStatus::IoError(msg) => {
+                            bail!(
+                                "failed to inspect metadata directory link '{}': {msg}",
+                                cur.display()
+                            );
+                        }
+                    }
+                } else if is_dir {
+                    cur = resolved_path;
+                } else {
+                    bail!("{} is not a directory", cur.display());
+                }
+            }
+        }
+    }
+
+    let leaf = cur.join(rel_segments[rel_segments.len() - 1]);
+    match skill_identity::resolve_path_non_waking(&leaf, false, true) {
+        NonWakingPathStatus::MissingTail { .. } => Ok(None),
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            bail!("{} is offline: {reason}", leaf.display());
+        }
+        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            bail!(
+                "{} exceeds symlink traversal limit or contains a loop",
+                leaf.display()
+            );
+        }
+        NonWakingPathStatus::Broken { .. } => {
+            bail!("{} traverses a broken link or non-directory ancestor", leaf.display());
+        }
+        NonWakingPathStatus::IoError(msg) => {
+            bail!("failed to inspect {}: {msg}", leaf.display());
+        }
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            entry_kind,
+            is_dir,
+            ..
+        } => {
+            if matches!(entry_kind, EntryKind::Symlink | EntryKind::Junction) {
+                bail!("{} is not a regular file", leaf.display());
+            }
+            if is_dir {
+                bail!("{} is not a regular file", leaf.display());
+            }
+            Ok(Some(open_and_read_regular_file_capped(&resolved_path, max_bytes)?))
+        }
+    }
+}
+
+/// Strictly read a regular file up to `max_bytes` without waking stopped WSL
+/// distros or traversing >16-hop/cyclic ancestor links (`CODEX-W8-W2-7`).
+/// Returns `Ok(None)` only when `path` (or a non-link parent) does not exist;
+/// fails closed on offline roots, symlinks, FIFOs/special files, directories,
+/// I/O errors, or files exceeding `max_bytes`.
+pub(crate) fn read_regular_file_strict_capped(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        if !parent.as_os_str().is_empty() {
+            return read_target_metadata_file_non_waking(parent, &[file_name], max_bytes);
+        }
+    }
+    match skill_identity::resolve_path_non_waking(path, false, true) {
+        NonWakingPathStatus::MissingTail { .. } => Ok(None),
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            bail!("{} is offline: {reason}", path.display());
+        }
+        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            bail!(
+                "{} exceeds symlink traversal limit or contains a loop",
+                path.display()
+            );
+        }
+        NonWakingPathStatus::Broken { .. } => {
+            bail!("{} traverses a broken link or non-directory ancestor", path.display());
+        }
+        NonWakingPathStatus::IoError(msg) => {
+            bail!("failed to inspect {}: {msg}", path.display());
+        }
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            entry_kind,
+            is_dir,
+            ..
+        } => {
+            if matches!(entry_kind, EntryKind::Symlink | EntryKind::Junction) || is_dir {
+                bail!("{} is not a regular file", path.display());
+            }
+            Ok(Some(open_and_read_regular_file_capped(&resolved_path, max_bytes)?))
+        }
+    }
 }
 
 fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     read_regular_file_strict_capped(path, max_bytes).ok().flatten()
 }
 
+fn read_regular_file_capped_with_policy(
+    path: &Path,
+    max_bytes: u64,
+    local_only: bool,
+) -> Option<Vec<u8>> {
+    match skill_identity::resolve_path_non_waking_with_policy(path, false, true, local_only) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            entry_kind,
+            is_dir: false,
+            ..
+        } if !matches!(entry_kind, EntryKind::Symlink | EntryKind::Junction) => {
+            open_and_read_regular_file_capped(&resolved_path, max_bytes).ok()
+        }
+        _ => None,
+    }
+}
+
 /// Parse ONLY non-secret display fields from `<profile_dir>/profile.yaml`.
 /// Never reads `.env`, auth configs, or API keys.
-fn parse_profile_yaml(profile_dir: &Path) -> (Option<String>, bool) {
+fn parse_profile_yaml(profile_dir: &Path, local_only: bool) -> (Option<String>, bool) {
     let yaml_path = profile_dir.join("profile.yaml");
-    let Some(bytes) = read_regular_file_capped(&yaml_path, MAX_METADATA_FILE_BYTES) else {
+    let Some(bytes) =
+        read_regular_file_capped_with_policy(&yaml_path, MAX_METADATA_FILE_BYTES, local_only)
+    else {
         return (None, false);
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -451,22 +744,55 @@ fn parse_profile_yaml(profile_dir: &Path) -> (Option<String>, bool) {
 }
 
 /// Discover Hermes named profiles under `<hermes_root>/profiles` without writing
-/// anything to disk or SQLite.
+/// anything to disk or SQLite and without waking stopped WSL distributions or
+/// traversing offline/over-hop symlinks (`CODEX-W8-W2-7`).
 pub fn discover_hermes_profiles_in_root(hermes_root: &Path) -> Result<Vec<HermesProfileMeta>> {
-    let profiles_root = hermes_root.join("profiles");
-    let Ok(root_meta) = std::fs::symlink_metadata(&profiles_root) else {
-        return Ok(Vec::new());
-    };
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+    discover_hermes_profiles_in_root_with_policy(hermes_root, false)
+}
+
+/// Policy-aware Hermes named profile discovery under `<hermes_root>/profiles`.
+///
+/// When `local_only == true`, EVERY segment and symlink hop — `hermes_root`,
+/// `profiles/`, every `<profile_dir>`, `<profile_dir>/skills`, `profile.yaml`,
+/// and `.no-bundled-skills` — rejects any running or stopped WSL path lexically
+/// BEFORE the first OS metadata call (`CODEX-W8-W2-7`).
+pub fn discover_hermes_profiles_in_root_with_policy(
+    hermes_root: &Path,
+    local_only: bool,
+) -> Result<Vec<HermesProfileMeta>> {
+    if !matches!(
+        skill_identity::resolve_path_non_waking_with_policy(hermes_root, true, false, local_only),
+        NonWakingPathStatus::Resolved { is_dir: true, .. }
+    ) {
         return Ok(Vec::new());
     }
 
-    let canon_profiles_root = dunce::canonicalize(&profiles_root)
-        .with_context(|| format!("failed to canonicalize {}", profiles_root.display()))?;
+    let profiles_root = hermes_root.join("profiles");
+    let resolved_profiles_root = match skill_identity::resolve_path_non_waking_with_policy(
+        &profiles_root,
+        false,
+        false,
+        local_only,
+    ) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            entry_kind: EntryKind::Other,
+            is_dir: true,
+            ..
+        } => resolved_path,
+        _ => return Ok(Vec::new()),
+    };
+
+    let Some(canon_profiles_root) = skill_identity::canonicalize_dir_non_waking_with_policy(
+        &resolved_profiles_root,
+        local_only,
+    ) else {
+        return Ok(Vec::new());
+    };
 
     let mut discovered = Vec::new();
-    let entries = std::fs::read_dir(&profiles_root)
-        .with_context(|| format!("failed to read {}", profiles_root.display()))?;
+    let entries = std::fs::read_dir(&resolved_profiles_root)
+        .with_context(|| format!("failed to read {}", resolved_profiles_root.display()))?;
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -475,46 +801,113 @@ pub fn discover_hermes_profiles_in_root(hermes_root: &Path) -> Result<Vec<Hermes
         }
 
         let profile_dir = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&profile_dir) else {
-            continue;
-        };
-
-        if meta.file_type().is_symlink() {
-            let Ok(canon_profile) = dunce::canonicalize(&profile_dir) else {
-                continue;
-            };
-            if !canon_profile.starts_with(&canon_profiles_root)
-                || canon_profile == canon_profiles_root
-                || !canon_profile.is_dir()
-            {
-                continue;
+        let resolved_profile = match skill_identity::resolve_path_non_waking_with_policy(
+            &profile_dir,
+            false,
+            false,
+            local_only,
+        ) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind,
+                is_dir,
+                ..
+            } => {
+                if matches!(entry_kind, EntryKind::Symlink | EntryKind::Junction) {
+                    let NonWakingPathStatus::Resolved {
+                        resolved_path: linked_profile,
+                        is_dir: true,
+                        ..
+                    } = skill_identity::resolve_path_non_waking_with_policy(
+                        &resolved_path,
+                        true,
+                        false,
+                        local_only,
+                    )
+                    else {
+                        continue;
+                    };
+                    let Some(canon_profile) =
+                        skill_identity::canonicalize_dir_non_waking_with_policy(
+                            &linked_profile,
+                            local_only,
+                        )
+                    else {
+                        continue;
+                    };
+                    if !canon_profile.starts_with(&canon_profiles_root)
+                        || canon_profile == canon_profiles_root
+                    {
+                        continue;
+                    }
+                    linked_profile
+                } else if is_dir {
+                    resolved_path
+                } else {
+                    continue;
+                }
             }
-        } else if !meta.file_type().is_dir() {
-            continue;
-        }
+            _ => continue,
+        };
 
         let skills_dir = profile_dir.join("skills");
-        let Ok(skills_meta) = std::fs::symlink_metadata(&skills_dir) else {
-            continue;
-        };
-        if skills_meta.file_type().is_symlink() {
-            let Ok(canon_skills) = dunce::canonicalize(&skills_dir) else {
-                continue;
-            };
-            if !canon_skills.starts_with(&canon_profiles_root) || !canon_skills.is_dir() {
-                continue;
+        let skills_probe = resolved_profile.join("skills");
+        match skill_identity::resolve_path_non_waking_with_policy(
+            &skills_probe,
+            false,
+            false,
+            local_only,
+        ) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind,
+                is_dir,
+                ..
+            } => {
+                if matches!(entry_kind, EntryKind::Symlink | EntryKind::Junction) {
+                    let NonWakingPathStatus::Resolved {
+                        resolved_path: linked_skills,
+                        is_dir: true,
+                        ..
+                    } = skill_identity::resolve_path_non_waking_with_policy(
+                        &resolved_path,
+                        true,
+                        false,
+                        local_only,
+                    )
+                    else {
+                        continue;
+                    };
+                    let Some(canon_skills) =
+                        skill_identity::canonicalize_dir_non_waking_with_policy(
+                            &linked_skills,
+                            local_only,
+                        )
+                    else {
+                        continue;
+                    };
+                    if !canon_skills.starts_with(&canon_profiles_root) {
+                        continue;
+                    }
+                } else if !is_dir {
+                    continue;
+                }
             }
-        } else if !skills_meta.file_type().is_dir() {
-            continue;
+            _ => continue,
         }
 
-        let (parsed_display_name, hidden) = parse_profile_yaml(&profile_dir);
+        let (parsed_display_name, hidden) = parse_profile_yaml(&resolved_profile, local_only);
         let display_label = parsed_display_name.unwrap_or_else(|| name.clone());
         let display_name = format!("Hermes ({display_label})");
-        let no_bundled_skills = profile_dir
-            .join(".no-bundled-skills")
-            .symlink_metadata()
-            .is_ok();
+        let no_bundled_skills = matches!(
+            skill_identity::resolve_path_non_waking_with_policy(
+                &resolved_profile.join(".no-bundled-skills"),
+                false,
+                false,
+                local_only,
+            ),
+            NonWakingPathStatus::Resolved { .. }
+        );
 
         discovered.push(HermesProfileMeta {
             name,
@@ -537,7 +930,15 @@ pub fn discover_and_register_hermes_profiles_at(
     store: &SkillStore,
     hermes_root: &Path,
 ) -> Result<Vec<DeploymentTargetRecord>> {
-    let profiles = discover_hermes_profiles_in_root(hermes_root)?;
+    discover_and_register_hermes_profiles_at_with_policy(store, hermes_root, false)
+}
+
+pub fn discover_and_register_hermes_profiles_at_with_policy(
+    store: &SkillStore,
+    hermes_root: &Path,
+    local_only: bool,
+) -> Result<Vec<DeploymentTargetRecord>> {
+    let profiles = discover_hermes_profiles_in_root_with_policy(hermes_root, local_only)?;
     let now = chrono::Utc::now().timestamp_millis();
     let mut registered = Vec::with_capacity(profiles.len());
 
@@ -573,19 +974,33 @@ pub fn discover_and_register_hermes_profiles_at(
 pub fn discover_and_register_hermes_profiles(
     store: &SkillStore,
 ) -> Result<Vec<DeploymentTargetRecord>> {
-    let Some(hermes_root) = resolve_hermes_home_root(store) else {
+    discover_and_register_hermes_profiles_with_policy(store, false)
+}
+
+pub fn discover_and_register_hermes_profiles_with_policy(
+    store: &SkillStore,
+    local_only: bool,
+) -> Result<Vec<DeploymentTargetRecord>> {
+    let Some(hermes_root) = resolve_hermes_home_root_with_policy(store, local_only) else {
         return Ok(Vec::new());
     };
-    discover_and_register_hermes_profiles_at(store, &hermes_root)
+    discover_and_register_hermes_profiles_at_with_policy(store, &hermes_root, local_only)
 }
 
 /// Build preview records for Hermes named profiles without writing to SQLite
 /// (`CODEX-W2-24`).
 pub fn preview_hermes_profiles(store: &SkillStore) -> Result<Vec<DeploymentTargetRecord>> {
-    let Some(hermes_root) = resolve_hermes_home_root(store) else {
+    preview_hermes_profiles_with_policy(store, false)
+}
+
+pub fn preview_hermes_profiles_with_policy(
+    store: &SkillStore,
+    local_only: bool,
+) -> Result<Vec<DeploymentTargetRecord>> {
+    let Some(hermes_root) = resolve_hermes_home_root_with_policy(store, local_only) else {
         return Ok(Vec::new());
     };
-    let profiles = discover_hermes_profiles_in_root(&hermes_root)?;
+    let profiles = discover_hermes_profiles_in_root_with_policy(&hermes_root, local_only)?;
     let now = chrono::Utc::now().timestamp_millis();
     Ok(profiles
         .into_iter()
@@ -832,13 +1247,24 @@ impl BundledManifest {
         Self { entries }
     }
 
+    /// Read `<skills_dir>/.bundled_manifest` with non-waking validation,
+    /// returning `Err` when protection metadata is offline, cyclic, non-regular,
+    /// or unreadable (while absent manifest returns `Ok(Self::default())`).
+    pub(crate) fn try_load(skills_dir: &Path) -> Result<Self> {
+        let Some(bytes) = read_target_metadata_file_non_waking(
+            skills_dir,
+            &[".bundled_manifest"],
+            MAX_METADATA_FILE_BYTES,
+        )?
+        else {
+            return Ok(Self::default());
+        };
+        Ok(Self::parse(&String::from_utf8_lossy(&bytes)))
+    }
+
     /// Read `<skills_dir>/.bundled_manifest` if present as a regular file.
     pub fn load(skills_dir: &Path) -> Self {
-        let manifest_path = skills_dir.join(".bundled_manifest");
-        let Some(bytes) = read_regular_file_capped(&manifest_path, MAX_METADATA_FILE_BYTES) else {
-            return Self::default();
-        };
-        Self::parse(&String::from_utf8_lossy(&bytes))
+        Self::try_load(skills_dir).unwrap_or_default()
     }
 
     /// Look up a bundled entry by frontmatter `name:` first, then leaf dir name.
@@ -1123,19 +1549,35 @@ impl HubLockIndex {
         }
     }
 
+    /// Read `<skills_dir>/.hub/lock.json` with non-waking intermediate `.hub`
+    /// and leaf validation, returning `Err` when protection metadata is offline,
+    /// cyclic, non-regular, or unreadable (while absent `.hub` or `lock.json`
+    /// returns an empty `Ok(HubLockIndex)`).
+    pub(crate) fn try_load(skills_dir: &Path) -> Result<Self> {
+        let Some(bytes) = read_target_metadata_file_non_waking(
+            skills_dir,
+            &[".hub", "lock.json"],
+            MAX_METADATA_FILE_BYTES,
+        )?
+        else {
+            return Ok(Self {
+                case_insensitive: crate::core::target_registry::dir_uses_case_insensitive_fs(
+                    &skills_dir.to_string_lossy(),
+                ),
+                ..Self::default()
+            });
+        };
+        Ok(Self::parse(&String::from_utf8_lossy(&bytes), skills_dir))
+    }
+
     /// Read `<skills_dir>/.hub/lock.json` if present as a regular file.
     pub fn load(skills_dir: &Path) -> Self {
-        let path = skills_dir.join(".hub").join("lock.json");
-        let Some(bytes) = read_regular_file_capped(&path, MAX_METADATA_FILE_BYTES) else {
-            return Self {
-                case_insensitive:
-                    crate::core::target_registry::dir_uses_case_insensitive_fs(
-                        &skills_dir.to_string_lossy(),
-                    ),
-                ..Self::default()
-            };
-        };
-        Self::parse(&String::from_utf8_lossy(&bytes), skills_dir)
+        Self::try_load(skills_dir).unwrap_or_else(|_| Self {
+            case_insensitive: crate::core::target_registry::dir_uses_case_insensitive_fs(
+                &skills_dir.to_string_lossy(),
+            ),
+            ..Self::default()
+        })
     }
 
     fn set_contains(&self, set: &HashSet<String>, candidate: &str) -> bool {
@@ -1250,13 +1692,22 @@ pub(crate) fn read_curator_ledger_with_limit(
     path: &Path,
     max_tail_bytes: u64,
 ) -> HashMap<String, ProvenanceHintDto> {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let NonWakingPathStatus::Resolved {
+        resolved_path,
+        entry_kind: EntryKind::Other,
+        is_dir: false,
+        ..
+    } = skill_identity::resolve_path_non_waking(path, false, false)
+    else {
+        return HashMap::new();
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&resolved_path) else {
         return HashMap::new();
     };
     if !meta.file_type().is_file() {
         return HashMap::new();
     }
-    let Ok(mut file) = File::open(path) else {
+    let Ok(mut file) = File::open(&resolved_path) else {
         return HashMap::new();
     };
 
@@ -1630,5 +2081,178 @@ not valid json
         let map_mid = read_curator_ledger_with_limit(&ledger, mid_line_tail);
         assert!(!map_mid.contains_key("exact-boundary"));
         assert!(map_mid.contains_key("latest"));
+    }
+
+    #[test]
+    fn w2_r1_hermes_profile_discovery_skips_offline_profile_links_without_waking() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("hermes-offline.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let hermes_root = scratch.path().join("home").join(".hermes");
+        fs::create_dir_all(hermes_root.join("skills")).unwrap();
+
+        let good_profile = hermes_root.join("profiles").join("good-profile");
+        fs::create_dir_all(good_profile.join("skills")).unwrap();
+        fs::write(good_profile.join("profile.yaml"), "display_name: Good\n").unwrap();
+
+        let offline_root = scratch.path().join("offline-wsl-root");
+        fs::create_dir_all(offline_root.join("skills")).unwrap();
+
+        let offline_profile_link = hermes_root.join("profiles").join("p1");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&offline_root, &offline_profile_link).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &offline_profile_link).is_err() {
+                junction::create(&offline_root, &offline_profile_link).unwrap();
+            }
+        }
+
+        let p2_dir = hermes_root.join("profiles").join("p2");
+        fs::create_dir_all(&p2_dir).unwrap();
+        let offline_skills_link = p2_dir.join("skills");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&offline_root, &offline_skills_link).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &offline_skills_link).is_err() {
+                junction::create(&offline_root, &offline_skills_link).unwrap();
+            }
+        }
+
+        let _offline_guard =
+            crate::core::skill_identity::OfflineRootGuard::new(vec![offline_root.clone()]);
+        let access_log = crate::core::skill_identity::FsAccessLogGuard::start();
+
+        let direct = discover_hermes_profiles_in_root(&hermes_root).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].name, "good-profile");
+
+        let preview = preview_hermes_profiles(&store).unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].id, "instance:hermes:profile:good-profile");
+
+        let offline_str = offline_root.to_string_lossy();
+        let touched_offline: Vec<_> = access_log
+            .snapshot()
+            .into_iter()
+            .filter(|p| {
+                let ps = p.to_string_lossy();
+                crate::core::target_registry::same_platform_path(&ps, &offline_str)
+                    || crate::core::target_registry::strip_lexical_prefix(&ps, &offline_str)
+                        .is_some()
+            })
+            .collect();
+        assert!(
+            touched_offline.is_empty(),
+            "Hermes discovery must perform zero OS syscalls on offline root: {touched_offline:?}"
+        );
+    }
+
+    #[test]
+    fn w2_r2_item_d_local_only_hermes_discovery_skips_running_wsl_child_links_with_zero_wsl_access()
+    {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("hermes-local-only.db")).unwrap();
+
+        let hermes_root = scratch.path().join("hermes-local-only");
+        let hermes_skills = hermes_root.join("skills");
+        let local_prof_skills = hermes_root.join("profiles").join("local-prof").join("skills");
+        let hybrid_prof_dir = hermes_root.join("profiles").join("hybrid");
+        fs::create_dir_all(&hermes_skills).unwrap();
+        fs::create_dir_all(&local_prof_skills).unwrap();
+        fs::create_dir_all(&hybrid_prof_dir).unwrap();
+
+        let mut custom_paths = std::collections::HashMap::new();
+        custom_paths.insert(
+            "hermes".to_string(),
+            hermes_skills.to_string_lossy().to_string(),
+        );
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::to_string(&custom_paths).unwrap(),
+            )
+            .unwrap();
+
+        // Two child links pointing at a *running* WSL distro (NO stopped-WSL override!):
+        let wsl_prof_link = hermes_root.join("profiles").join("wsl-prof");
+        let hybrid_skills_link = hybrid_prof_dir.join("skills");
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_dir(
+                r"\\wsl.localhost\RunningDistro\home\u\.hermes\profiles\p1",
+                &wsl_prof_link,
+            );
+            let _ = std::os::windows::fs::symlink_dir(
+                r"\\wsl.localhost\RunningDistro\home\u\.hermes\skills",
+                &hybrid_skills_link,
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                "/mnt/wsl/RunningDistro/home/u/.hermes/profiles/p1",
+                &wsl_prof_link,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "/mnt/wsl/RunningDistro/home/u/.hermes/skills",
+                &hybrid_skills_link,
+            )
+            .unwrap();
+        }
+
+        let access_log = crate::core::skill_identity::FsAccessLogGuard::start();
+
+        // Direct policy check for verbatim UNC & /mnt/wsl paths before any OS syscall.
+        assert!(matches!(
+            crate::core::skill_identity::resolve_path_non_waking_with_policy(
+                Path::new(r"\\?\UNC\wsl.localhost\RunningDistro\home\u\.hermes"),
+                true,
+                true,
+                true,
+            ),
+            NonWakingPathStatus::UnavailableOffline { .. }
+        ));
+        assert!(matches!(
+            crate::core::skill_identity::resolve_path_non_waking_with_policy(
+                Path::new("/mnt/wsl/RunningDistro/home/u/.hermes"),
+                true,
+                true,
+                true,
+            ),
+            NonWakingPathStatus::UnavailableOffline { .. }
+        ));
+
+        let direct = discover_hermes_profiles_in_root_with_policy(&hermes_root, true).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].name, "local-prof");
+
+        let preview = preview_hermes_profiles_with_policy(&store, true).unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].id, "instance:hermes:profile:local-prof");
+
+        let registered =
+            discover_and_register_hermes_profiles_with_policy(&store, true).unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].id, "instance:hermes:profile:local-prof");
+
+        let wsl_accesses: Vec<String> = access_log
+            .snapshot()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| {
+                let low = p.replace('\\', "/").to_ascii_lowercase();
+                low.contains("wsl.localhost")
+                    || low.contains("wsl$/")
+                    || low.starts_with("/mnt/wsl")
+            })
+            .collect();
+        assert!(
+            wsl_accesses.is_empty(),
+            "local-only Hermes discovery must record ZERO OS accesses to any WSL path: {wsl_accesses:?}"
+        );
     }
 }

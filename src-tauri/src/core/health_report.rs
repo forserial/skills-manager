@@ -30,8 +30,8 @@
 //! (`git_fetcher::addresses_shown`). A watched upstream is offered by its id,
 //! so its address as kept is never shown.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -43,13 +43,18 @@ use super::backup_identity::{self, CredentialSource};
 use super::error::{AppError, ErrorKind};
 use super::git_fetcher::addresses_shown;
 use super::local_only::LocalOnly;
+use super::ownership_classifier::{self, OwnershipContext, UnmanagedEntryInput, OWNER_HINT_HINDSIGHT};
 use super::remote_contacts;
 pub use super::remote_contacts::ContactScope;
 use super::repo_lock::RepoLock;
 use super::skill_auto_updater::{self, RoundCounts};
+use super::skill_identity::{self, LibraryIdentityReportDto, NonWakingPathStatus};
 use super::skill_store::{SkillRecord, SkillStore};
 use super::skill_update_merge::pending::PendingMerge;
 use super::source_state;
+use super::sync_engine::EntryKind;
+use super::target_registry::{self, DeploymentTargetRecord, OwnershipClass};
+use super::target_sync;
 use super::update_outcome::UpdateOutcome;
 use super::watched_upstreams::WatchedUpstream;
 use super::{
@@ -75,6 +80,94 @@ pub struct HealthReport {
     /// unannotated git edits (sm-w5y.2). Informational only; never flips
     /// `needs_owner`.
     pub local_edits: LocalEditsHealthSummary,
+    /// Strictly read-only deployment pointer integrity, broken links, and
+    /// library frontmatter identity collision summary (`F5`, `B-8`, `B-11`).
+    #[serde(default)]
+    pub deployment_integrity: DeploymentIntegrityReport,
+}
+
+/// One global/shared deployment whose live pointer status is `foreign_replaced`
+/// or `missing` during read-only inspection (`F5` / `A-5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeploymentIntegrityItem {
+    pub deployment_id: String,
+    pub skill_id: String,
+    pub skill_name: String,
+    pub target_id: String,
+    pub target_label: String,
+    pub target_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_link_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_hint: Option<String>,
+}
+
+/// One positively verified dangling symlink/junction on a reachable target root —
+/// either a tracked deployment (`deployment_id: Some(...)`, remediate via
+/// Forget/Relink) or an unmanaged scanned `target_entries` row (`entry_id: Some(...)`,
+/// remediate via `targets clean-broken <entry_id>`) (`A-6`, `CODEX-W8-W2-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrokenLinkIntegrityItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
+    /// `"tracked_deployment"` or `"unmanaged_entry"`.
+    pub source_kind: String,
+    pub target_id: String,
+    pub target_label: String,
+    pub relative_path: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+}
+
+/// Strictly read-only deployment integrity and skill-identity summary attached
+/// to [`HealthReport`]. Never writes to SQLite or disk, so it works on both
+/// live and `SkillStore::open_read_only` (`PRAGMA query_only = ON`) handles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeploymentIntegrityReport {
+    pub foreign_replaced_count: usize,
+    pub foreign_replaced: Vec<DeploymentIntegrityItem>,
+    pub missing_deployment_count: usize,
+    pub missing_deployments: Vec<DeploymentIntegrityItem>,
+    pub broken_link_count: usize,
+    pub broken_links: Vec<BrokenLinkIntegrityItem>,
+    pub identity_collision_count: usize,
+    pub slug_mismatch_count: usize,
+    pub identity_report: LibraryIdentityReportDto,
+    pub hindsight_diverged_count: usize,
+    #[serde(default)]
+    pub inspection_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inspection_warnings: Vec<String>,
+}
+
+impl Default for DeploymentIntegrityReport {
+    fn default() -> Self {
+        Self {
+            foreign_replaced_count: 0,
+            foreign_replaced: Vec::new(),
+            missing_deployment_count: 0,
+            missing_deployments: Vec::new(),
+            broken_link_count: 0,
+            broken_links: Vec::new(),
+            identity_collision_count: 0,
+            slug_mismatch_count: 0,
+            identity_report: LibraryIdentityReportDto {
+                total_skills_scanned: 0,
+                duplicate_frontmatter_groups: Vec::new(),
+                slug_name_mismatches: Vec::new(),
+            },
+            hindsight_diverged_count: 0,
+            inspection_incomplete: false,
+            inspection_warnings: Vec::new(),
+        }
+    }
 }
 
 /// Non-alarming review summary of local edits in the central library (sm-w5y.2).
@@ -489,6 +582,7 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
     let automatic_rounds = automatic_rounds(store, &reachability, now);
     let legacy_adoption = legacy_adoption(&skills);
     let local_edits = local_edits_health(store, &skills);
+    let deployment_integrity = deployment_integrity_health(store);
 
     Ok(HealthReport {
         generated_at: now.to_rfc3339(),
@@ -503,7 +597,421 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
         automatic_rounds,
         legacy_adoption,
         local_edits,
+        deployment_integrity,
     })
+}
+
+/// Strictly read-only deployment integrity, broken-link, and library identity
+/// inspection (`F5`, `B-8`, `B-11`, `CODEX-W8-W2-1`, `CODEX-W8-W2-13`).
+/// Zero SQLite writes, zero disk writes, strictly non-waking for stopped WSL
+/// distributions, and fail-visible (`inspection_incomplete`) when any probe or
+/// query cannot be completed.
+fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport {
+    let mut report = DeploymentIntegrityReport::default();
+    let mut seen_warnings: HashSet<String> = HashSet::new();
+    let mut push_warning = |report: &mut DeploymentIntegrityReport, msg: String| {
+        report.inspection_incomplete = true;
+        if seen_warnings.insert(msg.clone()) {
+            report.inspection_warnings.push(msg);
+        }
+    };
+
+    // 1. Live read-only pointer check across enabled GlobalAgent & SharedDir targets.
+    match crate::commands::inbox::inspect_deployment_pointers_readonly(store, None) {
+        Ok(pointer_report) => {
+            for skipped in pointer_report.skipped_targets {
+                push_warning(
+                    &mut report,
+                    format!(
+                        "Skipped deployment pointer check on {} ({}): {}",
+                        skipped.display_name, skipped.target_id, skipped.reason
+                    ),
+                );
+            }
+            for warning in pointer_report.unverified_warnings {
+                push_warning(&mut report, warning);
+            }
+            for item in pointer_report.items {
+                if item.is_broken_link {
+                    let already_tracked = report.broken_links.iter().any(|existing| {
+                        skill_identity::same_physical_entry_non_waking(
+                            Path::new(&existing.path),
+                            Path::new(&item.target_path),
+                        )
+                    });
+                    if !already_tracked {
+                        report.broken_links.push(BrokenLinkIntegrityItem {
+                            entry_id: None,
+                            deployment_id: Some(item.deployment_id.clone()),
+                            skill_id: Some(item.skill_id.clone()),
+                            skill_name: Some(item.skill_name.clone()),
+                            source_kind: "tracked_deployment".to_string(),
+                            target_id: item.target_id.clone(),
+                            target_label: item.target_display_name.clone(),
+                            relative_path: item.relative_path.clone(),
+                            path: item.target_path.clone(),
+                            link_target: item.actual_link_target.clone(),
+                        });
+                    }
+                    if item.observed_status == "foreign_replaced" {
+                        report.foreign_replaced.push(DeploymentIntegrityItem {
+                            deployment_id: item.deployment_id,
+                            skill_id: item.skill_id,
+                            skill_name: item.skill_name,
+                            target_id: item.target_id,
+                            target_label: item.target_display_name,
+                            target_path: item.target_path,
+                            actual_link_target: item.actual_link_target,
+                            owner_hint: item.owner_hint,
+                        });
+                    }
+                    continue;
+                }
+
+                let integrity_item = DeploymentIntegrityItem {
+                    deployment_id: item.deployment_id,
+                    skill_id: item.skill_id,
+                    skill_name: item.skill_name,
+                    target_id: item.target_id,
+                    target_label: item.target_display_name,
+                    target_path: item.target_path,
+                    actual_link_target: item.actual_link_target,
+                    owner_hint: item.owner_hint,
+                };
+                match item.observed_status.as_str() {
+                    "foreign_replaced" => report.foreign_replaced.push(integrity_item),
+                    "missing" => report.missing_deployments.push(integrity_item),
+                    _ => {}
+                }
+            }
+        }
+        Err(err) => {
+            log::warn!("health report: could not inspect deployment pointers: {err}");
+            push_warning(
+                &mut report,
+                format!("Could not inspect deployment pointers: {err}"),
+            );
+        }
+    }
+
+    let dep_order = |a: &DeploymentIntegrityItem, b: &DeploymentIntegrityItem| {
+        a.target_label
+            .cmp(&b.target_label)
+            .then_with(|| a.skill_name.cmp(&b.skill_name))
+            .then_with(|| a.deployment_id.cmp(&b.deployment_id))
+    };
+    report.foreign_replaced.sort_by(dep_order);
+    report.missing_deployments.sort_by(dep_order);
+    report.foreign_replaced_count = report.foreign_replaced.len();
+    report.missing_deployment_count = report.missing_deployments.len();
+
+    // 2. Persisted BrokenLink entries still positively dangling on reachable
+    //    non-offline roots, plus Hindsight divergence count.
+    let targets = match store.list_deployment_targets() {
+        Ok(targets) => targets,
+        Err(err) => {
+            log::warn!("health report: could not list deployment targets: {err}");
+            push_warning(
+                &mut report,
+                format!("Could not read deployment targets: {err}"),
+            );
+            Vec::new()
+        }
+    };
+    let target_by_id: HashMap<&str, &DeploymentTargetRecord> =
+        targets.iter().map(|t| (t.id.as_str(), t)).collect();
+    let entries = match store.list_target_entries(None) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("health report: could not list target entries: {err}");
+            push_warning(
+                &mut report,
+                format!("Could not read target entries: {err}"),
+            );
+            Vec::new()
+        }
+    };
+    let effective_home = target_registry::effective_home_dir();
+    let central_skills_dir = central_repo::skills_dir();
+    let mut seen_hindsight_paths: Vec<PathBuf> = Vec::new();
+    let mut root_status_cache: HashMap<String, bool> = HashMap::new();
+
+    for entry in &entries {
+        if entry.ownership_class != OwnershipClass::BrokenLink
+            && entry.owner_hint.as_deref() != Some(OWNER_HINT_HINDSIGHT)
+        {
+            continue;
+        }
+        let Some(target) = target_by_id.get(entry.target_id.as_str()).copied() else {
+            continue;
+        };
+        let effective_root = skill_identity::effective_target_skills_dir(store, target);
+        let root_ok = match root_status_cache.get(&target.id).copied() {
+            Some(ok) => ok,
+            None => {
+                let ok = if effective_root.trim().is_empty() {
+                    push_warning(
+                        &mut report,
+                        format!(
+                            "Skipped entry inspection on {} ({}): empty skills_dir",
+                            target.display_name, target.id
+                        ),
+                    );
+                    false
+                } else if let Some(reason) =
+                    skill_identity::is_offline_or_stopped_wsl_path(&effective_root)
+                {
+                    push_warning(
+                        &mut report,
+                        format!(
+                            "Skipped entry inspection on {} ({}): {reason}",
+                            target.display_name, target.id
+                        ),
+                    );
+                    false
+                } else {
+                    match skill_identity::resolve_path_non_waking(
+                        Path::new(&effective_root),
+                        true,
+                        false,
+                    ) {
+                        NonWakingPathStatus::Resolved { is_dir: true, .. } => true,
+                        NonWakingPathStatus::UnavailableOffline { reason } => {
+                            push_warning(
+                                &mut report,
+                                format!(
+                                    "Skipped entry inspection on {} ({}): {reason}",
+                                    target.display_name, target.id
+                                ),
+                            );
+                            false
+                        }
+                        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                            push_warning(
+                                &mut report,
+                                format!(
+                                    "Skipped entry inspection on {} ({}): target root exceeded symlink hop limit or looped",
+                                    target.display_name, target.id
+                                ),
+                            );
+                            false
+                        }
+                        NonWakingPathStatus::IoError(msg) => {
+                            push_warning(
+                                &mut report,
+                                format!(
+                                    "Skipped entry inspection on {} ({}): {msg}",
+                                    target.display_name, target.id
+                                ),
+                            );
+                            false
+                        }
+                        _ => false,
+                    }
+                };
+                root_status_cache.insert(target.id.clone(), ok);
+                ok
+            }
+        };
+        if !root_ok {
+            continue;
+        }
+
+        let entry_path = if entry.relative_path.trim().is_empty() {
+            PathBuf::from(&entry.found_path)
+        } else {
+            target_sync::safety::join_rel_segments(Path::new(&effective_root), &entry.relative_path)
+        };
+
+        if entry.ownership_class == OwnershipClass::BrokenLink {
+            match skill_identity::resolve_path_non_waking(&entry_path, false, false) {
+                NonWakingPathStatus::Resolved {
+                    resolved_path,
+                    entry_kind: EntryKind::Symlink | EntryKind::Junction,
+                    ..
+                } => match skill_identity::resolve_path_non_waking(&resolved_path, true, false) {
+                    NonWakingPathStatus::Broken {
+                        first_leaf_link_target,
+                    } => {
+                        let already_reported = report.broken_links.iter().any(|existing| {
+                            skill_identity::same_physical_entry_non_waking(
+                                Path::new(&existing.path),
+                                &entry_path,
+                            )
+                        });
+                        if !already_reported {
+                            let link_target = first_leaf_link_target
+                                .as_deref()
+                                .map(ownership_classifier::clean_link_target_display)
+                                .or_else(|| entry.link_target.clone());
+                            report.broken_links.push(BrokenLinkIntegrityItem {
+                                entry_id: Some(entry.id.clone()),
+                                deployment_id: None,
+                                skill_id: None,
+                                skill_name: None,
+                                source_kind: "unmanaged_entry".to_string(),
+                                target_id: target.id.clone(),
+                                target_label: target.display_name.clone(),
+                                relative_path: entry.relative_path.clone(),
+                                path: entry_path.to_string_lossy().to_string(),
+                                link_target,
+                            });
+                        }
+                    }
+                    NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                        push_warning(
+                            &mut report,
+                            format!(
+                                "Skipped broken-link verification for '{}' on {}: symlink chain exceeded hop limit or looped",
+                                entry.relative_path, target.display_name
+                            ),
+                        );
+                    }
+                    NonWakingPathStatus::UnavailableOffline { reason } => {
+                        push_warning(
+                            &mut report,
+                            format!(
+                                "Skipped broken-link verification for '{}' on {}: {reason}",
+                                entry.relative_path, target.display_name
+                            ),
+                        );
+                    }
+                    NonWakingPathStatus::IoError(msg) => {
+                        push_warning(
+                            &mut report,
+                            format!(
+                                "Could not verify link '{}' on {}: {msg}",
+                                entry.relative_path, target.display_name
+                            ),
+                        );
+                    }
+                    // Repaired link or inconclusive missing-tail: do not report as broken.
+                    NonWakingPathStatus::Resolved { .. }
+                    | NonWakingPathStatus::MissingTail { .. } => {}
+                },
+                NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                    push_warning(
+                        &mut report,
+                        format!(
+                            "Skipped broken-link verification for '{}' on {}: path exceeded symlink hop limit or looped",
+                            entry.relative_path, target.display_name
+                        ),
+                    );
+                }
+                NonWakingPathStatus::UnavailableOffline { reason } => {
+                    push_warning(
+                        &mut report,
+                        format!(
+                            "Skipped broken-link verification for '{}' on {}: {reason}",
+                            entry.relative_path, target.display_name
+                        ),
+                    );
+                }
+                NonWakingPathStatus::IoError(msg) => {
+                    push_warning(
+                        &mut report,
+                        format!(
+                            "Could not inspect '{}' on {}: {msg}",
+                            entry.relative_path, target.display_name
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        } else if entry.owner_hint.as_deref() == Some(OWNER_HINT_HINDSIGHT) {
+            if !seen_hindsight_paths
+                .iter()
+                .any(|p| skill_identity::same_physical_entry_non_waking(p, &entry_path))
+            {
+                let mut ctx = OwnershipContext::new(Path::new(&effective_root))
+                    .with_central_skills_dir(&central_skills_dir);
+                if let Some(ref home) = effective_home {
+                    ctx = ctx.with_effective_home(home);
+                }
+                match ownership_classifier::classify_unmanaged_entry(
+                    &ctx,
+                    &UnmanagedEntryInput {
+                        entry_path: &entry_path,
+                        relative_path: &entry.relative_path,
+                        frontmatter_name: entry.frontmatter_name.as_deref(),
+                    },
+                ) {
+                    Ok(dec) => {
+                        if dec.diverged_from_canonical {
+                            report.hindsight_diverged_count += 1;
+                        }
+                    }
+                    Err(err) => {
+                        push_warning(
+                            &mut report,
+                            format!(
+                                "Could not verify Hindsight copy '{}' on {}: {err:#}",
+                                entry.relative_path, target.display_name
+                            ),
+                        );
+                    }
+                }
+                seen_hindsight_paths.push(entry_path);
+            }
+        }
+    }
+
+    // Also probe the well-known Antigravity Hindsight copy even before any scan.
+    if let Some(ref home) = effective_home {
+        let agy_root = home.join(".gemini").join("config").join("skills");
+        let agy_hindsight = agy_root.join("hindsight-coding-agent");
+        if matches!(
+            skill_identity::resolve_path_non_waking(&agy_hindsight, false, false),
+            NonWakingPathStatus::Resolved { is_dir: true, .. }
+        ) && !seen_hindsight_paths
+            .iter()
+            .any(|p| skill_identity::same_physical_entry_non_waking(p, &agy_hindsight))
+        {
+            let ctx = OwnershipContext::new(&agy_root)
+                .with_effective_home(home)
+                .with_central_skills_dir(&central_skills_dir);
+            if let Ok(dec) = ownership_classifier::classify_unmanaged_entry(
+                &ctx,
+                &UnmanagedEntryInput {
+                    entry_path: &agy_hindsight,
+                    relative_path: "hindsight-coding-agent",
+                    frontmatter_name: Some("hindsight-coding-agent"),
+                },
+            ) {
+                if dec.diverged_from_canonical {
+                    report.hindsight_diverged_count += 1;
+                }
+            }
+        }
+    }
+
+    report.broken_links.sort_by(|a, b| {
+        a.target_label
+            .cmp(&b.target_label)
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+            .then_with(|| a.source_kind.cmp(&b.source_kind))
+            .then_with(|| a.deployment_id.cmp(&b.deployment_id))
+            .then_with(|| a.entry_id.cmp(&b.entry_id))
+    });
+    report.broken_link_count = report.broken_links.len();
+
+    // 3. Library-wide frontmatter identity collision & slug mismatch audit.
+    match skill_identity::audit_library_identity(store) {
+        Ok(identity_report) => {
+            report.identity_collision_count = identity_report.duplicate_frontmatter_groups.len();
+            report.slug_mismatch_count = identity_report.slug_name_mismatches.len();
+            report.identity_report = identity_report;
+        }
+        Err(err) => {
+            log::warn!("health report: could not audit library identity: {err}");
+            push_warning(
+                &mut report,
+                format!("Could not audit library identity: {err}"),
+            );
+        }
+    }
+
+    report
 }
 
 /// Review summary of uncheckpointed `local`/`import` edits and unannotated
@@ -1660,5 +2168,356 @@ mod local_edits_tests {
             "pending inbox entries are informational only and must never flip needs_owner"
         );
         assert_eq!(report.local_edits.inbox_pending_count, 3);
+    }
+
+    #[test]
+    fn deployment_integrity_works_read_only_and_reports_foreign_broken_identity_and_hindsight() {
+        use crate::commands::inbox::scan_deployment_target_internal;
+        use crate::core::skill_store::SkillTargetRecord;
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let lib = test_lib();
+        let store = &lib.store;
+        let home = lib._tmp.path().join("home");
+
+        // 1. Seed same-frontmatter-name collision pair: `handoff` and `handoff-2` (both `name: handoff`).
+        let (handoff, _handoff_dir) = insert_skill(store, "handoff", "local");
+        let handoff2_dir = central_repo::skills_dir().join("handoff-2");
+        fs::create_dir_all(&handoff2_dir).unwrap();
+        fs::write(
+            handoff2_dir.join("SKILL.md"),
+            "---\nname: handoff\ndescription: second handoff\n---\nv2\n",
+        )
+        .unwrap();
+        store
+            .insert_skill(&SkillRecord {
+                id: "handoff-2".to_string(),
+                name: "handoff-2".to_string(),
+                description: Some("second handoff".to_string()),
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: handoff2_dir.to_string_lossy().to_string(),
+                content_hash: Some(crate::core::content_hash::hash_directory(&handoff2_dir).unwrap()),
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: Some(1),
+                last_check_error: None,
+            })
+            .unwrap();
+
+        // 2. Seed global:claude_code deployment whose link was repointed to ~/.agents/skills/orca-cli.
+        let claude_skills = home.join(".claude").join("skills");
+        let agents_orca = home.join(".agents").join("skills").join("orca-cli");
+        fs::create_dir_all(&claude_skills).unwrap();
+        fs::create_dir_all(&agents_orca).unwrap();
+        fs::write(agents_orca.join("SKILL.md"), "---\nname: orca-cli\n---\n# orca\n").unwrap();
+
+        let dep_link = claude_skills.join("orca-cli");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&agents_orca, &dep_link).is_err() {
+                junction::create(&agents_orca, &dep_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&agents_orca, &dep_link).unwrap();
+        }
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-orca".to_string(),
+                skill_id: handoff.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: dep_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: handoff.content_hash.clone(),
+            })
+            .unwrap();
+
+        // 3. Seed an unmanaged dangling link in claude_skills and scan it into target_entries.
+        let gone_src = lib._tmp.path().join("gone-health-skill");
+        fs::create_dir_all(&gone_src).unwrap();
+        fs::write(gone_src.join("SKILL.md"), "---\nname: gone\n---\n").unwrap();
+        let broken_link = claude_skills.join("dangling-health");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&gone_src, &broken_link).is_err() {
+                junction::create(&gone_src, &broken_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&gone_src, &broken_link).unwrap();
+        }
+        fs::remove_dir_all(&gone_src).unwrap();
+        scan_deployment_target_internal(store, "global:claude_code").unwrap();
+
+        // Reset deployment status back to stale "ok" to prove read-only HealthReport detects live drift without writing!
+        store
+            .in_write_transaction(|conn| {
+                conn.execute("UPDATE deployments SET status = 'ok'", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        // 4. Seed divergent Hindsight copy in ~/.gemini/config/skills vs ~/.agents/skills.
+        let shared_hindsight = home.join(".agents").join("skills").join("hindsight-coding-agent");
+        let agy_hindsight = home
+            .join(".gemini")
+            .join("config")
+            .join("skills")
+            .join("hindsight-coding-agent");
+        fs::create_dir_all(&shared_hindsight).unwrap();
+        fs::create_dir_all(&agy_hindsight).unwrap();
+        fs::write(
+            shared_hindsight.join("SKILL.md"),
+            "---\nname: hindsight-coding-agent\n---\nshort copy\n",
+        )
+        .unwrap();
+        fs::write(
+            agy_hindsight.join("SKILL.md"),
+            "---\nname: hindsight-coding-agent\n---\ndiverged large copy\n",
+        )
+        .unwrap();
+
+        // Check on live store AND on strictly read-only SkillStore (`PRAGMA query_only = ON`).
+        let live_report = build(store).unwrap();
+        let ro_store = SkillStore::open_read_only(&central_repo::db_path()).unwrap();
+        let ro_report = build(&ro_store).unwrap();
+
+        for report in [&live_report, &ro_report] {
+            assert!(!report.needs_owner);
+            let di = &report.deployment_integrity;
+            assert_eq!(di.foreign_replaced_count, 1);
+            assert_eq!(di.foreign_replaced[0].owner_hint.as_deref(), Some("orca"));
+            assert_eq!(di.broken_link_count, 1);
+            assert_eq!(di.broken_links[0].relative_path, "dangling-health");
+            assert_eq!(di.identity_collision_count, 1);
+            assert_eq!(
+                di.identity_report.duplicate_frontmatter_groups[0].frontmatter_name,
+                "handoff"
+            );
+            assert_eq!(di.slug_mismatch_count, 1);
+            assert_eq!(di.hindsight_diverged_count, 1);
+        }
+
+        // Verify HealthReport did NOT mutate SQLite deployments.status.
+        let deps = store.list_deployments_for_target("global:claude_code").unwrap();
+        assert_eq!(deps[0].status, "ok");
+    }
+
+    #[test]
+    fn w2_r1_deployment_integrity_separates_tracked_broken_links_and_flags_incomplete() {
+        use crate::core::skill_identity::OfflineRootGuard;
+        use crate::core::skill_store::SkillTargetRecord;
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let lib = test_lib();
+        let store = &lib.store;
+        let home = lib._tmp.path().join("home");
+
+        let (sk_broken, _) = insert_skill(store, "tracked-dangling", "local");
+        let (sk_absent, _) = insert_skill(store, "tracked-absent", "local");
+        let (sk_chain, _) = insert_skill(store, "tracked-18hop", "local");
+
+        let claude_skills = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // 1. Tracked dangling symlink -> MUST appear in broken_links with deployment_id: Some(...), NOT missing_deployments.
+        let gone_src = lib._tmp.path().join("gone-tracked-dest");
+        fs::create_dir_all(&gone_src).unwrap();
+        let tracked_dangling_link = claude_skills.join("tracked-dangling");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&gone_src, &tracked_dangling_link).is_err() {
+                junction::create(&gone_src, &tracked_dangling_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&gone_src, &tracked_dangling_link).unwrap();
+        }
+        fs::remove_dir_all(&gone_src).unwrap();
+
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-tracked-dangling".to_string(),
+                skill_id: sk_broken.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: tracked_dangling_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        // 2. Absent tracked deployment (leaf does not exist) -> MUST appear in missing_deployments.
+        let absent_path = claude_skills.join("tracked-absent");
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-tracked-absent".to_string(),
+                skill_id: sk_absent.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: absent_path.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        // 3. 18-hop symlink chain terminating at the real skill dir -> NOT broken, sets inspection_incomplete!
+        let hops_dir = lib._tmp.path().join("health-hops");
+        fs::create_dir_all(&hops_dir).unwrap();
+        let mut prev = PathBuf::from(&sk_chain.central_path);
+        for i in (1..=17).rev() {
+            let hop = hops_dir.join(format!("hop-{i:02}"));
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(&prev, &hop).is_err() {
+                    junction::create(&prev, &hop).unwrap();
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&prev, &hop).unwrap();
+            }
+            prev = hop;
+        }
+        let chain_link = claude_skills.join("tracked-18hop");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&prev, &chain_link).is_err() {
+                junction::create(&prev, &chain_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&prev, &chain_link).unwrap();
+        }
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-tracked-18hop".to_string(),
+                skill_id: sk_chain.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: chain_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        // 4. Offline target root -> sets inspection_incomplete without waking.
+        let offline_root = lib._tmp.path().join("offline-codex-root");
+        fs::create_dir_all(&offline_root).unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:codex".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "codex".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Codex".to_string(),
+                skills_dir: offline_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let _offline = OfflineRootGuard::new(vec![offline_root]);
+        let report = build(store).unwrap();
+        let di = &report.deployment_integrity;
+
+        assert_eq!(
+            di.missing_deployment_count, 1,
+            "only absent deployment belongs in missing_deployments: {:?}",
+            di.missing_deployments
+        );
+        assert_eq!(di.missing_deployments[0].skill_id, sk_absent.id);
+
+        assert_eq!(
+            di.broken_link_count, 1,
+            "tracked dangling link belongs in broken_links (and 18-hop must NOT): {:?}",
+            di.broken_links
+        );
+        assert_eq!(di.broken_links[0].entry_id, None);
+        assert!(di.broken_links[0].deployment_id.is_some());
+        assert_eq!(di.broken_links[0].source_kind, "tracked_deployment");
+        assert_eq!(di.broken_links[0].skill_id.as_deref(), Some(sk_broken.id.as_str()));
+
+        assert!(
+            di.inspection_incomplete,
+            "18-hop chain and offline root must set inspection_incomplete"
+        );
+        assert!(
+            di.inspection_warnings.len() >= 2,
+            "expected warnings for both 18-hop and offline target: {:?}",
+            di.inspection_warnings
+        );
     }
 }

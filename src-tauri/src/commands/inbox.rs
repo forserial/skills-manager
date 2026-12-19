@@ -7,26 +7,36 @@
 //! dispositions (`ignored`, `external_owned`) and tracked deployments survive
 //! rescans and offline roots (`CODEX-11`, `CODEX-12`, `CODEX-13`, `M4`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::core::ownership_classifier::{
+    self, OwnershipContext, UnmanagedEntryInput, OWNER_HINT_BROKEN_LINK, OWNER_HINT_CLAUDE_SYNCED,
+    OWNER_HINT_CODEX_SYSTEM, OWNER_HINT_CUA_DRIVER, OWNER_HINT_DEV_OVERRIDE,
+    OWNER_HINT_HERMES_BUNDLED, OWNER_HINT_HERMES_HUB, OWNER_HINT_HINDSIGHT, OWNER_HINT_ORCA,
+};
+use crate::core::skill_identity::{
+    self, NonWakingPathStatus, PhysicalEntryId, SafeEntryResolution,
+};
 use crate::core::target_registry::hermes_profiles::{
     self, BundledManifest, HubLockIndex, ProvenanceHintDto, TargetRootAccessibility,
 };
 use crate::core::target_registry::{
-    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetEntryRecord, TargetKind,
-    UserDisposition,
+    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, StoredBrokenLinkIdentity,
+    TargetEntryRecord, TargetKind, UserDisposition,
 };
 use crate::core::{
-    baseline, central_repo, content_hash, error::AppError, file_watcher, path_guard, scanner,
-    skill_metadata, skill_placement,
+    baseline, central_repo, content_hash, deployment_diagnostics,
+    error::{AppError, TargetConflictDetail},
+    file_watcher, path_guard, scanner, skill_metadata, skill_placement,
     skill_store::{SkillRecord, SkillStore},
     sync_engine::{self, EntryKind},
-    sync_metadata, target_sync,
+    sync_metadata, target_sync, tool_adapters,
 };
 
 /// Non-dot runtime/dependency directories skipped while scanning any target root.
@@ -65,6 +75,8 @@ pub struct TargetScanSummaryDto {
     pub library_match_count: usize,
     pub library_diverged_count: usize,
     pub third_party_count: usize,
+    #[serde(default)]
+    pub broken_link_count: usize,
     pub pruned_entries: usize,
 }
 
@@ -84,6 +96,12 @@ pub struct InboxItemDto {
     pub matched_skill_id: Option<String>,
     pub matched_skill_name: Option<String>,
     pub user_disposition: UserDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+    #[serde(default)]
+    pub hindsight_diverged: bool,
     pub first_seen_at: i64,
     pub last_seen_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,6 +130,8 @@ pub struct InboxTargetSummaryDto {
     pub library_match_count: usize,
     pub vendor_bundled_count: usize,
     pub third_party_count: usize,
+    #[serde(default)]
+    pub broken_link_count: usize,
     pub ignored_count: usize,
     pub external_owned_count: usize,
 }
@@ -123,9 +143,72 @@ pub struct InboxListDto {
     pub library_match_count: usize,
     pub vendor_bundled_count: usize,
     pub third_party_count: usize,
+    #[serde(default)]
+    pub broken_link_count: usize,
     pub ignored_count: usize,
     pub external_owned_count: usize,
     pub targets: Vec<InboxTargetSummaryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointerReconcileItemDto {
+    pub deployment_id: String,
+    pub skill_id: String,
+    pub skill_name: String,
+    pub target_id: String,
+    pub target_display_name: String,
+    pub target_path: String,
+    pub relative_path: String,
+    pub previous_status: String,
+    pub observed_status: String,
+    pub changed: bool,
+    pub is_broken_link: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_link_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedReconcileTargetDto {
+    pub target_id: String,
+    pub display_name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointerReconcileReportDto {
+    pub dry_run: bool,
+    pub targets_checked: usize,
+    pub deployments_checked: usize,
+    pub updated_count: usize,
+    pub ok_count: usize,
+    pub foreign_replaced_count: usize,
+    pub missing_count: usize,
+    pub broken_link_count: usize,
+    pub skipped_targets: Vec<SkippedReconcileTargetDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified_warnings: Vec<String>,
+    pub items: Vec<PointerReconcileItemDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveBrokenLinkOutcomeDto {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub entry_id: String,
+    pub target_id: String,
+    pub target_display_name: String,
+    pub relative_path: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
+    pub removed_from_disk: bool,
+    pub db_entry_removed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_parent_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +233,14 @@ pub fn discover_hermes_profiles_internal(
     store: &SkillStore,
 ) -> Result<Vec<DeploymentTargetRecord>, AppError> {
     hermes_profiles::discover_and_register_hermes_profiles(store).map_err(AppError::io)
+}
+
+pub fn discover_hermes_profiles_with_policy_internal(
+    store: &SkillStore,
+    local_only: bool,
+) -> Result<Vec<DeploymentTargetRecord>, AppError> {
+    hermes_profiles::discover_and_register_hermes_profiles_with_policy(store, local_only)
+        .map_err(AppError::io)
 }
 
 pub fn register_agent_instance_target_internal(
@@ -245,6 +336,8 @@ struct ObservedSkill {
 struct ObservedDangling {
     relative_path: String,
     found_path: String,
+    link_target: Option<String>,
+    broken_identity: Option<StoredBrokenLinkIdentity>,
 }
 
 struct ObservedRedirectedLink {
@@ -257,6 +350,7 @@ struct WalkOutcome {
     skills: Vec<ObservedSkill>,
     dangling: Vec<ObservedDangling>,
     redirected_links: Vec<ObservedRedirectedLink>,
+    skipped_offline_links: HashSet<String>,
     walk_incomplete: bool,
 }
 
@@ -265,11 +359,22 @@ fn should_skip_scan_name(name: &str) -> bool {
 }
 
 fn is_embedded_bundle_container(root: &Path, dir: &Path) -> bool {
-    dir != root && dir.join("skills").is_dir()
+    dir != root
+        && !matches!(
+            skill_identity::inspect_dir_entry_non_waking(&dir.join("skills")),
+            SafeEntryResolution::Skip
+        )
 }
 
 fn is_link_kind(kind: EntryKind) -> bool {
     matches!(kind, EntryKind::Symlink | EntryKind::Junction)
+}
+
+fn broken_link_kind_str(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Junction => "junction",
+        _ => "symlink",
+    }
 }
 
 fn exact_rel_key(rel: &str) -> String {
@@ -350,8 +455,12 @@ where
         // non-skill directory (e.g. `SKILL.md` renamed to `SKILL.saved`) must retain
         // its own record rather than transferring identity to a folded sibling.
         let old_path_vanished = matches!(
-            std::fs::symlink_metadata(skills_root.join(exact_rel_key(old_rel))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            skill_identity::resolve_path_non_waking(
+                &skills_root.join(exact_rel_key(old_rel)),
+                false,
+                true,
+            ),
+            NonWakingPathStatus::MissingTail { .. }
         );
         let mut eligible: Vec<String> = obs_bucket
             .into_iter()
@@ -381,6 +490,7 @@ fn match_scan_records<'a>(
     preclassified: &[PreclassifiedSkill],
     redirected_links: &[ObservedRedirectedLink],
     dangling: &[ObservedDangling],
+    skipped_offline_links: &HashSet<String>,
     existing_deployments: &'a [DeploymentRecord],
     existing_entries: &'a [TargetEntryRecord],
     case_insensitive: bool,
@@ -394,6 +504,9 @@ fn match_scan_records<'a>(
     }
     for item in dangling {
         observed_exact.insert(exact_rel_key(&item.relative_path));
+    }
+    for rel in skipped_offline_links {
+        observed_exact.insert(exact_rel_key(rel));
     }
 
     let exact_entry_matches: HashSet<String> = existing_entries
@@ -436,9 +549,10 @@ fn walk_target_root_readonly(skills_root: &Path, recursive: bool) -> WalkOutcome
         skills: Vec::new(),
         dangling: Vec::new(),
         redirected_links: Vec::new(),
+        skipped_offline_links: HashSet::new(),
         walk_incomplete: false,
     };
-    let Ok(canon_root) = dunce::canonicalize(skills_root) else {
+    let Some(canon_root) = skill_identity::canonicalize_dir_non_waking(skills_root) else {
         // Root disappeared or became inaccessible between accessibility check
         // and walk start (`CODEX-W2-12`): mark incomplete so no rows are pruned.
         outcome.walk_incomplete = true;
@@ -457,7 +571,9 @@ fn walk_target_root_readonly(skills_root: &Path, recursive: bool) -> WalkOutcome
 
     // Re-confirm root is still present and resolves to the same canonical dir
     // after walking so mid-walk root removal/swap cannot prune valid records.
-    if dunce::canonicalize(skills_root).ok().as_deref() != Some(canon_root.as_path()) {
+    if skill_identity::canonicalize_dir_non_waking(skills_root).as_deref()
+        != Some(canon_root.as_path())
+    {
         outcome.walk_incomplete = true;
     }
 
@@ -475,12 +591,9 @@ fn walk_target_dir_recursive(
     visited: &mut HashSet<PathBuf>,
     out: &mut WalkOutcome,
 ) {
-    let canon_dir = match dunce::canonicalize(dir) {
-        Ok(c) => c,
-        Err(_) => {
-            out.walk_incomplete = true;
-            return;
-        }
+    let Some(canon_dir) = skill_identity::canonicalize_dir_non_waking(dir) else {
+        out.walk_incomplete = true;
+        return;
     };
     if !visited.insert(canon_dir) {
         return;
@@ -493,7 +606,7 @@ fn walk_target_dir_recursive(
             // error or vanished root ancestor makes the walk incomplete (`CODEX-W2-12`).
             if dir == root
                 || err.kind() != std::io::ErrorKind::NotFound
-                || dunce::canonicalize(root).ok().as_deref() != Some(canon_root)
+                || skill_identity::canonicalize_dir_non_waking(root).as_deref() != Some(canon_root)
             {
                 out.walk_incomplete = true;
             }
@@ -516,22 +629,6 @@ fn walk_target_dir_recursive(
         }
 
         let path = entry.path();
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => {
-                out.walk_incomplete = true;
-                continue;
-            }
-        };
-
-        let entry_kind = match sync_engine::entry_kind(&path) {
-            Ok(k) => k,
-            Err(_) => {
-                out.walk_incomplete = true;
-                continue;
-            }
-        };
-
         let rel_path = path
             .strip_prefix(root)
             .ok()
@@ -541,34 +638,98 @@ fn walk_target_dir_recursive(
             continue;
         }
 
-        if is_link_kind(entry_kind) || meta.file_type().is_symlink() {
+        let (resolved_entry, entry_kind, entry_is_dir) =
+            match skill_identity::resolve_path_non_waking(&path, false, false) {
+                NonWakingPathStatus::Resolved {
+                    resolved_path,
+                    entry_kind,
+                    is_dir,
+                    ..
+                } => (resolved_path, entry_kind, is_dir),
+                NonWakingPathStatus::UnavailableOffline { .. } => {
+                    out.skipped_offline_links.insert(rel_path);
+                    continue;
+                }
+                NonWakingPathStatus::Broken { .. }
+                | NonWakingPathStatus::HopLimitOrLoop { .. }
+                | NonWakingPathStatus::MissingTail { .. }
+                | NonWakingPathStatus::IoError(_) => {
+                    out.walk_incomplete = true;
+                    continue;
+                }
+            };
+
+        if is_link_kind(entry_kind) {
             let mode = match entry_kind {
                 EntryKind::Junction => "junction",
                 _ => "symlink",
             };
-            // Only classify a link as confirmed dangling when `read_link` succeeds
-            // and target resolution fails specifically with `NotFound` (`CODEX-W2-12`).
-            if std::fs::read_link(&path).is_err() {
-                out.walk_incomplete = true;
-                continue;
-            }
-            match std::fs::metadata(&path) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match skill_identity::resolve_path_non_waking(&resolved_entry, true, false) {
+                NonWakingPathStatus::UnavailableOffline { .. } => {
+                    // Destination points into a stopped WSL distro / offline root:
+                    // NEVER mark as broken/missing and never wake the distro.
+                    out.skipped_offline_links.insert(rel_path);
+                }
+                NonWakingPathStatus::Broken {
+                    first_leaf_link_target,
+                } => {
+                    let link_target = first_leaf_link_target
+                        .or_else(|| std::fs::read_link(&resolved_entry).ok())
+                        .as_deref()
+                        .map(ownership_classifier::clean_link_target_display)
+                        .filter(|s| !s.trim().is_empty());
+                    let found_path = path.to_string_lossy().to_string();
+                    let parent_phys = resolved_entry
+                        .parent()
+                        .and_then(skill_identity::physical_entry_id_no_follow);
+                    let leaf_phys = skill_identity::physical_entry_id_no_follow(&resolved_entry);
+                    let broken_identity = match (parent_phys, leaf_phys, link_target.as_ref()) {
+                        (Some(parent_id), Some(leaf_id), Some(target_str)) => {
+                            Some(StoredBrokenLinkIdentity {
+                                parent_physical_id: skill_identity::format_physical_entry_id(
+                                    parent_id,
+                                ),
+                                leaf_physical_id: skill_identity::format_physical_entry_id(leaf_id),
+                                entry_kind: broken_link_kind_str(entry_kind).to_string(),
+                                found_path: found_path.clone(),
+                                link_target: target_str.clone(),
+                            })
+                        }
+                        _ => {
+                            out.walk_incomplete = true;
+                            None
+                        }
+                    };
                     out.dangling.push(ObservedDangling {
                         relative_path: rel_path,
-                        found_path: path.to_string_lossy().to_string(),
+                        found_path,
+                        link_target,
+                        broken_identity,
                     });
                 }
-                Err(_) => {
+                NonWakingPathStatus::HopLimitOrLoop { .. }
+                | NonWakingPathStatus::MissingTail { .. }
+                | NonWakingPathStatus::IoError(_) => {
+                    // Exceeding MAX_LINK_HOPS (16) or hitting a transient I/O error
+                    // cannot prove the destination is dangling (hop 17+ may resolve
+                    // to a live skill or stopped WSL root). Fail closed: mark the
+                    // walk incomplete and preserve any prior persisted observation
+                    // (`CODEX-W8-W2-1`, `AGY-W8-W2-6`).
+                    out.skipped_offline_links.insert(rel_path);
                     out.walk_incomplete = true;
                 }
-                Ok(target_meta) if target_meta.is_dir() => {
-                    if scanner::has_safe_skill_marker(&path)
-                        && skill_metadata::is_valid_skill_dir(&path)
+                NonWakingPathStatus::Resolved {
+                    resolved_path: target_resolved,
+                    is_dir: true,
+                    ..
+                } => {
+                    if scanner::has_safe_skill_marker(&target_resolved)
+                        && skill_metadata::is_valid_skill_dir(&target_resolved)
                     {
-                        let parsed = skill_metadata::parse_skill_md(&path);
-                        let raw_hash = content_hash::hash_directory(&path).ok();
-                        let eol_hash = content_hash::hash_directory_eol_insensitive(&path).ok();
+                        let parsed = skill_metadata::parse_skill_md(&target_resolved);
+                        let raw_hash = content_hash::hash_directory(&target_resolved).ok();
+                        let eol_hash =
+                            content_hash::hash_directory_eol_insensitive(&target_resolved).ok();
                         out.skills.push(ObservedSkill {
                             relative_path: rel_path,
                             found_path: path.to_string_lossy().to_string(),
@@ -582,10 +743,10 @@ fn walk_target_dir_recursive(
                     } else if recursive {
                         // Only recurse through an in-tree category symlink strictly inside `root`.
                         // Never traverse symlinks pointing outside the target root.
-                        let stays_in_root = dunce::canonicalize(&path)
-                            .ok()
-                            .is_some_and(|ct| ct.starts_with(canon_root) && ct != canon_root);
-                        if stays_in_root && !is_embedded_bundle_container(root, &path) {
+                        let stays_in_root =
+                            skill_identity::canonicalize_dir_non_waking(&target_resolved)
+                                .is_some_and(|ct| ct.starts_with(canon_root) && ct != canon_root);
+                        if stays_in_root && !is_embedded_bundle_container(root, &target_resolved) {
                             walk_target_dir_recursive(
                                 root, canon_root, &path, true, visited, out,
                             );
@@ -604,7 +765,7 @@ fn walk_target_dir_recursive(
                         });
                     }
                 }
-                Ok(_) => {
+                NonWakingPathStatus::Resolved { is_dir: false, .. } => {
                     out.redirected_links.push(ObservedRedirectedLink {
                         relative_path: rel_path,
                         found_path: path.to_string_lossy().to_string(),
@@ -615,14 +776,16 @@ fn walk_target_dir_recursive(
             continue;
         }
 
-        if !meta.file_type().is_dir() {
+        if !entry_is_dir {
             continue;
         }
 
-        if scanner::has_safe_skill_marker(&path) && skill_metadata::is_valid_skill_dir(&path) {
-            let parsed = skill_metadata::parse_skill_md(&path);
-            let raw_hash = content_hash::hash_directory(&path).ok();
-            let eol_hash = content_hash::hash_directory_eol_insensitive(&path).ok();
+        if scanner::has_safe_skill_marker(&resolved_entry)
+            && skill_metadata::is_valid_skill_dir(&resolved_entry)
+        {
+            let parsed = skill_metadata::parse_skill_md(&resolved_entry);
+            let raw_hash = content_hash::hash_directory(&resolved_entry).ok();
+            let eol_hash = content_hash::hash_directory_eol_insensitive(&resolved_entry).ok();
             out.skills.push(ObservedSkill {
                 relative_path: rel_path,
                 found_path: path.to_string_lossy().to_string(),
@@ -636,7 +799,7 @@ fn walk_target_dir_recursive(
             continue;
         }
 
-        if recursive && !is_embedded_bundle_container(root, &path) {
+        if recursive && !is_embedded_bundle_container(root, &resolved_entry) {
             walk_target_dir_recursive(root, canon_root, &path, true, visited, out);
         }
     }
@@ -662,14 +825,17 @@ struct LibraryIndex<'a> {
 
 impl<'a> LibraryIndex<'a> {
     fn new(all_managed: &'a [SkillRecord]) -> Self {
-        let central_root_canon = dunce::canonicalize(central_repo::skills_dir()).ok();
+        let central_root_canon =
+            skill_identity::canonicalize_dir_non_waking(&central_repo::skills_dir());
         let mut canonical_by_id = HashMap::with_capacity(all_managed.len());
         let mut by_canonical_central = HashMap::with_capacity(all_managed.len());
         let mut by_raw_hash: HashMap<&'a str, Vec<&'a SkillRecord>> = HashMap::new();
         let mut by_slug_lower: HashMap<String, Vec<&'a SkillRecord>> = HashMap::new();
 
         for skill in all_managed {
-            if let Ok(canon) = dunce::canonicalize(&skill.central_path) {
+            if let Some(canon) =
+                skill_identity::canonicalize_dir_non_waking(Path::new(&skill.central_path))
+            {
                 canonical_by_id.insert(skill.id.as_str(), canon.clone());
                 by_canonical_central.entry(canon).or_insert(skill);
             }
@@ -735,7 +901,7 @@ impl<'a> LibraryIndex<'a> {
     /// inside `central_repo::skills_dir()` and equals a known managed skill.
     fn match_central_symlink(&self, link_path: &Path) -> Option<&'a SkillRecord> {
         let central_root = self.central_root_canon.as_ref()?;
-        let resolved = dunce::canonicalize(link_path).ok()?;
+        let resolved = skill_identity::canonicalize_dir_non_waking(link_path)?;
         if !resolved.starts_with(central_root) || resolved == *central_root {
             return None;
         }
@@ -746,9 +912,14 @@ impl<'a> LibraryIndex<'a> {
         let Some(expected) = self.canonical_by_id.get(skill_id) else {
             return false;
         };
-        dunce::canonicalize(link_path)
-            .ok()
-            .is_some_and(|resolved| &resolved == expected)
+        match skill_identity::resolve_path_non_waking(link_path, true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => skill_identity::same_physical_dir_root_non_waking(&resolved_path, expected),
+            _ => false,
+        }
     }
 
     fn eol_hash_for_skill(&mut self, skill: &'a SkillRecord) -> Option<String> {
@@ -955,7 +1126,29 @@ struct PreclassifiedSkill {
     obs: ObservedSkill,
     central_link_skill_id: Option<String>,
     central_link_source_hash: Option<String>,
-    real_dir_class: Option<(OwnershipClass, Option<String>)>,
+    ownership_class: OwnershipClass,
+    matched_skill_id: Option<String>,
+    owner_hint: Option<String>,
+    link_target: Option<String>,
+    default_disposition: UserDisposition,
+    deterministic_classification: bool,
+}
+
+struct PreclassifiedWalk {
+    skills: Vec<PreclassifiedSkill>,
+    dangling: Vec<ObservedDangling>,
+    redirected_links: Vec<ObservedRedirectedLink>,
+    skipped_offline_links: HashSet<String>,
+    scan_complete: bool,
+}
+
+struct ResolvedEntryUpdate {
+    ownership_class: OwnershipClass,
+    matched_skill_id: Option<String>,
+    owner_hint: Option<String>,
+    link_target: Option<String>,
+    user_disposition: UserDisposition,
+    force_write_class_and_disposition: bool,
 }
 
 fn empty_offline_summary(target: &DeploymentTargetRecord, skip_reason: String) -> TargetScanSummaryDto {
@@ -975,67 +1168,401 @@ fn empty_offline_summary(target: &DeploymentTargetRecord, skip_reason: String) -
         library_match_count: 0,
         library_diverged_count: 0,
         third_party_count: 0,
+        broken_link_count: 0,
         pruned_entries: 0,
     }
 }
 
+fn increment_summary_class(summary: &mut TargetScanSummaryDto, class: OwnershipClass) {
+    match class {
+        OwnershipClass::AgentAuthored => summary.agent_authored_count += 1,
+        OwnershipClass::VendorBundled => summary.vendor_bundled_count += 1,
+        OwnershipClass::VendorBundledEdited => summary.vendor_bundled_edited_count += 1,
+        OwnershipClass::LibraryMatch => summary.library_match_count += 1,
+        OwnershipClass::LibraryDiverged => summary.library_diverged_count += 1,
+        OwnershipClass::ThirdParty => summary.third_party_count += 1,
+        OwnershipClass::BrokenLink => summary.broken_link_count += 1,
+        OwnershipClass::Archived | OwnershipClass::Stray => {}
+    }
+}
+
+fn check_scan_root_non_waking(effective_root: &str) -> Result<(), String> {
+    if let Some(distro) = hermes_profiles::is_stopped_wsl_path(effective_root) {
+        return Err(format!("wsl_distro_stopped:{distro}"));
+    }
+    match skill_identity::resolve_path_non_waking(Path::new(effective_root), true, false) {
+        NonWakingPathStatus::Resolved { is_dir: true, .. } => Ok(()),
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            if let Some(distro) = target_registry::wsl_distro_from_unc_path(effective_root) {
+                Err(format!("wsl_distro_stopped:{distro}"))
+            } else {
+                Err(reason)
+            }
+        }
+        _ => Err("root_inaccessible".to_string()),
+    }
+}
+
+fn default_disposition_for_class(
+    class: OwnershipClass,
+    owner_hint: Option<&str>,
+) -> UserDisposition {
+    match class {
+        OwnershipClass::VendorBundled => UserDisposition::ExternalOwned,
+        OwnershipClass::ThirdParty => match owner_hint {
+            Some(
+                OWNER_HINT_ORCA
+                | OWNER_HINT_HINDSIGHT
+                | OWNER_HINT_CUA_DRIVER
+                | OWNER_HINT_DEV_OVERRIDE
+                | OWNER_HINT_CLAUDE_SYNCED
+                | OWNER_HINT_CODEX_SYSTEM
+                | OWNER_HINT_HERMES_BUNDLED
+                | OWNER_HINT_HERMES_HUB,
+            ) => UserDisposition::ExternalOwned,
+            _ => UserDisposition::Inbox,
+        },
+        OwnershipClass::BrokenLink
+        | OwnershipClass::AgentAuthored
+        | OwnershipClass::VendorBundledEdited
+        | OwnershipClass::LibraryDiverged
+        | OwnershipClass::LibraryMatch
+        | OwnershipClass::Archived
+        | OwnershipClass::Stray => UserDisposition::Inbox,
+    }
+}
+
+fn entry_has_explicit_disposition(
+    prev: &TargetEntryRecord,
+    explicit_dispositions: &BTreeMap<String, String>,
+) -> bool {
+    explicit_dispositions.contains_key(&prev.id)
+        || prev.user_disposition == UserDisposition::Ignored
+        || prev.user_disposition
+            != default_disposition_for_class(prev.ownership_class, prev.owner_hint.as_deref())
+}
+
+fn resolve_rescan_entry_state(
+    existing: Option<&TargetEntryRecord>,
+    new_class: OwnershipClass,
+    new_matched_skill_id: Option<String>,
+    new_owner_hint: Option<String>,
+    new_link_target: Option<String>,
+    default_disposition: UserDisposition,
+    deterministic: bool,
+    explicit_dispositions: &BTreeMap<String, String>,
+) -> ResolvedEntryUpdate {
+    let Some(prev) = existing else {
+        return ResolvedEntryUpdate {
+            ownership_class: new_class,
+            matched_skill_id: new_matched_skill_id,
+            owner_hint: new_owner_hint,
+            link_target: new_link_target,
+            user_disposition: default_disposition,
+            force_write_class_and_disposition: false,
+        };
+    };
+
+    let is_explicit = entry_has_explicit_disposition(prev, explicit_dispositions);
+
+    // Transition 1: healthy entry broke and became a dangling link.
+    // Refresh live disk ownership metadata while preserving any explicit operator
+    // disposition (`CODEX-W8-W2-14`); automatically assigned dispositions move to `Inbox`.
+    if prev.ownership_class != OwnershipClass::BrokenLink && new_class == OwnershipClass::BrokenLink
+    {
+        let next_disposition = if is_explicit {
+            prev.user_disposition
+        } else {
+            UserDisposition::Inbox
+        };
+        return ResolvedEntryUpdate {
+            ownership_class: OwnershipClass::BrokenLink,
+            matched_skill_id: None,
+            owner_hint: new_owner_hint.or_else(|| Some(OWNER_HINT_BROKEN_LINK.to_string())),
+            link_target: new_link_target,
+            user_disposition: next_disposition,
+            force_write_class_and_disposition: true,
+        };
+    }
+
+    // Transition 2: previously broken link was repaired and now resolves cleanly.
+    // Refresh live disk ownership metadata while preserving explicit operator
+    // dispositions (`CODEX-W8-W2-14`); automatic `Inbox` returns to classifier default.
+    if prev.ownership_class == OwnershipClass::BrokenLink && new_class != OwnershipClass::BrokenLink
+    {
+        let next_disposition = if is_explicit {
+            prev.user_disposition
+        } else {
+            default_disposition
+        };
+        return ResolvedEntryUpdate {
+            ownership_class: new_class,
+            matched_skill_id: new_matched_skill_id,
+            owner_hint: new_owner_hint,
+            link_target: new_link_target,
+            user_disposition: next_disposition,
+            force_write_class_and_disposition: true,
+        };
+    }
+
+    // Steady state: preserve explicit operator disposition overrides while
+    // refreshing deterministic ownership metadata (`owner_hint`, `link_target`).
+    if prev.user_disposition == UserDisposition::ExternalOwned {
+        if deterministic {
+            return ResolvedEntryUpdate {
+                ownership_class: new_class,
+                matched_skill_id: prev.matched_skill_id.clone(),
+                owner_hint: new_owner_hint.or_else(|| prev.owner_hint.clone()),
+                link_target: new_link_target,
+                user_disposition: UserDisposition::ExternalOwned,
+                force_write_class_and_disposition: true,
+            };
+        }
+        return ResolvedEntryUpdate {
+            ownership_class: prev.ownership_class,
+            matched_skill_id: prev.matched_skill_id.clone(),
+            owner_hint: prev.owner_hint.clone(),
+            link_target: new_link_target.or_else(|| prev.link_target.clone()),
+            user_disposition: prev.user_disposition,
+            force_write_class_and_disposition: false,
+        };
+    }
+
+    ResolvedEntryUpdate {
+        ownership_class: new_class,
+        matched_skill_id: new_matched_skill_id,
+        owner_hint: new_owner_hint,
+        link_target: new_link_target,
+        user_disposition: prev.user_disposition,
+        force_write_class_and_disposition: false,
+    }
+}
+
+fn upsert_target_entry_scan_in_conn(
+    conn: &rusqlite::Connection,
+    entry: &TargetEntryRecord,
+    force_write_class_and_disposition: bool,
+) -> rusqlite::Result<String> {
+    if !force_write_class_and_disposition {
+        let saved = target_registry::upsert_target_entry_observation_in_conn(conn, entry)?;
+        return Ok(saved.id);
+    }
+
+    let relative_path = target_registry::normalize_relative_path(&entry.relative_path);
+    let existing_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM target_entries WHERE id = ?1 AND target_id = ?2",
+            params![entry.id, entry.target_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    if let Some(existing_id) = existing_id {
+        conn.execute(
+            "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2 AND id != ?3",
+            params![entry.target_id, relative_path, existing_id],
+        )?;
+        conn.execute(
+            "UPDATE target_entries
+             SET relative_path = ?1,
+                 found_path = ?2,
+                 frontmatter_name = COALESCE(?3, frontmatter_name),
+                 fingerprint = ?4,
+                 ownership_class = ?5,
+                 matched_skill_id = ?6,
+                 user_disposition = ?7,
+                 owner_hint = ?8,
+                 link_target = ?9,
+                 last_seen_at = ?10
+             WHERE id = ?11",
+            params![
+                relative_path,
+                entry.found_path,
+                entry.frontmatter_name,
+                entry.fingerprint,
+                entry.ownership_class.as_str(),
+                entry.matched_skill_id,
+                entry.user_disposition.as_str(),
+                entry.owner_hint,
+                entry.link_target,
+                entry.last_seen_at,
+                existing_id,
+            ],
+        )?;
+        target_registry::bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
+        return Ok(existing_id);
+    }
+
+    let saved = target_registry::upsert_target_entry_observation_in_conn(conn, entry)?;
+    Ok(saved.id)
+}
+
 fn preclassify_walk(
-    walk: WalkOutcome,
+    mut walk: WalkOutcome,
     skills_root: &Path,
     index: &mut LibraryIndex<'_>,
-) -> (Vec<PreclassifiedSkill>, Vec<ObservedDangling>, Vec<ObservedRedirectedLink>, bool) {
-    let bundled_manifest = BundledManifest::load(skills_root);
-    let hub_lock = HubLockIndex::load(skills_root);
+) -> PreclassifiedWalk {
+    let bundled_manifest = match BundledManifest::try_load(skills_root) {
+        Ok(manifest) => manifest,
+        Err(_) => {
+            // Inaccessible / offline / cyclic `.bundled_manifest`: mark scan
+            // incomplete without touching any offline root (`CODEX-W8-W2-7`).
+            walk.walk_incomplete = true;
+            BundledManifest::default()
+        }
+    };
+    let hub_lock = match HubLockIndex::try_load(skills_root) {
+        Ok(lock) => lock,
+        Err(_) => {
+            // Inaccessible / offline / cyclic `.hub` or `.hub/lock.json`: mark
+            // scan incomplete without touching any offline root (`CODEX-W8-W2-7`).
+            walk.walk_incomplete = true;
+            HubLockIndex::default()
+        }
+    };
+    let effective_home = target_registry::effective_home_dir();
+    let central_skills_dir = central_repo::skills_dir();
+
+    let mut ownership_ctx = OwnershipContext::new(skills_root)
+        .with_bundled_manifest(&bundled_manifest)
+        .with_hub_lock(&hub_lock)
+        .with_central_skills_dir(&central_skills_dir);
+    if let Some(ref home) = effective_home {
+        ownership_ctx = ownership_ctx.with_effective_home(home);
+    }
 
     let mut preclassified = Vec::with_capacity(walk.skills.len());
     for obs in walk.skills {
+        let entry_path = Path::new(&obs.found_path);
         if obs.is_link {
-            let matched = index.match_central_symlink(Path::new(&obs.found_path));
+            let matched = index.match_central_symlink(entry_path);
             let central_link_skill_id = matched.map(|m| m.id.clone());
             let central_link_source_hash = matched.and_then(|m| m.content_hash.clone());
-            preclassified.push(PreclassifiedSkill {
-                obs,
-                central_link_skill_id,
-                central_link_source_hash,
-                real_dir_class: None,
-            });
-        } else {
-            let classification = if let Some(origin_hash) =
-                bundled_manifest.lookup(obs.frontmatter_name.as_deref(), &obs.leaf_name)
-            {
-                let untouched = origin_hash.is_some_and(|hash| {
-                    hermes_profiles::hermes_matches_origin_hash(Path::new(&obs.found_path), hash)
+            if central_link_skill_id.is_some() {
+                preclassified.push(PreclassifiedSkill {
+                    obs,
+                    central_link_skill_id,
+                    central_link_source_hash,
+                    ownership_class: OwnershipClass::LibraryMatch,
+                    matched_skill_id: None,
+                    owner_hint: None,
+                    link_target: None,
+                    default_disposition: UserDisposition::Inbox,
+                    deterministic_classification: false,
                 });
-                if untouched {
-                    (OwnershipClass::VendorBundled, None)
-                } else {
-                    (OwnershipClass::VendorBundledEdited, None)
-                }
-            } else if hub_lock.is_hub_installed(
-                &obs.relative_path,
-                obs.frontmatter_name.as_deref(),
-                &obs.leaf_name,
-            ) {
-                (OwnershipClass::ThirdParty, None)
-            } else {
-                index.classify_real_dir(&obs)
-            };
+                continue;
+            }
+
+            let decision = ownership_classifier::classify_unmanaged_entry(
+                &ownership_ctx,
+                &UnmanagedEntryInput {
+                    entry_path,
+                    relative_path: &obs.relative_path,
+                    frontmatter_name: obs.frontmatter_name.as_deref(),
+                },
+            );
+            let (ownership_class, owner_hint, link_target, default_disposition, deterministic) =
+                match decision {
+                    Ok(dec) => match dec.classification {
+                        Some(classified) => (
+                            classified.ownership_class,
+                            Some(classified.owner_hint),
+                            dec.link_target,
+                            classified.default_disposition,
+                            true,
+                        ),
+                        None => (
+                            OwnershipClass::ThirdParty,
+                            None,
+                            dec.link_target,
+                            UserDisposition::Inbox,
+                            false,
+                        ),
+                    },
+                    Err(_) => (
+                        OwnershipClass::ThirdParty,
+                        None,
+                        None,
+                        UserDisposition::Inbox,
+                        false,
+                    ),
+                };
 
             preclassified.push(PreclassifiedSkill {
                 obs,
                 central_link_skill_id: None,
                 central_link_source_hash: None,
-                real_dir_class: Some(classification),
+                ownership_class,
+                matched_skill_id: None,
+                owner_hint,
+                link_target,
+                default_disposition,
+                deterministic_classification: deterministic,
             });
+            continue;
+        }
+
+        let decision = ownership_classifier::classify_unmanaged_entry(
+            &ownership_ctx,
+            &UnmanagedEntryInput {
+                entry_path,
+                relative_path: &obs.relative_path,
+                frontmatter_name: obs.frontmatter_name.as_deref(),
+            },
+        );
+        match decision {
+            Ok(dec) if dec.classification.is_some() => {
+                let classified = dec.classification.expect("checked is_some");
+                preclassified.push(PreclassifiedSkill {
+                    obs,
+                    central_link_skill_id: None,
+                    central_link_source_hash: None,
+                    ownership_class: classified.ownership_class,
+                    matched_skill_id: None,
+                    owner_hint: Some(classified.owner_hint),
+                    link_target: dec.link_target,
+                    default_disposition: classified.default_disposition,
+                    deterministic_classification: true,
+                });
+            }
+            Ok(dec) => {
+                let (ownership_class, matched_skill_id) = index.classify_real_dir(&obs);
+                preclassified.push(PreclassifiedSkill {
+                    obs,
+                    central_link_skill_id: None,
+                    central_link_source_hash: None,
+                    ownership_class,
+                    matched_skill_id,
+                    owner_hint: None,
+                    link_target: dec.link_target,
+                    default_disposition: UserDisposition::Inbox,
+                    deterministic_classification: false,
+                });
+            }
+            Err(_) => {
+                let (ownership_class, matched_skill_id) = index.classify_real_dir(&obs);
+                preclassified.push(PreclassifiedSkill {
+                    obs,
+                    central_link_skill_id: None,
+                    central_link_source_hash: None,
+                    ownership_class,
+                    matched_skill_id,
+                    owner_hint: None,
+                    link_target: None,
+                    default_disposition: UserDisposition::Inbox,
+                    deterministic_classification: false,
+                });
+            }
         }
     }
 
-    (
-        preclassified,
-        walk.dangling,
-        walk.redirected_links,
-        !walk.walk_incomplete,
-    )
+    PreclassifiedWalk {
+        skills: preclassified,
+        dangling: walk.dangling,
+        redirected_links: walk.redirected_links,
+        skipped_offline_links: walk.skipped_offline_links,
+        scan_complete: !walk.walk_incomplete,
+    }
 }
 
 fn deployment_needs_base_heal(dep: &DeploymentRecord) -> bool {
@@ -1148,29 +1675,23 @@ pub fn scan_deployment_target_preview_internal(
     store: &SkillStore,
     target: &DeploymentTargetRecord,
 ) -> Result<TargetScanSummaryDto, AppError> {
-    match hermes_profiles::check_target_root_accessibility(&target.skills_dir) {
-        TargetRootAccessibility::WslDistroStopped(distro) => {
-            return Ok(empty_offline_summary(
-                target,
-                format!("wsl_distro_stopped:{distro}"),
-            ));
-        }
-        TargetRootAccessibility::Inaccessible => {
-            return Ok(empty_offline_summary(
-                target,
-                "root_inaccessible".to_string(),
-            ));
-        }
-        TargetRootAccessibility::Accessible => {}
+    let effective_skills_dir = skill_identity::effective_target_skills_dir(store, target);
+    if let Err(skip_reason) = check_scan_root_non_waking(&effective_skills_dir) {
+        return Ok(empty_offline_summary(target, skip_reason));
     }
 
-    let skills_root = Path::new(&target.skills_dir);
+    let skills_root = Path::new(&effective_skills_dir);
     let recursive = target.recursive_scan || target.agent_key == "hermes";
     let walk = walk_target_root_readonly(skills_root, recursive);
     let all_managed = store.get_all_skills().map_err(AppError::db)?;
     let mut index = LibraryIndex::new(&all_managed);
-    let (preclassified, dangling, redirected, scan_complete) =
-        preclassify_walk(walk, skills_root, &mut index);
+    let PreclassifiedWalk {
+        skills: preclassified,
+        dangling,
+        redirected_links: redirected,
+        skipped_offline_links,
+        scan_complete,
+    } = preclassify_walk(walk, skills_root, &mut index);
 
     let existing_deployments = store
         .list_deployments_for_target(&target.id)
@@ -1178,7 +1699,10 @@ pub fn scan_deployment_target_preview_internal(
     let existing_entries = store
         .list_target_entries(Some(&target.id))
         .map_err(AppError::db)?;
-    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
+    let explicit_dispositions = store
+        .list_explicit_entry_dispositions()
+        .map_err(AppError::db)?;
+    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&effective_skills_dir);
 
     let MatchedScanRecords {
         dep_by_exact,
@@ -1188,6 +1712,7 @@ pub fn scan_deployment_target_preview_internal(
         &preclassified,
         &redirected,
         &dangling,
+        &skipped_offline_links,
         &existing_deployments,
         &existing_entries,
         case_insensitive,
@@ -1210,6 +1735,7 @@ pub fn scan_deployment_target_preview_internal(
         library_match_count: 0,
         library_diverged_count: 0,
         third_party_count: 0,
+        broken_link_count: 0,
         pruned_entries: 0,
     };
 
@@ -1230,47 +1756,68 @@ pub fn scan_deployment_target_preview_internal(
             }
             continue;
         }
-        if let Some(entry) = existing_entry.filter(|e| {
-            matches!(
-                e.user_disposition,
-                UserDisposition::ExternalOwned | UserDisposition::Ignored
-            )
-        }) {
-            seen_entry_ids.insert(entry.id.clone());
-            continue;
-        }
-        if obs.is_link {
-            if item.central_link_skill_id.is_some() {
-                summary.reconciled_symlinks += 1;
-                summary.tracked_deployments += 1;
-            } else {
-                if let Some(entry) = existing_entry {
-                    seen_entry_ids.insert(entry.id.clone());
-                }
-                summary.third_party_count += 1;
+        if obs.is_link && item.central_link_skill_id.is_some() {
+            if let Some(entry) = existing_entry.filter(|e| {
+                matches!(
+                    e.user_disposition,
+                    UserDisposition::ExternalOwned | UserDisposition::Ignored
+                )
+            }) {
+                seen_entry_ids.insert(entry.id.clone());
+                continue;
             }
+            summary.reconciled_symlinks += 1;
+            summary.tracked_deployments += 1;
             continue;
         }
-        let (ownership_class, _) = item
-            .real_dir_class
-            .clone()
-            .unwrap_or((OwnershipClass::AgentAuthored, None));
-        match ownership_class {
-            OwnershipClass::AgentAuthored => summary.agent_authored_count += 1,
-            OwnershipClass::VendorBundled => summary.vendor_bundled_count += 1,
-            OwnershipClass::VendorBundledEdited => summary.vendor_bundled_edited_count += 1,
-            OwnershipClass::LibraryMatch => summary.library_match_count += 1,
-            OwnershipClass::LibraryDiverged => summary.library_diverged_count += 1,
-            OwnershipClass::ThirdParty => summary.third_party_count += 1,
-            OwnershipClass::BrokenLink | OwnershipClass::Archived | OwnershipClass::Stray => {}
-        }
+
+        let resolved = resolve_rescan_entry_state(
+            existing_entry,
+            item.ownership_class,
+            item.matched_skill_id.clone(),
+            item.owner_hint.clone(),
+            item.link_target.clone(),
+            item.default_disposition,
+            item.deterministic_classification,
+            &explicit_dispositions,
+        );
         if let Some(entry) = existing_entry {
             seen_entry_ids.insert(entry.id.clone());
+        }
+        if resolved.user_disposition != UserDisposition::Ignored {
+            increment_summary_class(&mut summary, resolved.ownership_class);
         }
     }
 
     for item in &dangling {
         let exact_key = exact_rel_key(&item.relative_path);
+        if dep_by_exact.contains_key(&exact_key) {
+            if let Some(entry) = entry_by_exact.get(&exact_key).copied() {
+                seen_entry_ids.insert(entry.id.clone());
+            }
+            continue;
+        }
+        let existing_entry = entry_by_exact.get(&exact_key).copied();
+        let resolved = resolve_rescan_entry_state(
+            existing_entry,
+            OwnershipClass::BrokenLink,
+            None,
+            Some(OWNER_HINT_BROKEN_LINK.to_string()),
+            item.link_target.clone(),
+            UserDisposition::Inbox,
+            true,
+            &explicit_dispositions,
+        );
+        if let Some(entry) = existing_entry {
+            seen_entry_ids.insert(entry.id.clone());
+        }
+        if resolved.user_disposition != UserDisposition::Ignored {
+            increment_summary_class(&mut summary, resolved.ownership_class);
+        }
+    }
+
+    for rel in &skipped_offline_links {
+        let exact_key = exact_rel_key(rel);
         if let Some(entry) = entry_by_exact.get(&exact_key).copied() {
             seen_entry_ids.insert(entry.id.clone());
         }
@@ -1283,6 +1830,21 @@ pub fn scan_deployment_target_preview_internal(
             {
                 summary.pruned_entries += 1;
             }
+        }
+    }
+
+    if matches!(target.kind, TargetKind::GlobalAgent | TargetKind::SharedDir)
+        && store
+            .get_deployment_target(&target.id)
+            .map_err(AppError::db)?
+            .is_some()
+    {
+        let reconcile_report =
+            reconcile_global_deployment_pointers_internal(store, Some(&target.id), true)?;
+        if !reconcile_report.skipped_targets.is_empty()
+            || !reconcile_report.unverified_warnings.is_empty()
+        {
+            summary.complete = false;
         }
     }
 
@@ -1335,36 +1897,46 @@ fn scan_deployment_target_unlocked(
     target_id: &str,
     max_attempts: usize,
 ) -> Result<TargetScanSummaryDto, AppError> {
-
     let attempts = max_attempts.max(1);
     for attempt in 0..attempts {
-        // Atomically snapshot `(target, pre_walk_epoch)` from ONE consistent
-        // SQLite read transaction so a concurrent target relocation or config
-        // change cannot split the two reads (`CODEX-W2-11`, `R2-08`).
-        let (target, pre_walk_epoch) = store
-            .get_deployment_target_with_epoch(target_id)
-            .map_err(AppError::db)?
-            .ok_or_else(|| {
-                AppError::not_found(format!("Deployment target not found: {target_id}"))
-            })?;
+        // Atomically snapshot `(target, pre_walk_epoch)` (and global tool settings
+        // when expanding a `global://<tool>` placeholder) from ONE consistent
+        // SQLite read transaction so a concurrent target relocation or adapter
+        // override change cannot split the reads (`CODEX-W2-11`, `R2-08`, `R2-09`).
+        let (target, pre_walk_epoch, effective_skills_dir) = {
+            let (base_target, base_epoch) = store
+                .get_deployment_target_with_epoch(target_id)
+                .map_err(AppError::db)?
+                .ok_or_else(|| {
+                    AppError::not_found(format!("Deployment target not found: {target_id}"))
+                })?;
+            if base_target.kind == TargetKind::GlobalAgent
+                && base_target.instance_key.is_none()
+                && base_target.skills_dir.trim().starts_with("global://")
+            {
+                let snapshot = store
+                    .snapshot_deployment_targets_with_epochs(target_id)
+                    .map_err(AppError::db)?;
+                let (t, epoch) = snapshot.primary.ok_or_else(|| {
+                    AppError::not_found(format!("Deployment target not found: {target_id}"))
+                })?;
+                let eff = skill_identity::effective_target_skills_dir_from_settings(
+                    &snapshot.tool_settings,
+                    &t,
+                );
+                (t, epoch, eff)
+            } else {
+                let eff = base_target.skills_dir.clone();
+                (base_target, base_epoch, eff)
+            }
+        };
 
-        match hermes_profiles::check_target_root_accessibility(&target.skills_dir) {
-            TargetRootAccessibility::WslDistroStopped(distro) => {
-                return Ok(empty_offline_summary(
-                    &target,
-                    format!("wsl_distro_stopped:{distro}"),
-                ));
-            }
-            TargetRootAccessibility::Inaccessible => {
-                return Ok(empty_offline_summary(
-                    &target,
-                    "root_inaccessible".to_string(),
-                ));
-            }
-            TargetRootAccessibility::Accessible => {}
+        if let Err(skip_reason) = check_scan_root_non_waking(&effective_skills_dir) {
+            let _ = store.set_target_scan_incomplete(&target.id, true);
+            return Ok(empty_offline_summary(&target, skip_reason));
         }
 
-        let skills_root = Path::new(&target.skills_dir);
+        let skills_root = Path::new(&effective_skills_dir);
         #[cfg(test)]
         invoke_after_root_check_hook(skills_root);
 
@@ -1374,12 +1946,17 @@ fn scan_deployment_target_unlocked(
         let all_managed = store.get_all_skills().map_err(AppError::db)?;
         let mut index = LibraryIndex::new(&all_managed);
         let case_insensitive =
-            target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
+            target_registry::dir_uses_case_insensitive_fs(&effective_skills_dir);
 
         // Pre-classify each observed skill off the SQLite write lock so disk hashing
         // never holds the DB mutex.
-        let (preclassified, dangling, redirected_links, scan_complete) =
-            preclassify_walk(walk, skills_root, &mut index);
+        let PreclassifiedWalk {
+            skills: preclassified,
+            dangling,
+            redirected_links,
+            skipped_offline_links,
+            scan_complete,
+        } = preclassify_walk(walk, skills_root, &mut index);
 
         #[cfg(test)]
         invoke_after_scan_walk_hook(&target.id);
@@ -1401,6 +1978,7 @@ fn scan_deployment_target_unlocked(
             library_match_count: 0,
             library_diverged_count: 0,
             third_party_count: 0,
+            broken_link_count: 0,
             pruned_entries: 0,
         };
 
@@ -1412,18 +1990,24 @@ fn scan_deployment_target_unlocked(
 
         let tx_outcome = store
             .in_write_transaction(|conn| {
-                // Durable cross-process fencing (`AGY-W2-6`, `CODEX-W2-11`, `R2-08`):
+                // Durable cross-process fencing (`AGY-W2-6`, `CODEX-W2-11`, `R2-08`, `R2-09`):
                 // reject stale disk observations if another process/scan mutated
-                // this target, relocated its root, or changed its config since
-                // `(target, pre_walk_epoch)` was snapshotted.
+                // this target, relocated its root, or changed its global adapter config.
                 let current_epoch =
                     target_registry::read_target_mutation_epoch_in_conn(conn, &target.id)?;
                 let live_target = target_registry::get_deployment_target_in_conn(conn, &target.id)?;
                 let Some(live_target) = live_target else {
                     return Ok(ScanTxOutcome::TargetDeleted);
                 };
+                let live_tool_settings =
+                    tool_adapters::GlobalToolSettingsSnapshot::read_in_conn(conn)?;
+                let live_effective_dir = skill_identity::effective_target_skills_dir_from_settings(
+                    &live_tool_settings,
+                    &live_target,
+                );
                 if current_epoch != pre_walk_epoch
                     || live_target.skills_dir != target.skills_dir
+                    || live_effective_dir != effective_skills_dir
                     || live_target.disabled_dir != target.disabled_dir
                     || live_target.recursive_scan != target.recursive_scan
                 {
@@ -1434,6 +2018,8 @@ fn scan_deployment_target_unlocked(
                     target_registry::list_deployments_for_target_in_conn(conn, &target.id)?;
                 let existing_entries =
                     target_registry::list_target_entries_in_conn(conn, Some(&target.id))?;
+                let explicit_dispositions =
+                    target_registry::read_explicit_entry_dispositions_in_conn(conn)?;
 
                 // Exclude disabled deployments (`!dep.enabled`) from active
                 // `skills_dir` matching so toggled-off skills in `skills-disabled`
@@ -1448,6 +2034,7 @@ fn scan_deployment_target_unlocked(
                     &preclassified,
                     &redirected_links,
                     &dangling,
+                    &skipped_offline_links,
                     &existing_deployments,
                     &existing_entries,
                     case_insensitive,
@@ -1513,7 +2100,7 @@ fn scan_deployment_target_unlocked(
                             source_hash: existing_dep.source_hash.clone(),
                             deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
                         };
-                        target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                        target_registry::upsert_deployment_observation_with_scoped_legacy_sync_in_conn(
                             conn, &updated, false,
                         )?;
 
@@ -1530,45 +2117,45 @@ fn scan_deployment_target_unlocked(
                         continue;
                     }
 
-                    // 2. Honor protected user dispositions (`ExternalOwned` / `Ignored`, `CODEX-11`).
-                    if let Some(existing) = existing_entry {
-                        if matches!(
-                            existing.user_disposition,
-                            UserDisposition::ExternalOwned | UserDisposition::Ignored
-                        ) {
-                            seen_entry_ids.insert(existing.id.clone());
-                            let observation = TargetEntryRecord {
-                                id: existing.id.clone(),
-                                target_id: target.id.clone(),
-                                relative_path: obs.relative_path.clone(),
-                                found_path: obs.found_path.clone(),
-                                frontmatter_name: obs
-                                    .frontmatter_name
-                                    .clone()
-                                    .or_else(|| existing.frontmatter_name.clone()),
-                                fingerprint: obs
-                                    .eol_hash
-                                    .clone()
-                                    .or_else(|| obs.raw_hash.clone()),
-                                ownership_class: existing.ownership_class,
-                                matched_skill_id: existing.matched_skill_id.clone(),
-                                user_disposition: existing.user_disposition,
-                                owner_hint: existing.owner_hint.clone(),
-                                link_target: existing.link_target.clone(),
-                                first_seen_at: existing.first_seen_at,
-                                last_seen_at: now,
-                            };
-                            target_registry::upsert_target_entry_observation_in_conn(
-                                conn,
-                                &observation,
-                            )?;
-                            continue;
-                        }
-                    }
-
-                    // 3. Untracked symlink or junction.
+                    // 2. Untracked symlink pointing into central library -> reconcile deployment
+                    //    unless explicitly protected (`ExternalOwned` / `Ignored`, `CODEX-11`).
                     if obs.is_link {
                         if let Some(skill_id) = item.central_link_skill_id.as_deref() {
+                            if let Some(existing) = existing_entry.filter(|e| {
+                                matches!(
+                                    e.user_disposition,
+                                    UserDisposition::ExternalOwned | UserDisposition::Ignored
+                                )
+                            }) {
+                                seen_entry_ids.insert(existing.id.clone());
+                                let observation = TargetEntryRecord {
+                                    id: existing.id.clone(),
+                                    target_id: target.id.clone(),
+                                    relative_path: obs.relative_path.clone(),
+                                    found_path: obs.found_path.clone(),
+                                    frontmatter_name: obs
+                                        .frontmatter_name
+                                        .clone()
+                                        .or_else(|| existing.frontmatter_name.clone()),
+                                    fingerprint: obs
+                                        .eol_hash
+                                        .clone()
+                                        .or_else(|| obs.raw_hash.clone()),
+                                    ownership_class: existing.ownership_class,
+                                    matched_skill_id: existing.matched_skill_id.clone(),
+                                    user_disposition: existing.user_disposition,
+                                    owner_hint: existing.owner_hint.clone(),
+                                    link_target: existing.link_target.clone(),
+                                    first_seen_at: existing.first_seen_at,
+                                    last_seen_at: now,
+                                };
+                                target_registry::upsert_target_entry_observation_in_conn(
+                                    conn,
+                                    &observation,
+                                )?;
+                                continue;
+                            }
+
                             let dep = DeploymentRecord {
                                 id: uuid::Uuid::new_v4().to_string(),
                                 skill_id: skill_id.to_string(),
@@ -1584,7 +2171,7 @@ fn scan_deployment_target_unlocked(
                                 deployed_tree_oid: None,
                             };
                             let saved =
-                                target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                                target_registry::upsert_deployment_observation_with_scoped_legacy_sync_in_conn(
                                     conn, &dep, false,
                                 )?;
                             seen_deployment_ids.insert(saved.id);
@@ -1593,63 +2180,27 @@ fn scan_deployment_target_unlocked(
                             if let Some(shadow) = existing_entry {
                                 target_registry::delete_target_entry_in_conn(conn, &shadow.id)?;
                             }
-                        } else {
-                            // Foreign symlink pointing outside central library: strictly ThirdParty,
-                            // NEVER fall back to name/hash library matching (`CODEX-12`).
-                            if let Some(existing) = existing_entry {
-                                seen_entry_ids.insert(existing.id.clone());
-                            }
-                            summary.third_party_count += 1;
-                            let entry = TargetEntryRecord {
-                                id: existing_entry
-                                    .map(|e| e.id.clone())
-                                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                                target_id: target.id.clone(),
-                                relative_path: obs.relative_path.clone(),
-                                found_path: obs.found_path.clone(),
-                                frontmatter_name: obs.frontmatter_name.clone(),
-                                fingerprint: obs
-                                    .eol_hash
-                                    .clone()
-                                    .or_else(|| obs.raw_hash.clone()),
-                                ownership_class: OwnershipClass::ThirdParty,
-                                matched_skill_id: None,
-                                user_disposition: UserDisposition::Inbox,
-                                owner_hint: None,
-                                link_target: None,
-                                first_seen_at: existing_entry
-                                    .map(|e| e.first_seen_at)
-                                    .unwrap_or(now),
-                                last_seen_at: now,
-                            };
-                            target_registry::upsert_target_entry_observation_in_conn(conn, &entry)?;
+                            continue;
                         }
-                        continue;
                     }
 
-                    // 4. Untracked real directory.
-                    let (ownership_class, matched_skill_id) = item
-                        .real_dir_class
-                        .clone()
-                        .unwrap_or((OwnershipClass::AgentAuthored, None));
-
-                    match ownership_class {
-                        OwnershipClass::AgentAuthored => summary.agent_authored_count += 1,
-                        OwnershipClass::VendorBundled => summary.vendor_bundled_count += 1,
-                        OwnershipClass::VendorBundledEdited => {
-                            summary.vendor_bundled_edited_count += 1
-                        }
-                        OwnershipClass::LibraryMatch => summary.library_match_count += 1,
-                        OwnershipClass::LibraryDiverged => summary.library_diverged_count += 1,
-                        OwnershipClass::ThirdParty => summary.third_party_count += 1,
-                        OwnershipClass::BrokenLink
-                        | OwnershipClass::Archived
-                        | OwnershipClass::Stray => {}
+                    // 3. Unmanaged entry (external link or real directory) classified via
+                    //    `core::ownership_classifier` + `LibraryIndex`, honoring persisted
+                    //    operator dispositions and state transitions (`B-8`, `F4`, `CODEX-W8-W2-14`).
+                    let resolved = resolve_rescan_entry_state(
+                        existing_entry,
+                        item.ownership_class,
+                        item.matched_skill_id.clone(),
+                        item.owner_hint.clone(),
+                        item.link_target.clone(),
+                        item.default_disposition,
+                        item.deterministic_classification,
+                        &explicit_dispositions,
+                    );
+                    if resolved.user_disposition != UserDisposition::Ignored {
+                        increment_summary_class(&mut summary, resolved.ownership_class);
                     }
 
-                    if let Some(existing) = existing_entry {
-                        seen_entry_ids.insert(existing.id.clone());
-                    }
                     let entry = TargetEntryRecord {
                         id: existing_entry
                             .map(|e| e.id.clone())
@@ -1657,20 +2208,34 @@ fn scan_deployment_target_unlocked(
                         target_id: target.id.clone(),
                         relative_path: obs.relative_path.clone(),
                         found_path: obs.found_path.clone(),
-                        frontmatter_name: obs.frontmatter_name.clone(),
+                        frontmatter_name: obs
+                            .frontmatter_name
+                            .clone()
+                            .or_else(|| existing_entry.and_then(|e| e.frontmatter_name.clone())),
                         fingerprint: obs.eol_hash.clone().or_else(|| obs.raw_hash.clone()),
-                        ownership_class,
-                        matched_skill_id,
-                        user_disposition: UserDisposition::Inbox,
-                        owner_hint: None,
-                        link_target: None,
+                        ownership_class: resolved.ownership_class,
+                        matched_skill_id: resolved.matched_skill_id,
+                        user_disposition: resolved.user_disposition,
+                        owner_hint: resolved.owner_hint,
+                        link_target: resolved.link_target,
                         first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
                         last_seen_at: now,
                     };
-                    target_registry::upsert_target_entry_observation_in_conn(conn, &entry)?;
+                    let saved_id = upsert_target_entry_scan_in_conn(
+                        conn,
+                        &entry,
+                        resolved.force_write_class_and_disposition,
+                    )?;
+                    if entry.ownership_class != OwnershipClass::BrokenLink {
+                        target_registry::prune_broken_link_identities_in_conn(
+                            conn,
+                            &[saved_id.clone()],
+                        )?;
+                    }
+                    seen_entry_ids.insert(saved_id);
                 }
 
-                // 5. Mark redirected non-skill symlinks replacing tracked deployments as `foreign_replaced`.
+                // 4. Mark redirected non-skill symlinks replacing tracked deployments as `foreign_replaced`.
                 for redirected in &redirected_links {
                     let exact_key = exact_rel_key(&redirected.relative_path);
                     if let Some(existing_dep) = dep_by_exact.get(&exact_key).copied() {
@@ -1692,14 +2257,17 @@ fn scan_deployment_target_unlocked(
                                 source_hash: existing_dep.source_hash.clone(),
                                 deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
                             };
-                            target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                            target_registry::upsert_deployment_observation_with_scoped_legacy_sync_in_conn(
                                 conn, &updated, false,
                             )?;
                         }
                     }
                 }
 
-                // 6. Mark dangling tracked symlinks/junctions as `missing` (`CODEX-13`).
+                // 5. Dangling symlinks/junctions:
+                //    - Tracked deployments -> mark `missing` (`CODEX-13`).
+                //    - Unmanaged dangling links -> record as `OwnershipClass::BrokenLink`
+                //      with `owner_hint = "broken_link"` and `link_target` (`B-8`, `F4`).
                 for item in &dangling {
                     let exact_key = exact_rel_key(&item.relative_path);
                     if let Some(existing_dep) = dep_by_exact.get(&exact_key).copied() {
@@ -1718,13 +2286,89 @@ fn scan_deployment_target_unlocked(
                                 source_hash: existing_dep.source_hash.clone(),
                                 deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
                             };
-                            target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                            target_registry::upsert_deployment_observation_with_scoped_legacy_sync_in_conn(
                                 conn, &updated, false,
                             )?;
                         }
+                        if let Some(existing) = entry_by_exact.get(&exact_key).copied() {
+                            seen_entry_ids.insert(existing.id.clone());
+                        }
+                        continue;
                     }
-                    if let Some(existing) = entry_by_exact.get(&exact_key).copied() {
-                        seen_entry_ids.insert(existing.id.clone());
+
+                    let Some(ref broken_identity) = item.broken_identity else {
+                        // Physical identity could not be captured at scan time:
+                        // fail closed rather than persisting an unverifiable
+                        // cleanup candidate (`CODEX-W8-W2-2`).
+                        if let Some(existing) = entry_by_exact.get(&exact_key).copied() {
+                            seen_entry_ids.insert(existing.id.clone());
+                            target_registry::prune_broken_link_identities_in_conn(
+                                conn,
+                                &[existing.id.clone()],
+                            )?;
+                        }
+                        continue;
+                    };
+
+                    let existing_entry = entry_by_exact.get(&exact_key).copied();
+                    let resolved = resolve_rescan_entry_state(
+                        existing_entry,
+                        OwnershipClass::BrokenLink,
+                        None,
+                        Some(OWNER_HINT_BROKEN_LINK.to_string()),
+                        item.link_target.clone(),
+                        UserDisposition::Inbox,
+                        true,
+                        &explicit_dispositions,
+                    );
+                    if resolved.user_disposition != UserDisposition::Ignored {
+                        increment_summary_class(&mut summary, resolved.ownership_class);
+                    }
+                    let entry = TargetEntryRecord {
+                        id: existing_entry
+                            .map(|e| e.id.clone())
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                        target_id: target.id.clone(),
+                        relative_path: item.relative_path.clone(),
+                        found_path: item.found_path.clone(),
+                        frontmatter_name: existing_entry.and_then(|e| e.frontmatter_name.clone()),
+                        fingerprint: None,
+                        ownership_class: resolved.ownership_class,
+                        matched_skill_id: None,
+                        user_disposition: resolved.user_disposition,
+                        owner_hint: resolved.owner_hint,
+                        link_target: resolved.link_target,
+                        first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
+                        last_seen_at: now,
+                    };
+                    let saved_id = upsert_target_entry_scan_in_conn(
+                        conn,
+                        &entry,
+                        resolved.force_write_class_and_disposition,
+                    )?;
+                    if entry.ownership_class == OwnershipClass::BrokenLink {
+                        target_registry::upsert_broken_link_identity_in_conn(
+                            conn,
+                            &saved_id,
+                            broken_identity,
+                        )?;
+                    } else {
+                        target_registry::prune_broken_link_identities_in_conn(
+                            conn,
+                            &[saved_id.clone()],
+                        )?;
+                    }
+                    seen_entry_ids.insert(saved_id);
+                }
+
+                // 6. Preserve entries/deployments whose link target is on a stopped WSL distro.
+                for rel in &skipped_offline_links {
+                    let exact_key = exact_rel_key(rel);
+                    if let Some(dep) = dep_by_exact.get(&exact_key).copied() {
+                        seen_deployment_ids.insert(dep.id.clone());
+                    }
+                    if let Some(entry) = entry_by_exact.get(&exact_key).copied() {
+                        seen_entry_ids.insert(entry.id.clone());
                     }
                 }
 
@@ -1749,7 +2393,7 @@ fn scan_deployment_target_unlocked(
                                 source_hash: existing_dep.source_hash.clone(),
                                 deployed_tree_oid: existing_dep.deployed_tree_oid.clone(),
                             };
-                            target_registry::upsert_deployment_with_legacy_sync_in_conn(
+                            target_registry::upsert_deployment_observation_with_scoped_legacy_sync_in_conn(
                                 conn, &updated, false,
                             )?;
                         }
@@ -1767,6 +2411,11 @@ fn scan_deployment_target_unlocked(
                     }
                 }
 
+                target_registry::set_target_scan_incomplete_in_conn(
+                    conn,
+                    &target.id,
+                    !scan_complete,
+                )?;
                 target_registry::bump_target_mutation_epoch_in_conn(conn, &target.id)?;
                 Ok(ScanTxOutcome::Committed(auto_heal_dep_ids))
             })
@@ -1782,12 +2431,32 @@ fn scan_deployment_target_unlocked(
                 if attempt + 1 < attempts {
                     continue;
                 }
+                let _ = store.set_target_scan_incomplete(&target.id, true);
                 summary.complete = false;
                 summary.skip_reason = Some("stale_scan_epoch".to_string());
                 return Ok(summary);
             }
             ScanTxOutcome::Committed(auto_heal_dep_ids) => {
-                auto_heal_equal_legacy_copies(store, &target, &auto_heal_dep_ids);
+                let mut healed_target = target.clone();
+                healed_target.skills_dir = effective_skills_dir;
+                auto_heal_equal_legacy_copies(store, &healed_target, &auto_heal_dep_ids);
+                if matches!(target.kind, TargetKind::GlobalAgent | TargetKind::SharedDir) {
+                    #[cfg(test)]
+                    invoke_before_post_scan_reconcile_hook(&target.id);
+                    let reconcile_report = reconcile_global_deployment_pointers_internal(
+                        store,
+                        Some(&target.id),
+                        false,
+                    )?;
+                    if !reconcile_report.skipped_targets.is_empty()
+                        || !reconcile_report.unverified_warnings.is_empty()
+                    {
+                        summary.complete = false;
+                        store
+                            .set_target_scan_incomplete(&target.id, true)
+                            .map_err(AppError::db)?;
+                    }
+                }
                 return Ok(summary);
             }
         }
@@ -1875,8 +2544,11 @@ pub fn list_inbox_items_internal(
     let mut total_library_match = 0usize;
     let mut total_vendor_bundled = 0usize;
     let mut total_third_party = 0usize;
+    let mut total_broken_links = 0usize;
     let mut total_ignored = 0usize;
     let mut total_external_owned = 0usize;
+    let effective_home = target_registry::effective_home_dir();
+    let central_skills_dir = central_repo::skills_dir();
 
     for entry in entries {
         let Some(target) = target_map.get(&entry.target_id) else {
@@ -1898,6 +2570,7 @@ pub fn list_inbox_items_internal(
                 library_match_count: 0,
                 vendor_bundled_count: 0,
                 third_party_count: 0,
+                broken_link_count: 0,
                 ignored_count: 0,
                 external_owned_count: 0,
             });
@@ -1910,6 +2583,17 @@ pub fn list_inbox_items_internal(
             UserDisposition::ExternalOwned => {
                 summary.external_owned_count += 1;
                 total_external_owned += 1;
+                match entry.ownership_class {
+                    OwnershipClass::VendorBundled => {
+                        summary.vendor_bundled_count += 1;
+                        total_vendor_bundled += 1;
+                    }
+                    OwnershipClass::ThirdParty => {
+                        summary.third_party_count += 1;
+                        total_third_party += 1;
+                    }
+                    _ => {}
+                }
             }
             UserDisposition::Inbox => match entry.ownership_class {
                 OwnershipClass::AgentAuthored => {
@@ -1937,7 +2621,9 @@ pub fn list_inbox_items_internal(
                     total_third_party += 1;
                 }
                 OwnershipClass::BrokenLink => {
+                    summary.broken_link_count += 1;
                     summary.inbox_count += 1;
+                    total_broken_links += 1;
                 }
                 OwnershipClass::Archived | OwnershipClass::Stray => {}
             },
@@ -1945,7 +2631,11 @@ pub fn list_inbox_items_internal(
 
         let disposition_visible = match entry.user_disposition {
             UserDisposition::Inbox => true,
-            UserDisposition::Ignored | UserDisposition::ExternalOwned => include_ignored,
+            UserDisposition::ExternalOwned => {
+                include_ignored
+                    || (include_bundled && entry.ownership_class == OwnershipClass::VendorBundled)
+            }
+            UserDisposition::Ignored => include_ignored,
         };
         if !disposition_visible {
             continue;
@@ -1958,12 +2648,11 @@ pub fn list_inbox_items_internal(
             continue;
         }
 
+        let effective_root = skill_identity::effective_target_skills_dir(store, target);
         let provenance = if target.agent_key == "hermes" {
             let ledger = ledger_cache.entry(target.id.clone()).or_insert_with(|| {
-                if hermes_profiles::check_target_root_accessibility(&target.skills_dir)
-                    == TargetRootAccessibility::Accessible
-                {
-                    hermes_profiles::read_curator_ledger(Path::new(&target.skills_dir))
+                if check_scan_root_non_waking(&effective_root).is_ok() {
+                    hermes_profiles::read_curator_ledger(Path::new(&effective_root))
                 } else {
                     HashMap::new()
                 }
@@ -1984,10 +2673,34 @@ pub fn list_inbox_items_internal(
             .and_then(|id| skill_names.get(id))
             .cloned();
 
+        let hindsight_diverged = if entry.owner_hint.as_deref() == Some(OWNER_HINT_HINDSIGHT)
+            && check_scan_root_non_waking(&effective_root).is_ok()
+        {
+            let mut ctx = OwnershipContext::new(Path::new(&effective_root))
+                .with_central_skills_dir(&central_skills_dir);
+            if let Some(ref home) = effective_home {
+                ctx = ctx.with_effective_home(home);
+            }
+            ownership_classifier::classify_unmanaged_entry(
+                &ctx,
+                &UnmanagedEntryInput {
+                    entry_path: Path::new(&entry.found_path),
+                    relative_path: &entry.relative_path,
+                    frontmatter_name: entry.frontmatter_name.as_deref(),
+                },
+            )
+            .map(|dec| dec.diverged_from_canonical)
+            .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let mut target_for_eval = target.clone();
+        target_for_eval.skills_dir = effective_root;
         let (can_link, cannot_link_reason, default_binding_mode) =
             evaluate_inbox_link_eligibility(
                 store,
-                target,
+                &target_for_eval,
                 &entry,
                 &mut unsupported_link_cache,
                 &mut protection_guard_cache,
@@ -2008,6 +2721,9 @@ pub fn list_inbox_items_internal(
             matched_skill_id: entry.matched_skill_id,
             matched_skill_name,
             user_disposition: entry.user_disposition,
+            owner_hint: entry.owner_hint,
+            link_target: entry.link_target,
+            hindsight_diverged,
             first_seen_at: entry.first_seen_at,
             last_seen_at: entry.last_seen_at,
             provenance,
@@ -2027,6 +2743,7 @@ pub fn list_inbox_items_internal(
         library_match_count: total_library_match,
         vendor_bundled_count: total_vendor_bundled,
         third_party_count: total_third_party,
+        broken_link_count: total_broken_links,
         ignored_count: total_ignored,
         external_owned_count: total_external_owned,
         targets: target_summaries,
@@ -3169,6 +3886,1822 @@ pub fn bind_diverged_inbox_entry_as_copy_internal(
         .map_err(|err| AppError::internal(format!("{err:#}")))
 }
 
+// ── Fast global & shared pointer-only reconciliation (F5 / A-5) ──
+
+#[derive(Debug, Clone)]
+struct PointerReconcileTargetFence {
+    target_id: String,
+    kind: TargetKind,
+    agent_key: String,
+    skills_dir: String,
+    effective_skills_dir: String,
+    enabled: bool,
+    observed_epoch: u64,
+    uses_global_placeholder: bool,
+    override_skills_dir: Option<String>,
+    custom_tool_def: Option<tool_adapters::CustomToolDef>,
+    tool_disabled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPointerUpdate {
+    deployment_id: String,
+    skill_id: String,
+    target_id: String,
+    target_kind: TargetKind,
+    agent_key: String,
+    target_path: String,
+    mode: String,
+    observed_status: String,
+    observed_reason: Option<String>,
+}
+
+struct PointerInspectionPlan {
+    report: PointerReconcileReportDto,
+    fences: Vec<PointerReconcileTargetFence>,
+    updates: Vec<PendingPointerUpdate>,
+}
+
+fn build_pointer_target_fence(
+    target: &DeploymentTargetRecord,
+    observed_epoch: u64,
+    effective_skills_dir: &str,
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
+) -> PointerReconcileTargetFence {
+    let is_global_primary = target.kind == TargetKind::GlobalAgent && target.instance_key.is_none();
+    let adapter = is_global_primary
+        .then(|| tool_settings.find_adapter(&target.agent_key))
+        .flatten();
+    PointerReconcileTargetFence {
+        target_id: target.id.clone(),
+        kind: target.kind,
+        agent_key: target.agent_key.clone(),
+        skills_dir: target.skills_dir.clone(),
+        effective_skills_dir: effective_skills_dir.to_string(),
+        enabled: target.enabled,
+        observed_epoch,
+        uses_global_placeholder: is_global_primary
+            && target.skills_dir.trim().starts_with("global://"),
+        override_skills_dir: adapter.and_then(|a| a.override_skills_dir),
+        custom_tool_def: is_global_primary
+            .then(|| tool_settings.custom_tool_def(&target.agent_key).cloned())
+            .flatten(),
+        tool_disabled: is_global_primary && tool_settings.is_tool_disabled(&target.agent_key),
+    }
+}
+
+fn verify_pointer_target_fences_in_conn(
+    conn: &rusqlite::Connection,
+    fences: &[PointerReconcileTargetFence],
+) -> rusqlite::Result<Result<(), String>> {
+    let current_tool_settings = if fences.iter().any(|f| f.kind == TargetKind::GlobalAgent) {
+        Some(tool_adapters::GlobalToolSettingsSnapshot::read_in_conn(conn)?)
+    } else {
+        None
+    };
+
+    for fence in fences {
+        let current_epoch =
+            target_registry::read_target_mutation_epoch_in_conn(conn, &fence.target_id)?;
+        if current_epoch != fence.observed_epoch {
+            return Ok(Err(format!(
+                "Target '{}' changed concurrently (epoch {} != planned {}); retry",
+                fence.target_id, current_epoch, fence.observed_epoch
+            )));
+        }
+        let Some(live_target) = target_registry::get_deployment_target_in_conn(conn, &fence.target_id)?
+        else {
+            return Ok(Err(format!(
+                "Target '{}' was removed concurrently after planning; retry",
+                fence.target_id
+            )));
+        };
+        if live_target.skills_dir != fence.skills_dir || live_target.enabled != fence.enabled {
+            return Ok(Err(format!(
+                "Target '{}' root or enabled status changed concurrently after planning; retry",
+                fence.target_id
+            )));
+        }
+        if let Some(ref tool_settings) = current_tool_settings {
+            if fence.kind == TargetKind::GlobalAgent && live_target.instance_key.is_none() {
+                let current_adapter = tool_settings.find_adapter(&fence.agent_key);
+                let current_override = current_adapter.and_then(|a| a.override_skills_dir);
+                let current_custom = tool_settings.custom_tool_def(&fence.agent_key);
+                let current_disabled = tool_settings.is_tool_disabled(&fence.agent_key);
+                let current_effective = skill_identity::effective_target_skills_dir_from_settings(
+                    tool_settings,
+                    &live_target,
+                );
+                if current_override != fence.override_skills_dir
+                    || current_custom != fence.custom_tool_def.as_ref()
+                    || current_disabled != fence.tool_disabled
+                    || (fence.uses_global_placeholder
+                        && current_effective != fence.effective_skills_dir)
+                {
+                    return Ok(Err(format!(
+                        "Target '{}' global adapter configuration changed concurrently; retry",
+                        fence.target_id
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(Ok(()))
+}
+
+fn has_regular_skill_marker_non_waking(dir: &Path) -> Result<bool, String> {
+    for marker in ["SKILL.md", "skill.md"] {
+        let candidate = dir.join(marker);
+        match skill_identity::resolve_path_non_waking(&candidate, false, true) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind: EntryKind::Other,
+                is_dir: false,
+                ..
+            } => {
+                let is_regular = std::fs::symlink_metadata(&resolved_path)
+                    .map(|meta| meta.file_type().is_file())
+                    .unwrap_or(false);
+                if is_regular {
+                    return Ok(true);
+                }
+            }
+            NonWakingPathStatus::MissingTail { .. }
+            | NonWakingPathStatus::Resolved { .. }
+            | NonWakingPathStatus::Broken { .. } => {}
+            NonWakingPathStatus::UnavailableOffline { reason } => return Err(reason),
+            NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                return Err("hop_limit_or_loop".to_string());
+            }
+            NonWakingPathStatus::IoError(msg) => return Err(msg),
+        }
+    }
+    Ok(false)
+}
+
+fn inspect_deployment_pointers_plan(
+    store: &SkillStore,
+    target_id_filter: Option<&str>,
+    dry_run: bool,
+) -> Result<PointerInspectionPlan, AppError> {
+    let snapshot_key = target_id_filter.unwrap_or("");
+    let snapshot = store
+        .snapshot_deployment_targets_with_epochs(snapshot_key)
+        .map_err(AppError::db)?;
+
+    let selected_targets: Vec<(DeploymentTargetRecord, u64)> = if let Some(tid) = target_id_filter {
+        let matched = snapshot
+            .all_targets_with_epochs
+            .iter()
+            .find(|(t, _)| t.id == tid)
+            .cloned()
+            .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {tid}")))?;
+        vec![matched]
+    } else {
+        snapshot
+            .all_targets_with_epochs
+            .iter()
+            .filter(|(t, _)| {
+                t.enabled && matches!(t.kind, TargetKind::GlobalAgent | TargetKind::SharedDir)
+            })
+            .cloned()
+            .collect()
+    };
+
+    let skills = store.get_all_skills().map_err(AppError::db)?;
+    let skill_by_id: HashMap<&str, &SkillRecord> =
+        skills.iter().map(|s| (s.id.as_str(), s)).collect();
+    let effective_home = target_registry::effective_home_dir();
+    let central_skills_dir = central_repo::skills_dir();
+
+    let mut targets_checked = 0usize;
+    let mut deployments_checked = 0usize;
+    let mut updated_count = 0usize;
+    let mut ok_count = 0usize;
+    let mut foreign_replaced_count = 0usize;
+    let mut missing_count = 0usize;
+    let mut broken_link_count = 0usize;
+    let mut skipped_targets = Vec::new();
+    let mut unverified_warnings = Vec::new();
+    let mut items = Vec::new();
+    let mut fences = Vec::new();
+    let mut updates = Vec::new();
+
+    for (target, observed_epoch) in &selected_targets {
+        let effective_root = skill_identity::effective_target_skills_dir_from_settings(
+            &snapshot.tool_settings,
+            target,
+        );
+        if effective_root.trim().is_empty() {
+            skipped_targets.push(SkippedReconcileTargetDto {
+                target_id: target.id.clone(),
+                display_name: target.display_name.clone(),
+                reason: "empty_skills_dir".to_string(),
+            });
+            continue;
+        }
+
+        // Validate target root non-waking BEFORE touching any deployment path.
+        if let Some(distro) = hermes_profiles::is_stopped_wsl_path(&effective_root) {
+            skipped_targets.push(SkippedReconcileTargetDto {
+                target_id: target.id.clone(),
+                display_name: target.display_name.clone(),
+                reason: format!("wsl_distro_stopped:{distro}"),
+            });
+            continue;
+        }
+        match skill_identity::resolve_path_non_waking(Path::new(&effective_root), true, true) {
+            NonWakingPathStatus::Resolved { is_dir: true, .. }
+            | NonWakingPathStatus::MissingTail { .. } => {}
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                skipped_targets.push(SkippedReconcileTargetDto {
+                    target_id: target.id.clone(),
+                    display_name: target.display_name.clone(),
+                    reason,
+                });
+                continue;
+            }
+            NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                skipped_targets.push(SkippedReconcileTargetDto {
+                    target_id: target.id.clone(),
+                    display_name: target.display_name.clone(),
+                    reason: "hop_limit_or_loop".to_string(),
+                });
+                continue;
+            }
+            NonWakingPathStatus::Broken { .. } => {
+                skipped_targets.push(SkippedReconcileTargetDto {
+                    target_id: target.id.clone(),
+                    display_name: target.display_name.clone(),
+                    reason: "broken_target_root".to_string(),
+                });
+                continue;
+            }
+            NonWakingPathStatus::Resolved { is_dir: false, .. } => {
+                skipped_targets.push(SkippedReconcileTargetDto {
+                    target_id: target.id.clone(),
+                    display_name: target.display_name.clone(),
+                    reason: "target_root_not_directory".to_string(),
+                });
+                continue;
+            }
+            NonWakingPathStatus::IoError(msg) => {
+                skipped_targets.push(SkippedReconcileTargetDto {
+                    target_id: target.id.clone(),
+                    display_name: target.display_name.clone(),
+                    reason: msg,
+                });
+                continue;
+            }
+        }
+
+        targets_checked += 1;
+        let deployments = store
+            .list_deployments_for_target(&target.id)
+            .map_err(AppError::db)?;
+        let mut target_has_updates = false;
+
+        let mut ownership_ctx = OwnershipContext::new(Path::new(&effective_root))
+            .with_central_skills_dir(&central_skills_dir);
+        if let Some(ref home) = effective_home {
+            ownership_ctx = ownership_ctx.with_effective_home(home);
+        }
+
+        for dep in deployments {
+            if !dep.enabled {
+                continue;
+            }
+            let Some(skill) = skill_by_id.get(dep.skill_id.as_str()).copied() else {
+                continue;
+            };
+            let dep_path = Path::new(&dep.target_path);
+
+            let (observed_status, is_broken_link, actual_link_target, owner_hint, reason) =
+                match skill_identity::resolve_path_non_waking(dep_path, false, true) {
+                    NonWakingPathStatus::UnavailableOffline { reason } => {
+                        // Temporarily offline (stopped WSL): preserve existing status and surface incomplete warning.
+                        unverified_warnings.push(format!(
+                            "Skipped deployment '{}' ({}) on {}: {reason}",
+                            dep.id, dep.relative_path, target.display_name
+                        ));
+                        continue;
+                    }
+                    NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                        // >16-hop symlink chain or loop cannot prove absence or brokenness (`CODEX-W8-W2-1`).
+                        unverified_warnings.push(format!(
+                            "Skipped deployment '{}' ({}) on {}: symlink chain exceeded hop limit or looped",
+                            dep.id, dep.relative_path, target.display_name
+                        ));
+                        continue;
+                    }
+                    NonWakingPathStatus::IoError(msg) => {
+                        unverified_warnings.push(format!(
+                            "Skipped deployment '{}' ({}) on {}: {msg}",
+                            dep.id, dep.relative_path, target.display_name
+                        ));
+                        continue;
+                    }
+                    NonWakingPathStatus::MissingTail { .. } => (
+                        "missing".to_string(),
+                        false,
+                        None,
+                        None,
+                        Some("Deployment path missing on disk".to_string()),
+                    ),
+                    NonWakingPathStatus::Broken { .. } => (
+                        "missing".to_string(),
+                        false,
+                        None,
+                        None,
+                        Some("Deployment ancestor link is broken or non-directory".to_string()),
+                    ),
+                    NonWakingPathStatus::Resolved {
+                        resolved_path,
+                        entry_kind,
+                        is_dir,
+                        ..
+                    } => {
+                        if is_link_kind(entry_kind) {
+                            match skill_identity::resolve_path_non_waking(&resolved_path, true, false)
+                            {
+                                NonWakingPathStatus::UnavailableOffline { reason } => {
+                                    // Link destination is on a stopped WSL distro: never mark missing/foreign.
+                                    unverified_warnings.push(format!(
+                                        "Skipped deployment '{}' ({}) on {}: link destination is offline ({reason})",
+                                        dep.id, dep.relative_path, target.display_name
+                                    ));
+                                    continue;
+                                }
+                                NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                                    // >16-hop symlink chain or loop: fail closed as unverified (`CODEX-W8-W2-1`).
+                                    unverified_warnings.push(format!(
+                                        "Skipped deployment '{}' ({}) on {}: link destination exceeded hop limit or looped",
+                                        dep.id, dep.relative_path, target.display_name
+                                    ));
+                                    continue;
+                                }
+                                NonWakingPathStatus::IoError(msg) => {
+                                    unverified_warnings.push(format!(
+                                        "Skipped deployment '{}' ({}) on {}: {msg}",
+                                        dep.id, dep.relative_path, target.display_name
+                                    ));
+                                    continue;
+                                }
+                                NonWakingPathStatus::MissingTail { .. } => {
+                                    unverified_warnings.push(format!(
+                                        "Skipped deployment '{}' ({}) on {}: link destination status was inconclusive",
+                                        dep.id, dep.relative_path, target.display_name
+                                    ));
+                                    continue;
+                                }
+                                NonWakingPathStatus::Broken {
+                                    first_leaf_link_target,
+                                } => {
+                                    let status = if dep.mode == "copy" {
+                                        "foreign_replaced".to_string()
+                                    } else {
+                                        "missing".to_string()
+                                    };
+                                    let reason_text = if dep.mode == "copy" {
+                                        "Copy deployment was replaced by a dangling symlink or junction"
+                                    } else {
+                                        "Dangling symlink or junction target"
+                                    };
+                                    (
+                                        status,
+                                        true,
+                                        first_leaf_link_target
+                                            .as_deref()
+                                            .map(ownership_classifier::clean_link_target_display),
+                                        Some(OWNER_HINT_BROKEN_LINK.to_string()),
+                                        Some(reason_text.to_string()),
+                                    )
+                                }
+                                NonWakingPathStatus::Resolved {
+                                    resolved_path: dest_resolved,
+                                    is_dir: true,
+                                    ..
+                                } => {
+                                    let display_target =
+                                        ownership_classifier::clean_link_target_display(
+                                            &dest_resolved,
+                                        );
+                                    if dep.mode == "copy" {
+                                        // Recorded copy deployment replaced on disk by a symlink/junction
+                                        // (even pointing at central storage) leaves `dep.mode` out of sync
+                                        // (`CODEX-W8-W2-17`).
+                                        let points_to_central =
+                                            skill_identity::same_physical_dir_root_non_waking(
+                                                &dest_resolved,
+                                                Path::new(&skill.central_path),
+                                            );
+                                        let hint = if points_to_central {
+                                            None
+                                        } else {
+                                            ownership_classifier::classify_unmanaged_entry(
+                                                &ownership_ctx,
+                                                &UnmanagedEntryInput {
+                                                    entry_path: dep_path,
+                                                    relative_path: &dep.relative_path,
+                                                    frontmatter_name: Some(&skill.name),
+                                                },
+                                            )
+                                            .ok()
+                                            .and_then(|d| d.classification.map(|c| c.owner_hint))
+                                        };
+                                        (
+                                            "foreign_replaced".to_string(),
+                                            false,
+                                            Some(display_target),
+                                            hint,
+                                            Some(
+                                                "Recorded copy deployment was replaced by a symlink or junction"
+                                                    .to_string(),
+                                            ),
+                                        )
+                                    } else {
+                                        let points_to_central =
+                                            skill_identity::same_physical_dir_root_non_waking(
+                                                &dest_resolved,
+                                                Path::new(&skill.central_path),
+                                            );
+                                        if points_to_central {
+                                            (
+                                                "ok".to_string(),
+                                                false,
+                                                Some(display_target),
+                                                None,
+                                                None,
+                                            )
+                                        } else {
+                                            let hint =
+                                                ownership_classifier::classify_unmanaged_entry(
+                                                    &ownership_ctx,
+                                                    &UnmanagedEntryInput {
+                                                        entry_path: dep_path,
+                                                        relative_path: &dep.relative_path,
+                                                        frontmatter_name: Some(&skill.name),
+                                                    },
+                                                )
+                                                .ok()
+                                                .and_then(|d| {
+                                                    d.classification.map(|c| c.owner_hint)
+                                                });
+                                            (
+                                                "foreign_replaced".to_string(),
+                                                false,
+                                                Some(display_target),
+                                                hint,
+                                                Some(
+                                                    "Symlink target no longer points to bound library skill"
+                                                        .to_string(),
+                                                ),
+                                            )
+                                        }
+                                    }
+                                }
+                                NonWakingPathStatus::Resolved {
+                                    resolved_path: dest_resolved,
+                                    is_dir: false,
+                                    ..
+                                } => (
+                                    "foreign_replaced".to_string(),
+                                    false,
+                                    Some(ownership_classifier::clean_link_target_display(
+                                        &dest_resolved,
+                                    )),
+                                    None,
+                                    Some("Symlink target is not a directory".to_string()),
+                                ),
+                            }
+                        } else if is_dir {
+                            if dep.mode == "copy" {
+                                match has_regular_skill_marker_non_waking(&resolved_path) {
+                                    Err(err_reason) => {
+                                        unverified_warnings.push(format!(
+                                            "Skipped deployment '{}' ({}) on {}: could not inspect skill marker ({err_reason})",
+                                            dep.id, dep.relative_path, target.display_name
+                                        ));
+                                        continue;
+                                    }
+                                    Ok(false) => (
+                                        "foreign_replaced".to_string(),
+                                        false,
+                                        None,
+                                        None,
+                                        Some(
+                                            "Copy deployment directory is missing a regular SKILL.md marker"
+                                                .to_string(),
+                                        ),
+                                    ),
+                                    Ok(true) => {
+                                        // Pointer-only inspection does not hash copy contents: preserve
+                                        // existing status and never auto-heal non-`"ok"` copy rows
+                                        // (`CODEX-W8-W2-17`).
+                                        (dep.status.clone(), false, None, None, None)
+                                    }
+                                }
+                            } else {
+                                (
+                                    "foreign_replaced".to_string(),
+                                    false,
+                                    None,
+                                    None,
+                                    Some(
+                                        "Symlink deployment was replaced by a real directory"
+                                            .to_string(),
+                                    ),
+                                )
+                            }
+                        } else {
+                            (
+                                "foreign_replaced".to_string(),
+                                false,
+                                None,
+                                None,
+                                Some(
+                                    "Deployment path was replaced by a non-directory file"
+                                        .to_string(),
+                                ),
+                            )
+                        }
+                    }
+                };
+
+            deployments_checked += 1;
+            match observed_status.as_str() {
+                "ok" => ok_count += 1,
+                "foreign_replaced" => foreign_replaced_count += 1,
+                "missing" => missing_count += 1,
+                _ => {}
+            }
+            if is_broken_link {
+                broken_link_count += 1;
+            }
+
+            let changed = dep.status != observed_status;
+            if changed {
+                updated_count += 1;
+                target_has_updates = true;
+                updates.push(PendingPointerUpdate {
+                    deployment_id: dep.id.clone(),
+                    skill_id: dep.skill_id.clone(),
+                    target_id: target.id.clone(),
+                    target_kind: target.kind,
+                    agent_key: target.agent_key.clone(),
+                    target_path: dep.target_path.clone(),
+                    mode: dep.mode.clone(),
+                    observed_status: observed_status.clone(),
+                    observed_reason: reason.clone(),
+                });
+            }
+
+            items.push(PointerReconcileItemDto {
+                deployment_id: dep.id,
+                skill_id: dep.skill_id,
+                skill_name: skill.name.clone(),
+                target_id: target.id.clone(),
+                target_display_name: target.display_name.clone(),
+                target_path: dep.target_path,
+                relative_path: dep.relative_path,
+                previous_status: dep.status,
+                observed_status,
+                changed,
+                is_broken_link,
+                actual_link_target,
+                owner_hint,
+                reason,
+            });
+        }
+
+        if target_has_updates {
+            fences.push(build_pointer_target_fence(
+                target,
+                *observed_epoch,
+                &effective_root,
+                &snapshot.tool_settings,
+            ));
+        }
+    }
+
+    Ok(PointerInspectionPlan {
+        report: PointerReconcileReportDto {
+            dry_run,
+            targets_checked,
+            deployments_checked,
+            updated_count,
+            ok_count,
+            foreign_replaced_count,
+            missing_count,
+            broken_link_count,
+            skipped_targets,
+            unverified_warnings,
+            items,
+        },
+        fences,
+        updates,
+    })
+}
+
+/// Strictly read-only pointer inspection used by `HealthReport` (`PRAGMA query_only = ON`
+/// safe; zero SQLite writes and zero disk writes).
+pub(crate) fn inspect_deployment_pointers_readonly(
+    store: &SkillStore,
+    target_id_filter: Option<&str>,
+) -> Result<PointerReconcileReportDto, AppError> {
+    Ok(inspect_deployment_pointers_plan(store, target_id_filter, true)?.report)
+}
+
+/// Fast (<20 ms) pointer-only reconciliation across enabled `GlobalAgent` and
+/// `SharedDir` targets (or an explicit `target_id_filter`, including `AgentInstance`).
+///
+/// Never hashes directory trees, never wakes stopped WSL distros, and never
+/// deletes files or forgets deployments. In live mode (`dry_run == false`),
+/// updates changed `deployments.status` rows and synchronizes `skill_targets.status`
+/// only where `skill_targets.target_path` matches the reconciled deployment's
+/// `target_path`, inside a CAS-fenced SQLite write transaction.
+pub fn reconcile_global_deployment_pointers_internal(
+    store: &SkillStore,
+    target_id_filter: Option<&str>,
+    dry_run: bool,
+) -> Result<PointerReconcileReportDto, AppError> {
+    let plan = inspect_deployment_pointers_plan(store, target_id_filter, dry_run)?;
+    if dry_run || plan.updates.is_empty() {
+        return Ok(plan.report);
+    }
+
+    enum ReconcileTxResult {
+        Committed,
+        Conflict(String),
+    }
+
+    let tx_res = store
+        .in_write_transaction(|conn| {
+            if let Err(reason) = verify_pointer_target_fences_in_conn(conn, &plan.fences)? {
+                return Ok(ReconcileTxResult::Conflict(reason));
+            }
+
+            let mut bumped_targets: BTreeSet<&str> = BTreeSet::new();
+            for upd in &plan.updates {
+                let current_row: Option<(String, String, i32)> = conn
+                    .query_row(
+                        "SELECT target_path, mode, enabled FROM deployments WHERE id = ?1",
+                        params![upd.deployment_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((live_path, live_mode, live_enabled)) = current_row else {
+                    continue;
+                };
+                let live_same_placement = live_path == upd.target_path
+                    || skill_identity::same_physical_entry_non_waking(
+                        Path::new(&live_path),
+                        Path::new(&upd.target_path),
+                    );
+                if live_enabled == 0 || live_mode != upd.mode || !live_same_placement {
+                    continue;
+                }
+
+                conn.execute(
+                    "UPDATE deployments SET status = ?1, last_error = ?2 WHERE id = ?3",
+                    params![upd.observed_status, upd.observed_reason, upd.deployment_id],
+                )?;
+                bumped_targets.insert(upd.target_id.as_str());
+
+                if upd.target_kind == TargetKind::GlobalAgent {
+                    let legacy_row: Option<(String, String)> = conn
+                        .query_row(
+                            "SELECT id, target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                            params![upd.skill_id, upd.agent_key],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((legacy_id, legacy_path)) = legacy_row {
+                        let legacy_same_placement = legacy_path == upd.target_path
+                            || skill_identity::same_physical_entry_non_waking(
+                                Path::new(&legacy_path),
+                                Path::new(&upd.target_path),
+                            );
+                        if legacy_same_placement {
+                            conn.execute(
+                                "UPDATE skill_targets SET status = ?1, last_error = ?2 WHERE id = ?3",
+                                params![upd.observed_status, upd.observed_reason, legacy_id],
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            for tid in bumped_targets {
+                target_registry::bump_target_mutation_epoch_in_conn(conn, tid)?;
+            }
+
+            Ok(ReconcileTxResult::Committed)
+        })
+        .map_err(AppError::db)?;
+
+    match tx_res {
+        ReconcileTxResult::Committed => Ok(plan.report),
+        ReconcileTxResult::Conflict(reason) => Err(AppError::target_conflict(
+            reason.clone(),
+            vec![TargetConflictDetail {
+                path: target_id_filter.unwrap_or("global_targets").to_string(),
+                reason,
+            }],
+        )),
+    }
+}
+
+// ── Fail-closed broken-link removal (Decision 3 / Plan §4.5) ──
+
+fn collect_root_sharing_target_ids(
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
+    target: &DeploymentTargetRecord,
+    all_targets: &[(DeploymentTargetRecord, u64)],
+) -> Vec<String> {
+    let effective_root =
+        skill_identity::effective_target_skills_dir_from_settings(tool_settings, target);
+    let mut ids = vec![target.id.clone()];
+    if !effective_root.trim().is_empty() {
+        let root_path = Path::new(&effective_root);
+        for (other, _) in all_targets {
+            if other.id == target.id {
+                continue;
+            }
+            let other_root =
+                skill_identity::effective_target_skills_dir_from_settings(tool_settings, other);
+            if !other_root.trim().is_empty()
+                && skill_identity::same_physical_dir_root_non_waking(
+                    Path::new(&other_root),
+                    root_path,
+                )
+            {
+                ids.push(other.id.clone());
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+struct VerifiedBrokenLinkPlan {
+    entry: TargetEntryRecord,
+    target: DeploymentTargetRecord,
+    effective_root: String,
+    rel_path: String,
+    entry_path: PathBuf,
+    parent_dir: PathBuf,
+    planned_parent_id: PhysicalEntryId,
+    planned_leaf_id: PhysicalEntryId,
+    planned_entry_kind: EntryKind,
+    live_link_target: String,
+    stored_identity: StoredBrokenLinkIdentity,
+    fence: PointerReconcileTargetFence,
+}
+
+fn validate_broken_link_removal_plan(
+    store: &SkillStore,
+    entry_id: &str,
+) -> Result<VerifiedBrokenLinkPlan, AppError> {
+    let entry = store
+        .get_target_entry(entry_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Inbox entry not found: {entry_id}")))?;
+
+    if entry.ownership_class != OwnershipClass::BrokenLink {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to remove '{}': expected ownership class 'broken_link', found '{}'",
+            entry.relative_path,
+            entry.ownership_class.as_str()
+        )));
+    }
+
+    let snapshot = store
+        .snapshot_deployment_targets_with_epochs(&entry.target_id)
+        .map_err(AppError::db)?;
+    let (target, observed_epoch) = snapshot.primary.ok_or_else(|| {
+        AppError::not_found(format!("Deployment target not found: {}", entry.target_id))
+    })?;
+
+    let effective_root = skill_identity::effective_target_skills_dir_from_settings(
+        &snapshot.tool_settings,
+        &target,
+    );
+    if effective_root.trim().is_empty() {
+        return Err(AppError::invalid_input(format!(
+            "Target '{}' has an empty skills_dir",
+            target.id
+        )));
+    }
+
+    // Positive evidence requirement 1: target root must be reachable and an existing
+    // directory (`CODEX-W8-W2-1`: refuse missing/unmounted roots rather than cleaning DB-only).
+    skill_identity::ensure_path_not_offline(&effective_root)
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+    match skill_identity::resolve_path_non_waking(Path::new(&effective_root), true, true) {
+        NonWakingPathStatus::Resolved { is_dir: true, .. } => {}
+        NonWakingPathStatus::MissingTail { .. } => {
+            return Err(AppError::not_found(format!(
+                "Target root '{effective_root}' does not exist on disk; run `targets scan` to reconcile stale entries"
+            )));
+        }
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            return Err(AppError::invalid_input(reason));
+        }
+        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Target root '{effective_root}' exceeds symlink traversal limit or contains a loop"
+                ),
+                vec![TargetConflictDetail {
+                    path: effective_root.clone(),
+                    reason: "hop limit or loop".to_string(),
+                }],
+            ));
+        }
+        NonWakingPathStatus::Broken { .. } => {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Target root '{effective_root}' traverses a broken link or non-directory ancestor"
+                ),
+                vec![TargetConflictDetail {
+                    path: effective_root.clone(),
+                    reason: "broken target root".to_string(),
+                }],
+            ));
+        }
+        NonWakingPathStatus::Resolved { is_dir: false, .. } => {
+            return Err(AppError::invalid_input(format!(
+                "Target root '{effective_root}' is not a directory"
+            )));
+        }
+        NonWakingPathStatus::IoError(msg) => {
+            return Err(AppError::io(format!(
+                "Target root '{effective_root}' could not be inspected: {msg}"
+            )));
+        }
+    }
+
+    let rel_path = target_sync::safety::validate_relative_path(&entry.relative_path)
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+    let root_path = Path::new(&effective_root);
+    let raw_entry_path = target_sync::safety::join_rel_segments(root_path, &rel_path);
+
+    skill_identity::ensure_path_not_offline(&raw_entry_path.to_string_lossy())
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+    match skill_identity::resolve_path_non_waking(&raw_entry_path, false, true) {
+        NonWakingPathStatus::Resolved { .. } | NonWakingPathStatus::MissingTail { .. } => {}
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            return Err(AppError::invalid_input(reason));
+        }
+        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Path '{}' exceeds symlink traversal limit or contains a loop",
+                    raw_entry_path.display()
+                ),
+                vec![TargetConflictDetail {
+                    path: raw_entry_path.to_string_lossy().to_string(),
+                    reason: "hop limit or loop".to_string(),
+                }],
+            ));
+        }
+        NonWakingPathStatus::Broken { .. } => {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Path '{}' traverses a broken link or non-directory ancestor; run `targets scan` to reconcile",
+                    raw_entry_path.display()
+                ),
+                vec![TargetConflictDetail {
+                    path: raw_entry_path.to_string_lossy().to_string(),
+                    reason: "broken ancestor".to_string(),
+                }],
+            ));
+        }
+        NonWakingPathStatus::IoError(msg) => {
+            return Err(AppError::io(format!(
+                "Path '{}' could not be inspected: {msg}",
+                raw_entry_path.display()
+            )));
+        }
+    }
+
+    let entry_path = target_sync::safety::validated_target_path_under_root(
+        &target.id,
+        "skills_dir",
+        &effective_root,
+        &rel_path,
+        &raw_entry_path.to_string_lossy(),
+    )
+    .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+
+    // Strict central-library exclusion before any disk action.
+    deployment_diagnostics::ensure_deploy_destination_outside_central_library(
+        &entry_path,
+        root_path,
+        None,
+    )
+    .map_err(|err| {
+        AppError::target_conflict(
+            format!("{err:#}"),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "overlaps central library storage".to_string(),
+            }],
+        )
+    })?;
+
+    let guard = target_sync::TargetProtectionGuard::load(root_path).map_err(|err| {
+        AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': target protection metadata could not be verified ({err:#})",
+                entry.relative_path
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: format!("{err:#}"),
+            }],
+        )
+    })?;
+    if let Some(reason) =
+        guard.protected_reason(&rel_path, &entry_path, entry.frontmatter_name.as_deref())
+    {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove protected entry '{}' ({reason})",
+                entry.relative_path
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: reason.to_string(),
+            }],
+        ));
+    }
+
+    // Refuse if ANY active deployment across all targets claims this physical entry.
+    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&effective_root);
+    let all_deployments = skill_identity::list_all_deployments_from_store(store)?;
+    for dep in &all_deployments {
+        let same_physical = skill_identity::same_physical_entry_non_waking(
+            Path::new(&dep.target_path),
+            &entry_path,
+        );
+        let same_slot_on_target = dep.target_id == target.id
+            && target_registry::same_target_relative_path(
+                Some(root_path),
+                &dep.relative_path,
+                &rel_path,
+                case_insensitive,
+            );
+        if same_physical || same_slot_on_target {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Refusing to remove '{}': slot is owned by managed deployment '{}' on target '{}'; use deployment Re-link, Forget, or Undeploy instead",
+                    entry.relative_path, dep.id, dep.target_id
+                ),
+                vec![TargetConflictDetail {
+                    path: entry_path.to_string_lossy().to_string(),
+                    reason: format!("owned by managed deployment '{}'", dep.id),
+                }],
+            ));
+        }
+    }
+
+    // Positive evidence requirement 2: leaf entry MUST be present on disk as a
+    // symlink or Windows junction (never missing, regular file, or real dir).
+    let (leaf_resolved, planned_entry_kind) =
+        match skill_identity::resolve_path_non_waking(&entry_path, false, true) {
+            NonWakingPathStatus::MissingTail { .. } => {
+                return Err(AppError::not_found(format!(
+                    "Broken link '{}' is no longer present on disk at '{}'; run `targets scan` to reconcile stale entries",
+                    entry.relative_path,
+                    entry_path.display()
+                )));
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return Err(AppError::invalid_input(reason));
+            }
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind,
+                ..
+            } => {
+                if !is_link_kind(entry_kind) {
+                    return Err(AppError::target_conflict(
+                        format!(
+                            "Refusing to remove '{}': path is no longer a symlink or junction",
+                            entry_path.display()
+                        ),
+                        vec![TargetConflictDetail {
+                            path: entry_path.to_string_lossy().to_string(),
+                            reason: "path is a real directory or regular file, not a link"
+                                .to_string(),
+                        }],
+                    ));
+                }
+
+                deployment_diagnostics::ensure_removal_preserves_central_library(&entry_path, None)
+                    .map_err(|err| {
+                        AppError::target_conflict(
+                            format!("{err:#}"),
+                            vec![TargetConflictDetail {
+                                path: entry_path.to_string_lossy().to_string(),
+                                reason: "overlaps central library storage".to_string(),
+                            }],
+                        )
+                    })?;
+
+                (resolved_path, entry_kind)
+            }
+            NonWakingPathStatus::Broken { .. } | NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Path '{}' traverses a broken link or loop",
+                        entry_path.display()
+                    ),
+                    vec![TargetConflictDetail {
+                        path: entry_path.to_string_lossy().to_string(),
+                        reason: "broken link or loop in ancestor".to_string(),
+                    }],
+                ));
+            }
+            NonWakingPathStatus::IoError(msg) => {
+                return Err(AppError::io(format!(
+                    "Could not inspect '{}': {msg}",
+                    entry_path.display()
+                )));
+            }
+        };
+
+    // Row-to-disk placement binding (`CODEX-W8-W2-2`): recorded `entry.found_path`
+    // MUST still resolve to the exact same physical parent directory and physical
+    // leaf entry as `<effective_root>/<relative_path>`.
+    let parent_dir = leaf_resolved.parent().map(Path::to_path_buf).ok_or_else(|| {
+        AppError::invalid_input(format!(
+            "Path '{}' has no parent directory",
+            leaf_resolved.display()
+        ))
+    })?;
+    let recorded_found = entry.found_path.trim();
+    if recorded_found.is_empty() {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': entry has no recorded placement path; run `targets scan` first",
+                entry.relative_path
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "missing recorded found_path".to_string(),
+            }],
+        ));
+    }
+    skill_identity::ensure_path_not_offline(recorded_found)
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+    let recorded_path = Path::new(recorded_found);
+    let recorded_parent_matches = recorded_path
+        .parent()
+        .is_some_and(|rec_parent| {
+            skill_identity::same_physical_dir_root_non_waking(rec_parent, &parent_dir)
+        });
+    let recorded_leaf_matches =
+        skill_identity::same_physical_entry_non_waking(recorded_path, &entry_path);
+    if !recorded_parent_matches || !recorded_leaf_matches {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': target root or entry placement changed since entry was scanned ('{}' != '{}'); run `targets scan` first",
+                entry.relative_path,
+                recorded_found,
+                entry_path.display()
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "target root or recorded placement changed since scan".to_string(),
+            }],
+        ));
+    }
+
+    // Positive evidence requirement 3: following the leaf link non-waking MUST
+    // return `NonWakingPathStatus::Broken` specifically (`CODEX-W8-W2-1`,
+    // `AGY-W8-W2-6`). Reject `HopLimitOrLoop`, `UnavailableOffline`, `Resolved`,
+    // `IoError`, and `MissingTail`.
+    let live_link_target = match skill_identity::resolve_path_non_waking(&leaf_resolved, true, false)
+    {
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            return Err(AppError::invalid_input(format!(
+                "Refusing to remove '{}': link target is on a stopped WSL distro or offline root ({reason})",
+                entry_path.display()
+            )));
+        }
+        NonWakingPathStatus::Resolved { .. } => {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Refusing to remove '{}': link target now resolves on disk and is no longer broken",
+                    entry_path.display()
+                ),
+                vec![TargetConflictDetail {
+                    path: entry_path.to_string_lossy().to_string(),
+                    reason: "link target now exists".to_string(),
+                }],
+            ));
+        }
+        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Refusing to remove '{}': symlink chain exceeded traversal limit or contains a loop and cannot be verified as dangling",
+                    entry_path.display()
+                ),
+                vec![TargetConflictDetail {
+                    path: entry_path.to_string_lossy().to_string(),
+                    reason: "hop limit exceeded or symlink loop".to_string(),
+                }],
+            ));
+        }
+        NonWakingPathStatus::IoError(msg) => {
+            return Err(AppError::io(format!(
+                "Could not verify link destination for '{}': {msg}",
+                entry_path.display()
+            )));
+        }
+        NonWakingPathStatus::MissingTail { .. } => {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Refusing to remove '{}': link destination status could not be confirmed as dangling",
+                    entry_path.display()
+                ),
+                vec![TargetConflictDetail {
+                    path: entry_path.to_string_lossy().to_string(),
+                    reason: "inconclusive link destination".to_string(),
+                }],
+            ));
+        }
+        NonWakingPathStatus::Broken {
+            first_leaf_link_target,
+        } => {
+            let raw_target = match first_leaf_link_target {
+                Some(t) => t,
+                None => std::fs::read_link(&leaf_resolved).map_err(|err| {
+                    AppError::io(format!(
+                        "Could not read link destination for '{}': {err}",
+                        leaf_resolved.display()
+                    ))
+                })?,
+            };
+            ownership_classifier::clean_link_target_display(&raw_target)
+        }
+    };
+
+    // Row-to-disk link_target binding (`CODEX-W8-W2-2`): recorded `entry.link_target`
+    // MUST be present and match the current on-disk raw/cleaned link destination.
+    let recorded_link_display = entry
+        .link_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ownership_classifier::clean_link_target_display(Path::new(s)));
+    if recorded_link_display.as_deref() != Some(live_link_target.as_str()) {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': on-disk link destination changed since entry was scanned; run `targets scan` first",
+                entry.relative_path
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "link target changed since scan".to_string(),
+            }],
+        ));
+    }
+
+    // Row-to-disk scan-time physical identity binding (`CODEX-W8-W2-2`):
+    // require a persisted `StoredBrokenLinkIdentity` AND mandatory (`Some`)
+    // live OS physical identities for BOTH parent dir and leaf link, matching
+    // every recorded field so a replacement link at the same path and same
+    // destination cannot satisfy cleanup.
+    let stored_identity = store
+        .get_broken_link_identity(&entry.id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| {
+            AppError::target_conflict(
+                format!(
+                    "Refusing to remove '{}': entry is missing scan-time physical link identity; run `targets scan` first",
+                    entry.relative_path
+                ),
+                vec![TargetConflictDetail {
+                    path: entry_path.to_string_lossy().to_string(),
+                    reason: "missing scan-time broken-link identity".to_string(),
+                }],
+            )
+        })?;
+
+    let Some(planned_parent_id) = skill_identity::physical_entry_id_no_follow(&parent_dir) else {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': could not verify physical identity of parent directory '{}'",
+                entry.relative_path,
+                parent_dir.display()
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "parent physical identity unavailable".to_string(),
+            }],
+        ));
+    };
+    let Some(planned_leaf_id) = skill_identity::physical_entry_id_no_follow(&leaf_resolved) else {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': could not verify physical identity of broken link '{}'",
+                entry.relative_path,
+                leaf_resolved.display()
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "leaf physical identity unavailable".to_string(),
+            }],
+        ));
+    };
+
+    let live_parent_id_str = skill_identity::format_physical_entry_id(planned_parent_id);
+    let live_leaf_id_str = skill_identity::format_physical_entry_id(planned_leaf_id);
+    let live_kind_str = broken_link_kind_str(planned_entry_kind);
+
+    if live_parent_id_str != stored_identity.parent_physical_id
+        || live_leaf_id_str != stored_identity.leaf_physical_id
+        || live_kind_str != stored_identity.entry_kind
+        || entry.found_path != stored_identity.found_path
+        || live_link_target != stored_identity.link_target
+        || entry.link_target.as_deref() != Some(stored_identity.link_target.as_str())
+    {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': on-disk link identity no longer matches scanned entry; run `targets scan` first",
+                entry.relative_path
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "broken link physical identity changed since scan".to_string(),
+            }],
+        ));
+    }
+
+    let fence = build_pointer_target_fence(
+        &target,
+        observed_epoch,
+        &effective_root,
+        &snapshot.tool_settings,
+    );
+
+    Ok(VerifiedBrokenLinkPlan {
+        entry,
+        target,
+        effective_root,
+        rel_path,
+        entry_path,
+        parent_dir,
+        planned_parent_id,
+        planned_leaf_id,
+        planned_entry_kind,
+        live_link_target,
+        stored_identity,
+        fence,
+    })
+}
+
+fn verify_quarantined_broken_link(
+    quarantine_path: &Path,
+    plan: &VerifiedBrokenLinkPlan,
+) -> Result<(), String> {
+    let Some(actual_parent) = quarantine_path
+        .parent()
+        .and_then(skill_identity::physical_entry_id_no_follow)
+    else {
+        return Err("parent directory identity unavailable during quarantine".to_string());
+    };
+    if actual_parent != plan.planned_parent_id {
+        return Err("parent directory identity changed during quarantine".to_string());
+    }
+
+    let (q_resolved, q_kind) =
+        match skill_identity::resolve_path_non_waking(quarantine_path, false, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind,
+                ..
+            } => (resolved_path, entry_kind),
+            other => {
+                return Err(format!("quarantined entry could not be inspected ({other:?})"));
+            }
+        };
+
+    if !is_link_kind(q_kind) || q_kind != plan.planned_entry_kind {
+        return Err(format!(
+            "quarantined entry is no longer the expected link kind (expected {:?}, found {:?})",
+            plan.planned_entry_kind, q_kind
+        ));
+    }
+
+    let Some(actual_leaf) = skill_identity::physical_entry_id_no_follow(&q_resolved) else {
+        return Err("quarantined leaf identity unavailable after quarantine".to_string());
+    };
+    if actual_leaf != plan.planned_leaf_id {
+        return Err("quarantined leaf identity no longer matches planned link".to_string());
+    }
+
+    let raw_target = std::fs::read_link(&q_resolved)
+        .map_err(|err| format!("failed to read quarantined link target: {err}"))?;
+    let actual_link_display = ownership_classifier::clean_link_target_display(&raw_target);
+    if actual_link_display != plan.live_link_target {
+        return Err(format!(
+            "quarantined link destination changed ('{}' != '{}')",
+            actual_link_display, plan.live_link_target
+        ));
+    }
+
+    // Re-verify the quarantined link is STILL positively broken (relative targets
+    // resolve identically because `quarantine_path` sits in the exact same parent dir).
+    match skill_identity::resolve_path_non_waking(&q_resolved, true, false) {
+        NonWakingPathStatus::Broken { .. } => Ok(()),
+        NonWakingPathStatus::Resolved { .. } => {
+            Err("link destination was restored on disk before removal".to_string())
+        }
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            Err(format!("link destination became offline ({reason})"))
+        }
+        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            Err("link destination exceeded hop limit or looped".to_string())
+        }
+        NonWakingPathStatus::MissingTail { .. } => {
+            Err("link destination status became inconclusive".to_string())
+        }
+        NonWakingPathStatus::IoError(msg) => {
+            Err(format!("failed to re-verify quarantined link destination: {msg}"))
+        }
+    }
+}
+
+fn rollback_quarantined_entry(quarantine_path: &Path, original_path: &Path) -> Result<(), String> {
+    match sync_engine::rename_noreplace(quarantine_path, original_path) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(format!(
+            "original path '{}' could not be restored ({err}); quarantined entry preserved at '{}'",
+            original_path.display(),
+            quarantine_path.display()
+        )),
+    }
+}
+
+fn unlink_verified_quarantined_link(
+    quarantine_path: &Path,
+    verified_kind: EntryKind,
+) -> Result<(), AppError> {
+    if !is_link_kind(verified_kind) {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to unlink '{}': entry is not a symlink or junction",
+                quarantine_path.display()
+            ),
+            vec![TargetConflictDetail {
+                path: quarantine_path.to_string_lossy().to_string(),
+                reason: "not a link".to_string(),
+            }],
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+        let meta = std::fs::symlink_metadata(quarantine_path).map_err(|err| {
+            AppError::io(format!(
+                "Failed to inspect quarantined link '{}': {err}",
+                quarantine_path.display()
+            ))
+        })?;
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Refusing to unlink '{}': quarantined entry is not a reparse point",
+                    quarantine_path.display()
+                ),
+                vec![TargetConflictDetail {
+                    path: quarantine_path.to_string_lossy().to_string(),
+                    reason: "quarantined entry is not a reparse point".to_string(),
+                }],
+            ));
+        }
+        let is_dir_reparse = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let remove_res = if verified_kind == EntryKind::Junction || is_dir_reparse {
+            std::fs::remove_dir(quarantine_path)
+        } else {
+            std::fs::remove_file(quarantine_path)
+        };
+        remove_res.map_err(|err| {
+            AppError::io(format!(
+                "Failed to unlink quarantined broken link '{}': {err}",
+                quarantine_path.display()
+            ))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = std::fs::symlink_metadata(quarantine_path).map_err(|err| {
+            AppError::io(format!(
+                "Failed to inspect quarantined link '{}': {err}",
+                quarantine_path.display()
+            ))
+        })?;
+        if !meta.file_type().is_symlink() {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Refusing to unlink '{}': quarantined entry is not a symlink",
+                    quarantine_path.display()
+                ),
+                vec![TargetConflictDetail {
+                    path: quarantine_path.to_string_lossy().to_string(),
+                    reason: "quarantined entry is not a symlink".to_string(),
+                }],
+            ));
+        }
+        std::fs::remove_file(quarantine_path).map_err(|err| {
+            AppError::io(format!(
+                "Failed to unlink quarantined broken link '{}': {err}",
+                quarantine_path.display()
+            ))
+        })
+    }
+}
+
+fn prune_empty_category_parents(root: &Path, removed_entry: &Path) -> Vec<String> {
+    let Some(canon_root) = skill_identity::canonicalize_dir_non_waking(root) else {
+        return Vec::new();
+    };
+    let mut pruned = Vec::new();
+    let mut cursor = removed_entry.parent();
+    while let Some(dir) = cursor {
+        let Some(canon_dir) = skill_identity::canonicalize_dir_non_waking(dir) else {
+            break;
+        };
+        if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
+            break;
+        }
+        if !matches!(
+            skill_identity::resolve_path_non_waking(dir, false, false),
+            NonWakingPathStatus::Resolved {
+                entry_kind: EntryKind::Other,
+                is_dir: true,
+                ..
+            }
+        ) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_ok() {
+            pruned.push(dir.to_string_lossy().to_string());
+            cursor = dir.parent();
+        } else {
+            break;
+        }
+    }
+    pruned
+}
+
+/// Fail-closed removal of one verified unmanaged dangling symlink or junction
+/// (`OwnershipClass::BrokenLink`, Decision 3 / Plan §4.5).
+///
+/// Re-verifies under `TargetMutationLock` (`RepoLock` -> sorted target leases),
+/// row-to-disk placement + link-target identity checks, atomic same-parent
+/// quarantine (`rename_noreplace`) + post-quarantine re-verification + rollback,
+/// and CAS-fenced SQLite deletion before unlinking the quarantined link using
+/// kind-exact removal (`CODEX-W8-W2-1`, `CODEX-W8-W2-2`, `AGY-W8-W2-6`).
+pub fn remove_broken_link_entry_internal(
+    store: &SkillStore,
+    entry_id: &str,
+    dry_run: bool,
+) -> Result<RemoveBrokenLinkOutcomeDto, AppError> {
+    if dry_run {
+        let plan = validate_broken_link_removal_plan(store, entry_id)?;
+        return Ok(RemoveBrokenLinkOutcomeDto {
+            ok: true,
+            dry_run: true,
+            entry_id: plan.entry.id,
+            target_id: plan.target.id,
+            target_display_name: plan.target.display_name,
+            relative_path: plan.rel_path,
+            path: plan.entry_path.to_string_lossy().to_string(),
+            link_target: Some(plan.live_link_target),
+            removed_from_disk: true,
+            db_entry_removed: true,
+            pruned_parent_dirs: Vec::new(),
+        });
+    }
+
+    // Acquire `TargetMutationLock` covering the target and all physical-root siblings,
+    // reloading inside the lock if the sharing set changed concurrently.
+    let (_lock, plan) = {
+        let mut acquired = None;
+        for _ in 0..4 {
+            let preview_entry = store
+                .get_target_entry(entry_id)
+                .map_err(AppError::db)?
+                .ok_or_else(|| AppError::not_found(format!("Inbox entry not found: {entry_id}")))?;
+            let preview_snap = store
+                .snapshot_deployment_targets_with_epochs(&preview_entry.target_id)
+                .map_err(AppError::db)?;
+            let (preview_target, _) = preview_snap.primary.ok_or_else(|| {
+                AppError::not_found(format!(
+                    "Deployment target not found: {}",
+                    preview_entry.target_id
+                ))
+            })?;
+            let lock_ids = collect_root_sharing_target_ids(
+                &preview_snap.tool_settings,
+                &preview_target,
+                &preview_snap.all_targets_with_epochs,
+            );
+            let lock = target_sync::TargetMutationLock::acquire_many(
+                lock_ids.clone(),
+                "remove broken link entry",
+            )
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+
+            let plan = validate_broken_link_removal_plan(store, entry_id)?;
+            let reload_snap = store
+                .snapshot_deployment_targets_with_epochs(&plan.target.id)
+                .map_err(AppError::db)?;
+            let reload_ids = collect_root_sharing_target_ids(
+                &reload_snap.tool_settings,
+                &plan.target,
+                &reload_snap.all_targets_with_epochs,
+            );
+            let held: HashSet<&str> = lock_ids.iter().map(String::as_str).collect();
+            if reload_ids.iter().all(|id| held.contains(id.as_str())) {
+                acquired = Some((lock, plan));
+                break;
+            }
+            drop(lock);
+        }
+        acquired.ok_or_else(|| {
+            AppError::io(format!(
+                "Target for entry '{entry_id}' changed concurrently too many times while acquiring lock; retry"
+            ))
+        })?
+    };
+
+    // Pre-disk CAS check: ensure target epoch and entry row didn't drift before quarantine.
+    let pre_cas = store
+        .in_read_transaction(|conn| verify_pointer_target_fences_in_conn(conn, &[plan.fence.clone()]))
+        .map_err(AppError::db)?;
+    if let Err(reason) = pre_cas {
+        return Err(AppError::target_conflict(
+            reason.clone(),
+            vec![TargetConflictDetail {
+                path: plan.entry_path.to_string_lossy().to_string(),
+                reason,
+            }],
+        ));
+    }
+
+    // 1. Atomic sibling quarantine in the same validated parent directory (`CODEX-W8-W2-2`).
+    file_watcher::mute_self_writes(&plan.entry_path);
+    #[cfg(test)]
+    invoke_before_broken_link_quarantine_hook(&plan.entry_path);
+
+    let quarantine_name = format!(".sm-broken-unlink-{}", uuid::Uuid::new_v4());
+    let quarantine_path = plan.parent_dir.join(quarantine_name);
+    file_watcher::mute_self_writes(&quarantine_path);
+    sync_engine::rename_noreplace(&plan.entry_path, &quarantine_path).map_err(|err| {
+        AppError::target_conflict(
+            format!(
+                "Could not quarantine broken link '{}': {err}",
+                plan.entry_path.display()
+            ),
+            vec![TargetConflictDetail {
+                path: plan.entry_path.to_string_lossy().to_string(),
+                reason: err.to_string(),
+            }],
+        )
+    })?;
+
+    // 2. Re-inspect the quarantined sibling BEFORE touching SQLite or deleting anything.
+    if let Err(mismatch_reason) = verify_quarantined_broken_link(&quarantine_path, &plan) {
+        let full_reason = match rollback_quarantined_entry(&quarantine_path, &plan.entry_path) {
+            Ok(()) => format!(
+                "Refusing to remove '{}': {mismatch_reason}; restored entry on disk",
+                plan.entry.relative_path
+            ),
+            Err(rollback_note) => format!(
+                "Refusing to remove '{}': {mismatch_reason}; {rollback_note}",
+                plan.entry.relative_path
+            ),
+        };
+        return Err(AppError::target_conflict(
+            full_reason.clone(),
+            vec![TargetConflictDetail {
+                path: plan.entry_path.to_string_lossy().to_string(),
+                reason: full_reason,
+            }],
+        ));
+    }
+
+    // 3. Commit SQLite deletion with fence + row-identity + scan-time identity
+    //    re-verification; rollback quarantine on failure.
+    enum DeleteTxOutcome {
+        Deleted {
+            removed: bool,
+            prev_explicit_disposition: Option<UserDisposition>,
+        },
+        Conflict(String),
+    }
+    let tx_res = store.in_write_transaction(|conn| {
+        if let Err(reason) = verify_pointer_target_fences_in_conn(conn, &[plan.fence.clone()])? {
+            return Ok(DeleteTxOutcome::Conflict(reason));
+        }
+        let current_row: Option<(String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT found_path, ownership_class, link_target FROM target_entries WHERE id = ?1",
+                params![plan.entry.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((live_found_path, live_class, live_link_target)) = current_row else {
+            return Ok(DeleteTxOutcome::Conflict(format!(
+                "Entry '{}' was removed concurrently before commit",
+                plan.entry.id
+            )));
+        };
+        if live_found_path != plan.entry.found_path
+            || live_class != OwnershipClass::BrokenLink.as_str()
+            || live_link_target != plan.entry.link_target
+        {
+            return Ok(DeleteTxOutcome::Conflict(format!(
+                "Entry '{}' changed concurrently before commit; re-scan target",
+                plan.entry.id
+            )));
+        }
+        let stored_identities = target_registry::read_broken_link_identities_in_conn(conn)?;
+        if stored_identities.get(&plan.entry.id) != Some(&plan.stored_identity) {
+            return Ok(DeleteTxOutcome::Conflict(format!(
+                "Scan-time identity for '{}' changed concurrently before commit; re-scan target",
+                plan.entry.id
+            )));
+        }
+        let prev_explicit_disposition =
+            target_registry::read_explicit_entry_dispositions_in_conn(conn)?
+                .get(&plan.entry.id)
+                .and_then(|raw| UserDisposition::parse(raw).ok());
+        let deleted = target_registry::delete_target_entry_in_conn(conn, &plan.entry.id)?;
+        Ok(DeleteTxOutcome::Deleted {
+            removed: deleted,
+            prev_explicit_disposition,
+        })
+    });
+
+    let (db_entry_removed, prev_explicit_disposition) = match tx_res {
+        Ok(DeleteTxOutcome::Deleted {
+            removed,
+            prev_explicit_disposition,
+        }) => (removed, prev_explicit_disposition),
+        Ok(DeleteTxOutcome::Conflict(reason)) => {
+            let full_reason = match rollback_quarantined_entry(&quarantine_path, &plan.entry_path) {
+                Ok(()) => format!("{reason}; restored entry on disk"),
+                Err(rollback_note) => format!("{reason}; {rollback_note}"),
+            };
+            return Err(AppError::target_conflict(
+                full_reason.clone(),
+                vec![TargetConflictDetail {
+                    path: plan.entry_path.to_string_lossy().to_string(),
+                    reason: full_reason,
+                }],
+            ));
+        }
+        Err(db_err) => {
+            let rollback_note = rollback_quarantined_entry(&quarantine_path, &plan.entry_path)
+                .err()
+                .map(|note| format!(" ({note})"))
+                .unwrap_or_default();
+            return Err(AppError::db(anyhow::anyhow!("{db_err}{rollback_note}")));
+        }
+    };
+
+    // 4. Only AFTER SQLite commits, unlink the quarantined link using kind-exact
+    //    removal, restoring disk + DB (or reporting preserved quarantine path) on failure.
+    finalize_broken_link_unlink_with_recovery(
+        store,
+        &plan,
+        &quarantine_path,
+        prev_explicit_disposition,
+        unlink_verified_quarantined_link,
+    )?;
+    let pruned_parent_dirs =
+        prune_empty_category_parents(Path::new(&plan.effective_root), &plan.entry_path);
+
+    Ok(RemoveBrokenLinkOutcomeDto {
+        ok: true,
+        dry_run: false,
+        entry_id: plan.entry.id,
+        target_id: plan.target.id,
+        target_display_name: plan.target.display_name,
+        relative_path: plan.rel_path,
+        path: plan.entry_path.to_string_lossy().to_string(),
+        link_target: Some(plan.live_link_target),
+        removed_from_disk: true,
+        db_entry_removed,
+        pruned_parent_dirs,
+    })
+}
+
+fn restore_deleted_broken_link_record_in_db(
+    store: &SkillStore,
+    entry: &TargetEntryRecord,
+    stored_identity: &StoredBrokenLinkIdentity,
+    prev_explicit_disposition: Option<UserDisposition>,
+) -> anyhow::Result<()> {
+    store.in_write_transaction(|conn| {
+        let normalized_rel = target_registry::normalize_relative_path(&entry.relative_path);
+        conn.execute(
+            "INSERT INTO target_entries (
+                id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
+                ownership_class, matched_skill_id, user_disposition, owner_hint, link_target,
+                first_seen_at, last_seen_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                found_path = excluded.found_path,
+                ownership_class = excluded.ownership_class,
+                user_disposition = excluded.user_disposition,
+                owner_hint = excluded.owner_hint,
+                link_target = excluded.link_target,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                entry.id,
+                entry.target_id,
+                normalized_rel,
+                entry.found_path,
+                entry.frontmatter_name,
+                entry.fingerprint,
+                entry.ownership_class.as_str(),
+                entry.matched_skill_id,
+                entry.user_disposition.as_str(),
+                entry.owner_hint,
+                entry.link_target,
+                entry.first_seen_at,
+                entry.last_seen_at,
+            ],
+        )?;
+        target_registry::upsert_broken_link_identity_in_conn(conn, &entry.id, stored_identity)?;
+        if let Some(disposition) = prev_explicit_disposition {
+            target_registry::record_explicit_entry_disposition_in_conn(
+                conn,
+                &entry.id,
+                disposition,
+            )?;
+        }
+        target_registry::bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
+        Ok(())
+    })
+}
+
+fn finalize_broken_link_unlink_with_recovery<F>(
+    store: &SkillStore,
+    plan: &VerifiedBrokenLinkPlan,
+    quarantine_path: &Path,
+    prev_explicit_disposition: Option<UserDisposition>,
+    unlink_fn: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&Path, EntryKind) -> Result<(), AppError>,
+{
+    match unlink_fn(quarantine_path, plan.planned_entry_kind) {
+        Ok(()) => Ok(()),
+        Err(unlink_err) => {
+            match sync_engine::rename_noreplace(quarantine_path, &plan.entry_path) {
+                Ok(()) => {
+                    let db_note = match restore_deleted_broken_link_record_in_db(
+                        store,
+                        &plan.entry,
+                        &plan.stored_identity,
+                        prev_explicit_disposition,
+                    ) {
+                        Ok(()) => "restored link on disk and rolled back database record".to_string(),
+                        Err(db_err) => format!(
+                            "restored link on disk, but failed to restore database record ({db_err}); run `targets scan`"
+                        ),
+                    };
+                    Err(AppError::io(format!(
+                        "unlink failed ({unlink_err}); {db_note}"
+                    )))
+                }
+                Err(rename_err) => Err(AppError::io(format!(
+                    "unlink failed ({unlink_err}); could not restore '{}' ({rename_err}); quarantined link preserved for recovery at {}",
+                    plan.entry_path.display(),
+                    quarantine_path.display()
+                ))),
+            }
+        }
+    }
+}
+
 // ── deterministic test hooks for scan & adopt races ──
 
 #[cfg(test)]
@@ -3183,6 +5716,10 @@ thread_local! {
     static AFTER_ROOT_CHECK_HOOK: std::cell::RefCell<Option<AfterRootCheckHookFn>> =
         const { std::cell::RefCell::new(None) };
     static AFTER_SCAN_WALK_HOOK: std::cell::RefCell<Option<AfterScanWalkHookFn>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_POST_SCAN_RECONCILE_HOOK: std::cell::RefCell<Option<AfterScanWalkHookFn>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_BROKEN_LINK_QUARANTINE_HOOK: std::cell::RefCell<Option<AfterRootCheckHookFn>> =
         const { std::cell::RefCell::new(None) };
     static AFTER_ADOPT_STAGE_HOOK: std::cell::RefCell<Option<AfterAdoptStageHookFn>> =
         const { std::cell::RefCell::new(None) };
@@ -3237,6 +5774,60 @@ fn invoke_after_scan_walk_hook(target_id: &str) {
     if let Some(mut hook) = maybe_hook {
         hook(target_id);
         AFTER_SCAN_WALK_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+}
+
+#[cfg(test)]
+struct BeforePostScanReconcileHookGuard(());
+
+#[cfg(test)]
+fn on_before_post_scan_reconcile(
+    hook: impl FnMut(&str) + 'static,
+) -> BeforePostScanReconcileHookGuard {
+    BEFORE_POST_SCAN_RECONCILE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    BeforePostScanReconcileHookGuard(())
+}
+
+#[cfg(test)]
+impl Drop for BeforePostScanReconcileHookGuard {
+    fn drop(&mut self) {
+        BEFORE_POST_SCAN_RECONCILE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn invoke_before_post_scan_reconcile_hook(target_id: &str) {
+    let maybe_hook = BEFORE_POST_SCAN_RECONCILE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = maybe_hook {
+        hook(target_id);
+        BEFORE_POST_SCAN_RECONCILE_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+}
+
+#[cfg(test)]
+struct BeforeBrokenLinkQuarantineHookGuard(());
+
+#[cfg(test)]
+fn on_before_broken_link_quarantine(
+    hook: impl FnMut(&Path) + 'static,
+) -> BeforeBrokenLinkQuarantineHookGuard {
+    BEFORE_BROKEN_LINK_QUARANTINE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    BeforeBrokenLinkQuarantineHookGuard(())
+}
+
+#[cfg(test)]
+impl Drop for BeforeBrokenLinkQuarantineHookGuard {
+    fn drop(&mut self) {
+        BEFORE_BROKEN_LINK_QUARANTINE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+fn invoke_before_broken_link_quarantine_hook(entry_path: &Path) {
+    let maybe_hook = BEFORE_BROKEN_LINK_QUARANTINE_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = maybe_hook {
+        hook(entry_path);
+        BEFORE_BROKEN_LINK_QUARANTINE_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
     }
 }
 
@@ -3454,6 +6045,34 @@ pub async fn set_deployment_target_enabled(
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         set_deployment_target_enabled_internal(&store, &target_id, enabled)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn reconcile_global_deployment_pointers(
+    target_id: Option<String>,
+    dry_run: Option<bool>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<PointerReconcileReportDto, AppError> {
+    let store = store.inner().clone();
+    let dry_run = dry_run.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        reconcile_global_deployment_pointers_internal(&store, target_id.as_deref(), dry_run)
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn remove_broken_link_entry(
+    entry_id: String,
+    dry_run: Option<bool>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<RemoveBrokenLinkOutcomeDto, AppError> {
+    let store = store.inner().clone();
+    let dry_run = dry_run.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        remove_broken_link_entry_internal(&store, &entry_id, dry_run)
     })
     .await?
 }
@@ -4711,9 +7330,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(stock_entry.ownership_class, OwnershipClass::VendorBundled);
+        assert_eq!(stock_entry.user_disposition, UserDisposition::ExternalOwned);
         assert_eq!(hub_entry.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(hub_entry.user_disposition, UserDisposition::ExternalOwned);
         assert_eq!(late_bundled_entry.ownership_class, OwnershipClass::AgentAuthored);
         assert_eq!(late_hub_entry.ownership_class, OwnershipClass::AgentAuthored);
+
+        // Auto-classified ExternalOwned entries refuse direct adopt until explicitly moved to Inbox.
+        assert!(adopt_target_entry_internal(&store, &stock_entry.id, None, None, true).is_err());
+        assert!(adopt_target_entry_internal(&store, &hub_entry.id, None, None, true).is_err());
+        set_inbox_entry_disposition_internal(&store, &stock_entry.id, UserDisposition::Inbox)
+            .unwrap();
+        set_inbox_entry_disposition_internal(&store, &hub_entry.id, UserDisposition::Inbox)
+            .unwrap();
 
         // (a) Unmodified VendorBundled refuses `--link` and defaults to `copy` even on symlink target.
         assert!(adopt_target_entry_internal(&store, &stock_entry.id, None, Some(true), true).is_err());
@@ -7182,5 +9811,1541 @@ mod tests {
         assert_eq!(listed.items[0].id, "entry-broken-1");
         assert_eq!(listed.items[0].ownership_class, OwnershipClass::BrokenLink);
         assert!(!listed.items[0].can_link);
+    }
+
+    #[test]
+    fn w2b_rich_inbox_ownership_broken_link_scan_overrides_and_state_transitions() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("rich-inbox.db")).unwrap();
+
+        let home = target_registry::effective_home_dir().unwrap();
+        let target_root = home.join(".claude").join("skills");
+        fs::create_dir_all(&target_root).unwrap();
+
+        // 1. Orca link pointing into `~/.agents/skills/orca-cli` -> owner_hint = "orca", auto ExternalOwned.
+        let shared_orca = home.join(".agents").join("skills").join("orca-cli");
+        write_skill(&shared_orca, "orca-cli", "# orca");
+        create_link_dir(&shared_orca, &target_root.join("orca-cli"));
+
+        // 2. Dev-override link pointing to an external git checkout -> owner_hint = "dev_override", auto ExternalOwned.
+        let dev_checkout = scratch.path().join("git").join("readable-code");
+        write_skill(&dev_checkout, "readable-code", "# dev override");
+        create_link_dir(&dev_checkout, &target_root.join("readable-code"));
+
+        // 3. AgentAuthored real directory -> Inbox.
+        write_skill(&target_root.join("my-authored"), "my-authored", "# mine");
+
+        // 4. Dangling symlink -> OwnershipClass::BrokenLink, owner_hint = "broken_link", link_target populated, Inbox.
+        let gone_src = scratch.path().join("gone-skill-src");
+        write_skill(&gone_src, "broken-one", "# gone");
+        create_link_dir(&gone_src, &target_root.join("broken-one"));
+        fs::remove_dir_all(&gone_src).unwrap();
+
+        // 5. Plain regular file must be skipped cleanly.
+        fs::write(target_root.join("README.md"), "# ignore me").unwrap();
+
+        let target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: target_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // Dry-run preview reports exact counts with zero DB mutations.
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert_eq!(preview.agent_authored_count, 1);
+        assert_eq!(preview.third_party_count, 2);
+        assert_eq!(preview.broken_link_count, 1);
+        assert!(store.list_target_entries(Some(&target.id)).unwrap().is_empty());
+
+        // Live scan populates owner_hint, link_target, and default dispositions.
+        let live = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(live.complete);
+        assert_eq!(live.agent_authored_count, 1);
+        assert_eq!(live.third_party_count, 2);
+        assert_eq!(live.broken_link_count, 1);
+
+        let entries = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries.len(), 4);
+
+        let orca = entries.iter().find(|e| e.relative_path == "orca-cli").unwrap();
+        assert_eq!(orca.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(orca.owner_hint.as_deref(), Some("orca"));
+        assert_eq!(orca.user_disposition, UserDisposition::ExternalOwned);
+        assert!(orca.link_target.as_deref().is_some_and(|p| p.contains("orca-cli")));
+
+        let dev = entries.iter().find(|e| e.relative_path == "readable-code").unwrap();
+        assert_eq!(dev.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(dev.owner_hint.as_deref(), Some("dev_override"));
+        assert_eq!(dev.user_disposition, UserDisposition::ExternalOwned);
+        assert!(dev.link_target.as_deref().is_some_and(|p| p.contains("readable-code")));
+
+        let authored = entries.iter().find(|e| e.relative_path == "my-authored").unwrap();
+        assert_eq!(authored.ownership_class, OwnershipClass::AgentAuthored);
+        assert_eq!(authored.user_disposition, UserDisposition::Inbox);
+
+        let broken = entries.iter().find(|e| e.relative_path == "broken-one").unwrap();
+        assert_eq!(broken.ownership_class, OwnershipClass::BrokenLink);
+        assert_eq!(broken.owner_hint.as_deref(), Some("broken_link"));
+        assert_eq!(broken.user_disposition, UserDisposition::Inbox);
+        assert!(broken.link_target.as_deref().is_some_and(|p| p.contains("gone-skill-src")));
+
+        // Default Inbox shows only actionable Inbox entries (`my-authored` + `broken-one`).
+        let inbox = list_inbox_items_internal(&store, Some(&target.id), false, false).unwrap();
+        assert_eq!(inbox.total_items, 2);
+        assert_eq!(inbox.broken_link_count, 1);
+        assert_eq!(inbox.external_owned_count, 2);
+        let broken_dto = inbox.items.iter().find(|i| i.relative_path == "broken-one").unwrap();
+        assert_eq!(broken_dto.owner_hint.as_deref(), Some("broken_link"));
+        assert!(broken_dto.link_target.as_deref().is_some_and(|p| p.contains("gone-skill-src")));
+
+        // include_ignored=true exposes ExternalOwned entries with owner_hint & link_target.
+        let all_inbox = list_inbox_items_internal(&store, Some(&target.id), false, true).unwrap();
+        assert_eq!(all_inbox.total_items, 4);
+        let orca_dto = all_inbox.items.iter().find(|i| i.relative_path == "orca-cli").unwrap();
+        assert_eq!(orca_dto.owner_hint.as_deref(), Some("orca"));
+        assert!(orca_dto.link_target.is_some());
+
+        // Operator manual disposition overrides survive rescans (`Ignored` on my-authored, `Inbox` on orca-cli).
+        set_inbox_entry_disposition_internal(&store, &authored.id, UserDisposition::Ignored)
+            .unwrap();
+        set_inbox_entry_disposition_internal(&store, &orca.id, UserDisposition::Inbox).unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert_eq!(
+            store.get_target_entry(&authored.id).unwrap().unwrap().user_disposition,
+            UserDisposition::Ignored
+        );
+        assert_eq!(
+            store.get_target_entry(&orca.id).unwrap().unwrap().user_disposition,
+            UserDisposition::Inbox
+        );
+
+        // Breaking a healthy external link transitions it to BrokenLink + Inbox so user sees it!
+        fs::remove_dir_all(&dev_checkout).unwrap();
+        // Fixing a broken link transitions it back to its live class (`dev_override` + ExternalOwned)!
+        write_skill(&gone_src, "broken-one", "# fixed");
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let dev_after = store.get_target_entry(&dev.id).unwrap().unwrap();
+        assert_eq!(dev_after.ownership_class, OwnershipClass::BrokenLink);
+        assert_eq!(dev_after.owner_hint.as_deref(), Some("broken_link"));
+        assert_eq!(dev_after.user_disposition, UserDisposition::Inbox);
+
+        let fixed_after = store.get_target_entry(&broken.id).unwrap().unwrap();
+        assert_eq!(fixed_after.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(fixed_after.owner_hint.as_deref(), Some("dev_override"));
+        assert_eq!(fixed_after.user_disposition, UserDisposition::ExternalOwned);
+    }
+
+    #[test]
+    fn w2b_fast_global_pointer_reconciliation_flips_foreign_replaced_and_skips_offline_wsl() {
+        use crate::core::skill_store::SkillTargetRecord;
+
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("reconcile.db")).unwrap();
+
+        let skill_orca = insert_managed_skill(&store, "orca-cli", "# library orca");
+        let skill_wsl = insert_managed_skill(&store, "wsl-linked", "# library wsl");
+        let skill_sec = insert_managed_skill(&store, "sec-skill", "# secondary skill");
+
+        let home = target_registry::effective_home_dir().unwrap();
+        let claude_root = home.join(".claude").join("skills");
+        let shared_orca = home.join(".agents").join("skills").join("orca-cli");
+        let fake_offline = scratch.path().join("stopped-wsl-dest");
+        write_skill(&shared_orca, "orca-cli", "# external orca");
+        write_skill(&fake_offline, "wsl-linked", "# on stopped wsl");
+        fs::create_dir_all(&claude_root).unwrap();
+
+        // Seed repointed link (`~/.claude/skills/orca-cli -> ~/.agents/skills/orca-cli`)
+        // and link pointing into a simulated stopped WSL root (`OfflineRootGuard`).
+        let orca_dep_path = claude_root.join("orca-cli");
+        let wsl_dep_path = claude_root.join("wsl-linked");
+        create_link_dir(&shared_orca, &orca_dep_path);
+        create_link_dir(&fake_offline, &wsl_dep_path);
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-orca".to_string(),
+                skill_id: skill_orca.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: orca_dep_path.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: skill_orca.content_hash.clone(),
+            })
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-wsl".to_string(),
+                skill_id: skill_wsl.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: wsl_dep_path.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: skill_wsl.content_hash.clone(),
+            })
+            .unwrap();
+
+        // Also seed a secondary global target whose deployment is missing on disk while the
+        // primary skill_targets row points to a DIFFERENT path: reconciliation must NOT clobber
+        // primary skill_targets when target_path differs!
+        let primary_sec_path = claude_root.join("sec-skill");
+        create_link_dir(Path::new(&skill_sec.central_path), &primary_sec_path);
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-sec-primary".to_string(),
+                skill_id: skill_sec.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: primary_sec_path.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: skill_sec.content_hash.clone(),
+            })
+            .unwrap();
+        let secondary_root = scratch.path().join("secondary-claude-skills");
+        fs::create_dir_all(&secondary_root).unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code:secondary".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: Some("secondary".to_string()),
+                project_id: None,
+                display_name: "Claude Code (secondary)".to_string(),
+                skills_dir: secondary_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "legacy".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        let sec_missing_path = secondary_root.join("sec-skill");
+        store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO deployments (id, skill_id, target_id, relative_path, target_path, mode, enabled, status, synced_at)
+                     VALUES ('dep-sec-missing', ?1, 'global:claude_code:secondary', 'sec-skill', ?2, 'symlink', 1, 'ok', 10)",
+                    params![skill_sec.id, sec_missing_path.to_string_lossy().to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let _offline_guard = skill_identity::OfflineRootGuard::new(vec![fake_offline.clone()]);
+
+        // 1. Dry-run reports foreign_replaced + missing without mutating SQLite or disk!
+        let dry = reconcile_global_deployment_pointers_internal(&store, None, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.foreign_replaced_count, 1);
+        assert_eq!(dry.missing_count, 1);
+        assert_eq!(dry.updated_count, 2);
+        let orca_item = dry
+            .items
+            .iter()
+            .find(|i| i.skill_id == skill_orca.id)
+            .unwrap();
+        assert_eq!(orca_item.observed_status, "foreign_replaced");
+        assert_eq!(orca_item.owner_hint.as_deref(), Some("orca"));
+        assert!(!dry.items.iter().any(|i| i.skill_id == skill_wsl.id));
+
+        let deps_after_dry = store.list_deployments_for_target("global:claude_code").unwrap();
+        assert!(deps_after_dry.iter().all(|d| d.status == "ok"));
+
+        // 2. Live reconcile updates deployments + matching primary skill_targets, leaves disk
+        //    untouched, leaves stopped-WSL deployment untouched, and never clobbers primary
+        //    skill_targets from the secondary global target!
+        let live = reconcile_global_deployment_pointers_internal(&store, None, false).unwrap();
+        assert!(!live.dry_run);
+        assert_eq!(live.foreign_replaced_count, 1);
+        assert_eq!(live.updated_count, 2);
+
+        let deps_after_live = store.list_deployments_for_target("global:claude_code").unwrap();
+        let orca_dep = deps_after_live
+            .iter()
+            .find(|d| d.skill_id == skill_orca.id)
+            .unwrap();
+        assert_eq!(orca_dep.status, "foreign_replaced");
+        let wsl_dep = deps_after_live
+            .iter()
+            .find(|d| d.skill_id == skill_wsl.id)
+            .unwrap();
+        assert_eq!(wsl_dep.status, "ok");
+
+        let legacy_targets = store.get_all_targets().unwrap();
+        let legacy_orca = legacy_targets
+            .iter()
+            .find(|t| t.skill_id == skill_orca.id && t.tool == "claude_code")
+            .unwrap();
+        assert_eq!(legacy_orca.status, "foreign_replaced");
+        let legacy_sec = legacy_targets
+            .iter()
+            .find(|t| t.skill_id == skill_sec.id && t.tool == "claude_code")
+            .unwrap();
+        assert_eq!(
+            legacy_sec.status, "ok",
+            "secondary global root must not clobber primary skill_targets with different target_path"
+        );
+        // Disk link is untouched.
+        assert!(orca_dep_path.symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn w2b_remove_broken_link_entry_is_fail_closed_across_all_safety_gates() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&scratch.path().join("broken-link.db")).unwrap();
+
+        let target_root = scratch.path().join("hermes-broken-test");
+        fs::create_dir_all(&target_root).unwrap();
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:broken-test",
+            "Hermes (broken-test)",
+            &target_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // 1. Genuine nested dangling link -> dry_run zero-footprint, live removes link + empty parent + DB row.
+        let gone = scratch.path().join("gone-nested-skill");
+        write_skill(&gone, "dangling-nested", "# gone");
+        let nested_link = target_root.join("cat-a").join("dangling-nested");
+        create_link_dir(&gone, &nested_link);
+        fs::remove_dir_all(&gone).unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let broken_entry = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "cat-a/dangling-nested")
+            .expect("broken nested link recorded");
+        assert_eq!(broken_entry.ownership_class, OwnershipClass::BrokenLink);
+
+        let dry = remove_broken_link_entry_internal(&store, &broken_entry.id, true).unwrap();
+        assert!(dry.ok && dry.dry_run && dry.removed_from_disk && dry.db_entry_removed);
+        assert!(nested_link.symlink_metadata().is_ok());
+        assert!(store.get_target_entry(&broken_entry.id).unwrap().is_some());
+
+        let live = remove_broken_link_entry_internal(&store, &broken_entry.id, false).unwrap();
+        assert!(live.ok && !live.dry_run && live.removed_from_disk && live.db_entry_removed);
+        assert!(nested_link.symlink_metadata().is_err());
+        assert!(
+            !target_root.join("cat-a").exists(),
+            "empty category parent dir should be pruned"
+        );
+        assert!(store.get_target_entry(&broken_entry.id).unwrap().is_none());
+
+        // 2. Refuses to unlink a symlink pointing into a stopped WSL / offline root!
+        let offline_dest = scratch.path().join("offline-wsl-distro");
+        write_skill(&offline_dest, "wsl-target", "# offline");
+        let wsl_link = target_root.join("wsl-link");
+        create_link_dir(&offline_dest, &wsl_link);
+        let wsl_entry = store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "entry-wsl-offline".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "wsl-link".to_string(),
+                found_path: wsl_link.to_string_lossy().to_string(),
+                frontmatter_name: None,
+                fingerprint: None,
+                ownership_class: OwnershipClass::BrokenLink,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                owner_hint: Some("broken_link".to_string()),
+                link_target: Some(offline_dest.to_string_lossy().to_string()),
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        {
+            let _offline_guard = skill_identity::OfflineRootGuard::new(vec![offline_dest.clone()]);
+            let err = remove_broken_link_entry_internal(&store, &wsl_entry.id, false).unwrap_err();
+            assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput);
+            assert!(wsl_link.symlink_metadata().is_ok());
+            assert!(store.get_target_entry(&wsl_entry.id).unwrap().is_some());
+        }
+
+        // 3. Refuses to remove a symlink whose target now exists on disk (TargetConflict).
+        let err_live = remove_broken_link_entry_internal(&store, &wsl_entry.id, false).unwrap_err();
+        assert_eq!(err_live.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(wsl_link.symlink_metadata().is_ok());
+        assert!(offline_dest.join("SKILL.md").is_file());
+
+        // 4. Refuses to remove a real directory (TargetConflict) and leaves it intact.
+        let real_dir = target_root.join("swapped-real-dir");
+        write_skill(&real_dir, "swapped-real-dir", "# precious");
+        let real_entry = store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "entry-real-dir".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "swapped-real-dir".to_string(),
+                found_path: real_dir.to_string_lossy().to_string(),
+                frontmatter_name: None,
+                fingerprint: None,
+                ownership_class: OwnershipClass::BrokenLink,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                owner_hint: Some("broken_link".to_string()),
+                link_target: None,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        let err_real =
+            remove_broken_link_entry_internal(&store, &real_entry.id, false).unwrap_err();
+        assert_eq!(err_real.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(real_dir.join("SKILL.md").is_file());
+
+        // 5. Refuses central-library paths (TargetConflict).
+        let central_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:custom:central".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "custom".to_string(),
+                instance_key: Some("central".to_string()),
+                project_id: None,
+                display_name: "Bad Central Target".to_string(),
+                skills_dir: central_repo::skills_dir().to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        let central_entry = store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "entry-in-central".to_string(),
+                target_id: central_target.id.clone(),
+                relative_path: "some-skill".to_string(),
+                found_path: central_repo::skills_dir()
+                    .join("some-skill")
+                    .to_string_lossy()
+                    .to_string(),
+                frontmatter_name: None,
+                fingerprint: None,
+                ownership_class: OwnershipClass::BrokenLink,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                owner_hint: Some("broken_link".to_string()),
+                link_target: None,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        let err_central =
+            remove_broken_link_entry_internal(&store, &central_entry.id, false).unwrap_err();
+        assert_eq!(err_central.kind, crate::core::error::ErrorKind::TargetConflict);
+
+        // 6. Already-absent leaf link MUST be refused fail-closed (`NotFound`),
+        //    instructing the user to run `targets scan` rather than silently cleaning DB-only (`CODEX-W8-W2-1`).
+        let absent_entry = store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "entry-already-gone".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "already-gone-link".to_string(),
+                found_path: target_root.join("already-gone-link").to_string_lossy().to_string(),
+                frontmatter_name: None,
+                fingerprint: None,
+                ownership_class: OwnershipClass::BrokenLink,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                owner_hint: Some("broken_link".to_string()),
+                link_target: Some("/gone/path".to_string()),
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        let err_absent =
+            remove_broken_link_entry_internal(&store, &absent_entry.id, false).unwrap_err();
+        assert_eq!(err_absent.kind, crate::core::error::ErrorKind::NotFound);
+        assert!(err_absent.message.contains("targets scan"));
+        assert!(store.get_target_entry(&absent_entry.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn w2_r1_hop_limit_18_chain_is_unverified_never_broken_and_never_unlinked() {
+        use crate::core::skill_identity::{FsAccessLogGuard, OfflineRootGuard};
+        use crate::core::skill_store::SkillTargetRecord;
+
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&scratch.path().join("hop18.db")).unwrap();
+
+        let skill = insert_managed_skill(&store, "deep-healthy", "# healthy");
+        let target_root = scratch.path().join("claude-hop18");
+        fs::create_dir_all(&target_root).unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: target_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let make_18_hop_chain = |prefix: &str, dest: &Path, entry_link: &Path| {
+            let hops_dir = scratch.path().join(prefix);
+            fs::create_dir_all(&hops_dir).unwrap();
+            let mut prev = dest.to_path_buf();
+            for i in (1..=17).rev() {
+                let hop = hops_dir.join(format!("hop-{i:02}"));
+                create_link_dir(&prev, &hop);
+                prev = hop;
+            }
+            create_link_dir(&prev, entry_link);
+            prev
+        };
+
+        // 1. 18-hop chain terminating at a healthy real skill dir (tracked deployment).
+        let healthy_dest = PathBuf::from(&skill.central_path);
+        let tracked_chain_link = target_root.join("deep-healthy");
+        let _ = make_18_hop_chain("hops-healthy", &healthy_dest, &tracked_chain_link);
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-hop18".to_string(),
+                skill_id: skill.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: tracked_chain_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+            })
+            .unwrap();
+
+        // 2. Unmanaged 18-hop chain terminating at another healthy skill dir.
+        let unmanaged_dest = scratch.path().join("healthy-unmanaged-dest");
+        write_skill(&unmanaged_dest, "unmanaged-deep", "# deep");
+        let unmanaged_chain_link = target_root.join("unmanaged-deep");
+        let first_hop = make_18_hop_chain("hops-unmanaged", &unmanaged_dest, &unmanaged_chain_link);
+
+        // 3. Unmanaged 18-hop chain terminating at an OfflineRootGuard root.
+        let offline_dest = scratch.path().join("offline-hop18-dest");
+        write_skill(&offline_dest, "offline-deep", "# offline");
+        let offline_chain_link = target_root.join("offline-deep");
+        let _ = make_18_hop_chain("hops-offline", &offline_dest, &offline_chain_link);
+
+        // 4. Genuine 2-hop dangling link that MUST still clean up cleanly.
+        let gone_dest = scratch.path().join("gone-2hop-dest");
+        write_skill(&gone_dest, "gone-2hop", "# gone");
+        let hop1 = scratch.path().join("gone-2hop-mid");
+        create_link_dir(&gone_dest, &hop1);
+        let two_hop_dangling = target_root.join("two-hop-dangling");
+        create_link_dir(&hop1, &two_hop_dangling);
+        fs::remove_dir_all(&gone_dest).unwrap();
+
+        let _offline = OfflineRootGuard::new(vec![offline_dest.clone()]);
+        let access_log = FsAccessLogGuard::start();
+
+        // Target scan must mark incomplete, NOT classify 18-hop chains as BrokenLink,
+        // and still detect the genuine 2-hop dangling link.
+        let summary = scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+        assert!(!summary.complete, "18-hop chain must mark scan incomplete");
+        assert_eq!(summary.broken_link_count, 1);
+
+        let entries = store.list_target_entries(Some("global:claude_code")).unwrap();
+        assert!(
+            !entries.iter().any(|e| e.relative_path == "unmanaged-deep"),
+            "18-hop chain must NOT be stored as BrokenLink"
+        );
+        assert!(
+            !entries.iter().any(|e| e.relative_path == "offline-deep"),
+            "18-hop chain to offline root must NOT be stored as BrokenLink"
+        );
+        let two_hop_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "two-hop-dangling")
+            .expect("genuine 2-hop dangling link recorded");
+        assert_eq!(two_hop_entry.ownership_class, OwnershipClass::BrokenLink);
+
+        // Pointer reconcile must NOT flip the tracked 18-hop deployment to missing/broken.
+        let dry_rec = reconcile_global_deployment_pointers_internal(&store, None, true).unwrap();
+        assert_eq!(dry_rec.missing_count, 0);
+        assert_eq!(dry_rec.broken_link_count, 0);
+        assert!(!dry_rec.unverified_warnings.is_empty());
+
+        let live_rec = reconcile_global_deployment_pointers_internal(&store, None, false).unwrap();
+        assert_eq!(live_rec.missing_count, 0);
+        let dep_after = store
+            .list_deployments_for_target("global:claude_code")
+            .unwrap();
+        assert_eq!(dep_after[0].status, "ok");
+
+        // Even if a stale BrokenLink row is seeded pointing at the 18-hop chain,
+        // both dry_run and live cleanup MUST refuse and preserve disk + DB row!
+        let seeded_hop18 = store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "seeded-hop18".to_string(),
+                target_id: "global:claude_code".to_string(),
+                relative_path: "unmanaged-deep".to_string(),
+                found_path: unmanaged_chain_link.to_string_lossy().to_string(),
+                frontmatter_name: None,
+                fingerprint: None,
+                ownership_class: OwnershipClass::BrokenLink,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                owner_hint: Some("broken_link".to_string()),
+                link_target: Some(ownership_classifier::clean_link_target_display(&first_hop)),
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
+        let err_dry =
+            remove_broken_link_entry_internal(&store, &seeded_hop18.id, true).unwrap_err();
+        assert_eq!(err_dry.kind, crate::core::error::ErrorKind::TargetConflict);
+        let err_live =
+            remove_broken_link_entry_internal(&store, &seeded_hop18.id, false).unwrap_err();
+        assert_eq!(err_live.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(unmanaged_chain_link.symlink_metadata().is_ok());
+        assert!(store.get_target_entry(&seeded_hop18.id).unwrap().is_some());
+
+        // Positive case: genuine 2-hop dangling link still cleans up cleanly.
+        let cleaned = remove_broken_link_entry_internal(&store, &two_hop_entry.id, false).unwrap();
+        assert!(cleaned.ok && cleaned.removed_from_disk && cleaned.db_entry_removed);
+        assert!(two_hop_dangling.symlink_metadata().is_err());
+
+        // Zero accesses to offline_dest.
+        let offline_str = offline_dest.to_string_lossy();
+        assert!(access_log.snapshot().iter().all(|p| {
+            let ps = p.to_string_lossy();
+            !target_registry::same_platform_path(&ps, &offline_str)
+                && target_registry::strip_lexical_prefix(&ps, &offline_str).is_none()
+        }));
+    }
+
+    #[test]
+    fn w2_r1_remove_broken_link_binds_placement_link_target_and_quarantines_toctou() {
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&scratch.path().join("broken-bind.db")).unwrap();
+
+        let root_a = scratch.path().join("root-a");
+        let root_b = scratch.path().join("root-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let mut target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:reloc-test",
+            "Hermes (reloc-test)",
+            &root_a.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // 1. Target relocated from root_a -> root_b where root_b happens to have an
+        //    unrelated dangling link with the same relative name: MUST refuse!
+        let gone_a = scratch.path().join("gone-a");
+        let gone_b = scratch.path().join("gone-b");
+        write_skill(&gone_a, "stale-skill", "# a");
+        write_skill(&gone_b, "stale-skill", "# b");
+        let link_a = root_a.join("stale-skill");
+        let link_b = root_b.join("stale-skill");
+        create_link_dir(&gone_a, &link_a);
+        create_link_dir(&gone_b, &link_b);
+        fs::remove_dir_all(&gone_a).unwrap();
+        fs::remove_dir_all(&gone_b).unwrap();
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entry_a = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "stale-skill")
+            .unwrap();
+
+        target.skills_dir = root_b.to_string_lossy().to_string();
+        store.upsert_deployment_target(&target).unwrap();
+
+        let err_reloc_dry =
+            remove_broken_link_entry_internal(&store, &entry_a.id, true).unwrap_err();
+        assert_eq!(
+            err_reloc_dry.kind,
+            crate::core::error::ErrorKind::TargetConflict
+        );
+        let err_reloc_live =
+            remove_broken_link_entry_internal(&store, &entry_a.id, false).unwrap_err();
+        assert_eq!(
+            err_reloc_live.kind,
+            crate::core::error::ErrorKind::TargetConflict
+        );
+        assert!(
+            link_b.symlink_metadata().is_ok(),
+            "relocated root_b dangling link must remain untouched"
+        );
+
+        // Restore root_a for remaining tests.
+        target.skills_dir = root_a.to_string_lossy().to_string();
+        store.upsert_deployment_target(&target).unwrap();
+
+        // 2. Link destination changed to a different dangling target without rescan -> MUST refuse!
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_a).or_else(|_| fs::remove_file(&link_a));
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&link_a);
+        let gone_c = scratch.path().join("gone-c");
+        write_skill(&gone_c, "gone-c", "# c");
+        create_link_dir(&gone_c, &link_a);
+        fs::remove_dir_all(&gone_c).unwrap();
+
+        let err_target_drift =
+            remove_broken_link_entry_internal(&store, &entry_a.id, false).unwrap_err();
+        assert_eq!(
+            err_target_drift.kind,
+            crate::core::error::ErrorKind::TargetConflict
+        );
+        assert!(link_a.symlink_metadata().is_ok());
+
+        // Re-scan so entry_a matches link_a -> gone_c.
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entry_c = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "stale-skill")
+            .unwrap();
+
+        // 3. TOCTOU before quarantine: external actor replaces dangling link with a regular file!
+        {
+            let _hook = on_before_broken_link_quarantine(|p| {
+                #[cfg(windows)]
+                let _ = fs::remove_dir(p).or_else(|_| fs::remove_file(p));
+                #[cfg(not(windows))]
+                let _ = fs::remove_file(p);
+                fs::write(p, "precious user file").unwrap();
+            });
+            let err_file =
+                remove_broken_link_entry_internal(&store, &entry_c.id, false).unwrap_err();
+            assert_eq!(err_file.kind, crate::core::error::ErrorKind::TargetConflict);
+        }
+        assert_eq!(
+            fs::read_to_string(&link_a).unwrap(),
+            "precious user file",
+            "regular file swapped in during TOCTOU window must be restored intact"
+        );
+        assert!(store.get_target_entry(&entry_c.id).unwrap().is_some());
+
+        // Recreate dangling link_a -> gone_c and re-scan.
+        fs::remove_file(&link_a).unwrap();
+        write_skill(&gone_c, "gone-c", "# c");
+        create_link_dir(&gone_c, &link_a);
+        fs::remove_dir_all(&gone_c).unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entry_d = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "stale-skill")
+            .unwrap();
+
+        // 4. TOCTOU before quarantine: external actor replaces dangling link with a real directory!
+        {
+            let _hook = on_before_broken_link_quarantine(|p| {
+                #[cfg(windows)]
+                let _ = fs::remove_dir(p).or_else(|_| fs::remove_file(p));
+                #[cfg(not(windows))]
+                let _ = fs::remove_file(p);
+                fs::create_dir_all(p).unwrap();
+                fs::write(p.join("SKILL.md"), "---\nname: precious\n---\n").unwrap();
+            });
+            let err_dir =
+                remove_broken_link_entry_internal(&store, &entry_d.id, false).unwrap_err();
+            assert_eq!(err_dir.kind, crate::core::error::ErrorKind::TargetConflict);
+        }
+        assert!(
+            link_a.join("SKILL.md").is_file(),
+            "real directory swapped in during TOCTOU window must be restored intact"
+        );
+        assert!(store.get_target_entry(&entry_d.id).unwrap().is_some());
+
+        // Recreate dangling link_a -> gone_c and re-scan.
+        fs::remove_dir_all(&link_a).unwrap();
+        write_skill(&gone_c, "gone-c", "# c");
+        create_link_dir(&gone_c, &link_a);
+        fs::remove_dir_all(&gone_c).unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entry_e = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "stale-skill")
+            .unwrap();
+
+        // 5. TOCTOU before quarantine: external actor restores missing destination directory!
+        {
+            let gone_c_clone = gone_c.clone();
+            let _hook = on_before_broken_link_quarantine(move |_| {
+                fs::create_dir_all(&gone_c_clone).unwrap();
+                fs::write(gone_c_clone.join("SKILL.md"), "---\nname: restored\n---\n").unwrap();
+            });
+            let err_restored =
+                remove_broken_link_entry_internal(&store, &entry_e.id, false).unwrap_err();
+            assert_eq!(
+                err_restored.kind,
+                crate::core::error::ErrorKind::TargetConflict
+            );
+        }
+        assert!(link_a.symlink_metadata().is_ok());
+        assert!(store.get_target_entry(&entry_e.id).unwrap().is_some());
+
+        // 6. Remove gone_c again -> genuine unchanged dangling link cleans up cleanly!
+        fs::remove_dir_all(&gone_c).unwrap();
+        let cleaned = remove_broken_link_entry_internal(&store, &entry_e.id, false).unwrap();
+        assert!(cleaned.ok && cleaned.removed_from_disk && cleaned.db_entry_removed);
+        assert!(link_a.symlink_metadata().is_err());
+        assert!(store.get_target_entry(&entry_e.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn w2_r1_secondary_global_scan_and_reconcile_preserve_owning_skill_targets_row() {
+        use crate::commands::scan::scan_local_skills_internal;
+        use crate::core::skill_store::SkillTargetRecord;
+
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let skill = insert_managed_skill(&store, "shared-skill", "# shared");
+        let primary_root = scratch.path().join("review-primary");
+        let secondary_root = scratch.path().join("review-secondary");
+        fs::create_dir_all(&primary_root).unwrap();
+        fs::create_dir_all(&secondary_root).unwrap();
+
+        let primary_link = primary_root.join("shared-skill");
+        let secondary_link = secondary_root.join("shared-skill");
+        create_link_dir(Path::new(&skill.central_path), &primary_link);
+        create_link_dir(Path::new(&skill.central_path), &secondary_link);
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:review".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "review".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Review".to_string(),
+                skills_dir: primary_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "custom_tool".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        // Seed primary deployment and legacy skill_targets owned by PRIMARY first,
+        // then register the secondary global target and its deployment.
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-primary".to_string(),
+                skill_id: skill.id.clone(),
+                tool: "review".to_string(),
+                target_path: primary_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+            })
+            .unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:review:legacy:2".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "review".to_string(),
+                instance_key: Some("legacy:2".to_string()),
+                project_id: None,
+                display_name: "Review (legacy)".to_string(),
+                skills_dir: secondary_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "legacy".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO deployments (id, skill_id, target_id, relative_path, target_path, mode, enabled, status, synced_at)
+                     VALUES ('dep-sec', ?1, 'global:review:legacy:2', 'shared-skill', ?2, 'symlink', 1, 'ok', 200)",
+                    params![skill.id, secondary_link.to_string_lossy().to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Break secondary link on disk so scanning secondary updates dep-sec -> missing,
+        // while primary stays ok!
+        let foreign_dir = scratch.path().join("foreign-other");
+        write_skill(&foreign_dir, "foreign-other", "# foreign");
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&secondary_link).or_else(|_| fs::remove_file(&secondary_link));
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&secondary_link);
+        create_link_dir(&foreign_dir, &secondary_link);
+
+        // Scan in BOTH orders + scan_local_skills + standalone reconcile:
+        // legacy skill_targets row MUST keep primary ownership (`id`, `target_path`, `mode`, `status == "ok"`).
+        scan_deployment_target_internal(&store, "global:review:legacy:2").unwrap();
+        scan_deployment_target_internal(&store, "global:review").unwrap();
+        scan_deployment_target_internal(&store, "global:review:legacy:2").unwrap();
+        scan_local_skills_internal(&store).unwrap();
+        reconcile_global_deployment_pointers_internal(&store, None, false).unwrap();
+
+        let legacy = store
+            .get_all_targets()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.skill_id == skill.id && t.tool == "review")
+            .unwrap();
+        assert_eq!(legacy.id, "st-primary");
+        assert_eq!(legacy.target_path, primary_link.to_string_lossy());
+        assert_eq!(legacy.mode, "symlink");
+        assert_eq!(legacy.status, "ok");
+
+        // Now switch legacy skill_targets ownership to SECONDARY and verify scanning PRIMARY
+        // in both orders + reconcile preserves secondary ownership!
+        store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "UPDATE skill_targets SET id = 'st-secondary', target_path = ?1, status = 'foreign_replaced' WHERE skill_id = ?2 AND tool = 'review'",
+                    params![secondary_link.to_string_lossy().to_string(), skill.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        scan_deployment_target_internal(&store, "global:review").unwrap();
+        scan_deployment_target_internal(&store, "global:review:legacy:2").unwrap();
+        reconcile_global_deployment_pointers_internal(&store, None, false).unwrap();
+
+        let legacy_sec = store
+            .get_all_targets()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.skill_id == skill.id && t.tool == "review")
+            .unwrap();
+        assert_eq!(legacy_sec.id, "st-secondary");
+        assert_eq!(legacy_sec.target_path, secondary_link.to_string_lossy());
+        assert_eq!(legacy_sec.status, "foreign_replaced");
+    }
+
+    #[test]
+    fn w2_r1_offline_hub_symlink_marks_scan_incomplete_and_refuses_broken_cleanup_non_waking() {
+        use crate::core::skill_identity::{FsAccessLogGuard, OfflineRootGuard};
+
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&scratch.path().join("offline-hub.db")).unwrap();
+
+        let target_root = scratch.path().join("hermes-offline-hub");
+        let offline_root = scratch.path().join("offline-wsl-hub");
+        fs::create_dir_all(&target_root).unwrap();
+        fs::create_dir_all(&offline_root).unwrap();
+
+        let hub_link = target_root.join(".hub");
+        create_link_dir(&offline_root, &hub_link);
+
+        let gone = scratch.path().join("gone-hub-test");
+        write_skill(&gone, "dangling-one", "# gone");
+        let dangling_link = target_root.join("dangling-one");
+        create_link_dir(&gone, &dangling_link);
+        fs::remove_dir_all(&gone).unwrap();
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:offline-hub",
+            "Hermes (offline-hub)",
+            &target_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        let _offline = OfflineRootGuard::new(vec![offline_root.clone()]);
+        let access_log = FsAccessLogGuard::start();
+
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(
+            !preview.complete,
+            "preview scan with offline .hub symlink must be marked incomplete"
+        );
+
+        let live = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(
+            !live.complete,
+            "live scan with offline .hub symlink must be marked incomplete"
+        );
+
+        let broken_entry = store
+            .list_target_entries(Some(&target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "dangling-one")
+            .unwrap();
+
+        let err_dry =
+            remove_broken_link_entry_internal(&store, &broken_entry.id, true).unwrap_err();
+        assert_eq!(err_dry.kind, crate::core::error::ErrorKind::TargetConflict);
+        let err_live =
+            remove_broken_link_entry_internal(&store, &broken_entry.id, false).unwrap_err();
+        assert_eq!(err_live.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(dangling_link.symlink_metadata().is_ok());
+
+        let offline_str = offline_root.to_string_lossy();
+        let touched_offline: Vec<_> = access_log
+            .snapshot()
+            .into_iter()
+            .filter(|p| {
+                let ps = p.to_string_lossy();
+                target_registry::same_platform_path(&ps, &offline_str)
+                    || target_registry::strip_lexical_prefix(&ps, &offline_str).is_some()
+            })
+            .collect();
+        assert!(
+            touched_offline.is_empty(),
+            "zero OS syscalls may touch offline_root via .hub symlink: {touched_offline:?}"
+        );
+    }
+
+    #[test]
+    fn w2_r1_explicit_operator_dispositions_survive_broken_and_repair_transitions() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("disp-provenance.db")).unwrap();
+
+        let home = target_registry::effective_home_dir().unwrap();
+        let target_root = home.join(".claude").join("skills");
+        fs::create_dir_all(&target_root).unwrap();
+
+        let target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: target_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // 1. Link A: operator explicitly marks ExternalOwned -> breaks -> repairs -> MUST stay ExternalOwned!
+        let src_a = scratch.path().join("git").join("repo-a").join("skill-a");
+        write_skill(&src_a, "skill-a", "# a");
+        create_link_dir(&src_a, &target_root.join("skill-a"));
+
+        // 2. Link B: external link operator explicitly marks Inbox -> breaks -> repairs -> MUST stay Inbox!
+        let src_b = home.join(".agents").join("skills").join("orca-cli");
+        write_skill(&src_b, "orca-cli", "# orca");
+        create_link_dir(&src_b, &target_root.join("orca-cli"));
+
+        // 3. Link C: automatic (never operator-touched) external link -> breaks -> ExternalOwned->Inbox -> repairs -> Inbox->ExternalOwned!
+        let src_c = scratch.path().join("git").join("repo-c").join("skill-c");
+        write_skill(&src_c, "skill-c", "# c");
+        create_link_dir(&src_c, &target_root.join("skill-c"));
+
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+        let entries = store.list_target_entries(Some(&target.id)).unwrap();
+        let entry_a = entries.iter().find(|e| e.relative_path == "skill-a").unwrap().clone();
+        let entry_b = entries.iter().find(|e| e.relative_path == "orca-cli").unwrap().clone();
+        let entry_c = entries.iter().find(|e| e.relative_path == "skill-c").unwrap().clone();
+
+        set_inbox_entry_disposition_internal(&store, &entry_a.id, UserDisposition::ExternalOwned)
+            .unwrap();
+        set_inbox_entry_disposition_internal(&store, &entry_b.id, UserDisposition::Inbox).unwrap();
+
+        // Break all three destinations!
+        fs::remove_dir_all(&src_a).unwrap();
+        fs::remove_dir_all(&src_b).unwrap();
+        fs::remove_dir_all(&src_c).unwrap();
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+
+        let a_broken = store.get_target_entry(&entry_a.id).unwrap().unwrap();
+        assert_eq!(a_broken.ownership_class, OwnershipClass::BrokenLink);
+        assert_eq!(
+            a_broken.user_disposition,
+            UserDisposition::ExternalOwned,
+            "explicit ExternalOwned must survive healthy -> BrokenLink"
+        );
+
+        let b_broken = store.get_target_entry(&entry_b.id).unwrap().unwrap();
+        assert_eq!(b_broken.ownership_class, OwnershipClass::BrokenLink);
+        assert_eq!(b_broken.user_disposition, UserDisposition::Inbox);
+
+        let c_broken = store.get_target_entry(&entry_c.id).unwrap().unwrap();
+        assert_eq!(c_broken.ownership_class, OwnershipClass::BrokenLink);
+        assert_eq!(
+            c_broken.user_disposition,
+            UserDisposition::Inbox,
+            "automatic ExternalOwned must transition to Inbox when broken"
+        );
+
+        // Repair all three destinations!
+        write_skill(&src_a, "skill-a", "# a repaired");
+        write_skill(&src_b, "orca-cli", "# orca repaired");
+        write_skill(&src_c, "skill-c", "# c repaired");
+        scan_deployment_target_internal(&store, &target.id).unwrap();
+
+        let a_fixed = store.get_target_entry(&entry_a.id).unwrap().unwrap();
+        assert_eq!(a_fixed.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(a_fixed.user_disposition, UserDisposition::ExternalOwned);
+
+        let b_fixed = store.get_target_entry(&entry_b.id).unwrap().unwrap();
+        assert_eq!(b_fixed.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(
+            b_fixed.user_disposition,
+            UserDisposition::Inbox,
+            "explicit Inbox must survive BrokenLink -> healthy repair"
+        );
+
+        let c_fixed = store.get_target_entry(&entry_c.id).unwrap().unwrap();
+        assert_eq!(c_fixed.ownership_class, OwnershipClass::ThirdParty);
+        assert_eq!(
+            c_fixed.user_disposition,
+            UserDisposition::ExternalOwned,
+            "automatic Inbox must transition back to ExternalOwned when repaired"
+        );
+    }
+
+    #[test]
+    fn w2_r1_pointer_reconcile_copy_discipline_and_scan_error_propagation() {
+        use crate::core::skill_store::SkillTargetRecord;
+
+        let scratch = Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&scratch.path().join("copy-reconcile.db")).unwrap();
+
+        let sk_empty = insert_managed_skill(&store, "copy-empty-dir", "# empty");
+        let sk_unverified = insert_managed_skill(&store, "copy-unverified", "# unverified");
+        let sk_symlinked = insert_managed_skill(&store, "copy-now-symlink", "# symlinked");
+
+        let root = scratch.path().join("claude-copy-reconcile");
+        fs::create_dir_all(&root).unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // A. `"missing"` copy deployment replaced on disk by an empty directory (no SKILL.md).
+        let empty_dir = root.join("copy-empty-dir");
+        fs::create_dir_all(&empty_dir).unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-empty".to_string(),
+                skill_id: sk_empty.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: empty_dir.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "missing".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        // B. `"missing"` copy deployment replaced on disk by an unverified dir with SKILL.md.
+        let unverified_dir = root.join("copy-unverified");
+        write_skill(&unverified_dir, "copy-unverified", "# different content");
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-unverified".to_string(),
+                skill_id: sk_unverified.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: unverified_dir.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "missing".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        // C. `"ok"` copy deployment replaced on disk by a symlink pointing to skill.central_path.
+        let symlinked_slot = root.join("copy-now-symlink");
+        create_link_dir(Path::new(&sk_symlinked.central_path), &symlinked_slot);
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "st-symlinked".to_string(),
+                skill_id: sk_symlinked.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: symlinked_slot.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(10),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let rec = reconcile_global_deployment_pointers_internal(&store, None, false).unwrap();
+        let item_empty = rec.items.iter().find(|i| i.skill_id == sk_empty.id).unwrap();
+        assert_eq!(
+            item_empty.observed_status, "foreign_replaced",
+            "empty directory must never heal a missing copy deployment to ok"
+        );
+
+        let item_unverified = rec
+            .items
+            .iter()
+            .find(|i| i.skill_id == sk_unverified.id)
+            .unwrap();
+        assert_eq!(
+            item_unverified.observed_status, "missing",
+            "pointer-only reconcile must never auto-heal a missing copy deployment without content verification"
+        );
+
+        let item_symlinked = rec
+            .items
+            .iter()
+            .find(|i| i.skill_id == sk_symlinked.id)
+            .unwrap();
+        assert_eq!(
+            item_symlinked.observed_status, "foreign_replaced",
+            "recorded copy deployment replaced by a symlink to central_path must be marked foreign_replaced"
+        );
+
+        // D. Post-scan pointer reconciliation errors MUST propagate from scan_deployment_target_internal!
+        let db_path = scratch.path().join("copy-reconcile.db");
+        {
+            let _hook = on_before_post_scan_reconcile(move |tid| {
+                let conn = SkillStore::new(&db_path).unwrap();
+                conn.delete_deployment_target(tid).unwrap();
+            });
+            let err = scan_deployment_target_internal(&store, "global:claude_code").unwrap_err();
+            assert_eq!(
+                err.kind,
+                crate::core::error::ErrorKind::NotFound,
+                "post-scan pointer reconciliation error must propagate instead of being discarded"
+            );
+        }
+    }
+
+    #[test]
+    fn w2_r2_item_a_h_same_path_same_target_replacement_refused_and_emits_scan_target() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("item-a-h.db")).unwrap();
+        let home = scratch.path().join("home");
+        let claude_dir = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Create a dangling link and scan it (persisting `StoredBrokenLinkIdentity`).
+        let missing_dest = scratch.path().join("same-missing-dest");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_path = claude_dir.join("replaced-slot");
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+        let entry = store
+            .list_target_entries(Some("global:claude_code"))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "replaced-slot")
+            .expect("scanned broken link entry");
+        assert!(store.get_broken_link_identity(&entry.id).unwrap().is_some());
+
+        // Before replacement: EffectiveLoad advertises `RemoveBrokenLink` with this `entry.id`.
+        let before = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let before_entry = before
+            .entries
+            .iter()
+            .find(|e| e.slug == "replaced-slot")
+            .expect("before entry");
+        assert!(before_entry.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { entry_id, .. }
+                if entry_id == &entry.id
+        )));
+
+        // Delete the dangling link, allocate a dummy file so the OS assigns a fresh
+        // file-index/inode, and recreate a NEW dangling link at the EXACT same path
+        // pointing to the EXACT same missing destination!
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_path).or_else(|_| fs::remove_file(&link_path));
+        #[cfg(not(windows))]
+        fs::remove_file(&link_path).unwrap();
+        let dummy = claude_dir.join(".inode-bump-dummy");
+        fs::write(&dummy, b"bump").unwrap();
+        fs::create_dir_all(&missing_dest).unwrap();
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        // EffectiveLoad must now emit `ScanTarget` (NOT `RemoveBrokenLink`).
+        let after = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let after_entry = after
+            .entries
+            .iter()
+            .find(|e| e.slug == "replaced-slot")
+            .expect("after entry");
+        assert!(
+            after_entry.remediations.iter().any(|h| matches!(
+                h,
+                crate::core::effective_load::EffectiveLoadActionHint::ScanTarget { target_id, .. }
+                    if target_id == "global:claude_code"
+            )),
+            "replaced link with new leaf physical ID must advertise ScanTarget: {:?}",
+            after_entry.remediations
+        );
+        assert!(!after_entry.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { .. }
+        )));
+
+        // Both dry-run and live cleanup MUST refuse with `TargetConflict` and preserve the replacement!
+        let err_dry = remove_broken_link_entry_internal(&store, &entry.id, true).unwrap_err();
+        assert_eq!(err_dry.kind, crate::core::error::ErrorKind::TargetConflict);
+        let err_live = remove_broken_link_entry_internal(&store, &entry.id, false).unwrap_err();
+        assert_eq!(err_live.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(
+            fs::symlink_metadata(&link_path).is_ok(),
+            "replacement link at same path/same target must remain untouched on disk"
+        );
+    }
+
+    #[test]
+    fn w2_r2_item_a_final_unlink_failure_restores_disk_and_db_or_preserves_quarantine() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("item-a-recovery.db")).unwrap();
+        let root = scratch.path().join("recovery-target");
+        fs::create_dir_all(&root).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:profile:rec".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("profile:rec".to_string()),
+                project_id: None,
+                display_name: "Hermes (rec)".to_string(),
+                skills_dir: root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "hermes_profile".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let missing_dest = scratch.path().join("rec-missing");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_path = root.join("broken-rec");
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        scan_deployment_target_internal(&store, "instance:hermes:profile:rec").unwrap();
+        let entry = store
+            .list_target_entries(Some("instance:hermes:profile:rec"))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "broken-rec")
+            .unwrap();
+        // Record an explicit disposition to prove recovery restores it too.
+        store
+            .set_target_entry_disposition_by_id(&entry.id, UserDisposition::Ignored)
+            .unwrap();
+
+        // Branch 1: `entry_path` is free -> final unlink error restores link + DB row + StoredBrokenLinkIdentity + explicit disposition!
+        let plan = validate_broken_link_removal_plan(&store, &entry.id).unwrap();
+        let q1 = plan.parent_dir.join(".sm-broken-unlink-test-1");
+        sync_engine::rename_noreplace(&plan.entry_path, &q1).unwrap();
+        store.delete_target_entry(&entry.id).unwrap();
+        assert!(store.get_target_entry(&entry.id).unwrap().is_none());
+        assert!(store.get_broken_link_identity(&entry.id).unwrap().is_none());
+
+        let err1 = finalize_broken_link_unlink_with_recovery(
+            &store,
+            &plan,
+            &q1,
+            Some(UserDisposition::Ignored),
+            |_, _| Err(AppError::io("simulated unlink permission denied")),
+        )
+        .unwrap_err();
+        assert!(err1.to_string().contains("rolled back database record"));
+        assert!(
+            fs::symlink_metadata(&plan.entry_path).is_ok(),
+            "quarantined link must be restored to original path"
+        );
+        assert!(fs::symlink_metadata(&q1).is_err());
+        let restored_row = store
+            .get_target_entry(&entry.id)
+            .unwrap()
+            .expect("DB row must be restored");
+        assert_eq!(restored_row.user_disposition, UserDisposition::Ignored);
+        assert_eq!(
+            store.get_broken_link_identity(&entry.id).unwrap(),
+            Some(plan.stored_identity.clone())
+        );
+        assert_eq!(
+            store
+                .list_explicit_entry_dispositions()
+                .unwrap()
+                .get(&entry.id)
+                .map(String::as_str),
+            Some("ignored")
+        );
+
+        // Branch 2: `entry_path` became occupied concurrently -> quarantine path is preserved and named in error!
+        let q2 = plan.parent_dir.join(".sm-broken-unlink-test-2");
+        sync_engine::rename_noreplace(&plan.entry_path, &q2).unwrap();
+        fs::create_dir_all(&plan.entry_path).unwrap();
+        let err2 = finalize_broken_link_unlink_with_recovery(
+            &store,
+            &plan,
+            &q2,
+            None,
+            |_, _| Err(AppError::io("simulated unlink busy")),
+        )
+        .unwrap_err();
+        let err2_msg = err2.to_string();
+        assert!(
+            err2_msg.contains(&q2.display().to_string()),
+            "error must name preserved quarantine path: {err2_msg}"
+        );
+        assert!(
+            fs::symlink_metadata(&q2).is_ok(),
+            "quarantined link must remain preserved on disk for recovery"
+        );
     }
 }

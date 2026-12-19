@@ -47,6 +47,7 @@ const MAX_LOCK_RELOAD_ATTEMPTS: usize = 4;
 
 /// Options controlling a single or batch target deployment.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TargetDeployOptions {
     /// Optional POSIX category subdirectory beneath `target.skills_dir`
     /// (for recursive targets such as Hermes profiles, e.g. `"mlops/evaluation"`).
@@ -595,6 +596,53 @@ fn parse_explicit_mode(raw: &str) -> Result<sync_engine::SyncMode, AppError> {
     }
 }
 
+/// Validate explicit deploy mode overrides lexically before any OS filesystem
+/// probe (`ensure_target_root_preflight`), after enforcing lexical offline /
+/// stopped-WSL guards.
+///
+/// On Windows runners without a running WSL2 UNC redirector (such as GitHub
+/// `windows-latest`), probing `\\wsl.localhost\<distro>\...` via
+/// `symlink_metadata` fails with `ERROR_BAD_NETPATH` (`ErrorKind::Io`) before
+/// `resolve_target_sync_mode` can reject invalid modes or `"symlink"` on a WSL
+/// UNC target with `ErrorKind::InvalidInput`.
+fn preflight_mode_override_lexically(
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
+    target: &DeploymentTargetRecord,
+    opts: &TargetDeployOptions,
+) -> Result<(), AppError> {
+    let uses_global_placeholder = target.kind == TargetKind::GlobalAgent
+        && target.instance_key.is_none()
+        && target.skills_dir.trim().starts_with("global://");
+
+    let lexical_skills_dir: Option<String> = if uses_global_placeholder {
+        tool_settings
+            .find_adapter(&target.agent_key)
+            .and_then(|adapter| adapter.override_skills_dir.clone())
+    } else {
+        Some(target.skills_dir.clone())
+    };
+
+    if let Some(ref raw_dir) = lexical_skills_dir {
+        skill_identity::ensure_path_not_offline(raw_dir)
+            .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
+    }
+
+    let Some(raw_mode) = opts.mode_override.as_deref() else {
+        return Ok(());
+    };
+    let explicit_override = parse_explicit_mode(raw_mode)?;
+    if explicit_override == sync_engine::SyncMode::Symlink
+        && lexical_skills_dir
+            .as_deref()
+            .is_some_and(target_registry::is_wsl_unc_path)
+    {
+        return Err(AppError::invalid_input(
+            "WSL UNC targets cannot use Windows directory symlinks into the central library",
+        ));
+    }
+    Ok(())
+}
+
 fn anyhow_to_rusqlite(err: anyhow::Error) -> rusqlite::Error {
     match err.downcast::<rusqlite::Error>() {
         Ok(sql_err) => sql_err,
@@ -805,6 +853,17 @@ fn deploy_skill_to_target_with_projected(
         });
     }
 
+    if !opts.dry_run {
+        let precheck_snapshot = resolve_deploy_target_snapshot(store, target_id)?;
+        if precheck_snapshot.target.enabled {
+            preflight_mode_override_lexically(
+                &precheck_snapshot.tool_settings,
+                &precheck_snapshot.target,
+                &opts,
+            )?;
+        }
+    }
+
     let (_lock, snapshot, skill) =
         acquire_target_lock_and_reload(store, target_id, skill_id, "deploy skill to target")?;
 
@@ -944,6 +1003,9 @@ pub fn batch_deploy_to_target(
     opts: TargetDeployOptions,
 ) -> Result<BatchTargetDeployOutcome, AppError> {
     let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
+    if snapshot.target.enabled {
+        preflight_mode_override_lexically(&snapshot.tool_settings, &snapshot.target, &opts)?;
+    }
     let _skills_dir = preflight_and_resolve_target_skills_dir(
         &snapshot.tool_settings,
         &snapshot.target,
@@ -1435,6 +1497,8 @@ fn plan_target_deploy(
             )));
         }
     }
+
+    preflight_mode_override_lexically(&snapshot.tool_settings, target, opts)?;
 
     let effective_skills_dir =
         preflight_and_resolve_target_skills_dir(&snapshot.tool_settings, target, true)?;
@@ -8484,5 +8548,19 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn target_deploy_options_deserializes_partial_json_with_defaults() {
+        let partial: TargetDeployOptions =
+            serde_json::from_str(r#"{"dry_run":true}"#).expect("partial JSON must deserialize");
+        assert!(partial.dry_run);
+        assert!(!partial.force_overwrite_diverged);
+        assert_eq!(partial.category_rel_dir, None);
+        assert_eq!(partial.mode_override, None);
+
+        let empty: TargetDeployOptions =
+            serde_json::from_str("{}").expect("empty object must deserialize to defaults");
+        assert_eq!(empty, TargetDeployOptions::default());
     }
 }
