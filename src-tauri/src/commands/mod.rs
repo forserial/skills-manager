@@ -2,6 +2,7 @@ pub mod agent_workspace;
 pub mod baseline;
 pub mod browse;
 pub mod change_notes;
+pub mod effective_load;
 pub mod evaluation;
 pub mod git_backup;
 pub mod health; // sm-2eo.7
