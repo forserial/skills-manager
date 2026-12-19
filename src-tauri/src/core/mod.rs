@@ -52,6 +52,7 @@ pub mod repo_lock;
 pub mod scanner;
 pub mod scenario_service;
 pub mod skill_auto_updater;
+pub mod skill_identity;
 pub mod skill_metadata;
 pub(crate) mod skill_placement; // sm-69q.19 / sm-69q.20
 pub mod skill_store;
@@ -62,6 +63,7 @@ pub mod sync_engine;
 pub(crate) mod startup_preset; // sm-m4g
 pub mod swap_leftovers; // sm-69q.23
 pub mod sync_metadata;
+pub mod target_deploy;
 pub mod target_registry;
 pub use target_registry::hermes_profiles;
 pub mod target_sync;
@@ -73,3 +75,4 @@ pub mod watched_upstreams;
 pub mod well_known;
 #[cfg(test)]
 mod write_order_tests; // sm-69q.19 / sm-69q.20
+pub mod wsl_discovery;
