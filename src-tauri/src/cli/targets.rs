@@ -3419,27 +3419,32 @@ mod tests {
         // (NO `StoppedWsl` override!):
         //   1. `profiles/wsl-prof -> \\wsl.localhost\RunningDistro\home\u\.hermes\profiles\p1`
         //   2. `profiles/hybrid/skills -> \\wsl.localhost\RunningDistro\home\u\.hermes\skills`
-        let running_wsl_prof = Path::new(r"\\wsl.localhost\RunningDistro\home\u\.hermes\profiles\p1");
-        let running_wsl_skills = Path::new(r"\\wsl.localhost\RunningDistro\home\u\.hermes\skills");
         let wsl_prof_link = hermes_home.join("profiles").join("wsl-prof");
         let hybrid_skills_link = hybrid_prof_dir.join("skills");
-        let mut created_links = true;
         #[cfg(windows)]
-        {
-            if std::os::windows::fs::symlink_dir(running_wsl_prof, &wsl_prof_link).is_err() {
-                created_links = false;
-            }
-            if std::os::windows::fs::symlink_dir(running_wsl_skills, &hybrid_skills_link).is_err() {
-                created_links = false;
-            }
-        }
+        let created_links = {
+            let running_wsl_prof =
+                Path::new(r"\\wsl.localhost\RunningDistro\home\u\.hermes\profiles\p1");
+            let running_wsl_skills =
+                Path::new(r"\\wsl.localhost\RunningDistro\home\u\.hermes\skills");
+            std::os::windows::fs::symlink_dir(running_wsl_prof, &wsl_prof_link).is_ok()
+                && std::os::windows::fs::symlink_dir(running_wsl_skills, &hybrid_skills_link)
+                    .is_ok()
+        };
         #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("/mnt/wsl/RunningDistro/home/u/.hermes/profiles/p1", &wsl_prof_link)
-                .unwrap();
-            std::os::unix::fs::symlink("/mnt/wsl/RunningDistro/home/u/.hermes/skills", &hybrid_skills_link)
-                .unwrap();
-        }
+        let created_links = {
+            std::os::unix::fs::symlink(
+                "/mnt/wsl/RunningDistro/home/u/.hermes/profiles/p1",
+                &wsl_prof_link,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "/mnt/wsl/RunningDistro/home/u/.hermes/skills",
+                &hybrid_skills_link,
+            )
+            .unwrap();
+            true
+        };
 
         // Also directly assert lexical rejection for `\\?\UNC\wsl.localhost\...` and `/mnt/wsl/...`.
         assert!(
@@ -3690,5 +3695,110 @@ mod tests {
         assert!(PathBuf::from(&shared_target.skills_dir)
             .join("edited-skill/local-only.txt")
             .is_file());
+    }
+
+    #[test]
+    fn signoff_delta_missing_agent_placement_receipt() {
+        let _lock = R1_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let _runtime = R1RuntimeOverrideGuard::install(tmp.path(), &home);
+        let store = SkillStore::new(&tmp.path().join("mixed-undeploy-receipt.db")).unwrap();
+
+        let shared_target =
+            app_lib::core::target_registry::ensure_shared_user_agents_target(&store).unwrap();
+        assert_eq!(shared_target.id, SHARED_USER_AGENTS_TARGET_ID);
+
+        let cursor_root = home.join(".cursor");
+        fs::create_dir_all(cursor_root.join("skills")).unwrap();
+
+        let central = central_repo::skills_dir();
+        let good_dir = central.join("good-skill");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::write(
+            good_dir.join("SKILL.md"),
+            "---\nname: good-skill\ndescription: Good skill\n---\n# good\n",
+        )
+        .unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_skill(&SkillRecord {
+                id: "sk-good".to_string(),
+                name: "good-skill".to_string(),
+                description: Some("desc good".to_string()),
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: good_dir.to_string_lossy().to_string(),
+                content_hash: Some("hash-sk-good".to_string()),
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        let deploy_rep = run_skill_target_deployment(
+            &store,
+            &["good-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(deploy_rep.ok);
+
+        // Remove Cursor's on-disk placement away before undeploy so only the DB
+        // record exists for `global:cursor`, while `shared:user_agents` still
+        // exists on disk.
+        let cursor_placed = cursor_root.join("skills").join("good-skill");
+        assert!(cursor_placed.is_dir());
+        fs::remove_dir_all(&cursor_placed).unwrap();
+
+        let undeploy_rep = run_skill_target_undeploy(
+            &store,
+            &["good-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(undeploy_rep.ok);
+
+        let cursor_outcome = undeploy_rep
+            .undeployed
+            .iter()
+            .find(|u| u.skill_id == "sk-good" && u.target_id == "global:cursor")
+            .expect("global:cursor undeploy outcome");
+        assert!(cursor_outcome.changed);
+        assert!(cursor_outcome.removed_db_record);
+        assert!(
+            !cursor_outcome.removed_from_disk,
+            "absent on-disk placement must report removed_from_disk=false: {cursor_outcome:?}"
+        );
+
+        let shared_outcome = undeploy_rep
+            .undeployed
+            .iter()
+            .find(|u| u.skill_id == "sk-good" && u.target_id == SHARED_USER_AGENTS_TARGET_ID)
+            .expect("shared:user_agents undeploy outcome");
+        assert!(shared_outcome.changed);
+        assert!(shared_outcome.removed_db_record);
+        assert!(shared_outcome.removed_from_disk);
+        assert!(!PathBuf::from(&shared_target.skills_dir)
+            .join("good-skill")
+            .exists());
     }
 }

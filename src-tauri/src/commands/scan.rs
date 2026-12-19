@@ -165,18 +165,128 @@ fn ensure_installed_global_scan_targets(store: &SkillStore) -> Result<(), AppErr
     Ok(())
 }
 
+struct RegisteredTargetGuardEntry {
+    target_id: String,
+    effective_root: String,
+    incomplete: bool,
+    canon_root: Option<Option<PathBuf>>,
+    protection_block_reason: Option<Option<String>>,
+}
+
+struct ContainingTargetGuard {
+    entries: Vec<RegisteredTargetGuardEntry>,
+}
+
+impl ContainingTargetGuard {
+    fn from_targets(
+        store: &SkillStore,
+        targets: &[DeploymentTargetRecord],
+        incomplete_targets: &std::collections::BTreeSet<String>,
+    ) -> Self {
+        let entries = targets
+            .iter()
+            .filter_map(|target| {
+                let effective_root = skill_identity::effective_target_skills_dir(store, target);
+                if effective_root.trim().is_empty() {
+                    return None;
+                }
+                Some(RegisteredTargetGuardEntry {
+                    target_id: target.id.clone(),
+                    effective_root,
+                    incomplete: incomplete_targets.contains(&target.id),
+                    canon_root: None,
+                    protection_block_reason: None,
+                })
+            })
+            .collect();
+        Self { entries }
+    }
+
+    fn block_reason(&mut self, source_path: &str) -> Option<String> {
+        let mut canon_source: Option<Option<PathBuf>> = None;
+
+        for entry in &mut self.entries {
+            let lexically_inside =
+                target_registry::strip_lexical_prefix(source_path, &entry.effective_root).is_some();
+            let physically_inside = if lexically_inside
+                || skill_identity::is_offline_or_stopped_wsl_path(&entry.effective_root).is_some()
+            {
+                false
+            } else {
+                let src = canon_source.get_or_insert_with(|| {
+                    skill_identity::canonicalize_dir_non_waking(Path::new(source_path))
+                });
+                src.as_ref().is_some_and(|src_path| {
+                    let root = entry.canon_root.get_or_insert_with(|| {
+                        skill_identity::canonicalize_dir_non_waking(Path::new(
+                            &entry.effective_root,
+                        ))
+                    });
+                    root.as_ref()
+                        .is_some_and(|root_path| src_path.starts_with(root_path))
+                })
+            };
+
+            if !lexically_inside && !physically_inside {
+                continue;
+            }
+
+            if entry.incomplete {
+                return Some(format!(
+                    "Refusing to import '{source_path}': owning target '{}' had an incomplete scan; re-scan when target metadata is accessible",
+                    entry.target_id
+                ));
+            }
+
+            let protection_block = entry.protection_block_reason.get_or_insert_with(|| {
+                if !dir_is_reachable_non_waking(&entry.effective_root) {
+                    return Some(format!(
+                        "owning target '{}' is offline or unreachable",
+                        entry.target_id
+                    ));
+                }
+                match target_sync::TargetProtectionGuard::load(Path::new(&entry.effective_root)) {
+                    Ok(_) => None,
+                    Err(err) => Some(format!(
+                        "owning target '{}' protection metadata could not be verified ({err:#})",
+                        entry.target_id
+                    )),
+                }
+            });
+            if let Some(reason) = protection_block {
+                return Some(format!("Refusing to import '{source_path}': {reason}"));
+            }
+        }
+
+        None
+    }
+}
+
+fn source_blocked_by_any_containing_target(
+    store: &SkillStore,
+    targets: &[DeploymentTargetRecord],
+    incomplete_targets: &std::collections::BTreeSet<String>,
+    source_path: &str,
+) -> Option<String> {
+    ContainingTargetGuard::from_targets(store, targets, incomplete_targets)
+        .block_reason(source_path)
+}
+
 /// Project actionable unmanaged `target_entries` into `DiscoveredSkillRecord`
 /// rows without writing to the retired `discovered_skills` table (`F6`).
 ///
 /// Excludes disabled/hidden targets, offline/stopped-WSL or incomplete targets,
-/// and entries whose live path is offline or inaccessible (`AGY-W8-W2-3`,
-/// `CODEX-W8-W2-4`, `CODEX-W8-W2-5`).
+/// and entries whose live path is offline, inaccessible, or contained in ANY
+/// registered target with an incomplete scan or unverifiable protection
+/// metadata (`AGY-W8-W2-3`, `CODEX-W8-W2-4`, `CODEX-W8-W2-5`).
 fn project_actionable_target_entries(
     store: &SkillStore,
     allowed_target_ids: Option<&HashSet<String>>,
 ) -> Result<Vec<DiscoveredSkillRecord>, AppError> {
     let incomplete_targets = store.list_incomplete_scan_targets().map_err(AppError::db)?;
     let targets = store.list_deployment_targets().map_err(AppError::db)?;
+    let mut containing_guard =
+        ContainingTargetGuard::from_targets(store, &targets, &incomplete_targets);
     let enabled_targets: HashMap<String, DeploymentTargetRecord> = targets
         .into_iter()
         .filter(|t| t.enabled && !t.hidden)
@@ -212,7 +322,10 @@ fn project_actionable_target_entries(
                 dir_is_reachable_non_waking(&effective_root)
                     && target_sync::TargetProtectionGuard::load(Path::new(&effective_root)).is_ok()
             });
-        if !root_ok || !dir_is_reachable_non_waking(&entry.found_path) {
+        if !root_ok
+            || !dir_is_reachable_non_waking(&entry.found_path)
+            || containing_guard.block_reason(&entry.found_path).is_some()
+        {
             continue;
         }
 
@@ -346,37 +459,14 @@ pub(crate) fn import_existing_skill_unlocked(
     // last scan was incomplete or whose protection metadata cannot be verified
     // non-waking (`CODEX-W8-W2-4`).
     let incomplete_targets = store.list_incomplete_scan_targets()?;
-    let canon_source = skill_identity::canonicalize_dir_non_waking(Path::new(&source_path));
-    for target in store.list_deployment_targets()? {
-        let effective_root = skill_identity::effective_target_skills_dir(store, &target);
-        if effective_root.trim().is_empty()
-            || skill_identity::is_offline_or_stopped_wsl_path(&effective_root).is_some()
-        {
-            continue;
-        }
-        let inside_target =
-            target_registry::strip_lexical_prefix(&source_path, &effective_root).is_some()
-                || canon_source.as_ref().is_some_and(|src| {
-                    skill_identity::canonicalize_dir_non_waking(Path::new(&effective_root))
-                        .is_some_and(|root| src.starts_with(&root))
-                });
-        if !inside_target {
-            continue;
-        }
-        if incomplete_targets.contains(&target.id) {
-            anyhow::bail!(
-                "Refusing to import '{}': owning target '{}' had an incomplete scan; re-scan when target metadata is accessible",
-                source_path,
-                target.id
-            );
-        }
-        if let Err(err) = target_sync::TargetProtectionGuard::load(Path::new(&effective_root)) {
-            anyhow::bail!(
-                "Refusing to import '{}': owning target '{}' protection metadata could not be verified ({err:#})",
-                source_path,
-                target.id
-            );
-        }
+    let targets = store.list_deployment_targets()?;
+    if let Some(reason) = source_blocked_by_any_containing_target(
+        store,
+        &targets,
+        &incomplete_targets,
+        &source_path,
+    ) {
+        anyhow::bail!("{reason}");
     }
 
     let path = PathBuf::from(&source_path);
@@ -452,8 +542,11 @@ pub(crate) fn import_all_discovered_unlocked(store: &SkillStore) -> anyhow::Resu
     // is populated. Only fall back to legacy `discovered_skills` rows when a
     // library has zero registered targets, and still guard every legacy path
     // with the non-waking resolver (`AGY-W8-W2-3`, `CODEX-W8-W2-4`).
-    let has_targets = !store.list_deployment_targets()?.is_empty();
-    if !has_targets {
+    let all_targets = store.list_deployment_targets()?;
+    let incomplete_targets = store.list_incomplete_scan_targets()?;
+    let mut containing_guard =
+        ContainingTargetGuard::from_targets(store, &all_targets, &incomplete_targets);
+    if all_targets.is_empty() {
         for legacy in store.get_all_discovered()? {
             if !dir_is_reachable_non_waking(&legacy.found_path) {
                 continue;
@@ -475,7 +568,9 @@ pub(crate) fn import_all_discovered_unlocked(store: &SkillStore) -> anyhow::Resu
             continue;
         }
         if let Some(first) = group.locations.first() {
-            if !dir_is_reachable_non_waking(&first.found_path) {
+            if !dir_is_reachable_non_waking(&first.found_path)
+                || containing_guard.block_reason(&first.found_path).is_some()
+            {
                 continue;
             }
             let path = PathBuf::from(&first.found_path);
@@ -1185,6 +1280,150 @@ mod tests {
         assert!(store.get_all_skills().unwrap().is_empty());
 
         // 6. Zero OS accesses to `offline_root`!
+        let offline_str = offline_root.to_string_lossy().to_ascii_lowercase();
+        let bad_accesses: Vec<String> = access_log
+            .snapshot()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| p.to_ascii_lowercase().starts_with(&offline_str))
+            .collect();
+        assert!(
+            bad_accesses.is_empty(),
+            "expected zero accesses to offline_root, got: {bad_accesses:?}"
+        );
+    }
+
+    #[test]
+    fn signoff_delta_overlapping_import_roots() {
+        use super::*;
+        use crate::commands::scan::inbox::register_agent_instance_target_internal;
+        use crate::core::central_repo;
+        use crate::core::skill_identity::{FsAccessLogGuard, OfflineRootGuard};
+        use std::fs;
+
+        let scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let top_root = scratch.path().join("top");
+        let team_root = top_root.join("team");
+        let example_dir = team_root.join("example");
+        fs::create_dir_all(&example_dir).unwrap();
+        fs::write(
+            example_dir.join("SKILL.md"),
+            "---\nname: nested-example\ndescription: Nested overlapping target skill\n---\n# body\n",
+        )
+        .unwrap();
+
+        let top_target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:top",
+            "Hermes (top)",
+            &top_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        let team_target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:team",
+            "Hermes (team)",
+            &team_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // 1. Both targets healthy: scan populates observations under both roots.
+        let initial = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(initial.skills_found, 1);
+        assert!(!store
+            .list_incomplete_scan_targets()
+            .unwrap()
+            .contains(&top_target.id));
+        assert!(!store
+            .list_incomplete_scan_targets()
+            .unwrap()
+            .contains(&team_target.id));
+
+        // 2. Corrupt inner `top/team/.hub/lock.json` (unreadable-as-JSON) and
+        //    rescan only `top/team`: outer `top` still holds its observation,
+        //    but ALL three import/projection entry points must fail closed!
+        fs::create_dir_all(team_root.join(".hub")).unwrap();
+        fs::write(team_root.join(".hub").join("lock.json"), "{ invalid json").unwrap();
+        let _ = inbox::scan_deployment_target_internal(&store, &team_target.id).unwrap();
+
+        assert!(
+            project_actionable_target_entries(&store, None)
+                .unwrap()
+                .is_empty(),
+            "outer target observation must not bypass inner corrupt protection metadata"
+        );
+        let after_corrupt_scan = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(after_corrupt_scan.skills_found, 0);
+
+        let direct_err = import_existing_skill_unlocked(
+            &store,
+            example_dir.to_string_lossy().to_string(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            direct_err.to_string().contains("incomplete")
+                || direct_err.to_string().contains("protection metadata"),
+            "unexpected direct import error: {direct_err:#}"
+        );
+
+        import_all_discovered_unlocked(&store).unwrap();
+        assert!(
+            store.get_all_skills().unwrap().is_empty(),
+            "standalone bulk import must NOT import skills inside an overlapping target with corrupt .hub/lock.json"
+        );
+
+        // 3. Also test inner target marked incomplete via an offline `.hub`
+        //    symlink: rescanning `top/team` marks `team_target` incomplete and
+        //    outer `top`'s observation still cannot smuggle `top/team/example`
+        //    into projection, direct import, or standalone bulk import.
+        fs::remove_dir_all(team_root.join(".hub")).unwrap();
+        let offline_root = scratch.path().join("offline-nested-hub");
+        fs::create_dir_all(&offline_root).unwrap();
+        let hub_link = team_root.join(".hub");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &hub_link).is_err() {
+                junction::create(&offline_root, &hub_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &hub_link).unwrap();
+        }
+
+        let _offline = OfflineRootGuard::new(vec![offline_root.clone()]);
+        let access_log = FsAccessLogGuard::start();
+
+        let team_rescan = inbox::scan_deployment_target_internal(&store, &team_target.id).unwrap();
+        assert!(!team_rescan.complete);
+        assert!(store
+            .list_incomplete_scan_targets()
+            .unwrap()
+            .contains(&team_target.id));
+
+        assert!(project_actionable_target_entries(&store, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(scan_local_skills_internal(&store).unwrap().skills_found, 0);
+        assert!(import_existing_skill_unlocked(
+            &store,
+            example_dir.to_string_lossy().to_string(),
+            None,
+        )
+        .is_err());
+        import_all_discovered_unlocked(&store).unwrap();
+        assert!(store.get_all_skills().unwrap().is_empty());
+
         let offline_str = offline_root.to_string_lossy().to_ascii_lowercase();
         let bad_accesses: Vec<String> = access_log
             .snapshot()

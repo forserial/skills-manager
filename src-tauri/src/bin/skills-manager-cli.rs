@@ -3800,10 +3800,26 @@ fn run_skill_target_undeploy(
                 .unwrap_or_else(|| agent_key.clone());
 
             for skill in &skills {
-                let existing_row = store
+                let existing_rows: Vec<_> = store
                     .get_targets_for_skill(&skill.id)
                     .ok()
-                    .and_then(|rows| rows.into_iter().find(|row| row.tool == *agent_key));
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|row| row.tool == *agent_key)
+                    .collect();
+                let existing_row = existing_rows.first().cloned();
+                let had_db_record_before = !existing_rows.is_empty();
+                let pre_disk_presence: Vec<(String, bool)> = existing_rows
+                    .iter()
+                    .map(|row| {
+                        let present = app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(
+                            &row.target_path,
+                        )
+                        .is_none()
+                            && std::fs::symlink_metadata(&row.target_path).is_ok();
+                        (row.target_path.clone(), present)
+                    })
+                    .collect();
                 let slug = app_lib::core::skill_identity::folder_slug_from_path(
                     &skill.central_path,
                     &skill.name,
@@ -3817,9 +3833,28 @@ fn run_skill_target_undeploy(
                     opts.dry_run,
                 ) {
                     Ok(pair_report) => {
-                        let pair_changed = pair_report.changed_pairs > 0;
-                        agent_changed_pairs += pair_report.changed_pairs;
-                        changed_count += pair_report.changed_pairs;
+                        let (removed_from_disk, removed_db_record, pair_changed) = if opts.dry_run {
+                            (false, false, pair_report.changed_pairs > 0)
+                        } else {
+                            let has_db_record_after = store
+                                .get_targets_for_skill(&skill.id)
+                                .ok()
+                                .is_some_and(|rows| rows.iter().any(|row| row.tool == *agent_key));
+                            let removed_db = had_db_record_before && !has_db_record_after;
+                            let removed_disk = pre_disk_presence.iter().any(|(path, existed_before)| {
+                                *existed_before
+                                    && app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(
+                                        path,
+                                    )
+                                    .is_none()
+                                    && std::fs::symlink_metadata(path).is_err()
+                            });
+                            let changed = removed_disk || removed_db;
+                            (removed_disk, removed_db, changed)
+                        };
+                        let pair_delta = usize::from(pair_changed);
+                        agent_changed_pairs += pair_delta;
+                        changed_count += pair_delta;
                         agent_preserved.extend(pair_report.preserved);
                         agent_conversions.extend(pair_report.conversions);
 
@@ -3827,8 +3862,8 @@ fn run_skill_target_undeploy(
                             ok: true,
                             dry_run: opts.dry_run,
                             changed: pair_changed,
-                            removed_from_disk: pair_changed && !opts.dry_run,
-                            removed_db_record: pair_changed && !opts.dry_run,
+                            removed_from_disk,
+                            removed_db_record,
                             skill_id: skill.id.clone(),
                             skill_name: skill.name.clone(),
                             target_id: target_id.clone(),

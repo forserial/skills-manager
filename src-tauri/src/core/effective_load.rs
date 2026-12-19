@@ -21,6 +21,7 @@ use super::agent_surfaces::{
     self, AgentSurfaceSpec, CollisionPolicy, PromptListingFormat, SurfaceReadRoot, SurfaceRootKind,
 };
 use super::central_repo;
+use super::deployment_diagnostics;
 use super::error::AppError;
 use super::hermes_profiles::{self, BundledManifest, HubLockIndex};
 use super::ownership_classifier::{
@@ -406,13 +407,52 @@ fn encode_wide_dir_prefix(dir: &Path) -> Vec<u16> {
 }
 
 #[cfg(windows)]
+fn stat_wide_child_with_suffix(
+    wide_dir_prefix: &[u16],
+    child_name_os: &std::ffi::OsStr,
+    suffix: &[u16],
+) -> std::io::Result<FastFileStat> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut stack_buf = [0u16; 512];
+    let mut heap_buf: Vec<u16> = Vec::new();
+    let prefix_len = wide_dir_prefix.len();
+
+    let mut pos = prefix_len;
+    let mut overflow = prefix_len + suffix.len() > stack_buf.len();
+    if !overflow {
+        stack_buf[..prefix_len].copy_from_slice(wide_dir_prefix);
+        for u in child_name_os.encode_wide() {
+            if pos + suffix.len() < stack_buf.len() {
+                stack_buf[pos] = u;
+                pos += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+    }
+
+    let wide_ptr = if !overflow {
+        stack_buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+        stack_buf.as_ptr()
+    } else {
+        heap_buf.extend_from_slice(wide_dir_prefix);
+        heap_buf.extend(child_name_os.encode_wide());
+        heap_buf.extend_from_slice(suffix);
+        heap_buf.as_ptr()
+    };
+
+    stat_path_wide_ptr_no_follow(wide_ptr)
+}
+
+#[cfg(windows)]
 fn find_skill_md_with_wide_prefix(
     wide_dir_prefix: &[u16],
-    dir_prefix_str: &str,
-    child_name: &str,
+    child_path: &Path,
     root_label: &str,
 ) -> SkillMdProbe {
-    const SUFFIX: [u16; 10] = [
+    const UPPER_SUFFIX: [u16; 10] = [
         b'\\' as u16,
         b'S' as u16,
         b'K' as u16,
@@ -424,54 +464,104 @@ fn find_skill_md_with_wide_prefix(
         b'd' as u16,
         0,
     ];
-    let mut stack_buf = [0u16; 512];
-    let mut heap_buf: Vec<u16> = Vec::new();
-    let prefix_len = wide_dir_prefix.len();
-    let wide_ptr = if prefix_len + child_name.len() + SUFFIX.len() <= stack_buf.len() {
-        stack_buf[..prefix_len].copy_from_slice(wide_dir_prefix);
-        let mut pos = prefix_len;
-        for u in child_name.encode_utf16() {
-            stack_buf[pos] = u;
-            pos += 1;
-        }
-        stack_buf[pos..pos + SUFFIX.len()].copy_from_slice(&SUFFIX);
-        stack_buf.as_ptr()
-    } else {
-        heap_buf.reserve(prefix_len + child_name.len() + SUFFIX.len());
-        heap_buf.extend_from_slice(wide_dir_prefix);
-        heap_buf.extend(child_name.encode_utf16());
-        heap_buf.extend_from_slice(&SUFFIX);
-        heap_buf.as_ptr()
+    const LOWER_SUFFIX: [u16; 10] = [
+        b'\\' as u16,
+        b's' as u16,
+        b'k' as u16,
+        b'i' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b'.' as u16,
+        b'm' as u16,
+        b'd' as u16,
+        0,
+    ];
+
+    let Some(child_name_os) = child_path.file_name() else {
+        return find_skill_md_non_waking(child_path, root_label);
     };
 
-    match stat_path_wide_ptr_no_follow(wide_ptr) {
+    match stat_wide_child_with_suffix(wide_dir_prefix, child_name_os, &UPPER_SUFFIX) {
         Ok(stat) if !stat.is_reparse && stat.is_file => {
-            let mut full = String::with_capacity(dir_prefix_str.len() + child_name.len() + 9);
-            full.push_str(dir_prefix_str);
-            full.push_str(child_name);
-            full.push_str("\\SKILL.md");
-            SkillMdProbe::Found(PathBuf::from(full), Some(stat))
+            SkillMdProbe::Found(child_path.join("SKILL.md"), Some(stat))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SkillMdProbe::NotFound,
-        _ => {
-            let mut child = String::with_capacity(dir_prefix_str.len() + child_name.len());
-            child.push_str(dir_prefix_str);
-            child.push_str(child_name);
-            find_skill_md_non_waking(Path::new(&child), root_label)
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Preserve lowercase `skill.md` discovery on case-sensitive NTFS
+            // folders and WSL UNC roots (`AGY-PR2-1`).
+            match stat_wide_child_with_suffix(wide_dir_prefix, child_name_os, &LOWER_SUFFIX) {
+                Ok(stat) if !stat.is_reparse && stat.is_file => {
+                    SkillMdProbe::Found(child_path.join("skill.md"), Some(stat))
+                }
+                Err(lower_err) if lower_err.kind() == std::io::ErrorKind::NotFound => {
+                    SkillMdProbe::NotFound
+                }
+                _ => find_skill_md_non_waking(child_path, root_label),
+            }
         }
+        _ => find_skill_md_non_waking(child_path, root_label),
     }
 }
 
 struct StatBatchWork {
     #[cfg(windows)]
     wide_dir_prefix: Vec<u16>,
-    dir_prefix_str: String,
-    items: Vec<(usize, String)>,
+    items: Vec<(usize, PathBuf)>,
     root_label: String,
     cursor: std::sync::atomic::AtomicUsize,
     results: Mutex<Vec<(usize, SkillMdProbe)>>,
     completed: std::sync::atomic::AtomicUsize,
     done: std::sync::mpsc::SyncSender<()>,
+}
+
+/// Panic-safe RAII completion guard for a stat-pool worker processing a batch
+/// (`AGY-PR2-3`): flushes any already-probed results and accounts for every
+/// claimed item in `work.completed` on normal return OR thread unwind so the
+/// caller's `done_rx.recv()` can never deadlock.
+struct WorkerBatchGuard<'a> {
+    work: &'a StatBatchWork,
+    claimed: usize,
+    local: Vec<(usize, SkillMdProbe)>,
+}
+
+impl<'a> WorkerBatchGuard<'a> {
+    fn new(work: &'a StatBatchWork) -> Self {
+        Self {
+            work,
+            claimed: 0,
+            local: Vec::new(),
+        }
+    }
+
+    fn record_claim(&mut self, count: usize) {
+        self.claimed += count;
+    }
+
+    fn push_result(&mut self, idx: usize, probe: SkillMdProbe) {
+        self.local.push((idx, probe));
+    }
+}
+
+impl Drop for WorkerBatchGuard<'_> {
+    fn drop(&mut self) {
+        if !self.local.is_empty() {
+            let mut guard = self
+                .work
+                .results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.extend(self.local.drain(..));
+        }
+        if self.claimed > 0 {
+            let prev = self
+                .work
+                .completed
+                .fetch_add(self.claimed, std::sync::atomic::Ordering::AcqRel);
+            if prev + self.claimed >= self.work.items.len() {
+                let _ = self.work.done.try_send(());
+            }
+            self.claimed = 0;
+        }
+    }
 }
 
 struct StatWorkerPool {
@@ -492,7 +582,7 @@ fn stat_worker_pool() -> &'static Mutex<StatWorkerPool> {
                     while let Ok(work) = rx.recv() {
                         const CHUNK: usize = 2;
                         let total = work.items.len();
-                        let mut local = Vec::new();
+                        let mut batch_guard = WorkerBatchGuard::new(&work);
                         loop {
                             let start = work
                                 .cursor
@@ -501,41 +591,19 @@ fn stat_worker_pool() -> &'static Mutex<StatWorkerPool> {
                                 break;
                             }
                             let end = (start + CHUNK).min(total);
+                            batch_guard.record_claim(end - start);
                             for i in start..end {
-                                let (idx, ref name) = work.items[i];
+                                let (idx, ref child_path) = work.items[i];
                                 #[cfg(windows)]
                                 let probe = find_skill_md_with_wide_prefix(
                                     &work.wide_dir_prefix,
-                                    &work.dir_prefix_str,
-                                    name,
+                                    child_path,
                                     &work.root_label,
                                 );
                                 #[cfg(not(windows))]
-                                let probe = {
-                                    let mut child = String::with_capacity(
-                                        work.dir_prefix_str.len() + name.len(),
-                                    );
-                                    child.push_str(&work.dir_prefix_str);
-                                    child.push_str(name);
-                                    find_skill_md_non_waking(Path::new(&child), &work.root_label)
-                                };
-                                local.push((idx, probe));
-                            }
-                        }
-                        let done_count = local.len();
-                        if done_count > 0 {
-                            {
-                                let mut guard = work
-                                    .results
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                guard.extend(local);
-                            }
-                            let prev = work
-                                .completed
-                                .fetch_add(done_count, std::sync::atomic::Ordering::AcqRel);
-                            if prev + done_count == total {
-                                let _ = work.done.send(());
+                                let probe =
+                                    find_skill_md_non_waking(child_path, &work.root_label);
+                                batch_guard.push_result(idx, probe);
                             }
                         }
                     }
@@ -547,7 +615,7 @@ fn stat_worker_pool() -> &'static Mutex<StatWorkerPool> {
 }
 
 fn probe_plain_dirs_parallel(
-    parent_dir: &Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] parent_dir: &Path,
     resolved_children: &[(String, PathBuf, DirChildKind)],
     plain_indices: &[usize],
     root_label: &str,
@@ -557,27 +625,14 @@ fn probe_plain_dirs_parallel(
     if total == 0 {
         return;
     }
-    let mut dir_prefix_str = parent_dir.to_string_lossy().into_owned();
-    let sep = std::path::MAIN_SEPARATOR;
-    if !dir_prefix_str.ends_with(['/', '\\']) {
-        dir_prefix_str.push(sep);
-    }
-    let items: Vec<(usize, String)> = plain_indices
+    let items: Vec<(usize, PathBuf)> = plain_indices
         .iter()
-        .map(|&idx| {
-            let child_name = resolved_children[idx]
-                .1
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| resolved_children[idx].0.clone());
-            (idx, child_name)
-        })
+        .map(|&idx| (idx, resolved_children[idx].1.clone()))
         .collect();
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     let work = std::sync::Arc::new(StatBatchWork {
         #[cfg(windows)]
         wide_dir_prefix: encode_wide_dir_prefix(parent_dir),
-        dir_prefix_str,
         items,
         root_label: root_label.to_string(),
         cursor: std::sync::atomic::AtomicUsize::new(0),
@@ -607,22 +662,12 @@ fn probe_plain_dirs_parallel(
         }
         let end = (start + CHUNK).min(total);
         for i in start..end {
-            let (idx, ref name) = work.items[i];
+            let (idx, ref child_path) = work.items[i];
             #[cfg(windows)]
-            let probe = find_skill_md_with_wide_prefix(
-                &work.wide_dir_prefix,
-                &work.dir_prefix_str,
-                name,
-                root_label,
-            );
+            let probe =
+                find_skill_md_with_wide_prefix(&work.wide_dir_prefix, child_path, root_label);
             #[cfg(not(windows))]
-            let probe = {
-                let mut child =
-                    String::with_capacity(work.dir_prefix_str.len() + name.len());
-                child.push_str(&work.dir_prefix_str);
-                child.push_str(name);
-                find_skill_md_non_waking(Path::new(&child), root_label)
-            };
+            let probe = find_skill_md_non_waking(child_path, root_label);
             preprobed_plain[idx] = Some(probe);
             main_done += 1;
         }
@@ -797,9 +842,6 @@ enum SkillMdProbe {
 /// symlinked marker non-waking and rejecting non-regular files (`CODEX-W8-W2-10`,
 /// `CODEX-W8-W2-18`).
 fn find_skill_md_non_waking(validated_dir: &Path, root_label: &str) -> SkillMdProbe {
-    #[cfg(windows)]
-    let candidate_names: &[&str] = &["SKILL.md"];
-    #[cfg(not(windows))]
     let candidate_names: &[&str] = &["SKILL.md", "skill.md"];
 
     for candidate_name in candidate_names {
@@ -934,7 +976,13 @@ fn find_skill_md_non_waking(validated_dir: &Path, root_label: &str) -> SkillMdPr
     SkillMdProbe::NotFound
 }
 
-fn extract_yaml_frontmatter_slice(content: &str) -> Option<&str> {
+enum FrontmatterFence<'a> {
+    None,
+    Closed(&'a str),
+    Unclosed(&'a str),
+}
+
+fn inspect_yaml_frontmatter_fence(content: &str) -> FrontmatterFence<'_> {
     let text = content.strip_prefix('\u{feff}').unwrap_or(content);
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -964,34 +1012,86 @@ fn extract_yaml_frontmatter_slice(content: &str) -> Option<&str> {
                     continue;
                 }
                 if fence != "---" {
-                    return None;
+                    return FrontmatterFence::None;
                 }
                 yaml_start = Some(cursor);
             }
             Some(start) => {
                 if fence == "---" || fence == "..." {
-                    return Some(&text[start..line_start]);
+                    return FrontmatterFence::Closed(&text[start..line_start]);
                 }
             }
         }
     }
 
-    None
+    match yaml_start {
+        Some(start) => FrontmatterFence::Unclosed(&text[start..]),
+        None => FrontmatterFence::None,
+    }
+}
+
+fn mentions_invocation_directive(yaml_str: &str) -> bool {
+    const DIRECTIVES: &[&str] = &[
+        "disable-model-invocation",
+        "disable_model_invocation",
+        "allow_implicit_invocation",
+        "allow-implicit-invocation",
+    ];
+    for raw_line in yaml_str.lines() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if DIRECTIVES.iter().any(|key| lower.contains(key)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Strictly validate declared invocation-gating fields in `SKILL.md` YAML
 /// frontmatter (`CODEX-W8-W2-10`): if `disable-model-invocation` /
 /// `disable_model_invocation` or `allow_implicit_invocation` /
 /// `allow-implicit-invocation` (top-level or under `policy`) is present with a
-/// non-boolean value, fail closed instead of miscounting the skill as visible.
+/// non-boolean value, inside malformed YAML, or inside an unclosed frontmatter
+/// fence, fail closed instead of falling back to defaults and miscounting the
+/// skill as visible.
 fn validate_skill_md_invocation_frontmatter(content: &str) -> Result<(), String> {
-    let Some(yaml_str) = extract_yaml_frontmatter_slice(content) else {
-        return Ok(());
+    let yaml_str = match inspect_yaml_frontmatter_fence(content) {
+        FrontmatterFence::None => return Ok(()),
+        FrontmatterFence::Unclosed(body) => {
+            if mentions_invocation_directive(body) {
+                return Err(
+                    "SKILL.md frontmatter declares invocation metadata inside an unclosed '---' fence"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        FrontmatterFence::Closed(body) => body,
     };
-    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(yaml_str) else {
-        return Ok(());
+
+    let yaml = match serde_yaml::from_str::<serde_yaml::Value>(yaml_str) {
+        Ok(val) => val,
+        Err(err) => {
+            if mentions_invocation_directive(yaml_str) {
+                return Err(format!(
+                    "SKILL.md frontmatter declares invalid invocation metadata: {err}"
+                ));
+            }
+            return Ok(());
+        }
     };
+    if yaml.is_null() {
+        return Ok(());
+    }
     let Some(map) = yaml.as_mapping() else {
+        if mentions_invocation_directive(yaml_str) {
+            return Err(
+                "SKILL.md frontmatter with invocation metadata must be a YAML mapping".to_string(),
+            );
+        }
         return Ok(());
     };
 
@@ -1198,10 +1298,25 @@ fn read_codex_openai_yaml_dmi(
     resolved_skill_dir: &Path,
     root_label: &str,
 ) -> Result<Option<bool>, RootSkipReasonDto> {
-    let openai_yaml = resolved_skill_dir.join("agents").join("openai.yaml");
-    match stat_path_fast_no_follow(&openai_yaml) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => {}
+    let agents_dir = resolved_skill_dir.join("agents");
+    let openai_yaml = agents_dir.join("openai.yaml");
+    if !skill_identity::has_test_offline_roots() {
+        match stat_path_fast_no_follow(&agents_dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Ok(dir_stat) if !dir_stat.is_reparse && dir_stat.is_dir => {
+                if matches!(
+                    stat_path_fast_no_follow(&openai_yaml),
+                    Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    return Ok(None);
+                }
+            }
+            // Intermediate `agents` reparse point, non-dir, or stat error:
+            // validate component-by-component via `read_text_file_non_waking`
+            // so a symlinked `agents` dir never wakes stopped WSL or touches an
+            // offline root (`AGY-PR2-2`).
+            _ => {}
+        }
     }
 
     let raw = match read_text_file_non_waking(&openai_yaml, root_label, MAX_VENDOR_CONFIG_BYTES) {
@@ -1963,17 +2078,8 @@ impl EvalStoreSnapshot {
             }
         }
 
-        let project = match normalized_project_id.as_deref() {
-            Some(pid) => Some(
-                store
-                    .get_project_by_id(pid)
-                    .map_err(AppError::db)?
-                    .ok_or_else(|| AppError::not_found(format!("Project not found: {pid}")))?,
-            ),
-            None => None,
-        };
-
         let (
+            project,
             all_targets,
             target_effective_dirs,
             deployments_by_target,
@@ -1987,6 +2093,30 @@ impl EvalStoreSnapshot {
         ) = store
             .in_read_transaction(|conn| {
                 use rusqlite::OptionalExtension;
+                let project = match normalized_project_id.as_deref() {
+                    Some(pid) => conn
+                        .prepare_cached(
+                            "SELECT id, name, path, workspace_type, linked_agent_key, \
+                             linked_agent_name, disabled_path, sort_order, created_at, updated_at \
+                             FROM projects WHERE id = ?1",
+                        )?
+                        .query_row(rusqlite::params![pid], |row| {
+                            Ok(ProjectRecord {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                                path: row.get(2)?,
+                                workspace_type: row.get(3)?,
+                                linked_agent_key: row.get(4)?,
+                                linked_agent_name: row.get(5)?,
+                                disabled_path: row.get(6)?,
+                                sort_order: row.get(7)?,
+                                created_at: row.get(8)?,
+                                updated_at: row.get(9)?,
+                            })
+                        })
+                        .optional()?,
+                    None => None,
+                };
                 let tool_settings =
                     super::tool_adapters::GlobalToolSettingsSnapshot::read_in_conn(conn)?;
                 let targets = target_registry::list_deployment_targets_in_conn(conn)?;
@@ -2039,6 +2169,7 @@ impl EvalStoreSnapshot {
                     .prepare_cached("SELECT total_changes()")?
                     .query_row([], |row| row.get(0))?;
                 Ok((
+                    project,
                     targets,
                     eff_dirs,
                     deps_by_target,
@@ -2052,6 +2183,12 @@ impl EvalStoreSnapshot {
                 ))
             })
             .map_err(AppError::db)?;
+
+        if let Some(pid) = normalized_project_id.as_deref() {
+            if project.is_none() {
+                return Err(AppError::not_found(format!("Project not found: {pid}")));
+            }
+        }
 
         let surface_overrides = match surface_overrides_raw.as_deref().map(str::trim) {
             Some(trimmed) if !trimmed.is_empty() => {
@@ -2804,6 +2941,10 @@ fn evaluate_user_root(
         root_lower_norm.ends_with("/.system") || root_lower_norm.ends_with("/synced");
     let mut matched_deployment_ids: HashSet<String> = HashSet::new();
     let preloaded_headers = batch_lookup_cached_frontmatters(&discovered_disk);
+    // Lazily load `.bundled_manifest` / `.hub/lock.json` protection guard at
+    // most once per user root when broken-link remediation hints are evaluated
+    // (`CODEX-W8-W2-15`).
+    let mut protection_guard_cache: Option<Result<safety::TargetProtectionGuard, String>> = None;
 
     for (candidate, preloaded_header) in discovered_disk.into_iter().zip(preloaded_headers.into_iter()) {
         let mut candidate_phys_cache: Option<Option<PhysicalEntryId>> =
@@ -2845,26 +2986,53 @@ fn evaluate_user_root(
                     target_id: dep.target_id.clone(),
                 });
             } else if let Some(ref tid) = entry_target_id {
-                if let Some(te) = matched_te.filter(|te| {
-                    is_broken_link_cleanup_eligible(
+                let guard_result = protection_guard_cache.get_or_insert_with(|| {
+                    match safety::TargetProtectionGuard::load(&validated_root) {
+                        Ok(guard) => Ok(guard),
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            incomplete_roots.push(RootSkipReasonDto {
+                                root_label: read_root.label.clone(),
+                                path: Some(validated_root.to_string_lossy().to_string()),
+                                kind: "unverifiable_protection_metadata".to_string(),
+                                message: format!(
+                                    "Target protection metadata could not be verified at {}: {msg}",
+                                    validated_root.display()
+                                ),
+                            });
+                            Err(msg)
+                        }
+                    }
+                });
+                let eligibility = match matched_te {
+                    Some(te) => classify_broken_link_cleanup_eligibility(
                         te,
                         &snapshot.broken_link_identities,
+                        &validated_root,
                         &candidate.entry_path,
                         candidate_phys_id,
                         candidate.entry_kind,
                         candidate.link_target.as_deref(),
-                    )
-                }) {
-                    extra_remediations.push(EffectiveLoadActionHint::RemoveBrokenLink {
-                        target_id: te.target_id.clone(),
-                        entry_id: te.id.clone(),
-                        path: candidate.entry_path.to_string_lossy().to_string(),
-                    });
-                } else {
-                    extra_remediations.push(EffectiveLoadActionHint::ScanTarget {
-                        target_id: tid.clone(),
-                        target_label: read_root.label.clone(),
-                    });
+                        guard_result.as_ref().ok(),
+                    ),
+                    None => BrokenLinkCleanupEligibility::NeedsScan,
+                };
+                match (matched_te, eligibility) {
+                    (Some(te), BrokenLinkCleanupEligibility::Eligible) => {
+                        extra_remediations.push(EffectiveLoadActionHint::RemoveBrokenLink {
+                            target_id: te.target_id.clone(),
+                            entry_id: te.id.clone(),
+                            path: candidate.entry_path.to_string_lossy().to_string(),
+                        });
+                    }
+                    (_, BrokenLinkCleanupEligibility::ProtectedOrUnverifiable) => {}
+                    (_, BrokenLinkCleanupEligibility::NeedsScan) => {
+                        extra_remediations.push(EffectiveLoadActionHint::ScanTarget {
+                            target_id: tid.clone(),
+                            target_label: read_root.label.clone(),
+                        });
+                    }
+                    (None, BrokenLinkCleanupEligibility::Eligible) => {}
                 }
             }
 
@@ -3275,13 +3443,70 @@ fn broken_link_kind_str(kind: EntryKind) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BrokenLinkCleanupEligibility {
+    Eligible,
+    ProtectedOrUnverifiable,
+    NeedsScan,
+}
+
 /// Share exact read-only broken-link cleanup eligibility with
 /// `inbox::validate_broken_link_removal_plan` (`CODEX-W8-W2-15`,
 /// `CODEX-W8-W2-2`): only advertise `RemoveBrokenLink` when the row is a
-/// scanned `BrokenLink` with a non-empty `link_target` AND a persisted
-/// `StoredBrokenLinkIdentity` whose parent physical ID, leaf physical ID,
-/// link kind, `found_path`, and `link_target` all match the live on-disk link.
-fn is_broken_link_cleanup_eligible(
+/// scanned `BrokenLink` with a non-empty `link_target`, a matching persisted
+/// `StoredBrokenLinkIdentity` (parent & leaf physical IDs, kind, `found_path`,
+/// `link_target`), outside central library storage, AND verified unprotected by
+/// `.bundled_manifest` and `.hub/lock.json`.
+#[allow(clippy::too_many_arguments)]
+fn classify_broken_link_cleanup_eligibility(
+    te: &TargetEntryRecord,
+    stored_identities: &BTreeMap<String, StoredBrokenLinkIdentity>,
+    validated_root: &Path,
+    candidate_entry_path: &Path,
+    candidate_phys_id: Option<PhysicalEntryId>,
+    candidate_link_kind: Option<EntryKind>,
+    candidate_link_target: Option<&str>,
+    protection_guard: Option<&safety::TargetProtectionGuard>,
+) -> BrokenLinkCleanupEligibility {
+    if !is_broken_link_identity_fresh(
+        te,
+        stored_identities,
+        candidate_entry_path,
+        candidate_phys_id,
+        candidate_link_kind,
+        candidate_link_target,
+    ) {
+        return BrokenLinkCleanupEligibility::NeedsScan;
+    }
+
+    if deployment_diagnostics::ensure_deploy_destination_outside_central_library(
+        candidate_entry_path,
+        validated_root,
+        None,
+    )
+    .is_err()
+    {
+        return BrokenLinkCleanupEligibility::ProtectedOrUnverifiable;
+    }
+
+    let Some(guard) = protection_guard else {
+        return BrokenLinkCleanupEligibility::ProtectedOrUnverifiable;
+    };
+    if guard
+        .protected_reason(
+            &te.relative_path,
+            candidate_entry_path,
+            te.frontmatter_name.as_deref(),
+        )
+        .is_some()
+    {
+        return BrokenLinkCleanupEligibility::ProtectedOrUnverifiable;
+    }
+
+    BrokenLinkCleanupEligibility::Eligible
+}
+
+fn is_broken_link_identity_fresh(
     te: &TargetEntryRecord,
     stored_identities: &BTreeMap<String, StoredBrokenLinkIdentity>,
     candidate_entry_path: &Path,
@@ -3358,7 +3583,8 @@ fn read_dir_children_fast(
     root_label: &str,
     incomplete_roots: &mut Vec<RootSkipReasonDto>,
 ) -> Option<Vec<(String, PathBuf, Option<DirChildKind>)>> {
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Foundation::{
         GetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
     };
@@ -3412,11 +3638,6 @@ fn read_dir_children_fast(
     }
     let _guard = FindCloseGuard(handle);
 
-    let mut dir_prefix = dir.to_string_lossy().into_owned();
-    if !dir_prefix.ends_with(['/', '\\']) {
-        dir_prefix.push('\\');
-    }
-
     let mut children: Vec<(String, PathBuf, Option<DirChildKind>)> = Vec::with_capacity(64);
     loop {
         let nul_pos = data
@@ -3436,10 +3657,8 @@ fn read_dir_children_fast(
             } else {
                 DirChildKind::Other
             };
-            let mut full = String::with_capacity(dir_prefix.len() + name.len());
-            full.push_str(&dir_prefix);
-            full.push_str(&name);
-            children.push((name, PathBuf::from(full), Some(kind)));
+            let full_path = dir.join(OsString::from_wide(name_u16));
+            children.push((name, full_path, Some(kind)));
         }
 
         let next_ok = unsafe { FindNextFileW(handle, &mut data) };
@@ -5736,12 +5955,46 @@ impl<'a> TomlDocumentParser<'a> {
     }
 
     fn parse_plugin_toggles(&mut self) -> Result<Vec<CodexPluginToggle>, String> {
+        type ScopedPath = Vec<(String, usize)>;
+
+        fn resolve_scoped_path(
+            raw_path: &[String],
+            array_counts: &HashMap<ScopedPath, usize>,
+        ) -> ScopedPath {
+            let mut scoped: ScopedPath = Vec::with_capacity(raw_path.len());
+            for seg in raw_path {
+                scoped.push((seg.clone(), 0));
+                if let Some(&count) = array_counts.get(&scoped) {
+                    scoped.last_mut().unwrap().1 = count;
+                }
+            }
+            scoped
+        }
+
+        fn array_key_for_raw_path(
+            raw_path: &[String],
+            array_counts: &HashMap<ScopedPath, usize>,
+        ) -> ScopedPath {
+            let mut scoped = if raw_path.len() > 1 {
+                resolve_scoped_path(&raw_path[..raw_path.len() - 1], array_counts)
+            } else {
+                Vec::new()
+            };
+            if let Some(last) = raw_path.last() {
+                scoped.push((last.clone(), 0));
+            }
+            scoped
+        }
+
         let mut toggles: Vec<CodexPluginToggle> = Vec::new();
-        let mut current_table: Vec<String> = Vec::new();
-        let mut current_is_array_table = false;
-        let mut defined_tables: HashSet<Vec<String>> = HashSet::new();
-        let mut array_tables: HashSet<Vec<String>> = HashSet::new();
-        let mut scalar_keys: HashSet<Vec<String>> = HashSet::new();
+        let mut current_table_raw: Vec<String> = Vec::new();
+        let mut current_table_scoped: ScopedPath = Vec::new();
+        let mut array_counts: HashMap<ScopedPath, usize> = HashMap::new();
+        let mut explicit_tables: HashSet<ScopedPath> = HashSet::new();
+        let mut implicit_tables: HashSet<ScopedPath> = HashSet::new();
+        let mut dotted_tables: HashSet<ScopedPath> = HashSet::new();
+        let mut inline_tables: HashSet<ScopedPath> = HashSet::new();
+        let mut scalar_keys: HashSet<ScopedPath> = HashSet::new();
 
         loop {
             self.skip_ws_and_comments();
@@ -5774,41 +6027,71 @@ impl<'a> TomlDocumentParser<'a> {
                 }
                 self.expect_eol_or_eof()?;
 
-                // Reject conflicting scalar/table redefinitions.
-                for prefix_len in 1..=table_path.len() {
-                    if scalar_keys.contains(&table_path[..prefix_len]) {
+                let array_key = array_key_for_raw_path(&table_path, &array_counts);
+                let scoped_parent_len = array_key.len().saturating_sub(1);
+
+                // Reject conflicting scalar or inline-table prefixes.
+                for prefix_len in 1..=scoped_parent_len {
+                    let prefix = &array_key[..prefix_len];
+                    if scalar_keys.contains(prefix) || inline_tables.contains(prefix) {
                         return Err(format!(
-                            "conflicting table redefinition of scalar key on line {header_line}"
+                            "conflicting table redefinition of scalar or inline table on line {header_line}"
                         ));
                     }
                 }
+
                 if is_array_table {
                     if table_path.first().map(String::as_str) == Some("plugins") {
                         return Err(format!(
                             "invalid array-of-tables under [plugins] on line {header_line}"
                         ));
                     }
-                    if defined_tables.contains(&table_path) && !array_tables.contains(&table_path) {
+                    if explicit_tables.contains(&array_key)
+                        || implicit_tables.contains(&array_key)
+                        || dotted_tables.contains(&array_key)
+                        || inline_tables.contains(&array_key)
+                        || scalar_keys.contains(&array_key)
+                    {
                         return Err(format!(
-                            "cannot redefine table as array-of-tables on line {header_line}"
+                            "cannot redefine table or scalar as array-of-tables on line {header_line}"
                         ));
                     }
-                    array_tables.insert(table_path.clone());
-                    // Preserve the `[[header]]` scope path so keys inside
-                    // `[[profiles]]` (e.g. `plugins."demo@local".enabled = false`)
-                    // resolve under `["profiles", ...]` and NEVER leak into root
-                    // `[plugins]` (`CODEX-W8-W2-9`, `AGY-W8-W2-5`).
-                    current_table = table_path;
-                    current_is_array_table = true;
+                    for prefix_len in 1..=scoped_parent_len {
+                        implicit_tables.insert(array_key[..prefix_len].to_vec());
+                    }
+                    let count = {
+                        let entry = array_counts.entry(array_key.clone()).or_insert(0);
+                        *entry += 1;
+                        *entry
+                    };
+                    let mut element_scoped = array_key;
+                    element_scoped.last_mut().unwrap().1 = count;
+                    // Drop any nested array counters strictly beneath this
+                    // newly opened element so nested `[[parent.child]]` arrays
+                    // start fresh per element.
+                    array_counts.retain(|k, _| {
+                        !(k.len() > element_scoped.len()
+                            && k[..element_scoped.len()] == element_scoped[..])
+                    });
+                    current_table_raw = table_path;
+                    current_table_scoped = element_scoped;
                 } else {
-                    if array_tables.contains(&table_path) || defined_tables.contains(&table_path) {
+                    if array_counts.contains_key(&array_key)
+                        || explicit_tables.contains(&array_key)
+                        || dotted_tables.contains(&array_key)
+                        || inline_tables.contains(&array_key)
+                        || scalar_keys.contains(&array_key)
+                    {
                         return Err(format!(
                             "duplicate or conflicting table header on line {header_line}"
                         ));
                     }
-                    defined_tables.insert(table_path.clone());
-                    current_table = table_path;
-                    current_is_array_table = false;
+                    for prefix_len in 1..=scoped_parent_len {
+                        implicit_tables.insert(array_key[..prefix_len].to_vec());
+                    }
+                    explicit_tables.insert(array_key.clone());
+                    current_table_raw = table_path;
+                    current_table_scoped = array_key;
                 }
                 continue;
             }
@@ -5824,32 +6107,62 @@ impl<'a> TomlDocumentParser<'a> {
             let val = self.parse_value()?;
             self.expect_eol_or_eof()?;
 
-            let mut full_path = Vec::with_capacity(current_table.len() + key_path.len());
-            full_path.extend(current_table.iter().cloned());
-            full_path.extend(key_path);
+            let mut full_raw = Vec::with_capacity(current_table_raw.len() + key_path.len());
+            full_raw.extend(current_table_raw.iter().cloned());
+            full_raw.extend(key_path.iter().cloned());
 
-            if !current_is_array_table {
-                for prefix_len in 1..full_path.len() {
-                    if scalar_keys.contains(&full_path[..prefix_len]) {
-                        return Err(format!(
-                            "cannot assign nested key under scalar on line {stmt_line}"
-                        ));
-                    }
-                }
-                if scalar_keys.contains(&full_path)
-                    || defined_tables.contains(&full_path)
-                    || array_tables.contains(&full_path)
+            let mut full_scoped =
+                Vec::with_capacity(current_table_scoped.len() + key_path.len());
+            full_scoped.extend(current_table_scoped.iter().cloned());
+            for seg in &key_path {
+                full_scoped.push((seg.clone(), 0));
+            }
+
+            // Validate every dotted-key prefix beneath the current table header.
+            for prefix_len in (current_table_scoped.len() + 1)..full_scoped.len() {
+                let prefix = &full_scoped[..prefix_len];
+                if scalar_keys.contains(prefix)
+                    || inline_tables.contains(prefix)
+                    || explicit_tables.contains(prefix)
+                    || array_counts.contains_key(prefix)
                 {
                     return Err(format!(
-                        "duplicate or conflicting key assignment on line {stmt_line}"
+                        "cannot assign nested key under existing scalar, inline table, or table on line {stmt_line}"
                     ));
                 }
-                if !matches!(val, TomlVal::InlineTable(_)) {
-                    scalar_keys.insert(full_path.clone());
-                } else {
-                    record_inline_table_keys(&full_path, &val, stmt_line, &mut scalar_keys)?;
-                }
-                apply_codex_plugin_assignment(&full_path, val, stmt_line, &mut toggles)?;
+                dotted_tables.insert(prefix.to_vec());
+                implicit_tables.insert(prefix.to_vec());
+            }
+
+            if scalar_keys.contains(&full_scoped)
+                || explicit_tables.contains(&full_scoped)
+                || implicit_tables.contains(&full_scoped)
+                || dotted_tables.contains(&full_scoped)
+                || inline_tables.contains(&full_scoped)
+                || array_counts.contains_key(&full_scoped)
+            {
+                return Err(format!(
+                    "duplicate or conflicting key assignment on line {stmt_line}"
+                ));
+            }
+
+            if matches!(val, TomlVal::InlineTable(_)) {
+                inline_tables.insert(full_scoped.clone());
+                record_inline_table_keys(
+                    &full_scoped,
+                    &val,
+                    stmt_line,
+                    &mut scalar_keys,
+                    &mut inline_tables,
+                )?;
+            } else {
+                scalar_keys.insert(full_scoped);
+            }
+
+            if current_table_raw.is_empty()
+                || current_table_raw.first().map(String::as_str) == Some("plugins")
+            {
+                apply_codex_plugin_assignment(&full_raw, val, stmt_line, &mut toggles)?;
             }
         }
 
@@ -6296,48 +6609,70 @@ fn parse_two_digits(bytes: &[u8]) -> Option<u8> {
     }
 }
 
+fn parse_four_digits(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() == 4 && bytes.iter().all(u8::is_ascii_digit) {
+        Some(
+            u16::from(bytes[0] - b'0') * 1000
+                + u16::from(bytes[1] - b'0') * 100
+                + u16::from(bytes[2] - b'0') * 10
+                + u16::from(bytes[3] - b'0'),
+        )
+    } else {
+        None
+    }
+}
+
+fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 fn is_valid_toml_local_date(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return false;
     }
-    if !b[0..4].iter().all(u8::is_ascii_digit) {
+    let Some(year) = parse_four_digits(&b[0..4]) else {
         return false;
-    }
+    };
     let Some(month) = parse_two_digits(&b[5..7]) else {
         return false;
     };
     let Some(day) = parse_two_digits(&b[8..10]) else {
         return false;
     };
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    let max_day = days_in_month(year, month);
+    max_day > 0 && (1..=max_day).contains(&day)
 }
 
-fn is_valid_toml_local_time(s: &str, require_seconds: bool) -> bool {
+fn is_valid_toml_local_time(s: &str) -> bool {
     let (core, frac_opt) = match s.split_once('.') {
         Some((c, f)) => (c, Some(f)),
         None => (s, None),
     };
     let b = core.as_bytes();
-    let valid_core = match b.len() {
-        5 if !require_seconds && b[2] == b':' => {
-            matches!(
-                (parse_two_digits(&b[0..2]), parse_two_digits(&b[3..5])),
-                (Some(h), Some(m)) if h <= 23 && m <= 59
-            )
-        }
-        8 if b[2] == b':' && b[5] == b':' => {
-            matches!(
-                (
-                    parse_two_digits(&b[0..2]),
-                    parse_two_digits(&b[3..5]),
-                    parse_two_digits(&b[6..8]),
-                ),
-                (Some(h), Some(m), Some(sec)) if h <= 23 && m <= 59 && sec <= 60
-            )
-        }
-        _ => false,
-    };
+    // TOML v1.0 / RFC 3339 requires `HH:MM:SS` with mandatory seconds.
+    let valid_core = b.len() == 8
+        && b[2] == b':'
+        && b[5] == b':'
+        && matches!(
+            (
+                parse_two_digits(&b[0..2]),
+                parse_two_digits(&b[3..5]),
+                parse_two_digits(&b[6..8]),
+            ),
+            (Some(h), Some(m), Some(sec)) if h <= 23 && m <= 59 && sec <= 60
+        );
     if !valid_core {
         return false;
     }
@@ -6348,11 +6683,11 @@ fn is_valid_toml_local_time(s: &str, require_seconds: bool) -> bool {
 }
 
 fn is_valid_toml_datetime(token: &str) -> bool {
-    if is_valid_toml_local_date(token) || is_valid_toml_local_time(token, true) {
+    if is_valid_toml_local_date(token) || is_valid_toml_local_time(token) {
         return true;
     }
     let b = token.as_bytes();
-    if b.len() < 16 || !matches!(b[10], b'T' | b't' | b' ') {
+    if b.len() < 19 || !matches!(b[10], b'T' | b't' | b' ') {
         return false;
     }
     if !is_valid_toml_local_date(&token[..10]) {
@@ -6360,9 +6695,9 @@ fn is_valid_toml_datetime(token: &str) -> bool {
     }
     let rest = &token[11..];
     if let Some(time_part) = rest.strip_suffix(['Z', 'z']) {
-        return is_valid_toml_local_time(time_part, false);
+        return is_valid_toml_local_time(time_part);
     }
-    if rest.len() >= 11 {
+    if rest.len() >= 14 {
         let tz_start = rest.len() - 6;
         let tz = rest.as_bytes();
         if matches!(tz[tz_start], b'+' | b'-') && tz[tz_start + 3] == b':' {
@@ -6373,33 +6708,58 @@ fn is_valid_toml_datetime(token: &str) -> bool {
                 ),
                 (Some(h), Some(m)) if h <= 23 && m <= 59
             );
-            if valid_tz {
-                return is_valid_toml_local_time(&rest[..tz_start], false);
-            }
+            return valid_tz && is_valid_toml_local_time(&rest[..tz_start]);
         }
     }
-    is_valid_toml_local_time(rest, false)
+    is_valid_toml_local_time(rest)
 }
 
 fn is_valid_toml_bare_scalar(token: &str) -> bool {
+    if !token.is_ascii() {
+        return false;
+    }
     is_valid_toml_integer(token) || is_valid_toml_float(token) || is_valid_toml_datetime(token)
 }
 
 fn record_inline_table_keys(
-    base_path: &[String],
+    base_path: &[(String, usize)],
     val: &TomlVal,
     line_no: usize,
-    scalar_keys: &mut HashSet<Vec<String>>,
+    scalar_keys: &mut HashSet<Vec<(String, usize)>>,
+    inline_tables: &mut HashSet<Vec<(String, usize)>>,
 ) -> Result<(), String> {
     if let TomlVal::InlineTable(entries) = val {
+        let mut local_dotted_tables: HashSet<Vec<(String, usize)>> = HashSet::new();
         for (sub_key, sub_val) in entries {
             let mut child_path = Vec::with_capacity(base_path.len() + sub_key.len());
             child_path.extend(base_path.iter().cloned());
-            child_path.extend(sub_key.iter().cloned());
-            if matches!(sub_val, TomlVal::InlineTable(_)) {
-                record_inline_table_keys(&child_path, sub_val, line_no, scalar_keys)?;
-            } else if !scalar_keys.insert(child_path) {
+            for seg in sub_key {
+                child_path.push((seg.clone(), 0));
+            }
+            for prefix_len in (base_path.len() + 1)..child_path.len() {
+                let prefix = &child_path[..prefix_len];
+                if scalar_keys.contains(prefix) || inline_tables.contains(prefix) {
+                    return Err(format!("duplicate key assignment on line {line_no}"));
+                }
+                local_dotted_tables.insert(prefix.to_vec());
+            }
+            if scalar_keys.contains(&child_path)
+                || inline_tables.contains(&child_path)
+                || local_dotted_tables.contains(&child_path)
+            {
                 return Err(format!("duplicate key assignment on line {line_no}"));
+            }
+            if matches!(sub_val, TomlVal::InlineTable(_)) {
+                inline_tables.insert(child_path.clone());
+                record_inline_table_keys(
+                    &child_path,
+                    sub_val,
+                    line_no,
+                    scalar_keys,
+                    inline_tables,
+                )?;
+            } else {
+                scalar_keys.insert(child_path);
             }
         }
     }
@@ -9064,6 +9424,530 @@ plugins."demo@local".enabled = false
             2,
             "expected 2 invalid_invocation_metadata warnings: {:?}",
             codex_report.incomplete_roots
+        );
+    }
+
+    #[test]
+    fn signoff_delta_toml() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let codex_home = home.join(".codex");
+        let plugin_dir = codex_home
+            .join("plugins")
+            .join("cache")
+            .join("local")
+            .join("demo")
+            .join("1.0.0");
+        write_skill(
+            &plugin_dir.join("skills/demo-skill"),
+            "demo-skill",
+            "Codex plugin skill",
+            "",
+        );
+
+        // 1. Valid: root plugin enabled + two `[[profiles]]` elements each with
+        //    their own `[profiles.ui]` subtable and `name` + leap day `2024-02-29`.
+        fs::write(
+            codex_home.join("config.toml"),
+            r#"[plugins."demo@local"]
+enabled = true
+leap = 2024-02-29
+
+[[profiles]]
+name = "p1"
+[profiles.ui]
+theme = "dark"
+
+[[profiles]]
+name = "p2"
+[profiles.ui]
+theme = "light"
+"#,
+        )
+        .unwrap();
+        let valid_report = evaluate_surface(&store, "codex", &EffectiveLoadOptions::default()).unwrap();
+        assert_eq!(
+            valid_report.counts.active_visible, 1,
+            "repeated [profiles.ui] across distinct [[profiles]] elements must be valid: {:?}",
+            valid_report.incomplete_roots
+        );
+        assert!(
+            valid_report
+                .incomplete_roots
+                .iter()
+                .all(|r| r.kind != "config_parse_error"),
+            "valid TOML must produce zero config_parse_error warnings: {:?}",
+            valid_report.incomplete_roots
+        );
+
+        // 2. Invalid: duplicate `name` inside a SINGLE `[[profiles]]` element.
+        // 3. Invalid: impossible calendar date `2026-02-31` and non-leap `2025-02-29`.
+        // 4. Invalid: RFC 3339 datetime missing mandatory `:SS` seconds (`2026-12-19T08:30Z`).
+        let invalid_docs = [
+            (
+                "duplicate_key_in_array_element",
+                r#"[plugins."demo@local"]
+enabled = true
+
+[[profiles]]
+name = "a"
+name = "b"
+"#,
+            ),
+            (
+                "invalid_calendar_feb_31",
+                r#"[plugins."demo@local"]
+enabled = true
+stamp = 2026-02-31
+"#,
+            ),
+            (
+                "invalid_non_leap_feb_29",
+                r#"[plugins."demo@local"]
+enabled = true
+stamp = 2025-02-29
+"#,
+            ),
+            (
+                "missing_seconds_datetime",
+                r#"[plugins."demo@local"]
+enabled = true
+stamp = 2026-12-19T08:30Z
+"#,
+            ),
+        ];
+
+        for (case_name, doc) in invalid_docs {
+            fs::write(codex_home.join("config.toml"), doc).unwrap();
+            let rep = evaluate_surface(&store, "codex", &EffectiveLoadOptions::default()).unwrap();
+            assert_eq!(
+                rep.counts.active_visible, 0,
+                "case '{case_name}' must fail closed and withhold plugin skills"
+            );
+            assert!(
+                rep.incomplete_roots
+                    .iter()
+                    .any(|r| r.kind == "config_parse_error"),
+                "case '{case_name}' must record config_parse_error: {:?}",
+                rep.incomplete_roots
+            );
+        }
+    }
+
+    #[test]
+    fn signoff_delta_frontmatter() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let codex_dir = home.join(".codex").join("skills");
+
+        // 1. Broken YAML flow sequence on `disable-model-invocation`.
+        let s1 = codex_dir.join("broken-dmi");
+        fs::create_dir_all(&s1).unwrap();
+        fs::write(
+            s1.join("SKILL.md"),
+            "---\nname: demo\ndisable-model-invocation: [\n---\n# body\n",
+        )
+        .unwrap();
+
+        // 2. Unquoted colon in `description` + broken `disable-model-invocation: [`.
+        let s2 = codex_dir.join("broken-dmi-with-colon");
+        fs::create_dir_all(&s2).unwrap();
+        fs::write(
+            s2.join("SKILL.md"),
+            "---\nname: demo2\ndescription: Foo: bar\ndisable-model-invocation: [\n---\n# body\n",
+        )
+        .unwrap();
+
+        // 3. Unclosed frontmatter fence containing `disable-model-invocation`.
+        let s3 = codex_dir.join("unclosed-dmi");
+        fs::create_dir_all(&s3).unwrap();
+        fs::write(
+            s3.join("SKILL.md"),
+            "---\nname: demo3\ndisable-model-invocation: true\n# body without closing fence\n",
+        )
+        .unwrap();
+
+        // 4. Malformed `agents/openai.yaml` with `allow_implicit_invocation: [`.
+        let s4 = codex_dir.join("broken-openai-yaml");
+        write_skill(&s4, "broken-openai-yaml", "Valid SKILL.md", "");
+        fs::create_dir_all(s4.join("agents")).unwrap();
+        fs::write(
+            s4.join("agents").join("openai.yaml"),
+            "policy:\n  allow_implicit_invocation: [\n",
+        )
+        .unwrap();
+
+        let report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.counts.active_visible, 0,
+            "all 4 skills with malformed invocation metadata must be withheld"
+        );
+        assert_eq!(
+            report
+                .incomplete_roots
+                .iter()
+                .filter(|r| r.kind == "invalid_invocation_metadata")
+                .count(),
+            4,
+            "expected 4 invalid_invocation_metadata warnings: {:?}",
+            report.incomplete_roots
+        );
+    }
+
+    #[test]
+    fn signoff_delta_codex_agents_offline_symlink() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let offline_root = scratch.path().join("offline-codex-agents");
+        fs::create_dir_all(&offline_root).unwrap();
+        fs::write(
+            offline_root.join("openai.yaml"),
+            "policy:\n  allow_implicit_invocation: false\n",
+        )
+        .unwrap();
+
+        let codex_dir = home.join(".codex").join("skills");
+        let skill_dir = codex_dir.join("offline-agents-skill");
+        write_skill(&skill_dir, "offline-agents-skill", "Has symlinked agents dir", "");
+
+        let agents_link = skill_dir.join("agents");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &agents_link).is_err() {
+                junction::create(&offline_root, &agents_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &agents_link).unwrap();
+        }
+
+        let _offline = skill_identity::OfflineRootGuard::new(vec![offline_root.clone()]);
+        let access_log = skill_identity::FsAccessLogGuard::start();
+
+        let report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.counts.active_visible, 0,
+            "skill whose agents dir symlinks into offline root must be withheld"
+        );
+        assert!(
+            report
+                .incomplete_roots
+                .iter()
+                .any(|r| r.kind == "invalid_invocation_metadata"),
+            "expected incomplete_roots entry for offline agents symlink: {:?}",
+            report.incomplete_roots
+        );
+
+        let offline_str = offline_root.to_string_lossy().to_ascii_lowercase();
+        let bad_accesses: Vec<String> = access_log
+            .snapshot()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| p.to_ascii_lowercase().starts_with(&offline_str))
+            .collect();
+        assert!(
+            bad_accesses.is_empty(),
+            "zero OS accesses may touch offline_root via <skill_dir>/agents symlink: {bad_accesses:?}"
+        );
+    }
+
+    #[test]
+    fn signoff_delta_guarded_hint() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let hermes_dir = home.join(".hermes").join("skills");
+        fs::create_dir_all(&hermes_dir).unwrap();
+        let tid = global_target_id("hermes");
+        insert_target(
+            &store,
+            &tid,
+            TargetKind::GlobalAgent,
+            "hermes",
+            None,
+            None,
+            &hermes_dir,
+            true,
+        );
+
+        // Create two dangling symlinks/junctions inside `hermes_dir`.
+        let missing_protected = scratch.path().join("missing-protected-target");
+        let missing_free = scratch.path().join("missing-free-target");
+        fs::create_dir_all(&missing_protected).unwrap();
+        fs::create_dir_all(&missing_free).unwrap();
+
+        let protected_link = hermes_dir.join("protected-link");
+        let free_link = hermes_dir.join("free-link");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&missing_protected, &protected_link).is_err() {
+                junction::create(&missing_protected, &protected_link).unwrap();
+            }
+            if std::os::windows::fs::symlink_dir(&missing_free, &free_link).is_err() {
+                junction::create(&missing_free, &free_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&missing_protected, &protected_link).unwrap();
+            std::os::unix::fs::symlink(&missing_free, &free_link).unwrap();
+        }
+        fs::remove_dir(&missing_protected).unwrap();
+        fs::remove_dir(&missing_free).unwrap();
+
+        // Scan while both are dangling so both have fresh StoredBrokenLinkIdentity rows.
+        crate::commands::inbox::scan_deployment_target_internal(&store, &tid).unwrap();
+
+        // Now mark `protected-link` inside `.bundled_manifest`.
+        fs::write(hermes_dir.join(".bundled_manifest"), "protected-link:hash123\n").unwrap();
+
+        let report = evaluate_surface(
+            &store,
+            "hermes",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+
+        let protected_entry = report
+            .entries
+            .iter()
+            .find(|e| e.slug == "protected-link")
+            .expect("protected-link broken entry present");
+        assert!(
+            !protected_entry
+                .remediations
+                .iter()
+                .any(|a| matches!(a, EffectiveLoadActionHint::RemoveBrokenLink { .. })),
+            "protected-link listed in .bundled_manifest must NOT advertise RemoveBrokenLink: {:?}",
+            protected_entry.remediations
+        );
+        assert!(
+            !protected_entry
+                .remediations
+                .iter()
+                .any(|a| matches!(a, EffectiveLoadActionHint::ScanTarget { .. })),
+            "freshly scanned protected-link must NOT advertise useless ScanTarget: {:?}",
+            protected_entry.remediations
+        );
+
+        let free_entry = report
+            .entries
+            .iter()
+            .find(|e| e.slug == "free-link")
+            .expect("free-link broken entry present");
+        let free_entry_id = free_entry
+            .remediations
+            .iter()
+            .find_map(|a| match a {
+                EffectiveLoadActionHint::RemoveBrokenLink { entry_id, .. } => {
+                    Some(entry_id.clone())
+                }
+                _ => None,
+            })
+            .expect("unprotected free-link must advertise RemoveBrokenLink");
+
+        // Dry-run cleanup using the exact advertised `entry_id` must succeed!
+        let dry_run = crate::commands::inbox::remove_broken_link_entry_internal(
+            &store,
+            &free_entry_id,
+            true,
+        )
+        .unwrap();
+        assert!(dry_run.ok);
+        assert!(dry_run.dry_run);
+    }
+
+    #[test]
+    fn signoff_delta_project_snapshot_interleaving() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let db_path = scratch.path().join("skills.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let proj_dir_a = scratch.path().join("proj-a");
+        let proj_dir_b = scratch.path().join("proj-b");
+        fs::create_dir_all(&proj_dir_a).unwrap();
+        fs::create_dir_all(&proj_dir_b).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .insert_project(&ProjectRecord {
+                id: "proj-atomic".to_string(),
+                name: "Atomic Project".to_string(),
+                path: proj_dir_a.to_string_lossy().to_string(),
+                workspace_type: "generic".to_string(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                disabled_path: None,
+                sort_order: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Warm snapshot for `proj-atomic`.
+        let snap1 = EvalStoreSnapshot::load(&store, Some("proj-atomic")).unwrap();
+        assert_eq!(
+            snap1.project_root(),
+            Some(proj_dir_a.as_path()),
+            "initial snapshot must read proj-a"
+        );
+
+        // Update the project path via a second SQLite connection (cross-connection write).
+        let store2 = SkillStore::new(&db_path).unwrap();
+        store2.delete_project("proj-atomic").unwrap();
+        store2
+            .insert_project(&ProjectRecord {
+                id: "proj-atomic".to_string(),
+                name: "Atomic Project Renamed".to_string(),
+                path: proj_dir_b.to_string_lossy().to_string(),
+                workspace_type: "generic".to_string(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                disabled_path: None,
+                sort_order: 0,
+                created_at: now,
+                updated_at: now + 1,
+            })
+            .unwrap();
+
+        let snap2 = EvalStoreSnapshot::load(&store, Some("proj-atomic")).unwrap();
+        assert_eq!(
+            snap2.project_root(),
+            Some(proj_dir_b.as_path()),
+            "cross-connection project update must invalidate snapshot immediately"
+        );
+
+        // Delete the project via the second SQLite connection: next load MUST return NotFound!
+        store2.delete_project("proj-atomic").unwrap();
+        let deleted_err = match EvalStoreSnapshot::load(&store, Some("proj-atomic")) {
+            Ok(_) => panic!("deleted project must never be returned from stale cache"),
+            Err(err) => err,
+        };
+        assert!(
+            deleted_err.to_string().contains("Project not found"),
+            "deleted project must never be returned from stale cache: {deleted_err}"
+        );
+    }
+
+    #[test]
+    fn signoff_delta_lowercase_skill_md_and_pool_parity() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        // 1. Serial path (< 32 plain dirs): lowercase `skill.md` discovered.
+        let serial_root = home.join(".gemini").join("skills");
+        for idx in 0..4usize {
+            let dir = serial_root.join(format!("lower-serial-{idx:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("skill.md"),
+                format!("---\nname: lower-serial-{idx:02}\ndescription: lowercase marker\n---\n# body\n"),
+            )
+            .unwrap();
+        }
+        let serial_report =
+            evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        assert_eq!(
+            serial_report.counts.active_visible, 4,
+            "serial scan must discover lowercase skill.md on all platforms"
+        );
+
+        // 2. Parallel pool path (>= 36 plain dirs): mix of uppercase SKILL.md
+        //    and lowercase skill.md discovered identically.
+        for idx in 4..38usize {
+            let dir = serial_root.join(format!("lower-parallel-{idx:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            let marker = if idx % 2 == 0 { "skill.md" } else { "SKILL.md" };
+            fs::write(
+                dir.join(marker),
+                format!("---\nname: lower-parallel-{idx:02}\ndescription: marker {marker}\n---\n# body\n"),
+            )
+            .unwrap();
+        }
+        let parallel_report =
+            evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        assert_eq!(
+            parallel_report.counts.active_visible, 38,
+            "parallel stat pool must discover both SKILL.md and lowercase skill.md"
+        );
+
+        // 3. Direct unwind proof for `WorkerBatchGuard` (`AGY-PR2-3`): a worker
+        //    panicking mid-chunk must still flush earlier results, account for
+        //    all claimed items, and signal `done_rx` so caller never deadlocks.
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let work = std::sync::Arc::new(StatBatchWork {
+            #[cfg(windows)]
+            wide_dir_prefix: Vec::new(),
+            items: vec![
+                (0, serial_root.join("a")),
+                (1, serial_root.join("b")),
+                (2, serial_root.join("c")),
+                (3, serial_root.join("d")),
+            ],
+            root_label: "test-pool".to_string(),
+            cursor: std::sync::atomic::AtomicUsize::new(0),
+            results: Mutex::new(Vec::new()),
+            completed: std::sync::atomic::AtomicUsize::new(0),
+            done: done_tx,
+        });
+
+        let work_for_panic = std::sync::Arc::clone(&work);
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut guard = WorkerBatchGuard::new(&work_for_panic);
+            guard.record_claim(2);
+            guard.push_result(0, SkillMdProbe::NotFound);
+            guard.push_result(1, SkillMdProbe::NotFound);
+            guard.record_claim(2);
+            panic!("simulated worker panic after claiming second chunk");
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(
+            work.completed.load(std::sync::atomic::Ordering::Acquire),
+            4,
+            "WorkerBatchGuard drop must account for every claimed item on unwind"
+        );
+        assert!(
+            done_rx.try_recv().is_ok(),
+            "WorkerBatchGuard drop must signal done_rx when total is reached"
+        );
+        assert_eq!(
+            work.results.lock().unwrap().len(),
+            2,
+            "earlier completed chunk results must be flushed before unwind completes"
         );
     }
 }

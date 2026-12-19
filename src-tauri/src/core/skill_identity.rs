@@ -425,6 +425,21 @@ pub(crate) enum NonWakingPathStatus {
     IoError(String),
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let bytes = s.as_bytes();
+    let prefix_bytes = prefix.as_bytes();
+    if bytes.len() >= prefix_bytes.len()
+        && bytes[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+    {
+        // Matching pure-ASCII bytes in valid UTF-8 guarantees `prefix_bytes.len()`
+        // lies on a UTF-8 char boundary.
+        Some(&s[prefix_bytes.len()..])
+    } else {
+        None
+    }
+}
+
 /// Lexical check for ANY WSL path (running or stopped) without executing any
 /// OS filesystem call: matches `\\wsl.localhost\<distro>...`,
 /// `\\wsl$\<distro>...`, `\\?\UNC\wsl.localhost\...`, `\\?\UNC\wsl$\...`,
@@ -435,14 +450,12 @@ pub fn is_any_wsl_path_lexical(raw: &str) -> Option<String> {
         return None;
     }
     let normalized = trimmed.replace('\\', "/");
-    let unprefixed = if normalized.len() >= 8
-        && normalized[..8].eq_ignore_ascii_case("//?/unc/")
+    let unprefixed = if let Some(rest) = strip_ascii_prefix_ignore_case(&normalized, "//?/unc/")
+        .or_else(|| strip_ascii_prefix_ignore_case(&normalized, "//./unc/"))
     {
-        format!("//{}", &normalized[8..])
-    } else if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("//./unc/") {
-        format!("//{}", &normalized[8..])
+        format!("//{rest}")
     } else {
-        normalized.clone()
+        normalized
     };
 
     if target_registry::is_wsl_unc_path(&unprefixed) {
@@ -453,12 +466,13 @@ pub fn is_any_wsl_path_lexical(raw: &str) -> Option<String> {
         ));
     }
 
-    let lower = unprefixed.to_ascii_lowercase();
-    if lower == "/mnt/wsl" || lower.starts_with("/mnt/wsl/") {
-        return Some(
-            "WSL path '/mnt/wsl/...' is disallowed in local-only mode; pass `--wsl` to discover WSL targets"
-                .to_string(),
-        );
+    if let Some(rest) = strip_ascii_prefix_ignore_case(&unprefixed, "/mnt/wsl") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return Some(
+                "WSL path '/mnt/wsl/...' is disallowed in local-only mode; pass `--wsl` to discover WSL targets"
+                    .to_string(),
+            );
+        }
     }
     None
 }
@@ -2787,5 +2801,41 @@ mod tests {
         assert_eq!(inspect_dir_entry_non_waking(&prev), SafeEntryResolution::Skip);
         assert!(canonicalize_dir_non_waking(&prev).is_none());
         assert!(path_points_into_stopped_wsl(&prev));
+    }
+
+    #[test]
+    fn signoff_delta_unicode_home() {
+        // Byte 8 falls inside multi-byte UTF-8 codepoints in `C:/abc/東京/hermes`
+        // and `C:\א\hermes`; lexical WSL detection must never slice mid-codepoint.
+        assert_eq!(is_any_wsl_path_lexical("C:/abc/東京/hermes"), None);
+        assert_eq!(is_any_wsl_path_lexical(r"C:\א\hermes"), None);
+        assert_eq!(is_any_wsl_path_lexical("/home/用户/.hermes"), None);
+
+        assert!(is_any_wsl_path_lexical(r"\\wsl.localhost\Ubuntu\home\東京\.hermes").is_some());
+        assert!(
+            is_any_wsl_path_lexical(r"\\?\UNC\wsl.localhost\Ubuntu\home\東京\.hermes").is_some()
+        );
+        assert!(is_any_wsl_path_lexical(r"\\.\UNC\wsl$\Debian\home\א\.hermes").is_some());
+        assert!(is_any_wsl_path_lexical("/mnt/wsl/Ubuntu/home/用户/.hermes").is_some());
+
+        // Real local Unicode Hermes home works cleanly under local-only policy.
+        let scratch = crate::core::central_repo::Scratch::new();
+        let unicode_home = scratch.path().join("東京").join("hermes");
+        let prof_skills = unicode_home.join("profiles").join("用户-prof").join("skills");
+        fs::create_dir_all(&prof_skills).unwrap();
+
+        assert!(matches!(
+            resolve_path_non_waking_with_policy(&unicode_home, true, false, true),
+            NonWakingPathStatus::Resolved { is_dir: true, .. }
+        ));
+        let discovered =
+            crate::core::hermes_profiles::discover_hermes_profiles_in_root_with_policy(
+                &unicode_home,
+                true,
+            )
+            .unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "用户-prof");
+        assert_eq!(discovered[0].profile_dir, unicode_home.join("profiles").join("用户-prof"));
     }
 }
