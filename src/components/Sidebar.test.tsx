@@ -234,3 +234,19 @@ it("ignores an older pre-disposition inbox badge response arriving after a newer
   });
   expect(node.querySelector('[data-testid="sidebar-inbox-badge"]')).toBeNull();
 });
+
+it("renders an Effective Load navigation link targeting /effective-load", async () => {
+  const node = mount(
+    <MemoryRouter initialEntries={["/effective-load"]}>
+      <AppProvider>
+        <Sidebar />
+      </AppProvider>
+    </MemoryRouter>
+  );
+  await act(async () => {});
+
+  const link = node.querySelector<HTMLAnchorElement>('a[href="/effective-load"]');
+  expect(link).not.toBeNull();
+  expect(link?.textContent).toContain("sidebar.effectiveLoad");
+  expect(link?.className).toContain("bg-surface-active");
+});
