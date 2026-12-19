@@ -3717,6 +3717,332 @@ fn print_skill_target_deploy_report(report: &SkillTargetDeploymentReport, json: 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonWakingSlotPresence {
+    Present,
+    Absent,
+    Unverified,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static CLI_TEST_OFFLINE_ROOTS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CLI_TEST_FS_ACCESS_LOG: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct CliOfflineRootGuard {
+    prev: Vec<PathBuf>,
+}
+
+#[cfg(test)]
+impl CliOfflineRootGuard {
+    pub(crate) fn new(roots: Vec<PathBuf>) -> Self {
+        let prev =
+            CLI_TEST_OFFLINE_ROOTS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), roots));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CliOfflineRootGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        CLI_TEST_OFFLINE_ROOTS.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct CliFsAccessLogGuard {
+    prev: Option<Vec<PathBuf>>,
+}
+
+#[cfg(test)]
+impl CliFsAccessLogGuard {
+    pub(crate) fn start() -> Self {
+        let prev = CLI_TEST_FS_ACCESS_LOG
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), Some(Vec::new())));
+        Self { prev }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<PathBuf> {
+        CLI_TEST_FS_ACCESS_LOG.with(|slot| slot.borrow().clone().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl Drop for CliFsAccessLogGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CLI_TEST_FS_ACCESS_LOG.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[inline]
+fn record_cli_fs_access(path: &Path) {
+    #[cfg(test)]
+    CLI_TEST_FS_ACCESS_LOG.with(|slot| {
+        if let Some(ref mut log) = *slot.borrow_mut() {
+            log.push(path.to_path_buf());
+        }
+    });
+    #[cfg(not(test))]
+    let _ = path;
+}
+
+fn clean_cli_link_target_display(raw: &Path) -> String {
+    let raw_str = raw.to_string_lossy();
+    let trimmed = raw_str.trim();
+    let bytes = trimmed.as_bytes();
+    for (prefix, replacement) in [
+        (r"\\?\unc\", r"\\"),
+        (r"\??\unc\", r"\\"),
+        (r"\\?\", ""),
+        (r"\??\", ""),
+    ] {
+        let plen = prefix.len();
+        if bytes.len() >= plen && bytes[..plen].eq_ignore_ascii_case(prefix.as_bytes()) {
+            return format!("{replacement}{}", &trimmed[plen..]);
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_cli_offline_or_stopped_wsl_path(raw: &str) -> bool {
+    let cleaned = clean_cli_link_target_display(Path::new(raw));
+    if app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(raw).is_some()
+        || (cleaned != raw
+            && app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(&cleaned).is_some())
+    {
+        return true;
+    }
+
+    #[cfg(test)]
+    {
+        let raw_key = app_lib::core::target_registry::normalize_platform_dir_key(&cleaned);
+        let matched = CLI_TEST_OFFLINE_ROOTS.with(|slot| {
+            slot.borrow().iter().any(|root| {
+                let root_clean = clean_cli_link_target_display(root);
+                let root_key =
+                    app_lib::core::target_registry::normalize_platform_dir_key(&root_clean);
+                !root_key.is_empty()
+                    && (raw_key == root_key
+                        || raw_key
+                            .strip_prefix(&root_key)
+                            .is_some_and(|rest| rest.starts_with('/')))
+            })
+        });
+        if matched {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_slot_absent_io_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3), ERROR_DIRECTORY (267).
+        matches!(err.raw_os_error(), Some(2 | 3 | 267))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn resolve_cli_link_target_lexical(link_path: &Path, raw_target: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let cleaned = PathBuf::from(clean_cli_link_target_display(raw_target));
+    let joined = if cleaned.is_absolute() {
+        cleaned
+    } else if let Some(parent) = link_path.parent() {
+        parent.join(cleaned)
+    } else {
+        cleaned
+    };
+
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => out.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// Component-aware non-waking slot presence probe for legacy undeploy receipts.
+/// Validates each intermediate ancestor hop before calling `symlink_metadata`
+/// so intermediate symlinks/junctions into offline or stopped WSL roots are
+/// never traversed, keeps the leaf unfollowed so dangling links report
+/// `Present` before removal and `Absent` after, and keeps offline/loop/I/O
+/// errors distinct as `Unverified`.
+fn probe_slot_presence_non_waking(path: &Path) -> NonWakingSlotPresence {
+    use std::collections::HashSet;
+    use std::path::Component;
+
+    const MAX_LINK_HOPS: usize = 16;
+
+    if is_cli_offline_or_stopped_wsl_path(&path.to_string_lossy()) {
+        return NonWakingSlotPresence::Unverified;
+    }
+
+    let mut current = path.to_path_buf();
+    let mut hops_used = 0usize;
+    let mut visited_expansions: HashSet<String> = HashSet::new();
+
+    loop {
+        let current_str = current.to_string_lossy();
+        if is_cli_offline_or_stopped_wsl_path(&current_str) {
+            return NonWakingSlotPresence::Unverified;
+        }
+
+        let components: Vec<Component<'_>> = current.components().collect();
+        let Some(last_normal_idx) = components
+            .iter()
+            .rposition(|c| matches!(c, Component::Normal(_)))
+        else {
+            record_cli_fs_access(&current);
+            return match std::fs::symlink_metadata(&current) {
+                Ok(_) => NonWakingSlotPresence::Present,
+                Err(err) if is_slot_absent_io_error(&err) => NonWakingSlotPresence::Absent,
+                Err(_) => NonWakingSlotPresence::Unverified,
+            };
+        };
+
+        let mut resolved = PathBuf::new();
+        let mut expanded_next: Option<PathBuf> = None;
+
+        for (idx, comp) in components.iter().enumerate() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => resolved.push(comp),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !resolved.pop() {
+                        resolved.push(comp);
+                    }
+                }
+                Component::Normal(seg) => {
+                    resolved.push(seg);
+                    let resolved_str = resolved.to_string_lossy();
+                    if is_cli_offline_or_stopped_wsl_path(&resolved_str) {
+                        return NonWakingSlotPresence::Unverified;
+                    }
+
+                    let is_last = idx == last_normal_idx
+                        && components[idx + 1..]
+                            .iter()
+                            .all(|c| matches!(c, Component::CurDir));
+
+                    record_cli_fs_access(&resolved);
+                    let meta = match std::fs::symlink_metadata(&resolved) {
+                        Ok(meta) => meta,
+                        Err(err) if is_slot_absent_io_error(&err) => {
+                            return NonWakingSlotPresence::Absent;
+                        }
+                        Err(_) => return NonWakingSlotPresence::Unverified,
+                    };
+
+                    if is_last {
+                        return NonWakingSlotPresence::Present;
+                    }
+
+                    #[cfg(windows)]
+                    let is_link = {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                            match sync_engine::entry_kind(&resolved) {
+                                Ok(
+                                    sync_engine::EntryKind::Symlink
+                                    | sync_engine::EntryKind::Junction,
+                                ) => true,
+                                Ok(_) => false,
+                                Err(_) => return NonWakingSlotPresence::Unverified,
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    #[cfg(not(windows))]
+                    let is_link = meta.file_type().is_symlink();
+
+                    if is_link {
+                        let mut tail = PathBuf::new();
+                        for tail_comp in &components[idx + 1..] {
+                            tail.push(tail_comp);
+                        }
+                        let visit_key = format!(
+                            "{}\0{}",
+                            app_lib::core::target_registry::normalize_platform_dir_key(
+                                &resolved_str
+                            ),
+                            tail.to_string_lossy()
+                        );
+                        hops_used += 1;
+                        if hops_used > MAX_LINK_HOPS || !visited_expansions.insert(visit_key) {
+                            return NonWakingSlotPresence::Unverified;
+                        }
+
+                        record_cli_fs_access(&resolved);
+                        let raw_target = match std::fs::read_link(&resolved) {
+                            Ok(t) => t,
+                            Err(err) if is_slot_absent_io_error(&err) => {
+                                return NonWakingSlotPresence::Absent;
+                            }
+                            Err(_) => return NonWakingSlotPresence::Unverified,
+                        };
+                        let raw_target_str = raw_target.to_string_lossy();
+                        let cleaned_target = clean_cli_link_target_display(&raw_target);
+                        if is_cli_offline_or_stopped_wsl_path(&raw_target_str)
+                            || is_cli_offline_or_stopped_wsl_path(&cleaned_target)
+                        {
+                            return NonWakingSlotPresence::Unverified;
+                        }
+
+                        let mut rebuilt = resolve_cli_link_target_lexical(&resolved, &raw_target);
+                        if is_cli_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy()) {
+                            return NonWakingSlotPresence::Unverified;
+                        }
+                        rebuilt.push(&tail);
+                        if is_cli_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy()) {
+                            return NonWakingSlotPresence::Unverified;
+                        }
+                        expanded_next = Some(rebuilt);
+                        break;
+                    }
+
+                    if !meta.file_type().is_dir() {
+                        return NonWakingSlotPresence::Absent;
+                    }
+                }
+            }
+        }
+
+        match expanded_next {
+            Some(next) => current = next,
+            None => return NonWakingSlotPresence::Unverified,
+        }
+    }
+}
+
 fn run_skill_target_undeploy(
     store: &SkillStore,
     references: &[String],
@@ -3808,22 +4134,28 @@ fn run_skill_target_undeploy(
                     .filter(|row| row.tool == *agent_key)
                     .collect();
                 let existing_row = existing_rows.first().cloned();
-                let had_db_record_before = !existing_rows.is_empty();
-                let pre_disk_presence: Vec<(String, bool)> = existing_rows
-                    .iter()
-                    .map(|row| {
-                        let present = app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(
-                            &row.target_path,
-                        )
-                        .is_none()
-                            && std::fs::symlink_metadata(&row.target_path).is_ok();
-                        (row.target_path.clone(), present)
-                    })
-                    .collect();
                 let slug = app_lib::core::skill_identity::folder_slug_from_path(
                     &skill.central_path,
                     &skill.name,
                 );
+
+                // Skip disk presence probes in dry-run previews so legacy rows
+                // never stat placements or follow intermediate directory links
+                // during preview (`CODEX-W8-W2-16`).
+                let (had_db_record_before, pre_presence) = if opts.dry_run {
+                    (false, Vec::new())
+                } else {
+                    let presence: Vec<(String, NonWakingSlotPresence)> = existing_rows
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.target_path.clone(),
+                                probe_slot_presence_non_waking(Path::new(&row.target_path)),
+                            )
+                        })
+                        .collect();
+                    (!existing_rows.is_empty(), presence)
+                };
 
                 match run_skill_deployment(
                     store,
@@ -3841,14 +4173,15 @@ fn run_skill_target_undeploy(
                                 .ok()
                                 .is_some_and(|rows| rows.iter().any(|row| row.tool == *agent_key));
                             let removed_db = had_db_record_before && !has_db_record_after;
-                            let removed_disk = pre_disk_presence.iter().any(|(path, existed_before)| {
-                                *existed_before
-                                    && app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(
-                                        path,
-                                    )
-                                    .is_none()
-                                    && std::fs::symlink_metadata(path).is_err()
-                            });
+                            let removed_disk = had_db_record_before
+                                && pre_presence
+                                    .iter()
+                                    .any(|(_, status)| *status == NonWakingSlotPresence::Present)
+                                && pre_presence.iter().all(|(path, status)| {
+                                    *status != NonWakingSlotPresence::Present
+                                        || probe_slot_presence_non_waking(Path::new(path))
+                                            == NonWakingSlotPresence::Absent
+                                });
                             let changed = removed_disk || removed_db;
                             (removed_disk, removed_db, changed)
                         };

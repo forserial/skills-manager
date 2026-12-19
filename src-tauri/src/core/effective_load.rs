@@ -1030,38 +1030,323 @@ fn inspect_yaml_frontmatter_fence(content: &str) -> FrontmatterFence<'_> {
     }
 }
 
-fn mentions_invocation_directive(yaml_str: &str) -> bool {
-    const DIRECTIVES: &[&str] = &[
-        "disable-model-invocation",
-        "disable_model_invocation",
-        "allow_implicit_invocation",
-        "allow-implicit-invocation",
-    ];
-    for raw_line in yaml_str.lines() {
-        let trimmed = raw_line.trim_start();
-        if trimmed.starts_with('#') {
+fn strip_yaml_inline_comment(line: &str) -> &str {
+    let mut chars = line.char_indices().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut prev_was_ws = true;
+
+    while let Some((idx, ch)) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                if matches!(chars.peek(), Some(&(_, '\''))) {
+                    chars.next();
+                } else {
+                    in_single = false;
+                    prev_was_ws = false;
+                }
+            }
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if DIRECTIVES.iter().any(|key| lower.contains(key)) {
-            return true;
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+                prev_was_ws = false;
+            }
+            continue;
+        }
+
+        if ch == '#' && prev_was_ws {
+            return line[..idx].trim_end_matches([' ', '\t', '\r']);
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                prev_was_ws = false;
+            }
+            '"' => {
+                in_double = true;
+                prev_was_ws = false;
+            }
+            ' ' | '\t' => prev_was_ws = true,
+            _ => prev_was_ws = false,
         }
     }
+
+    line.trim_end_matches([' ', '\t', '\r'])
+}
+
+fn is_invocation_directive_key(raw_key: &str) -> bool {
+    let key = raw_key.trim();
+    key.eq_ignore_ascii_case("disable-model-invocation")
+        || key.eq_ignore_ascii_case("disable_model_invocation")
+        || key.eq_ignore_ascii_case("allow-implicit-invocation")
+        || key.eq_ignore_ascii_case("allow_implicit_invocation")
+}
+
+fn is_yaml_mapping_colon_boundary(after_colon: &str) -> bool {
+    after_colon.is_empty() || matches!(after_colon.as_bytes()[0], b' ' | b'\t' | b'[' | b'{')
+}
+
+fn parse_yaml_mapping_key_value(line: &str) -> Option<(String, &str)> {
+    let stripped = strip_yaml_inline_comment(line);
+    let trimmed = stripped.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('#') {
+        return None;
+    }
+
+    if let Some(after_quote) = trimmed.strip_prefix('\'') {
+        let mut key = String::new();
+        let mut chars = after_quote.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if matches!(chars.peek(), Some(&(_, '\''))) {
+                    chars.next();
+                    key.push('\'');
+                } else {
+                    let rest = after_quote[idx + 1..].trim_start_matches([' ', '\t']);
+                    let after_colon = rest.strip_prefix(':')?;
+                    if !is_yaml_mapping_colon_boundary(after_colon) {
+                        return None;
+                    }
+                    return Some((key, after_colon));
+                }
+            } else {
+                key.push(ch);
+            }
+        }
+        return None;
+    }
+
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let mut key = String::new();
+        let mut escaped = false;
+        for (idx, ch) in after_quote.char_indices() {
+            if escaped {
+                key.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                let rest = after_quote[idx + 1..].trim_start_matches([' ', '\t']);
+                let after_colon = rest.strip_prefix(':')?;
+                if !is_yaml_mapping_colon_boundary(after_colon) {
+                    return None;
+                }
+                return Some((key, after_colon));
+            }
+            key.push(ch);
+        }
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b':' {
+            continue;
+        }
+        let after_colon = &trimmed[idx + 1..];
+        if !is_yaml_mapping_colon_boundary(after_colon) {
+            continue;
+        }
+        let key = trimmed[..idx].trim_end_matches([' ', '\t']);
+        if key.is_empty() {
+            return None;
+        }
+        return Some((key.to_string(), after_colon));
+    }
+
+    None
+}
+
+fn is_plausible_frontmatter_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphanumeric() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_yaml_block_scalar_header(after_colon: &str) -> bool {
+    let trimmed = after_colon.trim();
+    let Some(rest) = trimmed
+        .strip_prefix('|')
+        .or_else(|| trimmed.strip_prefix('>'))
+    else {
+        return false;
+    };
+    rest.chars().all(|c| matches!(c, '+' | '-' | '1'..='9'))
+}
+
+fn flow_mapping_declares_invocation_key(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('{') else {
+        return false;
+    };
+    let inner = inner.strip_suffix('}').unwrap_or(inner);
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+
+    let check_segment = |segment: &str| {
+        parse_yaml_mapping_key_value(segment)
+            .is_some_and(|(key, _)| is_invocation_directive_key(&key))
+    };
+
+    for (idx, ch) in inner.char_indices() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if check_segment(&inner[start..idx]) {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    check_segment(&inner[start..])
+}
+
+fn frontmatter_declares_invocation_key(yaml_str: &str) -> bool {
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for raw_line in yaml_str.lines() {
+        let line_no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let stripped = strip_yaml_inline_comment(line_no_cr);
+        let trimmed_start = stripped.trim_start_matches([' ', '\t']);
+        if trimmed_start.is_empty() {
+            continue;
+        }
+
+        let indent = stripped.len() - trimmed_start.len();
+        if let Some(parent_indent) = block_scalar_indent {
+            if indent > parent_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        if trimmed_start.starts_with('{') && flow_mapping_declares_invocation_key(trimmed_start) {
+            return true;
+        }
+
+        if let Some((key, value)) = parse_yaml_mapping_key_value(line_no_cr) {
+            if is_invocation_directive_key(&key) {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("policy") && flow_mapping_declares_invocation_key(value) {
+                return true;
+            }
+            if is_yaml_block_scalar_header(value) {
+                block_scalar_indent = Some(indent);
+            }
+        }
+    }
+
+    false
+}
+
+fn unclosed_frontmatter_declares_invocation_key(body: &str) -> bool {
+    let mut saw_mapping_line = false;
+    let mut block_scalar_indent: Option<usize> = None;
+
+    for raw_line in body.lines() {
+        let line_no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line_no_cr.trim().is_empty() {
+            if !saw_mapping_line {
+                // A blank line right after `---` before any YAML key marks a Markdown
+                // horizontal rule rather than an unclosed frontmatter block.
+                return false;
+            }
+            continue;
+        }
+
+        let trimmed_start = line_no_cr.trim_start_matches([' ', '\t']);
+        if trimmed_start.starts_with('#') {
+            continue;
+        }
+
+        let indent = line_no_cr.len() - trimmed_start.len();
+        if let Some(parent_indent) = block_scalar_indent {
+            if indent > parent_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        if let Some((key, value)) = parse_yaml_mapping_key_value(line_no_cr) {
+            if is_invocation_directive_key(&key) {
+                return true;
+            }
+            if key.eq_ignore_ascii_case("policy") && flow_mapping_declares_invocation_key(value) {
+                return true;
+            }
+            if is_plausible_frontmatter_key(&key) {
+                saw_mapping_line = true;
+                if is_yaml_block_scalar_header(value) {
+                    block_scalar_indent = Some(indent);
+                }
+                continue;
+            }
+            return false;
+        }
+
+        if saw_mapping_line && indent > 0 {
+            continue;
+        }
+
+        return false;
+    }
+
     false
 }
 
 /// Strictly validate declared invocation-gating fields in `SKILL.md` YAML
 /// frontmatter (`CODEX-W8-W2-10`): if `disable-model-invocation` /
 /// `disable_model_invocation` or `allow_implicit_invocation` /
-/// `allow-implicit-invocation` (top-level or under `policy`) is present with a
+/// `allow-implicit-invocation` (top-level or under `policy`) is declared with a
 /// non-boolean value, inside malformed YAML, or inside an unclosed frontmatter
 /// fence, fail closed instead of falling back to defaults and miscounting the
-/// skill as visible.
+/// skill as visible. Prose horizontal rules, values, and `#` comments that
+/// merely mention those names are never flagged.
 fn validate_skill_md_invocation_frontmatter(content: &str) -> Result<(), String> {
     let yaml_str = match inspect_yaml_frontmatter_fence(content) {
         FrontmatterFence::None => return Ok(()),
         FrontmatterFence::Unclosed(body) => {
-            if mentions_invocation_directive(body) {
+            if unclosed_frontmatter_declares_invocation_key(body) {
                 return Err(
                     "SKILL.md frontmatter declares invocation metadata inside an unclosed '---' fence"
                         .to_string(),
@@ -1075,7 +1360,7 @@ fn validate_skill_md_invocation_frontmatter(content: &str) -> Result<(), String>
     let yaml = match serde_yaml::from_str::<serde_yaml::Value>(yaml_str) {
         Ok(val) => val,
         Err(err) => {
-            if mentions_invocation_directive(yaml_str) {
+            if frontmatter_declares_invocation_key(yaml_str) {
                 return Err(format!(
                     "SKILL.md frontmatter declares invalid invocation metadata: {err}"
                 ));
@@ -1087,7 +1372,7 @@ fn validate_skill_md_invocation_frontmatter(content: &str) -> Result<(), String>
         return Ok(());
     }
     let Some(map) = yaml.as_mapping() else {
-        if mentions_invocation_directive(yaml_str) {
+        if frontmatter_declares_invocation_key(yaml_str) {
             return Err(
                 "SKILL.md frontmatter with invocation metadata must be a YAML mapping".to_string(),
             );
@@ -1095,28 +1380,27 @@ fn validate_skill_md_invocation_frontmatter(content: &str) -> Result<(), String>
         return Ok(());
     };
 
-    for key in [
-        "disable-model-invocation",
-        "disable_model_invocation",
-        "allow_implicit_invocation",
-        "allow-implicit-invocation",
-    ] {
-        if let Some(val) = map.get(serde_yaml::Value::String(key.to_string())) {
-            if val.as_bool().is_none() {
-                return Err(format!(
-                    "SKILL.md frontmatter declares non-boolean '{key}'"
-                ));
-            }
+    for (key_val, val) in map {
+        let Some(key) = key_val.as_str() else {
+            continue;
+        };
+        if is_invocation_directive_key(key) && val.as_bool().is_none() {
+            return Err(format!(
+                "SKILL.md frontmatter declares non-boolean '{key}'"
+            ));
         }
-    }
-
-    if let Some(policy_val) = map.get(serde_yaml::Value::String("policy".to_string())) {
-        if let Some(policy_map) = policy_val.as_mapping() {
-            for key in ["allow_implicit_invocation", "allow-implicit-invocation"] {
-                if let Some(val) = policy_map.get(serde_yaml::Value::String(key.to_string())) {
-                    if val.as_bool().is_none() {
+        if key.eq_ignore_ascii_case("policy") {
+            if let Some(policy_map) = val.as_mapping() {
+                for (pkey_val, pval) in policy_map {
+                    let Some(pkey) = pkey_val.as_str() else {
+                        continue;
+                    };
+                    if (pkey.eq_ignore_ascii_case("allow_implicit_invocation")
+                        || pkey.eq_ignore_ascii_case("allow-implicit-invocation"))
+                        && pval.as_bool().is_none()
+                    {
                         return Err(format!(
-                            "SKILL.md frontmatter declares non-boolean 'policy.{key}'"
+                            "SKILL.md frontmatter declares non-boolean 'policy.{pkey}'"
                         ));
                     }
                 }
@@ -9948,6 +10232,115 @@ stamp = 2026-12-19T08:30Z
             work.results.lock().unwrap().len(),
             2,
             "earlier completed chunk results must be flushed before unwind completes"
+        );
+    }
+
+    #[test]
+    fn final_gj_invocation_declarations_vs_prose_and_comments() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let gemini_dir = home.join(".gemini").join("skills");
+
+        // Negative controls: none of these 4 declare an invocation mapping key,
+        // so all 4 MUST load visibly with 0 `incomplete_roots` warnings.
+        let negative_cases = [
+            (
+                "guide-hr-plain",
+                "---\n\n# Guide\nPlain guide without keywords.\n",
+            ),
+            (
+                "guide-hr-mentions-dmi",
+                "---\n\n# Guide\nPlain guide discussing disable-model-invocation and disable-model-invocation: true in body prose.\n",
+            ),
+            (
+                "closed-colon-plain-comment",
+                "---\nname: skill-a # plain comment\ndescription: Foo: bar\n---\n# body\n",
+            ),
+            (
+                "closed-colon-dmi-comment-and-value",
+                "---\nname: skill-b # mentions disable-model-invocation\ndescription: Explains disable-model-invocation: usage\n---\n# body\n",
+            ),
+        ];
+
+        for (slug, content) in negative_cases {
+            let dir = gemini_dir.join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let neg_report = evaluate_surface(
+            &store,
+            "gemini_cli",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            neg_report.counts.active_visible, 4,
+            "all 4 negative-control prose/comment skills must load visibly: {:?}",
+            neg_report.incomplete_roots
+        );
+        assert!(
+            neg_report.incomplete_roots.is_empty(),
+            "negative-control prose/comment skills must produce 0 incomplete_roots warnings: {:?}",
+            neg_report.incomplete_roots
+        );
+
+        // Positive controls: all 4 declare an invalid or unclosed invocation
+        // mapping key and MUST be withheld with `invalid_invocation_metadata`.
+        let codex_dir = home.join(".codex").join("skills");
+        let positive_cases = [
+            (
+                "bad-1-unfinished-seq",
+                "---\nname: bad-1\ndisable-model-invocation: [\n---\n# body\n",
+            ),
+            (
+                "bad-2-colon-plus-unfinished-seq",
+                "---\nname: bad-2\ndescription: Foo: bar\ndisable-model-invocation: [\n---\n# body\n",
+            ),
+            (
+                "bad-3-unclosed-frontmatter",
+                "---\nname: bad-3\ndisable-model-invocation: true\n",
+            ),
+            (
+                "bad-4-string-bool",
+                "---\nname: bad-4\ndisable-model-invocation: \"false\"\n---\n# body\n",
+            ),
+        ];
+
+        for (slug, content) in positive_cases {
+            let dir = codex_dir.join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let pos_report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pos_report.counts.active_visible, 0,
+            "all 4 positive-control invalid invocation declarations must be withheld"
+        );
+        assert_eq!(
+            pos_report
+                .incomplete_roots
+                .iter()
+                .filter(|r| r.kind == "invalid_invocation_metadata")
+                .count(),
+            4,
+            "expected 4 invalid_invocation_metadata warnings for positive controls: {:?}",
+            pos_report.incomplete_roots
         );
     }
 }

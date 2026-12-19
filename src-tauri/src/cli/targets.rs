@@ -3801,4 +3801,418 @@ mod tests {
             .join("good-skill")
             .exists());
     }
+
+    #[test]
+    fn final_gj_mixed_undeploy_dry_run_and_intermediate_offline_link_receipts() {
+        let _lock = R1_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let _runtime = R1RuntimeOverrideGuard::install(tmp.path(), &home);
+        let store = SkillStore::new(&tmp.path().join("final-gj-mixed-undeploy.db")).unwrap();
+
+        let shared_target =
+            app_lib::core::target_registry::ensure_shared_user_agents_target(&store).unwrap();
+        assert_eq!(shared_target.id, SHARED_USER_AGENTS_TARGET_ID);
+
+        let cursor_skills = home.join(".cursor").join("skills");
+        fs::create_dir_all(&cursor_skills).unwrap();
+
+        let central = central_repo::skills_dir();
+        let now = chrono::Utc::now().timestamp_millis();
+        let seed_skill = |id: &str, name: &str| {
+            let dir = central.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: Skill {name}\n---\n# {name}\n"),
+            )
+            .unwrap();
+            store
+                .upsert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: Some(format!("Skill {name}")),
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: Some(format!("hash-{id}")),
+                    enabled: true,
+                    created_at: now,
+                    updated_at: now,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        };
+
+        for (id, name) in [
+            ("sk-good", "good-skill"),
+            ("sk-offline", "offline-skill"),
+            ("sk-absent", "absent-skill"),
+            ("sk-retained", "retained-skill"),
+            ("sk-dangling", "dangling-skill"),
+        ] {
+            seed_skill(id, name);
+        }
+
+        // 1A. Local mixed `--dry-run` performs 0 receipt-sampling stats on Cursor's placement.
+        let deploy_good = run_skill_target_deployment(
+            &store,
+            &["good-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(deploy_good.ok);
+
+        {
+            let access_log = CliFsAccessLogGuard::start();
+            let dry_rep = run_skill_target_undeploy(
+                &store,
+                &["good-skill".to_string()],
+                &["cursor".to_string()],
+                &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+                TargetUndeployOptions {
+                    dry_run: true,
+                    ..TargetUndeployOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(dry_rep.ok);
+            assert!(dry_rep.dry_run);
+            assert_eq!(dry_rep.changed_count, 2);
+            let cursor_dry = dry_rep
+                .undeployed
+                .iter()
+                .find(|u| u.skill_id == "sk-good" && u.target_id == "global:cursor")
+                .expect("global:cursor dry-run outcome");
+            assert!(cursor_dry.changed);
+            assert!(!cursor_dry.removed_from_disk);
+            assert!(!cursor_dry.removed_db_record);
+            assert!(
+                access_log.snapshot().is_empty(),
+                "dry-run mixed undeploy must perform 0 receipt-sampling stats: {:?}",
+                access_log.snapshot()
+            );
+        }
+        assert!(PathBuf::from(&shared_target.skills_dir)
+            .join("good-skill/SKILL.md")
+            .is_file());
+        assert!(cursor_skills.join("good-skill/SKILL.md").is_file());
+
+        // 1B. Mixed `--dry-run` where Cursor's recorded `target_path` traverses an
+        //     intermediate directory symlink/junction into an offline root: 0 offline
+        //     accesses, 0 disk mutations, and direct non-waking probe returns Unverified
+        //     without touching the offline root.
+        let deploy_offline_shared = run_skill_target_deployment(
+            &store,
+            &["offline-skill".to_string()],
+            &[],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(deploy_offline_shared.ok);
+
+        let offline_root = tmp.path().join("offline-cursor-root");
+        let offline_placed = offline_root.join("offline-skill");
+        fs::create_dir_all(&offline_placed).unwrap();
+        fs::write(
+            offline_placed.join("SKILL.md"),
+            "---\nname: offline-skill\ndescription: Offline copy\n---\n# offline\n",
+        )
+        .unwrap();
+
+        let redirect_dir = cursor_skills.join("redirect");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &redirect_dir).is_err() {
+                junction::create(&offline_root, &redirect_dir).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &redirect_dir).unwrap();
+        }
+        let redirected_target_path = redirect_dir.join("offline-skill");
+        store
+            .insert_target(&app_lib::core::skill_store::SkillTargetRecord {
+                id: "st-offline-cursor".to_string(),
+                skill_id: "sk-offline".to_string(),
+                tool: "cursor".to_string(),
+                target_path: redirected_target_path.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        {
+            let _offline_guard = CliOfflineRootGuard::new(vec![offline_root.clone()]);
+            let access_log = CliFsAccessLogGuard::start();
+
+            let dry_offline_rep = run_skill_target_undeploy(
+                &store,
+                &["offline-skill".to_string()],
+                &["cursor".to_string()],
+                &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+                TargetUndeployOptions {
+                    dry_run: true,
+                    ..TargetUndeployOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(dry_offline_rep.ok);
+            assert!(dry_offline_rep.dry_run);
+            assert_eq!(dry_offline_rep.changed_count, 2);
+            assert!(
+                access_log.snapshot().is_empty(),
+                "dry-run mixed undeploy must perform 0 probes on redirected offline link: {:?}",
+                access_log.snapshot()
+            );
+
+            // Live non-waking probe must also stop at the intermediate link with 0 offline accesses.
+            assert_eq!(
+                probe_slot_presence_non_waking(&redirected_target_path),
+                NonWakingSlotPresence::Unverified,
+                "intermediate directory link into offline root must report Unverified"
+            );
+            let offline_key = app_lib::core::target_registry::normalize_platform_dir_key(
+                &offline_root.to_string_lossy(),
+            );
+            let bad_accesses: Vec<PathBuf> = access_log
+                .snapshot()
+                .into_iter()
+                .filter(|p| {
+                    let key = app_lib::core::target_registry::normalize_platform_dir_key(
+                        &p.to_string_lossy(),
+                    );
+                    key == offline_key
+                        || key
+                            .strip_prefix(&offline_key)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .collect();
+            assert!(
+                bad_accesses.is_empty(),
+                "zero OS accesses may touch offline_root via intermediate link: {bad_accesses:?}"
+            );
+        }
+        assert!(PathBuf::from(&shared_target.skills_dir)
+            .join("offline-skill/SKILL.md")
+            .is_file());
+        assert!(offline_placed.join("SKILL.md").is_file());
+
+        // 2a. Live mixed undeploy: pre-absent placement -> removed_db_record=true, removed_from_disk=false.
+        let deploy_absent = run_skill_target_deployment(
+            &store,
+            &["absent-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(deploy_absent.ok);
+        fs::remove_dir_all(cursor_skills.join("absent-skill")).unwrap();
+
+        let absent_rep = run_skill_target_undeploy(
+            &store,
+            &["absent-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(absent_rep.ok);
+        let absent_cursor = absent_rep
+            .undeployed
+            .iter()
+            .find(|u| u.skill_id == "sk-absent" && u.target_id == "global:cursor")
+            .expect("absent cursor outcome");
+        assert!(absent_cursor.changed);
+        assert!(absent_cursor.removed_db_record);
+        assert!(!absent_cursor.removed_from_disk);
+        let absent_shared = absent_rep
+            .undeployed
+            .iter()
+            .find(|u| u.skill_id == "sk-absent" && u.target_id == SHARED_USER_AGENTS_TARGET_ID)
+            .expect("absent shared outcome");
+        assert!(absent_shared.changed);
+        assert!(absent_shared.removed_db_record);
+        assert!(absent_shared.removed_from_disk);
+
+        // 2b. Live mixed undeploy: retained replaced placement -> removed_db_record=true,
+        //     removed_from_disk=false, and local bytes preserved on disk.
+        let deploy_retained = run_skill_target_deployment(
+            &store,
+            &["retained-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(deploy_retained.ok);
+        let retained_cursor_path = cursor_skills.join("retained-skill");
+        fs::remove_dir_all(&retained_cursor_path).unwrap();
+        fs::write(&retained_cursor_path, "preserve-these-local-bytes").unwrap();
+
+        let retained_rep = run_skill_target_undeploy(
+            &store,
+            &["retained-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(retained_rep.ok);
+        let retained_cursor = retained_rep
+            .undeployed
+            .iter()
+            .find(|u| u.skill_id == "sk-retained" && u.target_id == "global:cursor")
+            .expect("retained cursor outcome");
+        assert!(retained_cursor.changed);
+        assert!(retained_cursor.removed_db_record);
+        assert!(
+            !retained_cursor.removed_from_disk,
+            "retained placement must report removed_from_disk=false: {retained_cursor:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&retained_cursor_path).unwrap(),
+            "preserve-these-local-bytes",
+            "retained local bytes must remain untouched on disk"
+        );
+        let retained_shared = retained_rep
+            .undeployed
+            .iter()
+            .find(|u| u.skill_id == "sk-retained" && u.target_id == SHARED_USER_AGENTS_TARGET_ID)
+            .expect("retained shared outcome");
+        assert!(retained_shared.changed);
+        assert!(retained_shared.removed_db_record);
+        assert!(retained_shared.removed_from_disk);
+
+        // 2c. Live mixed undeploy: normal removed placement + removed dangling-link placement ->
+        //     both report removed_db_record=true, removed_from_disk=true.
+        let normal_rep = run_skill_target_undeploy(
+            &store,
+            &["good-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(normal_rep.ok);
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, "global:cursor"] {
+            let outcome = normal_rep
+                .undeployed
+                .iter()
+                .find(|u| u.skill_id == "sk-good" && u.target_id == tid)
+                .expect("normal undeploy outcome");
+            assert!(outcome.changed);
+            assert!(outcome.removed_db_record);
+            assert!(outcome.removed_from_disk);
+        }
+        assert!(!cursor_skills.join("good-skill").exists());
+        assert!(!PathBuf::from(&shared_target.skills_dir)
+            .join("good-skill")
+            .exists());
+
+        // Dangling-link placement on Cursor + normal placement on shared:user_agents.
+        let deploy_dangling_shared = run_skill_target_deployment(
+            &store,
+            &["dangling-skill".to_string()],
+            &[],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(deploy_dangling_shared.ok);
+
+        let vanished_target = tmp.path().join("vanished-dangling-target");
+        fs::create_dir_all(&vanished_target).unwrap();
+        let dangling_link = cursor_skills.join("dangling-skill");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&vanished_target, &dangling_link).is_err() {
+                junction::create(&vanished_target, &dangling_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&vanished_target, &dangling_link).unwrap();
+        }
+        fs::remove_dir(&vanished_target).unwrap();
+
+        assert_eq!(
+            probe_slot_presence_non_waking(&dangling_link),
+            NonWakingSlotPresence::Present,
+            "dangling leaf link must report Present before removal"
+        );
+        store
+            .insert_target(&app_lib::core::skill_store::SkillTargetRecord {
+                id: "st-dangling-cursor".to_string(),
+                skill_id: "sk-dangling".to_string(),
+                tool: "cursor".to_string(),
+                target_path: dangling_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: None,
+            })
+            .unwrap();
+
+        let dangling_rep = run_skill_target_undeploy(
+            &store,
+            &["dangling-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(dangling_rep.ok);
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, "global:cursor"] {
+            let outcome = dangling_rep
+                .undeployed
+                .iter()
+                .find(|u| u.skill_id == "sk-dangling" && u.target_id == tid)
+                .expect("dangling undeploy outcome");
+            assert!(outcome.changed);
+            assert!(outcome.removed_db_record);
+            assert!(
+                outcome.removed_from_disk,
+                "removed dangling link / shared placement must report removed_from_disk=true for {tid}: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            probe_slot_presence_non_waking(&dangling_link),
+            NonWakingSlotPresence::Absent,
+            "unlinked dangling leaf must report Absent after removal"
+        );
+    }
 }
