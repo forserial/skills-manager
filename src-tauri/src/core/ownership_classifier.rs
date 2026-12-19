@@ -7,20 +7,17 @@
 //! any filesystem syscall.
 
 use anyhow::Result;
-use std::collections::HashSet;
-use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use super::central_repo;
 use super::content_hash;
 use super::hermes_profiles::{self, BundledManifest, HubLockIndex};
-use super::sync_engine::{self, EntryKind};
+use super::skill_identity::{self, NonWakingPathStatus};
+use super::sync_engine::EntryKind;
 use super::target_registry::{
-    effective_home_dir, is_wsl_unc_path, normalize_platform_dir_key, normalize_relative_path,
-    same_platform_path, strip_lexical_prefix, OwnershipClass, UserDisposition,
+    self, effective_home_dir, is_wsl_unc_path, normalize_relative_path, same_platform_path,
+    strip_lexical_prefix, OwnershipClass, UserDisposition,
 };
-
-const MAX_SYMLINK_HOPS: usize = 16;
 
 pub const OWNER_HINT_BROKEN_LINK: &str = "broken_link";
 pub const OWNER_HINT_HERMES_BUNDLED: &str = "hermes_bundled";
@@ -163,48 +160,98 @@ pub fn clean_link_target_display(path: &Path) -> String {
 /// Classify an unmanaged entry on disk using deterministic ownership rules.
 ///
 /// Refuses immediately (before any filesystem syscall) when `target_root`,
-/// `entry_path`, or a symlink's destination points into a stopped WSL distro.
+/// `entry_path`, or any ancestor or leaf symlink hop points into a stopped WSL
+/// distro or offline root (`R2-05`).
 pub fn classify_unmanaged_entry(
     ctx: &OwnershipContext<'_>,
     input: &UnmanagedEntryInput<'_>,
 ) -> Result<OwnershipDecision> {
     let target_root_str = ctx.target_root.to_string_lossy();
     let entry_path_str = input.entry_path.to_string_lossy();
-    hermes_profiles::ensure_wsl_path_running(&target_root_str)?;
-    hermes_profiles::ensure_wsl_path_running(&entry_path_str)?;
+    skill_identity::ensure_path_not_offline(&target_root_str)?;
+    skill_identity::ensure_path_not_offline(&entry_path_str)?;
 
-    let norm_rel = normalize_relative_path(input.relative_path);
-    let slug = entry_slug(&norm_rel, input.entry_path);
+    if let NonWakingPathStatus::UnavailableOffline { reason } =
+        skill_identity::resolve_path_non_waking(ctx.target_root, true, true)
+    {
+        anyhow::bail!("{reason}");
+    }
 
-    let entry_kind = sync_engine::entry_kind(input.entry_path)?;
-    let is_link = matches!(entry_kind, EntryKind::Symlink | EntryKind::Junction);
-
-    let mut link_target: Option<String> = None;
-    let mut raw_link_path: Option<PathBuf> = None;
-    let mut resolved_link_path: Option<PathBuf> = None;
-
-    if is_link {
-        match resolve_link_chain_non_waking(input.entry_path)? {
-            LinkResolution::Broken { first_hop_display } => {
+    let (validated_entry_path, entry_kind) =
+        match skill_identity::resolve_path_non_waking(input.entry_path, false, true) {
+            NonWakingPathStatus::UnavailableOffline { reason } => anyhow::bail!("{reason}"),
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind,
+                ..
+            } => (resolved_path, entry_kind),
+            NonWakingPathStatus::MissingTail { .. } => {
+                (input.entry_path.to_path_buf(), EntryKind::Absent)
+            }
+            NonWakingPathStatus::Broken { .. } | NonWakingPathStatus::HopLimitOrLoop { .. } => {
                 return Ok(OwnershipDecision::new(
                     Some(ClassifiedOwnership {
                         ownership_class: OwnershipClass::BrokenLink,
                         owner_hint: OWNER_HINT_BROKEN_LINK.to_string(),
                         default_disposition: UserDisposition::Inbox,
                     }),
-                    Some(first_hop_display),
+                    None,
                     true,
                     true,
                 ));
             }
-            LinkResolution::Resolved {
-                first_hop_path,
-                resolved_path,
-                display_target,
+            NonWakingPathStatus::IoError(msg) => anyhow::bail!("{msg}"),
+        };
+
+    let norm_rel = normalize_relative_path(input.relative_path);
+    let slug = entry_slug(&norm_rel, input.entry_path);
+    let is_link = matches!(entry_kind, EntryKind::Symlink | EntryKind::Junction);
+
+    let mut link_target: Option<String> = None;
+    let mut resolved_link_path: Option<PathBuf> = None;
+
+    if is_link {
+        match skill_identity::resolve_path_non_waking(&validated_entry_path, true, false) {
+            NonWakingPathStatus::UnavailableOffline { reason } => anyhow::bail!("{reason}"),
+            NonWakingPathStatus::Broken {
+                first_leaf_link_target,
+            }
+            | NonWakingPathStatus::HopLimitOrLoop {
+                first_leaf_link_target,
             } => {
-                link_target = Some(display_target);
-                raw_link_path = Some(first_hop_path);
-                resolved_link_path = Some(resolved_path);
+                let first_hop_display = first_leaf_link_target
+                    .as_deref()
+                    .map(clean_link_target_display);
+                return Ok(OwnershipDecision::new(
+                    Some(ClassifiedOwnership {
+                        ownership_class: OwnershipClass::BrokenLink,
+                        owner_hint: OWNER_HINT_BROKEN_LINK.to_string(),
+                        default_disposition: UserDisposition::Inbox,
+                    }),
+                    first_hop_display,
+                    true,
+                    true,
+                ));
+            }
+            NonWakingPathStatus::MissingTail { .. } => {
+                return Ok(OwnershipDecision::new(
+                    Some(ClassifiedOwnership {
+                        ownership_class: OwnershipClass::BrokenLink,
+                        owner_hint: OWNER_HINT_BROKEN_LINK.to_string(),
+                        default_disposition: UserDisposition::Inbox,
+                    }),
+                    None,
+                    true,
+                    true,
+                ));
+            }
+            NonWakingPathStatus::IoError(msg) => anyhow::bail!("{msg}"),
+            NonWakingPathStatus::Resolved { resolved_path, .. } => {
+                let final_path = skill_identity::canonicalize_existing_non_waking(&resolved_path)
+                    .unwrap_or(resolved_path);
+                skill_identity::ensure_path_not_offline(&final_path.to_string_lossy())?;
+                link_target = Some(clean_link_target_display(&final_path));
+                resolved_link_path = Some(final_path);
             }
         }
     }
@@ -232,8 +279,9 @@ pub fn classify_unmanaged_entry(
     if !is_link {
         if let Some(manifest) = ctx.bundled_manifest {
             if let Some(origin_hash) = manifest.lookup(input.frontmatter_name, &slug) {
-                let untouched = origin_hash
-                    .is_some_and(|h| hermes_profiles::hermes_matches_origin_hash(input.entry_path, h));
+                let untouched = origin_hash.is_some_and(|h| {
+                    hermes_profiles::hermes_matches_origin_hash(&validated_entry_path, h)
+                });
                 let (ownership_class, default_disposition) = if untouched {
                     (OwnershipClass::VendorBundled, UserDisposition::ExternalOwned)
                 } else {
@@ -332,7 +380,7 @@ pub fn classify_unmanaged_entry(
         );
         if !is_link {
             decision.diverged_from_canonical = check_hindsight_diverged_from_shared(
-                input.entry_path,
+                &validated_entry_path,
                 &slug,
                 input.frontmatter_name,
                 effective_home,
@@ -341,12 +389,9 @@ pub fn classify_unmanaged_entry(
         return Ok(decision);
     }
 
-    // 7. cua-driver (strictly provenance-bound: link destination under `<home>/.cua-driver`).
-    if is_cua_driver_entry(
-        resolved_link_path.as_deref(),
-        raw_link_path.as_deref(),
-        effective_home,
-    ) {
+    // 7. cua-driver (strictly bound to validated final link destination under
+    //    `<home>/.cua-driver`, never an intermediate vendor hop, `R2-03`).
+    if is_cua_driver_entry(resolved_link_path.as_deref(), effective_home) {
         return Ok(OwnershipDecision::new(
             Some(ClassifiedOwnership {
                 ownership_class: OwnershipClass::ThirdParty,
@@ -377,184 +422,6 @@ pub fn classify_unmanaged_entry(
     Ok(OwnershipDecision::new(None, link_target, false, false))
 }
 
-enum LinkResolution {
-    Resolved {
-        first_hop_path: PathBuf,
-        resolved_path: PathBuf,
-        display_target: String,
-    },
-    Broken {
-        first_hop_display: String,
-    },
-}
-
-enum AncestorOutcome {
-    Ready(PathBuf),
-    Broken,
-}
-
-fn is_broken_link_io_error(err: &std::io::Error) -> bool {
-    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        // ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3),
-        // ERROR_INVALID_NAME (123), ERROR_BAD_PATHNAME (161),
-        // ERROR_DIRECTORY (267), ERROR_CANT_RESOLVE_FILENAME (1921),
-        // ERROR_REPARSE_TAG_INVALID (4393).
-        matches!(
-            err.raw_os_error(),
-            Some(2 | 3 | 123 | 161 | 267 | 1921 | 4393)
-        )
-    }
-    #[cfg(unix)]
-    {
-        // ENOENT (2), ENOTDIR (20), ELOOP (40 on Linux, 62 on macOS).
-        matches!(err.raw_os_error(), Some(2 | 20 | 40 | 62))
-    }
-}
-
-fn resolve_ancestors_non_waking(
-    path: &Path,
-    remaining_hops: &mut usize,
-) -> Result<AncestorOutcome> {
-    let mut current = path.to_path_buf();
-    loop {
-        hermes_profiles::ensure_wsl_path_running(&current.to_string_lossy())?;
-        let components: Vec<Component<'_>> = current.components().collect();
-        let mut resolved = PathBuf::new();
-        let mut expanded_symlink: Option<PathBuf> = None;
-
-        for (idx, comp) in components.iter().enumerate() {
-            let is_last = idx + 1 == components.len();
-            match comp {
-                Component::Prefix(_) | Component::RootDir => {
-                    resolved.push(comp);
-                }
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !resolved.pop() {
-                        resolved.push(comp);
-                    }
-                }
-                Component::Normal(seg) => {
-                    resolved.push(seg);
-                    hermes_profiles::ensure_wsl_path_running(&resolved.to_string_lossy())?;
-                    if is_last {
-                        break;
-                    }
-                    match std::fs::symlink_metadata(&resolved) {
-                        Err(err) if is_broken_link_io_error(&err) => {
-                            return Ok(AncestorOutcome::Broken);
-                        }
-                        Err(err) => return Err(err.into()),
-                        Ok(meta) => {
-                            let kind = sync_engine::entry_kind(&resolved);
-                            let is_reparse = matches!(
-                                kind,
-                                Ok(EntryKind::Symlink | EntryKind::Junction)
-                            );
-                            if is_reparse {
-                                if *remaining_hops == 0 {
-                                    return Ok(AncestorOutcome::Broken);
-                                }
-                                *remaining_hops -= 1;
-                                let raw_target = std::fs::read_link(&resolved)?;
-                                let clean = clean_link_target_display(&raw_target);
-                                hermes_profiles::ensure_wsl_path_running(&clean)?;
-                                let mut rebuilt = resolve_link_path(&resolved, &raw_target);
-                                hermes_profiles::ensure_wsl_path_running(
-                                    &rebuilt.to_string_lossy(),
-                                )?;
-                                for tail in &components[idx + 1..] {
-                                    rebuilt.push(tail);
-                                }
-                                expanded_symlink = Some(rebuilt);
-                                break;
-                            }
-                            if !meta.file_type().is_dir() {
-                                return Ok(AncestorOutcome::Broken);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        match expanded_symlink {
-            Some(next) => current = next,
-            None => return Ok(AncestorOutcome::Ready(resolved)),
-        }
-    }
-}
-
-fn resolve_link_chain_non_waking(entry_path: &Path) -> Result<LinkResolution> {
-    let raw_target = std::fs::read_link(entry_path)?;
-    let first_hop_display = clean_link_target_display(&raw_target);
-    hermes_profiles::ensure_wsl_path_running(&first_hop_display)?;
-
-    let first_hop_path = resolve_link_path(entry_path, &raw_target);
-    hermes_profiles::ensure_wsl_path_running(&first_hop_path.to_string_lossy())?;
-
-    let mut remaining_hops = MAX_SYMLINK_HOPS;
-    let mut visited = HashSet::new();
-    visited.insert(normalize_platform_dir_key(&entry_path.to_string_lossy()));
-    let mut current = first_hop_path.clone();
-
-    loop {
-        current = match resolve_ancestors_non_waking(&current, &mut remaining_hops)? {
-            AncestorOutcome::Ready(ready) => ready,
-            AncestorOutcome::Broken => {
-                return Ok(LinkResolution::Broken { first_hop_display });
-            }
-        };
-        hermes_profiles::ensure_wsl_path_running(&current.to_string_lossy())?;
-
-        match std::fs::symlink_metadata(&current) {
-            Err(err) if is_broken_link_io_error(&err) => {
-                return Ok(LinkResolution::Broken { first_hop_display });
-            }
-            Err(err) => return Err(err.into()),
-            Ok(_) => {}
-        }
-
-        match sync_engine::entry_kind(&current) {
-            Ok(EntryKind::Symlink | EntryKind::Junction) => {
-                let visit_key = normalize_platform_dir_key(&current.to_string_lossy());
-                if remaining_hops == 0 || !visited.insert(visit_key) {
-                    return Ok(LinkResolution::Broken { first_hop_display });
-                }
-                remaining_hops -= 1;
-                let hop_target = std::fs::read_link(&current)?;
-                let hop_clean = clean_link_target_display(&hop_target);
-                hermes_profiles::ensure_wsl_path_running(&hop_clean)?;
-                current = resolve_link_path(&current, &hop_target);
-                hermes_profiles::ensure_wsl_path_running(&current.to_string_lossy())?;
-            }
-            Ok(EntryKind::Absent) => {
-                return Ok(LinkResolution::Broken { first_hop_display });
-            }
-            Ok(EntryKind::Other) => {
-                let resolved = dunce::canonicalize(&current).unwrap_or(current);
-                hermes_profiles::ensure_wsl_path_running(&resolved.to_string_lossy())?;
-                let display_target = clean_link_target_display(&resolved);
-                return Ok(LinkResolution::Resolved {
-                    first_hop_path,
-                    resolved_path: resolved,
-                    display_target,
-                });
-            }
-            Err(err) => {
-                if is_broken_link_io_error(&err) {
-                    return Ok(LinkResolution::Broken { first_hop_display });
-                }
-                return Err(err.into());
-            }
-        }
-    }
-}
-
 fn entry_slug(norm_rel: &str, entry_path: &Path) -> String {
     norm_rel
         .rsplit('/')
@@ -568,22 +435,8 @@ fn entry_slug(norm_rel: &str, entry_path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn resolve_link_path(link_path: &Path, raw_target: &Path) -> PathBuf {
-    let cleaned = PathBuf::from(clean_link_target_display(raw_target));
-    if cleaned.is_absolute() {
-        cleaned
-    } else if let Some(parent) = link_path.parent() {
-        parent.join(cleaned)
-    } else {
-        cleaned
-    }
-}
-
 fn safe_canonicalize_non_waking(path: &Path) -> PathBuf {
-    if hermes_profiles::is_stopped_wsl_path(&path.to_string_lossy()).is_some() {
-        return path.to_path_buf();
-    }
-    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    skill_identity::canonicalize_existing_non_waking(path).unwrap_or_else(|| path.to_path_buf())
 }
 
 fn is_path_inside_dir(candidate: &Path, dir: &Path) -> bool {
@@ -598,11 +451,31 @@ fn is_path_inside_dir(candidate: &Path, dir: &Path) -> bool {
         || strip_lexical_prefix(&cand_str, &dir_canon_str).is_some()
 }
 
+/// Probe actual filesystem case sensitivity on the nearest existing validated
+/// directory ancestor (never assuming all macOS volumes are case-insensitive,
+/// and never waking stopped WSL shares, `R2-03`).
 fn is_case_insensitive_path(path_str: &str) -> bool {
     if is_wsl_unc_path(path_str) {
         return false;
     }
-    cfg!(any(windows, target_os = "macos"))
+    match skill_identity::resolve_path_non_waking(Path::new(path_str), true, true) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => target_registry::dir_uses_case_insensitive_fs(&resolved_path.to_string_lossy()),
+        NonWakingPathStatus::Resolved { resolved_path, .. } => resolved_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| target_registry::dir_uses_case_insensitive_fs(&p.to_string_lossy()))
+            .unwrap_or(cfg!(windows)),
+        NonWakingPathStatus::MissingTail {
+            existing_ancestor, ..
+        } if !existing_ancestor.as_os_str().is_empty() => {
+            target_registry::dir_uses_case_insensitive_fs(&existing_ancestor.to_string_lossy())
+        }
+        _ => cfg!(windows),
+    }
 }
 
 fn platform_segments(path_str: &str) -> Vec<String> {
@@ -651,19 +524,47 @@ fn first_rel_segment(norm_rel: &str) -> &str {
     norm_rel.split('/').next().unwrap_or("")
 }
 
+fn is_codex_system_entry_with_case(
+    target_root_str: &str,
+    norm_rel: &str,
+    case_insensitive: bool,
+) -> bool {
+    path_contains_contiguous_segments(
+        target_root_str,
+        &[".codex", "skills", ".system"],
+        case_insensitive,
+    ) || (path_ends_with_segments(target_root_str, &[".codex", "skills"], case_insensitive)
+        && segment_matches(first_rel_segment(norm_rel), ".system", case_insensitive))
+}
+
 fn is_codex_system_entry(target_root_str: &str, norm_rel: &str) -> bool {
-    let ci = is_case_insensitive_path(target_root_str);
-    path_contains_contiguous_segments(target_root_str, &[".codex", "skills", ".system"], ci)
-        || (path_ends_with_segments(target_root_str, &[".codex", "skills"], ci)
-            && segment_matches(first_rel_segment(norm_rel), ".system", ci))
+    is_codex_system_entry_with_case(
+        target_root_str,
+        norm_rel,
+        is_case_insensitive_path(target_root_str),
+    )
+}
+
+fn is_claude_synced_entry_with_case(
+    target_root_str: &str,
+    norm_rel: &str,
+    case_insensitive: bool,
+) -> bool {
+    path_contains_contiguous_segments(
+        target_root_str,
+        &[".claude", "skills", "synced"],
+        case_insensitive,
+    ) || (path_ends_with_segments(target_root_str, &[".claude", "skills"], case_insensitive)
+        && norm_rel.contains('/')
+        && segment_matches(first_rel_segment(norm_rel), "synced", case_insensitive))
 }
 
 fn is_claude_synced_entry(target_root_str: &str, norm_rel: &str) -> bool {
-    let ci = is_case_insensitive_path(target_root_str);
-    path_contains_contiguous_segments(target_root_str, &[".claude", "skills", "synced"], ci)
-        || (path_ends_with_segments(target_root_str, &[".claude", "skills"], ci)
-            && norm_rel.contains('/')
-            && segment_matches(first_rel_segment(norm_rel), "synced", ci))
+    is_claude_synced_entry_with_case(
+        target_root_str,
+        norm_rel,
+        is_case_insensitive_path(target_root_str),
+    )
 }
 
 fn is_orca_slug(slug: &str) -> bool {
@@ -744,7 +645,7 @@ fn check_hindsight_diverged_from_shared(
         return false;
     };
     let shared_dir = home.join(".agents").join("skills");
-    if hermes_profiles::is_stopped_wsl_path(&shared_dir.to_string_lossy()).is_some()
+    if skill_identity::is_offline_or_stopped_wsl_path(&shared_dir.to_string_lossy()).is_some()
         || is_path_inside_dir(entry_path, &shared_dir)
     {
         return false;
@@ -761,20 +662,13 @@ fn check_hindsight_diverged_from_shared(
     }
 
     let Some(canonical_path) = candidates.into_iter().find_map(|candidate| {
-        if hermes_profiles::is_stopped_wsl_path(&candidate.to_string_lossy()).is_some() {
-            return None;
-        }
-        match sync_engine::entry_kind(&candidate).ok()? {
-            EntryKind::Other if candidate.is_dir() => Some(candidate),
-            EntryKind::Symlink | EntryKind::Junction => {
-                match resolve_link_chain_non_waking(&candidate).ok()? {
-                    LinkResolution::Resolved { resolved_path, .. } if resolved_path.is_dir() => {
-                        Some(resolved_path)
-                    }
-                    _ => None,
-                }
-            }
-            EntryKind::Other | EntryKind::Absent => None,
+        match skill_identity::resolve_path_non_waking(&candidate, true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => Some(resolved_path),
+            _ => None,
         }
     }) else {
         return false;
@@ -791,7 +685,6 @@ fn check_hindsight_diverged_from_shared(
 
 fn is_cua_driver_entry(
     resolved_link_path: Option<&Path>,
-    raw_link_path: Option<&Path>,
     effective_home: Option<&Path>,
 ) -> bool {
     let Some(home) = effective_home else {
@@ -799,7 +692,6 @@ fn is_cua_driver_entry(
     };
     let cua_root = home.join(".cua-driver");
     resolved_link_path.is_some_and(|resolved| is_path_inside_dir(resolved, &cua_root))
-        || raw_link_path.is_some_and(|raw| is_path_inside_dir(raw, &cua_root))
 }
 
 #[cfg(test)]
@@ -1518,5 +1410,138 @@ mod tests {
             Some(OWNER_HINT_HINDSIGHT)
         );
         assert!(d_diff.diverged_from_canonical);
+    }
+
+    #[test]
+    fn r2_03_cua_intermediate_hop_classifies_by_final_destination_and_provider_case_is_volume_aware() {
+        let scratch = Scratch::new();
+        let home = scratch.path().join("home");
+        let shared_root = home.join(".agents/skills");
+        let cua_mid = home.join(".cua-driver/mid");
+        let cua_real = home.join(".cua-driver/skills/real-cua");
+        let dev_checkout = home.join("git/demo");
+
+        create_skill_dir(&dev_checkout, "demo");
+        create_skill_dir(&cua_real, "real-cua");
+
+        // Intermediate hop inside `~/.cua-driver` whose final destination is `~/git/demo`:
+        // `~/.agents/skills/demo -> ~/.cua-driver/mid -> ~/git/demo` MUST classify as `dev_override`.
+        create_dir_link(&dev_checkout, &cua_mid);
+        let shared_demo_link = shared_root.join("demo");
+        create_dir_link(&cua_mid, &shared_demo_link);
+
+        let decision = classify_unmanaged_entry(
+            &OwnershipContext::new(&shared_root).with_effective_home(&home),
+            &UnmanagedEntryInput {
+                entry_path: &shared_demo_link,
+                relative_path: "demo",
+                frontmatter_name: Some("demo"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            decision
+                .classification
+                .as_ref()
+                .map(|c| c.owner_hint.as_str()),
+            Some(OWNER_HINT_DEV_OVERRIDE),
+            "intermediate ~/.cua-driver hop ending in ~/git/demo must classify as dev_override, got {decision:?}"
+        );
+
+        // Direct link whose final destination IS under `~/.cua-driver` still classifies as `cua-driver`.
+        let shared_cua_link = shared_root.join("real-cua");
+        create_dir_link(&cua_real, &shared_cua_link);
+        let cua_decision = classify_unmanaged_entry(
+            &OwnershipContext::new(&shared_root).with_effective_home(&home),
+            &UnmanagedEntryInput {
+                entry_path: &shared_cua_link,
+                relative_path: "real-cua",
+                frontmatter_name: Some("real-cua"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            cua_decision
+                .classification
+                .as_ref()
+                .map(|c| c.owner_hint.as_str()),
+            Some(OWNER_HINT_CUA_DRIVER)
+        );
+
+        // Direct volume-aware case semantics for provider root matching:
+        // Case-sensitive volumes reject `.Claude/Skills/Synced` & `.Codex/Skills/.System`.
+        assert!(!is_claude_synced_entry_with_case(
+            "/Volumes/CaseSens/.Claude/Skills",
+            "Synced/foo",
+            false
+        ));
+        assert!(!is_codex_system_entry_with_case(
+            "/Volumes/CaseSens/.Codex/Skills",
+            ".System/bar",
+            false
+        ));
+        assert!(is_claude_synced_entry_with_case(
+            "/Volumes/CaseSens/.claude/skills",
+            "synced/foo",
+            false
+        ));
+        assert!(is_codex_system_entry_with_case(
+            "/Volumes/CaseSens/.codex/skills",
+            ".system/bar",
+            false
+        ));
+        // Case-insensitive volumes accept mixed case.
+        assert!(is_claude_synced_entry_with_case(
+            r"C:\Users\alice\.Claude\Skills",
+            "Synced/foo",
+            true
+        ));
+        assert!(is_codex_system_entry_with_case(
+            r"C:\Users\alice\.Codex\Skills",
+            ".System/bar",
+            true
+        ));
+    }
+
+    #[test]
+    fn r2_05_ancestor_alias_to_offline_root_refuses_with_zero_os_probes() {
+        let scratch = Scratch::new();
+        let offline_root = scratch.path().join("offline_root");
+        let offline_child = offline_root.join("my-skill");
+        create_skill_dir(&offline_child, "my-skill");
+
+        let parent = scratch.path().join("parent");
+        let alias = parent.join("alias");
+        create_dir_link(&offline_root, &alias);
+
+        let _offline = skill_identity::OfflineRootGuard::new(vec![offline_root.clone()]);
+        let log_guard = skill_identity::FsAccessLogGuard::start();
+
+        let alias_child = alias.join("my-skill");
+        let err = classify_unmanaged_entry(
+            &OwnershipContext::new(&alias),
+            &UnmanagedEntryInput {
+                entry_path: &alias_child,
+                relative_path: "my-skill",
+                frontmatter_name: Some("my-skill"),
+            },
+        )
+        .expect_err("ancestor symlink into offline root must refuse without probing offline root");
+        assert!(
+            err.to_string().contains("Offline root"),
+            "unexpected error: {err:#}"
+        );
+
+        let offline_str = offline_root.to_string_lossy();
+        let probed = log_guard.snapshot();
+        for p in &probed {
+            let ps = p.to_string_lossy();
+            assert!(
+                !same_platform_path(&ps, &offline_str)
+                    && strip_lexical_prefix(&ps, &offline_str).is_none(),
+                "zero OS probes may touch offline_root, saw {}",
+                p.display()
+            );
+        }
     }
 }

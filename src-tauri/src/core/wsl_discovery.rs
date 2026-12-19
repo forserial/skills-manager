@@ -231,10 +231,10 @@ where
                     .entry(norm)
                     .or_insert_with(|| (target.id.clone(), target.kind));
             }
-            if !target_registry::is_wsl_unc_path(&target.skills_dir)
-                && hermes_profiles::is_stopped_wsl_path(&target.skills_dir).is_none()
-            {
-                if let Ok(canon) = dunce::canonicalize(&target.skills_dir) {
+            if !target_registry::is_wsl_unc_path(&target.skills_dir) {
+                if let Some(canon) = crate::core::skill_identity::canonicalize_dir_non_waking(
+                    Path::new(&target.skills_dir),
+                ) {
                     let canon_norm = canonical_wsl_dedup_key(&canon.to_string_lossy());
                     if !canon_norm.is_empty() {
                         existing_by_dir_key
@@ -254,15 +254,11 @@ where
 
     for distro in &probed_distros {
         let distro_root = distro_root_resolver(distro);
-        if hermes_profiles::is_stopped_wsl_path(&distro_root.to_string_lossy()).is_some() {
-            continue;
-        }
-        let Ok(canon_distro_root) = dunce::canonicalize(&distro_root) else {
+        let Some(canon_distro_root) =
+            crate::core::skill_identity::canonicalize_dir_non_waking(&distro_root)
+        else {
             continue;
         };
-        if !canon_distro_root.is_dir() {
-            continue;
-        }
 
         let user_homes = collect_distro_user_homes(&distro_root, &canon_distro_root);
         for (linux_user, user_home) in user_homes {
@@ -923,5 +919,73 @@ mod tests {
             .get_deployment_target("instance:hermes:wsl:openclaw:openclaw")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn r2_05_existing_local_alias_to_offline_root_is_not_canonicalized() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        let offline_root = scratch.path().join("offline_wsl_sim");
+        fs::create_dir_all(&offline_root).unwrap();
+        let local_alias = scratch.path().join("local-alias-target");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &local_alias).is_err() {
+                junction::create(&offline_root, &local_alias).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &local_alias).unwrap();
+        }
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:custom:aliased".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "custom".to_string(),
+                instance_key: Some("aliased".to_string()),
+                project_id: None,
+                display_name: "Aliased".to_string(),
+                skills_dir: local_alias.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let wsl_sim = scratch.path().join("wsl-sim");
+        fs::create_dir_all(wsl_sim.join("openclaw/home/alice/.codex/skills")).unwrap();
+
+        let _offline =
+            crate::core::skill_identity::OfflineRootGuard::new(vec![offline_root.clone()]);
+        let log_guard = crate::core::skill_identity::FsAccessLogGuard::start();
+
+        let report = discover_wsl_targets_with_provider(
+            &store,
+            &["openclaw".to_string()],
+            |d| wsl_sim.join(d),
+            WslDiscoveryOptions { dry_run: true },
+        )
+        .unwrap();
+        assert_eq!(report.discovered.len(), 1);
+
+        let offline_str = offline_root.to_string_lossy();
+        for p in log_guard.snapshot() {
+            let ps = p.to_string_lossy();
+            assert!(
+                !target_registry::same_platform_path(&ps, &offline_str)
+                    && target_registry::strip_lexical_prefix(&ps, &offline_str).is_none(),
+                "wsl_discovery must not probe offline root via aliased local target, saw {}",
+                p.display()
+            );
+        }
     }
 }

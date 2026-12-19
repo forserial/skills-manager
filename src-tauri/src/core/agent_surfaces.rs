@@ -1510,6 +1510,7 @@ mod tests {
 
         // Reject Windows device paths, malformed UNC roots, and OS-incompatible paths.
         let scratch_home = scratch.path().join("home");
+        let win_home = Path::new(r"C:\Users\alice");
         for bad_win in [
             r"\\.\PhysicalDrive0",
             r"\\?\C:\Users\me\skills",
@@ -1522,8 +1523,7 @@ mod tests {
             "/foo/bar",
         ] {
             assert!(
-                validate_custom_root_path_for_host(bad_win, "codex", Some(&scratch_home), true)
-                    .is_err(),
+                validate_custom_root_path_for_host(bad_win, "codex", Some(win_home), true).is_err(),
                 "Windows host must reject {bad_win:?}"
             );
         }
@@ -1537,8 +1537,7 @@ mod tests {
             r"~\team-skills",
         ] {
             assert!(
-                validate_custom_root_path_for_host(good_win, "codex", Some(&scratch_home), true)
-                    .is_ok(),
+                validate_custom_root_path_for_host(good_win, "codex", Some(win_home), true).is_ok(),
                 "Windows host should accept {good_win:?}"
             );
         }

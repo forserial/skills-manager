@@ -2257,6 +2257,8 @@ pub(crate) struct CommittedSymlinkSwap {
     dest: PathBuf,
     backup: Option<PathBuf>,
     link_mode: &'static str,
+    published_link_kind: sync_engine::EntryKind,
+    published_link_target: Option<PathBuf>,
     finalized: bool,
 }
 
@@ -2293,11 +2295,26 @@ impl CommittedSymlinkSwap {
             .with_context(|| format!("failed to inspect {} during symlink rollback", self.dest.display()))?;
         match kind {
             sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction => {
+                let current_target = std::fs::read_link(&self.dest).ok();
+                let matches_published = kind == self.published_link_kind
+                    && self
+                        .published_link_target
+                        .as_ref()
+                        .is_some_and(|expected| current_target.as_ref() == Some(expected));
+                if !matches_published {
+                    let preserved = park_recovery_backup(&self.dest, &backup);
+                    bail!(
+                        "symlink rollback preserved externally changed link at {}; original copy preserved at {}",
+                        self.dest.display(),
+                        preserved.display()
+                    );
+                }
                 sync_engine::remove_target(&self.dest).with_context(|| {
+                    let preserved = park_recovery_backup(&self.dest, &backup);
                     format!(
                         "symlink rollback failed: could not unlink {} (original copy preserved at {})",
                         self.dest.display(),
-                        backup.display()
+                        preserved.display()
                     )
                 })?;
             }
@@ -2311,15 +2328,13 @@ impl CommittedSymlinkSwap {
                 );
             }
         }
-        if let Err(err) = sync_engine::rename_with_retry(&backup, &self.dest) {
+        if let Err(err) = sync_engine::rename_noreplace(&backup, &self.dest) {
             let preserved = park_recovery_backup(&self.dest, &backup);
-            return Err(err).with_context(|| {
-                format!(
-                    "symlink rollback failed while restoring {}; original copy preserved at {}",
-                    self.dest.display(),
-                    preserved.display()
-                )
-            });
+            return Err(anyhow::Error::from(err).context(format!(
+                "symlink rollback failed while restoring {} into vacant slot; original copy preserved at {}",
+                self.dest.display(),
+                preserved.display()
+            )));
         }
         Ok(())
     }
@@ -2407,8 +2422,11 @@ pub(crate) fn swap_dir_with_symlink_deferred(
         )));
     }
 
-    let link_mode = match sync_engine::entry_kind(dest) {
-        Ok(sync_engine::EntryKind::Junction) => "junction",
+    let published_link_kind = sync_engine::entry_kind(dest)
+        .unwrap_or(sync_engine::EntryKind::Symlink);
+    let published_link_target = std::fs::read_link(dest).ok();
+    let link_mode = match published_link_kind {
+        sync_engine::EntryKind::Junction => "junction",
         _ => "symlink",
     };
 
@@ -2416,6 +2434,8 @@ pub(crate) fn swap_dir_with_symlink_deferred(
         dest: dest.to_path_buf(),
         backup: Some(backup),
         link_mode,
+        published_link_kind,
+        published_link_target,
         finalized: false,
     })
 }
