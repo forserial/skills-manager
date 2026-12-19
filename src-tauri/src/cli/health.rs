@@ -487,6 +487,7 @@ mod local_edits_render_tests {
             },
             legacy_adoption: None,
             local_edits: health_report::LocalEditsHealthSummary::default(),
+            deployment_integrity: health_report::DeploymentIntegrityReport::default(),
         }
     }
 

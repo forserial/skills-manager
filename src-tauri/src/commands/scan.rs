@@ -1,22 +1,28 @@
 use serde::Serialize;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::State;
 
 use crate::core::{
-    error::AppError, installer, scanner, skill_store::SkillStore, sync_metadata, tool_adapters,
+    error::AppError,
+    installer, scanner, skill_identity,
+    skill_store::{DiscoveredSkillRecord, SkillRecord, SkillStore},
+    sync_metadata,
+    target_registry::{self, DeploymentTargetRecord, OwnershipClass, UserDisposition},
 };
 
 #[path = "inbox.rs"]
 pub mod inbox;
 
 fn canonicalize_lossy(path: &str) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+    skill_identity::canonicalize_existing_non_waking(Path::new(path))
+        .unwrap_or_else(|| PathBuf::from(path))
 }
 
 fn match_imported_skill_id(
-    rec: &crate::core::skill_store::DiscoveredSkillRecord,
-    managed_skills: &[crate::core::skill_store::SkillRecord],
+    rec: &DiscoveredSkillRecord,
+    managed_skills: &[SkillRecord],
 ) -> Option<String> {
     let found_path = canonicalize_lossy(&rec.found_path);
     if let Some(existing) = managed_skills.iter().find(|skill| {
@@ -43,6 +49,99 @@ fn match_imported_skill_id(
     None
 }
 
+fn entry_leaf_name(relative_path: &str) -> &str {
+    relative_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(relative_path)
+}
+
+/// Project actionable unmanaged `target_entries` into `DiscoveredSkillRecord`
+/// rows without writing to the retired `discovered_skills` table (`F6`).
+fn project_actionable_target_entries(
+    store: &SkillStore,
+) -> Result<Vec<DiscoveredSkillRecord>, AppError> {
+    let targets = store.list_deployment_targets().map_err(AppError::db)?;
+    let enabled_targets: HashMap<String, DeploymentTargetRecord> = targets
+        .into_iter()
+        .filter(|t| t.enabled && !t.hidden)
+        .map(|t| (t.id.clone(), t))
+        .collect();
+    let entries = store.list_target_entries(None).map_err(AppError::db)?;
+    let managed_skills = store.get_all_skills().map_err(AppError::db)?;
+
+    let mut projected: Vec<DiscoveredSkillRecord> = Vec::new();
+    for entry in entries {
+        if entry.user_disposition != UserDisposition::Inbox {
+            continue;
+        }
+        if !matches!(
+            entry.ownership_class,
+            OwnershipClass::AgentAuthored
+                | OwnershipClass::LibraryDiverged
+                | OwnershipClass::LibraryMatch
+        ) {
+            continue;
+        }
+        let Some(target) = enabled_targets.get(&entry.target_id) else {
+            continue;
+        };
+
+        let already_seen = projected.iter().any(|existing| {
+            target_registry::same_platform_path(&existing.found_path, &entry.found_path)
+                || skill_identity::same_physical_entry_non_waking(
+                    Path::new(&existing.found_path),
+                    Path::new(&entry.found_path),
+                )
+        });
+        if already_seen {
+            continue;
+        }
+
+        let name_guess = entry
+            .frontmatter_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(entry_leaf_name(&entry.relative_path).to_string()));
+        let mut rec = DiscoveredSkillRecord {
+            id: entry.id,
+            tool: target.agent_key.clone(),
+            found_path: entry.found_path,
+            name_guess,
+            fingerprint: entry.fingerprint,
+            found_at: entry.first_seen_at,
+            imported_skill_id: None,
+        };
+        rec.imported_skill_id = if entry.ownership_class == OwnershipClass::LibraryMatch {
+            entry
+                .matched_skill_id
+                .or_else(|| match_imported_skill_id(&rec, &managed_skills))
+        } else {
+            match_imported_skill_id(&rec, &managed_skills)
+        };
+        projected.push(rec);
+    }
+
+    Ok(projected)
+}
+
+fn retire_imported_target_entries(store: &SkillStore, source_path: &str) {
+    let Ok(entries) = store.list_target_entries(None) else {
+        return;
+    };
+    let source = Path::new(source_path);
+    for entry in entries {
+        if entry.user_disposition != UserDisposition::Inbox {
+            continue;
+        }
+        if target_registry::same_platform_path(&entry.found_path, source_path)
+            || skill_identity::same_physical_entry_non_waking(Path::new(&entry.found_path), source)
+        {
+            let _ = store.delete_target_entry(&entry.id);
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ScanResultDto {
     pub tools_scanned: usize,
@@ -50,41 +149,35 @@ pub struct ScanResultDto {
     pub groups: Vec<scanner::DiscoveredGroup>,
 }
 
+/// Unified local skill scanner delegating to registered `deployment_targets`
+/// + `target_entries` (`F6`, Owner Decision #4).
+///
+/// Clears any leftover rows in the retired `discovered_skills` table and never
+/// repopulates it, returning only actionable unmanaged `Inbox` entries
+/// (`AgentAuthored`, `LibraryDiverged`, `LibraryMatch`) while excluding
+/// `.bundled_manifest` vendor skills, `ExternalOwned` stubs, and `BrokenLink`s.
+pub fn scan_local_skills_internal(store: &SkillStore) -> Result<ScanResultDto, AppError> {
+    store.clear_discovered().map_err(AppError::db)?;
+
+    let summaries = inbox::scan_all_deployment_targets_internal(store, false)?;
+    let tools_scanned = summaries.iter().filter(|s| !s.skipped_offline).count();
+    let projected = project_actionable_target_entries(store)?;
+    let skills_found = projected.len();
+    let groups = scanner::group_discovered(&projected);
+
+    Ok(ScanResultDto {
+        tools_scanned,
+        skills_found,
+        groups,
+    })
+}
+
 #[tauri::command]
 pub async fn scan_local_skills(
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<ScanResultDto, AppError> {
     let store = store.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let all_targets = store.get_all_targets().map_err(AppError::db)?;
-        let managed_paths: Vec<String> =
-            all_targets.iter().map(|t| t.target_path.clone()).collect();
-        let managed_skills = store.get_all_skills().map_err(AppError::db)?;
-
-        let adapters = tool_adapters::all_tool_adapters(&store);
-        let mut plan = scanner::scan_local_skills_with_adapters(&managed_paths, &adapters)
-            .map_err(AppError::io)?;
-
-        for rec in &mut plan.discovered {
-            rec.imported_skill_id = match_imported_skill_id(rec, &managed_skills);
-        }
-
-        // Clear and repopulate discovered
-        store.clear_discovered().map_err(AppError::db)?;
-        for rec in &plan.discovered {
-            store.insert_discovered(rec).map_err(AppError::db)?;
-        }
-
-        let all_discovered = store.get_all_discovered().map_err(AppError::db)?;
-        let groups = scanner::group_discovered(&all_discovered);
-
-        Ok(ScanResultDto {
-            tools_scanned: plan.tools_scanned,
-            skills_found: plan.skills_found,
-            groups,
-        })
-    })
-    .await?
+    tauri::async_runtime::spawn_blocking(move || scan_local_skills_internal(&store)).await?
 }
 
 #[tauri::command]
@@ -121,18 +214,19 @@ pub(crate) fn import_existing_skill_unlocked(
         .get_skill_by_central_path(&result.central_path.to_string_lossy())?
         .is_some()
     {
+        retire_imported_target_entries(store, &source_path);
         return Ok(());
     }
 
     let now = chrono::Utc::now().timestamp_millis();
     let id = uuid::Uuid::new_v4().to_string();
 
-    let record = crate::core::skill_store::SkillRecord {
+    let record = SkillRecord {
         id: id.clone(),
         name: result.name,
         description: result.description,
         source_type: "import".to_string(),
-        source_ref: Some(source_path),
+        source_ref: Some(source_path.clone()),
         source_ref_resolved: None,
         source_subpath: None,
         source_branch: None,
@@ -156,6 +250,7 @@ pub(crate) fn import_existing_skill_unlocked(
         created_folder,
     )?;
 
+    retire_imported_target_entries(store, &source_path);
     sync_metadata::write_all_from_db_unlocked(&store)
 }
 
@@ -175,8 +270,18 @@ pub async fn import_all_discovered(store: State<'_, Arc<SkillStore>>) -> Result<
 
 /// The body of [`import_all_discovered`]; the caller holds the repo lock.
 pub(crate) fn import_all_discovered_unlocked(store: &SkillStore) -> anyhow::Result<()> {
-    let discovered = store.get_all_discovered()?;
-    let groups = scanner::group_discovered(&discovered);
+    let mut combined = store.get_all_discovered()?;
+    if let Ok(projected) = project_actionable_target_entries(store) {
+        for item in projected {
+            if !combined
+                .iter()
+                .any(|existing| target_registry::same_platform_path(&existing.found_path, &item.found_path))
+            {
+                combined.push(item);
+            }
+        }
+    }
+    let groups = scanner::group_discovered(&combined);
 
     let mut changed = false;
 
@@ -193,12 +298,13 @@ pub(crate) fn import_all_discovered_unlocked(store: &SkillStore) -> anyhow::Resu
                     .get_skill_by_central_path(&result.central_path.to_string_lossy())?
                     .is_some()
                 {
+                    retire_imported_target_entries(store, &first.found_path);
                     continue;
                 }
 
                 let now = chrono::Utc::now().timestamp_millis();
                 let id = uuid::Uuid::new_v4().to_string();
-                let record = crate::core::skill_store::SkillRecord {
+                let record = SkillRecord {
                     id: id.clone(),
                     name: result.name,
                     description: result.description,
@@ -226,6 +332,7 @@ pub(crate) fn import_all_discovered_unlocked(store: &SkillStore) -> anyhow::Resu
                     &record,
                     created_folder,
                 )?;
+                retire_imported_target_entries(store, &first.found_path);
                 changed = true;
             }
         }
@@ -331,5 +438,119 @@ mod tests {
             match_imported_skill_id(&rec, &managed),
             Some("skill-1".to_string())
         );
+    }
+
+    #[test]
+    fn unified_scan_local_skills_projects_actionable_entries_excludes_noise_and_clears_legacy_table()
+    {
+        use super::{import_existing_skill_unlocked, scan_local_skills_internal};
+        use crate::commands::inbox::register_agent_instance_target_internal;
+        use crate::core::central_repo;
+        use crate::core::skill_store::SkillStore;
+        use crate::core::target_registry::hermes_profiles;
+        use std::fs;
+        use std::path::Path;
+
+        let scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let write_skill = |dir: &Path, name: &str, body: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name} desc\n---\n{body}\n"),
+            )
+            .unwrap();
+        };
+
+        let root = scratch.path().join("hermes-unified-scan");
+        // 1. Untouched .bundled_manifest skill -> VendorBundled / ExternalOwned (MUST be excluded).
+        let bundled_dir = root.join("stock-bundled");
+        write_skill(&bundled_dir, "stock-bundled", "# stock");
+        let bundled_hash = hermes_profiles::hermes_dir_hash(&bundled_dir, "/", false).unwrap();
+        fs::write(
+            root.join(".bundled_manifest"),
+            format!("\u{feff}stock-bundled:{bundled_hash}\n"),
+        )
+        .unwrap();
+
+        // 2. Orca external link -> ThirdParty / ExternalOwned (MUST be excluded).
+        let shared_orca = crate::core::target_registry::effective_home_dir()
+            .unwrap()
+            .join(".agents")
+            .join("skills")
+            .join("orca-cli");
+        write_skill(&shared_orca, "orca-cli", "# orca");
+        let orca_link = root.join("orca-cli");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&shared_orca, &orca_link).is_err() {
+                junction::create(&shared_orca, &orca_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&shared_orca, &orca_link).unwrap();
+        }
+
+        // 3. Dangling link -> BrokenLink (MUST be excluded from local import scan).
+        let gone = scratch.path().join("gone-scan-target");
+        write_skill(&gone, "gone-scan", "# gone");
+        let broken_link = root.join("broken-scan-link");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&gone, &broken_link).is_err() {
+                junction::create(&gone, &broken_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&gone, &broken_link).unwrap();
+        }
+        fs::remove_dir_all(&gone).unwrap();
+
+        // 4. Genuine AgentAuthored real skill dir -> MUST be returned!
+        let authored_dir = root.join("my-authored-skill");
+        write_skill(&authored_dir, "my-authored-skill", "# mine");
+
+        register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:unified-scan",
+            "Hermes (unified-scan)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Seed a stale legacy discovered_skills row to prove scan_local_skills clears it and leaves 0 rows.
+        store
+            .insert_discovered(&discovered("/stale/openclaw/aws-skill", "aws-skill", None))
+            .unwrap();
+        assert_eq!(store.get_all_discovered().unwrap().len(), 1);
+
+        let result = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(result.skills_found, 1);
+        assert_eq!(result.groups.len(), 1);
+        assert_eq!(result.groups[0].name, "my-authored-skill");
+        assert!(!result.groups[0].imported);
+        assert!(
+            store.get_all_discovered().unwrap().is_empty(),
+            "retired discovered_skills table must stay at 0 rows"
+        );
+
+        // Importing the projected item registers the skill and retires its Inbox target_entries row.
+        let found_path = result.groups[0].locations[0].found_path.clone();
+        import_existing_skill_unlocked(&store, found_path, None).unwrap();
+        assert_eq!(store.get_all_skills().unwrap().len(), 1);
+        let remaining_inbox: Vec<_> = store
+            .list_target_entries(None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.relative_path == "my-authored-skill")
+            .collect();
+        assert!(remaining_inbox.is_empty());
     }
 }
