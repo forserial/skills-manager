@@ -3792,41 +3792,68 @@ fn record_cli_fs_access(path: &Path) {
     let _ = path;
 }
 
-fn clean_cli_link_target_display(raw: &Path) -> String {
-    let raw_str = raw.to_string_lossy();
-    let trimmed = raw_str.trim();
-    let bytes = trimmed.as_bytes();
-    for (prefix, replacement) in [
-        (r"\\?\unc\", r"\\"),
-        (r"\??\unc\", r"\\"),
-        (r"\\?\", ""),
-        (r"\??\", ""),
-    ] {
-        let plen = prefix.len();
-        if bytes.len() >= plen && bytes[..plen].eq_ignore_ascii_case(prefix.as_bytes()) {
-            return format!("{replacement}{}", &trimmed[plen..]);
+/// Strip Windows NT/device path prefixes (`\\?\UNC\`, `\??\UNC\`, `\\?\`, `\??\`)
+/// directly on native UTF-16 code units without trimming whitespace or doing a
+/// lossy UTF-8 round-trip, so relative targets like `" storage"` and non-UTF-8
+/// OS path bytes stay intact.
+fn strip_device_prefix_preserve_native_path(raw_target: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+        let wide: Vec<u16> = raw_target.as_os_str().encode_wide().collect();
+        let matches_ascii_prefix = |prefix: &[u8]| -> bool {
+            wide.len() >= prefix.len()
+                && wide[..prefix.len()]
+                    .iter()
+                    .zip(prefix.iter())
+                    .all(|(&w, &b)| w <= 0x7f && (w as u8).eq_ignore_ascii_case(&b))
+        };
+
+        for prefix in [br"\\?\unc\" as &[u8], br"\??\unc\" as &[u8]] {
+            if matches_ascii_prefix(prefix) {
+                let mut stripped = Vec::with_capacity(2 + wide.len() - prefix.len());
+                stripped.push(b'\\' as u16);
+                stripped.push(b'\\' as u16);
+                stripped.extend_from_slice(&wide[prefix.len()..]);
+                return PathBuf::from(OsString::from_wide(&stripped));
+            }
         }
+        for prefix in [br"\\?\" as &[u8], br"\??\" as &[u8]] {
+            if matches_ascii_prefix(prefix) {
+                return PathBuf::from(OsString::from_wide(&wide[prefix.len()..]));
+            }
+        }
+        raw_target.to_path_buf()
     }
-    trimmed.to_string()
+    #[cfg(not(windows))]
+    {
+        raw_target.to_path_buf()
+    }
 }
 
-fn is_cli_offline_or_stopped_wsl_path(raw: &str) -> bool {
-    let cleaned = clean_cli_link_target_display(Path::new(raw));
-    if app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(raw).is_some()
-        || (cleaned != raw
-            && app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(&cleaned).is_some())
+fn is_cli_offline_or_stopped_wsl_path(path: &Path) -> bool {
+    let raw_str = path.to_string_lossy();
+    let stripped = strip_device_prefix_preserve_native_path(path);
+    let stripped_str = stripped.to_string_lossy();
+    if app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(&raw_str).is_some()
+        || (stripped_str != raw_str
+            && app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(&stripped_str)
+                .is_some())
     {
         return true;
     }
 
     #[cfg(test)]
     {
-        let raw_key = app_lib::core::target_registry::normalize_platform_dir_key(&cleaned);
+        let raw_key = app_lib::core::target_registry::normalize_platform_dir_key(&stripped_str);
         let matched = CLI_TEST_OFFLINE_ROOTS.with(|slot| {
             slot.borrow().iter().any(|root| {
-                let root_clean = clean_cli_link_target_display(root);
-                let root_key =
-                    app_lib::core::target_registry::normalize_platform_dir_key(&root_clean);
+                let root_stripped = strip_device_prefix_preserve_native_path(root);
+                let root_key = app_lib::core::target_registry::normalize_platform_dir_key(
+                    &root_stripped.to_string_lossy(),
+                );
                 !root_key.is_empty()
                     && (raw_key == root_key
                         || raw_key
@@ -3863,13 +3890,13 @@ fn is_slot_absent_io_error(err: &std::io::Error) -> bool {
 fn resolve_cli_link_target_lexical(link_path: &Path, raw_target: &Path) -> PathBuf {
     use std::path::Component;
 
-    let cleaned = PathBuf::from(clean_cli_link_target_display(raw_target));
-    let joined = if cleaned.is_absolute() {
-        cleaned
+    let native_target = strip_device_prefix_preserve_native_path(raw_target);
+    let joined = if native_target.is_absolute() {
+        native_target
     } else if let Some(parent) = link_path.parent() {
-        parent.join(cleaned)
+        parent.join(native_target)
     } else {
-        cleaned
+        native_target
     };
 
     let mut out = PathBuf::new();
@@ -3900,7 +3927,7 @@ fn probe_slot_presence_non_waking(path: &Path) -> NonWakingSlotPresence {
 
     const MAX_LINK_HOPS: usize = 16;
 
-    if is_cli_offline_or_stopped_wsl_path(&path.to_string_lossy()) {
+    if is_cli_offline_or_stopped_wsl_path(path) {
         return NonWakingSlotPresence::Unverified;
     }
 
@@ -3909,8 +3936,7 @@ fn probe_slot_presence_non_waking(path: &Path) -> NonWakingSlotPresence {
     let mut visited_expansions: HashSet<String> = HashSet::new();
 
     loop {
-        let current_str = current.to_string_lossy();
-        if is_cli_offline_or_stopped_wsl_path(&current_str) {
+        if is_cli_offline_or_stopped_wsl_path(&current) {
             return NonWakingSlotPresence::Unverified;
         }
 
@@ -3941,8 +3967,7 @@ fn probe_slot_presence_non_waking(path: &Path) -> NonWakingSlotPresence {
                 }
                 Component::Normal(seg) => {
                     resolved.push(seg);
-                    let resolved_str = resolved.to_string_lossy();
-                    if is_cli_offline_or_stopped_wsl_path(&resolved_str) {
+                    if is_cli_offline_or_stopped_wsl_path(&resolved) {
                         return NonWakingSlotPresence::Unverified;
                     }
 
@@ -3992,7 +4017,7 @@ fn probe_slot_presence_non_waking(path: &Path) -> NonWakingSlotPresence {
                         let visit_key = format!(
                             "{}\0{}",
                             app_lib::core::target_registry::normalize_platform_dir_key(
-                                &resolved_str
+                                &resolved.to_string_lossy()
                             ),
                             tail.to_string_lossy()
                         );
@@ -4009,20 +4034,16 @@ fn probe_slot_presence_non_waking(path: &Path) -> NonWakingSlotPresence {
                             }
                             Err(_) => return NonWakingSlotPresence::Unverified,
                         };
-                        let raw_target_str = raw_target.to_string_lossy();
-                        let cleaned_target = clean_cli_link_target_display(&raw_target);
-                        if is_cli_offline_or_stopped_wsl_path(&raw_target_str)
-                            || is_cli_offline_or_stopped_wsl_path(&cleaned_target)
-                        {
+                        if is_cli_offline_or_stopped_wsl_path(&raw_target) {
                             return NonWakingSlotPresence::Unverified;
                         }
 
                         let mut rebuilt = resolve_cli_link_target_lexical(&resolved, &raw_target);
-                        if is_cli_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy()) {
+                        if is_cli_offline_or_stopped_wsl_path(&rebuilt) {
                             return NonWakingSlotPresence::Unverified;
                         }
                         rebuilt.push(&tail);
-                        if is_cli_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy()) {
+                        if is_cli_offline_or_stopped_wsl_path(&rebuilt) {
                             return NonWakingSlotPresence::Unverified;
                         }
                         expanded_next = Some(rebuilt);

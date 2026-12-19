@@ -4215,4 +4215,150 @@ mod tests {
             "unlinked dangling leaf must report Absent after removal"
         );
     }
+
+    #[test]
+    fn final_gj_p2_mixed_undeploy_relative_link_with_leading_space_receipt() {
+        let _lock = R1_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let _runtime = R1RuntimeOverrideGuard::install(tmp.path(), &home);
+        let store = SkillStore::new(&tmp.path().join("final-gj-p2-space-link.db")).unwrap();
+
+        let shared_target =
+            app_lib::core::target_registry::ensure_shared_user_agents_target(&store).unwrap();
+        assert_eq!(shared_target.id, SHARED_USER_AGENTS_TARGET_ID);
+
+        let cursor_root = home.join(".cursor");
+        let spaced_storage = cursor_root.join(" storage");
+        fs::create_dir_all(&spaced_storage).unwrap();
+        let cursor_skills = cursor_root.join("skills");
+
+        assert_eq!(
+            strip_device_prefix_preserve_native_path(Path::new(" storage")),
+            Path::new(" storage"),
+            "native device-prefix stripping must preserve leading spaces"
+        );
+        assert_eq!(
+            resolve_cli_link_target_lexical(&cursor_skills, Path::new(" storage")),
+            spaced_storage,
+            "lexical resolution of relative target ' storage' must preserve the leading space"
+        );
+
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(Path::new(" storage"), &cursor_skills) {
+                Ok(()) => {
+                    assert_eq!(
+                        std::fs::read_link(&cursor_skills).unwrap(),
+                        Path::new(" storage"),
+                        "relative directory symlink must read back literal ' storage'"
+                    );
+                }
+                Err(_) => {
+                    junction::create(&spaced_storage, &cursor_skills).unwrap();
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(Path::new(" storage"), &cursor_skills).unwrap();
+            assert_eq!(
+                std::fs::read_link(&cursor_skills).unwrap(),
+                Path::new(" storage"),
+                "relative directory symlink must read back literal ' storage'"
+            );
+        }
+
+        let central = central_repo::skills_dir();
+        let now = chrono::Utc::now().timestamp_millis();
+        let demo_dir = central.join("demo");
+        fs::create_dir_all(&demo_dir).unwrap();
+        fs::write(
+            demo_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Relative leading-space link fixture\n---\n# demo\n",
+        )
+        .unwrap();
+        store
+            .upsert_skill(&SkillRecord {
+                id: "sk-demo-space".to_string(),
+                name: "demo".to_string(),
+                description: Some("Relative leading-space link fixture".to_string()),
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: demo_dir.to_string_lossy().to_string(),
+                content_hash: Some("hash-sk-demo-space".to_string()),
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        let deploy_rep = run_skill_target_deployment(
+            &store,
+            &["demo".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(deploy_rep.ok);
+
+        let cursor_demo = cursor_skills.join("demo");
+        assert!(spaced_storage.join("demo").join("SKILL.md").is_file());
+        assert!(cursor_demo.join("SKILL.md").is_file());
+        assert_eq!(
+            probe_slot_presence_non_waking(&cursor_demo),
+            NonWakingSlotPresence::Present,
+            "pre-removal probe through relative ' storage' link must report Present"
+        );
+
+        let undeploy_rep = run_skill_target_undeploy(
+            &store,
+            &["demo".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(undeploy_rep.ok);
+        assert_eq!(undeploy_rep.changed_count, 2);
+
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, "global:cursor"] {
+            let outcome = undeploy_rep
+                .undeployed
+                .iter()
+                .find(|u| u.skill_id == "sk-demo-space" && u.target_id == tid)
+                .unwrap_or_else(|| panic!("expected undeploy outcome for {tid}"));
+            assert!(outcome.changed, "expected changed=true for {tid}: {outcome:?}");
+            assert!(
+                outcome.removed_db_record,
+                "expected removed_db_record=true for {tid}: {outcome:?}"
+            );
+            assert!(
+                outcome.removed_from_disk,
+                "expected removed_from_disk=true for {tid}: {outcome:?}"
+            );
+        }
+
+        assert!(!spaced_storage.join("demo").exists());
+        assert!(!PathBuf::from(&shared_target.skills_dir).join("demo").exists());
+        assert_eq!(
+            probe_slot_presence_non_waking(&cursor_demo),
+            NonWakingSlotPresence::Absent,
+            "post-removal probe through relative ' storage' link must report Absent"
+        );
+    }
 }

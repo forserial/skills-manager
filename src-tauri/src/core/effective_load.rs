@@ -1093,10 +1093,20 @@ fn is_yaml_mapping_colon_boundary(after_colon: &str) -> bool {
     after_colon.is_empty() || matches!(after_colon.as_bytes()[0], b' ' | b'\t' | b'[' | b'{')
 }
 
-fn parse_yaml_mapping_key_value(line: &str) -> Option<(String, &str)> {
-    let stripped = strip_yaml_inline_comment(line);
-    let trimmed = stripped.trim_start_matches([' ', '\t']);
-    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('#') {
+fn is_flow_mapping_colon_boundary(after_colon: &str) -> bool {
+    after_colon.is_empty()
+        || matches!(
+            after_colon.as_bytes()[0],
+            b' ' | b'\t' | b',' | b'}' | b']' | b'[' | b'{'
+        )
+}
+
+fn parse_yaml_mapping_key_value_raw(line: &str) -> Option<(String, bool, &str)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
         return None;
     }
 
@@ -1114,7 +1124,7 @@ fn parse_yaml_mapping_key_value(line: &str) -> Option<(String, &str)> {
                     if !is_yaml_mapping_colon_boundary(after_colon) {
                         return None;
                     }
-                    return Some((key, after_colon));
+                    return Some((key, true, after_colon));
                 }
             } else {
                 key.push(ch);
@@ -1142,27 +1152,29 @@ fn parse_yaml_mapping_key_value(line: &str) -> Option<(String, &str)> {
                 if !is_yaml_mapping_colon_boundary(after_colon) {
                     return None;
                 }
-                return Some((key, after_colon));
+                return Some((key, true, after_colon));
             }
             key.push(ch);
         }
         return None;
     }
 
-    let bytes = trimmed.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b != b':' {
-            continue;
-        }
-        let after_colon = &trimmed[idx + 1..];
-        if !is_yaml_mapping_colon_boundary(after_colon) {
-            continue;
-        }
-        let key = trimmed[..idx].trim_end_matches([' ', '\t']);
-        if key.is_empty() {
+    let mut prev_was_ws = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch == '#' && prev_was_ws {
             return None;
         }
-        return Some((key.to_string(), after_colon));
+        if ch == ':' {
+            let after_colon = &trimmed[idx + 1..];
+            if is_yaml_mapping_colon_boundary(after_colon) {
+                let key = trimmed[..idx].trim_end_matches([' ', '\t']);
+                if key.is_empty() {
+                    return None;
+                }
+                return Some((key.to_string(), false, after_colon));
+            }
+        }
+        prev_was_ws = matches!(ch, ' ' | '\t');
     }
 
     None
@@ -1189,89 +1201,366 @@ fn is_yaml_block_scalar_header(after_colon: &str) -> bool {
     rest.chars().all(|c| matches!(c, '+' | '-' | '1'..='9'))
 }
 
-fn flow_mapping_declares_invocation_key(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    let Some(inner) = trimmed.strip_prefix('{') else {
-        return false;
-    };
-    let inner = inner.strip_suffix('}').unwrap_or(inner);
-    let mut start = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-
-    let check_segment = |segment: &str| {
-        parse_yaml_mapping_key_value(segment)
-            .is_some_and(|(key, _)| is_invocation_directive_key(&key))
-    };
-
-    for (idx, ch) in inner.char_indices() {
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        match ch {
-            '\'' => in_single = true,
-            '"' => in_double = true,
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                if check_segment(&inner[start..idx]) {
-                    return true;
-                }
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    check_segment(&inner[start..])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YamlQuoteState {
+    None,
+    Single,
+    Double,
 }
 
-fn frontmatter_declares_invocation_key(yaml_str: &str) -> bool {
-    let mut block_scalar_indent: Option<usize> = None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum YamlFlowContainer {
+    Map {
+        expecting_key: bool,
+        is_target_scope: bool,
+        is_root_map: bool,
+        pending_policy_value: bool,
+    },
+    Seq,
+}
 
-    for raw_line in yaml_str.lines() {
-        let line_no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let stripped = strip_yaml_inline_comment(line_no_cr);
-        let trimmed_start = stripped.trim_start_matches([' ', '\t']);
-        if trimmed_start.is_empty() {
+fn parse_quoted_flow_token(text: &str) -> (Option<String>, usize, Option<YamlQuoteState>) {
+    if let Some(after_quote) = text.strip_prefix('\'') {
+        let mut token = String::new();
+        let mut chars = after_quote.char_indices().peekable();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if matches!(chars.peek(), Some(&(_, '\''))) {
+                    chars.next();
+                    token.push('\'');
+                } else {
+                    return (Some(token), 1 + idx + 1, None);
+                }
+            } else {
+                token.push(ch);
+            }
+        }
+        return (None, text.len(), Some(YamlQuoteState::Single));
+    }
+
+    if let Some(after_quote) = text.strip_prefix('"') {
+        let mut token = String::new();
+        let mut escaped = false;
+        for (idx, ch) in after_quote.char_indices() {
+            if escaped {
+                token.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                return (Some(token), 1 + idx + 1, None);
+            }
+            token.push(ch);
+        }
+        return (None, text.len(), Some(YamlQuoteState::Double));
+    }
+
+    (None, 0, None)
+}
+
+/// Advance `quote_state` and `flow_stack` across a single line (or value tail),
+/// returning `true` if an invocation directive key is declared inside a target-
+/// scope flow mapping (root `{ ... }` or top-level `policy: { ... }`).
+fn scan_yaml_flow_chars(
+    text: &str,
+    quote_state: &mut YamlQuoteState,
+    flow_stack: &mut Vec<YamlFlowContainer>,
+) -> bool {
+    let mut cursor = 0usize;
+    let len = text.len();
+    let mut prev_was_ws = true;
+    let mut at_scalar_start = true;
+
+    while cursor < len {
+        match *quote_state {
+            YamlQuoteState::Single => {
+                let mut chars = text[cursor..].char_indices().peekable();
+                let mut closed_at = None;
+                while let Some((rel, ch)) = chars.next() {
+                    if ch == '\'' {
+                        if matches!(chars.peek(), Some(&(_, '\''))) {
+                            chars.next();
+                        } else {
+                            closed_at = Some(cursor + rel + 1);
+                            break;
+                        }
+                    }
+                }
+                let Some(next_pos) = closed_at else {
+                    return false;
+                };
+                *quote_state = YamlQuoteState::None;
+                cursor = next_pos;
+                prev_was_ws = false;
+                at_scalar_start = false;
+                if flow_stack.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            YamlQuoteState::Double => {
+                let mut escaped = false;
+                let mut closed_at = None;
+                for (rel, ch) in text[cursor..].char_indices() {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        closed_at = Some(cursor + rel + 1);
+                        break;
+                    }
+                }
+                let Some(next_pos) = closed_at else {
+                    return false;
+                };
+                *quote_state = YamlQuoteState::None;
+                cursor = next_pos;
+                prev_was_ws = false;
+                at_scalar_start = false;
+                if flow_stack.is_empty() {
+                    return false;
+                }
+                continue;
+            }
+            YamlQuoteState::None => {}
+        }
+
+        if flow_stack.is_empty() {
+            return false;
+        }
+
+        let rest = &text[cursor..];
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        let ws_skipped = rest.len() - trimmed.len();
+        if ws_skipped > 0 {
+            cursor += ws_skipped;
+            prev_was_ws = true;
+        }
+        if cursor >= len {
+            return false;
+        }
+
+        let rest = &text[cursor..];
+        let ch = rest.chars().next().unwrap();
+
+        if ch == '#' && prev_was_ws {
+            return false;
+        }
+
+        let expecting_map_key = matches!(
+            flow_stack.last(),
+            Some(YamlFlowContainer::Map {
+                expecting_key: true,
+                ..
+            })
+        );
+
+        if expecting_map_key {
+            match ch {
+                '}' => {
+                    flow_stack.pop();
+                    cursor += 1;
+                    prev_was_ws = false;
+                    at_scalar_start = false;
+                }
+                ',' => {
+                    cursor += 1;
+                    prev_was_ws = false;
+                    at_scalar_start = true;
+                }
+                '{' => {
+                    flow_stack.push(YamlFlowContainer::Map {
+                        expecting_key: true,
+                        is_target_scope: false,
+                        is_root_map: false,
+                        pending_policy_value: false,
+                    });
+                    cursor += 1;
+                    prev_was_ws = false;
+                    at_scalar_start = true;
+                }
+                '[' => {
+                    flow_stack.push(YamlFlowContainer::Seq);
+                    cursor += 1;
+                    prev_was_ws = false;
+                    at_scalar_start = true;
+                }
+                '\'' | '"' => {
+                    let (maybe_key, consumed, unclosed_quote) = parse_quoted_flow_token(rest);
+                    cursor += consumed;
+                    prev_was_ws = false;
+                    if let Some(q) = unclosed_quote {
+                        *quote_state = q;
+                        if let Some(YamlFlowContainer::Map { expecting_key, .. }) =
+                            flow_stack.last_mut()
+                        {
+                            *expecting_key = false;
+                        }
+                        return false;
+                    }
+                    let after_ws = text[cursor..].trim_start_matches([' ', '\t']);
+                    let ws_len = text[cursor..].len() - after_ws.len();
+                    if after_ws.starts_with(':') {
+                        if let Some(key) = maybe_key {
+                            if let Some(YamlFlowContainer::Map {
+                                expecting_key,
+                                is_target_scope,
+                                is_root_map,
+                                pending_policy_value,
+                            }) = flow_stack.last_mut()
+                            {
+                                if *is_target_scope && is_invocation_directive_key(&key) {
+                                    return true;
+                                }
+                                *pending_policy_value =
+                                    *is_root_map && key.eq_ignore_ascii_case("policy");
+                                *expecting_key = false;
+                            }
+                        }
+                        cursor += ws_len + 1;
+                        prev_was_ws = false;
+                        at_scalar_start = true;
+                    }
+                }
+                _ => {
+                    let mut end = rest.len();
+                    let mut found_colon = false;
+                    let mut key_prev_ws = false;
+                    for (rel, c) in rest.char_indices() {
+                        if c == ':' && is_flow_mapping_colon_boundary(&rest[rel + 1..]) {
+                            end = rel;
+                            found_colon = true;
+                            break;
+                        }
+                        if matches!(c, ',' | '}' | ']' | '{' | '[') || (c == '#' && key_prev_ws) {
+                            end = rel;
+                            break;
+                        }
+                        key_prev_ws = matches!(c, ' ' | '\t');
+                    }
+                    let key = rest[..end].trim_end_matches([' ', '\t']);
+                    if found_colon {
+                        if let Some(YamlFlowContainer::Map {
+                            expecting_key,
+                            is_target_scope,
+                            is_root_map,
+                            pending_policy_value,
+                        }) = flow_stack.last_mut()
+                        {
+                            if *is_target_scope && is_invocation_directive_key(key) {
+                                return true;
+                            }
+                            *pending_policy_value =
+                                *is_root_map && key.eq_ignore_ascii_case("policy");
+                            *expecting_key = false;
+                        }
+                        cursor += end + 1;
+                        prev_was_ws = false;
+                        at_scalar_start = true;
+                    } else if end > 0 {
+                        cursor += end;
+                        prev_was_ws = false;
+                        at_scalar_start = false;
+                    } else {
+                        cursor += ch.len_utf8();
+                        prev_was_ws = false;
+                        at_scalar_start = false;
+                    }
+                }
+            }
             continue;
         }
 
-        let indent = stripped.len() - trimmed_start.len();
-        if let Some(parent_indent) = block_scalar_indent {
-            if indent > parent_indent {
-                continue;
+        match ch {
+            '\'' if at_scalar_start => {
+                *quote_state = YamlQuoteState::Single;
+                cursor += 1;
+                prev_was_ws = false;
+                at_scalar_start = false;
             }
-            block_scalar_indent = None;
-        }
-
-        if trimmed_start.starts_with('{') && flow_mapping_declares_invocation_key(trimmed_start) {
-            return true;
-        }
-
-        if let Some((key, value)) = parse_yaml_mapping_key_value(line_no_cr) {
-            if is_invocation_directive_key(&key) {
-                return true;
+            '"' if at_scalar_start => {
+                *quote_state = YamlQuoteState::Double;
+                cursor += 1;
+                prev_was_ws = false;
+                at_scalar_start = false;
             }
-            if key.eq_ignore_ascii_case("policy") && flow_mapping_declares_invocation_key(value) {
-                return true;
+            '{' => {
+                let child_is_policy = match flow_stack.last_mut() {
+                    Some(YamlFlowContainer::Map {
+                        pending_policy_value,
+                        ..
+                    }) => std::mem::take(pending_policy_value),
+                    _ => false,
+                };
+                flow_stack.push(YamlFlowContainer::Map {
+                    expecting_key: true,
+                    is_target_scope: child_is_policy,
+                    is_root_map: false,
+                    pending_policy_value: false,
+                });
+                cursor += 1;
+                prev_was_ws = false;
+                at_scalar_start = true;
             }
-            if is_yaml_block_scalar_header(value) {
-                block_scalar_indent = Some(indent);
+            '[' => {
+                if let Some(YamlFlowContainer::Map {
+                    pending_policy_value,
+                    ..
+                }) = flow_stack.last_mut()
+                {
+                    *pending_policy_value = false;
+                }
+                flow_stack.push(YamlFlowContainer::Seq);
+                cursor += 1;
+                prev_was_ws = false;
+                at_scalar_start = true;
+            }
+            '}' => {
+                if matches!(flow_stack.last(), Some(YamlFlowContainer::Map { .. })) {
+                    flow_stack.pop();
+                }
+                cursor += 1;
+                prev_was_ws = false;
+                at_scalar_start = false;
+            }
+            ']' => {
+                if matches!(flow_stack.last(), Some(YamlFlowContainer::Seq)) {
+                    flow_stack.pop();
+                }
+                cursor += 1;
+                prev_was_ws = false;
+                at_scalar_start = false;
+            }
+            ',' => {
+                if let Some(YamlFlowContainer::Map {
+                    expecting_key,
+                    pending_policy_value,
+                    ..
+                }) = flow_stack.last_mut()
+                {
+                    *expecting_key = true;
+                    *pending_policy_value = false;
+                }
+                cursor += 1;
+                prev_was_ws = false;
+                at_scalar_start = true;
+            }
+            _ => {
+                if let Some(YamlFlowContainer::Map {
+                    pending_policy_value,
+                    ..
+                }) = flow_stack.last_mut()
+                {
+                    *pending_policy_value = false;
+                }
+                cursor += ch.len_utf8();
+                prev_was_ws = false;
+                at_scalar_start = false;
             }
         }
     }
@@ -1279,56 +1568,219 @@ fn frontmatter_declares_invocation_key(yaml_str: &str) -> bool {
     false
 }
 
-fn unclosed_frontmatter_declares_invocation_key(body: &str) -> bool {
-    let mut saw_mapping_line = false;
-    let mut block_scalar_indent: Option<usize> = None;
+/// Inspect a YAML block value tail so multiline quoted scalars and flow
+/// collections propagate state onto subsequent lines without mistaking an
+/// apostrophe inside a plain scalar (e.g. `Don't`) for a quoted string.
+fn scan_yaml_block_value(
+    raw_value: &str,
+    is_policy_value: bool,
+    quote_state: &mut YamlQuoteState,
+    flow_stack: &mut Vec<YamlFlowContainer>,
+) -> bool {
+    let trimmed = raw_value.trim_start_matches([' ', '\t']);
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    match first {
+        '"' => {
+            *quote_state = YamlQuoteState::Double;
+            scan_yaml_flow_chars(&trimmed[1..], quote_state, flow_stack)
+        }
+        '\'' => {
+            *quote_state = YamlQuoteState::Single;
+            scan_yaml_flow_chars(&trimmed[1..], quote_state, flow_stack)
+        }
+        '{' => {
+            flow_stack.push(YamlFlowContainer::Map {
+                expecting_key: true,
+                is_target_scope: is_policy_value,
+                is_root_map: false,
+                pending_policy_value: false,
+            });
+            scan_yaml_flow_chars(&trimmed[1..], quote_state, flow_stack)
+        }
+        '[' => {
+            flow_stack.push(YamlFlowContainer::Seq);
+            scan_yaml_flow_chars(&trimmed[1..], quote_state, flow_stack)
+        }
+        _ => false,
+    }
+}
+
+fn yaml_mapping_declares_invocation_key(map: &serde_yaml::Mapping) -> bool {
+    for (key_val, val) in map {
+        let Some(key) = key_val.as_str() else {
+            continue;
+        };
+        if is_invocation_directive_key(key) {
+            return true;
+        }
+        if key.eq_ignore_ascii_case("policy") {
+            if let Some(policy_map) = val.as_mapping() {
+                if policy_map
+                    .keys()
+                    .filter_map(|k| k.as_str())
+                    .any(is_invocation_directive_key)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Cross-line YAML context scanner used when `serde_yaml::from_str` fails.
+/// Preserves quote state, block scalars, and flow collections across newlines so
+/// multiline quoted descriptions never look like top-level keys, while still
+/// detecting root and `policy` invocation directives in malformed or unclosed
+/// frontmatter.
+fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) -> bool {
+    let mut quote_state = YamlQuoteState::None;
+    let mut flow_stack: Vec<YamlFlowContainer> = Vec::new();
+    let mut block_scalar_parent_indent: Option<usize> = None;
+    let mut in_policy_block: Option<Option<usize>> = None;
+    let mut allow_indentless_seq_at_col0 = false;
+    let mut awaiting_indented_value = false;
 
     for raw_line in body.lines() {
-        let line_no_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line_no_cr.trim().is_empty() {
-            if !saw_mapping_line {
-                // A blank line right after `---` before any YAML key marks a Markdown
-                // horizontal rule rather than an unclosed frontmatter block.
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if quote_state != YamlQuoteState::None || !flow_stack.is_empty() {
+            if scan_yaml_flow_chars(line, &mut quote_state, &mut flow_stack) {
+                return true;
+            }
+            continue;
+        }
+
+        let trimmed_start = line.trim_start_matches([' ', '\t']);
+        if trimmed_start.is_empty() || trimmed_start.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed_start.len();
+
+        if let Some(parent_indent) = block_scalar_parent_indent {
+            if indent > parent_indent {
+                continue;
+            }
+            block_scalar_parent_indent = None;
+        }
+
+        if indent == 0 && trimmed_start.starts_with('{') {
+            in_policy_block = None;
+            allow_indentless_seq_at_col0 = false;
+            awaiting_indented_value = false;
+            flow_stack.push(YamlFlowContainer::Map {
+                expecting_key: true,
+                is_target_scope: true,
+                is_root_map: true,
+                pending_policy_value: false,
+            });
+            if scan_yaml_flow_chars(&trimmed_start[1..], &mut quote_state, &mut flow_stack) {
+                return true;
+            }
+            continue;
+        }
+
+        let is_seq_item = trimmed_start == "-"
+            || trimmed_start.starts_with("- ")
+            || trimmed_start.starts_with("-\t");
+        if is_seq_item {
+            awaiting_indented_value = false;
+            if indent == 0 {
+                in_policy_block = None;
+                if is_unclosed_fence && !allow_indentless_seq_at_col0 {
+                    return false;
+                }
+            }
+            let after_dash = trimmed_start[1..].trim_start_matches([' ', '\t']);
+            if is_yaml_block_scalar_header(strip_yaml_inline_comment(after_dash)) {
+                block_scalar_parent_indent = Some(indent);
+            } else if let Some((_, _, val)) = parse_yaml_mapping_key_value_raw(after_dash) {
+                let val_no_comment = strip_yaml_inline_comment(val).trim();
+                if is_yaml_block_scalar_header(val_no_comment) {
+                    block_scalar_parent_indent = Some(indent);
+                } else if scan_yaml_block_value(val, false, &mut quote_state, &mut flow_stack) {
+                    return true;
+                }
+            } else if scan_yaml_block_value(after_dash, false, &mut quote_state, &mut flow_stack) {
+                return true;
+            }
+            continue;
+        }
+
+        if indent == 0 {
+            in_policy_block = None;
+            allow_indentless_seq_at_col0 = false;
+            awaiting_indented_value = false;
+
+            if let Some((key, was_quoted, raw_val)) = parse_yaml_mapping_key_value_raw(line) {
+                if is_unclosed_fence && !was_quoted && !is_plausible_frontmatter_key(&key) {
+                    return false;
+                }
+                if is_invocation_directive_key(&key) {
+                    return true;
+                }
+                let val_no_comment = strip_yaml_inline_comment(raw_val).trim();
+                let is_policy = key.eq_ignore_ascii_case("policy");
+                if val_no_comment.is_empty() {
+                    awaiting_indented_value = true;
+                    if is_policy {
+                        in_policy_block = Some(None);
+                    } else {
+                        allow_indentless_seq_at_col0 = true;
+                    }
+                } else if is_yaml_block_scalar_header(val_no_comment) {
+                    block_scalar_parent_indent = Some(0);
+                } else if scan_yaml_block_value(
+                    raw_val,
+                    is_policy,
+                    &mut quote_state,
+                    &mut flow_stack,
+                ) {
+                    return true;
+                }
+                continue;
+            }
+
+            if is_unclosed_fence {
                 return false;
             }
             continue;
         }
 
-        let trimmed_start = line_no_cr.trim_start_matches([' ', '\t']);
-        if trimmed_start.starts_with('#') {
-            continue;
-        }
-
-        let indent = line_no_cr.len() - trimmed_start.len();
-        if let Some(parent_indent) = block_scalar_indent {
-            if indent > parent_indent {
-                continue;
+        let in_direct_policy_scope = match in_policy_block {
+            Some(None) => {
+                in_policy_block = Some(Some(indent));
+                true
             }
-            block_scalar_indent = None;
-        }
+            Some(Some(policy_indent)) => indent == policy_indent,
+            None => false,
+        };
+        let was_awaiting_indented_value = std::mem::take(&mut awaiting_indented_value);
 
-        if let Some((key, value)) = parse_yaml_mapping_key_value(line_no_cr) {
-            if is_invocation_directive_key(&key) {
+        if let Some((key, _, raw_val)) = parse_yaml_mapping_key_value_raw(line) {
+            if in_direct_policy_scope && is_invocation_directive_key(&key) {
                 return true;
             }
-            if key.eq_ignore_ascii_case("policy") && flow_mapping_declares_invocation_key(value) {
+            let val_no_comment = strip_yaml_inline_comment(raw_val).trim();
+            if val_no_comment.is_empty() {
+                awaiting_indented_value = true;
+            } else if is_yaml_block_scalar_header(val_no_comment) {
+                block_scalar_parent_indent = Some(indent);
+            } else if scan_yaml_block_value(raw_val, false, &mut quote_state, &mut flow_stack) {
                 return true;
             }
-            if is_plausible_frontmatter_key(&key) {
-                saw_mapping_line = true;
-                if is_yaml_block_scalar_header(value) {
-                    block_scalar_indent = Some(indent);
-                }
-                continue;
-            }
-            return false;
+        } else if was_awaiting_indented_value
+            && scan_yaml_block_value(
+                trimmed_start,
+                in_direct_policy_scope,
+                &mut quote_state,
+                &mut flow_stack,
+            )
+        {
+            return true;
         }
-
-        if saw_mapping_line && indent > 0 {
-            continue;
-        }
-
-        return false;
     }
 
     false
@@ -1346,7 +1798,13 @@ fn validate_skill_md_invocation_frontmatter(content: &str) -> Result<(), String>
     let yaml_str = match inspect_yaml_frontmatter_fence(content) {
         FrontmatterFence::None => return Ok(()),
         FrontmatterFence::Unclosed(body) => {
-            if unclosed_frontmatter_declares_invocation_key(body) {
+            let declares_invocation = match serde_yaml::from_str::<serde_yaml::Value>(body) {
+                Ok(val) => val
+                    .as_mapping()
+                    .is_some_and(yaml_mapping_declares_invocation_key),
+                Err(_) => yaml_fallback_declares_invocation_key(body, true),
+            };
+            if declares_invocation {
                 return Err(
                     "SKILL.md frontmatter declares invocation metadata inside an unclosed '---' fence"
                         .to_string(),
@@ -1360,7 +1818,7 @@ fn validate_skill_md_invocation_frontmatter(content: &str) -> Result<(), String>
     let yaml = match serde_yaml::from_str::<serde_yaml::Value>(yaml_str) {
         Ok(val) => val,
         Err(err) => {
-            if frontmatter_declares_invocation_key(yaml_str) {
+            if yaml_fallback_declares_invocation_key(yaml_str, false) {
                 return Err(format!(
                     "SKILL.md frontmatter declares invalid invocation metadata: {err}"
                 ));
@@ -1372,7 +1830,7 @@ fn validate_skill_md_invocation_frontmatter(content: &str) -> Result<(), String>
         return Ok(());
     }
     let Some(map) = yaml.as_mapping() else {
-        if frontmatter_declares_invocation_key(yaml_str) {
+        if yaml_fallback_declares_invocation_key(yaml_str, false) {
             return Err(
                 "SKILL.md frontmatter with invocation metadata must be a YAML mapping".to_string(),
             );
@@ -10341,6 +10799,132 @@ stamp = 2026-12-19T08:30Z
             4,
             "expected 4 invalid_invocation_metadata warnings for positive controls: {:?}",
             pos_report.incomplete_roots
+        );
+    }
+
+    #[test]
+    fn final_gj_p2_unclosed_layouts_and_multiline_quoted_description() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        // G1: All 3 unclosed YAML mapping layouts (both valid YAML hitting
+        // `serde_yaml::from_str` AND malformed YAML hitting the stateful fallback
+        // scanner) plus `policy` sub-mapping and plain-scalar apostrophe control
+        // MUST be withheld with `invalid_invocation_metadata`.
+        let codex_dir = home.join(".codex").join("skills");
+        let unclosed_cases = [
+            (
+                "g1-leading-blank-valid",
+                "---\n\nname: s1\ndisable-model-invocation: true\n",
+            ),
+            (
+                "g1-leading-blank-malformed",
+                "---\n\nname: s1-bad\nbroken: a: b\ndisable-model-invocation: true\n",
+            ),
+            (
+                "g1-indentless-seq-valid",
+                "---\nallowed-tools:\n- Read\ndisable-model-invocation: true\n",
+            ),
+            (
+                "g1-indentless-seq-malformed",
+                "---\nallowed-tools:\n- Read\nbroken: a: b\ndisable-model-invocation: true\n",
+            ),
+            (
+                "g1-root-flow-valid",
+                "---\n{ name: s3, disable-model-invocation: true }\n",
+            ),
+            (
+                "g1-root-flow-malformed",
+                "---\n{ name: s3-bad, broken: a: b, disable-model-invocation: true }\n",
+            ),
+            (
+                "g1-policy-valid",
+                "---\nname: s4\npolicy:\n  allow_implicit_invocation: false\n",
+            ),
+            (
+                "g1-policy-malformed",
+                "---\nname: s4-bad\nbroken: a: b\npolicy:\n  allow_implicit_invocation: [\n",
+            ),
+            (
+                "g1-plain-apostrophe-before-bad-dmi",
+                "---\nname: s5\ndescription: Don't drop this: colon\ndisable-model-invocation: [\n---\n# body\n",
+            ),
+        ];
+
+        for (slug, content) in unclosed_cases {
+            let dir = codex_dir.join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let g1_report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            g1_report.counts.active_visible, 0,
+            "all 9 G1 unclosed/malformed invocation declarations must be withheld: {:?}",
+            g1_report.incomplete_roots
+        );
+        assert_eq!(
+            g1_report
+                .incomplete_roots
+                .iter()
+                .filter(|r| r.kind == "invalid_invocation_metadata")
+                .count(),
+            unclosed_cases.len(),
+            "expected {} invalid_invocation_metadata warnings for G1 cases: {:?}",
+            unclosed_cases.len(),
+            g1_report.incomplete_roots
+        );
+
+        // G2: Closed frontmatter with multiline double-quoted and single-quoted
+        // descriptions containing `disable-model-invocation: true` on line 2 at
+        // column 0, plus an unrelated malformed field (`other: one: two`) forcing
+        // the fallback scanner, MUST load visibly with 0 warnings.
+        let gemini_dir = home.join(".gemini").join("skills");
+        let g2_cases = [
+            (
+                "guide-dq",
+                "---\nname: guide-dq\ndescription: \"line 1\ndisable-model-invocation: true\nline 3\"\nother: one: two\n---\n# Guide\n",
+            ),
+            (
+                "guide-sq",
+                "---\nname: guide-sq\ndescription: 'line 1\ndisable-model-invocation: true\nline 3'\nother: one: two\n---\n# Guide\n",
+            ),
+        ];
+
+        for (slug, content) in g2_cases {
+            let dir = gemini_dir.join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let g2_report = evaluate_surface(
+            &store,
+            "gemini_cli",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            g2_report.counts.active_visible, 2,
+            "both G2 multiline quoted description guides must load visibly: {:?}",
+            g2_report.incomplete_roots
+        );
+        assert!(
+            g2_report.incomplete_roots.is_empty(),
+            "G2 multiline quoted description guides must produce 0 incomplete_roots warnings: {:?}",
+            g2_report.incomplete_roots
         );
     }
 }
