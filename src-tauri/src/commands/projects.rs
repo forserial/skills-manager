@@ -850,6 +850,28 @@ fn parse_proc_reconcile_token(raw: &str) -> Option<(&str, u64)> {
     Some((boot_id, gen))
 }
 
+/// Increment `project_reconcile_epoch:<project_id>` inside an active SQLite
+/// write transaction so any in-flight workspace scan started before a direct
+/// `target_deploy` mutation is rejected as stale (`AGY-W8-W1-2`, `CODEX-W8-W1-7`).
+pub(crate) fn bump_project_reconcile_epoch_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> rusqlite::Result<u64> {
+    let epoch_key = project_reconcile_epoch_key(project_id);
+    let current_epoch: u64 = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            rusqlite::params![&epoch_key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let next_epoch = current_epoch.saturating_add(1);
+    write_project_reconcile_markers(conn, project_id, next_epoch, "", 0)?;
+    Ok(next_epoch)
+}
+
 fn write_project_reconcile_markers(
     conn: &rusqlite::Connection,
     project_id: &str,
