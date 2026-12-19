@@ -5849,6 +5849,93 @@ mod tests {
         assert_eq!(nfd_after.user_disposition, UserDisposition::ExternalOwned);
     }
 
+    /// Returns `true` when the host filesystem keeps `a` and `b` under `root` as distinct
+    /// directory entries rather than aliasing both spellings onto one physical inode
+    /// (e.g. macOS case-insensitive APFS folds `ß` to `ss` and normalizes NFC/NFD).
+    fn host_fs_supports_distinct_siblings(root: &Path, a: &str, b: &str) -> bool {
+        assert!(
+            fs::symlink_metadata(root.join(a)).is_ok(),
+            "distinct-sibling probe requires `{a}` to exist under {}",
+            root.display()
+        );
+        let distinct = !target_registry::paths_are_physical_aliases_on_disk(root, a, b);
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(
+            distinct,
+            "expected Windows/Linux host filesystem to keep `{a}` and `{b}` distinct under {}",
+            root.display()
+        );
+        distinct
+    }
+
+    #[test]
+    fn signoff_eszett_to_ss_rename_preserves_ignored_disposition() {
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("signoff-eszett-rename.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let eszett = "Stra\u{00df}e";
+        let ss_upper = "STRASSE";
+        let root = scratch.path().join("hermes-eszett-rename");
+        write_skill(&root.join(eszett), "strasse-eszett", "# eszett body");
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:eszett-rename",
+            "Hermes (eszett-rename)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        #[cfg(not(windows))]
+        let _ci_guard = target_registry::set_test_case_insensitive_override(|_| Some(true));
+        #[cfg(windows)]
+        assert!(target_registry::dir_uses_case_insensitive_fs(
+            &target.skills_dir
+        ));
+
+        assert!(scan_deployment_target_internal(&store, &target.id).unwrap().complete);
+        let entries_before = store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(entries_before.len(), 1);
+        let before = entries_before[0].clone();
+        assert_eq!(before.relative_path, eszett);
+        set_inbox_entry_disposition_internal(&store, &before.id, UserDisposition::Ignored).unwrap();
+
+        // Single-inode replacement: remove `Straße` completely before creating `STRASSE`,
+        // exercising Pass B folded-rename matching on Windows NTFS, Linux ext4, and macOS APFS.
+        fs::remove_dir_all(root.join(eszett)).unwrap();
+        write_skill(&root.join(ss_upper), "strasse-upper", "# upper body");
+
+        let preview = scan_deployment_target_preview_internal(&store, &target).unwrap();
+        assert!(preview.complete);
+        assert_eq!(preview.pruned_entries, 0);
+
+        let rescan = scan_deployment_target_internal(&store, &target.id).unwrap();
+        assert!(rescan.complete);
+        assert_eq!(rescan.pruned_entries, 0);
+
+        let fresh_store = SkillStore::new(&db_path).unwrap();
+        assert!(scan_deployment_target_internal(&fresh_store, &target.id).unwrap().complete);
+        let entries_after = fresh_store.list_target_entries(Some(&target.id)).unwrap();
+        assert_eq!(
+            entries_after.len(),
+            1,
+            "Straße -> STRASSE replacement on a case-insensitive volume must update the single row in place, got: {:?}",
+            entries_after
+                .iter()
+                .map(|e| (&e.relative_path, e.user_disposition))
+                .collect::<Vec<_>>()
+        );
+        let after = &entries_after[0];
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.first_seen_at, before.first_seen_at);
+        assert_eq!(after.user_disposition, UserDisposition::Ignored);
+        assert_eq!(after.relative_path, ss_upper);
+    }
+
     #[test]
     fn signoff_coexisting_eszett_and_ss_dirs_preserve_both_ids_and_dispositions() {
         let scratch = Scratch::new();
@@ -5861,6 +5948,9 @@ mod tests {
         let root = scratch.path().join("hermes-coexist-eszett");
         write_skill(&root.join(eszett), "strasse-eszett", "# eszett body");
         write_skill(&root.join(ss_upper), "strasse-upper", "# upper body");
+        if !host_fs_supports_distinct_siblings(&root, eszett, ss_upper) {
+            return;
+        }
 
         let target = register_agent_instance_target_internal(
             &store,
@@ -6087,6 +6177,9 @@ mod tests {
         let ss_upper = "STRASSE";
         let root = scratch.path().join("hermes-non-skill-sibling");
         write_skill(&root.join(eszett), "strasse-eszett", "# eszett body");
+        if !host_fs_supports_distinct_siblings(&root, eszett, ss_upper) {
+            return;
+        }
 
         let target = register_agent_instance_target_internal(
             &store,
@@ -6171,6 +6264,9 @@ mod tests {
         let root = scratch.path().join("hermes-folded-dep-remove");
         write_skill(&root.join(eszett), "strasse-dep-lib", "# shared dep content");
         write_skill(&root.join(ss_upper), "strasse-dep-lib", "# shared dep content");
+        if !host_fs_supports_distinct_siblings(&root, eszett, ss_upper) {
+            return;
+        }
 
         let target = register_agent_instance_target_internal(
             &store,
@@ -6310,6 +6406,9 @@ mod tests {
             "strasse-vanished-lib",
             "# vanished test body",
         );
+        if !host_fs_supports_distinct_siblings(&root_inbox_link, eszett, ss_upper) {
+            return;
+        }
         let target_inbox_link = register_agent_instance_target_internal(
             &store,
             "hermes",
