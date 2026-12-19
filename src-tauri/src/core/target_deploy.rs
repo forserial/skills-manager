@@ -40,7 +40,7 @@ use crate::core::target_sync::safety::{
 use crate::core::target_sync::{self, TargetSyncState};
 use crate::core::{
     content_hash, deployment_diagnostics, file_watcher, scenario_service, skill_metadata,
-    sync_engine, tool_adapters, tool_service,
+    sync_engine, tool_adapters,
 };
 
 const MAX_LOCK_RELOAD_ATTEMPTS: usize = 4;
@@ -190,6 +190,61 @@ fn ensure_target_root_preflight(path: &str) -> Result<(), AppError> {
     }
 }
 
+/// Strict fail-closed preflight for a `GlobalAgent` adapter's candidate
+/// install-detection and `skills_dir` paths BEFORE selecting a candidate or
+/// calling `is_installed()` (`R2-05`).
+fn preflight_global_adapter_paths(
+    adapter: &tool_adapters::ToolAdapter,
+    check_detect_dirs: bool,
+    check_skills_candidates: bool,
+) -> Result<(), AppError> {
+    if check_detect_dirs {
+        for detect_path in adapter.detect_dir_candidates() {
+            let raw = detect_path.to_string_lossy();
+            ensure_target_root_preflight(&raw)?;
+        }
+    }
+    if check_skills_candidates {
+        for candidate in adapter.skills_dir_candidates() {
+            let raw = candidate.to_string_lossy();
+            ensure_target_root_preflight(&raw)?;
+        }
+    }
+    Ok(())
+}
+
+/// Preflight every candidate directory for `target` and return its effective
+/// `skills_dir` strictly from the captured [`tool_adapters::GlobalToolSettingsSnapshot`]
+/// (`R2-05`, `R2-09`).
+fn preflight_and_resolve_target_skills_dir(
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
+    target: &DeploymentTargetRecord,
+    check_detect_dirs: bool,
+) -> Result<String, AppError> {
+    let uses_global_placeholder = target.kind == TargetKind::GlobalAgent
+        && target.instance_key.is_none()
+        && target.skills_dir.trim().starts_with("global://");
+
+    if uses_global_placeholder {
+        if let Some(adapter) = tool_settings.find_adapter(&target.agent_key) {
+            preflight_global_adapter_paths(&adapter, check_detect_dirs, true)?;
+            let effective = adapter.skills_dir().to_string_lossy().to_string();
+            ensure_target_root_preflight(&effective)?;
+            return Ok(effective);
+        }
+    } else if target.kind == TargetKind::GlobalAgent
+        && target.instance_key.is_none()
+        && check_detect_dirs
+    {
+        if let Some(adapter) = tool_settings.find_adapter(&target.agent_key) {
+            preflight_global_adapter_paths(&adapter, true, false)?;
+        }
+    }
+
+    ensure_target_root_preflight(&target.skills_dir)?;
+    Ok(target.skills_dir.clone())
+}
+
 /// Fail-closed ancestor preflight for a concrete target slot path (`dest_path`
 /// or `disabled_dest`) before containment checks (`R2-05`).
 ///
@@ -286,16 +341,17 @@ fn attach_rollback_notes(mut err: AppError, notes: Vec<String>) -> AppError {
     err
 }
 
-/// Atomic SQLite read snapshot of the primary target and every registered
-/// target's `(DeploymentTargetRecord, target_mutation_epoch)` captured at
-/// locked reload (or dry-run entry) and reused throughout planning and CAS
-/// fence construction (`R2-09`).
+/// Atomic SQLite read snapshot of the primary target, every registered target's
+/// `(DeploymentTargetRecord, target_mutation_epoch)`, and global `ToolAdapter`
+/// settings captured at locked reload (or dry-run entry) and reused throughout
+/// planning and CAS fence construction (`R2-09`).
 #[derive(Debug, Clone)]
 struct TargetPlanningSnapshot {
     target: DeploymentTargetRecord,
     is_unseeded_shared: bool,
     observed_epoch: u64,
     all_targets_with_epochs: Vec<(DeploymentTargetRecord, u64)>,
+    tool_settings: tool_adapters::GlobalToolSettingsSnapshot,
 }
 
 impl TargetPlanningSnapshot {
@@ -307,9 +363,48 @@ impl TargetPlanningSnapshot {
     }
 }
 
-/// Snapshot of a target's configuration and `target_mutation_epoch` captured
-/// atomically with the target records used to build the plan and verified via
-/// CAS before disk mutation and inside `in_write_transaction` (`R2-09`).
+/// Snapshot of the `settings`-backed adapter configuration governing a primary
+/// `GlobalAgent` target's effective root and enabled state (`R2-09`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GlobalAdapterFence {
+    agent_key: String,
+    uses_global_placeholder: bool,
+    adapter_present: bool,
+    is_custom: bool,
+    override_skills_dir: Option<String>,
+    custom_tool_def: Option<tool_adapters::CustomToolDef>,
+    effective_skills_dir: String,
+    tool_disabled: bool,
+}
+
+impl GlobalAdapterFence {
+    fn from_snapshot(
+        tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
+        target: &DeploymentTargetRecord,
+    ) -> Option<Self> {
+        if target.kind != TargetKind::GlobalAgent || target.instance_key.is_some() {
+            return None;
+        }
+        let adapter = tool_settings.find_adapter(&target.agent_key);
+        let uses_global_placeholder = target.skills_dir.trim().starts_with("global://");
+        let effective_skills_dir = effective_target_skills_dir_from_settings(tool_settings, target);
+        Some(Self {
+            agent_key: target.agent_key.clone(),
+            uses_global_placeholder,
+            adapter_present: adapter.is_some(),
+            is_custom: adapter.as_ref().is_some_and(|a| a.is_custom),
+            override_skills_dir: adapter.and_then(|a| a.override_skills_dir),
+            custom_tool_def: tool_settings.custom_tool_def(&target.agent_key).cloned(),
+            effective_skills_dir,
+            tool_disabled: tool_settings.is_tool_disabled(&target.agent_key),
+        })
+    }
+}
+
+/// Snapshot of a target's configuration, `target_mutation_epoch`, and any
+/// `GlobalAgent` adapter settings captured atomically with the target records
+/// used to build the plan and verified via CAS before disk mutation and inside
+/// `in_write_transaction` (`R2-09`).
 #[derive(Debug, Clone)]
 struct PlannedTargetFence {
     target_id: String,
@@ -318,6 +413,7 @@ struct PlannedTargetFence {
     skills_dir: String,
     disabled_dir: Option<String>,
     observed_epoch: u64,
+    global_adapter: Option<GlobalAdapterFence>,
 }
 
 fn build_target_fences_from_snapshot(
@@ -347,6 +443,10 @@ fn build_target_fences_from_snapshot(
                 skills_dir: snapshot.target.skills_dir.clone(),
                 disabled_dir: snapshot.target.disabled_dir.clone(),
                 observed_epoch: snapshot.observed_epoch,
+                global_adapter: GlobalAdapterFence::from_snapshot(
+                    &snapshot.tool_settings,
+                    &snapshot.target,
+                ),
             });
             continue;
         }
@@ -367,6 +467,7 @@ fn build_target_fences_from_snapshot(
             skills_dir: rec.skills_dir.clone(),
             disabled_dir: rec.disabled_dir.clone(),
             observed_epoch: *epoch,
+            global_adapter: GlobalAdapterFence::from_snapshot(&snapshot.tool_settings, rec),
         });
     }
     Ok(fences)
@@ -389,6 +490,12 @@ fn verify_target_fences_in_conn(
     conn: &rusqlite::Connection,
     fences: &[PlannedTargetFence],
 ) -> rusqlite::Result<Result<(), String>> {
+    let current_tool_settings = if fences.iter().any(|f| f.global_adapter.is_some()) {
+        Some(tool_adapters::GlobalToolSettingsSnapshot::read_in_conn(conn)?)
+    } else {
+        None
+    };
+
     for fence in fences {
         let current = target_registry::get_deployment_target_in_conn(conn, &fence.target_id)?;
         let current_epoch =
@@ -425,6 +532,44 @@ fn verify_target_fences_in_conn(
                 "Target '{}' was disabled concurrently after planning; retry",
                 fence.target_id
             )));
+        }
+
+        if let (Some(expected_global), Some(tool_settings)) =
+            (&fence.global_adapter, &current_tool_settings)
+        {
+            let current_adapter = tool_settings.find_adapter(&expected_global.agent_key);
+            let current_adapter_present = current_adapter.is_some();
+            let current_is_custom = current_adapter.as_ref().is_some_and(|a| a.is_custom);
+            let current_override = current_adapter.and_then(|a| a.override_skills_dir);
+            let current_custom_def = tool_settings.custom_tool_def(&expected_global.agent_key);
+            let current_tool_disabled = tool_settings.is_tool_disabled(&expected_global.agent_key);
+
+            if current_adapter_present != expected_global.adapter_present
+                || current_is_custom != expected_global.is_custom
+                || current_override != expected_global.override_skills_dir
+                || current_custom_def != expected_global.custom_tool_def.as_ref()
+            {
+                return Ok(Err(format!(
+                    "Target '{}' global adapter configuration changed concurrently after planning; retry",
+                    fence.target_id
+                )));
+            }
+            if current_tool_disabled != expected_global.tool_disabled {
+                return Ok(Err(format!(
+                    "Target '{}' global tool enabled status changed concurrently after planning; retry",
+                    fence.target_id
+                )));
+            }
+            if expected_global.uses_global_placeholder {
+                if let Some(ref cur_override) = current_override {
+                    if cur_override != &expected_global.effective_skills_dir {
+                        return Ok(Err(format!(
+                            "Target '{}' effective global root changed concurrently after planning; retry",
+                            fence.target_id
+                        )));
+                    }
+                }
+            }
         }
     }
     Ok(Ok(()))
@@ -467,16 +612,17 @@ fn resolve_deploy_target_snapshot(
     store: &SkillStore,
     target_id: &str,
 ) -> Result<TargetPlanningSnapshot, AppError> {
-    let (primary, primary_epoch, all_targets_with_epochs) = store
+    let raw = store
         .snapshot_deployment_targets_with_epochs(target_id)
         .map_err(AppError::db)?;
 
-    if let Some((target, observed_epoch)) = primary {
+    if let Some((target, observed_epoch)) = raw.primary {
         return Ok(TargetPlanningSnapshot {
             target,
             is_unseeded_shared: false,
             observed_epoch,
-            all_targets_with_epochs,
+            all_targets_with_epochs: raw.all_targets_with_epochs,
+            tool_settings: raw.tool_settings,
         });
     }
 
@@ -486,8 +632,9 @@ fn resolve_deploy_target_snapshot(
         return Ok(TargetPlanningSnapshot {
             target: preview,
             is_unseeded_shared: true,
-            observed_epoch: primary_epoch,
-            all_targets_with_epochs,
+            observed_epoch: raw.primary_epoch,
+            all_targets_with_epochs: raw.all_targets_with_epochs,
+            tool_settings: raw.tool_settings,
         });
     }
 
@@ -496,8 +643,11 @@ fn resolve_deploy_target_snapshot(
     )))
 }
 
-fn effective_target_skills_dir(store: &SkillStore, target: &DeploymentTargetRecord) -> String {
-    skill_identity::effective_target_skills_dir(store, target)
+fn effective_target_skills_dir_from_settings(
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
+    target: &DeploymentTargetRecord,
+) -> String {
+    skill_identity::effective_target_skills_dir_from_settings(tool_settings, target)
 }
 
 /// Collect `target.id` plus every registered target sharing the same physical
@@ -505,11 +655,11 @@ fn effective_target_skills_dir(store: &SkillStore, target: &DeploymentTargetReco
 /// serializes all physical readers under `RepoLock -> sorted TargetLockLease`
 /// (`AGY-W8-W1-1`, `CODEX-W8-W1-3`, `CODEX-W8-W1-6`, `R2-07`).
 fn collect_sharing_target_ids(
-    store: &SkillStore,
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
     target: &DeploymentTargetRecord,
     all_targets: &[(DeploymentTargetRecord, u64)],
 ) -> Vec<String> {
-    let active_dir = effective_target_skills_dir(store, target);
+    let active_dir = effective_target_skills_dir_from_settings(tool_settings, target);
     let mut target_root_paths: Vec<PathBuf> = Vec::new();
     if !active_dir.trim().is_empty() {
         target_root_paths.push(PathBuf::from(&active_dir));
@@ -525,7 +675,7 @@ fn collect_sharing_target_ids(
         if other.id == target.id {
             continue;
         }
-        let other_active = effective_target_skills_dir(store, other);
+        let other_active = effective_target_skills_dir_from_settings(tool_settings, other);
         let shares_active = !other_active.trim().is_empty()
             && target_root_paths.iter().any(|root| {
                 skill_identity::same_physical_dir_root_non_waking(Path::new(&other_active), root)
@@ -557,8 +707,11 @@ fn acquire_target_lock_and_reload(
 ) -> Result<(TargetMutationLock, TargetPlanningSnapshot, SkillRecord), AppError> {
     for _ in 0..MAX_LOCK_RELOAD_ATTEMPTS {
         let preview_snapshot = resolve_deploy_target_snapshot(store, target_id)?;
-        let preview_skills_dir = effective_target_skills_dir(store, &preview_snapshot.target);
-        ensure_target_root_preflight(&preview_skills_dir)?;
+        let _preview_skills_dir = preflight_and_resolve_target_skills_dir(
+            &preview_snapshot.tool_settings,
+            &preview_snapshot.target,
+            true,
+        )?;
         if let Some(ref disabled_dir) = preview_snapshot.target.disabled_dir {
             if !disabled_dir.trim().is_empty() {
                 ensure_target_root_preflight(disabled_dir)?;
@@ -566,7 +719,7 @@ fn acquire_target_lock_and_reload(
         }
 
         let lock_ids = collect_sharing_target_ids(
-            store,
+            &preview_snapshot.tool_settings,
             &preview_snapshot.target,
             &preview_snapshot.all_targets_with_epochs,
         );
@@ -574,8 +727,11 @@ fn acquire_target_lock_and_reload(
             .map_err(|e| AppError::io(format!("{e:#}")))?;
 
         let reloaded_snapshot = resolve_deploy_target_snapshot(store, target_id)?;
-        let reloaded_skills_dir = effective_target_skills_dir(store, &reloaded_snapshot.target);
-        ensure_target_root_preflight(&reloaded_skills_dir)?;
+        let _reloaded_skills_dir = preflight_and_resolve_target_skills_dir(
+            &reloaded_snapshot.tool_settings,
+            &reloaded_snapshot.target,
+            true,
+        )?;
         if let Some(ref disabled_dir) = reloaded_snapshot.target.disabled_dir {
             if !disabled_dir.trim().is_empty() {
                 ensure_target_root_preflight(disabled_dir)?;
@@ -583,7 +739,7 @@ fn acquire_target_lock_and_reload(
         }
 
         let reloaded_lock_ids = collect_sharing_target_ids(
-            store,
+            &reloaded_snapshot.tool_settings,
             &reloaded_snapshot.target,
             &reloaded_snapshot.all_targets_with_epochs,
         );
@@ -676,8 +832,11 @@ pub fn undeploy_skill_from_target(
             .get_skill_by_id(skill_id)
             .map_err(AppError::db)?
             .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
-        let skills_dir = effective_target_skills_dir(store, &snapshot.target);
-        ensure_target_root_preflight(&skills_dir)?;
+        let _skills_dir = preflight_and_resolve_target_skills_dir(
+            &snapshot.tool_settings,
+            &snapshot.target,
+            true,
+        )?;
         if let Some(ref disabled_dir) = snapshot.target.disabled_dir {
             if !disabled_dir.trim().is_empty() {
                 ensure_target_root_preflight(disabled_dir)?;
@@ -785,9 +944,12 @@ pub fn batch_deploy_to_target(
     opts: TargetDeployOptions,
 ) -> Result<BatchTargetDeployOutcome, AppError> {
     let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
+    let _skills_dir = preflight_and_resolve_target_skills_dir(
+        &snapshot.tool_settings,
+        &snapshot.target,
+        true,
+    )?;
     let target = snapshot.target;
-    let skills_dir = effective_target_skills_dir(store, &target);
-    ensure_target_root_preflight(&skills_dir)?;
 
     let mut seen = HashSet::new();
     let mut deployed = Vec::new();
@@ -949,7 +1111,8 @@ fn validated_skill_leaf_slug(central_dir: &Path, skill_name: &str) -> Result<Str
 }
 
 fn link_fallback_for_shared_root(
-    store: &SkillStore,
+    all_targets: &[DeploymentTargetRecord],
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
     target: &DeploymentTargetRecord,
     effective_skills_dir: &str,
 ) -> sync_engine::LinkFallback {
@@ -961,15 +1124,13 @@ fn link_fallback_for_shared_root(
 
     let root_key = skill_identity::canonical_wsl_or_local_dir_key(effective_skills_dir);
     if !root_key.is_empty() {
-        if let Ok(all_targets) = store.list_deployment_targets() {
-            for other in all_targets {
-                let other_dir = effective_target_skills_dir(store, &other);
-                if skill_identity::canonical_wsl_or_local_dir_key(&other_dir) == root_key
-                    && (other.agent_key == sync_engine::ANTIGRAVITY
-                        || other.agent_key == target_registry::SHARED_USER_AGENTS_KEY)
-                {
-                    return sync_engine::LinkFallback::Copy;
-                }
+        for other in all_targets {
+            let other_dir = effective_target_skills_dir_from_settings(tool_settings, other);
+            if skill_identity::canonical_wsl_or_local_dir_key(&other_dir) == root_key
+                && (other.agent_key == sync_engine::ANTIGRAVITY
+                    || other.agent_key == target_registry::SHARED_USER_AGENTS_KEY)
+            {
+                return sync_engine::LinkFallback::Copy;
             }
         }
     }
@@ -979,6 +1140,8 @@ fn link_fallback_for_shared_root(
 
 fn resolve_target_sync_mode(
     store: &SkillStore,
+    all_targets: &[DeploymentTargetRecord],
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
     target: &DeploymentTargetRecord,
     effective_skills_dir: &str,
     opts: &TargetDeployOptions,
@@ -1014,7 +1177,12 @@ fn resolve_target_sync_mode(
                 )));
             }
         }
-        let fallback = link_fallback_for_shared_root(store, target, effective_skills_dir);
+        let fallback = link_fallback_for_shared_root(
+            all_targets,
+            tool_settings,
+            target,
+            effective_skills_dir,
+        );
         return Ok((global_mode, fallback));
     }
 
@@ -1030,7 +1198,8 @@ fn resolve_target_sync_mode(
         sync_engine::configured_sync_mode(configured.as_deref())
     };
 
-    let fallback = link_fallback_for_shared_root(store, target, effective_skills_dir);
+    let fallback =
+        link_fallback_for_shared_root(all_targets, tool_settings, target, effective_skills_dir);
     Ok((desired, fallback))
 }
 
@@ -1111,6 +1280,7 @@ fn check_target_protection_guard(
 fn check_cross_reader_external_or_vendor_entries(
     store: &SkillStore,
     all_targets: &[DeploymentTargetRecord],
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
     dest_path: &Path,
     skill: &SkillRecord,
     selected_target: &DeploymentTargetRecord,
@@ -1130,7 +1300,7 @@ fn check_cross_reader_external_or_vendor_entries(
         let Some(entry_target) = target_by_id.get(entry.target_id.as_str()) else {
             continue;
         };
-        let entry_root = effective_target_skills_dir(store, entry_target);
+        let entry_root = effective_target_skills_dir_from_settings(tool_settings, entry_target);
         if entry_root.trim().is_empty() {
             continue;
         }
@@ -1246,15 +1416,19 @@ fn plan_target_deploy(
             )));
         }
         let tool = target.agent_key.as_str();
-        let adapter = tool_adapters::find_adapter_with_store(store, tool)
+        let adapter = snapshot
+            .tool_settings
+            .find_adapter(tool)
             .ok_or_else(|| AppError::not_found(format!("Unknown tool: {tool}")))?;
+        let uses_global_placeholder = target.skills_dir.trim().starts_with("global://");
+        preflight_global_adapter_paths(&adapter, true, uses_global_placeholder)?;
         if !adapter.is_installed() {
             return Err(AppError::not_found(format!(
                 "{} is not installed",
                 adapter.display_name
             )));
         }
-        if tool_service::get_disabled_tools(store).contains(&tool.to_string()) {
+        if snapshot.tool_settings.is_tool_disabled(tool) {
             return Err(AppError::invalid_input(format!(
                 "{} is disabled",
                 adapter.display_name
@@ -1262,14 +1436,21 @@ fn plan_target_deploy(
         }
     }
 
-    let effective_skills_dir = effective_target_skills_dir(store, target);
-    ensure_target_root_preflight(&effective_skills_dir)?;
+    let effective_skills_dir =
+        preflight_and_resolve_target_skills_dir(&snapshot.tool_settings, target, true)?;
+    let all_targets = snapshot.all_targets();
 
     let central_dir = safety::validated_library_dir(&skill.name, &skill.central_path)
         .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
 
-    let (desired_mode, fallback) =
-        resolve_target_sync_mode(store, target, &effective_skills_dir, opts)?;
+    let (desired_mode, fallback) = resolve_target_sync_mode(
+        store,
+        &all_targets,
+        &snapshot.tool_settings,
+        target,
+        &effective_skills_dir,
+        opts,
+    )?;
 
     let target_deployments = store
         .list_deployments_for_target(&target.id)
@@ -1446,14 +1627,13 @@ fn plan_target_deploy(
         }
     }
 
-    let all_targets = snapshot.all_targets();
-
     // Cross-reader `ExternalOwned` / `VendorBundled` enforcement across EVERY
     // target physically mapping to `dest_path`, even when a managed row exists
     // (`CODEX-W8-W1-8`, `R2-11`).
     check_cross_reader_external_or_vendor_entries(
         store,
         &all_targets,
+        &snapshot.tool_settings,
         &dest_path,
         skill,
         target,
@@ -1466,7 +1646,8 @@ fn plan_target_deploy(
         if other_target.id == target.id {
             continue;
         }
-        let other_root = effective_target_skills_dir(store, other_target);
+        let other_root =
+            effective_target_skills_dir_from_settings(&snapshot.tool_settings, other_target);
         if !other_root.trim().is_empty()
             && other_root != effective_skills_dir
             && skill_identity::same_physical_dir_root_non_waking(
@@ -1673,7 +1854,7 @@ fn plan_target_deploy(
             }
         }
         Some(owner_dep) => plan_existing_owner_action(
-            store,
+            &snapshot.tool_settings,
             owner_dep,
             owned_dep.is_some(),
             existing_legacy_row,
@@ -1700,7 +1881,7 @@ fn plan_target_deploy(
         if other.id == target.id {
             continue;
         }
-        let other_root = effective_target_skills_dir(store, other);
+        let other_root = effective_target_skills_dir_from_settings(&snapshot.tool_settings, other);
         let shares_root = (!other_root.trim().is_empty()
             && skill_identity::same_physical_dir_root_non_waking(
                 Path::new(&other_root),
@@ -1745,7 +1926,7 @@ fn plan_target_deploy(
 
 #[allow(clippy::too_many_arguments)]
 fn plan_existing_owner_action(
-    store: &SkillStore,
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
     owner_dep: &DeploymentRecord,
     target_owns_row: bool,
     existing_legacy_row: Option<&SkillTargetRecord>,
@@ -1784,7 +1965,7 @@ fn plan_existing_owner_action(
                 .map(|rec| (*rec).clone())
                 .unwrap_or_else(|| target.clone())
         };
-        let owner_root = effective_target_skills_dir(store, &owner_target);
+        let owner_root = effective_target_skills_dir_from_settings(tool_settings, &owner_target);
         let observed = target_sync::observe_deployment_for_deploy(
             owner_dep,
             &owner_target,
@@ -2947,8 +3128,8 @@ fn plan_target_undeploy(
     opts: &TargetUndeployOptions,
 ) -> Result<Option<UnifiedUndeployPlan>, AppError> {
     let target = &snapshot.target;
-    let effective_skills_dir = effective_target_skills_dir(store, target);
-    ensure_target_root_preflight(&effective_skills_dir)?;
+    let effective_skills_dir =
+        preflight_and_resolve_target_skills_dir(&snapshot.tool_settings, target, true)?;
     let mut matched_deps: Vec<DeploymentRecord> = store
         .list_deployments_for_target(&target.id)
         .map_err(AppError::db)?
@@ -3140,6 +3321,7 @@ fn plan_target_undeploy(
             check_cross_reader_external_or_vendor_entries(
                 store,
                 &all_targets,
+                &snapshot.tool_settings,
                 &dest_path,
                 skill,
                 target,
@@ -3175,7 +3357,8 @@ fn plan_target_undeploy(
                 if other.id == target.id {
                     continue;
                 }
-                let other_root = effective_target_skills_dir(store, other);
+                let other_root =
+                    effective_target_skills_dir_from_settings(&snapshot.tool_settings, other);
                 let shares = (!other_root.trim().is_empty()
                     && skill_identity::same_physical_dir_root_non_waking(
                         Path::new(&other_root),
@@ -3451,11 +3634,16 @@ impl PendingUndeployRemoval {
             // Restore ONLY into a vacant destination slot (`R2-06`).
             if let Err(restore_err) = sync_engine::rename_noreplace(&backup, dest) {
                 let preserved = park_undeploy_backup(dest, &backup);
+                let restore_detail = if restore_err.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("destination is now occupied ({restore_err})")
+                } else {
+                    format!("could not restore exclusively into destination ({restore_err})")
+                };
                 return Err(conflict_single(
                     dest,
                     "changed externally after undeploy planning",
                     format!(
-                        "Refusing to undeploy '{}': directory or link changed externally after planning and destination is now occupied ({restore_err}); moved entry preserved at {}",
+                        "Refusing to undeploy '{}': directory or link changed externally after planning and {restore_detail}; moved entry preserved at {}",
                         dest.display(),
                         preserved.display()
                     ),
@@ -7547,6 +7735,743 @@ mod tests {
                 "occupied empty directory at dest must keep its exact OS physical entry identity"
             );
             assert!(fs::read_dir(&dest).unwrap().next().is_none());
+
+            let recovery_dir = extract_preserved_path(&err.message);
+            assert!(
+                recovery_dir.join("SKILL.md").exists(),
+                "saved backup copy must exist at reported recovery path {}",
+                recovery_dir.display()
+            );
+            assert_eq!(
+                store.list_deployments_for_target(&target.id).unwrap().len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn reviewer_delta_global_root_changes_after_planning() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let first = scratch.path().join("global-first");
+        let second = scratch.path().join("global-second");
+        let third = scratch.path().join("global-third");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::create_dir_all(&third).unwrap();
+
+        let register_custom_root = |dir: &Path| {
+            let defs = vec![tool_adapters::CustomToolDef {
+                key: "review_global".to_string(),
+                display_name: "Review Global".to_string(),
+                skills_dir: dir.to_string_lossy().to_string(),
+                project_relative_skills_dir: None,
+                category: tool_adapters::ToolCategory::Coding,
+                icon: None,
+            }];
+            store
+                .set_setting("custom_tools", &serde_json::to_string(&defs).unwrap())
+                .unwrap();
+        };
+        register_custom_root(&first);
+
+        let target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:review_global".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "review_global".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Review Global".to_string(),
+                skills_dir: "global://review_global".to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        let skill = create_skill(&store, "sk-delta-r209", "demo", "demo", "v1");
+
+        // 1. Exact Codex probe: plan under lock pointing at `first`, switch to
+        //    `second` via `commands::tools::apply_tool_skills_dir`, then execute ->
+        //    MUST fail closed with TargetConflict, leaving both dirs untouched
+        //    and zero deployment rows committed.
+        {
+            let (_lock, snapshot, reloaded_skill) = acquire_target_lock_and_reload(
+                &store,
+                &target.id,
+                &skill.id,
+                "delta r209 after planning",
+            )
+            .unwrap();
+            let plan = plan_target_deploy(
+                &store,
+                &reloaded_skill,
+                &snapshot,
+                &TargetDeployOptions::default(),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                PathBuf::from(&plan.effective_skills_dir),
+                first,
+                "plan must resolve global:// placeholder from snapshot"
+            );
+
+            crate::commands::tools::apply_tool_skills_dir(
+                &store,
+                "review_global",
+                &second.to_string_lossy(),
+            )
+            .unwrap();
+            assert_eq!(
+                tool_adapters::find_adapter_with_store(&store, "review_global")
+                    .unwrap()
+                    .skills_dir(),
+                second
+            );
+
+            let err = execute_deploy_plan(
+                &store,
+                &reloaded_skill,
+                &snapshot.target,
+                snapshot.is_unseeded_shared,
+                &TargetDeployOptions::default(),
+                plan,
+            )
+            .expect_err("global adapter root change after planning must fail with TargetConflict");
+            assert_eq!(err.kind, ErrorKind::TargetConflict);
+            assert!(!first.join("demo").exists(), "stale first root must remain untouched");
+            assert!(!second.join("demo").exists(), "new second root must remain untouched");
+            assert!(
+                store.list_deployments_for_target(&target.id).unwrap().is_empty(),
+                "zero deployment rows may be committed on refused deploy"
+            );
+            assert!(
+                store.get_all_targets().unwrap().is_empty(),
+                "zero legacy skill_targets rows may be committed on refused deploy"
+            );
+        }
+
+        // 2. Retarget via `apply_tool_skills_dir` BETWEEN locked reload and planning:
+        //    planner must use the snapshot (`second`) and executor must reject
+        //    with TargetConflict when DB now points to `third`.
+        {
+            let (_lock, snapshot, reloaded_skill) = acquire_target_lock_and_reload(
+                &store,
+                &target.id,
+                &skill.id,
+                "delta r209 between reload and plan",
+            )
+            .unwrap();
+
+            crate::commands::tools::apply_tool_skills_dir(
+                &store,
+                "review_global",
+                &third.to_string_lossy(),
+            )
+            .unwrap();
+
+            let plan = plan_target_deploy(
+                &store,
+                &reloaded_skill,
+                &snapshot,
+                &TargetDeployOptions::default(),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                PathBuf::from(&plan.effective_skills_dir),
+                second,
+                "planner must resolve effective global root strictly from the locked snapshot"
+            );
+
+            let err = execute_deploy_plan(
+                &store,
+                &reloaded_skill,
+                &snapshot.target,
+                snapshot.is_unseeded_shared,
+                &TargetDeployOptions::default(),
+                plan,
+            )
+            .expect_err("retarget between locked reload and planning must fail with TargetConflict");
+            assert_eq!(err.kind, ErrorKind::TargetConflict);
+            assert!(!second.join("demo").exists());
+            assert!(!third.join("demo").exists());
+            assert!(store.list_deployments_for_target(&target.id).unwrap().is_empty());
+        }
+
+        // 3. Retarget AFTER Phase 1 disk publish (before Phase 3 write tx):
+        //    Phase 3 CAS check must fail closed AND roll back the published copy cleanly.
+        {
+            let store_for_hook = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+            let first_str = first.to_string_lossy().to_string();
+            let _hook = AfterDeployPublishHookGuard::set(move |_dest| {
+                crate::commands::tools::apply_tool_skills_dir(
+                    &store_for_hook,
+                    "review_global",
+                    &first_str,
+                )
+                .unwrap();
+            });
+
+            let err = deploy_skill_to_target(
+                &store,
+                &skill.id,
+                &target.id,
+                TargetDeployOptions::default(),
+            )
+            .expect_err("global retarget after publish must fail in Phase 3 CAS");
+            drop(_hook);
+
+            assert_eq!(err.kind, ErrorKind::TargetConflict);
+            assert!(
+                !third.join("demo").exists(),
+                "published copy at stale third root must roll back cleanly"
+            );
+            assert!(!first.join("demo").exists());
+            assert!(store.list_deployments_for_target(&target.id).unwrap().is_empty());
+        }
+
+        // 4. Deploy cleanly to `first`, then verify both repeat `already_current`
+        //    deploy and `undeploy` reject global settings retargeting (`apply_tool_skills_dir`
+        //    and direct settings update) with TargetConflict.
+        let deployed = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(deployed.changed);
+        assert!(first.join("demo").join("SKILL.md").exists());
+
+        // 4a. Repeat `already_current` deploy after settings retarget to `second`.
+        {
+            let (_lock, snapshot, reloaded_skill) = acquire_target_lock_and_reload(
+                &store,
+                &target.id,
+                &skill.id,
+                "delta r209 repeat already_current",
+            )
+            .unwrap();
+            let plan = plan_target_deploy(
+                &store,
+                &reloaded_skill,
+                &snapshot,
+                &TargetDeployOptions::default(),
+                &[],
+            )
+            .unwrap();
+            assert!(plan.already_current);
+
+            register_custom_root(&second);
+            let err = execute_deploy_plan(
+                &store,
+                &reloaded_skill,
+                &snapshot.target,
+                snapshot.is_unseeded_shared,
+                &TargetDeployOptions::default(),
+                plan,
+            )
+            .expect_err("repeat already_current deploy must reject global settings retarget");
+            assert_eq!(err.kind, ErrorKind::TargetConflict);
+            assert!(first.join("demo").join("SKILL.md").exists());
+            assert!(!second.join("demo").exists());
+        }
+
+        // 4b. Undeploy after global settings retarget (both direct settings change
+        //     and `apply_tool_skills_dir` path change).
+        register_custom_root(&first);
+        {
+            let (_lock, snapshot, reloaded_skill) = acquire_target_lock_and_reload(
+                &store,
+                &target.id,
+                &skill.id,
+                "delta r209 undeploy retarget",
+            )
+            .unwrap();
+            let plan = plan_target_undeploy(
+                &store,
+                &reloaded_skill,
+                &snapshot,
+                &TargetUndeployOptions::default(),
+            )
+            .unwrap()
+            .expect("undeploy plan should exist");
+
+            register_custom_root(&second);
+            let err = execute_undeploy_plan(&store, &reloaded_skill, &snapshot.target, plan)
+                .expect_err("undeploy must reject global settings retarget");
+            assert_eq!(err.kind, ErrorKind::TargetConflict);
+            assert!(
+                first.join("demo").join("SKILL.md").exists(),
+                "deployed copy at first must remain untouched on refused undeploy"
+            );
+            assert_eq!(store.list_deployments_for_target(&target.id).unwrap().len(), 1);
+        }
+
+        // 4c. Disabling the global tool via `disabled_tools` after planning must
+        //     also fail closed with TargetConflict.
+        register_custom_root(&first);
+        {
+            let (_lock, snapshot, reloaded_skill) = acquire_target_lock_and_reload(
+                &store,
+                &target.id,
+                &skill.id,
+                "delta r209 disable tool after plan",
+            )
+            .unwrap();
+            let plan = plan_target_deploy(
+                &store,
+                &reloaded_skill,
+                &snapshot,
+                &TargetDeployOptions::default(),
+                &[],
+            )
+            .unwrap();
+
+            store
+                .set_setting(
+                    "disabled_tools",
+                    &serde_json::to_string(&vec!["review_global"]).unwrap(),
+                )
+                .unwrap();
+
+            let err = execute_deploy_plan(
+                &store,
+                &reloaded_skill,
+                &snapshot.target,
+                snapshot.is_unseeded_shared,
+                &TargetDeployOptions::default(),
+                plan,
+            )
+            .expect_err("disabling global tool after planning must fail with TargetConflict");
+            assert_eq!(err.kind, ErrorKind::TargetConflict);
+        }
+    }
+
+    #[test]
+    fn reviewer_delta_builtin_root_preflight_precedes_adapter_stat() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let skill = create_skill(&store, "sk-delta-r205", "builtin-budget", "builtin-budget", "v1");
+
+        let home_dir = scratch.path().join("home");
+        let cursor_dir = home_dir.join(".cursor");
+        fs::create_dir_all(&cursor_dir).unwrap();
+
+        // Place an 18-hop (> MAX_LINK_HOPS = 16) local directory-symlink chain
+        // at `<scratch-home>/.cursor/skills` ending at `offline_root`.
+        let offline_root = scratch.path().join("offline_builtin_terminal");
+        fs::create_dir_all(&offline_root).unwrap();
+        let mut prev = offline_root.clone();
+        for idx in (1..18).rev() {
+            let link = scratch.path().join(format!("cursor_hop_{idx}"));
+            create_dir_link_for_test(&prev, &link);
+            prev = link;
+        }
+        let cursor_skills_link = cursor_dir.join("skills");
+        create_dir_link_for_test(&prev, &cursor_skills_link);
+
+        // Register the unoverridden built-in Cursor global target (`global://cursor`).
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:cursor".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "cursor".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Cursor".to_string(),
+                skills_dir: "global://cursor".to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let _offline = skill_identity::OfflineRootGuard::new(vec![offline_root.clone()]);
+        assert!(matches!(
+            skill_identity::resolve_path_non_waking(&cursor_skills_link, true, true),
+            NonWakingPathStatus::HopLimitOrLoop { .. }
+        ));
+
+        let _ = safety::take_fs_probes();
+        let log_guard = skill_identity::FsAccessLogGuard::start();
+
+        // 1. Public deploy (dry-run and live) and undeploy (dry-run and live)
+        //    on unoverridden `global:cursor` must fail with InvalidInput.
+        for dry_run in [true, false] {
+            let err = deploy_skill_to_target(
+                &store,
+                &skill.id,
+                "global:cursor",
+                TargetDeployOptions {
+                    dry_run,
+                    ..Default::default()
+                },
+            )
+            .expect_err("over-budget built-in global:cursor deploy must fail closed");
+            assert_eq!(err.kind, ErrorKind::InvalidInput);
+        }
+        for dry_run in [true, false] {
+            let err = undeploy_skill_from_target(
+                &store,
+                &skill.id,
+                "global:cursor",
+                TargetUndeployOptions {
+                    dry_run,
+                    ..Default::default()
+                },
+            )
+            .expect_err("over-budget built-in global:cursor undeploy must fail closed");
+            assert_eq!(err.kind, ErrorKind::InvalidInput);
+        }
+
+        // 2. Direct built-in adapter lookup & install detection must also never
+        //    traverse into the offline terminal directory.
+        let cursor_adapter = tool_adapters::find_adapter_with_store(&store, "cursor")
+            .expect("cursor built-in adapter must exist");
+        assert_eq!(cursor_adapter.skills_dir(), cursor_skills_link);
+        assert!(cursor_adapter.is_installed());
+
+        let containment_probes = safety::take_fs_probes();
+        assert!(
+            containment_probes.is_empty(),
+            "containment must never probe an over-budget built-in root, got: {containment_probes:?}"
+        );
+        let offline_str = offline_root.to_string_lossy();
+        for accessed in log_guard.snapshot() {
+            let ps = accessed.to_string_lossy();
+            assert!(
+                !target_registry::same_platform_path(&ps, &offline_str)
+                    && target_registry::strip_lexical_prefix(&ps, &offline_str).is_none(),
+                "zero OS syscalls may touch offline terminal across adapter lookup/preflight/containment, saw {}",
+                accessed.display()
+            );
+        }
+
+        // 3. Over-budget install-detection root (`<scratch-home>/.claude` itself is
+        //    an 18-hop chain to `offline_root`) must also fail closed with InvalidInput
+        //    and zero terminal access.
+        let mut detect_prev = offline_root.clone();
+        for idx in (1..18).rev() {
+            let link = scratch.path().join(format!("claude_detect_hop_{idx}"));
+            create_dir_link_for_test(&detect_prev, &link);
+            detect_prev = link;
+        }
+        let claude_detect_link = home_dir.join(".claude");
+        create_dir_link_for_test(&detect_prev, &claude_detect_link);
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: "global://claude_code".to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            "global:claude_code",
+            TargetDeployOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .expect_err("over-budget built-in detect dir must fail closed");
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+
+        let claude_adapter = tool_adapters::find_adapter_with_store(&store, "claude_code")
+            .expect("claude_code built-in adapter must exist");
+        assert!(
+            !claude_adapter.is_installed(),
+            "non-waking is_installed must not traverse past hop budget"
+        );
+
+        assert!(safety::take_fs_probes().is_empty());
+        for accessed in log_guard.snapshot() {
+            let ps = accessed.to_string_lossy();
+            assert!(
+                !target_registry::same_platform_path(&ps, &offline_str)
+                    && target_registry::strip_lexical_prefix(&ps, &offline_str).is_none(),
+                "zero OS syscalls may touch offline terminal on detect-dir preflight, saw {}",
+                accessed.display()
+            );
+        }
+    }
+
+    #[test]
+    fn reviewer_delta_r2_06_unsupported_exclusive_dir_rename_preserves_slot_and_reports_backup() {
+        let scratch = central_repo::Scratch::new();
+        let db_path = scratch.path().join("db.sqlite");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let extract_preserved_path = |msg: &str| -> PathBuf {
+            let marker = "preserved at ";
+            let start = msg
+                .rfind(marker)
+                .unwrap_or_else(|| panic!("expected '{marker}' in error message, got: {msg}"))
+                + marker.len();
+            let tail = msg[start..].trim();
+            let cleaned = tail.trim_end_matches(')');
+            PathBuf::from(cleaned)
+        };
+
+        // 1. Direct `rename_noreplace` with `ForceRenameNoreplaceUnsupportedOnDirGuard`:
+        //    - directory -> vacant slot returns `Err(Unsupported)`, neither moved nor created
+        //    - directory -> occupied empty dir returns `Err(Unsupported)`, occupied dir keeps
+        //      its exact OS identity and backup stays intact
+        //    - regular file -> vacant slot STILL succeeds!
+        {
+            let _guard = sync_engine::ForceRenameNoreplaceUnsupportedOnDirGuard::enable();
+
+            let backup_dir = scratch.path().join("r206-unsupported-backup");
+            let vacant_dir = scratch.path().join("r206-unsupported-vacant");
+            let occupied_empty = scratch.path().join("r206-unsupported-occupied");
+            fs::create_dir_all(&backup_dir).unwrap();
+            fs::write(backup_dir.join("SKILL.md"), "backup-unsupported").unwrap();
+            fs::create_dir_all(&occupied_empty).unwrap();
+            let occupied_id_before = skill_identity::physical_entry_id_for_test(&occupied_empty)
+                .expect("occupied empty dir must have physical identity");
+
+            let vacant_err = sync_engine::rename_noreplace(&backup_dir, &vacant_dir)
+                .expect_err("unsupported exclusive dir rename must fail on vacant destination");
+            assert_eq!(vacant_err.kind(), std::io::ErrorKind::Unsupported);
+            assert!(!vacant_dir.exists(), "vacant destination must not be created");
+            assert_eq!(
+                fs::read_to_string(backup_dir.join("SKILL.md")).unwrap(),
+                "backup-unsupported"
+            );
+
+            let occupied_err = sync_engine::rename_noreplace(&backup_dir, &occupied_empty)
+                .expect_err("unsupported exclusive dir rename must fail on occupied destination");
+            assert_eq!(occupied_err.kind(), std::io::ErrorKind::Unsupported);
+            assert_eq!(
+                occupied_id_before,
+                skill_identity::physical_entry_id_for_test(&occupied_empty)
+                    .expect("occupied empty dir must survive")
+            );
+            assert!(fs::read_dir(&occupied_empty).unwrap().next().is_none());
+            assert_eq!(
+                fs::read_to_string(backup_dir.join("SKILL.md")).unwrap(),
+                "backup-unsupported"
+            );
+
+            // Regular file rename_noreplace must still succeed while dir-unsupported guard is active.
+            let file_from = scratch.path().join("r206-file-from.txt");
+            let file_to = scratch.path().join("r206-file-to.txt");
+            fs::write(&file_from, "file-ok").unwrap();
+            sync_engine::rename_noreplace(&file_from, &file_to)
+                .expect("file rename_noreplace must continue to work");
+            assert!(!file_from.exists());
+            assert_eq!(fs::read_to_string(&file_to).unwrap(), "file-ok");
+        }
+
+        // 2. Undeploy copy-mismatch rollback under `ForceRenameNoreplaceUnsupportedOnDirGuard`
+        //    (both vacant destination and occupied empty destination).
+        for (case_idx, occupy_dest) in [(0, false), (1, true)] {
+            let profile_skills = scratch.path().join(format!("hermes-r206-u-mismatch-{case_idx}"));
+            fs::create_dir_all(&profile_skills).unwrap();
+            let target = register_hermes_profile(
+                &store,
+                &format!("instance:hermes:profile:delta-r206-mismatch-{case_idx}"),
+                &profile_skills,
+                Some("copy"),
+            );
+            let skill = create_skill(
+                &store,
+                &format!("sk-delta-r206-m-{case_idx}"),
+                &format!("u-mismatch-{case_idx}"),
+                &format!("u-mismatch-{case_idx}"),
+                "v1",
+            );
+            let deployed = deploy_skill_to_target(
+                &store,
+                &skill.id,
+                &target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            let dest = PathBuf::from(&deployed.target_path);
+
+            let (_lock, snapshot, reloaded_skill) = acquire_target_lock_and_reload(
+                &store,
+                &target.id,
+                &skill.id,
+                "delta r206 unsupported mismatch",
+            )
+            .unwrap();
+            let plan = plan_target_undeploy(
+                &store,
+                &reloaded_skill,
+                &snapshot,
+                &TargetUndeployOptions::default(),
+            )
+            .unwrap()
+            .expect("undeploy plan should exist");
+
+            fs::write(dest.join("notes.txt"), "external-edit-unsupported").unwrap();
+
+            let captured_id = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let captured_id_hook = captured_id.clone();
+            let _hook = AfterUndeploySetAsideHookGuard::set(move |d| {
+                if occupy_dest {
+                    fs::create_dir(d).unwrap();
+                    *captured_id_hook.lock().unwrap() =
+                        skill_identity::physical_entry_id_for_test(d);
+                }
+            });
+            let _unsupported = sync_engine::ForceRenameNoreplaceUnsupportedOnDirGuard::enable();
+
+            let err = execute_undeploy_plan(&store, &reloaded_skill, &snapshot.target, plan)
+                .expect_err("unsupported dir rename during mismatch rollback must fail and park backup");
+            drop(_unsupported);
+            drop(_hook);
+
+            assert_eq!(err.kind, ErrorKind::TargetConflict);
+            if occupy_dest {
+                let id_before = captured_id.lock().unwrap().expect("captured id");
+                let id_after = skill_identity::physical_entry_id_for_test(&dest)
+                    .expect("occupied empty dir must survive");
+                assert_eq!(id_before, id_after);
+                assert!(fs::read_dir(&dest).unwrap().next().is_none());
+            } else {
+                assert!(
+                    !dest.exists(),
+                    "vacant destination must remain untouched when exclusive dir rename is unsupported"
+                );
+            }
+
+            let recovery_dir = extract_preserved_path(&err.message);
+            assert!(
+                recovery_dir.join("SKILL.md").exists(),
+                "saved backup copy must exist at reported recovery path {}",
+                recovery_dir.display()
+            );
+            assert_eq!(
+                fs::read_to_string(recovery_dir.join("notes.txt")).unwrap(),
+                "external-edit-unsupported"
+            );
+            assert_eq!(
+                store.list_deployments_for_target(&target.id).unwrap().len(),
+                1
+            );
+        }
+
+        // 3. Undeploy DB-failure rollback under `ForceRenameNoreplaceUnsupportedOnDirGuard`
+        //    (both vacant destination and occupied empty destination).
+        for (case_idx, occupy_dest) in [(0, false), (1, true)] {
+            let profile_skills = scratch.path().join(format!("hermes-r206-u-dbfail-{case_idx}"));
+            fs::create_dir_all(&profile_skills).unwrap();
+            let target = register_hermes_profile(
+                &store,
+                &format!("instance:hermes:profile:delta-r206-dbfail-{case_idx}"),
+                &profile_skills,
+                Some("copy"),
+            );
+            let skill = create_skill(
+                &store,
+                &format!("sk-delta-r206-d-{case_idx}"),
+                &format!("u-dbfail-{case_idx}"),
+                &format!("u-dbfail-{case_idx}"),
+                "v1",
+            );
+            let deployed = deploy_skill_to_target(
+                &store,
+                &skill.id,
+                &target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            let dest = PathBuf::from(&deployed.target_path);
+
+            let trigger_name = format!("fail_dep_delete_delta_r206_{case_idx}");
+            store
+                .in_write_transaction(|conn| {
+                    conn.execute_batch(&format!(
+                        "CREATE TEMP TRIGGER {trigger_name}
+                         BEFORE DELETE ON deployments
+                         BEGIN
+                             SELECT RAISE(ABORT, 'injected_delta_r206_delete_failure');
+                         END;"
+                    ))?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let captured_id = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let captured_id_hook = captured_id.clone();
+            let _hook = AfterUndeploySetAsideHookGuard::set(move |d| {
+                if occupy_dest {
+                    fs::create_dir(d).unwrap();
+                    *captured_id_hook.lock().unwrap() =
+                        skill_identity::physical_entry_id_for_test(d);
+                }
+            });
+            let _unsupported = sync_engine::ForceRenameNoreplaceUnsupportedOnDirGuard::enable();
+
+            let err = undeploy_skill_from_target(
+                &store,
+                &skill.id,
+                &target.id,
+                TargetUndeployOptions::default(),
+            )
+            .expect_err("DB-failure rollback with unsupported exclusive dir rename must park backup");
+            drop(_unsupported);
+            drop(_hook);
+
+            store
+                .in_write_transaction(|conn| {
+                    conn.execute_batch(&format!("DROP TRIGGER IF EXISTS temp.{trigger_name};"))?;
+                    Ok(())
+                })
+                .unwrap();
+
+            assert_eq!(err.kind, ErrorKind::Database);
+            assert!(
+                err.message.contains("rollback:") && err.message.contains("preserved at "),
+                "DB-failure error must report rollback recovery path, got: {}",
+                err.message
+            );
+            if occupy_dest {
+                let id_before = captured_id.lock().unwrap().expect("captured id");
+                let id_after = skill_identity::physical_entry_id_for_test(&dest)
+                    .expect("occupied empty dir must survive");
+                assert_eq!(id_before, id_after);
+                assert!(fs::read_dir(&dest).unwrap().next().is_none());
+            } else {
+                assert!(
+                    !dest.exists(),
+                    "vacant destination must remain untouched when exclusive dir rename is unsupported"
+                );
+            }
 
             let recovery_dir = extract_preserved_path(&err.message);
             assert!(

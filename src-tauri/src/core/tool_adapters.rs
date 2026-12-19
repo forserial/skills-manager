@@ -1,6 +1,7 @@
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Top-level grouping for sidebar/overview display. Does not affect skill
 /// deployment, sync, or any other backend behavior — purely a UI taxonomy.
@@ -47,7 +48,7 @@ pub struct ToolAdapter {
 }
 
 /// Serializable custom tool definition stored in settings.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomToolDef {
     pub key: String,
     pub display_name: String,
@@ -60,6 +61,16 @@ pub struct CustomToolDef {
     /// e.g. "cursor". `None` falls back to the generic globe icon.
     #[serde(default)]
     pub icon: Option<String>,
+}
+
+/// Non-waking, hop-bounded existence check for adapter candidate and install
+/// detection directories (`R2-05`). Never traverses stopped WSL paths, offline
+/// roots, or >16-hop symlink chains.
+fn path_exists_non_waking(path: &Path) -> bool {
+    matches!(
+        crate::core::skill_identity::resolve_path_non_waking(path, true, false),
+        crate::core::skill_identity::NonWakingPathStatus::Resolved { .. }
+    )
 }
 
 impl ToolAdapter {
@@ -89,11 +100,33 @@ impl ToolAdapter {
     }
 
     fn select_existing_or_default(paths: &[PathBuf]) -> PathBuf {
+        if paths.len() == 1 {
+            return paths[0].clone();
+        }
         paths
             .iter()
-            .find(|path| path.exists())
+            .find(|path| path_exists_non_waking(path))
             .cloned()
             .unwrap_or_else(|| paths[0].clone())
+    }
+
+    /// All candidate skills roots for this adapter (the explicit override when
+    /// configured, otherwise the built-in candidate directories in priority order).
+    pub(crate) fn skills_dir_candidates(&self) -> Vec<PathBuf> {
+        if let Some(ref abs) = self.override_skills_dir {
+            return vec![PathBuf::from(abs)];
+        }
+        Self::candidate_paths(&self.relative_skills_dir)
+    }
+
+    /// Candidate install-detection directories for built-in adapters. Empty for
+    /// custom or path-overridden adapters, which do not probe vendor install state.
+    pub(crate) fn detect_dir_candidates(&self) -> Vec<PathBuf> {
+        if self.is_custom || self.override_skills_dir.is_some() || self.relative_detect_dir.is_empty()
+        {
+            return Vec::new();
+        }
+        Self::candidate_paths(&self.relative_detect_dir)
     }
 
     pub fn skills_dir(&self) -> PathBuf {
@@ -152,7 +185,7 @@ impl ToolAdapter {
         for rel in &self.additional_scan_dirs {
             let candidates = Self::candidate_paths(rel);
             for c in candidates {
-                if c.exists() && !dirs.contains(&c) {
+                if path_exists_non_waking(&c) && !dirs.contains(&c) {
                     dirs.push(c);
                 }
             }
@@ -168,7 +201,7 @@ impl ToolAdapter {
         }
         Self::candidate_paths(&self.relative_detect_dir)
             .iter()
-            .any(|path| path.exists())
+            .any(|path| path_exists_non_waking(path))
     }
 
     /// Whether this adapter's skills_dir has been overridden from the default.
@@ -1051,6 +1084,85 @@ fn custom_tool_adapter(ct: CustomToolDef) -> ToolAdapter {
         is_custom: true,
         recursive_scan: false,
         project_relative_skills_dir: None,
+    }
+}
+
+/// Consistent SQLite `settings` snapshot governing `ToolAdapter` resolution,
+/// `global://<tool>` effective `skills_dir` expansion, and tool enablement
+/// (`R2-09`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GlobalToolSettingsSnapshot {
+    pub custom_tool_paths: HashMap<String, String>,
+    pub custom_tool_project_paths: HashMap<String, String>,
+    pub custom_tools: Vec<CustomToolDef>,
+    pub disabled_tools: Vec<String>,
+}
+
+fn read_setting_in_conn(
+    conn: &rusqlite::Connection,
+    key: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+impl GlobalToolSettingsSnapshot {
+    /// Capture every SQLite `settings` key that affects `ToolAdapter`
+    /// resolution, effective global `skills_dir`, or tool enablement inside
+    /// the caller's read or write transaction (`R2-09`).
+    pub(crate) fn read_in_conn(conn: &rusqlite::Connection) -> rusqlite::Result<Self> {
+        let custom_tool_paths = read_setting_in_conn(conn, "custom_tool_paths")?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        let custom_tool_project_paths = read_setting_in_conn(conn, "custom_tool_project_paths")?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        let custom_tools = read_setting_in_conn(conn, "custom_tools")?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        let disabled_tools = read_setting_in_conn(conn, "disabled_tools")?
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+
+        Ok(Self {
+            custom_tool_paths,
+            custom_tool_project_paths,
+            custom_tools,
+            disabled_tools,
+        })
+    }
+
+    /// Resolve an adapter strictly from this captured snapshot, preserving the
+    /// exact built-in-before-custom precedence of [`find_adapter_with_store`].
+    pub(crate) fn find_adapter(&self, key: &str) -> Option<ToolAdapter> {
+        if let Some(mut adapter) = default_tool_adapters().into_iter().find(|a| a.key == key) {
+            apply_builtin_path_overrides(
+                &mut adapter,
+                &self.custom_tool_paths,
+                &self.custom_tool_project_paths,
+            );
+            return Some(adapter);
+        }
+
+        self.custom_tools
+            .iter()
+            .find(|ct| ct.key == key)
+            .cloned()
+            .map(custom_tool_adapter)
+    }
+
+    /// Raw custom tool definition for `key` from this snapshot, if present.
+    pub(crate) fn custom_tool_def(&self, key: &str) -> Option<&CustomToolDef> {
+        self.custom_tools.iter().find(|ct| ct.key == key)
+    }
+
+    /// Whether `key` is disabled in this snapshot's `disabled_tools` list.
+    pub(crate) fn is_tool_disabled(&self, key: &str) -> bool {
+        self.disabled_tools.iter().any(|item| item == key)
     }
 }
 

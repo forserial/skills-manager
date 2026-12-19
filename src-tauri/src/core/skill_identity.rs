@@ -128,6 +128,25 @@ pub fn folder_slug_from_path(path: &str, fallback: &str) -> String {
     fallback.trim().to_string()
 }
 
+/// Resolve a `DeploymentTargetRecord`'s effective filesystem `skills_dir`
+/// strictly from a captured [`tool_adapters::GlobalToolSettingsSnapshot`],
+/// expanding shipped `global://<tool>` placeholders without re-querying SQLite
+/// (`R2-09`, `R2-13`).
+pub(crate) fn effective_target_skills_dir_from_settings(
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
+    target: &DeploymentTargetRecord,
+) -> String {
+    if target.kind == TargetKind::GlobalAgent
+        && target.instance_key.is_none()
+        && target.skills_dir.trim().starts_with("global://")
+    {
+        if let Some(adapter) = tool_settings.find_adapter(&target.agent_key) {
+            return adapter.skills_dir().to_string_lossy().to_string();
+        }
+    }
+    target.skills_dir.clone()
+}
+
 /// Resolve a `DeploymentTargetRecord`'s effective filesystem `skills_dir`,
 /// expanding shipped `global://<tool>` placeholders via the configured adapter
 /// (`R2-13`).

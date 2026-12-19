@@ -225,6 +225,17 @@ pub struct TargetEntryRecord {
     pub last_seen_at: i64,
 }
 
+/// Consistent SQLite deferred-transaction snapshot of `deployment_targets`,
+/// per-target `target_mutation_epoch:*` counters, and global `ToolAdapter`
+/// settings (`R2-09`).
+#[derive(Debug, Clone)]
+pub(crate) struct DeploymentTargetsSnapshot {
+    pub primary: Option<(DeploymentTargetRecord, u64)>,
+    pub primary_epoch: u64,
+    pub all_targets_with_epochs: Vec<(DeploymentTargetRecord, u64)>,
+    pub tool_settings: tool_adapters::GlobalToolSettingsSnapshot,
+}
+
 /// Pure DB-backed metadata about a global tool used when deriving `deployment_targets`
 /// without touching the live filesystem or calling `dirs::home_dir()`.
 #[derive(Debug, Clone)]
@@ -2923,16 +2934,12 @@ impl SkillStore {
     }
 
     /// Atomically snapshot `target_id` (if registered), its `target_mutation_epoch`,
-    /// and every registered target with its `target_mutation_epoch` in one consistent
-    /// SQLite read transaction (`R2-09`).
+    /// every registered target with its `target_mutation_epoch`, and the global
+    /// `ToolAdapter` settings in one consistent SQLite read transaction (`R2-09`).
     pub(crate) fn snapshot_deployment_targets_with_epochs(
         &self,
         target_id: &str,
-    ) -> Result<(
-        Option<(DeploymentTargetRecord, u64)>,
-        u64,
-        Vec<(DeploymentTargetRecord, u64)>,
-    )> {
+    ) -> Result<DeploymentTargetsSnapshot> {
         self.in_read_transaction(|tx| {
             let mut stmt = tx.prepare(&format!(
                 "SELECT {TARGET_COLUMNS} FROM deployment_targets ORDER BY kind, display_name, id"
@@ -2955,7 +2962,14 @@ impl SkillStore {
                 Some((_, epoch)) => *epoch,
                 None => read_target_mutation_epoch_in_conn(tx, target_id)?,
             };
-            Ok((primary, primary_epoch, all_with_epochs))
+            let tool_settings =
+                crate::core::tool_adapters::GlobalToolSettingsSnapshot::read_in_conn(tx)?;
+            Ok(DeploymentTargetsSnapshot {
+                primary,
+                primary_epoch,
+                all_targets_with_epochs: all_with_epochs,
+                tool_settings,
+            })
         })
     }
 
