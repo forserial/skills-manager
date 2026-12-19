@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use unicode_normalization::UnicodeNormalization;
 
 use super::skill_store::{SkillStore, SkillTargetRecord};
@@ -1849,6 +1849,160 @@ pub(crate) fn upsert_deployment_with_legacy_sync_in_conn(
     Ok(saved)
 }
 
+/// Scanner/observation-safe deployment upsert (`CODEX-W8-W2-6`):
+/// Always updates the owning `deployments` row, while synchronizing the legacy
+/// one-row `skill_targets` projection ONLY when:
+/// 1. An existing `skill_targets` row for `(skill_id, tool)` already points to
+///    this exact or physically identical placement (updating `mode`, `status`,
+///    `synced_at`, `last_error`, `source_hash` without altering `id` or
+///    `target_path`), OR
+/// 2. No `skill_targets` row exists yet for `(skill_id, tool)` AND this target
+///    is the primary `GlobalAgent` target (`instance_key IS NULL`).
+pub(crate) fn upsert_deployment_observation_with_scoped_legacy_sync_in_conn(
+    conn: &Connection,
+    deployment: &DeploymentRecord,
+    overwrite_tree_oid: bool,
+) -> rusqlite::Result<DeploymentRecord> {
+    let saved = upsert_deployment_in_conn(conn, deployment, overwrite_tree_oid).map_err(|err| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(err.to_string())))
+    })?;
+
+    let global_agent: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT agent_key, instance_key FROM deployment_targets WHERE id = ?1 AND kind = 'global_agent'",
+            params![saved.target_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+
+    if let Some((tool, instance_key)) = global_agent {
+        let legacy_mode = if saved.mode == "junction" {
+            "symlink"
+        } else {
+            saved.mode.as_str()
+        };
+        let existing_legacy: Option<(String, String)> = conn
+            .query_row(
+                "SELECT id, target_path FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                params![saved.skill_id, tool],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((legacy_id, legacy_path)) = existing_legacy {
+            let same_placement = legacy_path == saved.target_path
+                || crate::core::skill_identity::same_physical_entry_non_waking(
+                    std::path::Path::new(&legacy_path),
+                    std::path::Path::new(&saved.target_path),
+                );
+            if same_placement {
+                conn.execute(
+                    "UPDATE skill_targets
+                     SET mode = ?1, status = ?2, synced_at = ?3, last_error = ?4, source_hash = ?5
+                     WHERE id = ?6",
+                    params![
+                        legacy_mode,
+                        saved.status,
+                        saved.synced_at,
+                        saved.last_error,
+                        saved.source_hash,
+                        legacy_id,
+                    ],
+                )?;
+            }
+        } else if instance_key.is_none() {
+            conn.execute(
+                "INSERT INTO skill_targets (
+                    id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    saved.id,
+                    saved.skill_id,
+                    tool,
+                    saved.target_path,
+                    legacy_mode,
+                    saved.status,
+                    saved.synced_at,
+                    saved.last_error,
+                    saved.source_hash,
+                ],
+            )?;
+        }
+    }
+
+    Ok(saved)
+}
+
+const TARGET_ENTRY_EXPLICIT_DISPOSITIONS_KEY: &str = "target_entry_explicit_dispositions";
+
+pub(crate) fn read_explicit_entry_dispositions_in_conn(
+    conn: &Connection,
+) -> rusqlite::Result<BTreeMap<String, String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![TARGET_ENTRY_EXPLICIT_DISPOSITIONS_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|json| serde_json::from_str::<BTreeMap<String, String>>(&json).ok())
+        .unwrap_or_default())
+}
+
+fn write_explicit_entry_dispositions_in_conn(
+    conn: &Connection,
+    map: &BTreeMap<String, String>,
+) -> rusqlite::Result<()> {
+    if map.is_empty() {
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![TARGET_ENTRY_EXPLICIT_DISPOSITIONS_KEY],
+        )?;
+        return Ok(());
+    }
+    let json = serde_json::to_string(map).map_err(|err| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(err.to_string())))
+    })?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![TARGET_ENTRY_EXPLICIT_DISPOSITIONS_KEY, json],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn record_explicit_entry_disposition_in_conn(
+    conn: &Connection,
+    entry_id: &str,
+    disposition: UserDisposition,
+) -> rusqlite::Result<()> {
+    let mut map = read_explicit_entry_dispositions_in_conn(conn)?;
+    map.insert(entry_id.to_string(), disposition.as_str().to_string());
+    write_explicit_entry_dispositions_in_conn(conn, &map)
+}
+
+pub(crate) fn prune_explicit_entry_dispositions_in_conn(
+    conn: &Connection,
+    entry_ids: &[String],
+) -> rusqlite::Result<()> {
+    if entry_ids.is_empty() {
+        return Ok(());
+    }
+    let mut map = read_explicit_entry_dispositions_in_conn(conn)?;
+    let mut changed = false;
+    for id in entry_ids {
+        if map.remove(id).is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        write_explicit_entry_dispositions_in_conn(conn, &map)?;
+    }
+    Ok(())
+}
+
 fn map_target_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeploymentTargetRecord> {
     let kind_raw: String = row.get(1)?;
     let kind = TargetKind::parse(&kind_raw).map_err(|err| {
@@ -2548,6 +2702,7 @@ pub(crate) fn delete_target_entry_in_conn(
         .optional()?;
     let changed = conn.execute("DELETE FROM target_entries WHERE id = ?1", params![entry_id])?;
     if changed > 0 {
+        prune_explicit_entry_dispositions_in_conn(conn, &[entry_id.to_string()])?;
         if let Some(tid) = target_id {
             bump_target_mutation_epoch_in_conn(conn, &tid)?;
         }
@@ -2561,11 +2716,21 @@ pub(crate) fn delete_target_entry_by_path_in_conn(
     relative_path: &str,
 ) -> rusqlite::Result<bool> {
     let normalized = normalize_relative_path(relative_path);
+    let existing_id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
+            params![target_id, normalized],
+            |row| row.get(0),
+        )
+        .optional()?;
     let changed = conn.execute(
         "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
         params![target_id, normalized],
     )?;
     if changed > 0 {
+        if let Some(id) = existing_id {
+            prune_explicit_entry_dispositions_in_conn(conn, &[id])?;
+        }
         bump_target_mutation_epoch_in_conn(conn, target_id)?;
     }
     Ok(changed > 0)
@@ -2580,11 +2745,21 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
 ) -> rusqlite::Result<usize> {
     let normalized = normalize_relative_path(relative_path);
     if !case_insensitive {
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
+                params![target_id, normalized],
+                |row| row.get(0),
+            )
+            .optional()?;
         let changed = conn.execute(
             "DELETE FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
             params![target_id, normalized],
         )?;
         if changed > 0 {
+            if let Some(id) = existing_id {
+                prune_explicit_entry_dispositions_in_conn(conn, &[id])?;
+            }
             bump_target_mutation_epoch_in_conn(conn, target_id)?;
         }
         return Ok(changed);
@@ -2603,10 +2778,11 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
             .collect()
     };
     let mut removed = 0;
-    for id in ids {
+    for id in &ids {
         removed += conn.execute("DELETE FROM target_entries WHERE id = ?1", params![id])?;
     }
     if removed > 0 {
+        prune_explicit_entry_dispositions_in_conn(conn, &ids)?;
         bump_target_mutation_epoch_in_conn(conn, target_id)?;
     }
     Ok(removed)
@@ -3567,6 +3743,20 @@ impl SkillStore {
                         now,
                     ],
                 )?;
+                let saved_entry_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
+                        params![deployment.target_id, deployment.relative_path],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = saved_entry_id {
+                    record_explicit_entry_disposition_in_conn(
+                        conn,
+                        &id,
+                        UserDisposition::ExternalOwned,
+                    )?;
+                }
             }
 
             bump_target_mutation_epoch_in_conn(conn, &deployment.target_id)?;
@@ -3605,6 +3795,16 @@ impl SkillStore {
                 params![disposition.as_str(), now, target_id, normalized],
             )?;
             if changed > 0 {
+                let entry_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
+                        params![target_id, normalized],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = entry_id {
+                    record_explicit_entry_disposition_in_conn(conn, &id, disposition)?;
+                }
                 bump_target_mutation_epoch_in_conn(conn, target_id)?;
             }
             Ok(changed > 0)
@@ -3774,10 +3974,16 @@ impl SkillStore {
                 )
                 .optional()?;
             if let Some(ref entry) = updated {
+                record_explicit_entry_disposition_in_conn(conn, &entry.id, disposition)?;
                 bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
             }
             Ok(updated)
         })
+    }
+
+    pub(crate) fn list_explicit_entry_dispositions(&self) -> Result<BTreeMap<String, String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(read_explicit_entry_dispositions_in_conn(&conn)?)
     }
 
     pub fn list_target_entries(&self, target_id: Option<&str>) -> Result<Vec<TargetEntryRecord>> {

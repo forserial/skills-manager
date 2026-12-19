@@ -432,13 +432,18 @@ fn render_local_edits(out: &mut String, report: &HealthReport) {
 }
 
 /// Informational deployment integrity & skill-identity summary (Stage 2 Track 1).
-/// Omitted when all tracked integrity signals are zero; never affects `needs_owner`.
+/// Omitted only when every integrity signal is zero and inspection completed
+/// cleanly; never affects `needs_owner`.
 fn render_deployment_integrity(out: &mut String, report: &HealthReport) {
     let integrity = &report.deployment_integrity;
     if integrity.foreign_replaced_count == 0
+        && integrity.missing_deployment_count == 0
         && integrity.broken_link_count == 0
         && integrity.identity_collision_count == 0
+        && integrity.slug_mismatch_count == 0
         && integrity.hindsight_diverged_count == 0
+        && !integrity.inspection_incomplete
+        && integrity.inspection_warnings.is_empty()
     {
         return;
     }
@@ -484,17 +489,37 @@ fn render_deployment_integrity(out: &mut String, report: &HealthReport) {
 
     if integrity.broken_link_count > 0 {
         let _ = writeln!(out, "  Broken links ({}):", integrity.broken_link_count);
+        let mut has_unmanaged = false;
+        let mut has_tracked = false;
         for item in &integrity.broken_links {
-            let mut line = format!(
-                "    - {} ({}) on {}",
-                item.relative_path, item.entry_id, item.target_label
-            );
+            let mut line = if let Some(ref dep_id) = item.deployment_id {
+                has_tracked = true;
+                let label = item
+                    .skill_name
+                    .as_deref()
+                    .unwrap_or(item.relative_path.as_str());
+                format!("    - {label} (deployment {dep_id}) on {}", item.target_label)
+            } else {
+                has_unmanaged = true;
+                let entry_id = item.entry_id.as_deref().unwrap_or("unmanaged");
+                format!(
+                    "    - {} ({entry_id}) on {}",
+                    item.relative_path, item.target_label
+                )
+            };
             if let Some(ref target) = item.link_target {
                 let _ = write!(line, " -> {target}");
             }
             let _ = writeln!(out, "{line}");
         }
-        out.push_str("    Hint: run `targets clean-broken <entry_id>`\n");
+        if has_unmanaged {
+            out.push_str("    Hint: run `targets clean-broken <entry_id>`\n");
+        }
+        if has_tracked {
+            out.push_str(
+                "    Hint: run `targets forget-deployment <id>` or re-link the broken deployment\n",
+            );
+        }
     }
 
     if integrity.identity_collision_count > 0 {
@@ -519,12 +544,41 @@ fn render_deployment_integrity(out: &mut String, report: &HealthReport) {
         out.push_str("    Hint: run `skills identity`\n");
     }
 
+    if integrity.slug_mismatch_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Slug/frontmatter mismatches ({}):",
+            integrity.slug_mismatch_count
+        );
+        for mismatch in &integrity.identity_report.slug_name_mismatches {
+            let _ = writeln!(
+                out,
+                "    - {} ({}) declares name: '{}'",
+                mismatch.folder_slug, mismatch.skill_id, mismatch.frontmatter_name
+            );
+        }
+        if integrity.identity_collision_count == 0 {
+            out.push_str("    Hint: run `skills identity`\n");
+        }
+    }
+
     if integrity.hindsight_diverged_count > 0 {
         let _ = writeln!(
             out,
             "  Diverged Hindsight copies: {}",
             integrity.hindsight_diverged_count
         );
+    }
+
+    if integrity.inspection_incomplete || !integrity.inspection_warnings.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Inspection warnings ({}):",
+            integrity.inspection_warnings.len()
+        );
+        for warning in &integrity.inspection_warnings {
+            let _ = writeln!(out, "    - {warning}");
+        }
     }
 }
 
@@ -675,7 +729,11 @@ mod local_edits_render_tests {
             missing_deployments: Vec::new(),
             broken_link_count: 1,
             broken_links: vec![health_report::BrokenLinkIntegrityItem {
-                entry_id: "entry-broken".to_string(),
+                entry_id: Some("entry-broken".to_string()),
+                deployment_id: None,
+                skill_id: None,
+                skill_name: None,
+                source_kind: "unmanaged_entry".to_string(),
                 target_id: "global:codex".to_string(),
                 target_label: "Codex".to_string(),
                 relative_path: "stale-link".to_string(),
@@ -712,6 +770,8 @@ mod local_edits_render_tests {
             }))
             .unwrap(),
             hindsight_diverged_count: 1,
+            inspection_incomplete: false,
+            inspection_warnings: Vec::new(),
         };
 
         let rendered = Rendered {
@@ -737,5 +797,98 @@ mod local_edits_render_tests {
             .output
             .contains("'handoff': handoff (sk-1), handoff-2 (sk-2)"));
         assert!(rendered.output.contains("Diverged Hindsight copies: 1"));
+    }
+
+    #[test]
+    fn w2_r1_render_plain_shows_missing_only_slug_mismatch_only_tracked_broken_and_incomplete() {
+        // 1. Missing-only report must render Deployment Integrity + Missing deployments.
+        let mut missing_only = empty_report();
+        missing_only.deployment_integrity.missing_deployment_count = 1;
+        missing_only.deployment_integrity.missing_deployments =
+            vec![health_report::DeploymentIntegrityItem {
+                deployment_id: "dep-miss".to_string(),
+                skill_id: "sk-miss".to_string(),
+                skill_name: "missing-skill".to_string(),
+                target_id: "global:claude_code".to_string(),
+                target_label: "Claude Code".to_string(),
+                target_path: "/home/user/.claude/skills/missing-skill".to_string(),
+                actual_link_target: None,
+                owner_hint: None,
+            }];
+        let rendered_missing = Rendered {
+            output: render_plain(&missing_only),
+            report: missing_only,
+        };
+        assert!(rendered_missing.finish().is_ok());
+        assert!(rendered_missing.output.contains("Missing deployments (1):"));
+        assert!(rendered_missing
+            .output
+            .contains("missing-skill (dep-miss) on Claude Code"));
+
+        // 2. Slug-mismatch-only report must render Deployment Integrity + Slug/frontmatter mismatches.
+        let mut slug_only = empty_report();
+        slug_only.deployment_integrity.slug_mismatch_count = 1;
+        slug_only.deployment_integrity.identity_report = serde_json::from_value(serde_json::json!({
+            "total_skills_scanned": 1,
+            "duplicate_frontmatter_groups": [],
+            "slug_name_mismatches": [{
+                "skill_id": "sk-renamed",
+                "name": "my-folder",
+                "folder_slug": "my-folder",
+                "frontmatter_name": "canonical-name",
+                "central_path": "/lib/my-folder",
+                "collides_with_skill_ids": []
+            }]
+        }))
+        .unwrap();
+        let rendered_slug = Rendered {
+            output: render_plain(&slug_only),
+            report: slug_only,
+        };
+        assert!(rendered_slug.finish().is_ok());
+        assert!(rendered_slug
+            .output
+            .contains("Slug/frontmatter mismatches (1):"));
+        assert!(rendered_slug
+            .output
+            .contains("my-folder (sk-renamed) declares name: 'canonical-name'"));
+
+        // 3. Tracked broken link shows tracked remediation (not clean-broken), and
+        //    inspection_incomplete-only report renders Inspection warnings.
+        let mut tracked_broken = empty_report();
+        tracked_broken.deployment_integrity.broken_link_count = 1;
+        tracked_broken.deployment_integrity.broken_links =
+            vec![health_report::BrokenLinkIntegrityItem {
+                entry_id: None,
+                deployment_id: Some("dep-dangling".to_string()),
+                skill_id: Some("sk-1".to_string()),
+                skill_name: Some("dangling-skill".to_string()),
+                source_kind: "tracked_deployment".to_string(),
+                target_id: "global:codex".to_string(),
+                target_label: "Codex".to_string(),
+                relative_path: "dangling-skill".to_string(),
+                path: "/home/user/.codex/skills/dangling-skill".to_string(),
+                link_target: Some("/gone/skill".to_string()),
+            }];
+        let text_tracked = render_plain(&tracked_broken);
+        assert!(text_tracked.contains("dangling-skill (deployment dep-dangling) on Codex"));
+        assert!(text_tracked.contains("targets forget-deployment"));
+        assert!(!text_tracked.contains("targets clean-broken"));
+
+        let mut incomplete_only = empty_report();
+        incomplete_only.deployment_integrity.inspection_incomplete = true;
+        incomplete_only.deployment_integrity.inspection_warnings =
+            vec!["Skipped target Codex: wsl_distro_stopped:ubuntu".to_string()];
+        let rendered_incomplete = Rendered {
+            output: render_plain(&incomplete_only),
+            report: incomplete_only,
+        };
+        assert!(rendered_incomplete.finish().is_ok());
+        assert!(rendered_incomplete
+            .output
+            .contains("Inspection warnings (1):"));
+        assert!(rendered_incomplete
+            .output
+            .contains("wsl_distro_stopped:ubuntu"));
     }
 }
