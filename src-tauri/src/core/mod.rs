@@ -1,4 +1,5 @@
 pub mod agent_runner;
+pub mod agent_surfaces;
 pub mod app_state;
 pub mod audit_log;
 pub mod audit_policy;
