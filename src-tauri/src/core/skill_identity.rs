@@ -847,6 +847,11 @@ fn physical_entry_file_id_validated(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
+#[cfg(test)]
+pub(crate) fn physical_entry_id_for_test(path: &Path) -> Option<(u64, u64)> {
+    physical_entry_file_id_validated(path)
+}
+
 /// 1-to-1 simple Unicode uppercase matching NTFS `$UpCase` semantics: characters
 /// whose full Unicode uppercase expands to multiple characters (such as `ß -> SS`)
 /// stay unchanged so `Straße` and `STRASSE` remain distinct even before creation.

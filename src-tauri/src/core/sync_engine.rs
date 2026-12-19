@@ -1025,6 +1025,20 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         use std::io::ErrorKind;
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        match rename_noreplace_unix_atomic(from, to) {
+            // Fall back only when the kernel or filesystem lacks atomic
+            // no-replace rename (ENOSYS / ENOTSUP / EINVAL), never on EEXIST
+            // or a NUL-byte CString error.
+            Err(err)
+                if err.raw_os_error().is_some()
+                    && matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported) => {}
+            moved => return moved,
+        }
+
+        // Portable fallback for non-Linux/macOS Unix targets or mounts that do
+        // not implement RENAME_NOREPLACE / RENAME_EXCL:
         // A link made again with the same pointee, or a file hard-linked, takes
         // the new name atomically or fails with EEXIST; only then is the old
         // name dropped.
@@ -1044,10 +1058,6 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
                 Err(_) => {}
             }
         }
-        // rename(2) never puts a directory over a file, a link or a non-empty
-        // directory, but it does replace an empty one: look first. Only an
-        // empty directory made in the instant between could still go, and it
-        // holds nothing to lose.
         match std::fs::symlink_metadata(to) {
             Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -1055,6 +1065,59 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         std::fs::rename(from, to)
     }
+}
+
+/// Kernel-atomic `renameat2(..., RENAME_NOREPLACE)` on Linux (`R2-06`): fails
+/// with `EEXIST` (`ErrorKind::AlreadyExists`) when anything—including an empty
+/// directory—already exists at `to`. The `libc` crate is not a dependency, so
+/// the symbol is declared directly.
+#[cfg(target_os = "linux")]
+fn rename_noreplace_unix_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn renameat2(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    if unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Kernel-atomic `renamex_np(..., RENAME_EXCL)` on macOS (`R2-06`): fails with
+/// `EEXIST` (`ErrorKind::AlreadyExists`) when anything—including an empty
+/// directory—already exists at `to`. The `libc` crate is not a dependency, so
+/// the symbol is declared directly.
+#[cfg(target_os = "macos")]
+fn rename_noreplace_unix_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `path` as a NUL-terminated wide string for a Win32 call, made absolute and

@@ -2892,24 +2892,71 @@ impl SkillStore {
         })
     }
 
+    /// Execute a read-only closure inside one consistent SQLite deferred transaction.
+    pub(crate) fn in_read_transaction<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Atomically snapshot `(DeploymentTargetRecord, target_mutation_epoch)` from
     /// one consistent SQLite read transaction (`R2-08`).
     pub(crate) fn get_deployment_target_with_epoch(
         &self,
         id: &str,
     ) -> Result<Option<(DeploymentTargetRecord, u64)>> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let target = get_deployment_target_in_conn(&tx, id)?;
-        let result = match target {
-            Some(target) => {
-                let epoch = read_target_mutation_epoch_in_conn(&tx, &target.id)?;
-                Some((target, epoch))
+        self.in_read_transaction(|tx| {
+            let target = get_deployment_target_in_conn(tx, id)?;
+            match target {
+                Some(target) => {
+                    let epoch = read_target_mutation_epoch_in_conn(tx, &target.id)?;
+                    Ok(Some((target, epoch)))
+                }
+                None => Ok(None),
             }
-            None => None,
-        };
-        tx.commit()?;
-        Ok(result)
+        })
+    }
+
+    /// Atomically snapshot `target_id` (if registered), its `target_mutation_epoch`,
+    /// and every registered target with its `target_mutation_epoch` in one consistent
+    /// SQLite read transaction (`R2-09`).
+    pub(crate) fn snapshot_deployment_targets_with_epochs(
+        &self,
+        target_id: &str,
+    ) -> Result<(
+        Option<(DeploymentTargetRecord, u64)>,
+        u64,
+        Vec<(DeploymentTargetRecord, u64)>,
+    )> {
+        self.in_read_transaction(|tx| {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {TARGET_COLUMNS} FROM deployment_targets ORDER BY kind, display_name, id"
+            ))?;
+            let targets = stmt
+                .query_map([], map_target_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(stmt);
+
+            let mut all_with_epochs = Vec::with_capacity(targets.len());
+            let mut primary = None;
+            for target in targets {
+                let epoch = read_target_mutation_epoch_in_conn(tx, &target.id)?;
+                if target.id == target_id {
+                    primary = Some((target.clone(), epoch));
+                }
+                all_with_epochs.push((target, epoch));
+            }
+            let primary_epoch = match &primary {
+                Some((_, epoch)) => *epoch,
+                None => read_target_mutation_epoch_in_conn(tx, target_id)?,
+            };
+            Ok((primary, primary_epoch, all_with_epochs))
+        })
     }
 
     /// Fast SQLite-only count of pending Inbox review entries (zero disk/network I/O).
