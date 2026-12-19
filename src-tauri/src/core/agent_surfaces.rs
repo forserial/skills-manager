@@ -304,7 +304,13 @@ pub fn resolve_surface_root_path(
         SurfaceRootKind::ProjectRelative { relative_dir, .. } => {
             project_root.map(|proj| proj.join(relative_dir))
         }
-        SurfaceRootKind::SharedUserDir => home.map(|h| h.join(".agents").join("skills")),
+        SurfaceRootKind::SharedUserDir => store
+            .get_deployment_target(SHARED_USER_AGENTS_TARGET_ID)
+            .ok()
+            .flatten()
+            .and_then(|t| non_placeholder_path(&t.skills_dir))
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".agents").join("skills"))),
         SurfaceRootKind::GlobalAgentDir { agent_key, .. } => {
             resolve_global_agent_dir_path(store, agent_key, home.as_deref())
         }
@@ -497,8 +503,13 @@ impl<'a> ResolutionContext<'a> {
 
     fn shared_user_root(&self) -> SurfaceReadRoot {
         let resolved_path = self
-            .home
-            .map(|h| h.join(".agents").join("skills").to_string_lossy().to_string());
+            .target_by_id
+            .get(SHARED_USER_AGENTS_TARGET_ID)
+            .and_then(|t| non_placeholder_path(&t.skills_dir))
+            .or_else(|| {
+                self.home
+                    .map(|h| h.join(".agents").join("skills").to_string_lossy().to_string())
+            });
         SurfaceReadRoot {
             label: "Shared (~/.agents/skills)".to_string(),
             root: SurfaceRootKind::SharedUserDir,
@@ -1021,6 +1032,14 @@ mod tests {
         let gemini = &surfaces[2];
         assert_eq!(gemini.collision_policy, CollisionPolicy::FirstWinsByName);
         assert_eq!(gemini.read_roots[2].root, SurfaceRootKind::SharedUserDir);
+        assert_eq!(
+            gemini.read_roots[2].target_id.as_deref(),
+            Some(SHARED_USER_AGENTS_TARGET_ID)
+        );
+        assert_eq!(
+            agy_cli.read_roots[4].target_id.as_deref(),
+            Some(SHARED_USER_AGENTS_TARGET_ID)
+        );
         assert_eq!(
             gemini.read_roots[3].root,
             SurfaceRootKind::GlobalAgentDir {

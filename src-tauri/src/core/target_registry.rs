@@ -841,17 +841,14 @@ pub fn effective_home_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Idempotently ensure the opt-in shared `~/.agents/skills` write target
-/// (`shared:user_agents`) exists in SQLite.
-///
-/// Inserts with `enabled = true` on initial creation and preserves user toggles
-/// (`enabled`, `sync_mode_override`, `auto_link_identical`, `hidden`) on later calls.
-pub fn ensure_shared_user_agents_target(store: &SkillStore) -> Result<DeploymentTargetRecord> {
+/// Build an in-memory preview record for the opt-in shared `~/.agents/skills`
+/// write target (`shared:user_agents`) without mutating SQLite.
+pub fn preview_shared_user_agents_target() -> Result<DeploymentTargetRecord> {
     let home = effective_home_dir()
         .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
     let skills_dir = home.join(".agents").join("skills");
     let now = chrono::Utc::now().timestamp_millis();
-    let record = DeploymentTargetRecord {
+    Ok(DeploymentTargetRecord {
         id: SHARED_USER_AGENTS_TARGET_ID.to_string(),
         kind: TargetKind::SharedDir,
         agent_key: SHARED_USER_AGENTS_KEY.to_string(),
@@ -868,7 +865,16 @@ pub fn ensure_shared_user_agents_target(store: &SkillStore) -> Result<Deployment
         hidden: false,
         created_at: now,
         updated_at: now,
-    };
+    })
+}
+
+/// Idempotently ensure the opt-in shared `~/.agents/skills` write target
+/// (`shared:user_agents`) exists in SQLite.
+///
+/// Inserts with `enabled = true` on initial creation and preserves user toggles
+/// (`enabled`, `sync_mode_override`, `auto_link_identical`, `hidden`) on later calls.
+pub fn ensure_shared_user_agents_target(store: &SkillStore) -> Result<DeploymentTargetRecord> {
+    let record = preview_shared_user_agents_target()?;
     store.upsert_discovered_target_preserving_prefs(&record)
 }
 
