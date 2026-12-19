@@ -1375,7 +1375,7 @@ fn uses_read_only_cli_store(command: &Commands) -> bool {
                 | SkillsCommand::Show { .. }
                 | SkillsCommand::Deploy { dry_run: true, .. }
                 | SkillsCommand::Undeploy { dry_run: true, .. }
-        }) | Commands::Health(_)
+        }) | Commands::Health(HealthArgs { check: false })
             | Commands::Inbox(InboxArgs {
                 command: inbox_cli::InboxCommand::Adopt { dry_run: true, .. }
                     | inbox_cli::InboxCommand::Ignore { dry_run: true, .. }

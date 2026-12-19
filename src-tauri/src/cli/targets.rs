@@ -2638,6 +2638,47 @@ mod tests {
             }
         }
 
+        // Verify `health` (JSON + plain text) against the v11 scratch library opened
+        // strictly read-only (`PRAGMA query_only = ON`) produces zero write attempts
+        // and zero false `inspection_incomplete` warnings when local targets are healthy.
+        {
+            let v11_ro_store = SkillStore::open_read_only(&base.join("skills.db")).unwrap();
+            let v11_health_json = crate::health_cli::run(&v11_ro_store, false, true).unwrap();
+            let v11_health_plain = crate::health_cli::run(&v11_ro_store, false, false).unwrap();
+            assert!(
+                !v11_health_json
+                    .report
+                    .deployment_integrity
+                    .inspection_incomplete,
+                "healthy v11 read-only health --json must not flag inspection_incomplete: {:?}",
+                v11_health_json
+                    .report
+                    .deployment_integrity
+                    .inspection_warnings
+            );
+            assert!(
+                v11_health_json
+                    .report
+                    .deployment_integrity
+                    .inspection_warnings
+                    .is_empty()
+            );
+            assert!(!v11_health_plain.output.contains("Inspection warnings"));
+        }
+
+        // Verify passive `health` routes through the read-only CLI opener while
+        // `health --check` (which records source check timestamps) stays writable.
+        assert!(crate::uses_read_only_cli_store(
+            &Cli::try_parse_from(["skills-manager-cli", "health"])
+                .unwrap()
+                .command
+        ));
+        assert!(!crate::uses_read_only_cli_store(
+            &Cli::try_parse_from(["skills-manager-cli", "health", "--check"])
+                .unwrap()
+                .command
+        ));
+
         drop(store);
         let v10_skills_root = root.join("v10-external-skills");
         fs::create_dir_all(&v10_skills_root).unwrap();
@@ -2810,6 +2851,21 @@ mod tests {
                     .any(|e| e.deployment_id.as_deref() == Some("dep-v10-a")),
                 "read-only v10 effective-load must observe seeded deployment"
             );
+            let v10_health_json = crate::health_cli::run(&ro_store, false, true).unwrap();
+            let v10_health_plain = crate::health_cli::run(&ro_store, false, false).unwrap();
+            let v10_di = &v10_health_json.report.deployment_integrity;
+            assert!(
+                !v10_di.inspection_incomplete && v10_di.inspection_warnings.is_empty(),
+                "healthy v10 read-only health must not flag inspection_incomplete: {:?}",
+                v10_di.inspection_warnings
+            );
+            assert_eq!(v10_di.identity_collision_count, 1);
+            assert_eq!(v10_di.slug_mismatch_count, 2);
+            assert_eq!(v10_di.broken_link_count, 0);
+            assert_eq!(v10_di.foreign_replaced_count, 0);
+            assert_eq!(v10_di.missing_deployment_count, 0);
+            assert!(v10_health_json.output.contains("shared-v10-name"));
+            assert!(v10_health_plain.output.contains("shared-v10-name"));
         }
 
         // Exercise ALL FIVE passive verbs through the real CLI dispatcher (`run`).
