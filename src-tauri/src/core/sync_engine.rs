@@ -1011,7 +1011,10 @@ std::thread_local! {
 }
 
 /// RAII test guard forcing [`rename_noreplace`] on a real directory to take the
-/// unsupported exclusive-directory-rename failure branch on any platform (`R2-06`).
+/// unsupported exclusive-directory-rename failure branch (`R2-06`): on Linux
+/// and macOS it injects a raw unsupported-operation OS error from the exclusive
+/// syscall so execution enters the production Unix fallback; on Windows (which
+/// has no Unix fallback) it simulates the caller-visible `Unsupported` result.
 #[cfg(test)]
 pub(crate) struct ForceRenameNoreplaceUnsupportedOnDirGuard {
     prev: bool,
@@ -1032,9 +1035,20 @@ impl Drop for ForceRenameNoreplaceUnsupportedOnDirGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
 fn force_rename_noreplace_unsupported_on_dir() -> bool {
     FORCE_RENAME_NOREPLACE_UNSUPPORTED_ON_DIR.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn simulated_unix_atomic_unsupported_raw_os_error() -> std::io::Error {
+    // Representative raw errno values decoded by std to `ErrorKind::Unsupported`:
+    // Linux `ENOSYS` (38) and macOS `ENOTSUP` (45).
+    #[cfg(target_os = "linux")]
+    const UNSUPPORTED_ERRNO: i32 = 38;
+    #[cfg(target_os = "macos")]
+    const UNSUPPORTED_ERRNO: i32 = 45;
+    std::io::Error::from_raw_os_error(UNSUPPORTED_ERRNO)
 }
 
 #[cfg(any(not(windows), test))]
@@ -1052,7 +1066,7 @@ fn unsupported_exclusive_dir_rename_error() -> std::io::Error {
 /// destination (on Unix, an empty directory too), which would let a deployment
 /// or rollback overwrite whatever another program put at the path.
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     if force_rename_noreplace_unsupported_on_dir() {
         let meta = std::fs::symlink_metadata(from)?;
         let is_real_dir = meta.file_type().is_dir()
@@ -1078,17 +1092,28 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        match rename_noreplace_unix_atomic(from, to) {
-            // Fall back only when the kernel or filesystem lacks atomic
-            // no-replace rename (ENOSYS / ENOTSUP / EINVAL), never on EEXIST
-            // or a NUL-byte CString error.
-            Err(err)
-                if err.raw_os_error().is_some()
-                    && matches!(
-                        err.kind(),
-                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-                    ) => {}
-            moved => return moved,
+        {
+            #[cfg(test)]
+            let atomic_result = if force_rename_noreplace_unsupported_on_dir() {
+                Err(simulated_unix_atomic_unsupported_raw_os_error())
+            } else {
+                rename_noreplace_unix_atomic(from, to)
+            };
+            #[cfg(not(test))]
+            let atomic_result = rename_noreplace_unix_atomic(from, to);
+
+            match atomic_result {
+                // Fall back only when the kernel or filesystem lacks atomic
+                // no-replace rename (ENOSYS / ENOTSUP / EINVAL), never on EEXIST
+                // or a NUL-byte CString error.
+                Err(err)
+                    if err.raw_os_error().is_some()
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                        ) => {}
+                moved => return moved,
+            }
         }
 
         // Portable atomic fallbacks when RENAME_NOREPLACE / RENAME_EXCL is
