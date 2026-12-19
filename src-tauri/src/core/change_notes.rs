@@ -71,6 +71,12 @@ pub struct ChangesReport {
     pub name: String,
     pub state: LocalState,
     pub baseline_revision: Option<String>,
+    /// Unix seconds when the active baseline or checkpoint was recorded (`Baseline.recorded_at`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_recorded_at: Option<i64>,
+    /// Optional owner note persisted on the active checkpoint (`BaselineRecord.checkpoint_note`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_note: Option<String>,
     /// Sorted by path. Empty unless `state` is `changed`.
     pub files: Vec<NotedChange>,
     /// Notes that could not be matched to a file because the baseline is
@@ -165,6 +171,8 @@ fn report(skill: &SkillRecord, changes: LocalChanges, notes: Vec<ChangeNote>) ->
         name: skill.name.clone(),
         state: changes.state,
         baseline_revision: changes.baseline_revision,
+        baseline_recorded_at: changes.baseline_recorded_at,
+        checkpoint_note: changes.checkpoint_note,
         files,
         held_notes,
     }
@@ -321,7 +329,8 @@ fn export_patch_inner(
             skill.name
         ),
     }
-    let baseline = baseline::load(&skill.id)?
+    let baseline = baseline::load_record_for_skill(skill)?
+        .map(|record| record.baseline)
         .with_context(|| format!("the baseline of {} vanished while exporting", skill.name))?;
     let prefix = path_prefix(skill);
     let notes: BTreeMap<String, String> = report

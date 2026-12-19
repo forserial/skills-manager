@@ -14,7 +14,13 @@ const fixture = vi.hoisted(() => ({
 }));
 // Commands the view sends through the api wrappers that are not mocked below,
 // and the detail sheet a card opens.
-const mocks = vi.hoisted(() => ({ invoke: vi.fn(), openDetail: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  openDetail: vi.fn(),
+  refreshProjects: vi.fn(),
+  refreshManagedSkills: vi.fn(),
+  lastDetailPanelProps: null as Record<string, unknown> | null,
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("react-i18next", () => ({
@@ -34,9 +40,9 @@ vi.mock("../context/AppContext", () => {
     detailSkillId: null,
     evaluationSummaries: {},
     refreshPresets: vi.fn(),
-    refreshManagedSkills: vi.fn(),
+    refreshManagedSkills: mocks.refreshManagedSkills,
     refreshTools: vi.fn(),
-    refreshProjects: vi.fn(),
+    refreshProjects: mocks.refreshProjects,
     openSkillDetailById: mocks.openDetail,
     closeSkillDetail: vi.fn(),
   };
@@ -68,7 +74,12 @@ vi.mock("../hooks/useForkCardAction", () => ({
     dialog: null,
   }),
 }));
-vi.mock("../components/SkillDetailPanel", () => ({ SkillDetailPanel: () => null }));
+vi.mock("../components/SkillDetailPanel", () => ({
+  SkillDetailPanel: (props: Record<string, unknown>) => {
+    mocks.lastDetailPanelProps = props;
+    return null;
+  },
+}));
 vi.mock("../components/OrphanedFoldersNotice", () => ({ OrphanedFoldersNotice: () => null }));
 vi.mock("../lib/tauri", async (importOriginal) => ({
   ...await importOriginal<typeof import("../lib/tauri")>(),
@@ -300,5 +311,191 @@ describe.each(["grid", "list"] as const)("MySkills %s accessibility", (mode) => 
     await pressKey(handles[0], "Space");
     expect(mocks.invoke).toHaveBeenCalledWith("reorder_preset_skills", { presetId: "preset", skillIds: ["beta", "alpha"] });
     expect(mocks.openDetail).not.toHaveBeenCalled();
+  });
+});
+
+describe("MySkills unified deployment Deployed/Dormant & scope filtering (F7)", () => {
+  beforeEach(() => {
+    fixture.markers = {};
+    fixture.viewMode = "list";
+    fixture.skills = [
+      {
+        ...skill("alpha-global", "repo-a", []),
+        deployments: [
+          {
+            id: "d-global",
+            target_id: "global:claude_code",
+            target_kind: "global_agent",
+            agent_key: "claude_code",
+            instance_key: null,
+            display_name: "Claude Code",
+            project_id: null,
+            project_name: null,
+            relative_path: "alpha-global",
+            target_path: "/home/.claude/skills/alpha-global",
+            mode: "symlink",
+            enabled: true,
+            status: "ok",
+            synced_at: 100,
+          },
+        ],
+      },
+      {
+        ...skill("beta-profile", "repo-a", []),
+        deployments: [
+          {
+            id: "d-profile",
+            target_id: "instance:hermes:profile:acumatica-dev",
+            target_kind: "agent_instance",
+            agent_key: "hermes",
+            instance_key: "profile:acumatica-dev",
+            display_name: "Hermes (acumatica-dev)",
+            project_id: null,
+            project_name: null,
+            relative_path: "productivity/beta-profile",
+            target_path: "/hermes/profiles/acumatica-dev/skills/productivity/beta-profile",
+            mode: "copy",
+            enabled: true,
+            status: "ok",
+            synced_at: 100,
+          },
+        ],
+      },
+      {
+        ...skill("gamma-project", "repo-a", []),
+        deployments: [
+          {
+            id: "d-project",
+            target_id: "project:p-acu:.freehand/skills",
+            target_kind: "project_dir",
+            agent_key: "freehand",
+            instance_key: null,
+            display_name: "C557711DataService (.freehand/skills)",
+            project_id: "p-acu",
+            project_name: "C557711DataService",
+            relative_path: "gamma-project",
+            target_path: "/work/C557711DataService/.freehand/skills/gamma-project",
+            mode: "symlink",
+            enabled: true,
+            status: "ok",
+            synced_at: 100,
+          },
+        ],
+      },
+      {
+        ...skill("delta-disabled", "repo-a", []),
+        deployments: [
+          {
+            id: "d-proj-disabled",
+            target_id: "project:p-acu:.freehand/skills",
+            target_kind: "project_dir",
+            agent_key: "freehand",
+            instance_key: null,
+            display_name: "C557711DataService (.freehand/skills)",
+            project_id: "p-acu",
+            project_name: "C557711DataService",
+            relative_path: "delta-disabled",
+            target_path: "/work/C557711DataService/.freehand/skills-disabled/delta-disabled",
+            mode: "symlink",
+            enabled: false,
+            status: "ok",
+            synced_at: 100,
+          },
+        ],
+      },
+      {
+        ...skill("omega-dormant", "repo-a", []),
+        deployments: [],
+      },
+    ];
+  });
+
+  it("counts and filters project-only and profile-only skills as Deployed, never Dormant", async () => {
+    const node = await render();
+
+    expect(node.querySelector('[data-testid="deployment-count-deployed"]')?.textContent).toBe("3");
+    expect(node.querySelector('[data-testid="deployment-count-dormant"]')?.textContent).toBe("2");
+    expect(node.querySelector('[data-testid="deployment-count-global"]')?.textContent).toBe("1");
+    expect(node.querySelector('[data-testid="deployment-count-instance"]')?.textContent).toBe("1");
+    expect(node.querySelector('[data-testid="deployment-count-project"]')?.textContent).toBe("1");
+
+    // Deployed filter includes global-only, profile-only, and project-only skills.
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-deployed"]')!);
+    expectSkills(node, ["alpha-global", "beta-profile", "gamma-project"]);
+
+    // Dormant filter shows only skills with zero active deployments.
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-dormant"]')!);
+    expectSkills(node, ["delta-disabled", "omega-dormant"]);
+
+    // Scope pills isolate Global, Profiles, and Projects individually.
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-project"]')!);
+    expectSkills(node, ["gamma-project"]);
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-instance"]')!);
+    expectSkills(node, ["beta-profile"]);
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-global"]')!);
+    expectSkills(node, ["alpha-global"]);
+
+    // Clicking the active pill again clears the filter back to all skills.
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-global"]')!);
+    expectSkills(node, fixture.skills.map((s) => s.name));
+  });
+
+  it("displays non-global Profile and Project scope badges on cards and rows", async () => {
+    fixture.viewMode = "grid";
+    const node = await render();
+
+    const instanceBadges = [...node.querySelectorAll('[data-testid="skill-instance-scope-badge"]')];
+    expect(instanceBadges.map((el) => el.textContent)).toContain("Hermes · acumatica-dev");
+
+    const projectBadges = [...node.querySelectorAll('[data-testid="skill-project-scope-badge"]')];
+    expect(projectBadges.map((el) => el.textContent)).toContain("C557711DataService");
+  });
+
+  it("counts an enabled deployment under a paused target as Dormant and excludes it from Deployed and Profiles filters", async () => {
+    fixture.skills = [
+      ...fixture.skills,
+      {
+        ...skill("zeta-paused-profile", "repo-a", []),
+        deployments: [
+          {
+            id: "d-paused",
+            target_id: "instance:hermes:profile:paused-one",
+            target_kind: "agent_instance",
+            agent_key: "hermes",
+            instance_key: "profile:paused-one",
+            display_name: "Hermes (paused-one)",
+            project_id: null,
+            project_name: null,
+            relative_path: "zeta-paused-profile",
+            target_path: "/hermes/profiles/paused-one/skills/zeta-paused-profile",
+            mode: "copy",
+            enabled: true,
+            target_enabled: false,
+            effectively_enabled: false,
+            status: "ok",
+            synced_at: 100,
+          },
+        ],
+      },
+    ];
+
+    const node = await render();
+    expect(node.querySelector('[data-testid="deployment-count-deployed"]')?.textContent).toBe("3");
+    expect(node.querySelector('[data-testid="deployment-count-dormant"]')?.textContent).toBe("3");
+    expect(node.querySelector('[data-testid="deployment-count-instance"]')?.textContent).toBe("1");
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-deployed"]')!);
+    expectSkills(node, ["alpha-global", "beta-profile", "gamma-project"]);
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-instance"]')!);
+    expectSkills(node, ["beta-profile"]);
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-dormant"]')!);
+    expectSkills(node, ["delta-disabled", "omega-dormant", "zeta-paused-profile"]);
+
+    // SkillDetailPanel must wire onProjectsChanged to refreshProjects (AGY-W3-4).
+    expect(mocks.lastDetailPanelProps?.onProjectsChanged).toBe(mocks.refreshProjects);
   });
 });

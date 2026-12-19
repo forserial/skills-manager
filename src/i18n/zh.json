@@ -14,7 +14,8 @@
     "newPreset": "新建 Preset",
     "projects": "项目工作区",
     "addProject": "关联项目",
-    "settings": "设置"
+    "settings": "设置",
+    "syncInbox": "同步收件箱"
   },
   "help": {
     "eyebrow": "操作指南",
@@ -393,6 +394,17 @@
         "source_unreachable": "无法访问",
         "failed": "失败"
       }
+    },
+    "reviewQueue": {
+      "changedFiles": "{{count}} 个已更改文件",
+      "inboxOnlyHint": "同步收件箱中有 {{count}} 项待审阅内容。",
+      "informational": "提示信息",
+      "reviewInbox": "审阅收件箱 ({{count}})",
+      "subtitle": "自动备份会继续保护你的修改。你可以随时审阅本地技能改动和目标目录中发现的技能。",
+      "title": "审阅队列",
+      "unannotatedFiles": "{{count}} 个未添加备注的文件",
+      "unannotatedGit": "未备注的 Git 技能本地改动 ({{count}})",
+      "uncheckpointedLocal": "未建立检查点的本地改动 ({{count}})"
     }
   },
   "firstRun": {
@@ -1047,7 +1059,9 @@
     "search": "搜索",
     "goToSettings": "设置",
     "expandAll": "展开全部",
-    "collapse": "收起"
+    "collapse": "收起",
+    "close": "关闭",
+    "refresh": "刷新"
   },
   "addFromLibrary": {
     "title": "从技能库添加",
@@ -1248,7 +1262,91 @@
     "batchTagsUpdated": "已更新 {{count}} 个中心 Skill 的标签",
     "batchTagsFailed": "{{count}} 个中心 Skill 标签更新失败",
     "batchTagScopeNote": "标签保存在中央技能库里，改动会影响所有使用这个 Skill 的项目。只属于本项目的本地 Skill 不会被修改。",
-    "revealInFileManager": "在{{app}}中打开"
+    "revealInFileManager": "在{{app}}中打开",
+    "diagnostics": {
+      "badgeCollision": "名称冲突",
+      "badgeOverlap": "重复加载",
+      "collisionEntries": "由 {{paths}} 声明",
+      "collisionsHeading": "Frontmatter 名称冲突 ({{count}})",
+      "confirmDiscardCopy": "丢弃项目副本",
+      "discardEditedCopy": "丢弃已修改的项目副本...",
+      "discardedOverlapToast": "已丢弃项目中被修改的 {{name}} 副本",
+      "discardOverlapMessage": "位于 {{path}} 的项目副本包含未推送的修改或本地文件。丢弃后将永久删除该项目副本，全局副本会保持不变。",
+      "discardOverlapTitle": "丢弃已修改的项目副本？",
+      "informationalOnly": "仅供参考",
+      "overlapSameName": "与 {{agent}} 的全局技能同名",
+      "overlapSameNameInfo": "独立技能与 {{agent}} 的全局技能共享相同的 frontmatter 名称（仅供参考）",
+      "overlapSameSkill": "已同时全局部署到 {{agent}}",
+      "overlapsHeading": "全局与项目重复部署 ({{count}})",
+      "removedOverlapToast": "已移除项目中重复的 {{name}} 副本",
+      "removeOverlapMessage": "确认移除位于 {{path}} 的 {{name}} 重复项目副本？全局部署会保持不变。",
+      "removeOverlapTitle": "移除重复的项目副本？",
+      "removeRedundantCopy": "移除重复副本",
+      "subtitle": "这些提醒仅供参考，不会阻塞项目使用，但重复加载或相同的 frontmatter 名称可能导致代理加载行为不确定。",
+      "title": "项目技能重复与名称冲突"
+    },
+    "exactSync": {
+      "adoptIntoLibrary": "纳入中央库",
+      "batchSkippedDiverged": "已跳过 {{count}} 个已修改或分叉的副本，需要单独执行合并或拉取",
+      "convertedToSymlinkToast": "已将 {{name}} 转换为符号链接",
+      "convertToSymlink": "转换为符号链接",
+      "convertToSymlinkVariant": "转换为符号链接 · {{target}}",
+      "diverged": "双向已分叉",
+      "divergedNoBase": "已分叉（无基线）",
+      "forcePull": "拉取目标覆盖中央库",
+      "forcePullConfirmMessage": "{{name}} 尚无共同基线。是否用项目副本覆盖中央库副本并记录新的同步基线？",
+      "forcePullConfirmTitle": "拉取目标到中央库（无基线）",
+      "forcePullVariant": "拉取目标覆盖中央库 · {{target}}",
+      "forcePush": "推送中央库覆盖项目",
+      "forcePushConfirmMessage": "{{name}} 尚无共同基线。是否用中央库副本覆盖项目副本并记录新的同步基线？",
+      "forcePushConfirmTitle": "推送中央库到项目（无基线）",
+      "forcePushVariant": "推送中央库覆盖项目 · {{target}}",
+      "foreignReplaced": "已被外部替换",
+      "inSync": "已同步",
+      "libraryAhead": "中央库领先",
+      "linkedInSync": "已链接 · 同步",
+      "mergedToast": "已将 {{name}} 在中央库与项目间无冲突合并",
+      "missing": "已缺失",
+      "perVariantHeading": "代理副本与同步操作",
+      "pulledToast": "已将 {{name}} 拉取到中央库",
+      "pullToLibrary": "拉取到中央库",
+      "pullToLibraryVariant": "拉取到中央库 · {{target}}",
+      "pushedToast": "已将 {{name}} 推送到项目",
+      "pushToProject": "推送到项目",
+      "pushToProjectVariant": "推送到项目 · {{target}}",
+      "targetEdited": "项目已修改",
+      "threeWayMerge": "三方合并",
+      "threeWayMergeVariant": "三方合并 · {{target}}"
+    },
+    "mergeDialog": {
+      "apply": "应用合并",
+      "autoMergedSummary": "已自动无冲突合并：{{files}}",
+      "binaryDeletedLibraryHint": "中央库已删除此文件，而目标侧修改了二进制文件。选择“删除文件（中央库）”将移除此文件，选择“保留二进制文件（目标）”将保留目标版本。",
+      "binaryDeletedTargetHint": "中央库修改了此二进制文件，而目标侧已删除。选择“保留二进制文件（中央库）”将保留中央库版本，选择“删除文件（目标）”将移除此文件。",
+      "binaryHint": "二进制文件冲突。请在上方选择“保留中央库”或“保留目标版本”。",
+      "chosenLibrary": "保留中央库",
+      "chosenTarget": "保留目标版本",
+      "conflictedFiles": "冲突文件 ({{resolved}}/{{total}})",
+      "deleteFileLibrary": "删除文件（中央库）",
+      "deleteFileTarget": "删除文件（目标）",
+      "fileDeleted": "（此侧已删除该文件）",
+      "keepBinaryLibrary": "保留二进制文件（中央库）",
+      "keepBinaryTarget": "保留二进制文件（目标）",
+      "keepLibrary": "保留中央库",
+      "keepTarget": "保留目标版本",
+      "noBaseContent": "（共同基线中不存在此文件）",
+      "remainingConflicts": "仍有 {{count}} 处冲突需要解决",
+      "subtitle": "磁盘上未写入任何冲突标记。请为每个冲突文件选择保留中央库版本或目标版本。",
+      "tabBase": "共同基线",
+      "tabLibrary": "中央库",
+      "tabLibraryDeleted": "中央库（已删除）",
+      "tabTarget": "目标（项目）",
+      "tabTargetDeleted": "目标（已删除）",
+      "title": "解决三方合并冲突 · {{name}}",
+      "titleWithTarget": "解决三方合并冲突 · {{name}}（{{target}}）",
+      "witnessStaleAlert": "在解决冲突期间磁盘上的文件发生了变化。请重新检查更新后的冲突，再点击“应用合并”。",
+      "witnessStaleToast": "在解决冲突期间磁盘上的文件发生了变化，请重新检查更新后的冲突并再次应用。"
+    }
   },
   "presetActions": {
     "button": "应用 Preset",
@@ -1402,7 +1500,34 @@
     "noteHint": "回车保存，Esc 取消。留空即删除备注。文件恢复到与上游一致后，备注会自动移除。",
     "exportPatch": "导出补丁",
     "exportFilter": "补丁",
-    "exported_other": "已将 {{count}} 个改动的文件导出到 {{path}}"
+    "exported_other": "已将 {{count}} 个改动的文件导出到 {{path}}",
+    "checkpoint": {
+      "untrackedTitle": "检查点基线",
+      "untrackedHint": "创建检查点以跟踪和审查此技能后续的本地更改。",
+      "create": "创建检查点",
+      "cleanTitle": "检查点已是最新",
+      "changedTitle": "自检查点以来的更改",
+      "accept": "接受检查点",
+      "acceptConfirm": "保存检查点",
+      "noteLabel": "检查点备注（可选）",
+      "notePlaceholder": "简要说明接受这些修改的原因",
+      "createdToast": "已为 {{name}} 创建检查点",
+      "acceptedToast": "已为 {{name}} 保存检查点",
+      "revertAction": "还原到检查点",
+      "revertConfirmTitle": "还原到检查点？",
+      "revertConfirmMessage": "放弃 {{name}} 中全部 {{count}} 个已更改文件并还原到上一个检查点？",
+      "revertFileConfirmMessage": "将 {{file}} 还原到上一个检查点？此文件的本地修改将被放弃。",
+      "revertedToast": "已将 {{count}} 个文件还原到检查点"
+    },
+    "revert": {
+      "action": "还原到基线",
+      "confirmTitle": "还原到基线？",
+      "confirmMessage": "放弃 {{name}} 中全部 {{count}} 项本地修改并还原到上游基线？",
+      "fileConfirmMessage": "将 {{file}} 还原到上游基线？此文件的本地修改将被放弃。",
+      "fileAriaLabel": "还原 {{file}}",
+      "revertedToast": "已将 {{count}} 个文件还原到基线",
+      "skippedTargetsToast": "已跳过存在分歧的副本：{{targets}}"
+    }
   },
   "pin": {
     "title": "固定",
@@ -1595,5 +1720,170 @@
     "gotIt": "知道了",
     "fullChangelog": "查看完整更新日志",
     "close": "关闭"
+  },
+  "deployments": {
+    "sectionTitle": "部署位置",
+    "activeCount": "{{count}} 个已生效",
+    "dormantBadge": "未部署",
+    "filters": {
+      "deployed": "已部署",
+      "dormant": "未部署"
+    },
+    "scope": {
+      "global": "全局",
+      "instance": "配置文件",
+      "project": "项目"
+    },
+    "card": {
+      "instanceCount": "{{count}} 个配置文件",
+      "projectCount": "{{count}} 个项目"
+    },
+    "mode": {
+      "symlink": "符号链接",
+      "junction": "目录联接",
+      "copy": "副本"
+    },
+    "status": {
+      "missing": "缺失",
+      "foreignReplaced": "已被外部替换",
+      "error": "错误"
+    }
+  },
+  "syncInbox": {
+    "actions": {
+      "adoptAndLink": "纳入并链接",
+      "adoptAsCopy": "作为独立副本纳入",
+      "adoptCopyTracked": "纳入中央库（副本跟踪）",
+      "adoptKeepCopy": "纳入（保留副本）",
+      "customSlug": "自定义目录名",
+      "forcePushTarget": "推送中央库覆盖目标",
+      "ignore": "忽略",
+      "markExternalOwned": "标记为外部维护",
+      "markHermesOwned": "标记为 Hermes 自管",
+      "openLibrarySkill": "在中央库中打开",
+      "pullIntoLibrarySkill": "拉取到中央库技能",
+      "pushLibraryToTarget": "推送中央库到目标",
+      "pushToTarget": "推送到目标",
+      "restoreToInbox": "恢复到收件箱",
+      "scanAll": "扫描全部目标",
+      "scanTarget": "扫描当前目标",
+      "viewDiff": "查看差异"
+    },
+    "adoptedToast": "已纳入 {{name}}（{{mode}}）",
+    "allTargets": "全部目标",
+    "badge": {
+      "agentAuthored": "新建技能",
+      "editedBundled": "已修改内置技能",
+      "libraryDiverged": "分叉副本",
+      "thirdParty": "第三方",
+      "vendorBundled": "原版内置"
+    },
+    "classificationIncompleteWarning": "无法检查 {{count}} 个目标的已跟踪副本，列表可能不完整。",
+    "customSlugLabel": "中央库目录名",
+    "diff": {
+      "binaryNotice": "中央库与目标侧的二进制文件内容不同。",
+      "execBit": "权限 {{library}} -> {{target}}",
+      "noChanges": "中央库与目标侧没有文件差异。",
+      "permissionOnlyNotice": "文件内容一致，仅可执行权限不同。",
+      "statusAdded": "目标侧新增",
+      "statusModified": "已修改",
+      "statusRemoved": "目标侧已删除",
+      "title": "中央库与目标差异 · {{name}}",
+      "tooLargeNotice": "文件过大，无法内联展示文本差异。"
+    },
+    "differingFilesSummary": "变更文件 ({{count}})：{{files}}",
+    "disposition": {
+      "externalOwned": "外部维护",
+      "ignored": "已忽略"
+    },
+    "editedBundledHint": "Hermes 就地修改了该内置技能。纳入后会以副本跟踪形式保存到中央库，不会将内置目录替换为符号链接。",
+    "emptyHint": "运行目标扫描以检查新编写的技能、已修改的内置技能或发生分叉的副本。",
+    "emptyTitle": "当前视图暂无待处理项目",
+    "ignoredToast": "已忽略该收件箱项目",
+    "markedExternalToast": "已标记为外部维护",
+    "matchedLibrarySkill": "与中央库技能存在分叉：{{name}}",
+    "mergedToast": "已将 {{name}} 在中央库与 {{target}} 间无冲突合并",
+    "provenance": "最近由 {{source}} 执行 {{action}}{{date}}",
+    "pushedToTargetToast": "已将 {{name}} 推送到 {{target}}",
+    "reconcile": {
+      "pullMessage": "是否用 {{target}} 中的副本覆盖中央库技能 {{name}}，并记录共同的同步基线？",
+      "pullTitle": "拉取目标到中央库",
+      "pushMessage": "是否用中央库版本覆盖 {{target}} 中的 {{name}} 副本，并记录共同的同步基线？",
+      "pushTitle": "推送中央库到目标"
+    },
+    "restoredToast": "已恢复到同步收件箱",
+    "scanAllDone": "已扫描 {{count}} 个目标",
+    "scanAllPartial": "已扫描 {{completed}} 个目标；{{incomplete}} 个未完成",
+    "scanAllPartialWithOffline": "已扫描 {{completed}} 个目标；{{incomplete}} 个未完成，跳过 {{offline}} 个离线目标",
+    "scanAllWithOffline": "已扫描 {{completed}} 个目标（跳过 {{offline}} 个离线目标）",
+    "scanIncompleteTarget": "{{name}} 扫描未完成（{{reason}}）",
+    "scanReasonPartial": "部分扫描",
+    "scanReasonStale": "已被更新的扫描替代",
+    "scanSkippedOffline": "已跳过离线目标：{{name}}",
+    "scanTargetDone": "已扫描 {{name}}",
+    "subtitle": "审阅代理新编写的技能、被修改的内置技能以及存在分叉的目标副本。",
+    "tabs": {
+      "allActionable": "全部待处理",
+      "divergedCopies": "分叉副本",
+      "editedBundled": "已修改内置",
+      "newSkills": "新建技能"
+    },
+    "targetFilterLabel": "目标",
+    "title": "同步收件箱",
+    "toggles": {
+      "includeBundled": "显示未修改的原版内置技能 ({{count}})",
+      "includeIgnored": "显示已忽略 / 外部维护 ({{count}})"
+    },
+    "trackedCopyBadge": "已跟踪副本",
+    "untouchedBundledHint": "与 Hermes 原版 .bundled_manifest 哈希一致，默认在收件箱中隐藏，除非你选择分支纳入。"
+  },
+  "workspaceInstances": {
+    "addForm": {
+      "addedToast": "已注册实例 {{name}}",
+      "agentKey": "代理标识",
+      "displayName": "显示名称（可选）",
+      "instanceName": "实例名称",
+      "requiredError": "请填写代理标识、实例名称和技能目录。",
+      "skillsDir": "技能目录",
+      "submit": "添加实例",
+      "syncMode": "同步模式",
+      "syncModeCopy": "副本",
+      "syncModeDefault": "默认（Hermes 安全副本模式）",
+      "syncModeSymlink": "符号链接",
+      "title": "添加实例 / WSL 路径",
+      "wslCopyHint": "WSL UNC 路径始终使用安全副本同步模式，且不会在发行版停止时主动唤醒探测。"
+    },
+    "addInstance": "添加实例 / WSL 路径",
+    "autoLinkOffToast": "已为 {{name}} 关闭自动链接相同技能",
+    "autoLinkOnToast": "已为 {{name}} 开启自动链接相同技能",
+    "autoLinkToggle": "自动链接相同技能",
+    "badgeHidden": "已隐藏",
+    "badgePaused": "已暂停",
+    "discoverAndScan": "发现 Hermes 配置并扫描",
+    "discoverScanPartial": "发现了 {{profiles}} 个 Hermes 配置；扫描了 {{scanned}} 个目标，{{incomplete}} 个未完成",
+    "discoverScanPartialWithOffline": "发现了 {{profiles}} 个 Hermes 配置；扫描了 {{scanned}} 个目标，{{incomplete}} 个未完成，跳过 {{offline}} 个离线目标",
+    "discoverScanSummary": "发现了 {{profiles}} 个 Hermes 配置并扫描了 {{scanned}} 个目标",
+    "discoverScanSummaryWithOffline": "发现了 {{profiles}} 个 Hermes 配置，扫描了 {{scanned}} 个目标（跳过 {{offline}} 个离线目标）",
+    "emptyHint": "点击“发现 Hermes 配置并扫描”以自动检测本地配置，或手动添加 WSL / 自定义实例路径。",
+    "emptyTitle": "暂未发现代理实例或 Hermes 配置",
+    "enabledToast": "已启用 {{name}}",
+    "enableTarget": "启用目标",
+    "linkIdentical": "链接相同副本",
+    "linkIdenticalDone": "已链接 {{linked}} 个相同副本（跳过/受保护 {{skipped}} 个）",
+    "linkIdenticalNone": "没有可链接的相同副本（跳过/受保护 {{skipped}} 个）",
+    "linkIdenticalPartial": "已链接 {{linked}} 个相同副本；跳过 {{skipped}} 个，失败 {{failed}} 个",
+    "openInbox": "打开收件箱",
+    "pausedToast": "已暂停 {{name}}",
+    "pauseTarget": "暂停目标",
+    "scan": "扫描",
+    "scanDoneToast": "已扫描 {{name}}：{{tracked}} 个已跟踪，{{inbox}} 个待审阅",
+    "scanIncompleteToast": "{{name}} 扫描未完成（{{reason}}）",
+    "scanOfflineToast": "{{name}} 当前离线，已跳过",
+    "showHidden": "显示隐藏配置",
+    "subtitle": "默认以观察与安全副本模式管理配置与 WSL 实例。扫描时绝不唤醒已停止的 WSL 发行版。",
+    "targetEnabled": "已启用",
+    "targetPaused": "已暂停",
+    "title": "Hermes 配置与代理实例",
+    "wslCannotSymlink": "WSL UNC 目标保持副本模式"
   }
 }

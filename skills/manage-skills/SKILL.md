@@ -88,7 +88,7 @@ Keep these three states separate:
 - **Preset membership**: `presets add-skill/remove-skill` organizes the library only.
 - **Deployment**: `skills deploy/undeploy` and `presets deploy/undeploy` control what an agent can actually see.
 
-**Project deployments are a separate thing.** `projects deploy` puts a library skill into one project's agent directory (e.g. `<repo>/.claude/skills`). It is not recorded as a deployment: `skills status` and `deployed_to` never show it; read it with `projects show`. Deploying a preset into a project copies its current members once and makes no lasting link.
+**Project deployments are tracked alongside global and instance deployments.** `projects deploy` puts a library skill into one project's agent directory (e.g. `<repo>/.claude/skills`). Legacy `deployed_to` on `skills list` remains global-only for compatibility, while `skills list --scope project` / `--deployed-to <project>`, `targets list --kind project`, and `projects show` expose project deployments (`deployment_id`, `exact_sync_state`, `overlaps`, `name_collisions`). Deploying a preset into a project copies its current members once and makes no lasting link.
 
 Internally, presets are still stored as scenarios for backward-compatible Git Backup. The CLI and UI call them presets.
 
@@ -502,6 +502,24 @@ change the skill's own source.
   (`missing its original source path`), like any local skill with no source
   folder; that is expected.
 
+### Local checkpoints and safe revert
+
+`local` and `import` skills use checkpoint baselines (`fork-checkpoint.<skill_id>.json`) to track local edits, notes, patch export, and revert without touching git/skills.sh upstream baselines.
+
+```bash
+"$SM" --json skills checkpoint <skill> --dry-run
+"$SM" --json skills checkpoint <skill> --note "reviewed local edits"
+"$SM" --json skills checkpoint --seed-missing --dry-run
+"$SM" --json skills checkpoint --seed-missing
+
+"$SM" --json skills revert <skill> --dry-run
+"$SM" --json skills revert <skill> --file SKILL.md --file refs/guide.md
+"$SM" --json skills revert <skill>
+```
+
+- `skills checkpoint` refuses `git` and `skillssh` skills so their upstream 3-way merge baseline stays intact. `--seed-missing` initializes checkpoints for legacy `local`/`import` skills that do not have one yet.
+- `skills revert` works for both checkpointed `local`/`import` skills (restoring the last checkpoint) and `git`/`skillssh` skills (restoring the upstream baseline). Always run `--dry-run` first and confirm before reverting. In-sync copy targets refresh automatically; diverged copy targets are skipped and reported in `skipped_diverged_targets` (omitted from JSON when empty).
+
 ### Across devices, and known limitations
 
 Baselines, pins, watched upstreams and notes live in
@@ -757,7 +775,9 @@ Useful organization queries:
 "$SM" --json skills list --no-preset
 "$SM" --json skills list --tag frontend
 "$SM" --json skills list --preset "Web Dev"
-"$SM" --json skills list --deployed-to codex
+"$SM" --json skills list --scope all          # all | global | instance | project
+"$SM" --json skills list --uncheckpointed     # local/import skills unseeded or with uncheckpointed edits
+"$SM" --json skills list --deployed-to codex  # agent key, target id, hermes:profile:<name>, or project
 ```
 
 Evaluate: `skills evaluate <skill> [--evaluator skill-judge] [--agent claude_code] [--model <m>]` runs a paid agent review (about $1, a few minutes; ask first), and `skills evaluations <skill>` lists stored runs newest first with `stale: true` once the skill changed.
@@ -821,7 +841,39 @@ A project must be registered before any project command touches it. `<project>` 
 - `undeploy` only removes copies that match a library skill. A skill that exists only in the project (`sync_status: project_only`) is never removed by the CLI; tell the user to delete it in the app if they want it gone.
 - `import` takes the `relative_path` that `projects show` reports. `action` is `create` (new library skill), `overwrite` or `unchanged`.
 - If a project path no longer exists (`path_exists: false`), `deploy`, `undeploy` and `import` are refused. Ask the user whether it moved; do not `projects add` a new path on their behalf. `projects remove` still works to unregister it.
+- `projects show` also reports `overlaps` (global + project duplicates for the same agent), `name_collisions` (multiple skills in the project declaring the same frontmatter `name`), and per-skill `deployment_id` + `exact_sync_state` (`in_sync`, `target_edited`, `library_ahead`, `diverged`, `diverged_no_base`, `missing`, `foreign_replaced`). When `--agent <key>` is passed, overlaps and collisions are filtered to that agent.
 - Project commands cannot be combined with `--skills-root`.
+
+## Targets, Sync Inbox, and Two-Way Sync
+
+Unified deployment targets cover global agent folders, discovered Hermes named profiles, explicit custom/WSL instances, and registered project directories. All mutation subcommands support `--dry-run` with zero disk or SQLite side effects.
+
+```bash
+# Unified targets & Hermes profile / WSL instance management
+"$SM" --json targets list [--kind global|instance|project|linked] [--include-hidden]
+"$SM" --json targets scan [--target <ref>] [--no-discover-hermes] [--dry-run]
+"$SM" --json targets add-instance --agent hermes --name profile:work --path <skills_dir> [--display-name <label>] [--sync-mode copy|symlink] [--dry-run]
+"$SM" --json targets auto-link <target> on|off [--dry-run]
+"$SM" --json targets link-identical [<target>] [--dry-run]
+"$SM" --json targets convert-to-symlink <deployment_id> [--dry-run]
+"$SM" --json targets convert-to-symlink <target> --skill <skill> [--dry-run]
+"$SM" --json targets forget-deployment <deployment_id> [--keep-inbox] [--dry-run]
+
+# Unmanaged skill review queue (Sync Inbox)
+"$SM" --json inbox list [--target <ref>] [--include-bundled] [--include-ignored]
+"$SM" --json inbox adopt <entry_id> [--name <slug>] [--link | --copy] [--dry-run]
+"$SM" --json inbox ignore <entry_id> [--external-owned] [--dry-run]
+
+# Exact 5-state two-way sync for copy-mode deployments
+"$SM" --json sync status [<deployment_id> | --target <ref>]
+"$SM" --json sync pull <deployment_id> [--force] [--dry-run]
+"$SM" --json sync push <deployment_id> [--force] [--dry-run]
+"$SM" --json sync merge <deployment_id> [--keep-library <rel>...] [--keep-target <rel>...] [--dry-run]
+```
+
+- **Observe-first & WSL safety:** Hermes profiles and WSL UNC targets stay copy-safe by default; WSL UNC paths always stay in copy mode (`--link` and `convert-to-symlink` are refused) and stopped WSL distributions are skipped without waking them.
+- **Bundled skills:** Stock vendor-bundled skills stay hidden from `inbox list` unless `--include-bundled` is passed. Edited bundled skills appear in the inbox and adopt as copy-tracked forks only (never symlinked in place).
+- **Two-way sync safety:** `sync pull` and `sync push` only fast-forward without `--force`; ask the user before passing `--force` on `diverged`, `diverged_no_base`, or opposite-ahead states. `sync merge` stages atomically, writes zero conflict markers to disk, and exits non-zero listing unresolved conflicts until each is resolved with `--keep-library <rel>` or `--keep-target <rel>`.
 
 ## Does anything need the owner? `health`
 

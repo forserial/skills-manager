@@ -519,6 +519,48 @@ fn export_of_a_clean_skill_says_there_is_nothing_to_export() {
 }
 
 #[test]
+fn export_patch_works_for_local_checkpoint_skill() {
+    let repo = test_repo();
+    let dir = central_repo::skills_dir().join("local-demo");
+    write_files(
+        &dir,
+        &[
+            ("SKILL.md", "---\nname: local-demo\n---\nline one\n"),
+            ("refs/guide.md", "original\n"),
+        ],
+    );
+    let skill = SkillRecord {
+        source_type: "local".to_string(),
+        source_ref: None,
+        source_ref_resolved: None,
+        source_subpath: None,
+        source_revision: None,
+        remote_revision: None,
+        update_status: "local_only".to_string(),
+        ..skill_record("local-demo", &dir, "", None)
+    };
+    repo.store.insert_skill(&skill).unwrap();
+
+    let cp = baseline::accept_checkpoint(&repo.store, &skill.id, Some("initial"), false).unwrap();
+    fs::write(dir.join("SKILL.md"), "---\nname: local-demo\n---\nline one\nline two\n").unwrap();
+    set_note(&repo.store, &skill, "SKILL.md", "document new flag").unwrap();
+
+    let export = export_patch(&repo.store, &skill, None).unwrap();
+    assert_eq!(export.base_source, BaseSource::BaseStore);
+    assert_eq!(export.baseline_revision, cp.revision);
+    assert!(export.path_prefix.is_empty());
+    assert_eq!(export.file_count, 1);
+    assert_eq!(export.noted_file_count, 1);
+
+    let text = export.text();
+    assert!(
+        text.contains("# SKILL.md: document new flag\ndiff --git a/SKILL.md b/SKILL.md\n"),
+        "{text}"
+    );
+    assert!(text.contains("+line two\n"), "{text}");
+}
+
+#[test]
 fn a_crlf_baseline_gets_a_crlf_library_side() {
     assert_eq!(
         match_line_endings(b"a\r\nb\r\n", b"a\nc\n".to_vec()),
@@ -536,5 +578,77 @@ fn a_crlf_baseline_gets_a_crlf_library_side() {
     assert_eq!(
         match_line_endings(b"\0a\n", b"\0a\r\n".to_vec()),
         b"\0a\r\n".to_vec()
+    );
+}
+
+#[test]
+fn changes_report_returns_persisted_checkpoint_recorded_at_and_note_after_skill_update() {
+    let repo = test_repo();
+    let store = &repo.store;
+
+    let dir = central_repo::skills_dir().join("checkpoint-note-skill");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), "---\nname: cp-note\n---\n# v1\n").unwrap();
+
+    let skill = SkillRecord {
+        id: "skill-cp-note".to_string(),
+        name: "cp-note".to_string(),
+        description: None,
+        source_type: "local".to_string(),
+        source_ref: None,
+        source_ref_resolved: None,
+        source_subpath: None,
+        source_branch: None,
+        source_revision: None,
+        remote_revision: None,
+        central_path: dir.to_string_lossy().to_string(),
+        content_hash: None,
+        enabled: true,
+        created_at: 1_000,
+        updated_at: 1_000,
+        status: "ok".to_string(),
+        update_status: "local_only".to_string(),
+        last_checked_at: None,
+        last_check_error: None,
+    };
+    store.insert_skill(&skill).unwrap();
+
+    let accepted = baseline::accept_checkpoint(
+        store,
+        &skill.id,
+        Some("verified checkpoint rationale"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        accepted.checkpoint_note.as_deref(),
+        Some("verified checkpoint rationale")
+    );
+
+    let saved_record = baseline::load_record_for_skill(&skill)
+        .unwrap()
+        .expect("checkpoint record must exist");
+    let expected_recorded_at = saved_record.baseline.recorded_at;
+
+    // Simulate an unrelated skill metadata update moving `skills.updated_at` far forward.
+    let later_updated_at = expected_recorded_at.saturating_mul(1000) + 999_999;
+    store
+        .in_write_transaction(|conn| {
+            conn.execute(
+                "UPDATE skills SET updated_at = ?1 WHERE id = ?2",
+                rusqlite::params![later_updated_at, &skill.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let refreshed_skill = store.get_skill_by_id(&skill.id).unwrap().unwrap();
+    assert_eq!(refreshed_skill.updated_at, later_updated_at);
+
+    let report = changes_report(store, &refreshed_skill).unwrap();
+    assert_eq!(report.state, LocalState::Clean);
+    assert_eq!(report.baseline_recorded_at, Some(expected_recorded_at));
+    assert_eq!(
+        report.checkpoint_note.as_deref(),
+        Some("verified checkpoint rationale")
     );
 }

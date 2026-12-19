@@ -8,6 +8,7 @@ import {
   Download,
   CloudUpload,
   HeartPulse,
+  Inbox,
   Settings,
   Plus,
   Pencil,
@@ -31,6 +32,8 @@ import * as api from "../lib/tauri";
 import type { SyncHealth, ToolCategory, ToolInfo } from "../lib/tauri";
 import { getPresetIconOption } from "../lib/presetIcons";
 import { IS_MACOS } from "../lib/platform";
+import { listInboxItems } from "../lib/targetSyncApi";
+import { onSyncInboxChanged, openSyncInbox } from "./sync-inbox/inboxEvents";
 
 function getSyncHealthIndicator(health: SyncHealth, skillCount: number): { color: string; title: string } | null {
   if (skillCount === 0) return null;
@@ -75,6 +78,31 @@ export function Sidebar() {
   const [projectsOpen, setProjectsOpen] = useState(true);
   const [globalWorkspaceOpen, setGlobalWorkspaceOpen] = useState(true);
   const [lobsterWorkspaceOpen, setLobsterWorkspaceOpen] = useState(true);
+  const [pendingInboxCount, setPendingInboxCount] = useState(0);
+  const badgeReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    const loadPendingCount = async () => {
+      const seq = ++badgeReqSeqRef.current;
+      try {
+        const res = await listInboxItems();
+        if (active && badgeReqSeqRef.current === seq) {
+          setPendingInboxCount(res?.total_items ?? 0);
+        }
+      } catch {
+        // Non-blocking: sidebar badge stays hidden if inbox cannot be read yet.
+      }
+    };
+    void loadPendingCount();
+    const unsubscribe = onSyncInboxChanged(() => {
+      void loadPendingCount();
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [managedSkills]);
 
   const globalSkillsByAgent = useMemo(() => {
     const map: Record<string, number> = {};
@@ -420,6 +448,24 @@ export function Sidebar() {
               </Link>
             );
           })}
+          <button
+            type="button"
+            onClick={() => openSyncInbox()}
+            className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-[7px] text-left text-[14px] leading-5 font-medium text-tertiary transition-colors outline-none hover:bg-surface-hover hover:text-secondary"
+          >
+            <Inbox className="h-4 w-4 shrink-0 text-muted" />
+            <span className="flex-1 truncate">
+              {t("sidebar.syncInbox", { defaultValue: "Sync Inbox" })}
+            </span>
+            {pendingInboxCount > 0 && (
+              <span
+                data-testid="sidebar-inbox-badge"
+                className="min-w-[18px] rounded-full bg-amber-500/15 px-1.5 text-center text-[11px] font-medium leading-[18px] tabular-nums text-amber-700 dark:text-amber-300"
+              >
+                {pendingInboxCount}
+              </span>
+            )}
+          </button>
         </div>
 
         {/* Divider */}

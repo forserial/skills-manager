@@ -7,6 +7,7 @@ import { CloseActionGuard } from "./components/CloseActionGuard";
 import { FirstRunRestoreDialog } from "./components/FirstRunRestoreDialog";
 import { WhatsNewOnUpdate } from "./components/WhatsNewDialog";
 import { StartupSyncConversionNotice } from "./components/StartupSyncConversionNotice";
+import { SyncInboxHost } from "./components/SyncInboxSheet";
 import { Layout } from "./components/Layout";
 import { Dashboard } from "./views/Dashboard";
 import { MySkills } from "./views/MySkills";
@@ -60,6 +61,7 @@ function App() {
           <FirstRunRestoreDialog />
           <WhatsNewOnUpdate />
           <StartupSyncConversionNotice />
+          <SyncInboxHost />
         </BrowserRouter>
         <ThemedToaster />
       </AppProvider>

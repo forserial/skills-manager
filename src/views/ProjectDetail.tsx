@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useParams, useNavigate } from "react-router-dom";
 import {
@@ -21,6 +21,9 @@ import {
   CircleSlash,
   CheckCircle2,
   Circle,
+  GitMerge,
+  Inbox,
+  Link2,
   Tag,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -43,7 +46,38 @@ import { enabledInstalledAgentKeys, getDefaultExportAgents } from "../lib/export
 import { cn } from "../utils";
 import * as api from "../lib/tauri";
 import type { ProjectSkill, ManagedSkill, ProjectAgentTarget } from "../lib/tauri";
-import { getErrorMessage } from "../lib/error";
+import {
+  convertCopyToSymlink,
+  getProjectDetail,
+  listDeploymentTargets,
+  mergeWithTarget,
+  pullFromTarget,
+  pushToTarget,
+  removeRedundantProjectSkill,
+  scanDeploymentTarget,
+  type DeploymentOverlapDto,
+  type NameCollisionDto,
+  type ProjectSkillWithSync,
+  type TargetFileResolution,
+  type TargetSyncState,
+} from "../lib/targetSyncApi";
+import {
+  notifySyncInboxChanged,
+  onSyncInboxChanged,
+  openSyncInbox,
+} from "../components/sync-inbox/inboxEvents";
+import { ProjectDiagnosticsBanner } from "./project-detail/ProjectDiagnosticsBanner";
+import { MergeConflictDialog, type MergeConflictState } from "./project-detail/MergeConflictDialog";
+import {
+  canConvertProjectVariantToSymlink,
+  formatVariantTargetLabel,
+  getExactSyncBadgeMeta,
+  getSkillDiagnosticsFlags,
+  isTrackedDeploymentVariant,
+  pickPrimarySyncVariant,
+  resolveGroupExactSyncState,
+} from "./project-detail/projectSyncHelpers";
+import { getErrorMessage, isAppError } from "../lib/error";
 import { normalizeSkillSearch, skillSearchMatches } from "../lib/skillSearch";
 import { useRevealProjectFolder } from "../hooks/useRevealProjectFolder";
 import { AddSkillsSheet } from "../components/AddSkillsSheet";
@@ -57,11 +91,13 @@ interface ProjectSkillGroup {
   relative_path: string;
   description: string | null;
   files: string[];
-  variants: ProjectSkill[];
+  variants: ProjectSkillWithSync[];
   enabledCount: number;
   totalCount: number;
-  primaryVariant: ProjectSkill;
+  primaryVariant: ProjectSkillWithSync;
   status: ProjectSkill["sync_status"];
+  exactSyncState: TargetSyncState | null;
+  primarySyncVariant: ProjectSkillWithSync | null;
   tags: string[];
   centerSkillIds: string[];
 }
@@ -130,11 +166,47 @@ function getGroupStatus(variants: ProjectSkill[]): ProjectSkill["sync_status"] {
 
 export function ProjectDetail() {
   const { id } = useParams<{ id: string }>();
+  if (!id) return null;
+  // Key by project ID so switching /project/:id routes immediately unmounts the
+  // previous project's overlaps, dialogs, confirmations, and in-flight UI state.
+  return <ProjectDetailInner key={id} projectId={id} />;
+}
+
+function ProjectDetailInner({ projectId }: { projectId: string }) {
+  const id = projectId;
   const navigate = useNavigate();
   const { t } = useTranslation();
   const { label: revealLabel, reveal: revealProjectFolder } = useRevealProjectFolder();
   const { projects, presets, managedSkills, refreshManagedSkills, refreshPresets, refreshProjects } = useApp();
-  const [skills, setSkills] = useState<ProjectSkill[]>([]);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
+  const [skills, setSkills] = useState<ProjectSkillWithSync[]>([]);
+  const [overlaps, setOverlaps] = useState<DeploymentOverlapDto[]>([]);
+  const [nameCollisions, setNameCollisions] = useState<NameCollisionDto[]>([]);
+  const [removingOverlapKey, setRemovingOverlapKey] = useState<string | null>(null);
+  const [overlapConfirm, setOverlapConfirm] = useState<{
+    overlap: DeploymentOverlapDto;
+    discardEdits: boolean;
+    conflictDetails?: string[];
+  } | null>(null);
+  const overlapConfirmKeepOpenRef = useRef(false);
+  const [exactSyncBusyKey, setExactSyncBusyKey] = useState<string | null>(null);
+  const [mergeConflictState, setMergeConflictState] = useState<MergeConflictState | null>(null);
+  const mergeRevisionRef = useRef(0);
+  const [submittingMerge, setSubmittingMerge] = useState(false);
+  const [forceConfirm, setForceConfirm] = useState<{
+    mode: "pull" | "push";
+    deploymentId: string;
+    skillName: string;
+    targetLabel?: string | null;
+  } | null>(null);
   const [projectAgentTargets, setProjectAgentTargets] = useState<ProjectAgentTarget[]>([]);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useSkillViewMode();
@@ -184,56 +256,67 @@ export function ProjectDetail() {
     return skill.id;
   }, []);
 
-  // Scanning a project is slow enough that switching projects can let the older
-  // scan land last, swapping another project's skills in under this route — and
-  // now also pruning this project's tag filter against the other one's tags.
-  // Same request-id guard as WorkspaceView's local-skill load.
+  // Scanning a project is slow enough that overlapping loads can land out of
+  // order. Guard commits with both `aliveRef` and a monotonic request sequence.
   const skillsRequestRef = useRef(0);
   const loadSkills = useCallback(async () => {
-    if (!id) return;
+    const activeProjectId = id;
     const requestId = ++skillsRequestRef.current;
     setLoading(true);
     try {
-      const result = await api.getProjectSkills(id);
-      if (skillsRequestRef.current === requestId) setSkills(result);
+      const detail = await getProjectDetail(activeProjectId);
+      if (!aliveRef.current || skillsRequestRef.current !== requestId) return;
+      if (detail && Array.isArray(detail.skills)) {
+        setSkills(detail.skills);
+        setOverlaps(Array.isArray(detail.overlaps) ? detail.overlaps : []);
+        setNameCollisions(Array.isArray(detail.name_collisions) ? detail.name_collisions : []);
+        setProjectAgentTargets(Array.isArray(detail.agents) ? detail.agents : []);
+        setLoadedProjectId(activeProjectId);
+        return;
+      }
+      const [fallback, fallbackTargets] = await Promise.all([
+        api.getProjectSkills(activeProjectId),
+        api.getProjectAgentTargets(activeProjectId).catch(() => [] as ProjectAgentTarget[]),
+      ]);
+      if (aliveRef.current && skillsRequestRef.current === requestId) {
+        setSkills(fallback);
+        setOverlaps([]);
+        setNameCollisions([]);
+        setProjectAgentTargets(fallbackTargets);
+        setLoadedProjectId(activeProjectId);
+      }
     } catch (e) {
-      console.error("Failed to load project skills:", e);
+      try {
+        const [fallback, fallbackTargets] = await Promise.all([
+          api.getProjectSkills(activeProjectId),
+          api.getProjectAgentTargets(activeProjectId).catch(() => [] as ProjectAgentTarget[]),
+        ]);
+        if (aliveRef.current && skillsRequestRef.current === requestId) {
+          setSkills(fallback);
+          setOverlaps([]);
+          setNameCollisions([]);
+          setProjectAgentTargets(fallbackTargets);
+          setLoadedProjectId(activeProjectId);
+        }
+      } catch {
+        console.error("Failed to load project skills:", e);
+      }
     } finally {
-      if (skillsRequestRef.current === requestId) setLoading(false);
+      if (aliveRef.current && skillsRequestRef.current === requestId) setLoading(false);
     }
   }, [id]);
 
   useEffect(() => {
-    loadSkills();
+    void loadSkills();
   }, [loadSkills]);
 
   useEffect(() => {
-    setSearch("");
-    setFilterMode("all");
-    setTagFilters(new Set());
-    setDetailSkill(null);
-    setDocContent(null);
-    setCenterDocContent(null);
-  }, [id]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const loadProjectAgentTargets = async () => {
-      if (!id) return;
-      try {
-        const result = await api.getProjectAgentTargets(id);
-        if (!cancelled) {
-          setProjectAgentTargets(result);
-        }
-      } catch (e) {
-        console.error("Failed to load project agent targets:", e);
+    return onSyncInboxChanged(() => {
+      if (aliveRef.current) {
+        void loadSkills();
       }
-    };
-    loadProjectAgentTargets();
-    return () => {
-      cancelled = true;
-    };
-  }, [id]);
+    });
+  }, [loadSkills]);
 
   useEffect(() => {
     if (!project && !loading) {
@@ -273,17 +356,26 @@ export function ProjectDetail() {
         totalCount: 1,
         primaryVariant: skill,
         status: skill.sync_status,
+        exactSyncState: skill.exact_sync_state ?? null,
+        primarySyncVariant: skill.deployment_id ? skill : null,
         tags: [...skill.tags].sort((a, b) => a.localeCompare(b)),
         centerSkillIds: skill.center_skill_id ? [skill.center_skill_id] : [],
       });
     }
     return Array.from(groups.values())
-      .map((group) => ({
-        ...group,
-        variants: [...group.variants].sort((a, b) => a.agent_display_name.localeCompare(b.agent_display_name)),
-        primaryVariant: [...group.variants].sort((a, b) => a.agent_display_name.localeCompare(b.agent_display_name))[0],
-        status: getGroupStatus(group.variants),
-      }))
+      .map((group) => {
+        const sortedVariants = [...group.variants].sort((a, b) =>
+          a.agent_display_name.localeCompare(b.agent_display_name)
+        );
+        return {
+          ...group,
+          variants: sortedVariants,
+          primaryVariant: sortedVariants[0],
+          status: getGroupStatus(sortedVariants),
+          exactSyncState: resolveGroupExactSyncState(sortedVariants),
+          primarySyncVariant: pickPrimarySyncVariant(sortedVariants),
+        };
+      })
       .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
   }, [skills]);
 
@@ -474,22 +566,42 @@ export function ProjectDetail() {
       .map((centerId) => byId.get(centerId))
       .filter((skill): skill is ManagedSkill => !!skill);
   }, [managedSkills, selectedSkills]);
-  // Counts, not booleans: the buttons must announce how many skills they will
-  // actually touch, which is rarely the whole selection.
+  // Counts, not booleans: tracking is determined strictly by `deployment_id` (`M1`).
+  // Tracked deployments require both enablement and an eligible exact sync state
+  // and must never fall back to legacy mtime writers when `exact_sync_state` is null.
   const updatableCenterCount = useMemo(
-    () => selectedSkills.filter((skill) => (
-      skill.status === "project_only" ||
-      skill.status === "project_newer" ||
-      skill.status === "diverged"
-    )).length,
+    () =>
+      selectedSkills.filter((skill) => {
+        const tracked = skill.variants.filter(isTrackedDeploymentVariant);
+        if (tracked.length > 0) {
+          return tracked.some(
+            (v) => v.enabled && v.exact_sync_state === "target_edited"
+          );
+        }
+        return (
+          skill.status === "project_only" ||
+          skill.status === "project_newer" ||
+          skill.status === "diverged"
+        );
+      }).length,
     [selectedSkills]
   );
   const updatableProjectCount = useMemo(
-    () => selectedSkills.filter((skill) => (
-      skill.status === "project_newer" ||
-      skill.status === "center_newer" ||
-      skill.status === "diverged"
-    )).length,
+    () =>
+      selectedSkills.filter((skill) => {
+        const tracked = skill.variants.filter(isTrackedDeploymentVariant);
+        const untracked = skill.variants.filter((v) => !isTrackedDeploymentVariant(v));
+        const hasEligibleTracked = tracked.some(
+          (v) => v.enabled && v.exact_sync_state === "library_ahead"
+        );
+        const hasEligibleUntracked = untracked.some(
+          (v) =>
+            v.sync_status === "project_newer" ||
+            v.sync_status === "center_newer" ||
+            v.sync_status === "diverged"
+        );
+        return hasEligibleTracked || hasEligibleUntracked;
+      }).length,
     [selectedSkills]
   );
   const togglableSelectedCount = useMemo(
@@ -553,12 +665,19 @@ export function ProjectDetail() {
   ): Promise<{ alignFailed: number; conflicting: number }> => {
     if (!id) return { alignFailed: 0, conflicting: 0 };
 
-    const unproven = skill.variants.filter((v) => v.sync_status !== "in_sync");
+    const untrackedVariants = skill.variants.filter(
+      (v) => !isTrackedDeploymentVariant(v)
+    );
+    if (untrackedVariants.length === 0) {
+      return { alignFailed: 0, conflicting: 0 };
+    }
+
+    const unproven = untrackedVariants.filter((v) => v.sync_status !== "in_sync");
     if (unproven.length > 1) {
       return { alignFailed: 0, conflicting: unproven.length };
     }
 
-    const winner = unproven[0] ?? skill.primaryVariant;
+    const winner = unproven[0] ?? untrackedVariants[0];
     await api.updateProjectSkillToCenter(id, winner.relative_path, winner.agent);
 
     // Every remaining variant is in_sync, so pulling the freshly written center
@@ -568,7 +687,7 @@ export function ProjectDetail() {
     // onto one real directory, and each realign removes and rebuilds its
     // target, so concurrent calls on one path make a call fail for no reason.
     let alignFailed = 0;
-    for (const variant of skill.variants.filter((v) => v !== winner)) {
+    for (const variant of untrackedVariants.filter((v) => v !== winner)) {
       try {
         await api.updateProjectSkillFromCenter(id, variant.relative_path, variant.agent);
       } catch {
@@ -604,10 +723,14 @@ export function ProjectDetail() {
 
   const handleUpdateProject = async (skill: ProjectSkillGroup) => {
     if (!id) return;
+    const untrackedVariants = skill.variants.filter(
+      (v) => !isTrackedDeploymentVariant(v)
+    );
+    if (untrackedVariants.length === 0) return;
     setUpdatingProjectSkill(getSkillKey(skill));
     try {
       await Promise.all(
-        skill.variants.map((variant) =>
+        untrackedVariants.map((variant) =>
           api.updateProjectSkillFromCenter(id, variant.relative_path, variant.agent)
         )
       );
@@ -810,13 +933,43 @@ export function ProjectDetail() {
   };
 
   const handleBatchUpdateCenter = async () => {
-    if (!id) return;
+    const activeProjectId = id;
     setBatchUpdatingCenter(true);
     try {
       let updated = 0;
       let failed = 0;
       let conflicting = 0;
+      let skippedUnsafe = 0;
+
       for (const skill of selectedSkills) {
+        const tracked = skill.variants.filter(isTrackedDeploymentVariant);
+        if (tracked.length > 0) {
+          const targetEdited = tracked.filter(
+            (v) => v.enabled && v.exact_sync_state === "target_edited"
+          );
+          const divergedTracked = tracked.filter(
+            (v) =>
+              v.exact_sync_state === "diverged" ||
+              v.exact_sync_state === "diverged_no_base"
+          );
+          if (divergedTracked.length > 0) {
+            skippedUnsafe += divergedTracked.length;
+          }
+          if (targetEdited.length > 1) {
+            conflicting += 1;
+            continue;
+          }
+          if (targetEdited.length === 1) {
+            try {
+              await pullFromTarget(targetEdited[0].deployment_id, { force: false });
+              updated += 1;
+            } catch {
+              failed += 1;
+            }
+          }
+          continue;
+        }
+
         const canUpdateCenter =
           skill.status === "project_only" ||
           skill.status === "project_newer" ||
@@ -825,68 +978,127 @@ export function ProjectDetail() {
         try {
           const { alignFailed, conflicting: conflictingForSkill } =
             await pushSkillToCenterAndAlign(skill);
-          // Refused outright: neither written nor failed, so it is counted on
-          // its own rather than folded into either total.
           if (conflictingForSkill > 0) {
             conflicting += 1;
             continue;
           }
-          // The push landed but some sibling failed to realign → the group is
-          // not fully in sync, so count it as failed rather than reporting a
-          // clean success.
           if (alignFailed > 0) failed++;
           else updated++;
         } catch {
           failed++;
         }
       }
+
+      if (!aliveRef.current) return;
       if (updated > 0) {
         toast.success(t("project.batchUpdatedCenter", { count: updated }));
       }
       if (conflicting > 0) {
         toast.warning(t("project.batchUpdateCenterConflict", { count: conflicting }));
       }
+      if (skippedUnsafe > 0) {
+        toast.warning(
+          t("project.exactSync.batchSkippedDiverged", {
+            defaultValue:
+              "Skipped {{count}} edited or diverged copy(ies) that require individual Merge or Pull",
+            count: skippedUnsafe,
+          })
+        );
+      }
       if (failed > 0) {
         toast.error(t("project.batchUpdateCenterFailed", { count: failed }));
       }
-      await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills()]);
+      if (activeProjectId === id && aliveRef.current) {
+        await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills()]);
+      }
     } finally {
-      setBatchUpdatingCenter(false);
+      if (aliveRef.current) setBatchUpdatingCenter(false);
     }
   };
 
   const handleBatchUpdateProject = async () => {
-    if (!id) return;
+    const activeProjectId = id;
     setBatchUpdatingProject(true);
     try {
       let updated = 0;
       let failed = 0;
+      let skippedUnsafe = 0;
+
       for (const skill of selectedSkills) {
-        const canUpdateProject =
-          skill.status === "project_newer" ||
-          skill.status === "center_newer" ||
-          skill.status === "diverged";
-        if (!canUpdateProject) continue;
-        try {
-          await Promise.all(
-            skill.variants.map((variant) =>
-              api.updateProjectSkillFromCenter(id, variant.relative_path, variant.agent)
-            )
-          );
-          updated++;
-        } catch {
-          failed++;
+        const tracked = skill.variants.filter(isTrackedDeploymentVariant);
+        const untracked = skill.variants.filter((v) => !isTrackedDeploymentVariant(v));
+
+        const eligibleTracked = tracked.filter(
+          (v) => v.enabled && v.exact_sync_state === "library_ahead"
+        );
+        const unsafeTracked = tracked.filter(
+          (v) =>
+            v.exact_sync_state === "target_edited" ||
+            v.exact_sync_state === "diverged" ||
+            v.exact_sync_state === "diverged_no_base"
+        );
+        const eligibleUntracked = untracked.filter(
+          (v) =>
+            v.sync_status === "project_newer" ||
+            v.sync_status === "center_newer" ||
+            v.sync_status === "diverged"
+        );
+
+        if (unsafeTracked.length > 0) {
+          skippedUnsafe += unsafeTracked.length;
         }
+        if (eligibleTracked.length === 0 && eligibleUntracked.length === 0) {
+          continue;
+        }
+
+        let skillUpdated = false;
+        let skillFailed = false;
+        for (const variant of eligibleTracked) {
+          try {
+            await pushToTarget(variant.deployment_id, { force: false });
+            skillUpdated = true;
+          } catch {
+            skillFailed = true;
+          }
+        }
+        for (const variant of eligibleUntracked) {
+          try {
+            await api.updateProjectSkillFromCenter(
+              activeProjectId,
+              variant.relative_path,
+              variant.agent
+            );
+            skillUpdated = true;
+          } catch {
+            skillFailed = true;
+          }
+        }
+
+        if (skillFailed) failed += 1;
+        else if (skillUpdated) updated += 1;
       }
+
+      if (!aliveRef.current) return;
       if (updated > 0) {
         toast.success(t("project.batchUpdatedProject", { count: updated }));
+      }
+      if (skippedUnsafe > 0) {
+        toast.warning(
+          t("project.exactSync.batchSkippedDiverged", {
+            defaultValue:
+              "Skipped {{count}} edited or diverged copy(ies) that require individual Merge or Pull",
+            count: skippedUnsafe,
+          })
+        );
       }
       if (failed > 0) {
         toast.error(t("project.batchUpdateProjectFailed", { count: failed }));
       }
-      await Promise.all([loadSkills(), refreshProjects()]);
+      if (activeProjectId === id && aliveRef.current) {
+        await Promise.all([loadSkills(), refreshProjects()]);
+      }
     } finally {
-      setBatchUpdatingProject(false);
+      if (aliveRef.current) setBatchUpdatingProject(false);
     }
   };
 
@@ -961,7 +1173,587 @@ export function ProjectDetail() {
     await Promise.all([loadSkills(), refreshProjects()]);
   }, [loadSkills, refreshProjects]);
 
+  const handleRequestRemoveOverlap = (
+    overlap: DeploymentOverlapDto,
+    discardEdits: boolean
+  ) => {
+    if (!aliveRef.current || loadedProjectId !== id) return;
+    setOverlapConfirm({ overlap, discardEdits });
+  };
+
+  const handleConfirmRemoveOverlap = async () => {
+    if (!overlapConfirm || !aliveRef.current) return;
+    const activeProjectId = id;
+    const { overlap, discardEdits } = overlapConfirm;
+    const key = `${overlap.agent_key}:${overlap.project_agent_group}:${overlap.project_relative_path}`;
+    setRemovingOverlapKey(key);
+    try {
+      await removeRedundantProjectSkill(
+        activeProjectId,
+        overlap.project_relative_path,
+        overlap.project_agent_group,
+        discardEdits
+      );
+      if (!aliveRef.current) return;
+      toast.success(
+        discardEdits
+          ? t("project.diagnostics.discardedOverlapToast", {
+              defaultValue: "Discarded edited project copy of {{name}}",
+              name: overlap.frontmatter_name,
+            })
+          : t("project.diagnostics.removedOverlapToast", {
+              defaultValue: "Removed redundant project copy of {{name}}",
+              name: overlap.frontmatter_name,
+            })
+      );
+      await Promise.all([loadSkills(), refreshProjects(), refreshManagedSkills()]);
+    } catch (error) {
+      if (!aliveRef.current) return;
+      if (!discardEdits && isAppError(error) && error.kind === "target_conflict") {
+        const conflictDetails =
+          error.details?.conflicts && error.details.conflicts.length > 0
+            ? error.details.conflicts.map((item) => `${item.path}: ${item.reason}`)
+            : [error.message];
+        overlapConfirmKeepOpenRef.current = true;
+        setOverlapConfirm({
+          overlap,
+          discardEdits: true,
+          conflictDetails,
+        });
+        return;
+      }
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      if (aliveRef.current) setRemovingOverlapKey(null);
+    }
+  };
+
+  const handlePullDeployment = async (
+    deploymentId: string,
+    skillName: string,
+    force = false
+  ) => {
+    setExactSyncBusyKey(`pull:${deploymentId}`);
+    try {
+      await pullFromTarget(deploymentId, { force });
+      if (!aliveRef.current) return;
+      toast.success(
+        t("project.exactSync.pulledToast", {
+          defaultValue: "Pulled {{name}} into library",
+          name: skillName,
+        })
+      );
+      await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setExactSyncBusyKey(null);
+    }
+  };
+
+  const handlePushDeployment = async (
+    deploymentId: string,
+    skillName: string,
+    force = false
+  ) => {
+    setExactSyncBusyKey(`push:${deploymentId}`);
+    try {
+      await pushToTarget(deploymentId, { force });
+      if (!aliveRef.current) return;
+      toast.success(
+        t("project.exactSync.pushedToast", {
+          defaultValue: "Pushed {{name}} to project",
+          name: skillName,
+        })
+      );
+      await Promise.all([loadSkills(), refreshProjects()]);
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setExactSyncBusyKey(null);
+    }
+  };
+
+  const handleMergeDeployment = async (
+    deploymentId: string,
+    skillName: string,
+    targetLabel?: string | null
+  ) => {
+    setExactSyncBusyKey(`merge:${deploymentId}`);
+    try {
+      const outcome = await mergeWithTarget(deploymentId);
+      if (!aliveRef.current) return;
+      if (outcome.status === "conflicts") {
+        setMergeConflictState({
+          deploymentId: outcome.deployment_id,
+          skillName: outcome.skill_name || skillName,
+          targetLabel: targetLabel ?? null,
+          mergeWitness: outcome.merge_witness ?? null,
+          witnessStale: Boolean(outcome.witness_stale),
+          revisionKey: ++mergeRevisionRef.current,
+          autoMergedFiles: outcome.auto_merged_files,
+          conflicts: outcome.conflicts,
+        });
+        return;
+      }
+      toast.success(
+        t("project.exactSync.mergedToast", {
+          defaultValue: "Merged {{name}} cleanly between library and project",
+          name: outcome.skill_name || skillName,
+        })
+      );
+      await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setExactSyncBusyKey(null);
+    }
+  };
+
+  const handleSubmitMergeResolutions = async (
+    resolutions: TargetFileResolution[],
+    expectedWitness: string | null
+  ) => {
+    if (!mergeConflictState || !aliveRef.current) return;
+    const currentState = mergeConflictState;
+    setSubmittingMerge(true);
+    try {
+      const outcome = await mergeWithTarget(currentState.deploymentId, {
+        resolutions,
+        expectedWitness,
+      });
+      if (!aliveRef.current) return;
+      if (outcome.status === "conflicts") {
+        setMergeConflictState({
+          deploymentId: outcome.deployment_id,
+          skillName: outcome.skill_name || currentState.skillName,
+          targetLabel: currentState.targetLabel,
+          mergeWitness: outcome.merge_witness ?? null,
+          witnessStale: Boolean(outcome.witness_stale),
+          revisionKey: ++mergeRevisionRef.current,
+          autoMergedFiles: outcome.auto_merged_files,
+          conflicts: outcome.conflicts,
+        });
+        toast.warning(
+          outcome.witness_stale
+            ? t("project.mergeDialog.witnessStaleToast", {
+                defaultValue:
+                  "Files changed on disk while resolving conflicts. Review the updated conflicts and apply again.",
+              })
+            : t("project.mergeDialog.remainingConflicts", {
+                defaultValue: "{{count}} conflict(s) still require resolution",
+                count: outcome.conflicts.length,
+              })
+        );
+        return;
+      }
+      const mergedName = outcome.skill_name || currentState.skillName;
+      setMergeConflictState(null);
+      toast.success(
+        t("project.exactSync.mergedToast", {
+          defaultValue: "Merged {{name}} cleanly between library and project",
+          name: mergedName,
+        })
+      );
+      await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setSubmittingMerge(false);
+    }
+  };
+
+  const handleConvertToSymlink = async (deploymentId: string, skillName: string) => {
+    setExactSyncBusyKey(`link:${deploymentId}`);
+    try {
+      await convertCopyToSymlink(deploymentId);
+      if (!aliveRef.current) return;
+      toast.success(
+        t("project.exactSync.convertedToSymlinkToast", {
+          defaultValue: "Converted {{name}} to symlink",
+          name: skillName,
+        })
+      );
+      await Promise.all([loadSkills(), refreshProjects(), refreshManagedSkills()]);
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setExactSyncBusyKey(null);
+    }
+  };
+
+  const handleAdoptUntrackedProjectSkill = async (skill: ProjectSkillGroup) => {
+    const activeProjectId = id;
+    setExactSyncBusyKey(`adopt:${getSkillKey(skill)}`);
+    try {
+      // Omit `kind` so both `project_dir` and `linked_workspace` targets match.
+      const projectTargets = await listDeploymentTargets({
+        includeHidden: true,
+      }).catch(() => []);
+      if (!aliveRef.current) return;
+      const matchingTarget =
+        projectTargets.find(
+          (target) =>
+            target.project_id === activeProjectId &&
+            target.agent_key === skill.primaryVariant.agent
+        ) ?? projectTargets.find((target) => target.project_id === activeProjectId) ?? null;
+
+      if (matchingTarget) {
+        await scanDeploymentTarget(matchingTarget.id).catch(() => {});
+        if (!aliveRef.current) return;
+        notifySyncInboxChanged();
+        openSyncInbox({ targetId: matchingTarget.id });
+      } else {
+        openSyncInbox();
+      }
+    } finally {
+      if (aliveRef.current) setExactSyncBusyKey(null);
+    }
+  };
+
   if (!project) return null;
+  const isProjectReady = loadedProjectId === id;
+
+  const renderTrackedVariantSyncActions = (
+    skill: ProjectSkillGroup,
+    variant: ProjectSkillWithSync,
+    mode: "grid" | "list",
+    showVariantLabel: boolean
+  ) => {
+    if (!variant.deployment_id || !variant.exact_sync_state) return null;
+    const deploymentId = variant.deployment_id;
+    const exactState = variant.exact_sync_state;
+    const variantLabel = formatVariantTargetLabel(variant);
+    const pulling = exactSyncBusyKey === `pull:${deploymentId}`;
+    const pushing = exactSyncBusyKey === `push:${deploymentId}`;
+    const merging = exactSyncBusyKey === `merge:${deploymentId}`;
+    const converting = exactSyncBusyKey === `link:${deploymentId}`;
+    const anyBusy = pulling || pushing || merging || converting;
+
+    const btnClass = showVariantLabel
+      ? "inline-flex items-center gap-1 rounded-md border border-border-subtle bg-bg-secondary px-2 py-1 text-[11px] font-medium text-secondary transition-colors outline-none hover:bg-surface-hover disabled:opacity-50"
+      : mode === "grid"
+        ? "rounded-md px-2 py-1 text-[13px] font-medium text-muted transition-colors outline-none hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
+        : "rounded-md p-0.5 text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50";
+
+    const labelWithVariant = (base: string) =>
+      showVariantLabel ? `${base} · ${variantLabel}` : base;
+
+    return (
+      <span
+        key={deploymentId}
+        data-variant-deployment-id={deploymentId}
+        className="inline-flex items-center gap-1"
+      >
+        {exactState === "target_edited" && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handlePullDeployment(deploymentId, skill.name);
+            }}
+            disabled={anyBusy}
+            className={btnClass}
+            title={t("project.exactSync.pullToLibraryVariant", {
+              defaultValue: "Pull to Library · {{target}}",
+              target: variantLabel,
+            })}
+            aria-label={labelWithVariant(
+              t("project.exactSync.pullToLibrary", {
+                defaultValue: "Pull to Library",
+              })
+            )}
+          >
+            {pulling ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            {showVariantLabel && <span>{variantLabel}</span>}
+          </button>
+        )}
+
+        {exactState === "library_ahead" && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handlePushDeployment(deploymentId, skill.name);
+            }}
+            disabled={anyBusy}
+            className={btnClass}
+            title={t("project.exactSync.pushToProjectVariant", {
+              defaultValue: "Push to Project · {{target}}",
+              target: variantLabel,
+            })}
+            aria-label={labelWithVariant(
+              t("project.exactSync.pushToProject", {
+                defaultValue: "Push to Project",
+              })
+            )}
+          >
+            {pushing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {showVariantLabel && <span>{variantLabel}</span>}
+          </button>
+        )}
+
+        {exactState === "diverged" && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleMergeDeployment(deploymentId, skill.name, variantLabel);
+            }}
+            disabled={anyBusy}
+            className={btnClass}
+            title={t("project.exactSync.threeWayMergeVariant", {
+              defaultValue: "3-Way Merge · {{target}}",
+              target: variantLabel,
+            })}
+            aria-label={labelWithVariant(
+              t("project.exactSync.threeWayMerge", {
+                defaultValue: "3-Way Merge",
+              })
+            )}
+          >
+            {merging ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <GitMerge className="h-3.5 w-3.5" />
+            )}
+            {showVariantLabel && <span>{variantLabel}</span>}
+          </button>
+        )}
+
+        {exactState === "diverged_no_base" && (
+          <>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setForceConfirm({
+                  mode: "pull",
+                  deploymentId,
+                  skillName: skill.name,
+                  targetLabel: variantLabel,
+                });
+              }}
+              disabled={anyBusy}
+              className={btnClass}
+              title={t("project.exactSync.forcePullVariant", {
+                defaultValue: "Pull Target -> Library · {{target}}",
+                target: variantLabel,
+              })}
+              aria-label={labelWithVariant(
+                t("project.exactSync.forcePull", {
+                  defaultValue: "Pull Target -> Library",
+                })
+              )}
+            >
+              {pulling ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Upload className="h-3.5 w-3.5" />
+              )}
+              {showVariantLabel && <span>{variantLabel}</span>}
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setForceConfirm({
+                  mode: "push",
+                  deploymentId,
+                  skillName: skill.name,
+                  targetLabel: variantLabel,
+                });
+              }}
+              disabled={anyBusy}
+              className={btnClass}
+              title={t("project.exactSync.forcePushVariant", {
+                defaultValue: "Push Library -> Project · {{target}}",
+                target: variantLabel,
+              })}
+              aria-label={labelWithVariant(
+                t("project.exactSync.forcePush", {
+                  defaultValue: "Push Library -> Project",
+                })
+              )}
+            >
+              {pushing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {showVariantLabel && <span>{variantLabel}</span>}
+            </button>
+          </>
+        )}
+
+        {canConvertProjectVariantToSymlink(variant, project.path) && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleConvertToSymlink(deploymentId, skill.name);
+            }}
+            disabled={anyBusy}
+            className={btnClass}
+            title={t("project.exactSync.convertToSymlinkVariant", {
+              defaultValue: "Convert to Symlink · {{target}}",
+              target: variantLabel,
+            })}
+            aria-label={labelWithVariant(
+              t("project.exactSync.convertToSymlink", {
+                defaultValue: "Convert to Symlink",
+              })
+            )}
+          >
+            {converting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Link2 className="h-3.5 w-3.5" />
+            )}
+            {showVariantLabel && <span>{variantLabel}</span>}
+          </button>
+        )}
+      </span>
+    );
+  };
+
+  const renderExactOrLegacySyncActions = (
+    skill: ProjectSkillGroup,
+    mode: "grid" | "list"
+  ) => {
+    const skillKey = getSkillKey(skill);
+    const btnClass =
+      mode === "grid"
+        ? "rounded-md px-2 py-1 text-[13px] font-medium text-muted transition-colors outline-none hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
+        : "rounded-md p-0.5 text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50";
+
+    const actionableTracked = skill.variants.filter(
+      (variant) =>
+        variant.deployment_id &&
+        variant.exact_sync_state &&
+        (variant.exact_sync_state === "target_edited" ||
+          variant.exact_sync_state === "library_ahead" ||
+          variant.exact_sync_state === "diverged" ||
+          variant.exact_sync_state === "diverged_no_base" ||
+          canConvertProjectVariantToSymlink(variant, project.path))
+    );
+
+    if (actionableTracked.length > 0) {
+      const showVariantLabel = skill.variants.length > 1;
+      return (
+        <>
+          {actionableTracked.map((variant) =>
+            renderTrackedVariantSyncActions(skill, variant, mode, showVariantLabel)
+          )}
+        </>
+      );
+    }
+
+    if (skill.variants.some(isTrackedDeploymentVariant)) {
+      return null;
+    }
+
+    if (!skill.primaryVariant.in_center) {
+      const adopting = exactSyncBusyKey === `adopt:${skillKey}`;
+      return (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleAdoptUntrackedProjectSkill(skill);
+          }}
+          disabled={adopting}
+          className={btnClass}
+          title={t("project.exactSync.adoptIntoLibrary", {
+            defaultValue: "Adopt into Library",
+          })}
+          aria-label={t("project.exactSync.adoptIntoLibrary", {
+            defaultValue: "Adopt into Library",
+          })}
+        >
+          {adopting ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Inbox className="h-3.5 w-3.5" />
+          )}
+        </button>
+      );
+    }
+
+    const isUpdatingCenter = updatingCenterSkill === skillKey;
+    const isUpdatingProject = updatingProjectSkill === skillKey;
+    const canUpdateCenter =
+      skill.status === "project_only" ||
+      skill.status === "project_newer" ||
+      skill.status === "diverged";
+    const canUpdateProject =
+      skill.status === "project_newer" ||
+      skill.status === "center_newer" ||
+      skill.status === "diverged";
+
+    return (
+      <>
+        {canUpdateCenter && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleUpdateCenter(skill);
+            }}
+            disabled={isUpdatingCenter || isUpdatingProject}
+            className={btnClass}
+            title={t("project.updateCenter")}
+          >
+            {isUpdatingCenter ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+        {canUpdateProject && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleUpdateProject(skill);
+            }}
+            disabled={isUpdatingCenter || isUpdatingProject}
+            className={btnClass}
+            title={
+              skill.status === "project_newer"
+                ? t("project.resetFromCenter")
+                : t("project.updateProject")
+            }
+          >
+            {isUpdatingProject ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : skill.status === "project_newer" ? (
+              <RotateCcw className="h-3.5 w-3.5" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+      </>
+    );
+  };
 
   return (
     <div className="app-page">
@@ -1166,6 +1958,16 @@ export function ProjectDetail() {
         )}
       </div>
 
+      {isProjectReady && (
+        <ProjectDiagnosticsBanner
+          overlaps={overlaps}
+          nameCollisions={nameCollisions}
+          skills={skills}
+          removingKey={removingOverlapKey}
+          onRequestRemoveOverlap={handleRequestRemoveOverlap}
+        />
+      )}
+
       {isMultiSelect && (
         <MultiSelectToolbar
           selectedCount={selectedIds.size}
@@ -1234,7 +2036,7 @@ export function ProjectDetail() {
         />
       )}
 
-      {loading ? (
+      {loading || !isProjectReady ? (
         <div className="flex flex-1 flex-col items-center justify-center pb-20 text-center">
           <div className="text-[13px] text-muted">{t("common.loading")}</div>
         </div>
@@ -1272,18 +2074,15 @@ export function ProjectDetail() {
           {filtered.map((skill) => {
             const skillKey = getSkillKey(skill);
             const isSelected = selectedIds.has(skillKey);
-            const isUpdatingCenter = updatingCenterSkill === skillKey;
-            const isUpdatingProject = updatingProjectSkill === skillKey;
             const isToggling = togglingSkill === skillKey;
-            const canUpdateCenter =
-              skill.status === "project_only" ||
-              skill.status === "project_newer" ||
-              skill.status === "diverged";
-            const canUpdateProject =
-              skill.status === "project_newer" ||
-              skill.status === "center_newer" ||
-              skill.status === "diverged";
-            const statusMeta = getSyncStatusMeta(t, skill.status);
+            const statusMeta = skill.exactSyncState
+              ? getExactSyncBadgeMeta(t, skill.exactSyncState)
+              : getSyncStatusMeta(t, skill.status);
+            const { hasOverlap, hasCollision } = getSkillDiagnosticsFlags(
+              skill.variants,
+              overlaps,
+              nameCollisions
+            );
             const assignedAgents = getAssignedAgents(skill.variants);
 
             if (viewMode === "grid") {
@@ -1355,10 +2154,20 @@ export function ProjectDetail() {
                   </div>
 
                   <div className="mt-auto flex items-center justify-between gap-2 border-t border-border-faint px-3.5 py-2.5">
-                    <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", statusMeta.className)}>
                         {statusMeta.label}
                       </span>
+                      {hasOverlap && (
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {t("project.diagnostics.badgeOverlap", { defaultValue: "Overlap" })}
+                        </span>
+                      )}
+                      {hasCollision && (
+                        <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {t("project.diagnostics.badgeCollision", { defaultValue: "Collision" })}
+                        </span>
+                      )}
                       {skill.enabledCount === 0 && (
                         <span className="rounded-full bg-red-500/10 px-2 py-0.5 text-[12px] font-medium text-red-600 dark:text-red-300">
                           {t("project.disabled")}
@@ -1379,40 +2188,7 @@ export function ProjectDetail() {
                               : null
                           }
                         />
-                        {canUpdateCenter && (
-                          <button
-                            onClick={(e) => { e.stopPropagation(); handleUpdateCenter(skill); }}
-                            disabled={isUpdatingCenter || isUpdatingProject}
-                            className="rounded-md px-2 py-1 text-[13px] font-medium text-muted transition-colors outline-none hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-                            title={t("project.updateCenter")}
-                          >
-                            {isUpdatingCenter ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Upload className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        )}
-                        {canUpdateProject && (
-                          <button
-                            onClick={(e) => { e.stopPropagation(); handleUpdateProject(skill); }}
-                            disabled={isUpdatingCenter || isUpdatingProject}
-                            className="rounded-md px-2 py-1 text-[13px] font-medium text-muted transition-colors outline-none hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-                            title={
-                              skill.status === "project_newer"
-                                ? t("project.resetFromCenter")
-                                : t("project.updateProject")
-                            }
-                          >
-                            {isUpdatingProject ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : skill.status === "project_newer" ? (
-                              <RotateCcw className="h-3.5 w-3.5" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        )}
+                        {renderExactOrLegacySyncActions(skill, "grid")}
                         {project.supports_skill_toggle ? (
                           <ToggleSwitch
                             checked={skill.enabledCount === skill.totalCount}
@@ -1501,6 +2277,16 @@ export function ProjectDetail() {
                   <span className={cn("rounded-full px-2 py-0.5 text-[12px] font-medium", statusMeta.className)}>
                     {statusMeta.label}
                   </span>
+                  {hasOverlap && (
+                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      {t("project.diagnostics.badgeOverlap", { defaultValue: "Overlap" })}
+                    </span>
+                  )}
+                  {hasCollision && (
+                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      {t("project.diagnostics.badgeCollision", { defaultValue: "Collision" })}
+                    </span>
+                  )}
                   {skill.enabledCount === 0 && (
                     <span className="rounded-full bg-red-500/10 px-2 py-0.5 text-[12px] font-medium text-red-600 dark:text-red-300">
                       {t("project.disabled")}
@@ -1533,40 +2319,7 @@ export function ProjectDetail() {
                 {!isMultiSelect && (
                   <>
                     <div className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-                      {canUpdateCenter && (
-                        <button
-                          onClick={(e) => { e.stopPropagation(); handleUpdateCenter(skill); }}
-                          disabled={isUpdatingCenter || isUpdatingProject}
-                          className="rounded-md p-0.5 text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-                          title={t("project.updateCenter")}
-                        >
-                          {isUpdatingCenter ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Upload className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      )}
-                      {canUpdateProject && (
-                        <button
-                          onClick={(e) => { e.stopPropagation(); handleUpdateProject(skill); }}
-                          disabled={isUpdatingCenter || isUpdatingProject}
-                          className="rounded-md p-0.5 text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
-                          title={
-                            skill.status === "project_newer"
-                              ? t("project.resetFromCenter")
-                              : t("project.updateProject")
-                          }
-                        >
-                          {isUpdatingProject ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : skill.status === "project_newer" ? (
-                            <RotateCcw className="h-3.5 w-3.5" />
-                          ) : (
-                            <Download className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      )}
+                      {renderExactOrLegacySyncActions(skill, "list")}
                     </div>
                     {project.supports_skill_toggle ? (
                       <ToggleSwitch
@@ -1599,6 +2352,7 @@ export function ProjectDetail() {
       {detailSkill && project && (
         <ProjectSkillDetailPanel
           skill={detailSkill}
+          projectPath={project.path}
           targets={exportTargets}
           togglingAgent={
             togglingAgentTarget?.skillKey === getSkillKey(detailSkill)
@@ -1606,6 +2360,9 @@ export function ProjectDetail() {
               : null
           }
           onToggleAgent={(agentKey, enabled) => handleToggleDetailAgent(detailSkill, agentKey, enabled)}
+          renderVariantActions={(variant) =>
+            renderTrackedVariantSyncActions(detailSkill, variant, "grid", true)
+          }
           docContent={docContent}
           docLoading={docLoading}
           centerDocContent={centerDocContent}
@@ -1613,6 +2370,108 @@ export function ProjectDetail() {
           onClose={() => setDetailSkill(null)}
         />
       )}
+
+      <MergeConflictDialog
+        state={mergeConflictState}
+        submitting={submittingMerge}
+        onClose={() => setMergeConflictState(null)}
+        onSubmitResolutions={handleSubmitMergeResolutions}
+      />
+
+      <ConfirmDialog
+        open={!!overlapConfirm}
+        title={
+          overlapConfirm?.discardEdits
+            ? t("project.diagnostics.discardOverlapTitle", {
+                defaultValue: "Discard Edited Project Copy?",
+              })
+            : t("project.diagnostics.removeOverlapTitle", {
+                defaultValue: "Remove Redundant Project Copy?",
+              })
+        }
+        message={
+          overlapConfirm?.discardEdits
+            ? t("project.diagnostics.discardOverlapMessage", {
+                defaultValue:
+                  "This project copy at {{path}} contains unpushed edits or local files. Discarding it will permanently delete the project copy and leave the global copy in place.",
+                path: overlapConfirm
+                  ? `${overlapConfirm.overlap.project_relative_dir}/${overlapConfirm.overlap.project_relative_path}`
+                  : "",
+              })
+            : t("project.diagnostics.removeOverlapMessage", {
+                defaultValue:
+                  "Remove the redundant project copy of {{name}} at {{path}}? The global deployment remains intact.",
+                name: overlapConfirm?.overlap.frontmatter_name ?? "",
+                path: overlapConfirm
+                  ? `${overlapConfirm.overlap.project_relative_dir}/${overlapConfirm.overlap.project_relative_path}`
+                  : "",
+              })
+        }
+        details={overlapConfirm?.conflictDetails}
+        tone={overlapConfirm?.discardEdits ? "danger" : "warning"}
+        confirmLabel={
+          overlapConfirm?.discardEdits
+            ? t("project.diagnostics.confirmDiscardCopy", {
+                defaultValue: "Discard Project Copy",
+              })
+            : t("project.diagnostics.removeRedundantCopy", {
+                defaultValue: "Remove Redundant Copy",
+              })
+        }
+        onClose={() => {
+          if (overlapConfirmKeepOpenRef.current) {
+            overlapConfirmKeepOpenRef.current = false;
+            return;
+          }
+          setOverlapConfirm(null);
+        }}
+        onConfirm={handleConfirmRemoveOverlap}
+      />
+
+      <ConfirmDialog
+        open={!!forceConfirm}
+        title={
+          forceConfirm?.mode === "pull"
+            ? t("project.exactSync.forcePullConfirmTitle", {
+                defaultValue: "Pull Target -> Library (No Base)",
+              })
+            : t("project.exactSync.forcePushConfirmTitle", {
+                defaultValue: "Push Library -> Project (No Base)",
+              })
+        }
+        message={
+          forceConfirm?.mode === "pull"
+            ? t("project.exactSync.forcePullConfirmMessage", {
+                defaultValue:
+                  "No common base tree exists for {{name}}. Overwrite the library copy with the project copy and stamp a new sync base?",
+                name: forceConfirm?.targetLabel
+                  ? `${forceConfirm.skillName} (${forceConfirm.targetLabel})`
+                  : forceConfirm?.skillName ?? "",
+              })
+            : t("project.exactSync.forcePushConfirmMessage", {
+                defaultValue:
+                  "No common base tree exists for {{name}}. Overwrite the project copy with the library copy and stamp a new sync base?",
+                name: forceConfirm?.targetLabel
+                  ? `${forceConfirm.skillName} (${forceConfirm.targetLabel})`
+                  : forceConfirm?.skillName ?? "",
+              })
+        }
+        tone="warning"
+        confirmLabel={
+          forceConfirm?.mode === "pull"
+            ? t("project.exactSync.forcePull", { defaultValue: "Pull Target -> Library" })
+            : t("project.exactSync.forcePush", { defaultValue: "Push Library -> Project" })
+        }
+        onClose={() => setForceConfirm(null)}
+        onConfirm={async () => {
+          if (!forceConfirm) return;
+          if (forceConfirm.mode === "pull") {
+            await handlePullDeployment(forceConfirm.deploymentId, forceConfirm.skillName, true);
+          } else {
+            await handlePushDeployment(forceConfirm.deploymentId, forceConfirm.skillName, true);
+          }
+        }}
+      />
 
       {/* Delete Confirm Dialog */}
       <ConfirmDialog
@@ -1689,9 +2548,11 @@ export function ProjectDetail() {
 
 function ProjectSkillDetailPanel({
   skill,
+  projectPath,
   targets,
   togglingAgent,
   onToggleAgent,
+  renderVariantActions,
   docContent,
   docLoading,
   centerDocContent,
@@ -1699,9 +2560,11 @@ function ProjectSkillDetailPanel({
   onClose,
 }: {
   skill: ProjectSkillGroup;
+  projectPath: string;
   targets: ProjectAgentTarget[];
   togglingAgent: string | null;
   onToggleAgent: (agentKey: string, enabled: boolean) => void;
+  renderVariantActions: (variant: ProjectSkillWithSync) => ReactNode;
   docContent: string | null;
   docLoading: boolean;
   centerDocContent: string | null;
@@ -1711,6 +2574,9 @@ function ProjectSkillDetailPanel({
   const { t } = useTranslation();
   const [contentTab, setContentTab] = useState<"local" | "diff" | "center">("local");
   const supportsCenterDiff = skill.centerSkillIds.length > 0;
+  const trackedVariants = skill.variants.filter(
+    (variant) => Boolean(variant.deployment_id && variant.exact_sync_state)
+  );
   const toggleItems: AgentToggleItem[] = targets.map((target) => {
     const variant = skill.variants.find((item) => item.agent === target.key);
     return {
@@ -1787,6 +2653,58 @@ function ProjectSkillDetailPanel({
         showPendingSync={false}
         className="mb-4"
       />
+
+      {trackedVariants.length > 0 && (
+        <div
+          data-testid="project-detail-variant-sync"
+          className="mb-4 space-y-2 rounded-xl border border-border-subtle bg-surface/70 p-3"
+        >
+          <p className="text-[12px] font-semibold text-secondary">
+            {t("project.exactSync.perVariantHeading", {
+              defaultValue: "Agent Copies & Sync Actions",
+            })}
+          </p>
+          <div className="space-y-1.5">
+            {trackedVariants.map((variant) => {
+              const badge = variant.exact_sync_state
+                ? getExactSyncBadgeMeta(t, variant.exact_sync_state)
+                : null;
+              const actions = renderVariantActions(variant);
+              return (
+                <div
+                  key={variant.deployment_id}
+                  data-detail-variant={variant.deployment_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-bg-secondary px-3 py-2 text-[12px]"
+                >
+                  <div className="min-w-0 flex-1">
+                    <span className="font-medium text-primary">
+                      {formatVariantTargetLabel(variant)}
+                    </span>
+                    {badge && (
+                      <span
+                        className={cn(
+                          "ml-2 inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium",
+                          badge.className
+                        )}
+                      >
+                        {badge.label}
+                      </span>
+                    )}
+                    {variant.exact_sync_state === "in_sync" &&
+                      !canConvertProjectVariantToSymlink(variant, projectPath) &&
+                      variant.cannot_convert_reason && (
+                        <p className="mt-0.5 text-[11px] text-muted">
+                          {variant.cannot_convert_reason}
+                        </p>
+                      )}
+                  </div>
+                  {actions && <div className="flex flex-wrap items-center gap-1.5">{actions}</div>}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {supportsCenterDiff && (
         <div className="mb-4 flex flex-wrap items-center gap-2">

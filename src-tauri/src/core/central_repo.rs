@@ -2037,10 +2037,7 @@ pub(crate) fn legacy_root() -> Option<PathBuf> {
 
 #[cfg(test)]
 pub(crate) fn set_test_home_dir_override(path: Option<PathBuf>) {
-    *HOME_DIR_OVERRIDE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap() = path;
+    set_runtime_home_dir_override(path);
 }
 
 #[cfg(test)]
@@ -2222,6 +2219,21 @@ pub fn set_runtime_skills_dir_override(path: Option<PathBuf>) {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap() = path;
+}
+
+pub fn set_runtime_home_dir_override(path: Option<PathBuf>) {
+    *HOME_DIR_OVERRIDE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap() = path;
+}
+
+pub(crate) fn runtime_home_dir_override() -> Option<PathBuf> {
+    HOME_DIR_OVERRIDE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone()
 }
 
 #[cfg(test)]

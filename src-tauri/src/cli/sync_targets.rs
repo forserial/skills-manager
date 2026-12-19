@@ -215,9 +215,14 @@ pub(crate) fn run_sync_targets(
             let id = deployment_id.trim();
             ensure_deployment_target_not_stopped_wsl(store, id)?;
             let resolutions = build_merge_resolutions(&keep_library, &keep_target)?;
-            let outcome =
-                target_sync_cmd::merge_with_target_internal(store, id, resolutions, dry_run)
-                    .map_err(map_app_err)?;
+            let outcome = target_sync_cmd::merge_with_target_internal(
+                store,
+                id,
+                resolutions,
+                None,
+                dry_run,
+            )
+            .map_err(map_app_err)?;
             print_json(&outcome, json);
             if let TargetMergeOutcome::Conflicts { ref conflicts, .. } = outcome {
                 bail!(
@@ -354,8 +359,11 @@ mod tests {
         };
         let base = root.join("base");
         let skills = root.join("skills");
+        let fake_home = root.join("home");
         let profile_skills = root.join("hermes-profile-skills");
         let project_repo = root.join("sample-project");
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        central_repo::set_runtime_home_dir_override(Some(fake_home));
         central_repo::set_runtime_base_dir_override(Some(base.clone()));
         central_repo::set_runtime_skills_dir_override(Some(skills.clone()));
         fs::create_dir_all(&base).unwrap();

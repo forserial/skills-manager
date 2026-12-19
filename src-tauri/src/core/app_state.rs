@@ -1034,6 +1034,8 @@ fn record_repointed_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::core::skill_store::ProjectRecord;
     use crate::core::skill_store::{SkillRecord, SkillTargetRecord};
 
 

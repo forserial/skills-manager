@@ -335,13 +335,11 @@ function SkillDetailPanelContent({
         />
       )}
 
-      {projects && projects.length > 0 && (
-        <SkillProjectsSection
-          skill={skill}
-          projects={projects}
-          onChanged={onProjectsChanged}
-        />
-      )}
+      <SkillProjectsSection
+        skill={skill}
+        projects={projects ?? []}
+        onChanged={onProjectsChanged}
+      />
 
       <SkillSourceStateNotice skill={skill} />
 

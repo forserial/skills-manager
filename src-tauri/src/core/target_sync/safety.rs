@@ -182,6 +182,179 @@ fn has_windows_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRootNamespace {
+    WindowsDrive(u8),
+    Posix,
+}
+
+/// Parse an absolute, non-WSL, non-UNC local path purely lexically (zero FS I/O)
+/// into `(root_namespace, root_prefix, normal_segments)`.
+///
+/// Rejects WSL UNC paths, network UNC shares (`\\server\share`, `//server/share`,
+/// `\\?\UNC\...`), Windows device namespaces (`\\.\...`), relative paths, and any
+/// `..` parent traversal segment.
+fn parse_local_absolute_path(raw: &str) -> Option<(LocalRootNamespace, PathBuf, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || target_registry::is_wsl_unc_path(trimmed)
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return None;
+    }
+
+    let cleaned = if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+    };
+
+    if cleaned.starts_with(r"\\") || cleaned.starts_with("//") {
+        return None;
+    }
+
+    if Path::new(cleaned)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+
+    let bytes = cleaned.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        let drive_lower = bytes[0].to_ascii_lowercase();
+        let drive_upper = bytes[0].to_ascii_uppercase() as char;
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        let prefix = PathBuf::from(format!("{drive_upper}:{sep}"));
+        let segments = cleaned[3..]
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .map(str::to_string)
+            .collect();
+        return Some((LocalRootNamespace::WindowsDrive(drive_lower), prefix, segments));
+    }
+
+    if let Some(rest) = cleaned.strip_prefix('/') {
+        let segments = rest
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .map(str::to_string)
+            .collect();
+        return Some((LocalRootNamespace::Posix, PathBuf::from("/"), segments));
+    }
+
+    None
+}
+
+fn is_macos_system_root_alias(cursor: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(cursor.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+/// Walk a compatible local root path top-down from its root, inspecting each
+/// ancestor with `sync_engine::entry_kind` BEFORE descending so redirected
+/// symlinks/junctions never trigger descendant metadata or canonicalization I/O
+/// (`CODEX-W3-10`).
+///
+/// Genuine Windows 8.3 short-path aliases (`RUNNER~1` -> `runneradmin`) report
+/// `EntryKind::Other` and canonicalize cleanly; missing tails append onto the
+/// deepest existing real ancestor.
+fn canonicalize_local_root_top_down(prefix: &Path, segments: &[String]) -> Option<String> {
+    let mut cursor = prefix.to_path_buf();
+    let mut last_existing_real: Option<PathBuf> = None;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        cursor.push(seg);
+        #[cfg(test)]
+        record_fs_probe(&cursor);
+        match sync_engine::entry_kind(&cursor) {
+            Ok(sync_engine::EntryKind::Other) => {
+                last_existing_real = Some(cursor.clone());
+            }
+            Ok(sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction) => {
+                if idx == 0 && is_macos_system_root_alias(&cursor) {
+                    last_existing_real = Some(cursor.clone());
+                } else {
+                    return None;
+                }
+            }
+            Ok(sync_engine::EntryKind::Absent) => {
+                let base = last_existing_real.as_deref().unwrap_or(prefix);
+                #[cfg(test)]
+                record_fs_probe(base);
+                let mut canon = dunce::canonicalize(base).ok()?;
+                for tail_seg in &segments[idx..] {
+                    canon.push(tail_seg);
+                }
+                return Some(canon.to_string_lossy().into_owned());
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let base = last_existing_real.as_deref().unwrap_or(prefix);
+    #[cfg(test)]
+    record_fs_probe(base);
+    let canon = dunce::canonicalize(base).ok()?;
+    Some(canon.to_string_lossy().into_owned())
+}
+
+/// Scoped canonical root-alias fallback when lexical prefix matching fails:
+/// requires identical local absolute volume/root namespace and an exact lexical
+/// suffix match on `rel` BEFORE issuing any filesystem probe (`CODEX-W3-10`).
+fn match_canonical_local_root_alias(
+    recorded_target_path: &str,
+    target_skills_dir: &str,
+    rel: &str,
+) -> Option<String> {
+    let (rec_ns, rec_prefix, rec_segs) = parse_local_absolute_path(recorded_target_path)?;
+    let (root_ns, root_prefix, root_segs) = parse_local_absolute_path(target_skills_dir)?;
+    if rec_ns != root_ns {
+        return None;
+    }
+
+    let rel_segs: Vec<&str> = rel.split('/').collect();
+    if rec_segs.len() <= rel_segs.len() {
+        return None;
+    }
+
+    let case_insensitive_rel = target_registry::path_uses_case_insensitive_segments(target_skills_dir);
+    let split_idx = rec_segs.len() - rel_segs.len();
+    let suffix_matches = rec_segs[split_idx..]
+        .iter()
+        .zip(rel_segs.iter())
+        .all(|(rec_seg, rel_seg)| {
+            if case_insensitive_rel {
+                rec_seg.eq_ignore_ascii_case(rel_seg)
+            } else {
+                rec_seg == rel_seg
+            }
+        });
+    if !suffix_matches {
+        return None;
+    }
+
+    let canon_rec_root = canonicalize_local_root_top_down(&rec_prefix, &rec_segs[..split_idx])?;
+    let canon_target_root = canonicalize_local_root_top_down(&root_prefix, &root_segs)?;
+    target_registry::same_platform_path(&canon_rec_root, &canon_target_root)
+        .then(|| rel.to_string())
+}
+
 /// Strict target containment check:
 /// 1. Runs purely lexical checks (including the non-waking WSL running-distro
 ///    guard) BEFORE issuing any filesystem syscall (`AGY-W2-2`, `CODEX-W2-8`).
@@ -202,7 +375,11 @@ pub(crate) fn validated_target_path(
         bail!("deployment target {} has an empty skills_dir", target.id);
     }
 
-    let stripped = target_registry::strip_lexical_prefix(recorded_target_path, &target.skills_dir)
+    let stripped =
+        match target_registry::strip_lexical_prefix(recorded_target_path, &target.skills_dir) {
+            Some(rel_part) => Some(rel_part),
+            None => match_canonical_local_root_alias(recorded_target_path, &target.skills_dir, &rel),
+        }
         .with_context(|| {
             format!(
                 "deployment target_path {:?} escapes target skills_dir {:?}",
@@ -417,9 +594,7 @@ pub(crate) fn unsupported_symlink_target_reason(
                 adapter.key == sync_engine::ANTIGRAVITY
                     && adapter.is_installed()
                     && !disabled.contains(&adapter.key)
-                    && target_registry::normalize_relative_path(
-                        adapter.project_relative_skills_dir(),
-                    ) == rel_dir
+                    && adapter.reads_project_relative_dir(&rel_dir)
             });
             if antigravity_reads_dir {
                 return Some(
@@ -1390,6 +1565,43 @@ impl FullInventory {
             entries.insert(rel, item);
         }
         Ok(Self { entries })
+    }
+
+    /// Deterministically hash every observed entry (paths, kinds, content
+    /// digests, link targets, and Unix permission bits) into `hasher` so merge
+    /// witnesses detect any on-disk drift between preview and apply (`CODEX-W3-6`).
+    pub(crate) fn update_hash(&self, hasher: &mut Sha256) {
+        hasher.update((self.entries.len() as u64).to_le_bytes());
+        for (rel, entry) in &self.entries {
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel.as_bytes());
+            match entry {
+                InventoryEntry::File {
+                    raw_sha256,
+                    unix_mode,
+                } => {
+                    hasher.update([1u8]);
+                    hasher.update((raw_sha256.len() as u64).to_le_bytes());
+                    hasher.update(raw_sha256.as_bytes());
+                    hasher.update(unix_mode.unwrap_or(0).to_le_bytes());
+                    hasher.update([u8::from(unix_mode.is_some())]);
+                }
+                InventoryEntry::Dir { unix_mode } => {
+                    hasher.update([2u8]);
+                    hasher.update(unix_mode.unwrap_or(0).to_le_bytes());
+                    hasher.update([u8::from(unix_mode.is_some())]);
+                }
+                InventoryEntry::Symlink { target } => {
+                    hasher.update([3u8]);
+                    let target_bytes = target.to_string_lossy();
+                    hasher.update((target_bytes.len() as u64).to_le_bytes());
+                    hasher.update(target_bytes.as_bytes());
+                }
+                InventoryEntry::Other => {
+                    hasher.update([4u8]);
+                }
+            }
+        }
     }
 }
 

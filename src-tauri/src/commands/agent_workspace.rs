@@ -933,6 +933,8 @@ mod tests {
             center_skill_id: None,
             deployment_id: None,
             exact_sync_state: None,
+            can_convert_to_symlink: false,
+            cannot_convert_reason: None,
             last_modified_at: None,
             content_hash: Some("same-hash".to_string()),
         };

@@ -677,7 +677,10 @@ mod tests {
         };
         let base = root.join("base");
         let skills = root.join("skills");
+        let fake_home = root.join("home");
         let profile_skills = root.join("hermes-profile-skills");
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        central_repo::set_runtime_home_dir_override(Some(fake_home));
         central_repo::set_runtime_base_dir_override(Some(base.clone()));
         central_repo::set_runtime_skills_dir_override(Some(skills.clone()));
         fs::create_dir_all(&base).unwrap();
@@ -998,6 +1001,9 @@ mod tests {
         let Some(root) = std::env::var_os(DRY_RUN_PROBE_ENV).map(PathBuf::from) else {
             return;
         };
+        let fake_home = root.join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        central_repo::set_runtime_home_dir_override(Some(fake_home));
 
         // 1. Absent `--skills-root`: full CLI `run()` with `--dry-run` must NOT create
         //    the absent root directory or initialize any SQLite DB on disk (`CODEX-W2-24`).
@@ -1182,6 +1188,9 @@ mod tests {
         let Some(root) = std::env::var_os(WAL_AND_PREVIEW_PROBE_ENV).map(PathBuf::from) else {
             return;
         };
+        let fake_home = root.join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        central_repo::set_runtime_home_dir_override(Some(fake_home));
 
         let snapshot_recursive = |dir: &Path| -> Vec<String> {
             let mut out = Vec::new();
