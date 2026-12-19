@@ -1162,12 +1162,25 @@ fn strip_yaml_node_properties(raw: &str) -> &str {
     rest
 }
 
+/// YAML 1.2 §7.3.3 (`ns-plain-first`): in block context, `-`, `?`, and `:`
+/// begin an unquoted plain scalar when followed by a non-whitespace character,
+/// and act as structural indicators only at end-of-input or before whitespace.
+fn is_yaml_plain_scalar_start(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    match first {
+        '-' | '?' | ':' => matches!(chars.next(), Some(next) if !matches!(next, ' ' | '\t')),
+        '#' | '\'' | '"' | '{' | '[' | '}' | ']' | ',' | '&' | '!' | '*' | '|' | '>' | '%'
+        | '@' | '`' => false,
+        _ => true,
+    }
+}
+
 fn parse_yaml_mapping_key_value_raw(line: &str) -> Option<(String, bool, &str)> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
-    }
-    if trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
         return None;
     }
 
@@ -1220,12 +1233,7 @@ fn parse_yaml_mapping_key_value_raw(line: &str) -> Option<(String, bool, &str)> 
         return None;
     }
 
-    // YAML 1.2 plain scalars cannot start with flow collection, node-property,
-    // alias, block-scalar, or explicit block-mapping (`?` / `:`) indicators.
-    if matches!(
-        trimmed.chars().next(),
-        Some('{' | '[' | '}' | ']' | ',' | '&' | '!' | '*' | '|' | '>' | '?' | ':')
-    ) {
+    if !is_yaml_plain_scalar_start(trimmed) {
         return None;
     }
 
@@ -1252,7 +1260,8 @@ fn parse_yaml_mapping_key_value_raw(line: &str) -> Option<(String, bool, &str)> 
 
 fn is_plausible_frontmatter_key(key: &str) -> bool {
     let trimmed = key.trim();
-    let mut chars = trimmed.chars();
+    let rest = trimmed.strip_prefix(['?', ':', '-']).unwrap_or(trimmed);
+    let mut chars = rest.chars();
     let Some(first) = chars.next() else {
         return false;
     };
@@ -1746,13 +1755,7 @@ fn parse_yaml_scalar_key(raw: &str) -> Option<(String, bool)> {
     if no_comment.is_empty() {
         return None;
     }
-    if matches!(
-        no_comment.chars().next(),
-        Some('{' | '[' | '}' | ']' | ',' | '&' | '!' | '*' | '|' | '>' | '?' | ':')
-    ) || no_comment == "-"
-        || no_comment.starts_with("- ")
-        || no_comment.starts_with("-\t")
-    {
+    if !is_yaml_plain_scalar_start(no_comment) {
         return None;
     }
     if parse_yaml_mapping_key_value_raw(no_comment).is_some() {
@@ -2561,64 +2564,121 @@ fn slice_starts_with_root_flow_mapping(slice: &str) -> bool {
     false
 }
 
+fn single_mapping_root_key(map: &serde_yaml::Mapping) -> Option<String> {
+    if map.len() != 1 {
+        return None;
+    }
+    map.keys().next()?.as_str().map(str::to_string)
+}
+
+fn extract_slice_root_key(slice: &str) -> Option<String> {
+    let mut awaiting_bare_explicit_key = false;
+    for raw_line in slice.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if awaiting_bare_explicit_key {
+            if indent == 0 {
+                return None;
+            }
+            let after_props = strip_yaml_node_properties(trimmed);
+            return parse_yaml_scalar_key(after_props).map(|(key, _)| key);
+        }
+        if indent != 0 {
+            return None;
+        }
+        let after_props = strip_yaml_node_properties(trimmed);
+        if let Some((key, _, _)) = parse_yaml_mapping_key_value_raw(after_props) {
+            return Some(key);
+        }
+        if let Some(key_rest) = is_yaml_explicit_key_indicator(after_props) {
+            let key_after_props = strip_yaml_node_properties(key_rest);
+            let key_no_comment = strip_yaml_inline_comment(key_after_props).trim();
+            if key_no_comment.is_empty() {
+                awaiting_bare_explicit_key = true;
+                continue;
+            }
+            return parse_yaml_scalar_key(key_after_props).map(|(key, _)| key);
+        }
+        return None;
+    }
+    None
+}
+
+fn record_preceding_anchor_slice<'a>(
+    preceding_anchor_slices: &mut Vec<(Option<String>, &'a str)>,
+    root_key: Option<String>,
+    slice: &'a str,
+) {
+    if let Some(ref key) = root_key {
+        preceding_anchor_slices.retain(|(existing_key, _)| existing_key.as_ref() != Some(key));
+    }
+    preceding_anchor_slices.push((root_key, slice));
+}
+
 /// When whole-document `serde_yaml::from_str` fails (e.g. an unrelated sibling
 /// field like `other: one: two` is malformed), evaluate every valid top-level
-/// entry (and cross-entry `&anchor` / `*alias` pairs) with `serde_yaml` itself
-/// for exact YAML 1.2 parity, and run the stateful fallback scanner only on
-/// entries whose own syntax failed `serde_yaml`.
+/// entry (and cross-entry `&anchor` / `*alias` pairs strictly in source order)
+/// with `serde_yaml` itself for exact YAML 1.2 parity, and run the stateful
+/// fallback scanner only on entries whose own syntax failed `serde_yaml`.
 fn partition_and_check_valid_yaml_entries(body: &str, is_unclosed_fence: bool) -> bool {
     let slices = partition_yaml_top_level_entries(body, is_unclosed_fence);
     if slices.is_empty() {
         return false;
     }
 
-    let mut anchor_block_slices: Vec<&str> = Vec::new();
-    let mut pending_failed_slices: Vec<&str> = Vec::new();
+    let mut preceding_anchor_slices: Vec<(Option<String>, &str)> = Vec::new();
 
     for slice in slices {
         let is_root_flow = slice_starts_with_root_flow_mapping(slice);
-        match serde_yaml::from_str::<serde_yaml::Value>(slice) {
-            Ok(serde_yaml::Value::Mapping(map)) => {
-                if yaml_mapping_declares_invocation_key(&map) {
+        if let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(slice) {
+            if let Some(map) = val.as_mapping() {
+                if yaml_mapping_declares_invocation_key(map) {
                     return true;
                 }
                 if !is_root_flow && slice.contains('&') {
-                    anchor_block_slices.push(slice);
+                    record_preceding_anchor_slice(
+                        &mut preceding_anchor_slices,
+                        single_mapping_root_key(map),
+                        slice,
+                    );
                 }
             }
-            Ok(_) => {}
-            Err(_) => pending_failed_slices.push(slice),
+            continue;
         }
-    }
 
-    let mut malformed_slices: Vec<&str> = Vec::new();
-    if !anchor_block_slices.is_empty() && pending_failed_slices.iter().any(|s| s.contains('*')) {
-        let mut anchor_context = anchor_block_slices.join("\n");
-        for slice in pending_failed_slices {
-            if !slice_starts_with_root_flow_mapping(slice) && slice.contains('*') {
-                let candidate = format!("{anchor_context}\n{slice}");
-                match serde_yaml::from_str::<serde_yaml::Value>(&candidate) {
-                    Ok(serde_yaml::Value::Mapping(map)) => {
-                        if yaml_mapping_declares_invocation_key(&map) {
+        if !is_root_flow && slice.contains('*') && !preceding_anchor_slices.is_empty() {
+            let slice_root_key = extract_slice_root_key(slice);
+            let prefix_slices: Vec<&str> = preceding_anchor_slices
+                .iter()
+                .filter(|(existing_key, _)| {
+                    slice_root_key.is_none() || existing_key.as_ref() != slice_root_key.as_ref()
+                })
+                .map(|(_, s)| *s)
+                .collect();
+            if !prefix_slices.is_empty() {
+                let candidate = format!("{}\n{slice}", prefix_slices.join("\n"));
+                if let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&candidate) {
+                    if let Some(map) = val.as_mapping() {
+                        if yaml_mapping_declares_invocation_key(map) {
                             return true;
                         }
                         if slice.contains('&') {
-                            anchor_context.push('\n');
-                            anchor_context.push_str(slice);
+                            record_preceding_anchor_slice(
+                                &mut preceding_anchor_slices,
+                                slice_root_key,
+                                slice,
+                            );
                         }
-                        continue;
                     }
-                    Ok(_) => continue,
-                    Err(_) => {}
+                    continue;
                 }
             }
-            malformed_slices.push(slice);
         }
-    } else {
-        malformed_slices = pending_failed_slices;
-    }
 
-    for slice in malformed_slices {
         if yaml_fallback_declares_invocation_key(slice, is_unclosed_fence) {
             return true;
         }
@@ -12499,6 +12559,285 @@ stamp = 2026-12-19T08:30Z
                 visible_slugs.contains(slug),
                 *should_be_visible,
                 "visibility mismatch for fixture '{slug}'"
+            );
+        }
+    }
+
+    #[test]
+    fn final_gj_p6_source_order_anchor_rebinding_and_plain_punctuation_keys() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        // 1. Source-order anchor/alias rebinding across both directions, two
+        //    preceding definitions (distinct and duplicate root keys), chained
+        //    aliases, and both fence forms.
+        let anchor_parity_cases = [
+            (
+                "earlier-audience",
+                "first: &plan {audience: true}\npolicy: *plan\nlater: &plan {allow_implicit_invocation: true}\n",
+                false,
+            ),
+            (
+                "earlier-invocation",
+                "first: &plan {allow_implicit_invocation: true}\npolicy: *plan\nlater: &plan {audience: true}\n",
+                true,
+            ),
+            (
+                "two-preceding-distinct-resolves-audience",
+                "first: &plan {allow_implicit_invocation: true}\nsecond: &plan {audience: true}\npolicy: *plan\n",
+                false,
+            ),
+            (
+                "two-preceding-distinct-resolves-invocation",
+                "first: &plan {audience: true}\nsecond: &plan {allow_implicit_invocation: true}\npolicy: *plan\n",
+                true,
+            ),
+            (
+                "chained-alias-preceding-invocation",
+                "first: &flag true\nsecond: &plan {allow_implicit_invocation: *flag}\npolicy: *plan\nlater: &plan {audience: true}\n",
+                true,
+            ),
+        ];
+
+        for (label, body, expected_declares) in anchor_parity_cases {
+            let parsed = serde_yaml::from_str::<serde_yaml::Value>(body)
+                .unwrap_or_else(|err| panic!("{label}: expected parseable YAML, got {err}"));
+            let actual_serde = parsed
+                .as_mapping()
+                .is_some_and(yaml_mapping_declares_invocation_key);
+            assert_eq!(
+                actual_serde, expected_declares,
+                "{label}: serde_yaml source-order alias resolution mismatch"
+            );
+
+            let malformed_body = format!("{body}other: one: two\n");
+            assert!(
+                serde_yaml::from_str::<serde_yaml::Value>(&malformed_body).is_err(),
+                "{label}: malformed variant must trigger partitioned path"
+            );
+
+            let unclosed_valid = format!("---\n{body}");
+            let unclosed_malformed = format!("---\n{malformed_body}");
+            let closed_valid = format!("---\n{body}---\n# Guide\n");
+            let closed_malformed = format!("---\n{malformed_body}---\n# Guide\n");
+
+            assert_eq!(
+                validate_skill_md_invocation_frontmatter(&unclosed_valid).is_err(),
+                expected_declares,
+                "{label}: parseable unclosed fence mismatch"
+            );
+            assert_eq!(
+                validate_skill_md_invocation_frontmatter(&unclosed_malformed).is_err(),
+                expected_declares,
+                "{label}: malformed unclosed fence mismatch"
+            );
+            assert!(
+                validate_skill_md_invocation_frontmatter(&closed_valid).is_ok(),
+                "{label}: parseable closed fence must pass validation"
+            );
+            assert_eq!(
+                validate_skill_md_invocation_frontmatter(&closed_malformed).is_err(),
+                expected_declares,
+                "{label}: malformed closed fence mismatch"
+            );
+        }
+
+        // Two preceding definitions before `policy: *plan` PLUS one later
+        // rebinding (both distinct root keys and duplicate root keys): the
+        // partitioned prefix-context resolver must resolve strictly to the
+        // second preceding definition (ignoring `later:` and without failing on
+        // duplicate root keys).
+        let multi_rebind_partitioned_cases = [
+            (
+                "double-preceding-distinct-plus-later-resolves-audience",
+                "first: &plan {allow_implicit_invocation: true}\nsecond: &plan {audience: true}\npolicy: *plan\nlater: &plan {allow_implicit_invocation: true}\nother: one: two\n",
+                false,
+            ),
+            (
+                "double-preceding-distinct-plus-later-resolves-invocation",
+                "first: &plan {audience: true}\nsecond: &plan {allow_implicit_invocation: true}\npolicy: *plan\nlater: &plan {audience: true}\nother: one: two\n",
+                true,
+            ),
+            (
+                "double-preceding-duplicate-key-plus-later-resolves-audience",
+                "first: &plan {allow_implicit_invocation: true}\nfirst: &plan {audience: true}\npolicy: *plan\nlater: &plan {allow_implicit_invocation: true}\nother: one: two\n",
+                false,
+            ),
+            (
+                "double-preceding-duplicate-key-plus-later-resolves-invocation",
+                "first: &plan {audience: true}\nfirst: &plan {allow_implicit_invocation: true}\npolicy: *plan\nlater: &plan {audience: true}\nother: one: two\n",
+                true,
+            ),
+        ];
+        for (label, body, expected_declares) in multi_rebind_partitioned_cases {
+            let closed = format!("---\n{body}---\n# Guide\n");
+            let unclosed = format!("---\n{body}");
+            assert_eq!(
+                validate_skill_md_invocation_frontmatter(&closed).is_err(),
+                expected_declares,
+                "{label}: closed fence mismatch"
+            );
+            assert_eq!(
+                validate_skill_md_invocation_frontmatter(&unclosed).is_err(),
+                expected_declares,
+                "{label}: unclosed fence mismatch"
+            );
+        }
+
+        // 2. Gemini CLI `evaluate_surface` identity check for paired anchor
+        //    rebinding fixtures: `earlier-audience` must be the sole visible
+        //    skill, and `earlier-invocation` must be the sole diagnostic path.
+        let gemini_dir = home.join(".gemini").join("skills");
+        let earlier_audience_dir = gemini_dir.join("earlier-audience");
+        let earlier_invocation_dir = gemini_dir.join("earlier-invocation");
+        fs::create_dir_all(&earlier_audience_dir).unwrap();
+        fs::create_dir_all(&earlier_invocation_dir).unwrap();
+        fs::write(
+            earlier_audience_dir.join("SKILL.md"),
+            "---\nfirst: &plan {audience: true}\npolicy: *plan\nlater: &plan {allow_implicit_invocation: true}\nother: one: two\n---\n# Guide\n",
+        )
+        .unwrap();
+        fs::write(
+            earlier_invocation_dir.join("SKILL.md"),
+            "---\nfirst: &plan {allow_implicit_invocation: true}\npolicy: *plan\nlater: &plan {audience: true}\nother: one: two\n---\n# Guide\n",
+        )
+        .unwrap();
+
+        let report = evaluate_surface(
+            &store,
+            "gemini_cli",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.counts.active_visible, 1,
+            "expected exactly 1 visible guide: {:?}",
+            report.incomplete_roots
+        );
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(
+            report.entries[0].slug, "earlier-audience",
+            "expected 'earlier-audience' to be the visible guide"
+        );
+        let invocation_warnings: Vec<_> = report
+            .incomplete_roots
+            .iter()
+            .filter(|r| r.kind == "invalid_invocation_metadata")
+            .collect();
+        assert_eq!(
+            invocation_warnings.len(),
+            1,
+            "expected exactly 1 invalid_invocation_metadata warning: {:?}",
+            report.incomplete_roots
+        );
+        assert!(
+            invocation_warnings[0]
+                .path
+                .as_deref()
+                .is_some_and(|p| p.contains("earlier-invocation")),
+            "expected warning path to name 'earlier-invocation', got {:?}",
+            invocation_warnings[0].path
+        );
+
+        // 3. YAML 1.2 `ns-plain-first` punctuation-prefixed plain keys
+        //    (`?rules`, `:rules`, `-rules`) vs quoted controls inside a
+        //    malformed `policy:` block, with and without a direct sibling.
+        let key_pairs = [
+            ("?rules", "'?rules'"),
+            (":rules", "':rules'"),
+            ("-rules", "'-rules'"),
+        ];
+        for (plain_key, quoted_key) in key_pairs {
+            let plain_with_sibling = format!(
+                "name: guide\npolicy:\n  {plain_key}:\n    - sample\n  allow_implicit_invocation: true\n"
+            );
+            let quoted_with_sibling = format!(
+                "name: guide\npolicy:\n  {quoted_key}:\n    - sample\n  allow_implicit_invocation: true\n"
+            );
+            assert_eq!(
+                serde_yaml::from_str::<serde_yaml::Value>(&plain_with_sibling).unwrap(),
+                serde_yaml::from_str::<serde_yaml::Value>(&quoted_with_sibling).unwrap(),
+                "{plain_key} and {quoted_key} with direct sibling must parse identically"
+            );
+
+            let plain_seq_only = format!(
+                "name: guide\npolicy:\n  {plain_key}:\n    - {{allow_implicit_invocation: true}}\n"
+            );
+            let quoted_seq_only = format!(
+                "name: guide\npolicy:\n  {quoted_key}:\n    - {{allow_implicit_invocation: true}}\n"
+            );
+            assert_eq!(
+                serde_yaml::from_str::<serde_yaml::Value>(&plain_seq_only).unwrap(),
+                serde_yaml::from_str::<serde_yaml::Value>(&quoted_seq_only).unwrap(),
+                "{plain_key} and {quoted_key} sequence-only must parse identically"
+            );
+
+            for (label, body, expected_declares) in [
+                (format!("{plain_key}-with-sibling"), plain_with_sibling, true),
+                (
+                    format!("{quoted_key}-with-sibling"),
+                    quoted_with_sibling,
+                    true,
+                ),
+                (format!("{plain_key}-seq-only"), plain_seq_only, false),
+                (format!("{quoted_key}-seq-only"), quoted_seq_only, false),
+            ] {
+                let parsed = serde_yaml::from_str::<serde_yaml::Value>(&body).unwrap();
+                assert_eq!(
+                    parsed
+                        .as_mapping()
+                        .is_some_and(yaml_mapping_declares_invocation_key),
+                    expected_declares,
+                    "{label}: serde_yaml control mismatch"
+                );
+
+                // Place `other: one: two` INSIDE `policy:` so the `policy:`
+                // slice itself fails `serde_yaml` and exercises the fallback
+                // scanner directly.
+                let malformed_inside_policy = format!("{body}  other: one: two\n");
+                assert!(
+                    serde_yaml::from_str::<serde_yaml::Value>(&malformed_inside_policy).is_err(),
+                    "{label}: malformed-in-policy variant must fail serde_yaml"
+                );
+
+                let closed_malformed = format!("---\n{malformed_inside_policy}---\n# Guide\n");
+                let unclosed_malformed = format!("---\n{malformed_inside_policy}");
+
+                assert_eq!(
+                    validate_skill_md_invocation_frontmatter(&closed_malformed).is_err(),
+                    expected_declares,
+                    "{label}: closed fence malformed-in-policy mismatch"
+                );
+                assert_eq!(
+                    validate_skill_md_invocation_frontmatter(&unclosed_malformed).is_err(),
+                    expected_declares,
+                    "{label}: unclosed fence malformed-in-policy mismatch"
+                );
+            }
+
+            // Column-0 punctuation-prefixed plain key before `policy:` under an
+            // unclosed fence must not prematurely end frontmatter scanning.
+            let col0_unclosed = format!(
+                "---\n{plain_key}:\n  - sample\npolicy:\n  allow_implicit_invocation: true\n  other: one: two\n"
+            );
+            assert!(
+                validate_skill_md_invocation_frontmatter(&col0_unclosed).is_err(),
+                "{plain_key}: col-0 plain key under unclosed fence must keep scanning to policy:"
+            );
+
+            // Explicit `? <plain_key>` inside malformed `policy:` must also
+            // preserve direct policy scope.
+            let explicit_plain_in_policy = format!(
+                "---\nname: guide\npolicy:\n  ? {plain_key}\n  :\n    - sample\n  allow_implicit_invocation: true\n  other: one: two\n---\n# Guide\n"
+            );
+            assert!(
+                validate_skill_md_invocation_frontmatter(&explicit_plain_in_policy).is_err(),
+                "? {plain_key}: explicit punctuation-prefixed key inside malformed policy must detect direct sibling"
             );
         }
     }
