@@ -5,6 +5,24 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.50.0] - 2026-12-18
+
+### 发布概览
+- 为本地和导入技能引入通用检查点基线与 `/health` 审查队列；新增 Hermes 命名配置自动发现、内置技能分类器与「同步收件箱」抽屉；提供按部署维度的基线树及带见证保护的三方副本同步（覆盖桌面端与 CLI）；并将部署目标升级为设备本地的统一 `v10` 数据架构，强化项目重叠清理、命名冲突诊断与跨作用域视图。
+
+### 用户可见更新
+
+- **通用检查点基线（「本地改动」与 `/health`）** — `local` 与 `import` 技能现支持在自动 Git 备份旁保存 `Origin::Checkpoint` 本地基线（`.skills-manager/fork-checkpoint.<id>.json` 与 `baselines.git`）。可在技能详情或 CLI（`skills checkpoint`、`skills revert`）中创建或接受检查点（支持附带备注）、一键回退到检查点或上游基线，并在 `/health` 的「审查队列」卡片中集中查看待处理的本地改动。
+- **Hermes 命名配置、内置技能分类器与「同步收件箱」** — 自动发现 Windows 下的 Hermes 命名配置目录（`%LOCALAPPDATA%\hermes\profiles\*\skills`），同时对 WSL 目标保持不唤醒防护。基于 `.bundled_manifest` 的 MD5 校验会自动隐藏未修改的随附内置技能，仅突出显示已编辑的内置技能（`Edited Bundled`），并在纳管时保留 `.curator_ledger.jsonl` 与 `.hub/lock.json` 来源信息及嵌套分类路径。支持一键「关联相同副本」（`targets link-identical`）以及按配置开启「自动关联相同副本」（自动排除 `.bundled_manifest` 与 `.hub/lock.json` 条目），并可通过全新的「同步收件箱」抽屉与侧边栏待处理角标集中处理变更。
+- **按部署基线树与三方副本同步** — 副本部署现使用 `refs/deployments/<id>` 跟踪基线快照，并划分为五种同步状态（`in_sync`、`target_edited`、`library_ahead`、`diverged`、`diverged_no_base`）。通过对称的 `sync pull`、`sync push` 与带见证校验的三方 `sync merge`（配套 `TargetDiffModal` 与 `MergeConflictDialog`），以及全新的 `targets`、`inbox` 和 `sync` CLI 子命令，安全合并技能库与目标目录的双向改动。
+- **统一设备本地目标架构（`v10`）与一等项目支持** — 目标与部署记录迁移至设备本地 SQLite `v10` 表（`deployment_targets`、`deployments`、`target_entries`），确保 `.skills-manager/` Git 备份不含设备专属路径，并提供仅操作数据库的 `targets forget-deployment`。在「我的 Skills」与技能详情中统一展示 `Global` / `Profile` / `Project` 作用域的部署计数、徽标与筛选器；项目详情新增受保护的冗余项目副本移除与同名冲突诊断；项目目录按需延迟创建；扫描器自动排除 `.archive`、点目录与内嵌技能包。
+
+### 开发者与治理更新
+- 通用检查点基线（`sm-w5y.2`、`sm-w5y.7`）：新增 `Origin::Checkpoint` 基线存储（`.skills-manager/fork-checkpoint.<id>.json` + `baselines.git`）、`skills checkpoint` / `skills revert` CLI 与 Tauri 命令、技能详情检查点/回退控件，以及 `/health` 审查队列（`local_edits`）。
+- Hermes 命名配置、内置技能分类器与同步收件箱（`sm-w5y.5`、`sm-w5y.8`）：新增 Windows Hermes 命名配置自动发现与非唤醒 WSL 防护、`.bundled_manifest` MD5 校验（`Edited Bundled`）、`.curator_ledger.jsonl` / `.hub/lock.json` 来源元数据、纳管时嵌套分类路径保留、`targets link-identical` 与按配置自动关联开关（排除 `.bundled_manifest` 与 `.hub/lock.json`），以及同步收件箱抽屉与侧边栏角标。
+- 按部署基线树与三方副本同步（`sm-w5y.4`、`sm-w5y.6`、`sm-w5y.8`）：新增 `refs/deployments/<id>` 快照跟踪、五态分类（`in_sync`、`target_edited`、`library_ahead`、`diverged`、`diverged_no_base`）、对称 `sync pull` / `sync push` / 见证保护三方 `sync merge`（`TargetDiffModal`、`MergeConflictDialog`），以及 `targets`、`inbox`、`sync` CLI 子命令。
+- 统一设备本地目标架构与一等项目支持（`sm-w5y.1`、`sm-w5y.3`、`sm-w5y.7`、`sm-w5y.9`）：将 SQLite 架构迁移至 `v10`（`LATEST_VERSION = 10`：`deployment_targets`、`deployments`、`target_entries`），新增 `targets forget-deployment`，统一 `Global`/`Profile`/`Project` 作用域视图与筛选，在 `ProjectDetail` 中加入受保护的冗余项目副本移除与命名冲突诊断，实现项目目录延迟创建与 `.archive`/点目录/内嵌包扫描排除，并完成中英文 i18n 一致性与 Windows/macOS/Linux 三平台 CI 验证。
+
 ## [1.49.1] - 2026-12-17
 
 ### 发布概览

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.50.0] - 2026-12-18
+
+### Release Overview
+- Introduces universal checkpoint baselines for local and imported skills with a `/health` Review Queue; adds Hermes named-profile auto-discovery, bundled-skill classification, and a new Sync Inbox drawer; brings per-deployment base trees and witness-guarded 3-way copy sync across the app and CLI; and moves target state onto a unified device-local `v10` schema with first-class project diagnostics and scope views.
+
+### User-facing
+
+- **Universal checkpoint baselines (`Local Changes` & `/health`)** — Local and imported skills now support `Origin::Checkpoint` baselines stored alongside automatic Git backups (`.skills-manager/fork-checkpoint.<id>.json` and `baselines.git`). Create or accept checkpoints with an optional note, revert cleanly to a checkpoint or upstream baseline from Skill Detail or the CLI (`skills checkpoint`, `skills revert`), and review pending local edits from the new `/health` Review Queue card.
+- **Hermes named profiles, bundled-skill classifier & Sync Inbox** — Automatically discovers Windows Hermes named profiles (`%LOCALAPPDATA%\hermes\profiles\*\skills`) while keeping WSL target checks non-waking. MD5 verification against `.bundled_manifest` hides untouched stock bundled skills while surfacing edited bundled skills (`Edited Bundled`), and provenance from `.curator_ledger.jsonl` and `.hub/lock.json` is preserved along with nested category paths on Adopt. Link identical copies in one click (`targets link-identical`) or toggle per-profile **Auto-link identical** (excluding `.bundled_manifest` and `.hub/lock.json` entries), and triage incoming changes from the new **Sync Inbox** drawer with its Sidebar pending badge.
+- **Per-deployment base trees & 3-way copy sync** — Copy deployments now track per-deployment base snapshots (`refs/deployments/<id>`) and classify state across five outcomes (`in_sync`, `target_edited`, `library_ahead`, `diverged`, `diverged_no_base`). Reconcile changes symmetrically with `sync pull`, `sync push`, or witness-guarded 3-way `sync merge` through `TargetDiffModal`, `MergeConflictDialog`, and the new `targets`, `inbox`, and `sync` CLI subcommands.
+- **Unified device-local target schema (`v10`) & first-class projects** — Target registrations and deployments move to device-local SQLite `v10` tables (`deployment_targets`, `deployments`, `target_entries`), keeping `.skills-manager/` Git backups free of machine-specific paths, with DB-only cleanup via `targets forget-deployment`. `My Skills` and `Skill Detail` display unified `Global`, `Profile`, and `Project` scope counts, badges, and filters; `ProjectDetail` adds guarded removal of redundant project copies and name-collision diagnostics; project folders are created lazily; and local scans exclude `.archive`, dot-directories, and embedded bundles.
+
+### Developer & Governance
+- Universal checkpoint baselines (`sm-w5y.2`, `sm-w5y.7`): adds `Origin::Checkpoint` baseline storage (`.skills-manager/fork-checkpoint.<id>.json` + `baselines.git`), `skills checkpoint` / `skills revert` CLI and Tauri commands, Skill Detail checkpoint/revert controls, and the `/health` Review Queue (`local_edits`).
+- Hermes profiles, bundled classifier & Sync Inbox (`sm-w5y.5`, `sm-w5y.8`): adds Windows Hermes named-profile auto-discovery and non-waking WSL guards, `.bundled_manifest` MD5 verification (`Edited Bundled`), `.curator_ledger.jsonl` / `.hub/lock.json` provenance, nested category path preservation on Adopt, `targets link-identical` and per-profile auto-link toggles (excluding `.bundled_manifest` and `.hub/lock.json`), and the Sync Inbox drawer + Sidebar badge.
+- Per-deployment base trees & 3-way copy sync (`sm-w5y.4`, `sm-w5y.6`, `sm-w5y.8`): adds `refs/deployments/<id>` snapshot tracking, 5-state classification (`in_sync`, `target_edited`, `library_ahead`, `diverged`, `diverged_no_base`), symmetric `sync pull` / `sync push` / witness-guarded 3-way `sync merge` (`TargetDiffModal`, `MergeConflictDialog`), and the `targets`, `inbox`, and `sync` CLI subcommands.
+- Unified device-local target schema & first-class projects (`sm-w5y.1`, `sm-w5y.3`, `sm-w5y.7`, `sm-w5y.9`): migrates SQLite schema to `v10` (`LATEST_VERSION = 10`: `deployment_targets`, `deployments`, `target_entries`), adds `targets forget-deployment`, unifies `Global`/`Profile`/`Project` scope views and filters, adds guarded redundant project-copy overlap removal and name-collision diagnostics in `ProjectDetail`, enables lazy project folder creation, excludes `.archive`/dot-dirs/embedded bundles from scanners, and brings full `en`/`zh` i18n parity and 3-OS CI coverage across Windows, macOS, and Linux.
+
 ## [1.49.1] - 2026-12-17
 
 ### Release Overview
