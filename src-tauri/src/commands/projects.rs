@@ -533,6 +533,8 @@ fn reconcile_single_target_entries_in_conn(
                     ownership_class: entry.ownership_class,
                     matched_skill_id: entry.matched_skill_id.clone(),
                     user_disposition: entry.user_disposition,
+                    owner_hint: entry.owner_hint.clone(),
+                    link_target: entry.link_target.clone(),
                     first_seen_at: entry.first_seen_at,
                     last_seen_at: now,
                 };
@@ -672,6 +674,8 @@ fn reconcile_single_target_entries_in_conn(
                     ownership_class: OwnershipClass::ThirdParty,
                     matched_skill_id: None,
                     user_disposition: UserDisposition::Inbox,
+                    owner_hint: None,
+                    link_target: None,
                     first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
                     last_seen_at: now,
                 };
@@ -717,6 +721,8 @@ fn reconcile_single_target_entries_in_conn(
                 ownership_class: OwnershipClass::AgentAuthored,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
                 last_seen_at: now,
             };

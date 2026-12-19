@@ -1,8 +1,14 @@
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillMeta {
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub disable_model_invocation: bool,
+    #[serde(default)]
+    pub raw_frontmatter_chars: usize,
 }
 
 fn read_named_file_exact(dir: &Path, target_name: &str) -> Option<String> {
@@ -38,24 +44,60 @@ fn parse_skill_md_with_candidates(dir: &Path, candidates: &[&str]) -> SkillMeta 
             return parse_frontmatter(&content);
         }
     }
-    SkillMeta {
-        name: None,
-        description: None,
+    SkillMeta::default()
+}
+
+fn yaml_value_as_bool(value: &serde_yaml::Value) -> Option<bool> {
+    match value {
+        serde_yaml::Value::Bool(flag) => Some(*flag),
+        serde_yaml::Value::String(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => Some(true),
+            "false" | "no" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
-pub(crate) fn parse_frontmatter(content: &str) -> SkillMeta {
-    let trimmed = content.trim();
+fn parse_disable_model_invocation(yaml: &serde_yaml::Value) -> bool {
+    let explicit_disable = yaml
+        .get("disable-model-invocation")
+        .or_else(|| yaml.get("disable_model_invocation"))
+        .and_then(yaml_value_as_bool)
+        .unwrap_or(false);
+    if explicit_disable {
+        return true;
+    }
+
+    let top_implicit_denied = yaml
+        .get("allow_implicit_invocation")
+        .or_else(|| yaml.get("allow-implicit-invocation"))
+        .and_then(yaml_value_as_bool)
+        == Some(false);
+    if top_implicit_denied {
+        return true;
+    }
+
+    yaml.get("policy")
+        .and_then(|policy| {
+            policy
+                .get("allow_implicit_invocation")
+                .or_else(|| policy.get("allow-implicit-invocation"))
+        })
+        .and_then(yaml_value_as_bool)
+        == Some(false)
+}
+
+pub fn parse_frontmatter(content: &str) -> SkillMeta {
+    let trimmed = content.trim_start_matches('\u{feff}').trim();
     if !trimmed.starts_with("---") {
-        return SkillMeta {
-            name: None,
-            description: None,
-        };
+        return SkillMeta::default();
     }
 
     let rest = &trimmed[3..];
     if let Some(end) = rest.find("---") {
         let yaml_str = &rest[..end];
+        let raw_frontmatter_chars = yaml_str.chars().count();
         if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(yaml_str) {
             let name = yaml
                 .get("name")
@@ -65,14 +107,17 @@ pub(crate) fn parse_frontmatter(content: &str) -> SkillMeta {
                 .get("description")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            return SkillMeta { name, description };
+            let disable_model_invocation = parse_disable_model_invocation(&yaml);
+            return SkillMeta {
+                name,
+                description,
+                disable_model_invocation,
+                raw_frontmatter_chars,
+            };
         }
     }
 
-    SkillMeta {
-        name: None,
-        description: None,
-    }
+    SkillMeta::default()
 }
 
 /// Skill directory marker files used across the application.
@@ -235,6 +280,42 @@ mod tests {
         let content = "---\nname: foo\nauthor: bar\nversion: 1.0\n---\n";
         let meta = parse_frontmatter(content);
         assert_eq!(meta.name.as_deref(), Some("foo"));
+        assert!(!meta.disable_model_invocation);
+        assert!(meta.raw_frontmatter_chars > 0);
+    }
+
+    #[test]
+    fn parse_frontmatter_disable_model_invocation_variants() {
+        let hyphen = "---\nname: hidden-a\ndisable-model-invocation: true\n---\n";
+        let meta_hyphen = parse_frontmatter(hyphen);
+        assert!(meta_hyphen.disable_model_invocation);
+        assert_eq!(meta_hyphen.name.as_deref(), Some("hidden-a"));
+
+        let underscore = "---\nname: hidden-b\ndisable_model_invocation: true\n---\n";
+        assert!(parse_frontmatter(underscore).disable_model_invocation);
+
+        let quoted = "---\nname: hidden-c\ndisable-model-invocation: \"  TRUE  \"\n---\n";
+        assert!(parse_frontmatter(quoted).disable_model_invocation);
+
+        let codex_top = "---\nname: hidden-d\nallow_implicit_invocation: false\n---\n";
+        assert!(parse_frontmatter(codex_top).disable_model_invocation);
+
+        let codex_policy = "---\nname: hidden-e\npolicy:\n  allow_implicit_invocation: false\n---\n";
+        assert!(parse_frontmatter(codex_policy).disable_model_invocation);
+
+        let codex_policy_quoted =
+            "---\nname: hidden-f\npolicy:\n  allow_implicit_invocation: ' false '\n---\n";
+        assert!(parse_frontmatter(codex_policy_quoted).disable_model_invocation);
+
+        let enabled = "---\nname: visible\ndisable-model-invocation: false\nallow_implicit_invocation: true\n---\n";
+        let meta_enabled = parse_frontmatter(enabled);
+        assert!(!meta_enabled.disable_model_invocation);
+        assert!(meta_enabled.raw_frontmatter_chars > 0);
+
+        let missing = "# No frontmatter";
+        let meta_missing = parse_frontmatter(missing);
+        assert!(!meta_missing.disable_model_invocation);
+        assert_eq!(meta_missing.raw_frontmatter_chars, 0);
     }
 
     // ── parse_skill_md (filesystem) ──

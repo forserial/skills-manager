@@ -851,6 +851,8 @@ fn r1_bulk_link_identical_respects_external_owned_and_ignored_shadow_disposition
             ownership_class: OwnershipClass::ThirdParty,
             matched_skill_id: Some(s_ext.id.clone()),
             user_disposition: UserDisposition::ExternalOwned,
+            owner_hint: None,
+            link_target: None,
             first_seen_at: now,
             last_seen_at: now,
         })
@@ -866,6 +868,8 @@ fn r1_bulk_link_identical_respects_external_owned_and_ignored_shadow_disposition
             ownership_class: OwnershipClass::LibraryMatch,
             matched_skill_id: Some(s_ign.id.clone()),
             user_disposition: UserDisposition::Ignored,
+            owner_hint: None,
+            link_target: None,
             first_seen_at: now,
             last_seen_at: now,
         })

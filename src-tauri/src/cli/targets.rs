@@ -8,7 +8,9 @@
 use super::*;
 use app_lib::commands::{inbox as inbox_cmd, target_sync as target_sync_cmd};
 use app_lib::core::hermes_profiles;
-use app_lib::core::target_registry::{DeploymentTargetRecord, TargetKind};
+use app_lib::core::target_registry::{
+    DeploymentTargetRecord, TargetKind, SHARED_USER_AGENTS_KEY, SHARED_USER_AGENTS_TARGET_ID,
+};
 use app_lib::core::target_sync;
 use clap::ValueEnum;
 
@@ -16,6 +18,8 @@ use clap::ValueEnum;
 pub(crate) enum TargetKindArg {
     #[value(name = "global", alias = "global_agent")]
     Global,
+    #[value(name = "shared", alias = "shared_dir")]
+    Shared,
     #[value(name = "instance", alias = "agent_instance")]
     Instance,
     #[value(name = "project", alias = "project_dir")]
@@ -28,6 +32,7 @@ impl TargetKindArg {
     pub(crate) fn to_target_kind(self) -> TargetKind {
         match self {
             Self::Global => TargetKind::GlobalAgent,
+            Self::Shared => TargetKind::SharedDir,
             Self::Instance => TargetKind::AgentInstance,
             Self::Project => TargetKind::ProjectDir,
             Self::Linked => TargetKind::LinkedWorkspace,
@@ -173,6 +178,23 @@ pub(crate) fn resolve_target_ref_in_list(
 
     if let Some(exact) = targets.iter().find(|t| t.id == trimmed) {
         return Ok(exact.clone());
+    }
+
+    if trimmed.eq_ignore_ascii_case("shared")
+        || trimmed.eq_ignore_ascii_case(SHARED_USER_AGENTS_KEY)
+        || trimmed.eq_ignore_ascii_case(SHARED_USER_AGENTS_TARGET_ID)
+    {
+        if let Some(shared) = targets
+            .iter()
+            .find(|t| t.id == SHARED_USER_AGENTS_TARGET_ID || t.kind == TargetKind::SharedDir)
+        {
+            return Ok(shared.clone());
+        }
+    }
+
+    let shared_id = format!("shared:{trimmed}");
+    if let Some(shared) = targets.iter().find(|t| t.id == shared_id) {
+        return Ok(shared.clone());
     }
 
     let global_id = format!("global:{trimmed}");
@@ -1394,5 +1416,42 @@ mod tests {
             after_sync, before_sync,
             "sync push/merge --dry-run must add ZERO files or cache dirs under --skills-root"
         );
+    }
+
+    #[test]
+    fn resolve_target_ref_recognizes_shared_user_agents_aliases() {
+        let shared = DeploymentTargetRecord {
+            id: SHARED_USER_AGENTS_TARGET_ID.to_string(),
+            kind: TargetKind::SharedDir,
+            agent_key: SHARED_USER_AGENTS_KEY.to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Shared (~/.agents/skills)".to_string(),
+            skills_dir: r"C:\Users\me\.agents\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "builtin_shared".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let list = vec![shared.clone()];
+
+        assert_eq!(
+            resolve_target_ref_in_list(&list, "shared:user_agents").unwrap(),
+            shared
+        );
+        assert_eq!(
+            resolve_target_ref_in_list(&list, "agents_shared").unwrap(),
+            shared
+        );
+        assert_eq!(
+            resolve_target_ref_in_list(&list, "shared").unwrap(),
+            shared
+        );
+        assert_eq!(TargetKindArg::Shared.to_target_kind(), TargetKind::SharedDir);
     }
 }

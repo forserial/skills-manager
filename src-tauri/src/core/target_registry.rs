@@ -11,11 +11,19 @@ use super::tool_adapters::{self, CustomToolDef};
 #[path = "hermes_profiles.rs"]
 pub mod hermes_profiles;
 
+/// Canonical target id for the opt-in shared `~/.agents/skills` write root.
+pub const SHARED_USER_AGENTS_TARGET_ID: &str = "shared:user_agents";
+/// Logical `agent_key` for `shared:user_agents`.
+pub const SHARED_USER_AGENTS_KEY: &str = "agents_shared";
+/// Default display name for `shared:user_agents`.
+pub const SHARED_USER_AGENTS_DISPLAY_NAME: &str = "Shared (~/.agents/skills)";
+
 /// Classification of a skill deployment root on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
     GlobalAgent,
+    SharedDir,
     AgentInstance,
     ProjectDir,
     LinkedWorkspace,
@@ -25,6 +33,7 @@ impl TargetKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::GlobalAgent => "global_agent",
+            Self::SharedDir => "shared_dir",
             Self::AgentInstance => "agent_instance",
             Self::ProjectDir => "project_dir",
             Self::LinkedWorkspace => "linked_workspace",
@@ -34,6 +43,7 @@ impl TargetKind {
     pub fn parse(value: &str) -> Result<Self> {
         match value {
             "global_agent" => Ok(Self::GlobalAgent),
+            "shared_dir" => Ok(Self::SharedDir),
             "agent_instance" => Ok(Self::AgentInstance),
             "project_dir" => Ok(Self::ProjectDir),
             "linked_workspace" => Ok(Self::LinkedWorkspace),
@@ -50,6 +60,7 @@ pub enum OwnershipClass {
     VendorBundled,
     VendorBundledEdited,
     ThirdParty,
+    BrokenLink,
     Archived,
     Stray,
     LibraryMatch,
@@ -63,6 +74,7 @@ impl OwnershipClass {
             Self::VendorBundled => "vendor_bundled",
             Self::VendorBundledEdited => "vendor_bundled_edited",
             Self::ThirdParty => "third_party",
+            Self::BrokenLink => "broken_link",
             Self::Archived => "archived",
             Self::Stray => "stray",
             Self::LibraryMatch => "library_match",
@@ -76,6 +88,7 @@ impl OwnershipClass {
             "vendor_bundled" => Ok(Self::VendorBundled),
             "vendor_bundled_edited" => Ok(Self::VendorBundledEdited),
             "third_party" => Ok(Self::ThirdParty),
+            "broken_link" => Ok(Self::BrokenLink),
             "archived" => Ok(Self::Archived),
             "stray" => Ok(Self::Stray),
             "library_match" => Ok(Self::LibraryMatch),
@@ -204,6 +217,10 @@ pub struct TargetEntryRecord {
     pub ownership_class: OwnershipClass,
     pub matched_skill_id: Option<String>,
     pub user_disposition: UserDisposition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_target: Option<String>,
     pub first_seen_at: i64,
     pub last_seen_at: i64,
 }
@@ -804,6 +821,55 @@ pub fn linked_workspace_target_id(project_id: &str) -> String {
 /// Deterministic `deployment_targets.id` for an agent instance (e.g. Hermes profile or WSL instance).
 pub fn agent_instance_target_id(agent_key: &str, instance_key: &str) -> String {
     format!("instance:{agent_key}:{instance_key}")
+}
+
+/// Resolve the effective user home directory while honoring `central_repo`
+/// runtime/test overrides so tests and CI sandboxes never touch the real profile.
+pub fn effective_home_dir() -> Option<std::path::PathBuf> {
+    if let Some(overridden) = crate::core::central_repo::runtime_home_dir_override() {
+        return Some(overridden);
+    }
+    #[cfg(test)]
+    {
+        crate::core::central_repo::home_base_dir()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    }
+    #[cfg(not(test))]
+    {
+        dirs::home_dir()
+    }
+}
+
+/// Idempotently ensure the opt-in shared `~/.agents/skills` write target
+/// (`shared:user_agents`) exists in SQLite.
+///
+/// Inserts with `enabled = true` on initial creation and preserves user toggles
+/// (`enabled`, `sync_mode_override`, `auto_link_identical`, `hidden`) on later calls.
+pub fn ensure_shared_user_agents_target(store: &SkillStore) -> Result<DeploymentTargetRecord> {
+    let home = effective_home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
+    let skills_dir = home.join(".agents").join("skills");
+    let now = chrono::Utc::now().timestamp_millis();
+    let record = DeploymentTargetRecord {
+        id: SHARED_USER_AGENTS_TARGET_ID.to_string(),
+        kind: TargetKind::SharedDir,
+        agent_key: SHARED_USER_AGENTS_KEY.to_string(),
+        instance_key: None,
+        project_id: None,
+        display_name: SHARED_USER_AGENTS_DISPLAY_NAME.to_string(),
+        skills_dir: skills_dir.to_string_lossy().to_string(),
+        disabled_dir: None,
+        recursive_scan: false,
+        sync_mode_override: None,
+        auto_link_identical: false,
+        discovery_source: "builtin_shared".to_string(),
+        enabled: true,
+        hidden: false,
+        created_at: now,
+        updated_at: now,
+    };
+    store.upsert_discovered_target_preserving_prefs(&record)
 }
 
 /// True when `raw` is a WSL UNC path (`\\wsl.localhost\<distro>\...`, `\\wsl$\<distro>\...`,
@@ -1881,8 +1947,10 @@ fn map_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TargetEntryRecord>
         ownership_class,
         matched_skill_id: row.get(7)?,
         user_disposition,
-        first_seen_at: row.get(9)?,
-        last_seen_at: row.get(10)?,
+        owner_hint: row.get(9)?,
+        link_target: row.get(10)?,
+        first_seen_at: row.get(11)?,
+        last_seen_at: row.get(12)?,
     })
 }
 
@@ -1894,7 +1962,8 @@ const DEPLOYMENT_COLUMNS: &str = "id, skill_id, target_id, relative_path, target
     enabled, status, synced_at, last_error, source_hash, deployed_tree_oid";
 
 const ENTRY_COLUMNS: &str = "id, target_id, relative_path, found_path, frontmatter_name,
-    fingerprint, ownership_class, matched_skill_id, user_disposition, first_seen_at, last_seen_at";
+    fingerprint, ownership_class, matched_skill_id, user_disposition, owner_hint, link_target,
+    first_seen_at, last_seen_at";
 
 const PROJECTION_SELECT: &str = "SELECT d.id, d.skill_id, d.target_id, t.kind, t.agent_key,
     t.instance_key, t.display_name, t.project_id, p.name, d.relative_path, d.target_path,
@@ -2366,8 +2435,13 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
                      WHEN user_disposition = 'external_owned' THEN matched_skill_id
                      ELSE ?6
                  END,
-                 last_seen_at = ?7
-             WHERE id = ?8",
+                 owner_hint = CASE
+                     WHEN user_disposition = 'external_owned' THEN COALESCE(?7, owner_hint)
+                     ELSE ?7
+                 END,
+                 link_target = ?8,
+                 last_seen_at = ?9
+             WHERE id = ?10",
             params![
                 relative_path,
                 entry.found_path,
@@ -2375,6 +2449,8 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
                 entry.fingerprint,
                 entry.ownership_class.as_str(),
                 entry.matched_skill_id,
+                entry.owner_hint,
+                entry.link_target,
                 entry.last_seen_at,
                 existing_id,
             ],
@@ -2390,9 +2466,10 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
     conn.execute(
         "INSERT INTO target_entries (
             id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
-            ownership_class, matched_skill_id, user_disposition, first_seen_at, last_seen_at
+            ownership_class, matched_skill_id, user_disposition, owner_hint, link_target,
+            first_seen_at, last_seen_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(target_id, relative_path) DO UPDATE SET
             found_path = excluded.found_path,
             frontmatter_name = COALESCE(excluded.frontmatter_name, target_entries.frontmatter_name),
@@ -2407,6 +2484,12 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
                     THEN target_entries.matched_skill_id
                 ELSE excluded.matched_skill_id
             END,
+            owner_hint = CASE
+                WHEN target_entries.user_disposition = 'external_owned'
+                    THEN COALESCE(excluded.owner_hint, target_entries.owner_hint)
+                ELSE excluded.owner_hint
+            END,
+            link_target = excluded.link_target,
             last_seen_at = excluded.last_seen_at",
         params![
             persisted_id,
@@ -2418,6 +2501,8 @@ pub(crate) fn upsert_target_entry_observation_in_conn(
             entry.ownership_class.as_str(),
             entry.matched_skill_id,
             entry.user_disposition.as_str(),
+            entry.owner_hint,
+            entry.link_target,
             entry.first_seen_at,
             entry.last_seen_at,
         ],
@@ -2828,7 +2913,7 @@ impl SkillStore {
             "SELECT COUNT(*)
              FROM target_entries
              WHERE user_disposition = 'inbox'
-               AND ownership_class IN ('agent_authored', 'vendor_bundled_edited', 'library_diverged')",
+               AND ownership_class IN ('agent_authored', 'vendor_bundled_edited', 'library_diverged', 'broken_link')",
             [],
             |row| row.get(0),
         )?;
@@ -3522,8 +3607,8 @@ impl SkillStore {
                     "UPDATE target_entries
                      SET found_path = ?1, frontmatter_name = ?2, fingerprint = ?3,
                          ownership_class = ?4, matched_skill_id = ?5, user_disposition = ?6,
-                         last_seen_at = ?7
-                     WHERE id = ?8",
+                         owner_hint = ?7, link_target = ?8, last_seen_at = ?9
+                     WHERE id = ?10",
                     params![
                         entry.found_path,
                         entry.frontmatter_name,
@@ -3531,6 +3616,8 @@ impl SkillStore {
                         entry.ownership_class.as_str(),
                         entry.matched_skill_id,
                         entry.user_disposition.as_str(),
+                        entry.owner_hint,
+                        entry.link_target,
                         entry.last_seen_at,
                         existing_id,
                     ],
@@ -3551,9 +3638,10 @@ impl SkillStore {
             conn.execute(
                 "INSERT INTO target_entries (
                     id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
-                    ownership_class, matched_skill_id, user_disposition, first_seen_at, last_seen_at
+                    ownership_class, matched_skill_id, user_disposition, owner_hint, link_target,
+                    first_seen_at, last_seen_at
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
                     persisted_id,
                     entry.target_id,
@@ -3564,6 +3652,8 @@ impl SkillStore {
                     entry.ownership_class.as_str(),
                     entry.matched_skill_id,
                     entry.user_disposition.as_str(),
+                    entry.owner_hint,
+                    entry.link_target,
                     entry.first_seen_at,
                     entry.last_seen_at,
                 ],
@@ -3777,6 +3867,8 @@ mod tests {
             ownership_class: OwnershipClass::AgentAuthored,
             matched_skill_id: None,
             user_disposition: UserDisposition::Inbox,
+            owner_hint: None,
+            link_target: None,
             first_seen_at: 15,
             last_seen_at: 15,
         };
@@ -4369,6 +4461,8 @@ mod tests {
             ownership_class: OwnershipClass::AgentAuthored,
             matched_skill_id: None,
             user_disposition: UserDisposition::Inbox,
+            owner_hint: None,
+            link_target: None,
             first_seen_at: 100,
             last_seen_at: 100,
         };
@@ -4392,6 +4486,8 @@ mod tests {
             ownership_class: OwnershipClass::AgentAuthored,
             matched_skill_id: None,
             user_disposition: UserDisposition::Inbox,
+            owner_hint: None,
+            link_target: None,
             first_seen_at: 999,
             last_seen_at: 500,
         };
@@ -4876,5 +4972,100 @@ mod tests {
             &surviving_legacy[0].target_path,
             "C:/agents/skills/one"
         ));
+    }
+
+    #[test]
+    fn shared_user_agents_target_is_idempotent_and_preserves_user_prefs() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let created = ensure_shared_user_agents_target(&store).unwrap();
+        assert_eq!(created.id, SHARED_USER_AGENTS_TARGET_ID);
+        assert_eq!(created.kind, TargetKind::SharedDir);
+        assert_eq!(created.agent_key, SHARED_USER_AGENTS_KEY);
+        assert_eq!(created.display_name, SHARED_USER_AGENTS_DISPLAY_NAME);
+        assert_eq!(created.discovery_source, "builtin_shared");
+        assert!(created.enabled);
+        assert_eq!(created.sync_mode_override, None);
+        let expected_dir = scratch.path().join("home").join(".agents").join("skills");
+        assert!(same_platform_path(
+            &created.skills_dir,
+            &expected_dir.to_string_lossy()
+        ));
+
+        // Flip user preferences (`enabled = false`, `sync_mode_override = Some("copy")`)
+        // and confirm a subsequent ensure call preserves them.
+        let mut customized = created.clone();
+        customized.enabled = false;
+        customized.sync_mode_override = Some("copy".to_string());
+        store.upsert_deployment_target(&customized).unwrap();
+
+        let ensured_again = ensure_shared_user_agents_target(&store).unwrap();
+        assert_eq!(ensured_again.id, SHARED_USER_AGENTS_TARGET_ID);
+        assert!(!ensured_again.enabled);
+        assert_eq!(ensured_again.sync_mode_override.as_deref(), Some("copy"));
+    }
+
+    #[test]
+    fn broken_link_and_owner_metadata_round_trip_through_target_entries() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+        let target = ensure_shared_user_agents_target(&store).unwrap();
+
+        let broken = TargetEntryRecord {
+            id: "entry-broken".to_string(),
+            target_id: target.id.clone(),
+            relative_path: "dangling-skill".to_string(),
+            found_path: format!("{}/dangling-skill", target.skills_dir),
+            frontmatter_name: None,
+            fingerprint: None,
+            ownership_class: OwnershipClass::BrokenLink,
+            matched_skill_id: None,
+            user_disposition: UserDisposition::Inbox,
+            owner_hint: Some("broken_link".to_string()),
+            link_target: Some(r"C:\missing\dangling-skill".to_string()),
+            first_seen_at: 100,
+            last_seen_at: 100,
+        };
+        let saved = store.upsert_target_entry_observation(&broken).unwrap();
+        assert_eq!(saved.ownership_class, OwnershipClass::BrokenLink);
+        assert_eq!(saved.owner_hint.as_deref(), Some("broken_link"));
+        assert_eq!(
+            saved.link_target.as_deref(),
+            Some(r"C:\missing\dangling-skill")
+        );
+        assert_eq!(store.count_pending_inbox_entries().unwrap(), 1);
+
+        // External-owned entry preserves existing owner_hint when a rescan passes None,
+        // while updating live link_target.
+        let orca = TargetEntryRecord {
+            id: "entry-orca".to_string(),
+            target_id: target.id.clone(),
+            relative_path: "orca-cli".to_string(),
+            found_path: format!("{}/orca-cli", target.skills_dir),
+            frontmatter_name: Some("orca-cli".to_string()),
+            fingerprint: Some("fp-orca".to_string()),
+            ownership_class: OwnershipClass::ThirdParty,
+            matched_skill_id: None,
+            user_disposition: UserDisposition::ExternalOwned,
+            owner_hint: Some("orca".to_string()),
+            link_target: Some(r"C:\Users\me\.agents\skills\orca-cli".to_string()),
+            first_seen_at: 200,
+            last_seen_at: 200,
+        };
+        store.upsert_target_entry_observation(&orca).unwrap();
+        let rescan = TargetEntryRecord {
+            owner_hint: None,
+            link_target: Some(r"C:\Program Files\Orca\resources\orca-cli".to_string()),
+            last_seen_at: 300,
+            ..orca
+        };
+        let updated = store.upsert_target_entry_observation(&rescan).unwrap();
+        assert_eq!(updated.user_disposition, UserDisposition::ExternalOwned);
+        assert_eq!(updated.owner_hint.as_deref(), Some("orca"));
+        assert_eq!(
+            updated.link_target.as_deref(),
+            Some(r"C:\Program Files\Orca\resources\orca-cli")
+        );
     }
 }

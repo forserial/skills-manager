@@ -1262,7 +1262,7 @@ pub fn scan_deployment_target_preview_internal(
             OwnershipClass::LibraryMatch => summary.library_match_count += 1,
             OwnershipClass::LibraryDiverged => summary.library_diverged_count += 1,
             OwnershipClass::ThirdParty => summary.third_party_count += 1,
-            OwnershipClass::Archived | OwnershipClass::Stray => {}
+            OwnershipClass::BrokenLink | OwnershipClass::Archived | OwnershipClass::Stray => {}
         }
         if let Some(entry) = existing_entry {
             seen_entry_ids.insert(entry.id.clone());
@@ -1553,6 +1553,8 @@ fn scan_deployment_target_unlocked(
                                 ownership_class: existing.ownership_class,
                                 matched_skill_id: existing.matched_skill_id.clone(),
                                 user_disposition: existing.user_disposition,
+                                owner_hint: existing.owner_hint.clone(),
+                                link_target: existing.link_target.clone(),
                                 first_seen_at: existing.first_seen_at,
                                 last_seen_at: now,
                             };
@@ -1613,6 +1615,8 @@ fn scan_deployment_target_unlocked(
                                 ownership_class: OwnershipClass::ThirdParty,
                                 matched_skill_id: None,
                                 user_disposition: UserDisposition::Inbox,
+                                owner_hint: None,
+                                link_target: None,
                                 first_seen_at: existing_entry
                                     .map(|e| e.first_seen_at)
                                     .unwrap_or(now),
@@ -1638,7 +1642,9 @@ fn scan_deployment_target_unlocked(
                         OwnershipClass::LibraryMatch => summary.library_match_count += 1,
                         OwnershipClass::LibraryDiverged => summary.library_diverged_count += 1,
                         OwnershipClass::ThirdParty => summary.third_party_count += 1,
-                        OwnershipClass::Archived | OwnershipClass::Stray => {}
+                        OwnershipClass::BrokenLink
+                        | OwnershipClass::Archived
+                        | OwnershipClass::Stray => {}
                     }
 
                     if let Some(existing) = existing_entry {
@@ -1656,6 +1662,8 @@ fn scan_deployment_target_unlocked(
                         ownership_class,
                         matched_skill_id,
                         user_disposition: UserDisposition::Inbox,
+                        owner_hint: None,
+                        link_target: None,
                         first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
                         last_seen_at: now,
                     };
@@ -1926,6 +1934,9 @@ pub fn list_inbox_items_internal(
                 OwnershipClass::ThirdParty => {
                     summary.third_party_count += 1;
                     total_third_party += 1;
+                }
+                OwnershipClass::BrokenLink => {
+                    summary.inbox_count += 1;
                 }
                 OwnershipClass::Archived | OwnershipClass::Stray => {}
             },
@@ -3760,6 +3771,8 @@ mod tests {
                 ownership_class: OwnershipClass::AgentAuthored,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: 100,
                 last_seen_at: 100,
             })
@@ -4138,6 +4151,8 @@ mod tests {
                 ownership_class: OwnershipClass::ThirdParty,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::ExternalOwned,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: 50,
                 last_seen_at: 50,
             })
@@ -4570,6 +4585,8 @@ mod tests {
                 ownership_class: OwnershipClass::AgentAuthored,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: 1,
                 last_seen_at: 1,
             })
@@ -4595,6 +4612,8 @@ mod tests {
                 ownership_class: OwnershipClass::AgentAuthored,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: 1,
                 last_seen_at: 1,
             })
@@ -6746,6 +6765,8 @@ mod tests {
                 ownership_class: cls,
                 matched_skill_id: matched.map(str::to_string),
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: 1,
                 last_seen_at: 1,
             }
@@ -6831,6 +6852,8 @@ mod tests {
                 ownership_class: OwnershipClass::AgentAuthored,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: 1,
                 last_seen_at: 1,
             })
@@ -6885,6 +6908,8 @@ mod tests {
                     ownership_class: OwnershipClass::AgentAuthored,
                     matched_skill_id: None,
                     user_disposition: UserDisposition::Inbox,
+                    owner_hint: None,
+                    link_target: None,
                     first_seen_at: 1,
                     last_seen_at: 1,
                 })
@@ -6998,6 +7023,8 @@ mod tests {
                 ownership_class: OwnershipClass::AgentAuthored,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: 1,
                 last_seen_at: 1,
             })
@@ -7044,6 +7071,8 @@ mod tests {
                 ownership_class: OwnershipClass::AgentAuthored,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: 1,
                 last_seen_at: 1,
             })

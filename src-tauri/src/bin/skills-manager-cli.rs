@@ -1883,6 +1883,9 @@ fn deployment_matches_filter(
             TargetKind::GlobalAgent | TargetKind::AgentInstance | TargetKind::LinkedWorkspace => {
                 proj.agent_key == adapter.key
             }
+            TargetKind::SharedDir => {
+                proj.agent_key == adapter.key || adapter.reads_project_relative_dir(".agents/skills")
+            }
             TargetKind::ProjectDir => {
                 proj.agent_key == adapter.key
                     || proj

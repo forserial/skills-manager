@@ -683,6 +683,8 @@ fn convert_copy_to_symlink_and_link_identical_respect_bundled_hub_unc_and_nested
             ownership_class: OwnershipClass::LibraryMatch,
             matched_skill_id: Some(s_inbox.id.clone()),
             user_disposition: UserDisposition::Inbox,
+            owner_hint: None,
+            link_target: None,
             first_seen_at: now,
             last_seen_at: now,
         })
