@@ -8,14 +8,16 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::core::error::AppError;
+use crate::core::ownership_classifier::clean_link_target_display;
 use crate::core::skill_store::SkillStore;
+use crate::core::sync_engine::{self, EntryKind};
 use crate::core::target_registry::hermes_profiles;
 use crate::core::target_registry::{self, DeploymentTargetRecord, TargetKind};
 
-const INFRA_WSL_DISTROS: &[&str] = &["docker-desktop", "docker-desktop-data"];
+const MAX_WSL_SYMLINK_HOPS: usize = 16;
 
 struct WslAgentRootSpec {
     rel_segments: &'static [&'static str],
@@ -111,13 +113,61 @@ pub struct WslDiscoveryReportDto {
     pub skipped_existing: Vec<WslSkippedTargetDto>,
 }
 
-/// True for WSL infrastructure distributions (such as Docker Desktop) that
-/// should never be probed for user agent skill directories.
+/// True for WSL infrastructure distributions (such as Docker Desktop variants)
+/// that should never be probed for user agent skill directories.
 pub fn is_infra_wsl_distro(distro: &str) -> bool {
-    let trimmed = distro.trim();
-    INFRA_WSL_DISTROS
-        .iter()
-        .any(|infra| trimmed.eq_ignore_ascii_case(infra))
+    distro
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("docker-desktop")
+}
+
+/// Derive a canonical deduplication key for a target `skills_dir` that treats
+/// Windows `\\wsl$\<distro>` and `\\wsl.localhost\<distro>` host aliases and
+/// distro casing equivalently while preserving exact Linux subpath case.
+///
+/// Falls back to `target_registry::normalize_platform_dir_key` for non-WSL
+/// paths (including synthetic local test roots).
+pub(crate) fn canonical_wsl_dedup_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut slash = trimmed.replace('\\', "/");
+    // Strip optional Windows verbatim UNC prefix (`//?/UNC/...`).
+    let lower_prefix = slash.to_ascii_lowercase();
+    if let Some(rest_idx) = lower_prefix
+        .strip_prefix("//?/unc/")
+        .map(|_| "//?/unc/".len())
+    {
+        slash = format!("//{}", &slash[rest_idx..]);
+    }
+
+    let trimmed_slash = slash.trim_end_matches('/');
+    let lower = trimmed_slash.to_ascii_lowercase();
+    let wsl_rest = if lower.starts_with("//wsl.localhost/") {
+        Some(&trimmed_slash["//wsl.localhost/".len()..])
+    } else if lower.starts_with("//wsl$/") {
+        Some(&trimmed_slash["//wsl$/".len()..])
+    } else {
+        None
+    };
+
+    if let Some(rest) = wsl_rest {
+        let mut parts = rest.split('/').filter(|seg| !seg.is_empty());
+        if let Some(distro) = parts.next() {
+            let distro_lower = distro.to_ascii_lowercase();
+            let linux_tail: Vec<&str> = parts.collect();
+            return if linux_tail.is_empty() {
+                format!("//wsl.localhost/{distro_lower}")
+            } else {
+                format!("//wsl.localhost/{distro_lower}/{}", linux_tail.join("/"))
+            };
+        }
+    }
+
+    target_registry::normalize_platform_dir_key(raw)
 }
 
 /// Opt-in, strictly non-waking probe discovering coding-agent skill roots
@@ -170,25 +220,26 @@ where
     }
 
     let existing_targets = store.list_deployment_targets().map_err(AppError::db)?;
-    let mut global_by_norm_dir: HashMap<String, String> = HashMap::new();
+    let mut existing_by_dir_key: HashMap<String, (String, TargetKind)> = HashMap::new();
     let mut existing_by_id: HashMap<String, DeploymentTargetRecord> = HashMap::new();
 
     for target in existing_targets {
-        if target.kind == TargetKind::GlobalAgent {
-            let norm = target_registry::normalize_platform_dir_key(&target.skills_dir);
+        if target.kind != TargetKind::ProjectDir {
+            let norm = canonical_wsl_dedup_key(&target.skills_dir);
             if !norm.is_empty() {
-                global_by_norm_dir
+                existing_by_dir_key
                     .entry(norm)
-                    .or_insert_with(|| target.id.clone());
+                    .or_insert_with(|| (target.id.clone(), target.kind));
             }
-            if !target_registry::is_wsl_unc_path(&target.skills_dir) {
+            if !target_registry::is_wsl_unc_path(&target.skills_dir)
+                && hermes_profiles::is_stopped_wsl_path(&target.skills_dir).is_none()
+            {
                 if let Ok(canon) = dunce::canonicalize(&target.skills_dir) {
-                    let canon_norm =
-                        target_registry::normalize_platform_dir_key(&canon.to_string_lossy());
+                    let canon_norm = canonical_wsl_dedup_key(&canon.to_string_lossy());
                     if !canon_norm.is_empty() {
-                        global_by_norm_dir
+                        existing_by_dir_key
                             .entry(canon_norm)
-                            .or_insert_with(|| target.id.clone());
+                            .or_insert_with(|| (target.id.clone(), target.kind));
                     }
                 }
             }
@@ -203,6 +254,9 @@ where
 
     for distro in &probed_distros {
         let distro_root = distro_root_resolver(distro);
+        if hermes_profiles::is_stopped_wsl_path(&distro_root.to_string_lossy()).is_some() {
+            continue;
+        }
         let Ok(canon_distro_root) = dunce::canonicalize(&distro_root) else {
             continue;
         };
@@ -212,29 +266,40 @@ where
 
         let user_homes = collect_distro_user_homes(&distro_root, &canon_distro_root);
         for (linux_user, user_home) in user_homes {
-            let candidates =
-                collect_user_agent_candidates(distro, &linux_user, &user_home, &canon_distro_root, now);
+            let candidates = collect_user_agent_candidates(
+                distro,
+                &linux_user,
+                &user_home,
+                &distro_root,
+                &canon_distro_root,
+                now,
+            );
 
             for candidate in candidates {
-                let norm_raw =
-                    target_registry::normalize_platform_dir_key(&candidate.record.skills_dir);
+                let norm_raw = canonical_wsl_dedup_key(&candidate.record.skills_dir);
                 let norm_canon = candidate
                     .canon_skills_dir
                     .as_ref()
-                    .map(|p| target_registry::normalize_platform_dir_key(&p.to_string_lossy()))
+                    .map(|p| canonical_wsl_dedup_key(&p.to_string_lossy()))
                     .unwrap_or_default();
 
-                let global_match = global_by_norm_dir
+                let existing_dir_match = existing_by_dir_key
                     .get(&norm_raw)
-                    .or_else(|| global_by_norm_dir.get(&norm_canon))
+                    .or_else(|| existing_by_dir_key.get(&norm_canon))
+                    .filter(|(existing_id, _)| existing_id != &candidate.record.id)
                     .cloned();
-                if let Some(existing_id) = global_match {
+                if let Some((existing_id, existing_kind)) = existing_dir_match {
+                    let reason = if existing_kind == TargetKind::GlobalAgent {
+                        "already_registered_as_global_agent"
+                    } else {
+                        "already_registered_target"
+                    };
                     skipped_existing.push(WslSkippedTargetDto {
                         distro: distro.clone(),
                         linux_user: linux_user.clone(),
                         agent_key: candidate.record.agent_key.clone(),
                         skills_dir: candidate.record.skills_dir.clone(),
-                        reason: "already_registered_as_global_agent".to_string(),
+                        reason: reason.to_string(),
                         existing_target_id: Some(existing_id),
                     });
                     continue;
@@ -300,18 +365,144 @@ struct DiscoveredCandidate {
     profile_name: Option<String>,
 }
 
+/// Normalize `.` and `..` components lexically without touching the filesystem.
+fn lexical_clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_lexically_strictly_inside(candidate: &Path, root: &Path) -> bool {
+    let cand_key = canonical_wsl_dedup_key(&candidate.to_string_lossy());
+    let root_key = canonical_wsl_dedup_key(&root.to_string_lossy());
+    if cand_key.is_empty() || root_key.is_empty() || cand_key == root_key {
+        return false;
+    }
+    cand_key
+        .strip_prefix(&root_key)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_contained_in_distro(candidate: &Path, distro_root: &Path, canon_distro_root: &Path) -> bool {
+    let cleaned = lexical_clean_path(candidate);
+    is_lexically_strictly_inside(&cleaned, distro_root)
+        || is_lexically_strictly_inside(&cleaned, canon_distro_root)
+}
+
 /// Resolve `path` as an existing directory strictly contained inside
-/// `canon_distro_root` (rejecting symlinks that escape the distro root).
-fn verified_contained_dir(path: &Path, canon_distro_root: &Path) -> Option<PathBuf> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+/// `distro_root` / `canon_distro_root`, checking lexical containment and
+/// non-waking WSL guards hop-by-hop BEFORE probing or canonicalizing any
+/// symlink destination.
+fn verified_contained_dir(
+    path: &Path,
+    distro_root: &Path,
+    canon_distro_root: &Path,
+) -> Option<PathBuf> {
+    if hermes_profiles::is_stopped_wsl_path(&path.to_string_lossy()).is_some() {
         return None;
     }
-    let canon = dunce::canonicalize(path).ok()?;
-    if !canon.is_dir() || !canon.starts_with(canon_distro_root) || canon == canon_distro_root {
+    let mut current = lexical_clean_path(path);
+    if !is_contained_in_distro(&current, distro_root, canon_distro_root) {
         return None;
     }
-    Some(canon)
+
+    let mut remaining_hops = MAX_WSL_SYMLINK_HOPS;
+    let mut visited_links: HashSet<String> = HashSet::new();
+
+    loop {
+        if hermes_profiles::is_stopped_wsl_path(&current.to_string_lossy()).is_some()
+            || !is_contained_in_distro(&current, distro_root, canon_distro_root)
+        {
+            return None;
+        }
+
+        // Determine the relative tail beneath whichever root matches `current`.
+        let (anchor, rel_tail) = if let Ok(rel) = current.strip_prefix(distro_root) {
+            (distro_root, rel.to_path_buf())
+        } else if let Ok(rel) = current.strip_prefix(canon_distro_root) {
+            (canon_distro_root, rel.to_path_buf())
+        } else {
+            return None;
+        };
+
+        let tail_comps: Vec<Component<'_>> = rel_tail.components().collect();
+        let mut cursor = anchor.to_path_buf();
+        let mut redirected: Option<PathBuf> = None;
+
+        for (idx, comp) in tail_comps.iter().enumerate() {
+            let Component::Normal(seg) = comp else {
+                return None;
+            };
+            cursor.push(seg);
+            if hermes_profiles::is_stopped_wsl_path(&cursor.to_string_lossy()).is_some() {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&cursor).ok()?;
+            let kind = sync_engine::entry_kind(&cursor).ok()?;
+            match kind {
+                EntryKind::Symlink | EntryKind::Junction => {
+                    if remaining_hops == 0 {
+                        return None;
+                    }
+                    let visit_key = canonical_wsl_dedup_key(&cursor.to_string_lossy());
+                    if !visited_links.insert(visit_key) {
+                        return None;
+                    }
+                    remaining_hops -= 1;
+
+                    let raw_target = std::fs::read_link(&cursor).ok()?;
+                    let cleaned_target = clean_link_target_display(&raw_target);
+                    if hermes_profiles::is_stopped_wsl_path(&cleaned_target).is_some() {
+                        return None;
+                    }
+                    let target_path = PathBuf::from(&cleaned_target);
+                    let mut next = if target_path.is_absolute() {
+                        target_path
+                    } else {
+                        cursor.parent()?.join(target_path)
+                    };
+                    for tail in &tail_comps[idx + 1..] {
+                        next.push(tail);
+                    }
+                    let next = lexical_clean_path(&next);
+                    if hermes_profiles::is_stopped_wsl_path(&next.to_string_lossy()).is_some()
+                        || !is_contained_in_distro(&next, distro_root, canon_distro_root)
+                    {
+                        return None;
+                    }
+                    redirected = Some(next);
+                    break;
+                }
+                EntryKind::Other => {
+                    if !meta.file_type().is_dir() {
+                        return None;
+                    }
+                }
+                EntryKind::Absent => return None,
+            }
+        }
+
+        if let Some(next) = redirected {
+            current = next;
+            continue;
+        }
+
+        let canon = dunce::canonicalize(&cursor).ok()?;
+        if !canon.is_dir() || !canon.starts_with(canon_distro_root) || canon == canon_distro_root {
+            return None;
+        }
+        return Some(canon);
+    }
 }
 
 /// Enumerate one level of Linux user directories under `<distro_root>/home/*`
@@ -323,7 +514,7 @@ fn collect_distro_user_homes(
     let mut users = Vec::new();
 
     let home_dir = distro_root.join("home");
-    if verified_contained_dir(&home_dir, canon_distro_root).is_some() {
+    if verified_contained_dir(&home_dir, distro_root, canon_distro_root).is_some() {
         if let Ok(entries) = std::fs::read_dir(&home_dir) {
             for entry in entries.flatten() {
                 let user_name = entry.file_name().to_string_lossy().to_string();
@@ -331,7 +522,7 @@ fn collect_distro_user_homes(
                     continue;
                 }
                 let path = entry.path();
-                if verified_contained_dir(&path, canon_distro_root).is_some() {
+                if verified_contained_dir(&path, distro_root, canon_distro_root).is_some() {
                     users.push((user_name, path));
                 }
             }
@@ -339,7 +530,7 @@ fn collect_distro_user_homes(
     }
 
     let root_home = distro_root.join("root");
-    if verified_contained_dir(&root_home, canon_distro_root).is_some() {
+    if verified_contained_dir(&root_home, distro_root, canon_distro_root).is_some() {
         users.push(("root".to_string(), root_home));
     }
 
@@ -351,6 +542,7 @@ fn collect_user_agent_candidates(
     distro: &str,
     linux_user: &str,
     user_home: &Path,
+    distro_root: &Path,
     canon_distro_root: &Path,
     now: i64,
 ) -> Vec<DiscoveredCandidate> {
@@ -362,7 +554,9 @@ fn collect_user_agent_candidates(
             candidate_path.push(seg);
         }
 
-        let Some(canon_dir) = verified_contained_dir(&candidate_path, canon_distro_root) else {
+        let Some(canon_dir) =
+            verified_contained_dir(&candidate_path, distro_root, canon_distro_root)
+        else {
             continue;
         };
 
@@ -396,15 +590,15 @@ fn collect_user_agent_candidates(
 
     // Discover named Hermes profiles under `<user_home>/.hermes/profiles/<profile>/skills`.
     let hermes_root = user_home.join(".hermes");
-    if verified_contained_dir(&hermes_root, canon_distro_root).is_some() {
+    if verified_contained_dir(&hermes_root, distro_root, canon_distro_root).is_some() {
         if let Ok(profiles) = hermes_profiles::discover_hermes_profiles_in_root(&hermes_root) {
             for profile in profiles {
                 let Some(canon_skills) =
-                    verified_contained_dir(&profile.skills_dir, canon_distro_root)
+                    verified_contained_dir(&profile.skills_dir, distro_root, canon_distro_root)
                 else {
                     continue;
                 };
-                let instance_key = format!("wsl:{distro}:{linux_user}:{}", profile.name);
+                let instance_key = format!("wsl:{distro}:{linux_user}:profile:{}", profile.name);
                 let id = target_registry::agent_instance_target_id("hermes", &instance_key);
                 let profile_label = profile
                     .display_name
@@ -574,7 +768,7 @@ mod tests {
             .iter()
             .any(|d| d.distro == "dormant-hermes"));
 
-        // Confirm Hermes profile instance key format `wsl:<distro>:<user>:<profile>`.
+        // Confirm Hermes profile instance key format `wsl:<distro>:<user>:profile:<profile>`.
         let profile_target = live
             .discovered
             .iter()
@@ -582,11 +776,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             profile_target.target.id,
-            "instance:hermes:wsl:openclaw:openclaw:acumatica-dev"
+            "instance:hermes:wsl:openclaw:openclaw:profile:acumatica-dev"
         );
         assert_eq!(
             profile_target.target.instance_key.as_deref(),
-            Some("wsl:openclaw:openclaw:acumatica-dev")
+            Some("wsl:openclaw:openclaw:profile:acumatica-dev")
         );
         assert!(profile_target
             .target
@@ -613,10 +807,121 @@ mod tests {
     }
 
     #[test]
-    fn infra_distro_filter_is_case_insensitive() {
+    fn infra_distro_filter_is_case_insensitive_prefix() {
         assert!(is_infra_wsl_distro("docker-desktop"));
         assert!(is_infra_wsl_distro("Docker-Desktop-Data"));
+        assert!(is_infra_wsl_distro("docker-desktop-custom"));
+        assert!(is_infra_wsl_distro("DOCKER-DESKTOP-v2"));
         assert!(!is_infra_wsl_distro("openclaw"));
         assert!(!is_infra_wsl_distro("Ubuntu-24.04"));
+    }
+
+    #[test]
+    fn canonical_wsl_dedup_key_unifies_host_and_distro_case_while_preserving_linux_subpath_case() {
+        let legacy_dollar =
+            canonical_wsl_dedup_key(r"\\wsl$\Freehand\home\freehand\.freehand\skills\");
+        let modern_localhost =
+            canonical_wsl_dedup_key(r"\\wsl.localhost\freehand\home\freehand\.freehand\skills");
+        let verbatim_unc =
+            canonical_wsl_dedup_key(r"\\?\UNC\wsl$\FREEHAND\home\freehand\.freehand\skills");
+        assert_eq!(legacy_dollar, "//wsl.localhost/freehand/home/freehand/.freehand/skills");
+        assert_eq!(legacy_dollar, modern_localhost);
+        assert_eq!(legacy_dollar, verbatim_unc);
+
+        let upper_linux_user =
+            canonical_wsl_dedup_key(r"\\wsl.localhost\freehand\home\Freehand\.freehand\skills");
+        assert_ne!(
+            modern_localhost, upper_linux_user,
+            "Linux subpath casing must remain distinct"
+        );
+    }
+
+    #[test]
+    fn dedups_existing_agent_instance_preserves_disabled_state_and_skips_escaping_symlinks() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        let wsl_sim = scratch.path().join("wsl-sim");
+        let openclaw_home = wsl_sim.join("openclaw").join("home").join("openclaw");
+        let existing_hermes_skills = openclaw_home.join(".hermes").join("skills");
+        mk(&existing_hermes_skills);
+        mk(&openclaw_home.join(".codex").join("skills"));
+
+        // External directory outside the distro root linked from `.claude/skills`.
+        let outside_dir = scratch.path().join("host-outside-skills");
+        mk(&outside_dir);
+        mk(&openclaw_home.join(".claude"));
+        let escaping_link = openclaw_home.join(".claude").join("skills");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&outside_dir, &escaping_link).is_err() {
+                junction::create(&outside_dir, &escaping_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, &escaping_link).unwrap();
+        }
+
+        // Pre-register legacy `instance:hermes:wsl:openclaw` pointing at the exact
+        // same directory, intentionally disabled by the user.
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:wsl:openclaw".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("wsl:openclaw".to_string()),
+                project_id: None,
+                display_name: "Hermes (WSL openclaw)".to_string(),
+                skills_dir: existing_hermes_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "hermes_profile".to_string(),
+                enabled: false,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let report = discover_wsl_targets_with_provider(
+            &store,
+            &[
+                "openclaw".to_string(),
+                "docker-desktop-custom".to_string(),
+            ],
+            |d| wsl_sim.join(d),
+            WslDiscoveryOptions { dry_run: false },
+        )
+        .unwrap();
+
+        assert_eq!(report.skipped_infra_distros, vec!["docker-desktop-custom"]);
+        // Only `.codex/skills` should be created: `.hermes/skills` is deduped against
+        // `instance:hermes:wsl:openclaw` and `.claude/skills` escapes the distro root.
+        assert_eq!(report.discovered.len(), 1);
+        assert_eq!(report.discovered[0].target.agent_key, "codex");
+
+        assert_eq!(report.skipped_existing.len(), 1);
+        assert_eq!(
+            report.skipped_existing[0].existing_target_id.as_deref(),
+            Some("instance:hermes:wsl:openclaw")
+        );
+        assert_eq!(
+            report.skipped_existing[0].reason,
+            "already_registered_target"
+        );
+
+        // Existing disabled target stays disabled and no duplicate was created.
+        let legacy = store
+            .get_deployment_target("instance:hermes:wsl:openclaw")
+            .unwrap()
+            .unwrap();
+        assert!(!legacy.enabled);
+        assert!(store
+            .get_deployment_target("instance:hermes:wsl:openclaw:openclaw")
+            .unwrap()
+            .is_none());
     }
 }

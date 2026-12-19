@@ -1819,6 +1819,7 @@ fn is_default_inbox_class(class: OwnershipClass) -> bool {
         OwnershipClass::AgentAuthored
             | OwnershipClass::VendorBundledEdited
             | OwnershipClass::LibraryDiverged
+            | OwnershipClass::BrokenLink
     )
 }
 
@@ -2308,6 +2309,16 @@ fn evaluate_inbox_link_eligibility(
                 false,
                 Some(
                     "Cannot link a third-party or Hub-managed skill; adopt in copy mode instead."
+                        .to_string(),
+                ),
+                "copy".to_string(),
+            );
+        }
+        OwnershipClass::BrokenLink => {
+            return (
+                false,
+                Some(
+                    "Cannot link a broken/dangling symlink; remove or repair the broken link instead."
                         .to_string(),
                 ),
                 "copy".to_string(),
@@ -7111,5 +7122,65 @@ mod tests {
             Some("stale_entry_pending_rescan"),
             "must fail lexically as stale_entry_pending_rescan without probing old Root A SKILL.md"
         );
+    }
+
+    #[test]
+    fn broken_link_inbox_entry_matches_pending_badge_target_summary_and_listed_items() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        let claude_root = scratch.path().join("home/.claude/skills");
+        fs::create_dir_all(&claude_root).unwrap();
+        let target_id = target_registry::global_target_id("claude_code");
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: target_id.clone(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let broken_path = claude_root.join("dangling-skill");
+        store
+            .upsert_target_entry(&TargetEntryRecord {
+                id: "entry-broken-1".to_string(),
+                target_id: target_id.clone(),
+                relative_path: "dangling-skill".to_string(),
+                found_path: broken_path.to_string_lossy().to_string(),
+                frontmatter_name: None,
+                fingerprint: None,
+                ownership_class: OwnershipClass::BrokenLink,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                owner_hint: Some("broken_link".to_string()),
+                link_target: Some(r"C:\gone\dangling-skill".to_string()),
+                first_seen_at: 10,
+                last_seen_at: 10,
+            })
+            .unwrap();
+
+        assert_eq!(store.count_pending_inbox_entries().unwrap(), 1);
+
+        let listed = list_inbox_items_internal(&store, Some(&target_id), false, false).unwrap();
+        assert_eq!(listed.targets.len(), 1);
+        assert_eq!(listed.targets[0].inbox_count, 1);
+        assert_eq!(listed.total_items, 1);
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].id, "entry-broken-1");
+        assert_eq!(listed.items[0].ownership_class, OwnershipClass::BrokenLink);
+        assert!(!listed.items[0].can_link);
     }
 }

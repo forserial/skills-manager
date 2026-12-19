@@ -180,15 +180,48 @@ pub(crate) fn resolve_target_ref_in_list(
         return Ok(exact.clone());
     }
 
-    if trimmed.eq_ignore_ascii_case("shared")
-        || trimmed.eq_ignore_ascii_case(SHARED_USER_AGENTS_KEY)
-        || trimmed.eq_ignore_ascii_case(SHARED_USER_AGENTS_TARGET_ID)
-    {
+    if trimmed.eq_ignore_ascii_case(SHARED_USER_AGENTS_TARGET_ID) {
         if let Some(shared) = targets
             .iter()
             .find(|t| t.id == SHARED_USER_AGENTS_TARGET_ID || t.kind == TargetKind::SharedDir)
         {
             return Ok(shared.clone());
+        }
+    }
+
+    if trimmed.eq_ignore_ascii_case("shared") || trimmed.eq_ignore_ascii_case(SHARED_USER_AGENTS_KEY)
+    {
+        let shared_match = targets
+            .iter()
+            .find(|t| t.id == SHARED_USER_AGENTS_TARGET_ID || t.kind == TargetKind::SharedDir);
+        if let Some(shared) = shared_match {
+            let mut competing: Vec<&DeploymentTargetRecord> = targets
+                .iter()
+                .filter(|t| {
+                    t.id != shared.id
+                        && (t.id.eq_ignore_ascii_case(&format!("global:{trimmed}"))
+                            || t.id.eq_ignore_ascii_case(&format!("instance:{trimmed}"))
+                            || t.agent_key.eq_ignore_ascii_case(trimmed)
+                            || t.display_name.eq_ignore_ascii_case(trimmed)
+                            || t.instance_key.as_deref().is_some_and(|inst| {
+                                inst.eq_ignore_ascii_case(trimmed)
+                                    || format!("{}:{inst}", t.agent_key)
+                                        .eq_ignore_ascii_case(trimmed)
+                                    || inst
+                                        .strip_prefix("profile:")
+                                        .is_some_and(|short| short.eq_ignore_ascii_case(trimmed))
+                            }))
+                })
+                .collect();
+            if competing.is_empty() {
+                return Ok(shared.clone());
+            }
+            competing.push(shared);
+            competing.sort_by(|a, b| a.id.cmp(&b.id));
+            competing.dedup_by(|a, b| a.id == b.id);
+            if let Some(resolved) = pick_unique_target(trimmed, &competing)? {
+                return Ok(resolved);
+            }
         }
     }
 
@@ -1453,5 +1486,81 @@ mod tests {
             shared
         );
         assert_eq!(TargetKindArg::Shared.to_target_kind(), TargetKind::SharedDir);
+    }
+
+    #[test]
+    fn resolve_target_ref_preserves_custom_shared_target_and_reports_ambiguity() {
+        let shared = DeploymentTargetRecord {
+            id: SHARED_USER_AGENTS_TARGET_ID.to_string(),
+            kind: TargetKind::SharedDir,
+            agent_key: SHARED_USER_AGENTS_KEY.to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Shared (~/.agents/skills)".to_string(),
+            skills_dir: r"C:\Users\me\.agents\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "builtin_shared".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let custom_shared = DeploymentTargetRecord {
+            id: "global:shared".to_string(),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "shared".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "My Custom Shared Tool".to_string(),
+            skills_dir: r"C:\Users\me\.custom-shared\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "custom_tool".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // (a) Only `global:shared` registered (v1.50.0 behavior preserved).
+        let only_custom = vec![custom_shared.clone()];
+        assert_eq!(
+            resolve_target_ref_in_list(&only_custom, "shared").unwrap(),
+            custom_shared
+        );
+
+        // (b) Both registered in either order -> bare `shared` fails with ambiguity
+        // naming both fully qualified IDs, while explicit IDs and `agents_shared` resolve cleanly.
+        for list in [
+            vec![shared.clone(), custom_shared.clone()],
+            vec![custom_shared.clone(), shared.clone()],
+        ] {
+            let err = resolve_target_ref_in_list(&list, "shared")
+                .expect_err("bare 'shared' must be ambiguous when global:shared also exists")
+                .to_string();
+            assert!(
+                err.contains("ambiguous")
+                    && err.contains("global:shared")
+                    && err.contains(SHARED_USER_AGENTS_TARGET_ID),
+                "unexpected ambiguity error: {err}"
+            );
+            assert_eq!(
+                resolve_target_ref_in_list(&list, "global:shared").unwrap(),
+                custom_shared
+            );
+            assert_eq!(
+                resolve_target_ref_in_list(&list, SHARED_USER_AGENTS_TARGET_ID).unwrap(),
+                shared
+            );
+            assert_eq!(
+                resolve_target_ref_in_list(&list, "agents_shared").unwrap(),
+                shared
+            );
+        }
     }
 }

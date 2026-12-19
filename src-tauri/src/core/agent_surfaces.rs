@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use super::hermes_profiles;
 use super::skill_store::SkillStore;
 use super::target_registry::{
-    effective_home_dir, global_target_id, is_wsl_unc_path, DeploymentTargetRecord, TargetKind,
+    effective_home_dir, global_target_id, DeploymentTargetRecord, TargetKind,
     SHARED_USER_AGENTS_TARGET_ID,
 };
 use super::tool_adapters::{self, ToolAdapter};
@@ -242,12 +242,17 @@ pub fn load_surface_overrides(store: &SkillStore) -> Result<SurfaceOverridesMap>
 
 /// Validate all entries in a [`SurfaceOverridesMap`] before persisting or applying.
 ///
-/// Rejects empty/control surface IDs, zero ceilings, empty labels, relative or
-/// drive-relative custom paths, and any `..` path traversal segments.
+/// Rejects empty/non-canonical/control surface IDs, zero ceilings, empty labels,
+/// device paths, malformed UNC roots, OS-incompatible/relative custom paths, and
+/// any `..` path traversal segments.
 pub fn validate_surface_overrides(overrides: &SurfaceOverridesMap) -> Result<()> {
+    let home = effective_home_dir();
     for (surface_id, cfg) in overrides {
         let id_trimmed = surface_id.trim();
-        if id_trimmed.is_empty() || id_trimmed.chars().any(char::is_control) {
+        if id_trimmed.is_empty()
+            || surface_id != id_trimmed
+            || id_trimmed.chars().any(char::is_control)
+        {
             bail!("Invalid surface_id in surface_readset_overrides: {surface_id:?}");
         }
         if let Some(ceiling) = cfg.ceiling_tokens_override {
@@ -262,7 +267,7 @@ pub fn validate_surface_overrides(overrides: &SurfaceOverridesMap) -> Result<()>
             if label.is_empty() || label.chars().any(char::is_control) {
                 bail!("Invalid extra read root label for surface '{id_trimmed}'");
             }
-            validate_custom_root_path(&extra.path, id_trimmed)?;
+            validate_custom_root_path(&extra.path, id_trimmed, home.as_deref())?;
         }
     }
     Ok(())
@@ -284,8 +289,12 @@ pub fn save_surface_overrides(
 pub fn reset_surface_overrides(store: &SkillStore, surface_id: Option<&str>) -> Result<()> {
     match surface_id {
         Some(id) => {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || id != trimmed || trimmed.chars().any(char::is_control) {
+                bail!("Invalid surface_id in reset_surface_overrides: {id:?}");
+            }
             let mut overrides = load_surface_overrides(store)?;
-            overrides.remove(id.trim());
+            overrides.remove(trimmed);
             save_surface_overrides(store, &overrides)
         }
         None => store.set_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, "{}"),
@@ -330,7 +339,9 @@ pub fn resolve_surface_root_path(
             home.map(|h| h.join(".codex").join("plugins").join("cache"))
         }
         SurfaceRootKind::VendorClaudePlugins => home.map(|h| h.join(".claude").join("plugins")),
-        SurfaceRootKind::CustomPath { path, .. } => Some(PathBuf::from(path.trim())),
+        SurfaceRootKind::CustomPath { path, .. } => {
+            expand_custom_root_path(path, home.as_deref(), cfg!(windows))
+        }
     }
 }
 
@@ -374,10 +385,19 @@ pub fn list_agent_surfaces(
             .then_with(|| a.id.cmp(&b.id))
     });
     for instance in instances {
-        let spec = project_instance_surface(instance);
-        if seen_ids.insert(spec.surface_id.clone()) {
-            surfaces.push(spec);
+        let mut spec = project_instance_surface(instance);
+        if !seen_ids.insert(spec.surface_id.clone()) {
+            let disambiguated = format!("{}::{}", spec.surface_id, instance.id);
+            if !seen_ids.insert(disambiguated.clone()) {
+                bail!(
+                    "Duplicate agent surface_id '{}' generated for target '{}'",
+                    spec.surface_id,
+                    instance.id
+                );
+            }
+            spec.surface_id = disambiguated;
         }
+        surfaces.push(spec);
     }
 
     // Dynamic projection 2: other enabled & installed built-in or custom tools.
@@ -453,7 +473,7 @@ pub fn list_agent_surfaces(
     let overrides = load_surface_overrides(store)?;
     for surface in &mut surfaces {
         if let Some(cfg) = overrides.get(&surface.surface_id) {
-            apply_surface_override(surface, cfg);
+            apply_surface_override(surface, cfg, home.as_deref());
         }
     }
 
@@ -776,12 +796,11 @@ fn instance_surface_id(target: &DeploymentTargetRecord) -> String {
     match target.instance_key.as_deref().map(str::trim) {
         Some(inst) if !inst.is_empty() => {
             if inst.starts_with("wsl:") {
-                let agent_suffix = format!(":{}", target.agent_key);
-                if inst.ends_with(&agent_suffix) {
-                    inst.to_string()
-                } else {
-                    format!("{inst}:{}", target.agent_key)
-                }
+                // Always append `:{agent_key}` so `wsl:<distro>`,
+                // `wsl:<distro>:<user>`, `wsl:<distro>:<user>:profile:<name>`,
+                // and legacy `wsl:<distro>:<user>:<profile>` remain injective
+                // even when `<user>` or `<profile>` matches `agent_key`.
+                format!("{inst}:{}", target.agent_key)
             } else {
                 format!("{}:{inst}", target.agent_key)
             }
@@ -879,7 +898,11 @@ fn project_adapter_surface(
     }
 }
 
-fn apply_surface_override(surface: &mut AgentSurfaceSpec, cfg: &SurfaceOverrideConfig) {
+fn apply_surface_override(
+    surface: &mut AgentSurfaceSpec,
+    cfg: &SurfaceOverrideConfig,
+    home: Option<&Path>,
+) {
     if let Some(hidden) = cfg.hidden {
         surface.hidden = hidden;
     }
@@ -896,20 +919,52 @@ fn apply_surface_override(surface: &mut AgentSurfaceSpec, cfg: &SurfaceOverrideC
     }
     for extra in &cfg.extra_read_roots {
         let trimmed_path = extra.path.trim().to_string();
+        let resolved = expand_custom_root_path(&trimmed_path, home, cfg!(windows))
+            .map(|p| p.to_string_lossy().to_string());
         surface.read_roots.push(SurfaceReadRoot {
             label: extra.label.trim().to_string(),
             root: SurfaceRootKind::CustomPath {
-                path: trimmed_path.clone(),
+                path: trimmed_path,
                 recursive: extra.recursive,
             },
             is_vendor_tier: false,
-            resolved_path: Some(trimmed_path),
+            resolved_path: resolved,
             target_id: None,
         });
     }
 }
 
-fn validate_custom_root_path(raw: &str, surface_id: &str) -> Result<()> {
+fn expand_custom_root_path(
+    raw: &str,
+    home: Option<&Path>,
+    is_windows_host: bool,
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return home.map(Path::to_path_buf);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| is_windows_host.then(|| trimmed.strip_prefix(r"~\")).flatten())
+    {
+        return home.map(|h| h.join(rest));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn validate_custom_root_path(raw: &str, surface_id: &str, home: Option<&Path>) -> Result<()> {
+    validate_custom_root_path_for_host(raw, surface_id, home, cfg!(windows))
+}
+
+fn validate_custom_root_path_for_host(
+    raw: &str,
+    surface_id: &str,
+    home: Option<&Path>,
+    is_windows_host: bool,
+) -> Result<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         bail!("Invalid custom read root path for surface '{surface_id}': path must not be empty or contain control characters");
@@ -925,8 +980,39 @@ fn validate_custom_root_path(raw: &str, surface_id: &str) -> Result<()> {
         );
     }
 
+    // Expand `~` / `~/...` (and `~\...` on Windows) against `effective_home_dir()`.
+    let candidate = if trimmed == "~"
+        || trimmed.starts_with("~/")
+        || (is_windows_host && trimmed.starts_with(r"~\"))
+    {
+        let expanded = expand_custom_root_path(trimmed, home, is_windows_host).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid custom read root path '{trimmed}' for surface '{surface_id}': home directory is unavailable"
+            )
+        })?;
+        expanded.to_string_lossy().to_string()
+    } else if trimmed.starts_with('~') {
+        bail!(
+            "Invalid custom read root path '{trimmed}' for surface '{surface_id}': only '~' or '~/...' home-relative paths are supported"
+        );
+    } else {
+        trimmed.to_string()
+    };
+
+    // Reject Windows device namespace paths (`\\.\`, `//./`, `\\?\`, `//?/`).
+    let slash_norm = candidate.replace('\\', "/");
+    if slash_norm == "//."
+        || slash_norm.starts_with("//./")
+        || slash_norm == "//?"
+        || slash_norm.starts_with("//?/")
+    {
+        bail!(
+            "Invalid custom read root path '{trimmed}' for surface '{surface_id}': Windows device paths are not allowed"
+        );
+    }
+
     // Reject drive-relative Windows paths like `C:foo`.
-    let bytes = trimmed.as_bytes();
+    let bytes = candidate.as_bytes();
     if bytes.len() >= 2
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
@@ -937,26 +1023,61 @@ fn validate_custom_root_path(raw: &str, surface_id: &str) -> Result<()> {
         );
     }
 
-    let is_windows_abs = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/');
-    let is_unc = trimmed.starts_with(r"\\") || trimmed.starts_with("//") || is_wsl_unc_path(trimmed);
-    let is_posix_abs = trimmed.starts_with('/');
+    if is_windows_host {
+        let is_windows_drive_abs = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/');
+        let is_valid_unc = if let Some(rest) = candidate
+            .strip_prefix(r"\\")
+            .or_else(|| candidate.strip_prefix("//"))
+        {
+            let mut segs = rest.split(['/', '\\']);
+            match (segs.next(), segs.next()) {
+                (Some(server), Some(share)) => {
+                    !server.is_empty()
+                        && server != "."
+                        && server != "?"
+                        && server != ".."
+                        && !share.is_empty()
+                        && share != "."
+                        && share != ".."
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
 
-    if !(is_windows_abs || is_unc || is_posix_abs) {
-        bail!(
-            "Invalid custom read root path '{trimmed}' for surface '{surface_id}': path must be absolute"
-        );
+        if !(is_windows_drive_abs || is_valid_unc) {
+            bail!(
+                "Invalid custom read root path '{trimmed}' for surface '{surface_id}': path must be a Windows absolute path or valid UNC share"
+            );
+        }
+    } else {
+        let is_unix_abs = candidate.starts_with('/') && !candidate.starts_with("//");
+        if !is_unix_abs {
+            bail!(
+                "Invalid custom read root path '{trimmed}' for surface '{surface_id}': path must be a POSIX absolute path"
+            );
+        }
     }
 
-    if Path::new(trimmed)
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir))
-    {
-        bail!(
-            "Invalid custom read root path '{trimmed}' for surface '{surface_id}': path traversal ('..') is not allowed"
-        );
+    if is_windows_host == cfg!(windows) {
+        let native = Path::new(&candidate);
+        if !native.is_absolute() {
+            bail!(
+                "Invalid custom read root path '{trimmed}' for surface '{surface_id}': path must be absolute on this host"
+            );
+        }
+        if native
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+        {
+            bail!(
+                "Invalid custom read root path '{trimmed}' for surface '{surface_id}': path traversal ('..') is not allowed"
+            );
+        }
     }
 
     Ok(())
@@ -1371,6 +1492,230 @@ mod tests {
         assert!(
             parse_surface_overrides_json(r#"{"codex":{"ceiling_tokens_override":-5}}"#).is_err()
         );
+
+        // Reject non-canonical (padded) surface_id keys on save, parse, and reset.
+        let mut padded_key = SurfaceOverridesMap::new();
+        padded_key.insert(
+            " codex ".into(),
+            SurfaceOverrideConfig {
+                hidden: Some(true),
+                ceiling_tokens_override: None,
+                extra_read_roots: vec![],
+            },
+        );
+        assert!(validate_surface_overrides(&padded_key).is_err());
+        assert!(save_surface_overrides(&store, &padded_key).is_err());
+        assert!(parse_surface_overrides_json(r#"{" codex ":{"hidden":true}}"#).is_err());
+        assert!(reset_surface_overrides(&store, Some(" codex ")).is_err());
+
+        // Reject Windows device paths, malformed UNC roots, and OS-incompatible paths.
+        let scratch_home = scratch.path().join("home");
+        for bad_win in [
+            r"\\.\PhysicalDrive0",
+            r"\\?\C:\Users\me\skills",
+            "//./pipe/test",
+            "//?/Volume{1}/skills",
+            r"\\",
+            "//",
+            r"\\server",
+            r"\\wsl.localhost",
+            "/foo/bar",
+        ] {
+            assert!(
+                validate_custom_root_path_for_host(bad_win, "codex", Some(&scratch_home), true)
+                    .is_err(),
+                "Windows host must reject {bad_win:?}"
+            );
+        }
+
+        // Windows host accepts valid drive paths, valid 2+ segment UNC shares, and `~/...`.
+        for good_win in [
+            r"C:\Users\me\custom-skills",
+            r"\\server\share\skills",
+            r"\\wsl.localhost\openclaw\home\alice\.claude\skills",
+            "~/team-skills",
+            r"~\team-skills",
+        ] {
+            assert!(
+                validate_custom_root_path_for_host(good_win, "codex", Some(&scratch_home), true)
+                    .is_ok(),
+                "Windows host should accept {good_win:?}"
+            );
+        }
+
+        // Unix host rejects Windows drive paths, UNC paths, and `~\...`, while accepting `/...` and `~/...`.
+        let unix_home = Path::new("/home/alice");
+        for bad_unix in [
+            r"C:\Users\me\skills",
+            "C:/Users/me/skills",
+            r"\\server\share\skills",
+            "//server/share/skills",
+            r"~\team-skills",
+            "relative/skills",
+        ] {
+            assert!(
+                validate_custom_root_path_for_host(bad_unix, "codex", Some(unix_home), false)
+                    .is_err(),
+                "Unix host must reject {bad_unix:?}"
+            );
+        }
+        for good_unix in ["/opt/shared-skills", "~/team-skills", "~"] {
+            assert!(
+                validate_custom_root_path_for_host(good_unix, "codex", Some(unix_home), false)
+                    .is_ok(),
+                "Unix host should accept {good_unix:?}"
+            );
+        }
+
+        // Tilde override expands cleanly against the test sandbox home directory.
+        let mut tilde_override = SurfaceOverridesMap::new();
+        tilde_override.insert(
+            "codex".into(),
+            SurfaceOverrideConfig {
+                hidden: None,
+                ceiling_tokens_override: None,
+                extra_read_roots: vec![ExtraReadRootOverride {
+                    label: "Home Extra".into(),
+                    path: "~/team-skills".into(),
+                    recursive: false,
+                }],
+            },
+        );
+        save_surface_overrides(&store, &tilde_override).unwrap();
+        let codex = get_agent_surface(&store, "codex").unwrap().unwrap();
+        let extra_root = codex
+            .read_roots
+            .iter()
+            .find(|r| r.label == "Home Extra")
+            .expect("tilde extra root should be appended");
+        assert!(same_platform_path(
+            extra_root.resolved_path.as_deref().unwrap(),
+            &scratch_home.join("team-skills").to_string_lossy()
+        ));
+    }
+
+    #[test]
+    fn wsl_instance_surface_ids_are_injective_and_support_independent_overrides() {
+        for reverse_labels in [false, true] {
+            let scratch = Scratch::new();
+            let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+            let label_default = if reverse_labels {
+                "Z Hermes Default"
+            } else {
+                "A Hermes Default"
+            };
+            let label_profile = if reverse_labels {
+                "A Hermes Profile Named Hermes"
+            } else {
+                "Z Hermes Profile Named Hermes"
+            };
+
+            let rows = [
+                (
+                    agent_instance_target_id("hermes", "wsl:openclaw"),
+                    "hermes",
+                    "wsl:openclaw",
+                    "Hermes Legacy WSL",
+                    r"\\wsl.localhost\openclaw\home\legacy\.hermes\skills",
+                ),
+                (
+                    agent_instance_target_id("hermes", "wsl:openclaw:hermes"),
+                    "hermes",
+                    "wsl:openclaw:hermes",
+                    "Hermes User Named Hermes",
+                    r"\\wsl.localhost\openclaw\home\hermes\.hermes\skills",
+                ),
+                (
+                    agent_instance_target_id("hermes", "wsl:Ubuntu:alice"),
+                    "hermes",
+                    "wsl:Ubuntu:alice",
+                    label_default,
+                    r"\\wsl.localhost\Ubuntu\home\alice\.hermes\skills",
+                ),
+                (
+                    agent_instance_target_id("hermes", "wsl:Ubuntu:alice:profile:hermes"),
+                    "hermes",
+                    "wsl:Ubuntu:alice:profile:hermes",
+                    label_profile,
+                    r"\\wsl.localhost\Ubuntu\home\alice\.hermes\profiles\hermes\skills",
+                ),
+                (
+                    agent_instance_target_id("freehand", "wsl:freehand:freehand"),
+                    "freehand",
+                    "wsl:freehand:freehand",
+                    "Freehand WSL",
+                    r"\\wsl.localhost\freehand\home\freehand\.freehand\skills",
+                ),
+            ];
+
+            for (id, agent, inst, label, dir) in rows {
+                store
+                    .upsert_deployment_target(&DeploymentTargetRecord {
+                        id,
+                        kind: TargetKind::AgentInstance,
+                        agent_key: agent.into(),
+                        instance_key: Some(inst.into()),
+                        project_id: None,
+                        display_name: label.into(),
+                        skills_dir: dir.into(),
+                        disabled_dir: None,
+                        recursive_scan: true,
+                        sync_mode_override: Some("copy".into()),
+                        auto_link_identical: false,
+                        discovery_source: "wsl_probe".into(),
+                        enabled: true,
+                        hidden: false,
+                        created_at: 10,
+                        updated_at: 10,
+                    })
+                    .unwrap();
+            }
+
+            let all = list_agent_surfaces(&store, true).unwrap();
+            let ids: HashSet<&str> = all.iter().map(|s| s.surface_id.as_str()).collect();
+            for expected in [
+                "wsl:openclaw:hermes",
+                "wsl:openclaw:hermes:hermes",
+                "wsl:Ubuntu:alice:hermes",
+                "wsl:Ubuntu:alice:profile:hermes:hermes",
+                "wsl:freehand:freehand:freehand",
+            ] {
+                assert!(
+                    ids.contains(expected),
+                    "expected surface_id '{expected}' (reverse_labels={reverse_labels}); got {ids:?}"
+                );
+            }
+
+            // Apply an override ONLY to the named profile and verify default remains visible.
+            let mut overrides = SurfaceOverridesMap::new();
+            overrides.insert(
+                "wsl:Ubuntu:alice:profile:hermes:hermes".into(),
+                SurfaceOverrideConfig {
+                    hidden: Some(true),
+                    ceiling_tokens_override: Some(12_000),
+                    extra_read_roots: vec![],
+                },
+            );
+            save_surface_overrides(&store, &overrides).unwrap();
+
+            let visible = list_agent_surfaces(&store, false).unwrap();
+            assert!(visible
+                .iter()
+                .any(|s| s.surface_id == "wsl:Ubuntu:alice:hermes"));
+            assert!(!visible
+                .iter()
+                .any(|s| s.surface_id == "wsl:Ubuntu:alice:profile:hermes:hermes"));
+            let profile_spec =
+                get_agent_surface(&store, "wsl:Ubuntu:alice:profile:hermes:hermes")
+                    .unwrap()
+                    .unwrap();
+            assert!(profile_spec.hidden);
+            assert_eq!(
+                profile_spec.token_budget.as_ref().map(|b| b.ceiling_tokens),
+                Some(12_000)
+            );
+        }
     }
 
     #[test]
