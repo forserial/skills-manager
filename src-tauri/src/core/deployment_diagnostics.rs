@@ -135,6 +135,11 @@ fn path_coincides_or_inside(path: &Path, root: &Path) -> bool {
     {
         return true;
     }
+    if super::hermes_profiles::is_stopped_wsl_path(&p_str).is_some()
+        || super::hermes_profiles::is_stopped_wsl_path(&r_str).is_some()
+    {
+        return false;
+    }
     if let (Ok(cp), Ok(cr)) = (dunce::canonicalize(path), dunce::canonicalize(root)) {
         let cp_str = cp.to_string_lossy();
         let cr_str = cr.to_string_lossy();
@@ -270,6 +275,135 @@ pub(crate) fn ensure_removal_preserves_central_library(
                 anyhow::bail!(
                     "Refusing to remove '{}': real directory overlaps central library storage ({})",
                     skill_dir.display(),
+                    root.display()
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    let mut cursor = Some(path);
+    while let Some(cur) = cursor {
+        let cur_str = cur.to_string_lossy();
+        if target_registry::is_wsl_unc_path(&cur_str)
+            || super::hermes_profiles::is_stopped_wsl_path(&cur_str).is_some()
+        {
+            return None;
+        }
+        if std::fs::symlink_metadata(cur).is_ok() {
+            return Some(cur.to_path_buf());
+        }
+        cursor = cur.parent();
+    }
+    None
+}
+
+/// Fail-closed pre-deploy guard ensuring neither `target_root`, `dest_path`, nor
+/// `dest_path`'s nearest existing ancestor overlaps central library storage
+/// (`central_repo::base_dir()`, `central_repo::skills_dir()`, or any sibling
+/// library skill directory).
+///
+/// Works for absent destinations (including dry-run before directory creation)
+/// while still allowing a normal external target whose leaf is an existing
+/// symlink pointing back to the library (`LinkToSource`).
+pub(crate) fn ensure_deploy_destination_outside_central_library(
+    dest_path: &Path,
+    target_root: &Path,
+    library_skill_dir: Option<&Path>,
+) -> Result<()> {
+    let protected = protected_central_roots(library_skill_dir);
+    let Some(parent) = dest_path.parent() else {
+        anyhow::bail!(
+            "Refusing to deploy to '{}': destination has no parent directory",
+            dest_path.display()
+        );
+    };
+
+    // 1. Check target root (lexical + nearest existing ancestor canonical).
+    for root in &protected {
+        if paths_overlap_storage(target_root, root) {
+            anyhow::bail!(
+                "Refusing to deploy to '{}': target root '{}' overlaps central library storage ({})",
+                dest_path.display(),
+                target_root.display(),
+                root.display()
+            );
+        }
+        if let Some(anc) = nearest_existing_ancestor(target_root) {
+            if path_coincides_or_inside(&anc, root) {
+                anyhow::bail!(
+                    "Refusing to deploy to '{}': target root ancestor '{}' resolves inside central library storage ({})",
+                    dest_path.display(),
+                    anc.display(),
+                    root.display()
+                );
+            }
+        }
+    }
+
+    // 2. Check destination parent and nearest existing ancestor (catches absent
+    //    category subdirs inside a sibling managed library skill or symlinked ancestors).
+    for root in &protected {
+        if path_coincides_or_inside(parent, root) {
+            anyhow::bail!(
+                "Refusing to deploy to '{}': destination parent resides inside central library storage ({})",
+                dest_path.display(),
+                root.display()
+            );
+        }
+        if let Some(anc) = nearest_existing_ancestor(parent) {
+            if path_coincides_or_inside(&anc, root) {
+                anyhow::bail!(
+                    "Refusing to deploy to '{}': nearest existing ancestor '{}' resolves inside central library storage ({})",
+                    dest_path.display(),
+                    anc.display(),
+                    root.display()
+                );
+            }
+        }
+    }
+
+    // 3. Check destination leaf itself.
+    let dest_str = dest_path.to_string_lossy();
+    for root in &protected {
+        if target_registry::same_platform_path(&dest_str, &root.to_string_lossy()) {
+            anyhow::bail!(
+                "Refusing to deploy to '{}': destination coincides with central library storage ({})",
+                dest_path.display(),
+                root.display()
+            );
+        }
+    }
+
+    if super::hermes_profiles::is_stopped_wsl_path(&dest_str).is_none()
+        && std::fs::symlink_metadata(dest_path).is_ok()
+    {
+        if is_symlink_or_junction(dest_path) {
+            // An existing symlink/junction living outside central storage (parent
+            // already verified above) is safe even when it points at `central_dir`.
+            return Ok(());
+        }
+        for root in &protected {
+            if paths_overlap_storage(dest_path, root) {
+                anyhow::bail!(
+                    "Refusing to deploy to '{}': destination overlaps central library storage ({})",
+                    dest_path.display(),
+                    root.display()
+                );
+            }
+        }
+    } else {
+        for root in &protected {
+            if target_registry::strip_lexical_prefix(&root.to_string_lossy(), &dest_str).is_some()
+                || target_registry::strip_lexical_prefix(&dest_str, &root.to_string_lossy())
+                    .is_some()
+            {
+                anyhow::bail!(
+                    "Refusing to deploy to '{}': destination overlaps central library storage ({})",
+                    dest_path.display(),
                     root.display()
                 );
             }

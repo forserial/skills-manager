@@ -1776,10 +1776,129 @@ fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
 }
 
 enum DeployedToFilter {
-    Adapter(tool_adapters::ToolAdapter),
+    Adapter {
+        adapter: tool_adapters::ToolAdapter,
+        reads_shared_user_agents: bool,
+        user_read_root_keys: std::collections::HashSet<String>,
+        user_read_root_paths: Vec<PathBuf>,
+    },
     TargetId(String),
     AgentKey(String),
     ProjectId(String),
+}
+
+fn build_adapter_deployed_filter(
+    store: &SkillStore,
+    adapter: tool_adapters::ToolAdapter,
+) -> anyhow::Result<DeployedToFilter> {
+    use app_lib::core::agent_surfaces::{
+        list_agent_surfaces, resolve_surface_root_path, SurfaceRootKind,
+    };
+    use app_lib::core::skill_identity::{
+        is_offline_or_stopped_wsl_path, same_physical_dir_root_non_waking,
+    };
+    use app_lib::core::target_registry::normalize_platform_dir_key;
+
+    let shared_dir_path = resolve_surface_root_path(store, &SurfaceRootKind::SharedUserDir, None);
+    let shared_dir_key = shared_dir_path
+        .as_deref()
+        .map(|p| normalize_platform_dir_key(&p.to_string_lossy()))
+        .unwrap_or_default();
+
+    let all_surfaces = list_agent_surfaces(store, true)?;
+    let matching_all: Vec<_> = all_surfaces
+        .iter()
+        .filter(|s| s.primary_agent_key == adapter.key && s.instance_target_id.is_none())
+        .collect();
+    let matching_visible: Vec<_> = matching_all.iter().copied().filter(|s| !s.hidden).collect();
+
+    let mut reads_shared_user_agents = false;
+    let mut user_read_root_keys = std::collections::HashSet::new();
+    let mut user_read_root_paths: Vec<PathBuf> = Vec::new();
+
+    let register_user_root = |resolved: &str,
+                              reads_shared: &mut bool,
+                              keys: &mut std::collections::HashSet<String>,
+                              paths: &mut Vec<PathBuf>| {
+        if resolved.trim().is_empty() || is_offline_or_stopped_wsl_path(resolved).is_some() {
+            return;
+        }
+        let key = normalize_platform_dir_key(resolved);
+        let root_path = Path::new(resolved);
+        if !key.is_empty() {
+            if (!shared_dir_key.is_empty() && key == shared_dir_key)
+                || shared_dir_path
+                    .as_deref()
+                    .is_some_and(|shared| same_physical_dir_root_non_waking(root_path, shared))
+            {
+                *reads_shared = true;
+            }
+            keys.insert(key);
+        }
+        paths.push(root_path.to_path_buf());
+    };
+
+    if !matching_visible.is_empty() {
+        for surface in matching_visible {
+            for read_root in &surface.read_roots {
+                if matches!(read_root.root, SurfaceRootKind::ProjectRelative { .. }) {
+                    continue;
+                }
+                if matches!(read_root.root, SurfaceRootKind::SharedUserDir) {
+                    reads_shared_user_agents = true;
+                }
+                if let Some(resolved) = read_root.resolved_path.as_deref() {
+                    register_user_root(
+                        resolved,
+                        &mut reads_shared_user_agents,
+                        &mut user_read_root_keys,
+                        &mut user_read_root_paths,
+                    );
+                }
+            }
+        }
+    } else if matching_all.is_empty() {
+        // Adapter was not projected into `agent_surfaces` (for example an
+        // uninstalled built-in like `cline`/`warp` or a newly configured custom
+        // tool with no enabled target row yet): inspect only its USER-scope
+        // roots, never `project_relative_skills_dir`.
+        let global_dir = resolve_surface_root_path(
+            store,
+            &SurfaceRootKind::GlobalAgentDir {
+                agent_key: adapter.key.clone(),
+                recursive: adapter.recursive_scan,
+            },
+            None,
+        )
+        .unwrap_or_else(|| adapter.skills_dir());
+        let global_str = global_dir.to_string_lossy().to_string();
+        register_user_root(
+            &global_str,
+            &mut reads_shared_user_agents,
+            &mut user_read_root_keys,
+            &mut user_read_root_paths,
+        );
+        if adapter
+            .additional_scan_dirs
+            .iter()
+            .any(|dir| dir.replace('\\', "/").trim_matches('/') == ".agents/skills")
+        {
+            reads_shared_user_agents = true;
+            if let Some(ref shared) = shared_dir_path {
+                if !shared_dir_key.is_empty() {
+                    user_read_root_keys.insert(shared_dir_key.clone());
+                }
+                user_read_root_paths.push(shared.clone());
+            }
+        }
+    }
+
+    Ok(DeployedToFilter::Adapter {
+        adapter,
+        reads_shared_user_agents,
+        user_read_root_keys,
+        user_read_root_paths,
+    })
 }
 
 fn resolve_deployed_to_filter(
@@ -1787,7 +1906,7 @@ fn resolve_deployed_to_filter(
     raw_agent: &str,
 ) -> anyhow::Result<DeployedToFilter> {
     if let Some(adapter) = tool_adapters::find_adapter_with_store(store, raw_agent) {
-        return Ok(DeployedToFilter::Adapter(adapter));
+        return build_adapter_deployed_filter(store, adapter);
     }
 
     let trimmed = raw_agent.trim();
@@ -1879,9 +1998,34 @@ fn deployment_matches_filter(
         return false;
     }
     match filter {
-        DeployedToFilter::Adapter(adapter) => match proj.target_kind {
+        DeployedToFilter::Adapter {
+            adapter,
+            reads_shared_user_agents,
+            user_read_root_keys,
+            user_read_root_paths,
+        } => match proj.target_kind {
             TargetKind::GlobalAgent | TargetKind::AgentInstance | TargetKind::LinkedWorkspace => {
                 proj.agent_key == adapter.key
+            }
+            TargetKind::SharedDir => {
+                let target_dir = proj.target_skills_dir.trim();
+                proj.agent_key == adapter.key
+                    || (proj.target_id
+                        == app_lib::core::target_registry::SHARED_USER_AGENTS_TARGET_ID
+                        && *reads_shared_user_agents)
+                    || (!target_dir.is_empty()
+                        && (user_read_root_keys.contains(
+                            &app_lib::core::target_registry::normalize_platform_dir_key(target_dir),
+                        ) || (app_lib::core::skill_identity::is_offline_or_stopped_wsl_path(
+                            target_dir,
+                        )
+                        .is_none()
+                            && user_read_root_paths.iter().any(|root| {
+                                app_lib::core::skill_identity::same_physical_dir_root_non_waking(
+                                    root,
+                                    Path::new(target_dir),
+                                )
+                            }))))
             }
             TargetKind::ProjectDir => {
                 proj.agent_key == adapter.key
@@ -7552,6 +7696,329 @@ mod project_tests {
         assert!(
             ambig_err.contains("ambiguous"),
             "unexpected error: {ambig_err}"
+        );
+    }
+
+    #[test]
+    fn deployed_to_shared_dir_uses_user_scope_read_roots_not_project_relative_dir() {
+        use app_lib::core::central_repo;
+        use app_lib::core::target_registry::{
+            DeploymentRecord, DeploymentTargetRecord, TargetKind, SHARED_USER_AGENTS_KEY,
+            SHARED_USER_AGENTS_TARGET_ID,
+        };
+
+        struct HomeOverrideGuard;
+        impl Drop for HomeOverrideGuard {
+            fn drop(&mut self) {
+                central_repo::set_runtime_home_dir_override(None);
+            }
+        }
+
+        let fx = fixture();
+        let home = fx.tmp.path().join("home");
+        let shared_dir = home.join(".agents/skills");
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        central_repo::set_runtime_home_dir_override(Some(home.clone()));
+        let _home_guard = HomeOverrideGuard;
+
+        fx.store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: SHARED_USER_AGENTS_TARGET_ID.to_string(),
+                kind: TargetKind::SharedDir,
+                agent_key: SHARED_USER_AGENTS_KEY.to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Shared (~/.agents/skills)".to_string(),
+                skills_dir: shared_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin_shared".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        fx.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-shared-user".to_string(),
+                skill_id: "skill-demo".to_string(),
+                target_id: SHARED_USER_AGENTS_TARGET_ID.to_string(),
+                relative_path: "demo".to_string(),
+                target_path: shared_dir.join("demo").to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Register two custom tools:
+        // 1. `mytool_proj_only`: separate global root `~/.mytool/skills`, project root `.agents/skills`
+        // 2. `mytool_user_shared`: global root directly points to `~/.agents/skills`
+        tool_service::set_custom_tools(
+            &fx.store,
+            &[
+                CustomToolDef {
+                    key: "mytool_proj_only".to_string(),
+                    display_name: "MyTool Project Only".to_string(),
+                    skills_dir: home.join(".mytool/skills").to_string_lossy().to_string(),
+                    project_relative_skills_dir: Some(".agents/skills".to_string()),
+                    category: ToolCategory::Coding,
+                    icon: None,
+                },
+                CustomToolDef {
+                    key: "mytool_user_shared".to_string(),
+                    display_name: "MyTool User Shared".to_string(),
+                    skills_dir: shared_dir.to_string_lossy().to_string(),
+                    project_relative_skills_dir: Some(".mytool/skills".to_string()),
+                    category: ToolCategory::Coding,
+                    icon: None,
+                },
+            ],
+        )
+        .unwrap();
+        fx.store.set_setting("projects_v10_reconciled", "1").unwrap();
+
+        // (a) Built-in user-level shared readers (`codex`, `gemini_cli`) match `shared:user_agents`.
+        for agent in ["codex", "gemini_cli"] {
+            let matched = list_skills_filtered(
+                &fx.store,
+                None,
+                &[],
+                None,
+                Some(agent),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                matched.len(),
+                1,
+                "built-in shared reader '{agent}' must match shared:user_agents"
+            );
+            assert_eq!(matched[0].id, "skill-demo");
+        }
+
+        // (b) Custom tool with separate global dir and `.agents/skills` project dir must NOT match.
+        let proj_only = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("mytool_proj_only"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            proj_only.is_empty(),
+            "custom tool reading .agents/skills only at project scope must not match shared:user_agents"
+        );
+
+        // (c) `cline` (whose global dir IS `~/.agents/skills`) and `mytool_user_shared` MUST match.
+        for agent in ["cline", "mytool_user_shared"] {
+            let matched = list_skills_filtered(
+                &fx.store,
+                None,
+                &[],
+                None,
+                Some(agent),
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                matched.len(),
+                1,
+                "user-level shared root reader '{agent}' must match shared:user_agents"
+            );
+            assert_eq!(matched[0].id, "skill-demo");
+        }
+
+        // (d) Overriding `global:cline` to a separate directory removes `shared:user_agents` match.
+        fx.store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:cline".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "cline".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Cline".to_string(),
+                skills_dir: home
+                    .join(".cline-custom/skills")
+                    .to_string_lossy()
+                    .to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "custom_override".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 2,
+                updated_at: 2,
+            })
+            .unwrap();
+        let cline_overridden = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("cline"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            cline_overridden.is_empty(),
+            "overridden global:cline pointing elsewhere must not match shared:user_agents"
+        );
+    }
+
+    #[test]
+    fn r2_04_cli_deployed_to_matches_user_root_directory_alias() {
+        use app_lib::core::central_repo;
+        use app_lib::core::target_registry::{
+            DeploymentRecord, DeploymentTargetRecord, TargetKind, SHARED_USER_AGENTS_KEY,
+            SHARED_USER_AGENTS_TARGET_ID,
+        };
+        use app_lib::core::tool_adapters::{CustomToolDef, ToolCategory};
+
+        struct HomeOverrideGuard;
+        impl Drop for HomeOverrideGuard {
+            fn drop(&mut self) {
+                central_repo::set_runtime_home_dir_override(None);
+            }
+        }
+
+        let fx = fixture();
+        let home = fx.tmp.path().join("home");
+        let shared_dir = home.join(".agents").join("skills");
+        let skill_path = shared_dir.join("demo");
+        std::fs::create_dir_all(&skill_path).unwrap();
+        std::fs::write(skill_path.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        central_repo::set_runtime_home_dir_override(Some(home.clone()));
+        let _home_guard = HomeOverrideGuard;
+
+        let custom_alias_dir = home.join(".alias-custom-agent").join("skills");
+        std::fs::create_dir_all(custom_alias_dir.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&shared_dir, &custom_alias_dir).is_err() {
+                junction::create(&shared_dir, &custom_alias_dir).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&shared_dir, &custom_alias_dir).unwrap();
+        }
+
+        fx.store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: SHARED_USER_AGENTS_TARGET_ID.to_string(),
+                kind: TargetKind::SharedDir,
+                agent_key: SHARED_USER_AGENTS_KEY.to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Shared (~/.agents/skills)".to_string(),
+                skills_dir: shared_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin_shared".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        fx.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-alias-shared".to_string(),
+                skill_id: "skill-demo".to_string(),
+                target_id: SHARED_USER_AGENTS_TARGET_ID.to_string(),
+                relative_path: "demo".to_string(),
+                target_path: skill_path.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        tool_service::set_custom_tools(
+            &fx.store,
+            &[
+                CustomToolDef {
+                    key: "mytool_dir_alias".to_string(),
+                    display_name: "MyTool Dir Alias".to_string(),
+                    skills_dir: custom_alias_dir.to_string_lossy().to_string(),
+                    project_relative_skills_dir: Some(".mytool-alias/skills".to_string()),
+                    category: ToolCategory::Coding,
+                    icon: None,
+                },
+                CustomToolDef {
+                    key: "mytool_proj_only_r204".to_string(),
+                    display_name: "MyTool Project Only R204".to_string(),
+                    skills_dir: home
+                        .join(".mytool-proj-r204/skills")
+                        .to_string_lossy()
+                        .to_string(),
+                    project_relative_skills_dir: Some(".agents/skills".to_string()),
+                    category: ToolCategory::Coding,
+                    icon: None,
+                },
+            ],
+        )
+        .unwrap();
+        fx.store.set_setting("projects_v10_reconciled", "1").unwrap();
+
+        let alias_matched = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("mytool_dir_alias"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            alias_matched.len(),
+            1,
+            "custom adapter whose global skills_dir is a symlink/junction to ~/.agents/skills must match shared:user_agents"
+        );
+        assert_eq!(alias_matched[0].id, "skill-demo");
+
+        let proj_only = list_skills_filtered(
+            &fx.store,
+            None,
+            &[],
+            None,
+            Some("mytool_proj_only_r204"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            proj_only.is_empty(),
+            "project-only .agents/skills custom adapter must remain excluded"
         );
     }
 }

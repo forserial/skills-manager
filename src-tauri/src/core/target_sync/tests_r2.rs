@@ -703,6 +703,8 @@ fn review_binding_bulk_rechecks_changed_inbox_ownership() {
         ownership_class: OwnershipClass::LibraryMatch,
         matched_skill_id: Some(skill.id.clone()),
         user_disposition: UserDisposition::Inbox,
+        owner_hint: None,
+        link_target: None,
         first_seen_at: now,
         last_seen_at: now,
     };
@@ -1680,6 +1682,8 @@ fn target_entry_or_deployment_diff_covers_deployment_inbox_binary_and_stopped_ws
         ownership_class: OwnershipClass::LibraryDiverged,
         matched_skill_id: Some(skill.id.clone()),
         user_disposition: UserDisposition::Inbox,
+        owner_hint: None,
+        link_target: None,
         first_seen_at: 1,
         last_seen_at: 1,
     };
@@ -1731,6 +1735,8 @@ fn target_entry_or_deployment_diff_covers_deployment_inbox_binary_and_stopped_ws
         ownership_class: OwnershipClass::LibraryDiverged,
         matched_skill_id: Some(skill.id.clone()),
         user_disposition: UserDisposition::Inbox,
+        owner_hint: None,
+        link_target: None,
         first_seen_at: 1,
         last_seen_at: 1,
     };

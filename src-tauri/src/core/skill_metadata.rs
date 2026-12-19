@@ -1,8 +1,14 @@
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillMeta {
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub disable_model_invocation: bool,
+    #[serde(default)]
+    pub raw_frontmatter_chars: usize,
 }
 
 fn read_named_file_exact(dir: &Path, target_name: &str) -> Option<String> {
@@ -38,40 +44,125 @@ fn parse_skill_md_with_candidates(dir: &Path, candidates: &[&str]) -> SkillMeta 
             return parse_frontmatter(&content);
         }
     }
-    SkillMeta {
-        name: None,
-        description: None,
+    SkillMeta::default()
+}
+
+fn yaml_value_as_bool(value: &serde_yaml::Value) -> Option<bool> {
+    match value {
+        serde_yaml::Value::Bool(flag) => Some(*flag),
+        serde_yaml::Value::Number(num) => match num.as_i64() {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
+        serde_yaml::Value::String(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => Some(true),
+            "false" | "no" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
-pub(crate) fn parse_frontmatter(content: &str) -> SkillMeta {
-    let trimmed = content.trim();
-    if !trimmed.starts_with("---") {
-        return SkillMeta {
-            name: None,
-            description: None,
-        };
+fn parse_disable_model_invocation(yaml: &serde_yaml::Value) -> bool {
+    let explicit_disable = yaml
+        .get("disable-model-invocation")
+        .or_else(|| yaml.get("disable_model_invocation"))
+        .and_then(yaml_value_as_bool)
+        .unwrap_or(false);
+    if explicit_disable {
+        return true;
     }
 
-    let rest = &trimmed[3..];
-    if let Some(end) = rest.find("---") {
-        let yaml_str = &rest[..end];
-        if let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(yaml_str) {
-            let name = yaml
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let description = yaml
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            return SkillMeta { name, description };
+    let top_implicit_denied = yaml
+        .get("allow_implicit_invocation")
+        .or_else(|| yaml.get("allow-implicit-invocation"))
+        .and_then(yaml_value_as_bool)
+        == Some(false);
+    if top_implicit_denied {
+        return true;
+    }
+
+    yaml.get("policy")
+        .and_then(|policy| {
+            policy
+                .get("allow_implicit_invocation")
+                .or_else(|| policy.get("allow-implicit-invocation"))
+        })
+        .and_then(yaml_value_as_bool)
+        == Some(false)
+}
+
+fn extract_frontmatter_yaml(content: &str) -> Option<&str> {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut cursor = 0usize;
+    let mut yaml_start: Option<usize> = None;
+
+    while cursor < len {
+        let line_start = cursor;
+        let line_end = match bytes[cursor..].iter().position(|&b| b == b'\n') {
+            Some(rel) => {
+                cursor += rel + 1;
+                line_start + rel
+            }
+            None => {
+                cursor = len;
+                len
+            }
+        };
+
+        let raw_line = &text[line_start..line_end];
+        let line_body = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let fence = line_body.trim_end_matches([' ', '\t']);
+
+        match yaml_start {
+            None => {
+                if line_body.trim().is_empty() {
+                    continue;
+                }
+                if fence != "---" {
+                    return None;
+                }
+                yaml_start = Some(cursor);
+            }
+            Some(start) => {
+                if fence == "---" || fence == "..." {
+                    return Some(&text[start..line_start]);
+                }
+            }
         }
     }
 
+    None
+}
+
+pub fn parse_frontmatter(content: &str) -> SkillMeta {
+    let Some(yaml_str) = extract_frontmatter_yaml(content) else {
+        return SkillMeta::default();
+    };
+
+    let raw_frontmatter_chars = yaml_str.chars().count();
+    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(yaml_str) else {
+        return SkillMeta::default();
+    };
+
+    let name = yaml
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let description = yaml
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let disable_model_invocation = parse_disable_model_invocation(&yaml);
+
     SkillMeta {
-        name: None,
-        description: None,
+        name,
+        description,
+        disable_model_invocation,
+        raw_frontmatter_chars,
     }
 }
 
@@ -235,6 +326,89 @@ mod tests {
         let content = "---\nname: foo\nauthor: bar\nversion: 1.0\n---\n";
         let meta = parse_frontmatter(content);
         assert_eq!(meta.name.as_deref(), Some("foo"));
+        assert!(!meta.disable_model_invocation);
+        assert!(meta.raw_frontmatter_chars > 0);
+    }
+
+    #[test]
+    fn parse_frontmatter_disable_model_invocation_variants() {
+        let hyphen = "---\nname: hidden-a\ndisable-model-invocation: true\n---\n";
+        let meta_hyphen = parse_frontmatter(hyphen);
+        assert!(meta_hyphen.disable_model_invocation);
+        assert_eq!(meta_hyphen.name.as_deref(), Some("hidden-a"));
+
+        let underscore = "---\nname: hidden-b\ndisable_model_invocation: true\n---\n";
+        assert!(parse_frontmatter(underscore).disable_model_invocation);
+
+        let quoted = "---\nname: hidden-c\ndisable-model-invocation: \"  TRUE  \"\n---\n";
+        assert!(parse_frontmatter(quoted).disable_model_invocation);
+
+        let codex_top = "---\nname: hidden-d\nallow_implicit_invocation: false\n---\n";
+        assert!(parse_frontmatter(codex_top).disable_model_invocation);
+
+        let codex_policy = "---\nname: hidden-e\npolicy:\n  allow_implicit_invocation: false\n---\n";
+        assert!(parse_frontmatter(codex_policy).disable_model_invocation);
+
+        let codex_policy_quoted =
+            "---\nname: hidden-f\npolicy:\n  allow_implicit_invocation: ' false '\n---\n";
+        assert!(parse_frontmatter(codex_policy_quoted).disable_model_invocation);
+
+        let enabled = "---\nname: visible\ndisable-model-invocation: false\nallow_implicit_invocation: true\n---\n";
+        let meta_enabled = parse_frontmatter(enabled);
+        assert!(!meta_enabled.disable_model_invocation);
+        assert!(meta_enabled.raw_frontmatter_chars > 0);
+
+        let missing = "# No frontmatter";
+        let meta_missing = parse_frontmatter(missing);
+        assert!(!meta_missing.disable_model_invocation);
+        assert_eq!(meta_missing.raw_frontmatter_chars, 0);
+    }
+
+    #[test]
+    fn parse_frontmatter_handles_inline_and_block_scalar_dashes_bom_crlf_fences_and_numeric_flags()
+    {
+        // (a) Quoted inline `---` followed by `disable-model-invocation: true`
+        let quoted_dashes =
+            "---\nname: quoted-dash\ndescription: 'first --- second'\ndisable-model-invocation: true\n---\n# Body\n";
+        let meta_quoted = parse_frontmatter(quoted_dashes);
+        assert_eq!(meta_quoted.name.as_deref(), Some("quoted-dash"));
+        assert_eq!(meta_quoted.description.as_deref(), Some("first --- second"));
+        assert!(meta_quoted.disable_model_invocation);
+
+        // (b) Indented literal block scalar containing `---` followed by nested policy deny
+        let block_scalar = "---\nname: block-dash\ndescription: |\n  alpha\n  ---\n  beta\npolicy:\n  allow_implicit_invocation: false\n---\n";
+        let meta_block = parse_frontmatter(block_scalar);
+        assert_eq!(meta_block.name.as_deref(), Some("block-dash"));
+        assert_eq!(
+            meta_block.description.as_deref(),
+            Some("alpha\n---\nbeta\n")
+        );
+        assert!(meta_block.disable_model_invocation);
+
+        // (c) UTF-8 BOM + CRLF frontmatter + YAML `...` closing marker
+        let bom_crlf = "\u{feff}---\r\nname: bom-crlf\r\ndescription: \"bom --- crlf\"\r\ndisable-model-invocation: true\r\n...\r\n# Body\r\n";
+        let meta_bom = parse_frontmatter(bom_crlf);
+        assert_eq!(meta_bom.name.as_deref(), Some("bom-crlf"));
+        assert_eq!(meta_bom.description.as_deref(), Some("bom --- crlf"));
+        assert!(meta_bom.disable_model_invocation);
+
+        // (d) Markdown horizontal rule `----` or `---text` is NOT frontmatter
+        let four_dashes = "----\nname: not-frontmatter\ndisable-model-invocation: true\n----\n";
+        assert_eq!(parse_frontmatter(four_dashes), SkillMeta::default());
+        let dash_prefix = "---foo\nname: not-frontmatter\n---\n";
+        assert_eq!(parse_frontmatter(dash_prefix), SkillMeta::default());
+
+        // (e) Numeric `1` / `0` boolean equivalents
+        let numeric_disable = "---\nname: num-disable\ndisable-model-invocation: 1\n---\n";
+        assert!(parse_frontmatter(numeric_disable).disable_model_invocation);
+
+        let numeric_implicit_off =
+            "---\nname: num-implicit-off\npolicy:\n  allow_implicit_invocation: 0\n---\n";
+        assert!(parse_frontmatter(numeric_implicit_off).disable_model_invocation);
+
+        let numeric_enable =
+            "---\nname: num-enable\ndisable-model-invocation: 0\nallow_implicit_invocation: 1\n---\n";
+        assert!(!parse_frontmatter(numeric_enable).disable_model_invocation);
     }
 
     // ── parse_skill_md (filesystem) ──

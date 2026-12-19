@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 
 /// Current schema version. Bump this when adding a new migration.
-pub(crate) const LATEST_VERSION: u32 = 10;
+pub(crate) const LATEST_VERSION: u32 = 11;
 
 /// Run all pending migrations on the database.
 ///
@@ -57,6 +57,7 @@ fn migrate_step(conn: &Connection, from_version: u32) -> Result<()> {
         7 => migrate_v7_to_v8(conn),
         8 => migrate_v8_to_v9(conn),
         9 => migrate_v9_to_v10(conn),
+        10 => migrate_v10_to_v11(conn),
         _ => bail!("unknown migration version: {from_version}"),
     }
 }
@@ -679,6 +680,25 @@ fn migrate_v9_to_v10(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v10 → v11: additive, strictly device-local ownership metadata (`owner_hint`,
+/// `link_target`) on `target_entries`, plus retirement of stale legacy
+/// `discovered_skills` rows (retaining the empty table for schema safety).
+fn migrate_v10_to_v11(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "target_entries", "owner_hint", "TEXT")?;
+    add_column_if_missing(conn, "target_entries", "link_target", "TEXT")?;
+
+    let has_discovered_skills: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'discovered_skills')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_discovered_skills {
+        conn.execute("DELETE FROM discovered_skills", [])?;
+    }
+
+    Ok(())
+}
+
 // ── Helpers ──
 
 fn add_column_if_missing(
@@ -981,7 +1001,7 @@ mod tests {
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, LATEST_VERSION);
 
         // Hermes root must be the skills root, never `...\mlops\evaluation`.
         let (hermes_dir, hermes_recursive, hermes_auto_link): (String, i32, i32) = conn
@@ -1327,5 +1347,103 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM deployments", [], |row| row.get(0))
             .unwrap();
         assert_eq!(remaining, 1);
+    }
+
+    #[test]
+    fn v10_to_v11_adds_owner_columns_preserves_rows_and_clears_discovered_skills() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+
+        for version in 0..10 {
+            migrate_step(&conn, version).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 10).unwrap();
+
+        assert!(!has_column(&conn, "target_entries", "owner_hint").unwrap());
+        assert!(!has_column(&conn, "target_entries", "link_target").unwrap());
+
+        conn.execute_batch(
+            r#"
+            INSERT INTO skills (id, name, source_type, central_path, enabled, created_at, updated_at, status)
+            VALUES ('s-1', 'demo', 'local', 'C:\center\demo', 1, 10, 10, 'ok');
+
+            INSERT INTO deployment_targets (
+                id, kind, agent_key, instance_key, project_id, display_name,
+                skills_dir, normalized_skills_dir, disabled_dir, recursive_scan,
+                sync_mode_override, auto_link_identical, discovery_source,
+                enabled, hidden, created_at, updated_at
+            ) VALUES (
+                'global:claude_code', 'global_agent', 'claude_code', NULL, NULL, 'Claude Code',
+                'C:\Users\me\.claude\skills', 'c:/users/me/.claude/skills', NULL, 0,
+                NULL, 0, 'builtin', 1, 0, 10, 10
+            );
+
+            INSERT INTO deployments (
+                id, skill_id, target_id, relative_path, target_path, mode,
+                enabled, status, synced_at
+            ) VALUES (
+                'dep-1', 's-1', 'global:claude_code', 'demo', 'C:\Users\me\.claude\skills\demo',
+                'symlink', 1, 'ok', 100
+            );
+
+            INSERT INTO target_entries (
+                id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
+                ownership_class, matched_skill_id, user_disposition, first_seen_at, last_seen_at
+            ) VALUES (
+                'entry-1', 'global:claude_code', 'local-skill', 'C:\Users\me\.claude\skills\local-skill',
+                'local-skill', 'fp-1', 'agent_authored', NULL, 'inbox', 50, 60
+            );
+
+            INSERT INTO discovered_skills (id, tool, found_path, name_guess, fingerprint, found_at)
+            VALUES
+                ('disc-1', 'openclaw', 'C:\Users\me\.openclaw\skills\stale-a', 'stale-a', 'fp-a', 10),
+                ('disc-2', 'pi', 'C:\Users\me\.pi\agent\skills\stale-b', 'stale-b', 'fp-b', 20);
+            "#,
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 11);
+        assert!(has_column(&conn, "target_entries", "owner_hint").unwrap());
+        assert!(has_column(&conn, "target_entries", "link_target").unwrap());
+
+        // Existing v10 rows stay intact with NULL owner_hint and link_target.
+        let target_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM deployment_targets", [], |r| r.get(0))
+            .unwrap();
+        let dep_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM deployments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(target_count, 1);
+        assert_eq!(dep_count, 1);
+
+        let (rel, owner_hint, link_target): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT relative_path, owner_hint, link_target FROM target_entries WHERE id = 'entry-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(rel, "local-skill");
+        assert_eq!(owner_hint, None);
+        assert_eq!(link_target, None);
+
+        // Stale discovered_skills rows cleared while table remains present.
+        let disc_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM discovered_skills", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(disc_count, 0);
+
+        // Re-running v10 -> v11 directly is idempotent when columns already exist.
+        migrate_v10_to_v11(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+        let version_after: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version_after, 11);
     }
 }

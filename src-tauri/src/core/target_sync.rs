@@ -399,13 +399,13 @@ pub fn classify_target_deployments(
 /// Captured immutable observations + classification for a single deployment so
 /// mutating commands reuse the exact same observations across authorization,
 /// protected/local-only checks, staging, and final swap (`CODEX-W2-6`).
-struct ObservedClassification {
-    central_dir: PathBuf,
-    target_dir: PathBuf,
-    status: DeploymentSyncStatus,
-    base_tree: Option<DeploymentTreeData>,
-    center_obs: Option<ObservedSkillDir>,
-    target_obs: Option<ObservedSkillDir>,
+pub(crate) struct ObservedClassification {
+    pub(crate) central_dir: PathBuf,
+    pub(crate) target_dir: PathBuf,
+    pub(crate) status: DeploymentSyncStatus,
+    pub(crate) base_tree: Option<DeploymentTreeData>,
+    pub(crate) center_obs: Option<ObservedSkillDir>,
+    pub(crate) target_obs: Option<ObservedSkillDir>,
 }
 
 fn observe_and_classify(
@@ -413,12 +413,44 @@ fn observe_and_classify(
     target: &DeploymentTargetRecord,
     skill: &SkillRecord,
 ) -> Result<ObservedClassification> {
+    observe_and_classify_under_root(deployment, target, skill, None)
+}
+
+/// Full deployment observation helper exported for `core::target_deploy`,
+/// optionally validating `deployment.target_path` against an explicit root
+/// (such as `target.disabled_dir` for disabled project/linked deployments).
+pub(crate) fn observe_deployment_for_deploy(
+    deployment: &DeploymentRecord,
+    target: &DeploymentTargetRecord,
+    skill: &SkillRecord,
+    root_dir_override: Option<(&str, &str)>,
+) -> Result<ObservedClassification> {
+    observe_and_classify_under_root(deployment, target, skill, root_dir_override)
+}
+
+fn observe_and_classify_under_root(
+    deployment: &DeploymentRecord,
+    target: &DeploymentTargetRecord,
+    skill: &SkillRecord,
+    root_dir_override: Option<(&str, &str)>,
+) -> Result<ObservedClassification> {
     // Non-waking lexical WSL guard BEFORE any filesystem syscall (`AGY-W2-2`, `CODEX-W2-8`).
+    if let Some((_, override_root)) = root_dir_override {
+        hermes_profiles::ensure_wsl_path_running(override_root)?;
+    }
     ensure_target_wsl_running(target, &deployment.target_path)?;
 
     let central_dir = validated_library_dir(&skill.name, &skill.central_path)?;
-    let target_dir =
-        validated_target_path(target, &deployment.relative_path, &deployment.target_path)?;
+    let target_dir = match root_dir_override {
+        Some((root_label, root_dir)) => safety::validated_target_path_under_root(
+            &target.id,
+            root_label,
+            root_dir,
+            &deployment.relative_path,
+            &deployment.target_path,
+        )?,
+        None => validated_target_path(target, &deployment.relative_path, &deployment.target_path)?,
+    };
 
     let mut status = DeploymentSyncStatus {
         deployment_id: deployment.id.clone(),
@@ -3373,7 +3405,7 @@ fn refresh_skill_content_hash(
     store.upsert_skill(&updated)
 }
 
-fn ignore_files_from_tree(tree: &DeploymentTreeData) -> Vec<IgnoreFile> {
+pub(crate) fn ignore_files_from_tree(tree: &DeploymentTreeData) -> Vec<IgnoreFile> {
     tree.ignore_manifest
         .iter()
         .map(|entry| {

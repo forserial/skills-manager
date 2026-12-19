@@ -1,0 +1,2510 @@
+//! Skill identity & frontmatter `name:` collision auditor (`B-11` / `F21`).
+//!
+//! Compares `SKILL.md` frontmatter `name:` against folder slug across the
+//! managed library and deployment targets so `-2` duplicate pairs (`handoff` /
+//! `handoff-2`, `pr` / `pr-2`, `research` / `research-2`) and silent target
+//! name collisions surface as structured, non-blocking warnings before deploy.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::core::agent_surfaces::{self, SurfaceRootKind};
+use crate::core::error::AppError;
+use crate::core::scanner;
+use crate::core::skill_metadata;
+use crate::core::skill_store::{SkillRecord, SkillStore};
+use crate::core::sync_engine;
+use crate::core::target_registry::hermes_profiles;
+use crate::core::target_registry::{self, DeploymentRecord, DeploymentTargetRecord, TargetKind};
+use crate::core::target_sync::safety;
+use crate::core::tool_adapters;
+use crate::core::tool_service;
+
+const NON_DOT_SKIP_DIRS: &[&str] = &["node_modules", "__pycache__", "venv"];
+pub(crate) const MAX_LINK_HOPS: usize = 16;
+
+/// One managed skill participating in a library-wide frontmatter `name:` collision group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontmatterCollisionMemberDto {
+    pub skill_id: String,
+    pub name: String,
+    pub folder_slug: String,
+    pub frontmatter_name: String,
+    pub central_path: String,
+    pub active_deployment_count: usize,
+}
+
+/// Group of two or more managed skills sharing the same normalized frontmatter `name:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrontmatterCollisionGroupDto {
+    pub frontmatter_name: String,
+    pub normalized_key: String,
+    pub members: Vec<FrontmatterCollisionMemberDto>,
+}
+
+/// Managed skill whose `SKILL.md` frontmatter `name:` differs from its library folder slug.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlugNameMismatchDto {
+    pub skill_id: String,
+    pub name: String,
+    pub folder_slug: String,
+    pub frontmatter_name: String,
+    pub central_path: String,
+    pub collides_with_skill_ids: Vec<String>,
+}
+
+/// Library-wide skill identity audit report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryIdentityReportDto {
+    pub total_skills_scanned: usize,
+    pub duplicate_frontmatter_groups: Vec<FrontmatterCollisionGroupDto>,
+    pub slug_name_mismatches: Vec<SlugNameMismatchDto>,
+}
+
+/// Non-blocking pre-deploy warning when another active skill on the target shares
+/// the candidate skill's normalized frontmatter `name:` at a different slot or skill ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityCollisionWarningDto {
+    pub frontmatter_name: String,
+    pub normalized_key: String,
+    pub target_id: String,
+    pub candidate_skill_id: String,
+    pub candidate_relative_path: String,
+    pub colliding_relative_path: String,
+    pub colliding_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colliding_skill_id: Option<String>,
+    /// `"tracked_deployment"` or `"unmanaged_live_entry"`.
+    pub colliding_source: String,
+    pub message: String,
+}
+
+struct ResolvedSkillIdentity {
+    skill_id: String,
+    record_name: String,
+    folder_slug: String,
+    frontmatter_name: String,
+    from_frontmatter: bool,
+    normalized_key: String,
+    central_path: String,
+    active_deployment_count: usize,
+}
+
+/// Projected successful addition inside an in-progress `batch_deploy_to_target`
+/// dry-run so later batch members see earlier members' slot occupancy and
+/// frontmatter `name:` collisions identically to live execution (`CODEX-W8-W1-13`).
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectedBatchEntry {
+    pub skill_id: String,
+    pub frontmatter_name: String,
+    pub normalized_key: String,
+    pub relative_path: String,
+    pub target_path: String,
+}
+
+/// Canonical case-folded Unicode NFC comparison key for frontmatter `name:` matching.
+pub fn normalize_identity_key(name: &str) -> String {
+    let nfc: String = name.trim().nfc().collect();
+    caseless::default_case_fold_str(&nfc)
+}
+
+/// Extract the folder basename from a path string purely lexically, falling back
+/// to `fallback` only when the path has no leaf segment (`AGY-W8-W1-11`).
+pub fn folder_slug_from_path(path: &str, fallback: &str) -> String {
+    let trimmed_path = path.trim();
+    if let Some(leaf) = trimmed_path
+        .rsplit(['/', '\\'])
+        .map(str::trim)
+        .find(|seg| !seg.is_empty())
+    {
+        let bytes = leaf.as_bytes();
+        let is_bare_drive = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if !is_bare_drive {
+            return leaf.to_string();
+        }
+    }
+    fallback.trim().to_string()
+}
+
+/// Resolve a `DeploymentTargetRecord`'s effective filesystem `skills_dir`
+/// strictly from a captured [`tool_adapters::GlobalToolSettingsSnapshot`],
+/// expanding shipped `global://<tool>` placeholders without re-querying SQLite
+/// (`R2-09`, `R2-13`).
+pub(crate) fn effective_target_skills_dir_from_settings(
+    tool_settings: &tool_adapters::GlobalToolSettingsSnapshot,
+    target: &DeploymentTargetRecord,
+) -> String {
+    if target.kind == TargetKind::GlobalAgent
+        && target.instance_key.is_none()
+        && target.skills_dir.trim().starts_with("global://")
+    {
+        if let Some(adapter) = tool_settings.find_adapter(&target.agent_key) {
+            return adapter.skills_dir().to_string_lossy().to_string();
+        }
+    }
+    target.skills_dir.clone()
+}
+
+/// Resolve a `DeploymentTargetRecord`'s effective filesystem `skills_dir`,
+/// expanding shipped `global://<tool>` placeholders via the configured adapter
+/// (`R2-13`).
+pub(crate) fn effective_target_skills_dir(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+) -> String {
+    if target.kind == TargetKind::GlobalAgent
+        && target.instance_key.is_none()
+        && target.skills_dir.trim().starts_with("global://")
+    {
+        if let Some(adapter) = tool_adapters::find_adapter_with_store(store, &target.agent_key) {
+            return adapter.skills_dir().to_string_lossy().to_string();
+        }
+    }
+    target.skills_dir.clone()
+}
+
+// ── Shared component-by-component non-waking path resolver (`R2-05`) ──
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_OFFLINE_ROOTS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_FS_ACCESS_LOG: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII test guard marking one or more local directories as offline/stopped so
+/// tests can verify zero OS filesystem syscalls ever touch them (`R2-05`).
+#[cfg(test)]
+pub(crate) struct OfflineRootGuard {
+    prev: Vec<PathBuf>,
+}
+
+#[cfg(test)]
+impl OfflineRootGuard {
+    pub(crate) fn new(roots: Vec<PathBuf>) -> Self {
+        let prev = TEST_OFFLINE_ROOTS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), roots));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for OfflineRootGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        TEST_OFFLINE_ROOTS.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+/// RAII test guard recording every path passed to OS filesystem calls inside
+/// the non-waking resolver (`R2-05`).
+#[cfg(test)]
+pub(crate) struct FsAccessLogGuard {
+    prev: Option<Vec<PathBuf>>,
+}
+
+#[cfg(test)]
+impl FsAccessLogGuard {
+    pub(crate) fn start() -> Self {
+        let prev = TEST_FS_ACCESS_LOG
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), Some(Vec::new())));
+        Self { prev }
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<PathBuf> {
+        TEST_FS_ACCESS_LOG.with(|slot| slot.borrow().clone().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl Drop for FsAccessLogGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_FS_ACCESS_LOG.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[inline]
+fn record_test_fs_access(path: &Path) {
+    #[cfg(test)]
+    TEST_FS_ACCESS_LOG.with(|slot| {
+        if let Some(ref mut log) = *slot.borrow_mut() {
+            log.push(path.to_path_buf());
+        }
+    });
+    #[cfg(not(test))]
+    let _ = path;
+}
+
+/// Strip Windows verbatim/NT device prefixes (`\\?\`, `\??\`, `\\?\UNC\`) for
+/// lexical comparison and display.
+pub(crate) fn clean_link_target_display(raw: &Path) -> String {
+    let raw_str = raw.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+        .or_else(|| trimmed.strip_prefix(r"\??\UNC\"))
+        .or_else(|| trimmed.strip_prefix(r"\??\unc\"))
+    {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+    {
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Purely lexical check for whether `raw` falls inside a stopped WSL distro
+/// (or a `#[cfg(test)]` simulated offline root). Performs ZERO OS syscalls.
+pub fn is_offline_or_stopped_wsl_path(raw: &str) -> Option<String> {
+    if let Err(err) = hermes_profiles::ensure_wsl_path_running(raw) {
+        return Some(format!("{err:#}"));
+    }
+    #[cfg(test)]
+    {
+        let matched = TEST_OFFLINE_ROOTS.with(|slot| {
+            for root in slot.borrow().iter() {
+                let root_str = root.to_string_lossy();
+                if target_registry::same_platform_path(raw, &root_str)
+                    || target_registry::strip_lexical_prefix(raw, &root_str).is_some()
+                {
+                    return Some(format!(
+                        "Offline root '{}' is unavailable; refusing to access '{raw}'",
+                        root.display()
+                    ));
+                }
+            }
+            None
+        });
+        if matched.is_some() {
+            return matched;
+        }
+    }
+    None
+}
+
+/// Ensure `raw` is not lexically inside a stopped WSL distro or offline root.
+pub(crate) fn ensure_path_not_offline(raw: &str) -> anyhow::Result<()> {
+    if let Some(reason) = is_offline_or_stopped_wsl_path(raw) {
+        anyhow::bail!("{reason}");
+    }
+    Ok(())
+}
+
+/// Collapse `.` and `..` segments lexically on a path whose prefix is already
+/// known to contain no unexpanded symlinks (used after expanding a symlink
+/// relative to its already-validated parent directory).
+fn lexical_collapse_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => out.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+/// Resolve a raw `read_link` target against `link_path`'s already-validated
+/// parent directory, collapsing `.` and `..` lexically so relative links like
+/// `../offline_root` are caught before any OS probe.
+pub(crate) fn resolve_link_target_lexical(link_path: &Path, raw_target: &Path) -> PathBuf {
+    let cleaned = PathBuf::from(clean_link_target_display(raw_target));
+    let joined = if cleaned.is_absolute() {
+        cleaned
+    } else if let Some(parent) = link_path.parent() {
+        parent.join(cleaned)
+    } else {
+        cleaned
+    };
+    lexical_collapse_path(&joined)
+}
+
+pub(crate) fn is_broken_link_io_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_FILE_NOT_FOUND (2), ERROR_PATH_NOT_FOUND (3),
+        // ERROR_INVALID_NAME (123), ERROR_BAD_PATHNAME (161),
+        // ERROR_DIRECTORY (267), ERROR_CANT_RESOLVE_FILENAME (1921),
+        // ERROR_REPARSE_TAG_INVALID (4393).
+        matches!(
+            err.raw_os_error(),
+            Some(2 | 3 | 123 | 161 | 267 | 1921 | 4393)
+        )
+    }
+    #[cfg(unix)]
+    {
+        // ENOENT (2), ENOTDIR (20), ELOOP (40 on Linux, 62 on macOS).
+        matches!(err.raw_os_error(), Some(2 | 20 | 40 | 62))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
+fn is_not_found_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(2 | 3))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Outcome of walking a path from its root one component at a time without
+/// ever issuing OS syscalls on a stopped WSL distribution or offline root
+/// (`R2-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NonWakingPathStatus {
+    /// Entry exists on disk and every traversed ancestor (plus the leaf when
+    /// `follow_leaf == true`) was validated within `MAX_LINK_HOPS`.
+    Resolved {
+        resolved_path: PathBuf,
+        entry_kind: sync_engine::EntryKind,
+        is_dir: bool,
+        first_leaf_link_target: Option<PathBuf>,
+    },
+    /// When `allow_missing_tail == true`: every existing ancestor was validated
+    /// non-waking and `tail` does not exist on disk yet.
+    MissingTail {
+        existing_ancestor: PathBuf,
+        tail: PathBuf,
+    },
+    /// Hit a stopped WSL distribution or offline root BEFORE any OS syscall on it.
+    UnavailableOffline { reason: String },
+    /// Missing entry/ancestor (when `allow_missing_tail == false`), dangling link,
+    /// non-directory intermediate component, or invalid path component.
+    Broken {
+        first_leaf_link_target: Option<PathBuf>,
+    },
+    /// Exceeded `MAX_LINK_HOPS` (16) or detected a symlink/junction cycle.
+    HopLimitOrLoop {
+        first_leaf_link_target: Option<PathBuf>,
+    },
+    /// Other OS error on an accessible prefix (e.g. permission denied).
+    IoError(String),
+}
+
+/// Walk `path` component-by-component from its root prefix with a shared total
+/// budget of `MAX_LINK_HOPS` (16) symlink/junction expansions across all
+/// ancestor and leaf hops (`R2-05`).
+///
+/// Guarantees:
+/// - Never calls `symlink_metadata`, `read_link`, `entry_kind`, `metadata`, or
+///   `canonicalize` on any stopped WSL path or simulated offline root.
+/// - Only calls `symlink_metadata(&cur_plus_seg)` AFTER `cur` was already
+///   verified to be a real, non-link, non-offline directory.
+/// - Fails closed on offline roots, hop-budget exhaustion, cycles, and broken
+///   ancestors.
+pub(crate) fn resolve_path_non_waking(
+    path: &Path,
+    follow_leaf: bool,
+    allow_missing_tail: bool,
+) -> NonWakingPathStatus {
+    let initial_str = path.to_string_lossy();
+    if let Some(reason) = is_offline_or_stopped_wsl_path(&initial_str) {
+        return NonWakingPathStatus::UnavailableOffline { reason };
+    }
+
+    let mut current = path.to_path_buf();
+    let mut hops_used: usize = 0;
+    let mut visited_expansions: HashSet<String> = HashSet::new();
+    let mut first_leaf_link_target: Option<PathBuf> = None;
+
+    loop {
+        let current_str = current.to_string_lossy();
+        if let Some(reason) = is_offline_or_stopped_wsl_path(&current_str) {
+            return NonWakingPathStatus::UnavailableOffline { reason };
+        }
+
+        let components: Vec<Component<'_>> = current.components().collect();
+        let last_normal_idx = components
+            .iter()
+            .rposition(|c| matches!(c, Component::Normal(_)));
+
+        let Some(last_normal_idx) = last_normal_idx else {
+            // Root-only path (e.g. `/` or `C:\` or `\\server\share`).
+            record_test_fs_access(&current);
+            return match std::fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    let kind = sync_engine::entry_kind(&current)
+                        .unwrap_or(sync_engine::EntryKind::Other);
+                    let is_dir =
+                        kind == sync_engine::EntryKind::Other && meta.file_type().is_dir();
+                    NonWakingPathStatus::Resolved {
+                        resolved_path: current,
+                        entry_kind: kind,
+                        is_dir,
+                        first_leaf_link_target,
+                    }
+                }
+                Err(err) if is_broken_link_io_error(&err) => NonWakingPathStatus::Broken {
+                    first_leaf_link_target,
+                },
+                Err(err) => NonWakingPathStatus::IoError(err.to_string()),
+            };
+        };
+
+        let mut resolved = PathBuf::new();
+        let mut expanded_next: Option<PathBuf> = None;
+
+        for (idx, comp) in components.iter().enumerate() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => {
+                    resolved.push(comp);
+                }
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !resolved.pop() {
+                        resolved.push(comp);
+                    }
+                }
+                Component::Normal(seg) => {
+                    let prev_dir = resolved.clone();
+                    resolved.push(seg);
+
+                    let resolved_str = resolved.to_string_lossy();
+                    if let Some(reason) = is_offline_or_stopped_wsl_path(&resolved_str) {
+                        return NonWakingPathStatus::UnavailableOffline { reason };
+                    }
+
+                    let is_last = idx == last_normal_idx
+                        && components[idx + 1..]
+                            .iter()
+                            .all(|c| matches!(c, Component::CurDir));
+
+                    record_test_fs_access(&resolved);
+                    let meta = match std::fs::symlink_metadata(&resolved) {
+                        Ok(meta) => meta,
+                        Err(err) if is_not_found_io_error(&err) => {
+                            if allow_missing_tail && first_leaf_link_target.is_none() {
+                                let mut tail = PathBuf::new();
+                                for tail_comp in &components[idx..] {
+                                    if !matches!(tail_comp, Component::CurDir) {
+                                        tail.push(tail_comp);
+                                    }
+                                }
+                                return NonWakingPathStatus::MissingTail {
+                                    existing_ancestor: prev_dir,
+                                    tail,
+                                };
+                            }
+                            return NonWakingPathStatus::Broken {
+                                first_leaf_link_target,
+                            };
+                        }
+                        Err(err) if is_broken_link_io_error(&err) => {
+                            return NonWakingPathStatus::Broken {
+                                first_leaf_link_target,
+                            };
+                        }
+                        Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
+                    };
+
+                    let kind = match sync_engine::entry_kind(&resolved) {
+                        Ok(k) => k,
+                        Err(err) if is_broken_link_io_error(&err) => {
+                            return NonWakingPathStatus::Broken {
+                                first_leaf_link_target,
+                            };
+                        }
+                        Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
+                    };
+                    let is_reparse = matches!(
+                        kind,
+                        sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+                    ) || meta.file_type().is_symlink();
+
+                    if !is_last {
+                        if is_reparse {
+                            let mut tail = PathBuf::new();
+                            for tail_comp in &components[idx + 1..] {
+                                tail.push(tail_comp);
+                            }
+                            let visit_key = format!(
+                                "{}\0{}",
+                                target_registry::normalize_platform_dir_key(&resolved_str),
+                                tail.to_string_lossy()
+                            );
+                            hops_used += 1;
+                            if hops_used > MAX_LINK_HOPS || !visited_expansions.insert(visit_key) {
+                                return NonWakingPathStatus::HopLimitOrLoop {
+                                    first_leaf_link_target,
+                                };
+                            }
+                            record_test_fs_access(&resolved);
+                            let raw_target = match std::fs::read_link(&resolved) {
+                                Ok(t) => t,
+                                Err(err) if is_broken_link_io_error(&err) => {
+                                    return NonWakingPathStatus::Broken {
+                                        first_leaf_link_target,
+                                    };
+                                }
+                                Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
+                            };
+                            let clean_raw = clean_link_target_display(&raw_target);
+                            if let Some(reason) = is_offline_or_stopped_wsl_path(&clean_raw) {
+                                return NonWakingPathStatus::UnavailableOffline { reason };
+                            }
+                            let mut rebuilt = resolve_link_target_lexical(&resolved, &raw_target);
+                            if let Some(reason) =
+                                is_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy())
+                            {
+                                return NonWakingPathStatus::UnavailableOffline { reason };
+                            }
+                            rebuilt.push(&tail);
+                            if let Some(reason) =
+                                is_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy())
+                            {
+                                return NonWakingPathStatus::UnavailableOffline { reason };
+                            }
+                            expanded_next = Some(rebuilt);
+                            break;
+                        }
+
+                        if !meta.file_type().is_dir() {
+                            return NonWakingPathStatus::Broken {
+                                first_leaf_link_target,
+                            };
+                        }
+                    } else if is_reparse && follow_leaf {
+                        record_test_fs_access(&resolved);
+                        let raw_target = match std::fs::read_link(&resolved) {
+                            Ok(t) => t,
+                            Err(err) if is_broken_link_io_error(&err) => {
+                                return NonWakingPathStatus::Broken {
+                                    first_leaf_link_target,
+                                };
+                            }
+                            Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
+                        };
+                        if first_leaf_link_target.is_none() {
+                            first_leaf_link_target = Some(raw_target.clone());
+                        }
+                        let clean_raw = clean_link_target_display(&raw_target);
+                        if let Some(reason) = is_offline_or_stopped_wsl_path(&clean_raw) {
+                            return NonWakingPathStatus::UnavailableOffline { reason };
+                        }
+                        let visit_key = format!(
+                            "leaf\0{}",
+                            target_registry::normalize_platform_dir_key(&resolved_str)
+                        );
+                        hops_used += 1;
+                        if hops_used > MAX_LINK_HOPS || !visited_expansions.insert(visit_key) {
+                            return NonWakingPathStatus::HopLimitOrLoop {
+                                first_leaf_link_target,
+                            };
+                        }
+                        let rebuilt = resolve_link_target_lexical(&resolved, &raw_target);
+                        if let Some(reason) =
+                            is_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy())
+                        {
+                            return NonWakingPathStatus::UnavailableOffline { reason };
+                        }
+                        expanded_next = Some(rebuilt);
+                        break;
+                    } else {
+                        let effective_kind = if is_reparse {
+                            match kind {
+                                sync_engine::EntryKind::Junction => {
+                                    sync_engine::EntryKind::Junction
+                                }
+                                _ => sync_engine::EntryKind::Symlink,
+                            }
+                        } else {
+                            sync_engine::EntryKind::Other
+                        };
+                        let is_dir = effective_kind == sync_engine::EntryKind::Other
+                            && meta.file_type().is_dir();
+                        return NonWakingPathStatus::Resolved {
+                            resolved_path: resolved,
+                            entry_kind: effective_kind,
+                            is_dir,
+                            first_leaf_link_target,
+                        };
+                    }
+                }
+            }
+        }
+
+        match expanded_next {
+            Some(next) => current = next,
+            None => {
+                // Path ended with trailing `..` after normal components.
+                record_test_fs_access(&resolved);
+                return match std::fs::symlink_metadata(&resolved) {
+                    Ok(meta) => {
+                        let kind = sync_engine::entry_kind(&resolved)
+                            .unwrap_or(sync_engine::EntryKind::Other);
+                        let is_dir =
+                            kind == sync_engine::EntryKind::Other && meta.file_type().is_dir();
+                        NonWakingPathStatus::Resolved {
+                            resolved_path: resolved,
+                            entry_kind: kind,
+                            is_dir,
+                            first_leaf_link_target,
+                        }
+                    }
+                    Err(err) if is_broken_link_io_error(&err) => NonWakingPathStatus::Broken {
+                        first_leaf_link_target,
+                    },
+                    Err(err) => NonWakingPathStatus::IoError(err.to_string()),
+                };
+            }
+        }
+    }
+}
+
+/// Non-waking directory-entry inspection result for guarded traversal (`AGY-W8-W1-4`,
+/// `CODEX-W8-W1-10`, `R2-05`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SafeEntryResolution {
+    /// Real directory on disk (not a symlink or Windows junction), with every
+    /// ancestor verified free of offline/stopped WSL links.
+    RealDir,
+    /// Symlink or junction whose entire ancestor + leaf link chain (<= `MAX_LINK_HOPS`)
+    /// was verified free of stopped WSL / offline roots and resolved to an existing directory.
+    SafeLinkToDir { resolved: PathBuf },
+    /// Non-directory, absent, dangling link, cycle, over-budget, or points into a
+    /// stopped WSL distro / offline root.
+    Skip,
+}
+
+/// Returns `true` when `path` itself or any ancestor/symlink/junction hop
+/// reachable from `path` points into a stopped WSL distribution or offline root,
+/// OR cannot be safely validated within `MAX_LINK_HOPS` (fail-closed, `R2-05`).
+#[cfg(test)]
+pub(crate) fn path_points_into_stopped_wsl(path: &Path) -> bool {
+    matches!(
+        resolve_path_non_waking(path, true, true),
+        NonWakingPathStatus::UnavailableOffline { .. }
+            | NonWakingPathStatus::HopLimitOrLoop { .. }
+    )
+}
+
+/// Canonicalize `path` ONLY after verifying component-by-component that it
+/// resolves to an accessible, non-offline directory within `MAX_LINK_HOPS` (`R2-05`).
+pub(crate) fn canonicalize_dir_non_waking(path: &Path) -> Option<PathBuf> {
+    match resolve_path_non_waking(path, true, false) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => {
+            record_test_fs_access(&resolved_path);
+            dunce::canonicalize(&resolved_path).ok().or(Some(resolved_path))
+        }
+        _ => None,
+    }
+}
+
+/// Canonicalize `path` ONLY after verifying component-by-component that it
+/// resolves to any accessible, non-offline entry within `MAX_LINK_HOPS` (`R2-05`).
+pub(crate) fn canonicalize_existing_non_waking(path: &Path) -> Option<PathBuf> {
+    match resolve_path_non_waking(path, true, false) {
+        NonWakingPathStatus::Resolved { resolved_path, .. } => {
+            record_test_fs_access(&resolved_path);
+            dunce::canonicalize(&resolved_path).ok().or(Some(resolved_path))
+        }
+        _ => None,
+    }
+}
+
+/// Inspect a directory entry component-by-component without calling `metadata()`
+/// or `is_dir()` on any stopped WSL / offline path (`AGY-W8-W1-4`, `CODEX-W8-W1-10`,
+/// `R2-05`).
+pub(crate) fn inspect_dir_entry_non_waking(path: &Path) -> SafeEntryResolution {
+    match resolve_path_non_waking(path, false, false) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            entry_kind,
+            is_dir,
+            ..
+        } => {
+            if entry_kind == sync_engine::EntryKind::Other {
+                if is_dir {
+                    SafeEntryResolution::RealDir
+                } else {
+                    SafeEntryResolution::Skip
+                }
+            } else {
+                match resolve_path_non_waking(&resolved_path, true, false) {
+                    NonWakingPathStatus::Resolved {
+                        resolved_path: target,
+                        is_dir: true,
+                        ..
+                    } => SafeEntryResolution::SafeLinkToDir { resolved: target },
+                    _ => SafeEntryResolution::Skip,
+                }
+            }
+        }
+        _ => SafeEntryResolution::Skip,
+    }
+}
+
+/// Normalize a directory path for physical root comparisons without waking
+/// stopped WSL distros (`//wsl$/` and `//wsl.localhost/` map to one key, and
+/// WSL distro names fold ASCII-lowercase while preserving Linux subpath case).
+pub(crate) fn canonical_wsl_or_local_dir_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if target_registry::is_wsl_unc_path(trimmed) {
+        return canonical_wsl_lexical_key(trimmed);
+    }
+    if let Some(canon) = canonicalize_dir_non_waking(Path::new(trimmed)) {
+        return target_registry::normalize_platform_dir_key(&canon.to_string_lossy());
+    }
+    target_registry::normalize_platform_dir_key(trimmed)
+}
+
+pub(crate) fn canonical_wsl_lexical_key(raw: &str) -> String {
+    let norm = target_registry::normalize_platform_dir_key(raw);
+    let rest = norm
+        .strip_prefix("//wsl.localhost/")
+        .or_else(|| norm.strip_prefix("//wsl$/"));
+    let Some(rest) = rest else {
+        return norm;
+    };
+    let mut parts = rest.splitn(2, '/');
+    let distro = parts.next().unwrap_or("").to_ascii_lowercase();
+    match parts.next() {
+        Some(tail) if !tail.is_empty() => format!("//wsl.localhost/{distro}/{tail}"),
+        _ => format!("//wsl.localhost/{distro}"),
+    }
+}
+
+// ── Volume-aware physical directory-entry & root identity (`R2-07`) ──
+
+/// Return the OS-level `(volume/device, file_index/inode)` of an already-validated
+/// directory entry WITHOUT following a leaf symlink or Windows junction (`R2-07`).
+#[cfg(windows)]
+fn physical_entry_file_id_validated(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    record_test_fs_access(path);
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path that outlives `CreateFileW`.
+    // Passing `dwDesiredAccess = 0` opens a metadata-only handle without requiring
+    // read/write permissions, and `FILE_FLAG_OPEN_REPARSE_POINT` inspects the link
+    // entry itself rather than its pointee.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let volume = u64::from(info.dwVolumeSerialNumber);
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if volume == 0 && index == 0 {
+        return None;
+    }
+    Some((volume, index))
+}
+
+#[cfg(unix)]
+fn physical_entry_file_id_validated(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    record_test_fs_access(path);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn physical_entry_file_id_validated(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn physical_entry_id_for_test(path: &Path) -> Option<(u64, u64)> {
+    physical_entry_file_id_validated(path)
+}
+
+/// 1-to-1 simple Unicode uppercase matching NTFS `$UpCase` semantics: characters
+/// whose full Unicode uppercase expands to multiple characters (such as `ß -> SS`)
+/// stay unchanged so `Straße` and `STRASSE` remain distinct even before creation.
+fn simple_one_to_one_upper(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mut up = ch.to_uppercase();
+        let first = up.next();
+        if up.next().is_none() {
+            if let Some(c) = first {
+                out.push(c);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn exact_lexical_path_equal(path_a: &Path, path_b: &Path) -> bool {
+    let a = path_a.to_string_lossy();
+    let b = path_b.to_string_lossy();
+    if target_registry::is_wsl_unc_path(&a) && target_registry::is_wsl_unc_path(&b) {
+        return canonical_wsl_lexical_key(&a) == canonical_wsl_lexical_key(&b);
+    }
+    target_registry::same_platform_path(&a, &b)
+}
+
+fn same_validated_dir_on_disk(dir_a: &Path, dir_b: &Path) -> bool {
+    if let (Some(id_a), Some(id_b)) = (
+        physical_entry_file_id_validated(dir_a),
+        physical_entry_file_id_validated(dir_b),
+    ) {
+        return id_a == id_b;
+    }
+    match (dunce::canonicalize(dir_a), dunce::canonicalize(dir_b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => exact_lexical_path_equal(dir_a, dir_b),
+    }
+}
+
+fn same_missing_tail_under_ancestor(ancestor: &Path, tail_a: &Path, tail_b: &Path) -> bool {
+    let norm_a = target_registry::normalize_relative_path(&tail_a.to_string_lossy());
+    let norm_b = target_registry::normalize_relative_path(&tail_b.to_string_lossy());
+    if norm_a == norm_b {
+        return true;
+    }
+    if !target_registry::dir_uses_case_insensitive_fs(&ancestor.to_string_lossy()) {
+        return false;
+    }
+    simple_one_to_one_upper(&norm_a) == simple_one_to_one_upper(&norm_b)
+}
+
+/// Compare two **directory roots** (following leaf symlinks/junctions) using
+/// volume-aware physical identity without ever waking stopped WSL distros or
+/// offline roots (`R2-04`, `R2-05`, `R2-07`).
+///
+/// For example, if `custom_global` is a directory symlink/junction pointing to
+/// `~/.agents/skills`, `same_physical_dir_root_non_waking(custom_global, shared)`
+/// returns `true`.
+pub fn same_physical_dir_root_non_waking(root_a: &Path, root_b: &Path) -> bool {
+    let a_str = root_a.to_string_lossy();
+    let b_str = root_b.to_string_lossy();
+    if a_str.trim().is_empty() || b_str.trim().is_empty() {
+        return false;
+    }
+
+    let res_a = resolve_path_non_waking(root_a, true, true);
+    let res_b = resolve_path_non_waking(root_b, true, true);
+    match (res_a, res_b) {
+        (
+            NonWakingPathStatus::Resolved {
+                resolved_path: pa,
+                is_dir: true,
+                ..
+            },
+            NonWakingPathStatus::Resolved {
+                resolved_path: pb,
+                is_dir: true,
+                ..
+            },
+        ) => same_validated_dir_on_disk(&pa, &pb),
+        (
+            NonWakingPathStatus::Resolved { .. },
+            NonWakingPathStatus::MissingTail { .. },
+        )
+        | (
+            NonWakingPathStatus::MissingTail { .. },
+            NonWakingPathStatus::Resolved { .. },
+        ) => false,
+        (
+            NonWakingPathStatus::MissingTail {
+                existing_ancestor: anc_a,
+                tail: tail_a,
+            },
+            NonWakingPathStatus::MissingTail {
+                existing_ancestor: anc_b,
+                tail: tail_b,
+            },
+        ) => {
+            same_validated_dir_on_disk(&anc_a, &anc_b)
+                && same_missing_tail_under_ancestor(&anc_a, &tail_a, &tail_b)
+        }
+        _ => exact_lexical_path_equal(root_a, root_b),
+    }
+}
+
+/// Compare two **skill placement entries** at the directory-entry level (never
+/// following a leaf symlink/junction to its pointee!) using volume-aware OS
+/// file identity (`(volume_serial, file_index)` with `FILE_FLAG_OPEN_REPARSE_POINT`
+/// on Windows, `(dev, ino)` via `symlink_metadata` on Unix), without ever waking
+/// stopped WSL distros or offline roots (`R2-05`, `R2-07`).
+///
+/// Guarantees:
+/// - Distinct coexisting NTFS directories (`Straße` vs `STRASSE`) return `false`.
+/// - Case aliases of the same NTFS/APFS entry (`DemoSkill` vs `demoskill`) return `true`.
+/// - Parent-directory symlink aliases (`alias_dir/demo` vs `real_dir/demo`) return `true`.
+/// - A symlink entry (`target/demo -> central/demo`) and its pointee (`central/demo`)
+///   or a different symlink (`other/demo -> central/demo`) return `false`.
+pub(crate) fn same_physical_entry_non_waking(path_a: &Path, path_b: &Path) -> bool {
+    let a_str = path_a.to_string_lossy();
+    let b_str = path_b.to_string_lossy();
+    if a_str.trim().is_empty() || b_str.trim().is_empty() {
+        return false;
+    }
+
+    let res_a = resolve_path_non_waking(path_a, false, true);
+    let res_b = resolve_path_non_waking(path_b, false, true);
+    match (res_a, res_b) {
+        (
+            NonWakingPathStatus::Resolved {
+                resolved_path: pa,
+                entry_kind: ka,
+                ..
+            },
+            NonWakingPathStatus::Resolved {
+                resolved_path: pb,
+                entry_kind: kb,
+                ..
+            },
+        ) => {
+            let a_is_link = matches!(
+                ka,
+                sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+            );
+            let b_is_link = matches!(
+                kb,
+                sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+            );
+            if a_is_link != b_is_link {
+                return false;
+            }
+            if let (Some(id_a), Some(id_b)) = (
+                physical_entry_file_id_validated(&pa),
+                physical_entry_file_id_validated(&pb),
+            ) {
+                return id_a == id_b;
+            }
+            if !a_is_link {
+                if let (Ok(ca), Ok(cb)) = (dunce::canonicalize(&pa), dunce::canonicalize(&pb)) {
+                    return ca == cb;
+                }
+            }
+            // Fallback for links on filesystems without stable file IDs.
+            match (pa.parent(), pb.parent(), pa.file_name(), pb.file_name()) {
+                (Some(parent_a), Some(parent_b), Some(name_a), Some(name_b)) => {
+                    same_validated_dir_on_disk(parent_a, parent_b)
+                        && (name_a == name_b
+                            || target_registry::paths_are_physical_aliases_on_disk(
+                                parent_a,
+                                &name_a.to_string_lossy(),
+                                &name_b.to_string_lossy(),
+                            ))
+                }
+                _ => exact_lexical_path_equal(&pa, &pb),
+            }
+        }
+        (
+            NonWakingPathStatus::Resolved { .. },
+            NonWakingPathStatus::MissingTail { .. },
+        )
+        | (
+            NonWakingPathStatus::MissingTail { .. },
+            NonWakingPathStatus::Resolved { .. },
+        ) => false,
+        (
+            NonWakingPathStatus::MissingTail {
+                existing_ancestor: anc_a,
+                tail: tail_a,
+            },
+            NonWakingPathStatus::MissingTail {
+                existing_ancestor: anc_b,
+                tail: tail_b,
+            },
+        ) => {
+            same_validated_dir_on_disk(&anc_a, &anc_b)
+                && same_missing_tail_under_ancestor(&anc_a, &tail_a, &tail_b)
+        }
+        _ => exact_lexical_path_equal(path_a, path_b),
+    }
+}
+
+/// Coarse pre-filter bucket key for `PhysicalEntrySet` (never trusted as final
+/// identity — exact volume-aware equality is always verified with
+/// [`same_physical_entry_non_waking`], `R2-07`).
+pub(crate) fn physical_entry_bucket_key(
+    path: &Path,
+    parent_memo: &mut HashMap<PathBuf, String>,
+) -> String {
+    let raw = path.to_string_lossy();
+    if target_registry::is_wsl_unc_path(&raw) {
+        return canonical_wsl_lexical_key(&raw);
+    }
+    let (Some(parent), Some(leaf_os)) = (path.parent(), path.file_name()) else {
+        return canonical_wsl_or_local_dir_key(&raw);
+    };
+    let parent_key = match parent_memo.get(parent) {
+        Some(cached) => cached.clone(),
+        None => {
+            let key = canonical_wsl_or_local_dir_key(&parent.to_string_lossy());
+            parent_memo.insert(parent.to_path_buf(), key.clone());
+            key
+        }
+    };
+    let leaf = leaf_os.to_string_lossy();
+    let ci = target_registry::dir_uses_case_insensitive_fs(&parent.to_string_lossy());
+    let folded_leaf = target_registry::fold_relative_path_for_fs(&leaf, ci);
+    format!("{parent_key}/{folded_leaf}")
+}
+
+struct PhysicalEntrySet {
+    buckets: HashMap<String, Vec<PathBuf>>,
+}
+
+impl PhysicalEntrySet {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, path: &Path, parent_memo: &mut HashMap<PathBuf, String>) -> bool {
+        let bucket_key = physical_entry_bucket_key(path, parent_memo);
+        let bucket = self.buckets.entry(bucket_key).or_default();
+        if bucket
+            .iter()
+            .any(|existing| same_physical_entry_non_waking(existing, path))
+        {
+            return false;
+        }
+        bucket.push(path.to_path_buf());
+        true
+    }
+}
+
+/// Resolve a skill directory's trimmed frontmatter `name:` if present, falling
+/// back to `fallback` when `SKILL.md` is absent, unreadable, or lacks `name:`.
+///
+/// Returns `(resolved_name, came_from_frontmatter)`.
+pub fn resolve_dir_frontmatter_name(dir: &Path, fallback: &str) -> (String, bool) {
+    if let Some(raw_name) = skill_metadata::parse_skill_md(dir).name {
+        let trimmed = raw_name.trim();
+        if !trimmed.is_empty() {
+            return (trimmed.to_string(), true);
+        }
+    }
+    (fallback.trim().to_string(), false)
+}
+
+fn resolve_managed_skill_identity(
+    skill: &SkillRecord,
+    active_deployment_count: usize,
+) -> ResolvedSkillIdentity {
+    let folder_slug = folder_slug_from_path(&skill.central_path, &skill.name);
+    let fallback = if folder_slug.is_empty() {
+        skill.name.as_str()
+    } else {
+        folder_slug.as_str()
+    };
+    let (frontmatter_name, from_frontmatter) =
+        resolve_dir_frontmatter_name(Path::new(&skill.central_path), fallback);
+    let normalized_key = normalize_identity_key(&frontmatter_name);
+
+    ResolvedSkillIdentity {
+        skill_id: skill.id.clone(),
+        record_name: skill.name.clone(),
+        folder_slug,
+        frontmatter_name,
+        from_frontmatter,
+        normalized_key,
+        central_path: skill.central_path.clone(),
+        active_deployment_count,
+    }
+}
+
+/// Audit all managed skills in `store` for same-frontmatter-name collision groups
+/// and folder-slug vs frontmatter `name:` mismatches.
+pub fn audit_library_identity(store: &SkillStore) -> Result<LibraryIdentityReportDto, AppError> {
+    let skills = store.get_all_skills().map_err(AppError::db)?;
+    let projections = store
+        .list_all_skill_deployment_projections()
+        .map_err(AppError::db)?;
+
+    let mut active_counts: HashMap<String, usize> = HashMap::new();
+    for proj in projections {
+        if proj.is_effectively_enabled() {
+            *active_counts.entry(proj.skill_id).or_default() += 1;
+        }
+    }
+
+    let mut resolved: Vec<ResolvedSkillIdentity> = skills
+        .iter()
+        .map(|skill| {
+            let count = active_counts.get(&skill.id).copied().unwrap_or(0);
+            resolve_managed_skill_identity(skill, count)
+        })
+        .collect();
+    resolved.sort_by(|a, b| {
+        a.folder_slug
+            .cmp(&b.folder_slug)
+            .then_with(|| a.skill_id.cmp(&b.skill_id))
+    });
+
+    let mut by_key: BTreeMap<String, Vec<&ResolvedSkillIdentity>> = BTreeMap::new();
+    for item in &resolved {
+        if item.normalized_key.is_empty() {
+            continue;
+        }
+        by_key
+            .entry(item.normalized_key.clone())
+            .or_default()
+            .push(item);
+    }
+
+    let mut duplicate_frontmatter_groups = Vec::new();
+    for (normalized_key, group) in &by_key {
+        if group.len() < 2 {
+            continue;
+        }
+        let canonical_name = group[0].frontmatter_name.clone();
+        let members = group
+            .iter()
+            .map(|item| FrontmatterCollisionMemberDto {
+                skill_id: item.skill_id.clone(),
+                name: item.record_name.clone(),
+                folder_slug: item.folder_slug.clone(),
+                frontmatter_name: item.frontmatter_name.clone(),
+                central_path: item.central_path.clone(),
+                active_deployment_count: item.active_deployment_count,
+            })
+            .collect();
+        duplicate_frontmatter_groups.push(FrontmatterCollisionGroupDto {
+            frontmatter_name: canonical_name,
+            normalized_key: normalized_key.clone(),
+            members,
+        });
+    }
+
+    let mut slug_name_mismatches = Vec::new();
+    for item in &resolved {
+        if !item.from_frontmatter || item.folder_slug == item.frontmatter_name {
+            continue;
+        }
+        let collides_with_skill_ids = by_key
+            .get(&item.normalized_key)
+            .map(|group| {
+                group
+                    .iter()
+                    .filter(|other| other.skill_id != item.skill_id)
+                    .map(|other| other.skill_id.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        slug_name_mismatches.push(SlugNameMismatchDto {
+            skill_id: item.skill_id.clone(),
+            name: item.record_name.clone(),
+            folder_slug: item.folder_slug.clone(),
+            frontmatter_name: item.frontmatter_name.clone(),
+            central_path: item.central_path.clone(),
+            collides_with_skill_ids,
+        });
+    }
+
+    Ok(LibraryIdentityReportDto {
+        total_skills_scanned: resolved.len(),
+        duplicate_frontmatter_groups,
+        slug_name_mismatches,
+    })
+}
+
+fn should_skip_dir_name(name: &str) -> bool {
+    name.starts_with('.') || NON_DOT_SKIP_DIRS.contains(&name)
+}
+
+/// Enumerate live skill directories under `root` (flat or recursive) without
+/// waking stopped WSL distros, following symlink cycles, descending into
+/// external symlinked container directories, or crossing embedded bundle
+/// `skills/` containers (`AGY-W8-W1-4`, `CODEX-W8-W1-10`, `R2-05`).
+///
+/// Returns `(relative_path, entry_path, read_dir_path)` where `read_dir_path`
+/// is the validated real directory for reading `SKILL.md`.
+fn collect_live_target_skill_dirs(root: &Path, recursive: bool) -> Vec<(String, PathBuf, PathBuf)> {
+    let validated_root = match resolve_path_non_waking(root, true, false) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => resolved_path,
+        _ => return Vec::new(),
+    };
+    let mut results = Vec::new();
+    let mut visited = HashSet::new();
+    walk_live_target_dirs(
+        &validated_root,
+        &validated_root,
+        recursive,
+        &mut visited,
+        &mut results,
+    );
+    results
+}
+
+fn walk_live_target_dirs(
+    root: &Path,
+    dir: &Path,
+    recursive: bool,
+    visited: &mut HashSet<PathBuf>,
+    results: &mut Vec<(String, PathBuf, PathBuf)>,
+) {
+    let Some(canonical) = canonicalize_dir_non_waking(dir) else {
+        return;
+    };
+    if !visited.insert(canonical) {
+        return;
+    }
+
+    record_test_fs_access(dir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if should_skip_dir_name(&name) {
+            continue;
+        }
+
+        let path = entry.path();
+        match inspect_dir_entry_non_waking(&path) {
+            SafeEntryResolution::Skip => continue,
+            SafeEntryResolution::SafeLinkToDir { resolved } => {
+                // Allow a validated leaf skill symlink/junction to supply its
+                // `SKILL.md` marker, but NEVER recursively descend through a
+                // symlinked container directory (`CODEX-W8-W1-10`).
+                if scanner::has_safe_skill_marker(&resolved) {
+                    if let Ok(rel_os) = path.strip_prefix(root) {
+                        let rel = target_registry::normalize_relative_path(&rel_os.to_string_lossy());
+                        if !rel.is_empty() {
+                            results.push((rel, path, resolved));
+                        }
+                    }
+                }
+            }
+            SafeEntryResolution::RealDir => {
+                if scanner::has_safe_skill_marker(&path) {
+                    if let Ok(rel_os) = path.strip_prefix(root) {
+                        let rel = target_registry::normalize_relative_path(&rel_os.to_string_lossy());
+                        if !rel.is_empty() {
+                            results.push((rel, path.clone(), path));
+                        }
+                    }
+                    continue;
+                }
+
+                if !recursive {
+                    continue;
+                }
+                // Skip embedded bundle containers (e.g. `<bundle>/skills/<nested>`).
+                let nested_skills = path.join("skills");
+                if path != root
+                    && !matches!(
+                        inspect_dir_entry_non_waking(&nested_skills),
+                        SafeEntryResolution::Skip
+                    )
+                {
+                    continue;
+                }
+                walk_live_target_dirs(root, &path, true, visited, results);
+            }
+        }
+    }
+}
+
+struct CollisionScanRoot {
+    origin_target_id: String,
+    origin_label: String,
+    skills_dir: String,
+    root_key: String,
+    recursive: bool,
+    is_deploy_target: bool,
+    surface_id: Option<String>,
+}
+
+fn collect_surface_collision_roots(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+) -> Result<Vec<CollisionScanRoot>, AppError> {
+    let effective_dir = effective_target_skills_dir(store, target);
+    let target_root_key = canonical_wsl_or_local_dir_key(&effective_dir);
+    let mut roots: Vec<CollisionScanRoot> = vec![CollisionScanRoot {
+        origin_target_id: target.id.clone(),
+        origin_label: target.display_name.clone(),
+        skills_dir: effective_dir.clone(),
+        root_key: target_root_key.clone(),
+        recursive: target.recursive_scan,
+        is_deploy_target: true,
+        surface_id: None,
+    }];
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+    if !target_root_key.is_empty() {
+        index_by_key.insert(target_root_key.clone(), 0);
+    }
+
+    let all_targets = store.list_deployment_targets().map_err(AppError::db)?;
+    let target_by_id: HashMap<&str, &DeploymentTargetRecord> = all_targets
+        .iter()
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    let disabled_tools = tool_service::disabled_tools_set(store);
+
+    let surfaces = agent_surfaces::list_agent_surfaces(store, false).unwrap_or_default();
+    for surface in surfaces {
+        let surface_reads_target = surface.read_roots.iter().any(|r| {
+            r.target_id.as_deref() == Some(target.id.as_str())
+                || r.resolved_path.as_deref().is_some_and(|p| {
+                    same_physical_dir_root_non_waking(Path::new(p), Path::new(&effective_dir))
+                })
+        });
+        if !surface_reads_target {
+            continue;
+        }
+
+        for read_root in &surface.read_roots {
+            let is_dir_root = matches!(
+                read_root.root,
+                SurfaceRootKind::SharedUserDir
+                    | SurfaceRootKind::GlobalAgentDir { .. }
+                    | SurfaceRootKind::InstanceTargetDir { .. }
+                    | SurfaceRootKind::CustomPath { .. }
+                    | SurfaceRootKind::VendorSystemDir { .. }
+                    | SurfaceRootKind::VendorSyncedDir { .. }
+            );
+            if !is_dir_root {
+                continue;
+            }
+            let Some(ref resolved_path) = read_root.resolved_path else {
+                continue;
+            };
+            if resolved_path.trim().is_empty() {
+                continue;
+            }
+
+            // Skip explicitly disabled global/registered targets (except the deploy target itself).
+            if let Some(ref tid) = read_root.target_id {
+                if tid != &target.id
+                    && target_by_id
+                        .get(tid.as_str())
+                        .is_some_and(|rec| !rec.enabled)
+                {
+                    continue;
+                }
+            }
+            if let SurfaceRootKind::GlobalAgentDir { ref agent_key, .. } = read_root.root {
+                if read_root.target_id.as_deref() != Some(target.id.as_str())
+                    && disabled_tools.contains(agent_key)
+                {
+                    continue;
+                }
+            }
+
+            let root_key = canonical_wsl_or_local_dir_key(resolved_path);
+            if root_key.is_empty() {
+                continue;
+            }
+            let recursive = read_root.root.is_recursive()
+                || read_root
+                    .target_id
+                    .as_deref()
+                    .and_then(|tid| target_by_id.get(tid))
+                    .is_some_and(|rec| rec.recursive_scan);
+
+            if let Some(existing_idx) = index_by_key.get(&root_key).copied().or_else(|| {
+                roots.iter().position(|existing| {
+                    same_physical_dir_root_non_waking(
+                        Path::new(&existing.skills_dir),
+                        Path::new(resolved_path),
+                    )
+                })
+            }) {
+                roots[existing_idx].recursive |= recursive;
+                continue;
+            }
+
+            let origin_target_id = read_root
+                .target_id
+                .clone()
+                .unwrap_or_else(|| format!("surface:{}:{}", surface.surface_id, read_root.label));
+            index_by_key.insert(root_key.clone(), roots.len());
+            roots.push(CollisionScanRoot {
+                origin_target_id,
+                origin_label: read_root.label.clone(),
+                skills_dir: resolved_path.clone(),
+                root_key,
+                recursive,
+                is_deploy_target: false,
+                surface_id: Some(surface.surface_id.clone()),
+            });
+        }
+    }
+
+    Ok(roots)
+}
+
+/// Check whether deploying `skill_id` to `(target_id, dest_rel_path)` would
+/// collide by normalized frontmatter `name:` with another active deployment or
+/// unmanaged live skill already on `target_id` or any enabled agent surface
+/// reading `target_id` (`CODEX-W8-W1-12`).
+///
+/// Strictly non-waking: never probes `\\wsl.localhost\...` or `\\wsl$\...`
+/// roots or symlink targets whose WSL distribution is not currently running.
+pub fn check_target_deploy_collisions(
+    store: &SkillStore,
+    skill_id: &str,
+    target_id: &str,
+    dest_rel_path: &str,
+) -> Result<Vec<IdentityCollisionWarningDto>, AppError> {
+    let skill = store
+        .get_skill_by_id(skill_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
+    let target = match store.get_deployment_target(target_id).map_err(AppError::db)? {
+        Some(existing) => existing,
+        None if target_id == target_registry::SHARED_USER_AGENTS_TARGET_ID => {
+            target_registry::preview_shared_user_agents_target()
+                .map_err(|e| AppError::io(format!("{e:#}")))?
+        }
+        None => {
+            return Err(AppError::not_found(format!(
+                "Deployment target not found: {target_id}"
+            )));
+        }
+    };
+    check_target_deploy_collisions_with_projected(store, &skill, &target, dest_rel_path, &[])
+}
+
+/// Target-record variant of [`check_target_deploy_collisions`] that works on an
+/// in-memory preview target (such as dry-run against unseeded `shared:user_agents`)
+/// without requiring a persisted `deployment_targets` row.
+#[allow(dead_code)]
+pub(crate) fn check_target_deploy_collisions_for_target(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    target: &DeploymentTargetRecord,
+    dest_rel_path: &str,
+) -> Result<Vec<IdentityCollisionWarningDto>, AppError> {
+    check_target_deploy_collisions_with_projected(store, skill, target, dest_rel_path, &[])
+}
+
+/// Load all unified `deployments` rows across all registered targets without
+/// modifying `target_registry.rs` (owned by Lane 1A).
+pub(crate) fn list_all_deployments_from_store(
+    store: &SkillStore,
+) -> Result<Vec<DeploymentRecord>, AppError> {
+    let targets = store.list_deployment_targets().map_err(AppError::db)?;
+    let mut all = Vec::new();
+    for t in targets {
+        let mut deps = store
+            .list_deployments_for_target(&t.id)
+            .map_err(AppError::db)?;
+        all.append(&mut deps);
+    }
+    Ok(all)
+}
+
+/// Surface-wide and batch-aware variant of [`check_target_deploy_collisions_for_target`]
+/// (`CODEX-W8-W1-12`, `CODEX-W8-W1-13`).
+pub(crate) fn check_target_deploy_collisions_with_projected(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    target: &DeploymentTargetRecord,
+    dest_rel_path: &str,
+    projected_additions: &[ProjectedBatchEntry],
+) -> Result<Vec<IdentityCollisionWarningDto>, AppError> {
+    let candidate_slug = folder_slug_from_path(&skill.central_path, &skill.name);
+    let candidate_fallback = if candidate_slug.is_empty() {
+        skill.name.as_str()
+    } else {
+        candidate_slug.as_str()
+    };
+    let (candidate_fm_name, _) =
+        resolve_dir_frontmatter_name(Path::new(&skill.central_path), candidate_fallback);
+    let candidate_key = normalize_identity_key(&candidate_fm_name);
+    if candidate_key.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let effective_skills_dir = effective_target_skills_dir(store, target);
+    let candidate_rel = target_registry::normalize_relative_path(dest_rel_path);
+    let candidate_dest = safety::join_rel_segments(Path::new(&effective_skills_dir), &candidate_rel);
+    let mut parent_memo: HashMap<PathBuf, String> = HashMap::new();
+
+    let scan_roots = collect_surface_collision_roots(store, target)?;
+    let all_targets = store.list_deployment_targets().map_err(AppError::db)?;
+    let all_deployments = list_all_deployments_from_store(store)?;
+
+    // Group active deployments by their target's effective physical root key so
+    // shipped `global://<tool>` placeholders and shared roots attribute tracked
+    // deployments accurately (`R2-13`).
+    let target_effective_dir_by_id: HashMap<&str, String> = all_targets
+        .iter()
+        .map(|t| (t.id.as_str(), effective_target_skills_dir(store, t)))
+        .collect();
+    let target_root_key_by_id: HashMap<&str, String> = target_effective_dir_by_id
+        .iter()
+        .map(|(&id, dir)| (id, canonical_wsl_or_local_dir_key(dir)))
+        .collect();
+    let mut deps_by_root_key: HashMap<String, Vec<&DeploymentRecord>> = HashMap::new();
+    for dep in &all_deployments {
+        if !dep.enabled {
+            continue;
+        }
+        let Some(root_key) = target_root_key_by_id.get(dep.target_id.as_str()) else {
+            continue;
+        };
+        if !root_key.is_empty() {
+            deps_by_root_key
+                .entry(root_key.clone())
+                .or_default()
+                .push(dep);
+        }
+    }
+
+    let mut warnings = Vec::new();
+    let mut seen_physical_entries = PhysicalEntrySet::new();
+
+    for root in &scan_roots {
+        let root_unavailable = matches!(
+            resolve_path_non_waking(Path::new(&root.skills_dir), true, false),
+            NonWakingPathStatus::UnavailableOffline { .. }
+                | NonWakingPathStatus::HopLimitOrLoop { .. }
+        );
+        let root_stopped_wsl =
+            root_unavailable || is_offline_or_stopped_wsl_path(&root.skills_dir).is_some();
+
+        // 1. Tracked deployments residing under this scan root.
+        let mut root_deps: Vec<&DeploymentRecord> = deps_by_root_key
+            .get(&root.root_key)
+            .cloned()
+            .unwrap_or_default();
+        // Also capture tracked deployments whose target root is a physical directory
+        // alias of `root.skills_dir` with a different lexical root key.
+        for dep in &all_deployments {
+            if !dep.enabled {
+                continue;
+            }
+            let Some(dep_root_dir) = target_effective_dir_by_id.get(dep.target_id.as_str()) else {
+                continue;
+            };
+            if target_root_key_by_id
+                .get(dep.target_id.as_str())
+                .is_some_and(|k| k == &root.root_key)
+            {
+                continue;
+            }
+            if same_physical_dir_root_non_waking(Path::new(dep_root_dir), Path::new(&root.skills_dir))
+            {
+                root_deps.push(dep);
+            }
+        }
+
+        if !root_deps.is_empty() {
+            // Prefer deployments belonging to the deploy target itself when multiple
+            // targets share one physical root (`shared:user_agents` vs `global:cline`).
+            let mut ordered: Vec<&DeploymentRecord> = root_deps;
+            ordered.sort_by(|a, b| {
+                let a_primary = a.target_id == root.origin_target_id;
+                let b_primary = b.target_id == root.origin_target_id;
+                b_primary
+                    .cmp(&a_primary)
+                    .then_with(|| a.relative_path.cmp(&b.relative_path))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            for dep in ordered {
+                let dep_rel = target_registry::normalize_relative_path(&dep.relative_path);
+                let dep_effective_path = if dep.target_path.trim().starts_with("global://") {
+                    target_effective_dir_by_id
+                        .get(dep.target_id.as_str())
+                        .map(|dir| safety::join_rel_segments(Path::new(dir), &dep_rel))
+                        .unwrap_or_else(|| PathBuf::from(&dep.target_path))
+                } else {
+                    PathBuf::from(&dep.target_path)
+                };
+
+                // Re-deploying the same skill into its own physical slot (even when
+                // exposed through another root) is not a collision against itself.
+                if same_physical_entry_non_waking(&dep_effective_path, &candidate_dest) {
+                    seen_physical_entries.insert(&dep_effective_path, &mut parent_memo);
+                    if dep.skill_id == skill.id {
+                        continue;
+                    }
+                } else if !seen_physical_entries.insert(&dep_effective_path, &mut parent_memo) {
+                    continue;
+                }
+
+                let Some(dep_frontmatter_name) = resolve_active_deployment_frontmatter_name(
+                    store,
+                    dep,
+                    &dep_effective_path,
+                    &dep_rel,
+                    root_stopped_wsl,
+                )?
+                else {
+                    // Missing/stale on an accessible root: never emit a phantom collision.
+                    continue;
+                };
+
+                if normalize_identity_key(&dep_frontmatter_name) != candidate_key {
+                    continue;
+                }
+
+                let location_note = if root.is_deploy_target {
+                    format!("at '{dep_rel}'")
+                } else if let Some(ref surface_id) = root.surface_id {
+                    format!(
+                        "in {} at '{dep_rel}' (surface '{surface_id}')",
+                        root.origin_label
+                    )
+                } else {
+                    format!("in {} at '{dep_rel}'", root.origin_label)
+                };
+
+                warnings.push(IdentityCollisionWarningDto {
+                    frontmatter_name: dep_frontmatter_name,
+                    normalized_key: candidate_key.clone(),
+                    target_id: dep.target_id.clone(),
+                    candidate_skill_id: skill.id.clone(),
+                    candidate_relative_path: candidate_rel.clone(),
+                    colliding_relative_path: dep_rel,
+                    colliding_path: dep_effective_path.to_string_lossy().to_string(),
+                    colliding_skill_id: Some(dep.skill_id.clone()),
+                    colliding_source: "tracked_deployment".to_string(),
+                    message: format!(
+                        "Frontmatter name '{}' collides with active deployment '{}' {}",
+                        candidate_fm_name, dep.skill_id, location_note
+                    ),
+                });
+            }
+        }
+
+        // 2. Live unmanaged (or unindexed cross-surface) skill directories on disk.
+        if !root_stopped_wsl {
+            scan_live_root_collisions(
+                root,
+                skill,
+                &candidate_fm_name,
+                &candidate_key,
+                &candidate_rel,
+                &candidate_dest,
+                &mut parent_memo,
+                &mut seen_physical_entries,
+                &mut warnings,
+            );
+        }
+    }
+
+    // 3. Projected earlier additions in the same dry-run batch (`CODEX-W8-W1-13`).
+    for proj in projected_additions {
+        if proj.normalized_key != candidate_key {
+            continue;
+        }
+        let proj_path = Path::new(&proj.target_path);
+        if same_physical_entry_non_waking(proj_path, &candidate_dest) && proj.skill_id == skill.id {
+            continue;
+        }
+        if !seen_physical_entries.insert(proj_path, &mut parent_memo) {
+            continue;
+        }
+        warnings.push(IdentityCollisionWarningDto {
+            frontmatter_name: proj.frontmatter_name.clone(),
+            normalized_key: candidate_key.clone(),
+            target_id: target.id.clone(),
+            candidate_skill_id: skill.id.clone(),
+            candidate_relative_path: candidate_rel.clone(),
+            colliding_relative_path: proj.relative_path.clone(),
+            colliding_path: proj.target_path.clone(),
+            colliding_skill_id: Some(proj.skill_id.clone()),
+            colliding_source: "tracked_deployment".to_string(),
+            message: format!(
+                "Frontmatter name '{}' collides with active deployment '{}' at '{}'",
+                candidate_fm_name, proj.skill_id, proj.relative_path
+            ),
+        });
+    }
+
+    warnings.sort_by(|a, b| {
+        a.target_id
+            .cmp(&b.target_id)
+            .then_with(|| a.colliding_relative_path.cmp(&b.colliding_relative_path))
+            .then_with(|| a.colliding_skill_id.cmp(&b.colliding_skill_id))
+            .then_with(|| a.colliding_source.cmp(&b.colliding_source))
+    });
+
+    Ok(warnings)
+}
+
+/// Resolve the frontmatter name of a tracked deployment.
+///
+/// - On a stopped WSL root (unavailable), falls back to `central_path` without
+///   probing disk.
+/// - On an accessible root, inspects disk without waking stopped WSL symlinks;
+///   if the directory is missing or has no skill marker on disk, returns
+///   `Ok(None)` so stale DB rows never produce phantom collisions (`CODEX-W8-W1-12`).
+fn resolve_active_deployment_frontmatter_name(
+    store: &SkillStore,
+    dep: &DeploymentRecord,
+    live_path: &Path,
+    dep_rel: &str,
+    root_stopped_wsl: bool,
+) -> Result<Option<String>, AppError> {
+    let leaf_fallback = dep_rel.rsplit('/').next().unwrap_or(dep_rel);
+    let dep_stopped_wsl =
+        root_stopped_wsl || is_offline_or_stopped_wsl_path(&live_path.to_string_lossy()).is_some();
+
+    if dep_stopped_wsl {
+        if let Some(other_skill) = store.get_skill_by_id(&dep.skill_id).map_err(AppError::db)? {
+            let slug = folder_slug_from_path(&other_skill.central_path, &other_skill.name);
+            let fallback = if slug.is_empty() {
+                other_skill.name.as_str()
+            } else {
+                slug.as_str()
+            };
+            let (name, _) =
+                resolve_dir_frontmatter_name(Path::new(&other_skill.central_path), fallback);
+            return Ok(Some(name));
+        }
+        return Ok(Some(leaf_fallback.to_string()));
+    }
+
+    let read_dir = match inspect_dir_entry_non_waking(live_path) {
+        SafeEntryResolution::RealDir => live_path.to_path_buf(),
+        SafeEntryResolution::SafeLinkToDir { resolved } => resolved,
+        SafeEntryResolution::Skip => return Ok(None),
+    };
+    if !scanner::has_safe_skill_marker(&read_dir) {
+        return Ok(None);
+    }
+
+    let (name, from_fm) = resolve_dir_frontmatter_name(&read_dir, leaf_fallback);
+    if from_fm {
+        return Ok(Some(name));
+    }
+
+    if let Some(other_skill) = store.get_skill_by_id(&dep.skill_id).map_err(AppError::db)? {
+        let slug = folder_slug_from_path(&other_skill.central_path, &other_skill.name);
+        let fallback = if slug.is_empty() {
+            other_skill.name.as_str()
+        } else {
+            slug.as_str()
+        };
+        let (central_name, _) =
+            resolve_dir_frontmatter_name(Path::new(&other_skill.central_path), fallback);
+        return Ok(Some(central_name));
+    }
+
+    Ok(Some(leaf_fallback.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_live_root_collisions(
+    root: &CollisionScanRoot,
+    candidate_skill: &SkillRecord,
+    candidate_fm_name: &str,
+    candidate_key: &str,
+    candidate_rel: &str,
+    candidate_dest: &Path,
+    parent_memo: &mut HashMap<PathBuf, String>,
+    seen_physical_entries: &mut PhysicalEntrySet,
+    warnings: &mut Vec<IdentityCollisionWarningDto>,
+) {
+    let root_path = Path::new(&root.skills_dir);
+    if matches!(
+        inspect_dir_entry_non_waking(root_path),
+        SafeEntryResolution::Skip
+    ) {
+        return;
+    }
+
+    for (rel, entry_path, read_dir) in collect_live_target_skill_dirs(root_path, root.recursive) {
+        if same_physical_entry_non_waking(&entry_path, candidate_dest)
+            || !seen_physical_entries.insert(&entry_path, parent_memo)
+        {
+            continue;
+        }
+
+        let leaf_fallback = rel.rsplit('/').next().unwrap_or(&rel);
+        let (live_name, _) = resolve_dir_frontmatter_name(&read_dir, leaf_fallback);
+        if normalize_identity_key(&live_name) != candidate_key {
+            continue;
+        }
+
+        let location_note = if root.is_deploy_target {
+            format!("at '{rel}'")
+        } else if let Some(ref surface_id) = root.surface_id {
+            format!("in {} at '{rel}' (surface '{surface_id}')", root.origin_label)
+        } else {
+            format!("in {} at '{rel}'", root.origin_label)
+        };
+
+        warnings.push(IdentityCollisionWarningDto {
+            frontmatter_name: live_name,
+            normalized_key: candidate_key.to_string(),
+            target_id: root.origin_target_id.clone(),
+            candidate_skill_id: candidate_skill.id.clone(),
+            candidate_relative_path: candidate_rel.to_string(),
+            colliding_relative_path: rel,
+            colliding_path: entry_path.to_string_lossy().to_string(),
+            colliding_skill_id: None,
+            colliding_source: "unmanaged_live_entry".to_string(),
+            message: format!(
+                "Frontmatter name '{}' collides with unmanaged skill {}",
+                candidate_fm_name, location_note
+            ),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::central_repo;
+    use crate::core::target_registry::{DeploymentRecord, TargetKind};
+    use std::fs;
+
+    fn make_skill_record(id: &str, name: &str, central_path: &Path) -> SkillRecord {
+        SkillRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: None,
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: central_path.to_string_lossy().to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        }
+    }
+
+    fn create_library_skill(
+        store: &SkillStore,
+        id: &str,
+        folder_slug: &str,
+        frontmatter_name: Option<&str>,
+    ) -> SkillRecord {
+        let dir = central_repo::skills_dir().join(folder_slug);
+        fs::create_dir_all(&dir).unwrap();
+        let body = match frontmatter_name {
+            Some(fm) => format!("---\nname: {fm}\ndescription: test\n---\n# {fm}\n"),
+            None => "# No frontmatter\n".to_string(),
+        };
+        fs::write(dir.join("SKILL.md"), body).unwrap();
+        let rec = make_skill_record(id, folder_slug, &dir);
+        store.insert_skill(&rec).unwrap();
+        rec
+    }
+
+    fn make_target(id: &str, skills_dir: &str, recursive: bool) -> DeploymentTargetRecord {
+        DeploymentTargetRecord {
+            id: id.to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("profile:test".to_string()),
+            project_id: None,
+            display_name: "Hermes (test)".to_string(),
+            skills_dir: skills_dir.to_string(),
+            disabled_dir: None,
+            recursive_scan: recursive,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "hermes_profile".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn audit_library_identity_detects_duplicate_pairs_mismatches_and_clean_skills() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        // Duplicate pair: handoff + handoff-2 both declare `name: handoff` (case-folded match too).
+        let _h1 = create_library_skill(&store, "sk-handoff-1", "handoff", Some("handoff"));
+        let _h2 = create_library_skill(&store, "sk-handoff-2", "handoff-2", Some("Handoff"));
+
+        // Slug mismatch WITHOUT collision.
+        let _solo = create_library_skill(&store, "sk-solo", "my-folder-slug", Some("friendly-name"));
+
+        // Clean skill whose slug == frontmatter name.
+        let _clean = create_library_skill(&store, "sk-clean", "clean-skill", Some("clean-skill"));
+
+        // Skill with missing central_path gracefully falls back to folder slug.
+        let missing_dir = central_repo::skills_dir().join("missing-on-disk");
+        let missing_rec = make_skill_record("sk-missing", "missing-on-disk", &missing_dir);
+        store.insert_skill(&missing_rec).unwrap();
+
+        let report = audit_library_identity(&store).unwrap();
+        assert_eq!(report.total_skills_scanned, 5);
+
+        assert_eq!(report.duplicate_frontmatter_groups.len(), 1);
+        let group = &report.duplicate_frontmatter_groups[0];
+        assert_eq!(group.normalized_key, "handoff");
+        assert_eq!(group.members.len(), 2);
+        let slugs: Vec<&str> = group.members.iter().map(|m| m.folder_slug.as_str()).collect();
+        assert_eq!(slugs, vec!["handoff", "handoff-2"]);
+
+        assert_eq!(report.slug_name_mismatches.len(), 2);
+        let h2_mismatch = report
+            .slug_name_mismatches
+            .iter()
+            .find(|m| m.skill_id == "sk-handoff-2")
+            .unwrap();
+        assert_eq!(h2_mismatch.folder_slug, "handoff-2");
+        assert_eq!(h2_mismatch.frontmatter_name, "Handoff");
+        assert_eq!(h2_mismatch.collides_with_skill_ids, vec!["sk-handoff-1"]);
+
+        let solo_mismatch = report
+            .slug_name_mismatches
+            .iter()
+            .find(|m| m.skill_id == "sk-solo")
+            .unwrap();
+        assert_eq!(solo_mismatch.folder_slug, "my-folder-slug");
+        assert_eq!(solo_mismatch.frontmatter_name, "friendly-name");
+        assert!(solo_mismatch.collides_with_skill_ids.is_empty());
+    }
+
+    #[test]
+    fn check_target_deploy_collisions_catches_active_tracked_and_unmanaged_skips_disabled() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        let target_dir = scratch.path().join("hermes-profile-skills");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target = make_target(
+            "instance:hermes:profile:test",
+            &target_dir.to_string_lossy(),
+            true,
+        );
+        store.upsert_deployment_target(&target).unwrap();
+
+        let _h1 = create_library_skill(&store, "sk-handoff-1", "handoff", Some("handoff"));
+        let _h2 = create_library_skill(&store, "sk-handoff-2", "handoff-2", Some("handoff"));
+        let _h3 = create_library_skill(&store, "sk-handoff-3", "handoff-3", Some("handoff"));
+
+        // Active deployment of handoff at `handoff`.
+        let deployed_h1 = target_dir.join("handoff");
+        fs::create_dir_all(&deployed_h1).unwrap();
+        fs::write(deployed_h1.join("SKILL.md"), "---\nname: handoff\n---\n").unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-h1".to_string(),
+                skill_id: "sk-handoff-1".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "handoff".to_string(),
+                target_path: deployed_h1.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Disabled deployment of handoff-3 at `disabled-cat/handoff-3` must be ignored.
+        let deployed_h3 = target_dir.join("disabled-cat").join("handoff-3");
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-h3".to_string(),
+                skill_id: "sk-handoff-3".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "disabled-cat/handoff-3".to_string(),
+                target_path: deployed_h3.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Unmanaged live skill in nested category also declaring `name: handoff`.
+        let unmanaged = target_dir.join("custom").join("local-handoff");
+        fs::create_dir_all(&unmanaged).unwrap();
+        fs::write(unmanaged.join("SKILL.md"), "---\nname: HANDOFF\n---\n").unwrap();
+
+        // Dot-dir `.archive/old-handoff` must be ignored.
+        let archived = target_dir.join(".archive").join("old-handoff");
+        fs::create_dir_all(&archived).unwrap();
+        fs::write(archived.join("SKILL.md"), "---\nname: handoff\n---\n").unwrap();
+
+        let warnings =
+            check_target_deploy_collisions(&store, "sk-handoff-2", &target.id, "handoff-2")
+                .unwrap();
+        assert_eq!(warnings.len(), 2);
+
+        let unmanaged_warn = warnings
+            .iter()
+            .find(|w| w.colliding_source == "unmanaged_live_entry")
+            .unwrap();
+        assert_eq!(unmanaged_warn.colliding_relative_path, "custom/local-handoff");
+        assert!(unmanaged_warn.colliding_skill_id.is_none());
+
+        let tracked_warn = warnings
+            .iter()
+            .find(|w| w.colliding_source == "tracked_deployment")
+            .unwrap();
+        assert_eq!(tracked_warn.colliding_relative_path, "handoff");
+        assert_eq!(
+            tracked_warn.colliding_skill_id.as_deref(),
+            Some("sk-handoff-1")
+        );
+
+        // Re-deploying sk-handoff-1 into its own slot only warns about the unmanaged sibling.
+        let self_warnings =
+            check_target_deploy_collisions(&store, "sk-handoff-1", &target.id, "handoff").unwrap();
+        assert_eq!(self_warnings.len(), 1);
+        assert_eq!(self_warnings[0].colliding_source, "unmanaged_live_entry");
+    }
+
+    #[test]
+    fn check_target_deploy_collisions_never_touches_stopped_wsl_root() {
+        struct WslDistrosGuard;
+        impl Drop for WslDistrosGuard {
+            fn drop(&mut self) {
+                hermes_profiles::set_test_running_wsl_distros(None);
+            }
+        }
+
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        hermes_profiles::set_test_running_wsl_distros(Some(vec!["openclaw".to_string()]));
+        let _wsl = WslDistrosGuard;
+
+        let stopped_root = r"\\wsl.localhost\dormant-distro\home\alice\.hermes\skills";
+        let target = make_target("instance:hermes:wsl:dormant", stopped_root, true);
+        store.upsert_deployment_target(&target).unwrap();
+
+        let _h1 = create_library_skill(&store, "sk-pr-1", "pr", Some("pr"));
+        let _h2 = create_library_skill(&store, "sk-pr-2", "pr-2", Some("pr"));
+
+        // Even with a stopped WSL root, tracked DB collision is detected via central_path
+        // without issuing any filesystem syscall against the stopped UNC share.
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-pr-1".to_string(),
+                skill_id: "sk-pr-1".to_string(),
+                target_id: target.id.clone(),
+                relative_path: "pr".to_string(),
+                target_path: format!(r"{stopped_root}\pr"),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let warnings =
+            check_target_deploy_collisions(&store, "sk-pr-2", &target.id, "pr-2").unwrap();
+
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].colliding_skill_id.as_deref(), Some("sk-pr-1"));
+        assert_eq!(warnings[0].colliding_source, "tracked_deployment");
+    }
+
+    fn create_test_dir_link(src: &Path, dst: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(src, dst).is_ok() {
+                true
+            } else {
+                junction::create(src, dst).is_ok()
+            }
+        }
+    }
+
+    #[test]
+    fn agy_w8_w1_11_folder_slug_preserves_unknown_and_identity_key_case_folds_unicode() {
+        assert_eq!(folder_slug_from_path("/skills/unknown", "fallback"), "unknown");
+        assert_eq!(
+            folder_slug_from_path(r"C:\skills\unknown\", "fallback"),
+            "unknown"
+        );
+        assert_eq!(folder_slug_from_path("", "fallback"), "fallback");
+        assert_eq!(folder_slug_from_path("/", "fallback"), "fallback");
+        assert_eq!(folder_slug_from_path("C:\\", "fallback"), "fallback");
+
+        assert_eq!(
+            normalize_identity_key("Straße"),
+            normalize_identity_key("STRASSE")
+        );
+        assert_eq!(normalize_identity_key("Straße"), "strasse");
+    }
+
+    #[test]
+    fn agy_w8_w1_4_and_codex_w8_w1_10_non_waking_links_and_no_external_container_recursion() {
+        struct WslDistrosGuard;
+        impl Drop for WslDistrosGuard {
+            fn drop(&mut self) {
+                hermes_profiles::set_test_running_wsl_distros(None);
+            }
+        }
+
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        hermes_profiles::set_test_running_wsl_distros(Some(vec!["openclaw".to_string()]));
+        let _wsl = WslDistrosGuard;
+
+        let target_dir = scratch.path().join("local-hermes");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target = make_target(
+            "instance:hermes:profile:safe-links",
+            &target_dir.to_string_lossy(),
+            true,
+        );
+        store.upsert_deployment_target(&target).unwrap();
+
+        let _cand = create_library_skill(&store, "sk-cand", "handoff-cand", Some("handoff"));
+
+        // 1. Direct stopped-WSL symlink AND 2-hop local->stopped-WSL symlink must be skipped safely.
+        let stopped_wsl = PathBuf::from(r"\\wsl.localhost\dormant-distro\home\alice\.hermes\skills\bad");
+        #[cfg(unix)]
+        let hop2_ok = std::os::unix::fs::symlink(&stopped_wsl, scratch.path().join("hop2-wsl")).is_ok();
+        #[cfg(windows)]
+        let hop2_ok = std::os::windows::fs::symlink_dir(&stopped_wsl, scratch.path().join("hop2-wsl")).is_ok();
+        if hop2_ok {
+            let _ = create_test_dir_link(&stopped_wsl, &target_dir.join("direct-wsl"));
+            let _ = create_test_dir_link(&scratch.path().join("hop2-wsl"), &target_dir.join("two-hop-wsl"));
+            assert!(path_points_into_stopped_wsl(&target_dir.join("direct-wsl")));
+            assert!(path_points_into_stopped_wsl(&target_dir.join("two-hop-wsl")));
+            assert_eq!(
+                inspect_dir_entry_non_waking(&target_dir.join("two-hop-wsl")),
+                SafeEntryResolution::Skip
+            );
+        }
+
+        // Verify scenario_service::ownership_key does not probe stopped WSL paths.
+        let mut memo = HashMap::new();
+        let wsl_key = crate::core::scenario_service::ownership_key(&stopped_wsl, &mut memo);
+        assert_eq!(wsl_key, stopped_wsl);
+
+        // 2. External symlinked container directory MUST NOT be recursively walked.
+        let ext_container = scratch.path().join("external-container");
+        let ext_nested = ext_container.join("nested-handoff");
+        fs::create_dir_all(&ext_nested).unwrap();
+        fs::write(ext_nested.join("SKILL.md"), "---\nname: handoff\n---\n").unwrap();
+        assert!(create_test_dir_link(
+            &ext_container,
+            &target_dir.join("linked-container")
+        ));
+
+        // 3. External leaf skill symlink SHOULD still supply its `SKILL.md` marker.
+        let ext_leaf = scratch.path().join("external-leaf-skill");
+        fs::create_dir_all(&ext_leaf).unwrap();
+        fs::write(ext_leaf.join("SKILL.md"), "---\nname: handoff\n---\n").unwrap();
+        assert!(create_test_dir_link(&ext_leaf, &target_dir.join("linked-leaf")));
+
+        let warnings =
+            check_target_deploy_collisions(&store, "sk-cand", &target.id, "handoff-cand").unwrap();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected only the leaf symlink collision, not external container recursion: {warnings:?}"
+        );
+        assert_eq!(warnings[0].colliding_relative_path, "linked-leaf");
+    }
+
+    #[test]
+    fn codex_w8_w1_12_surface_wide_shared_to_codex_dedup_dual_roots_and_skip_missing_stale_row() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        let home = scratch.path().join("home");
+        let codex_skills = home.join(".codex").join("skills");
+        let agents_skills = home.join(".agents").join("skills");
+        fs::create_dir_all(&codex_skills).unwrap();
+        fs::create_dir_all(&agents_skills).unwrap();
+
+        // 1. Existing skill in `~/.codex/skills` must warn when deploying same-name skill to `shared:user_agents`.
+        let codex_existing = codex_skills.join("codex-alpha");
+        fs::create_dir_all(&codex_existing).unwrap();
+        fs::write(
+            codex_existing.join("SKILL.md"),
+            "---\nname: shared-collide\n---\n",
+        )
+        .unwrap();
+
+        let _cand = create_library_skill(
+            &store,
+            "sk-shared-cand",
+            "shared-alpha",
+            Some("shared-collide"),
+        );
+
+        let warnings = check_target_deploy_collisions(
+            &store,
+            "sk-shared-cand",
+            target_registry::SHARED_USER_AGENTS_TARGET_ID,
+            "shared-alpha",
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), 1, "expected Codex surface collision: {warnings:?}");
+        assert_eq!(warnings[0].target_id, "global:codex");
+        assert_eq!(warnings[0].colliding_relative_path, "codex-alpha");
+
+        // 2. One physical skill exposed through BOTH `shared:user_agents` and `global:cline`
+        //    must produce 1 warning for another skill and 0 warnings against itself!
+        let shared_target = target_registry::ensure_shared_user_agents_target(&store).unwrap();
+        let cline_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:cline".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "cline".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Cline".to_string(),
+                skills_dir: agents_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let _solo = create_library_skill(&store, "sk-solo-dual", "solo-dual", Some("dual-root"));
+        let _other = create_library_skill(&store, "sk-other-dual", "other-dual", Some("dual-root"));
+        let solo_path = agents_skills.join("solo-dual");
+        fs::create_dir_all(&solo_path).unwrap();
+        fs::write(solo_path.join("SKILL.md"), "---\nname: dual-root\n---\n").unwrap();
+
+        for (dep_id, tid) in [("dep-solo-shared", &shared_target.id), ("dep-solo-cline", &cline_target.id)] {
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: dep_id.to_string(),
+                    skill_id: "sk-solo-dual".to_string(),
+                    target_id: tid.clone(),
+                    relative_path: "solo-dual".to_string(),
+                    target_path: solo_path.to_string_lossy().to_string(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+        }
+
+        let dual_warnings = check_target_deploy_collisions(
+            &store,
+            "sk-other-dual",
+            &shared_target.id,
+            "other-dual",
+        )
+        .unwrap();
+        assert_eq!(
+            dual_warnings.len(),
+            1,
+            "single physical entry exposed via two roots must not warn twice: {dual_warnings:?}"
+        );
+
+        let self_warnings = check_target_deploy_collisions(
+            &store,
+            "sk-solo-dual",
+            &cline_target.id,
+            "solo-dual",
+        )
+        .unwrap();
+        assert!(
+            self_warnings.is_empty(),
+            "single physical entry exposed via two roots must not warn against itself: {self_warnings:?}"
+        );
+
+        // 3. Stale enabled DB row whose on-disk directory was deleted must NOT produce a phantom warning.
+        let _stale = create_library_skill(&store, "sk-stale", "stale-ghost", Some("ghost-name"));
+        let _ghost_cand =
+            create_library_skill(&store, "sk-ghost-cand", "ghost-cand", Some("ghost-name"));
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-stale-missing".to_string(),
+                skill_id: "sk-stale".to_string(),
+                target_id: shared_target.id.clone(),
+                relative_path: "stale-ghost".to_string(),
+                target_path: agents_skills.join("stale-ghost").to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let ghost_warnings = check_target_deploy_collisions(
+            &store,
+            "sk-ghost-cand",
+            &shared_target.id,
+            "ghost-cand",
+        )
+        .unwrap();
+        assert!(
+            ghost_warnings.is_empty(),
+            "missing stale deployment on an accessible local root must not produce phantom collisions: {ghost_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn r2_05_non_waking_resolver_blocks_ancestor_alias_and_over_budget_links() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let offline_root = scratch.path().join("offline_root");
+        let offline_skill = offline_root.join("child-skill");
+        fs::create_dir_all(&offline_skill).unwrap();
+        fs::write(
+            offline_skill.join("SKILL.md"),
+            "---\nname: child-skill\n---\n# Offline\n",
+        )
+        .unwrap();
+
+        let parent = scratch.path().join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        let alias = parent.join("alias");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &alias).is_err() {
+                junction::create(&offline_root, &alias).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &alias).unwrap();
+        }
+
+        let _offline = OfflineRootGuard::new(vec![offline_root.clone()]);
+        let log_guard = FsAccessLogGuard::start();
+
+        let alias_child = alias.join("child-skill");
+        assert!(matches!(
+            resolve_path_non_waking(&alias_child, false, false),
+            NonWakingPathStatus::UnavailableOffline { .. }
+        ));
+        assert_eq!(
+            inspect_dir_entry_non_waking(&alias_child),
+            SafeEntryResolution::Skip,
+            "ancestor alias to offline root must never return RealDir"
+        );
+        assert!(canonicalize_dir_non_waking(&alias_child).is_none());
+        assert!(collect_live_target_skill_dirs(&alias, false).is_empty());
+        assert!(path_points_into_stopped_wsl(&alias_child));
+
+        let offline_str = offline_root.to_string_lossy();
+        for p in log_guard.snapshot() {
+            let ps = p.to_string_lossy();
+            assert!(
+                !target_registry::same_platform_path(&ps, &offline_str)
+                    && target_registry::strip_lexical_prefix(&ps, &offline_str).is_none(),
+                "zero OS syscalls may touch offline_root, saw {}",
+                p.display()
+            );
+        }
+
+        // 17-hop chain (> MAX_LINK_HOPS = 16) must fail closed as HopLimitOrLoop
+        // and never canonicalize or report RealDir.
+        let chain_dir = scratch.path().join("hop-chain");
+        let leaf_real = chain_dir.join("real");
+        fs::create_dir_all(&leaf_real).unwrap();
+        let mut prev = leaf_real;
+        for i in 0..17 {
+            let link = chain_dir.join(format!("hop-{i}"));
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(&prev, &link).is_err() {
+                    junction::create(&prev, &link).unwrap();
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&prev, &link).unwrap();
+            }
+            prev = link;
+        }
+        assert!(matches!(
+            resolve_path_non_waking(&prev, true, false),
+            NonWakingPathStatus::HopLimitOrLoop { .. }
+        ));
+        assert_eq!(inspect_dir_entry_non_waking(&prev), SafeEntryResolution::Skip);
+        assert!(canonicalize_dir_non_waking(&prev).is_none());
+        assert!(path_points_into_stopped_wsl(&prev));
+    }
+}

@@ -1646,6 +1646,8 @@ mod local_edits_tests {
                     ownership_class: class,
                     matched_skill_id: None,
                     user_disposition: disp,
+                    owner_hint: None,
+                    link_target: None,
                     first_seen_at: 1,
                     last_seen_at: 1,
                 })

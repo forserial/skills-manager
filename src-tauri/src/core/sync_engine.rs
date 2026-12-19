@@ -1004,12 +1004,79 @@ fn put_back(backup: &Path, target: &Path) -> Result<()> {
     })
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_RENAME_NOREPLACE_UNSUPPORTED_ON_DIR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// RAII test guard forcing [`rename_noreplace`] on a real directory to take the
+/// unsupported exclusive-directory-rename failure branch (`R2-06`): on Linux
+/// and macOS it injects a raw unsupported-operation OS error from the exclusive
+/// syscall so execution enters the production Unix fallback; on Windows (which
+/// has no Unix fallback) it simulates the caller-visible `Unsupported` result.
+#[cfg(test)]
+pub(crate) struct ForceRenameNoreplaceUnsupportedOnDirGuard {
+    prev: bool,
+}
+
+#[cfg(test)]
+impl ForceRenameNoreplaceUnsupportedOnDirGuard {
+    pub(crate) fn enable() -> Self {
+        let prev = FORCE_RENAME_NOREPLACE_UNSUPPORTED_ON_DIR.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceRenameNoreplaceUnsupportedOnDirGuard {
+    fn drop(&mut self) {
+        FORCE_RENAME_NOREPLACE_UNSUPPORTED_ON_DIR.with(|flag| flag.set(self.prev));
+    }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+fn force_rename_noreplace_unsupported_on_dir() -> bool {
+    FORCE_RENAME_NOREPLACE_UNSUPPORTED_ON_DIR.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn simulated_unix_atomic_unsupported_raw_os_error() -> std::io::Error {
+    // Representative raw errno values decoded by std to `ErrorKind::Unsupported`:
+    // Linux `ENOSYS` (38) and macOS `ENOTSUP` (45).
+    #[cfg(target_os = "linux")]
+    const UNSUPPORTED_ERRNO: i32 = 38;
+    #[cfg(target_os = "macos")]
+    const UNSUPPORTED_ERRNO: i32 = 45;
+    std::io::Error::from_raw_os_error(UNSUPPORTED_ERRNO)
+}
+
+#[cfg(any(not(windows), test))]
+fn unsupported_exclusive_dir_rename_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic exclusive directory rename is not supported on this filesystem",
+    )
+}
+
 /// Move `from` to `to` only while nothing is at `to`: an entry that appeared
-/// there is never replaced, and the move fails with `AlreadyExists`.
-/// `std::fs::rename` replaces a file or a link at the destination (on Unix,
-/// an empty directory too), which would let a deployment overwrite whatever
-/// another program put at the path while it was being made.
+/// there is never replaced, and the move fails with `AlreadyExists` (or
+/// `Unsupported` when a Unix filesystem cannot guarantee an atomic exclusive
+/// directory move). `std::fs::rename` replaces a file or a link at the
+/// destination (on Unix, an empty directory too), which would let a deployment
+/// or rollback overwrite whatever another program put at the path.
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(all(windows, test))]
+    if force_rename_noreplace_unsupported_on_dir() {
+        let meta = std::fs::symlink_metadata(from)?;
+        let is_real_dir = meta.file_type().is_dir()
+            && !meta.file_type().is_symlink()
+            && entry_kind(from).unwrap_or(EntryKind::Other) == EntryKind::Other;
+        if is_real_dir {
+            return Err(unsupported_exclusive_dir_rename_error());
+        }
+    }
+
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
@@ -1024,37 +1091,103 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        use std::io::ErrorKind;
-        // A link made again with the same pointee, or a file hard-linked, takes
-        // the new name atomically or fails with EEXIST; only then is the old
-        // name dropped.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            #[cfg(test)]
+            let atomic_result = if force_rename_noreplace_unsupported_on_dir() {
+                Err(simulated_unix_atomic_unsupported_raw_os_error())
+            } else {
+                rename_noreplace_unix_atomic(from, to)
+            };
+            #[cfg(not(test))]
+            let atomic_result = rename_noreplace_unix_atomic(from, to);
+
+            match atomic_result {
+                // Fall back only when the kernel or filesystem lacks atomic
+                // no-replace rename (ENOSYS / ENOTSUP / EINVAL), never on EEXIST
+                // or a NUL-byte CString error.
+                Err(err)
+                    if err.raw_os_error().is_some()
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                        ) => {}
+                moved => return moved,
+            }
+        }
+
+        // Portable atomic fallbacks when RENAME_NOREPLACE / RENAME_EXCL is
+        // unavailable (`R2-06`):
+        // - Symlinks: POSIX `symlink(2)` fails atomically with EEXIST.
+        // - Regular files: POSIX `link(2)` fails atomically with EEXIST.
+        // - Directories (and any other entry kind): NEVER fall back to
+        //   replacing `std::fs::rename(from, to)`; fail closed with
+        //   `ErrorKind::Unsupported` so callers retain and report the backup.
         let file_type = std::fs::symlink_metadata(from)?.file_type();
         #[cfg(unix)]
-        {
-            if file_type.is_symlink() {
-                std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
-                return std::fs::remove_file(from);
-            }
+        if file_type.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(from)?, to)?;
+            return std::fs::remove_file(from);
         }
         if file_type.is_file() {
-            match std::fs::hard_link(from, to) {
-                Ok(()) => return std::fs::remove_file(from),
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => return Err(err),
-                // A volume without hard links: look, then rename, as below.
-                Err(_) => {}
-            }
+            std::fs::hard_link(from, to)?;
+            return std::fs::remove_file(from);
         }
-        // rename(2) never puts a directory over a file, a link or a non-empty
-        // directory, but it does replace an empty one: look first. Only an
-        // empty directory made in the instant between could still go, and it
-        // holds nothing to lose.
-        match std::fs::symlink_metadata(to) {
-            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-        std::fs::rename(from, to)
+        Err(unsupported_exclusive_dir_rename_error())
     }
+}
+
+/// Kernel-atomic `renameat2(..., RENAME_NOREPLACE)` on Linux (`R2-06`): fails
+/// with `EEXIST` (`ErrorKind::AlreadyExists`) when anything—including an empty
+/// directory—already exists at `to`. The `libc` crate is not a dependency, so
+/// the symbol is declared directly.
+#[cfg(target_os = "linux")]
+fn rename_noreplace_unix_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn renameat2(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    if unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Kernel-atomic `renamex_np(..., RENAME_EXCL)` on macOS (`R2-06`): fails with
+/// `EEXIST` (`ErrorKind::AlreadyExists`) when anything—including an empty
+/// directory—already exists at `to`. The `libc` crate is not a dependency, so
+/// the symbol is declared directly.
+#[cfg(target_os = "macos")]
+fn rename_noreplace_unix_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `path` as a NUL-terminated wide string for a Win32 call, made absolute and

@@ -153,10 +153,32 @@ fn read_db_snapshot_fingerprint(
     })
 }
 
+/// Ensure a private snapshot copy inside our disposable temp directory is
+/// owner-writable even when the source database or WAL had its OS read-only
+/// attribute/mode set (`R2-02`), without ever touching the source file.
+fn make_private_snapshot_writable(path: &Path) -> std::io::Result<()> {
+    let mut perms = std::fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o600);
+    }
+    #[cfg(not(unix))]
+    {
+        perms.set_readonly(false);
+    }
+    std::fs::set_permissions(path, perms)
+}
+
 fn clear_snapshot_files(snapshot_db: &Path) {
-    let _ = std::fs::remove_file(snapshot_db);
-    let _ = std::fs::remove_file(sidecar_path(snapshot_db, "-wal"));
-    let _ = std::fs::remove_file(sidecar_path(snapshot_db, "-shm"));
+    for path in [
+        snapshot_db.to_path_buf(),
+        sidecar_path(snapshot_db, "-wal"),
+        sidecar_path(snapshot_db, "-shm"),
+    ] {
+        let _ = make_private_snapshot_writable(&path);
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 /// Capture an ACID-consistent standalone SQLite copy of an active database into
@@ -412,9 +434,10 @@ impl SkillStore {
         })
     }
 
-    /// Open an existing SQLite database strictly read-only without running
-    /// migrations, WAL pragmas, `.secret.key` creation, audit recovery, or
-    /// creating `-shm` sidecars in the live library (`CODEX-W2-24`, `R2-14`).
+    /// Open an existing SQLite database strictly read-only without mutating the
+    /// live database file, running WAL pragmas on it, creating `.secret.key`,
+    /// running audit recovery, or creating `-shm` sidecars in the live library
+    /// (`CODEX-W2-24`, `R2-14`).
     ///
     /// - When `-shm` already exists (an active WAL session is open), takes an
     ///   ACID-consistent snapshot via `VACUUM INTO` over a read-only connection
@@ -425,6 +448,10 @@ impl SkillStore {
     ///   directory inside a bounded fingerprint-verification loop so a mid-copy
     ///   WAL checkpoint triggers a consistent retry (or active-DB fallback)
     ///   while quiescent previews create zero `-shm` files in `--skills-root`.
+    /// - Runs supported migrations on the private disposable snapshot copy
+    ///   before enabling `PRAGMA query_only = ON`, so pre-upgrade databases
+    ///   (e.g. `v10`) can serve current read-only queries without altering the
+    ///   live database on disk (`CODEX-W8-W1-9`).
     pub fn open_read_only(db_path: &Path) -> Result<Self> {
         const MAX_SNAPSHOT_ATTEMPTS: usize = 8;
 
@@ -454,6 +481,7 @@ impl SkillStore {
             }
 
             std::fs::copy(db_path, &snapshot_db)?;
+            make_private_snapshot_writable(&snapshot_db)?;
 
             #[cfg(test)]
             invoke_after_ro_main_copy_hook(db_path)?;
@@ -461,7 +489,9 @@ impl SkillStore {
             let mut sidecar_vanished = false;
             if fp_before.wal_exists || wal_path.exists() {
                 match std::fs::copy(&wal_path, &snapshot_wal) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        make_private_snapshot_writable(&snapshot_wal)?;
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         sidecar_vanished = true;
                     }
@@ -491,14 +521,26 @@ impl SkillStore {
             }
         }
 
+        // Normalize permissions on the private snapshot copy (never the source
+        // DB) in case `VACUUM INTO` or a copy inherited a read-only attribute.
+        make_private_snapshot_writable(&snapshot_db)?;
+        if snapshot_wal.exists() {
+            make_private_snapshot_writable(&snapshot_wal)?;
+        }
+
         // Open the private snapshot copy read-write solely so SQLite can
         // recover committed `-wal` frames into a temp `-shm` inside
-        // `snapshot_dir`, then lock the connection with `PRAGMA query_only`.
+        // `snapshot_dir` and bring the disposable copy up to the current
+        // schema (never touching the live database file), then lock the
+        // connection with `PRAGMA query_only`.
         let conn = Connection::open_with_flags(
             &snapshot_db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        super::migrations::run_migrations(&conn)?;
+        super::fork_schema::ensure_fork_schema(&conn)?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
 
         let key_path = db_path
@@ -1661,17 +1703,41 @@ impl SkillStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub fn ensure_scenario_skill_tool_defaults(
-        &self,
+    pub(crate) fn get_active_scenario_id_in_conn(
+        conn: &Connection,
+    ) -> rusqlite::Result<Option<String>> {
+        let mut stmt =
+            conn.prepare("SELECT scenario_id FROM active_scenario WHERE key = 'current'")?;
+        let mut rows = stmt.query_map([], |row| row.get::<_, Option<String>>(0))?;
+        match rows.next() {
+            Some(row) => row,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn is_skill_in_scenario_in_conn(
+        conn: &Connection,
+        scenario_id: &str,
+        skill_id: &str,
+    ) -> rusqlite::Result<bool> {
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scenario_skills WHERE scenario_id = ?1 AND skill_id = ?2)",
+            params![scenario_id, skill_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub(crate) fn ensure_scenario_skill_tool_defaults_in_conn(
+        conn: &Connection,
         scenario_id: &str,
         skill_id: &str,
         tools: &[String],
-    ) -> Result<()> {
+    ) -> rusqlite::Result<()> {
         if tools.is_empty() {
             return Ok(());
         }
 
-        let conn = self.conn.lock().unwrap();
         let mut existing_stmt = conn.prepare(
             "SELECT tool
              FROM scenario_skill_tools
@@ -1685,25 +1751,51 @@ impl SkillStore {
             .into_iter()
             .collect();
 
-        let missing_tools: Vec<&String> = tools
-            .iter()
-            .filter(|tool| !existing_tools.contains(*tool))
-            .collect();
-        if missing_tools.is_empty() {
-            return Ok(());
-        }
-
-        let tx = conn.unchecked_transaction()?;
         let now = chrono::Utc::now().timestamp_millis();
-
-        for tool in missing_tools {
-            tx.execute(
+        for tool in tools {
+            if existing_tools.contains(tool) {
+                continue;
+            }
+            conn.execute(
                 "INSERT OR IGNORE INTO scenario_skill_tools (scenario_id, skill_id, tool, enabled, updated_at)
                  VALUES (?1, ?2, ?3, 1, ?4)",
                 params![scenario_id, skill_id, tool, now],
             )?;
         }
+        Ok(())
+    }
 
+    pub(crate) fn set_scenario_skill_tool_enabled_in_conn(
+        conn: &Connection,
+        scenario_id: &str,
+        skill_id: &str,
+        tool: &str,
+        enabled: bool,
+    ) -> rusqlite::Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO scenario_skill_tools (scenario_id, skill_id, tool, enabled, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(scenario_id, skill_id, tool)
+             DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+            params![scenario_id, skill_id, tool, enabled, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn ensure_scenario_skill_tool_defaults(
+        &self,
+        scenario_id: &str,
+        skill_id: &str,
+        tools: &[String],
+    ) -> Result<()> {
+        if tools.is_empty() {
+            return Ok(());
+        }
+
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        Self::ensure_scenario_skill_tool_defaults_in_conn(&tx, scenario_id, skill_id, tools)?;
         tx.commit()?;
         Ok(())
     }
@@ -1716,14 +1808,7 @@ impl SkillStore {
         enabled: bool,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        conn.execute(
-            "INSERT INTO scenario_skill_tools (scenario_id, skill_id, tool, enabled, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(scenario_id, skill_id, tool)
-             DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
-            params![scenario_id, skill_id, tool, enabled, now],
-        )?;
+        Self::set_scenario_skill_tool_enabled_in_conn(&conn, scenario_id, skill_id, tool, enabled)?;
         Ok(())
     }
 
@@ -2708,5 +2793,291 @@ mod active_scenario_tests {
             !sidecar_path(&quiescent_db, "-shm").exists(),
             "quiescent WAL-only open_read_only must not create -shm in --skills-root"
         );
+    }
+
+    #[test]
+    fn open_read_only_migrates_disposable_v10_snapshot_without_touching_live_db() {
+        let tmp = tempdir().unwrap();
+        let live_dir = tmp.path().join("v10-live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let live_db = live_dir.join("skills-manager.db");
+
+        // Create a real v10-schema SQLite database (target_entries lacks
+        // `owner_hint` and `link_target`, `discovered_skills` has a legacy row,
+        // and `PRAGMA user_version = 10`).
+        {
+            let seed_store = SkillStore::new(&live_db).unwrap();
+            drop(seed_store);
+
+            let conn = Connection::open(&live_db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;")
+                .unwrap();
+            conn.execute_batch(
+                r#"
+                DROP TABLE target_entries;
+                CREATE TABLE target_entries (
+                    id TEXT PRIMARY KEY,
+                    target_id TEXT NOT NULL REFERENCES deployment_targets(id) ON DELETE CASCADE,
+                    relative_path TEXT NOT NULL,
+                    found_path TEXT NOT NULL,
+                    frontmatter_name TEXT,
+                    fingerprint TEXT,
+                    ownership_class TEXT NOT NULL,
+                    matched_skill_id TEXT REFERENCES skills(id) ON DELETE SET NULL,
+                    user_disposition TEXT NOT NULL DEFAULT 'inbox',
+                    first_seen_at INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL,
+                    UNIQUE(target_id, relative_path)
+                );
+
+                INSERT INTO deployment_targets (
+                    id, kind, agent_key, instance_key, project_id, display_name,
+                    skills_dir, normalized_skills_dir, disabled_dir, recursive_scan,
+                    sync_mode_override, auto_link_identical, discovery_source,
+                    enabled, hidden, created_at, updated_at
+                ) VALUES (
+                    'global:claude_code', 'global_agent', 'claude_code', NULL, NULL, 'Claude Code',
+                    'C:\Users\me\.claude\skills', 'c:/users/me/.claude/skills', NULL, 0,
+                    NULL, 0, 'builtin', 1, 0, 10, 10
+                );
+
+                INSERT INTO target_entries (
+                    id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
+                    ownership_class, matched_skill_id, user_disposition, first_seen_at, last_seen_at
+                ) VALUES (
+                    'entry-v10', 'global:claude_code', 'local-skill', 'C:\Users\me\.claude\skills\local-skill',
+                    'local-skill', 'fp-1', 'agent_authored', NULL, 'inbox', 50, 60
+                );
+
+                INSERT INTO discovered_skills (id, tool, found_path, name_guess, fingerprint, found_at)
+                VALUES ('disc-v10', 'openclaw', 'C:\Users\me\.openclaw\skills\stale', 'stale', 'fp-stale', 10);
+
+                PRAGMA user_version = 10;
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Remove `.secret.key` if `SkillStore::new` created it so we can assert
+        // `open_read_only` creates zero files or sidecars in `live_dir`.
+        let _ = std::fs::remove_file(live_dir.join(".secret.key"));
+
+        let dir_inventory = |dir: &Path| -> Vec<(String, u64)> {
+            let mut entries: Vec<(String, u64)> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.file_name().to_string_lossy().to_string(),
+                        e.metadata().unwrap().len(),
+                    )
+                })
+                .collect();
+            entries.sort();
+            entries
+        };
+        let inventory_before = dir_inventory(&live_dir);
+
+        // Open read-only snapshot and execute current v11 entry queries.
+        let ro_store = SkillStore::open_read_only(&live_db).unwrap();
+        let entries = ro_store.list_target_entries(None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "entry-v10");
+        assert_eq!(entries[0].owner_hint, None);
+        assert_eq!(entries[0].link_target, None);
+
+        let inbox =
+            crate::commands::inbox::list_inbox_items_internal(&ro_store, None, false, false)
+                .unwrap();
+        assert_eq!(inbox.items.len(), 1);
+        assert_eq!(inbox.items[0].id, "entry-v10");
+
+        // Snapshot connection must remain read-only (`PRAGMA query_only = ON`).
+        assert!(
+            ro_store.set_setting("should_fail", "1").is_err(),
+            "open_read_only snapshot must enforce PRAGMA query_only = ON"
+        );
+        drop(ro_store);
+
+        // Live database directory and file contents must be completely untouched.
+        assert_eq!(dir_inventory(&live_dir), inventory_before);
+
+        let verify_conn = Connection::open_with_flags(
+            &live_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let live_version: u32 = verify_conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(live_version, 10, "live DB user_version must remain 10");
+
+        let live_disc_count: i64 = verify_conn
+            .query_row("SELECT COUNT(*) FROM discovered_skills", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            live_disc_count, 1,
+            "live DB discovered_skills rows must remain intact"
+        );
+
+        let has_owner_hint = verify_conn
+            .prepare("PRAGMA table_info(target_entries)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .iter()
+            .any(|col| col == "owner_hint");
+        assert!(
+            !has_owner_hint,
+            "live v10 DB target_entries must not have owner_hint added"
+        );
+    }
+
+    #[test]
+    fn r2_02_open_read_only_handles_os_readonly_v10_db_preserving_source() {
+        struct RestoreWritableGuard(PathBuf);
+        impl Drop for RestoreWritableGuard {
+            fn drop(&mut self) {
+                if let Ok(meta) = std::fs::metadata(&self.0) {
+                    let mut perms = meta.permissions();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        perms.set_mode(perms.mode() | 0o600);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        perms.set_readonly(false);
+                    }
+                    let _ = std::fs::set_permissions(&self.0, perms);
+                }
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let live_dir = tmp.path().join("v10-ro-live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let live_db = live_dir.join("skills-manager.db");
+
+        {
+            let seed_store = SkillStore::new(&live_db).unwrap();
+            drop(seed_store);
+
+            let conn = Connection::open(&live_db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;")
+                .unwrap();
+            conn.execute_batch(
+                r#"
+                DROP TABLE target_entries;
+                CREATE TABLE target_entries (
+                    id TEXT PRIMARY KEY,
+                    target_id TEXT NOT NULL REFERENCES deployment_targets(id) ON DELETE CASCADE,
+                    relative_path TEXT NOT NULL,
+                    found_path TEXT NOT NULL,
+                    frontmatter_name TEXT,
+                    fingerprint TEXT,
+                    ownership_class TEXT NOT NULL,
+                    matched_skill_id TEXT REFERENCES skills(id) ON DELETE SET NULL,
+                    user_disposition TEXT NOT NULL DEFAULT 'inbox',
+                    first_seen_at INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL,
+                    UNIQUE(target_id, relative_path)
+                );
+                INSERT INTO deployment_targets (
+                    id, kind, agent_key, instance_key, project_id, display_name,
+                    skills_dir, normalized_skills_dir, disabled_dir, recursive_scan,
+                    sync_mode_override, auto_link_identical, discovery_source,
+                    enabled, hidden, created_at, updated_at
+                ) VALUES (
+                    'shared:user_agents', 'shared_dir', 'agents_shared', NULL, NULL,
+                    'Shared User Agents', '/tmp/shared-ro', '/tmp/shared-ro', NULL, 0,
+                    NULL, 0, 'builtin', 1, 0, 1000, 1000
+                );
+                INSERT INTO target_entries (
+                    id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
+                    ownership_class, matched_skill_id, user_disposition, first_seen_at, last_seen_at
+                ) VALUES (
+                    'entry-v10-ro', 'shared:user_agents', 'demo-skill', '/tmp/shared-ro/demo-skill',
+                    'demo-skill', 'fp-ro', 'agent_authored', NULL, 'inbox', 1000, 1000
+                );
+                INSERT INTO discovered_skills (
+                    id, tool, found_path, name_guess, fingerprint, found_at
+                ) VALUES (
+                    'disc-v10-ro', 'claude_code', '/tmp/claude/demo', 'demo', 'fp-ro', 1000
+                );
+                PRAGMA user_version = 10;
+                "#,
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_file(live_dir.join(".secret.key"));
+
+        let _restore_guard = RestoreWritableGuard(live_db.clone());
+        {
+            let mut perms = std::fs::metadata(&live_db).unwrap().permissions();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(0o444);
+            }
+            #[cfg(not(unix))]
+            {
+                perms.set_readonly(true);
+            }
+            std::fs::set_permissions(&live_db, perms).unwrap();
+        }
+        assert!(
+            std::fs::metadata(&live_db).unwrap().permissions().readonly(),
+            "source v10 DB fixture must be marked OS read-only"
+        );
+
+        let bytes_before = std::fs::read(&live_db).unwrap();
+        let mut names_before: Vec<String> = std::fs::read_dir(&live_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names_before.sort();
+
+        let ro_store = SkillStore::open_read_only(&live_db)
+            .expect("open_read_only must migrate a private owner-writable copy of an OS read-only v10 DB");
+        let entries = ro_store.list_target_entries(None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "entry-v10-ro");
+        assert_eq!(entries[0].owner_hint, None);
+        assert_eq!(entries[0].link_target, None);
+
+        let inbox =
+            crate::commands::inbox::list_inbox_items_internal(&ro_store, None, false, false)
+                .unwrap();
+        assert_eq!(inbox.items.len(), 1);
+        assert_eq!(inbox.items[0].id, "entry-v10-ro");
+        assert!(ro_store.set_setting("ro_check", "1").is_err());
+        drop(ro_store);
+
+        // Source DB remains read-only, byte-identical, user_version=10, discovered_skills intact.
+        assert!(std::fs::metadata(&live_db).unwrap().permissions().readonly());
+        assert_eq!(std::fs::read(&live_db).unwrap(), bytes_before);
+        let mut names_after: Vec<String> = std::fs::read_dir(&live_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names_after.sort();
+        assert_eq!(names_after, names_before);
+
+        let verify_conn = Connection::open_with_flags(
+            &live_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let version: u32 = verify_conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 10);
+        let disc_count: i64 = verify_conn
+            .query_row("SELECT COUNT(*) FROM discovered_skills", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(disc_count, 1);
     }
 }

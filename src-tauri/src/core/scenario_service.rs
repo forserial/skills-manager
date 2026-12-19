@@ -944,15 +944,24 @@ pub(crate) fn recorded_target_is_current(
 /// item 5). Outside the batch, rows of other agents only ever adopt, so there
 /// the gap costs a refusal or an extra row, never a deletion.
 pub(crate) fn ownership_key(path: &Path, memo: &mut HashMap<PathBuf, PathBuf>) -> PathBuf {
+    let raw_str = path.to_string_lossy();
+    if super::skill_identity::is_offline_or_stopped_wsl_path(&raw_str).is_some() {
+        return path.to_path_buf();
+    }
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return path.to_path_buf();
     };
+    let parent_str = parent.to_string_lossy();
+    if super::skill_identity::is_offline_or_stopped_wsl_path(&parent_str).is_some() {
+        return path.to_path_buf();
+    }
     // Rows share a handful of skills directories, so memoizing the parent keeps
     // this to a few syscalls no matter how large the library is.
     let canonical_parent = match memo.get(parent) {
         Some(cached) => cached.clone(),
         None => {
-            let resolved = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+            let resolved = super::skill_identity::canonicalize_dir_non_waking(parent)
+                .unwrap_or_else(|| parent.to_path_buf());
             memo.insert(parent.to_path_buf(), resolved.clone());
             resolved
         }
@@ -2434,25 +2443,128 @@ pub fn set_active_preset_tool_toggles(
     let members = store
         .get_skill_ids_for_scenario(&active_id)
         .map_err(AppError::db)?;
-    let skill_ids: Vec<&String> = skill_ids.iter().filter(|id| members.contains(id)).collect();
-    if skill_ids.is_empty() || tool_keys.is_empty() {
+    let filtered: Vec<String> = skill_ids
+        .iter()
+        .filter(|id| members.contains(*id))
+        .cloned()
+        .collect();
+    if filtered.is_empty() || tool_keys.is_empty() {
         return Ok(());
     }
+    sync_metadata::with_repo_lock("set skill tool toggle", || {
+        set_active_preset_tool_toggles_unlocked_inner(store, &active_id, &filtered, tool_keys, enabled)
+    })
+    .map_err(AppError::db)
+}
+
+/// Metadata handle returned by [`set_active_preset_tool_toggle_in_conn`] so
+/// the caller can flush the active scenario's `.skills-manager/` YAML file
+/// after the SQLite transaction commits while still holding `RepoLock` (`R2-10`).
+#[derive(Debug, Clone)]
+pub(crate) struct ActivePresetToggleWrite {
+    pub scenario_id: String,
+    pub skill_id: String,
+    pub tool_key: String,
+}
+
+/// Update the active preset's `scenario_skill_tools` toggle directly on the
+/// caller's SQLite transaction (`&rusqlite::Connection`) so any SQLite failure
+/// rolls back the deployment/undeployment atomically (`R2-10`).
+///
+/// Returns `Ok(Some(..))` when `skill_id` belongs to the active preset and its
+/// toggle row was updated (caller should flush scenario YAML via
+/// [`flush_active_preset_toggle_metadata_unlocked`] after commit).
+pub(crate) fn set_active_preset_tool_toggle_in_conn(
+    conn: &rusqlite::Connection,
+    adapter_keys: &[String],
+    skill_id: &str,
+    tool_key: &str,
+    enabled: bool,
+) -> rusqlite::Result<Option<ActivePresetToggleWrite>> {
+    let Some(active_id) = SkillStore::get_active_scenario_id_in_conn(conn)? else {
+        return Ok(None);
+    };
+    if !SkillStore::is_skill_in_scenario_in_conn(conn, &active_id, skill_id)? {
+        return Ok(None);
+    }
+    SkillStore::ensure_scenario_skill_tool_defaults_in_conn(
+        conn,
+        &active_id,
+        skill_id,
+        adapter_keys,
+    )?;
+    SkillStore::set_scenario_skill_tool_enabled_in_conn(
+        conn, &active_id, skill_id, tool_key, enabled,
+    )?;
+    Ok(Some(ActivePresetToggleWrite {
+        scenario_id: active_id,
+        skill_id: skill_id.to_string(),
+        tool_key: tool_key.to_string(),
+    }))
+}
+
+/// Flush the `.skills-manager/` scenario YAML file for an already-committed
+/// [`ActivePresetToggleWrite`] while the caller holds `RepoLock` (`R2-10`).
+pub(crate) fn flush_active_preset_toggle_metadata_unlocked(
+    store: &SkillStore,
+    write: &ActivePresetToggleWrite,
+) -> Result<(), AppError> {
+    sync_metadata::write_scenario_skill_unlocked(
+        store,
+        &write.scenario_id,
+        &write.skill_id,
+        std::slice::from_ref(&write.tool_key),
+    )
+    .map_err(AppError::db)
+}
+
+/// Lock-aware variant of [`set_active_preset_tool_toggles`] for callers that
+/// already hold `RepoLock` (e.g., via `TargetMutationLock`), preventing
+/// recursive `RepoLock` re-acquisition.
+#[allow(dead_code)]
+pub(crate) fn set_active_preset_tool_toggles_unlocked(
+    store: &SkillStore,
+    skill_ids: &[String],
+    tool_keys: &[String],
+    enabled: bool,
+) -> Result<(), AppError> {
+    let Ok(Some(active_id)) = store.get_active_scenario_id() else {
+        return Ok(());
+    };
+    let members = store
+        .get_skill_ids_for_scenario(&active_id)
+        .map_err(AppError::db)?;
+    let filtered: Vec<String> = skill_ids
+        .iter()
+        .filter(|id| members.contains(*id))
+        .cloned()
+        .collect();
+    if filtered.is_empty() || tool_keys.is_empty() {
+        return Ok(());
+    }
+    set_active_preset_tool_toggles_unlocked_inner(store, &active_id, &filtered, tool_keys, enabled)
+        .map_err(AppError::db)
+}
+
+fn set_active_preset_tool_toggles_unlocked_inner(
+    store: &SkillStore,
+    active_id: &str,
+    skill_ids: &[String],
+    tool_keys: &[String],
+    enabled: bool,
+) -> anyhow::Result<()> {
     let adapter_keys: Vec<String> = tool_adapters::enabled_installed_adapters(store)
         .iter()
         .map(|a| a.key.clone())
         .collect();
-    sync_metadata::with_repo_lock("set skill tool toggle", || {
-        for skill_id in skill_ids {
-            store.ensure_scenario_skill_tool_defaults(&active_id, skill_id, &adapter_keys)?;
-            for tool in tool_keys {
-                store.set_scenario_skill_tool_enabled(&active_id, skill_id, tool, enabled)?;
-            }
-            sync_metadata::write_scenario_skill_unlocked(store, &active_id, skill_id, tool_keys)?;
+    for skill_id in skill_ids {
+        store.ensure_scenario_skill_tool_defaults(active_id, skill_id, &adapter_keys)?;
+        for tool in tool_keys {
+            store.set_scenario_skill_tool_enabled(active_id, skill_id, tool, enabled)?;
         }
-        Ok(())
-    })
-    .map_err(AppError::db)
+        sync_metadata::write_scenario_skill_unlocked(store, active_id, skill_id, tool_keys)?;
+    }
+    Ok(())
 }
 
 /// Apply a batch of `(skill_id × tool_key)` pairs in either Add or Remove mode

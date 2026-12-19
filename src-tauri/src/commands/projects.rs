@@ -533,6 +533,8 @@ fn reconcile_single_target_entries_in_conn(
                     ownership_class: entry.ownership_class,
                     matched_skill_id: entry.matched_skill_id.clone(),
                     user_disposition: entry.user_disposition,
+                    owner_hint: entry.owner_hint.clone(),
+                    link_target: entry.link_target.clone(),
                     first_seen_at: entry.first_seen_at,
                     last_seen_at: now,
                 };
@@ -672,6 +674,8 @@ fn reconcile_single_target_entries_in_conn(
                     ownership_class: OwnershipClass::ThirdParty,
                     matched_skill_id: None,
                     user_disposition: UserDisposition::Inbox,
+                    owner_hint: None,
+                    link_target: None,
                     first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
                     last_seen_at: now,
                 };
@@ -717,6 +721,8 @@ fn reconcile_single_target_entries_in_conn(
                 ownership_class: OwnershipClass::AgentAuthored,
                 matched_skill_id: None,
                 user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
                 first_seen_at: existing_entry.map(|e| e.first_seen_at).unwrap_or(now),
                 last_seen_at: now,
             };
@@ -842,6 +848,28 @@ fn parse_proc_reconcile_token(raw: &str) -> Option<(&str, u64)> {
     let (boot_id, gen_str) = raw.rsplit_once(':')?;
     let gen = gen_str.parse::<u64>().ok()?;
     Some((boot_id, gen))
+}
+
+/// Increment `project_reconcile_epoch:<project_id>` inside an active SQLite
+/// write transaction so any in-flight workspace scan started before a direct
+/// `target_deploy` mutation is rejected as stale (`AGY-W8-W1-2`, `CODEX-W8-W1-7`).
+pub(crate) fn bump_project_reconcile_epoch_in_conn(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+) -> rusqlite::Result<u64> {
+    let epoch_key = project_reconcile_epoch_key(project_id);
+    let current_epoch: u64 = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            rusqlite::params![&epoch_key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let next_epoch = current_epoch.saturating_add(1);
+    write_project_reconcile_markers(conn, project_id, next_epoch, "", 0)?;
+    Ok(next_epoch)
 }
 
 fn write_project_reconcile_markers(
