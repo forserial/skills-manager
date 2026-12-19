@@ -351,7 +351,13 @@ pub fn classify_deployment_sync(
     classify_deployment_sync_records_with_store(store, &deployment, &target, &skill)
 }
 
-/// Classify all tracked deployments under `target_id` (read-only).
+/// Classify all active tracked deployments under `target_id` (read-only).
+///
+/// Disabled deployment rows (`!deployment.enabled`, such as project skills parked under
+/// `skills-disabled`) are excluded so they cannot fail active `target.skills_dir` containment
+/// or pollute active target sync status. Parent target enablement is intentionally NOT
+/// filtered here so explicit status queries on a named paused target still classify retained
+/// enabled deployments; aggregate callers filter disabled targets themselves.
 pub fn classify_target_deployments(
     store: &SkillStore,
     target_id: &str,
@@ -359,18 +365,19 @@ pub fn classify_target_deployments(
     let target = store
         .get_deployment_target(target_id)?
         .with_context(|| format!("deployment target not found: {target_id}"))?;
-    if !target.enabled {
-        return Ok(Vec::new());
-    }
-    let deployments = store.list_deployments_for_target(target_id)?;
-    if deployments.is_empty() {
+    let enabled_deployments: Vec<DeploymentRecord> = store
+        .list_deployments_for_target(target_id)?
+        .into_iter()
+        .filter(|dep| dep.enabled)
+        .collect();
+    if enabled_deployments.is_empty() {
         return Ok(Vec::new());
     }
     // Lexical non-waking WSL check BEFORE touching disk (`AGY-W2-2`, `CODEX-W2-8`).
     hermes_profiles::ensure_wsl_path_running(&target.skills_dir)?;
 
-    let mut statuses = Vec::with_capacity(deployments.len());
-    for deployment in deployments {
+    let mut statuses = Vec::with_capacity(enabled_deployments.len());
+    for deployment in enabled_deployments {
         let skill = store
             .get_skill_by_id(&deployment.skill_id)?
             .with_context(|| {

@@ -6599,4 +6599,105 @@ mod project_plan_tests {
             err.message
         );
     }
+
+    #[test]
+    fn m3_inbox_keeps_active_copy_with_disabled_sibling() {
+        let fx = fixture(&["claude_code"]);
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let active = library_skill(&fx, "s-m3-active", "active-copy", "# Active v1\n");
+        let sibling = library_skill(&fx, "s-m3-sibling", "sibling-copy", "# Sibling v1\n");
+
+        export_skill_to_project_internal(
+            &fx.store,
+            active.id.clone(),
+            fx.project_id.clone(),
+            Some(vec!["claude_code".into()]),
+        )
+        .unwrap();
+        export_skill_to_project_internal(
+            &fx.store,
+            sibling.id.clone(),
+            fx.project_id.clone(),
+            Some(vec!["claude_code".into()]),
+        )
+        .unwrap();
+
+        let targets = fx
+            .store
+            .list_deployment_targets()
+            .unwrap()
+            .into_iter()
+            .filter(|t| {
+                t.project_id.as_deref() == Some(fx.project_id.as_str())
+                    && t.agent_key == "claude_code"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(targets.len(), 1, "expected one Claude Code project target");
+        let project_target = &targets[0];
+        assert!(project_target.enabled);
+        assert!(
+            project_target.sync_mode_override.is_none(),
+            "ordinary project target should use default null sync_mode_override"
+        );
+
+        let active_md = fx.repo.join(".claude/skills/active-copy/SKILL.md");
+        fs::write(&active_md, "# Active edited on disk\n").unwrap();
+
+        // Disable the sibling copy so reconciliation moves it to `.claude/skills-disabled/sibling-copy`
+        // and records `enabled = false` with `target_path` under `skills-disabled`.
+        toggle_project_skill_internal(
+            &fx.store,
+            &fx.project_id,
+            "sibling-copy",
+            "claude_code",
+            false,
+        )
+        .unwrap();
+
+        let recorded_deps = fx
+            .store
+            .list_deployments_for_target(&project_target.id)
+            .unwrap();
+        assert_eq!(recorded_deps.len(), 2);
+        let active_dep = recorded_deps
+            .iter()
+            .find(|d| d.skill_id == active.id)
+            .expect("active deployment row");
+        let disabled_dep = recorded_deps
+            .iter()
+            .find(|d| d.skill_id == sibling.id)
+            .expect("disabled sibling deployment row");
+        assert!(active_dep.enabled);
+        assert!(!disabled_dep.enabled);
+        assert!(
+            disabled_dep.target_path.contains("skills-disabled"),
+            "expected disabled sibling path under skills-disabled, got: {}",
+            disabled_dep.target_path
+        );
+
+        let direct_status = crate::commands::target_sync::classify_deployment_sync_internal(
+            &fx.store,
+            &active_dep.id,
+        )
+        .unwrap();
+        assert_eq!(direct_status.state, target_sync::TargetSyncState::TargetEdited);
+
+        let target_statuses = crate::commands::target_sync::classify_target_deployments_internal(
+            &fx.store,
+            &project_target.id,
+        )
+        .unwrap();
+        assert_eq!(
+            target_statuses.len(),
+            1,
+            "disabled sibling must be excluded without aborting active copy classification: {target_statuses:?}"
+        );
+        assert_eq!(target_statuses[0].deployment_id, active_dep.id);
+        assert_eq!(target_statuses[0].skill_id, active.id);
+        assert_eq!(
+            target_statuses[0].state,
+            target_sync::TargetSyncState::TargetEdited
+        );
+    }
 }

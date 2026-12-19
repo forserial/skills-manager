@@ -1814,3 +1814,123 @@ fn deployment_sync_status_reports_authoritative_convert_to_symlink_eligibility()
         .unwrap_or("")
         .contains("Antigravity"));
 }
+
+#[test]
+fn m3_explicit_status_keeps_paused_target_inventory() {
+    let fx = Fixture::new();
+    let skill = fx.create_skill("s-m3-paused", "paused-skill", "local", &[("SKILL.md", "# v1\n")]);
+
+    let profile_root = fx.scratch.path().join("hermes-paused").join("skills");
+    let profile_target = fx.create_target(
+        "instance:hermes:profile:paused-m3",
+        TargetKind::AgentInstance,
+        "hermes",
+        &profile_root,
+        Some("copy"),
+        false,
+    );
+    let dep = fx.deploy_copy("dep-m3-paused", &skill, &profile_target, "paused-skill");
+
+    // Pause the target (`target.enabled = false`) while keeping the retained enabled copy.
+    crate::commands::inbox::set_deployment_target_enabled_internal(
+        &fx.store,
+        &profile_target.id,
+        false,
+    )
+    .unwrap();
+    assert!(
+        !fx.store
+            .get_deployment_target(&profile_target.id)
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+
+    // Explicit target status through the command boundary MUST still classify retained copies.
+    let in_sync_statuses = crate::commands::target_sync::classify_target_deployments_internal(
+        &fx.store,
+        &profile_target.id,
+    )
+    .unwrap();
+    assert_eq!(in_sync_statuses.len(), 1);
+    assert_eq!(in_sync_statuses[0].deployment_id, dep.id);
+    assert_eq!(in_sync_statuses[0].state, TargetSyncState::InSync);
+
+    fs::write(PathBuf::from(&dep.target_path).join("SKILL.md"), "# v2 target edit\n").unwrap();
+    let edited_statuses = crate::commands::target_sync::classify_target_deployments_internal(
+        &fx.store,
+        &profile_target.id,
+    )
+    .unwrap();
+    assert_eq!(edited_statuses.len(), 1);
+    assert_eq!(edited_statuses[0].deployment_id, dep.id);
+    assert_eq!(edited_statuses[0].state, TargetSyncState::TargetEdited);
+
+    // Stopped-WSL targets (even when paused) MUST still fail lexically before touching disk.
+    struct ResetWsl;
+    impl Drop for ResetWsl {
+        fn drop(&mut self) {
+            hermes_profiles::set_test_running_wsl_distros(None);
+        }
+    }
+    hermes_profiles::set_test_running_wsl_distros(Some(vec!["openclaw".to_string()]));
+    let _wsl_guard = ResetWsl;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let stopped_root = r"\\wsl.localhost\paused-stopped-distro\home\alice\.hermes\skills";
+    let stopped_path = r"\\wsl.localhost\paused-stopped-distro\home\alice\.hermes\skills\paused-skill";
+    let paused_wsl_target = DeploymentTargetRecord {
+        id: "instance:hermes:wsl:paused-stopped-m3".to_string(),
+        kind: TargetKind::AgentInstance,
+        agent_key: "hermes".to_string(),
+        instance_key: Some("wsl:paused-stopped-distro".to_string()),
+        project_id: None,
+        display_name: "Hermes (WSL paused stopped)".to_string(),
+        skills_dir: stopped_root.to_string(),
+        disabled_dir: None,
+        recursive_scan: true,
+        sync_mode_override: Some("copy".to_string()),
+        auto_link_identical: false,
+        discovery_source: "wsl_manual".to_string(),
+        enabled: false,
+        hidden: false,
+        created_at: now,
+        updated_at: now,
+    };
+    fx.store.upsert_deployment_target(&paused_wsl_target).unwrap();
+    fx.store
+        .upsert_deployment(&DeploymentRecord {
+            id: "dep-m3-paused-wsl".to_string(),
+            skill_id: skill.id.clone(),
+            target_id: paused_wsl_target.id.clone(),
+            relative_path: "paused-skill".to_string(),
+            target_path: stopped_path.to_string(),
+            mode: "copy".to_string(),
+            enabled: true,
+            status: "ok".to_string(),
+            synced_at: Some(now),
+            last_error: None,
+            source_hash: skill.content_hash.clone(),
+            deployed_tree_oid: dep.deployed_tree_oid.clone(),
+        })
+        .unwrap();
+
+    let _ = safety::take_fs_probes();
+    let wsl_err = crate::commands::target_sync::classify_target_deployments_internal(
+        &fx.store,
+        &paused_wsl_target.id,
+    )
+    .expect_err("paused stopped-WSL target with retained deployment must fail lexically");
+    assert!(
+        wsl_err.message.to_lowercase().contains("stopped"),
+        "expected stopped-WSL error, got: {}",
+        wsl_err.message
+    );
+    let probes = safety::take_fs_probes();
+    assert!(
+        !probes
+            .iter()
+            .any(|p| p.to_string_lossy().to_lowercase().contains("paused-stopped-distro")),
+        "zero filesystem probes may touch a stopped WSL UNC root; saw: {probes:?}"
+    );
+}
