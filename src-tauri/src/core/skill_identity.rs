@@ -150,7 +150,7 @@ pub(crate) fn effective_target_skills_dir_from_settings(
 /// Resolve a `DeploymentTargetRecord`'s effective filesystem `skills_dir`,
 /// expanding shipped `global://<tool>` placeholders via the configured adapter
 /// (`R2-13`).
-pub(crate) fn effective_target_skills_dir(
+pub fn effective_target_skills_dir(
     store: &SkillStore,
     target: &DeploymentTargetRecord,
 ) -> String {
@@ -783,7 +783,7 @@ pub(crate) fn canonical_wsl_or_local_dir_key(raw: &str) -> String {
     target_registry::normalize_platform_dir_key(trimmed)
 }
 
-pub(crate) fn canonical_wsl_lexical_key(raw: &str) -> String {
+pub fn canonical_wsl_lexical_key(raw: &str) -> String {
     let norm = target_registry::normalize_platform_dir_key(raw);
     let rest = norm
         .strip_prefix("//wsl.localhost/")
@@ -864,6 +864,84 @@ fn physical_entry_file_id_validated(path: &Path) -> Option<(u64, u64)> {
 #[cfg(not(any(windows, unix)))]
 fn physical_entry_file_id_validated(_path: &Path) -> Option<(u64, u64)> {
     None
+}
+
+/// OS-level physical file/directory-entry identity (`(volume_serial, file_index)`
+/// on Windows via `FILE_FLAG_OPEN_REPARSE_POINT`; `(dev, ino)` on Unix via
+/// `symlink_metadata`). Never follows a leaf symlink or Windows junction.
+pub type PhysicalEntryId = (u64, u64);
+
+/// Compute the OS-level [`PhysicalEntryId`] for a leaf entry whose parent
+/// directory has **already** been validated non-waking, avoiding redundant
+/// root-to-parent ancestor walks during per-root scans (`CODEX-W8-W2-18`).
+pub(crate) fn physical_entry_id_under_validated_parent(path: &Path) -> Option<PhysicalEntryId> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || is_offline_or_stopped_wsl_path(&raw).is_some() {
+        return None;
+    }
+    physical_entry_file_id_validated(path)
+}
+
+/// Compute the OS-level [`PhysicalEntryId`] of an already-validated real
+/// directory (used to tag resolved skill directories for `O(1)` identity
+/// comparisons without re-walking ancestors).
+pub(crate) fn physical_dir_id_validated(dir: &Path) -> Option<PhysicalEntryId> {
+    physical_entry_id_under_validated_parent(dir)
+}
+
+/// Compute the OS-level [`PhysicalEntryId`] of an arbitrary path using full
+/// non-waking component-by-component validation (never following a leaf symlink
+/// or Windows junction).
+pub(crate) fn physical_entry_id_non_waking(path: &Path) -> Option<PhysicalEntryId> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return None;
+    }
+    match resolve_path_non_waking(path, false, true) {
+        NonWakingPathStatus::Resolved { resolved_path, .. } => {
+            physical_entry_file_id_validated(&resolved_path)
+        }
+        _ => None,
+    }
+}
+
+/// Verify that a candidate root stays strictly local (not a WSL UNC path, not
+/// offline/stopped WSL, not a symlink/junction resolving into WSL/offline, and
+/// not exceeding the link-hop budget) before local-only discovery walks it.
+pub fn check_local_only_root_non_waking(path: &Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    if target_registry::is_wsl_unc_path(&raw) {
+        return Err(
+            "configured root is a WSL UNC path; pass `--wsl` to discover WSL targets".to_string(),
+        );
+    }
+    if let Some(reason) = is_offline_or_stopped_wsl_path(&raw) {
+        return Err(reason);
+    }
+    match resolve_path_non_waking(path, true, true) {
+        NonWakingPathStatus::UnavailableOffline { reason } => Err(reason),
+        NonWakingPathStatus::HopLimitOrLoop { .. } => Err(format!(
+            "symlink/junction chain exceeded hop limit or looped at {}",
+            path.display()
+        )),
+        NonWakingPathStatus::IoError(msg) => Err(msg),
+        NonWakingPathStatus::Resolved { resolved_path, .. }
+            if target_registry::is_wsl_unc_path(&resolved_path.to_string_lossy()) =>
+        {
+            Err("configured root resolves to a WSL UNC path; pass `--wsl` to discover WSL targets"
+                .to_string())
+        }
+        NonWakingPathStatus::MissingTail {
+            existing_ancestor, ..
+        } if target_registry::is_wsl_unc_path(&existing_ancestor.to_string_lossy()) => Err(
+            "configured root ancestor resolves to a WSL UNC path; pass `--wsl` to discover WSL targets"
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

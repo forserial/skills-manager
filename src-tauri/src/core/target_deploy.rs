@@ -47,6 +47,7 @@ const MAX_LOCK_RELOAD_ATTEMPTS: usize = 4;
 
 /// Options controlling a single or batch target deployment.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TargetDeployOptions {
     /// Optional POSIX category subdirectory beneath `target.skills_dir`
     /// (for recursive targets such as Hermes profiles, e.g. `"mlops/evaluation"`).
@@ -8547,5 +8548,19 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn target_deploy_options_deserializes_partial_json_with_defaults() {
+        let partial: TargetDeployOptions =
+            serde_json::from_str(r#"{"dry_run":true}"#).expect("partial JSON must deserialize");
+        assert!(partial.dry_run);
+        assert!(!partial.force_overwrite_diverged);
+        assert_eq!(partial.category_rel_dir, None);
+        assert_eq!(partial.mode_override, None);
+
+        let empty: TargetDeployOptions =
+            serde_json::from_str("{}").expect("empty object must deserialize to defaults");
+        assert_eq!(empty, TargetDeployOptions::default());
     }
 }

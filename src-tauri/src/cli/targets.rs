@@ -190,6 +190,8 @@ pub(crate) struct TargetsDiscoverReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hermes_profiles: Option<Vec<DeploymentTargetRecord>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub hermes_skipped_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wsl: Option<WslDiscoveryReportDto>,
 }
 
@@ -439,6 +441,70 @@ fn resolve_deployment_for_convert(
     bail!("deployment not found: {reference}")
 }
 
+/// Check whether local-only Hermes discovery (`--wsl` NOT passed) must skip
+/// the configured Hermes root because it is a WSL UNC path, an offline/stopped
+/// WSL path, or a symlink chain resolving into a WSL/offline/over-budget root
+/// (`CODEX-W8-W2-7`).
+fn local_only_hermes_root_skip_reason(store: &SkillStore) -> Option<String> {
+    use app_lib::core::{skill_identity, target_registry, tool_adapters};
+
+    let custom_paths = tool_adapters::custom_tool_paths(store);
+    let configured_skills_dir: Option<PathBuf> = custom_paths
+        .get("hermes")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            store
+                .get_deployment_target(&target_registry::global_target_id("hermes"))
+                .ok()
+                .flatten()
+                .map(|t| t.skills_dir.trim().to_string())
+                .filter(|dir| !dir.is_empty() && !dir.starts_with("global://"))
+                .map(PathBuf::from)
+        });
+
+    let candidate_skills_dir = match configured_skills_dir {
+        Some(dir) => dir,
+        None => {
+            let home = target_registry::effective_home_dir()?;
+            let windows_local = home
+                .join("AppData")
+                .join("Local")
+                .join("hermes")
+                .join("skills");
+            let dot_hermes = home.join(".hermes").join("skills");
+            if let Err(reason) = skill_identity::check_local_only_root_non_waking(&windows_local) {
+                return Some(reason);
+            }
+            if let Err(reason) = skill_identity::check_local_only_root_non_waking(&dot_hermes) {
+                return Some(reason);
+            }
+            if windows_local.is_dir() {
+                windows_local
+            } else if dot_hermes.is_dir() {
+                dot_hermes
+            } else {
+                return None;
+            }
+        }
+    };
+
+    if let Err(reason) = skill_identity::check_local_only_root_non_waking(&candidate_skills_dir) {
+        return Some(reason);
+    }
+    if let Some(hermes_home) = candidate_skills_dir.parent() {
+        if let Err(reason) = skill_identity::check_local_only_root_non_waking(hermes_home) {
+            return Some(reason);
+        }
+        let profiles_dir = hermes_home.join("profiles");
+        if let Err(reason) = skill_identity::check_local_only_root_non_waking(&profiles_dir) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 fn execute_targets_discover<F>(
     store: &SkillStore,
     hermes: bool,
@@ -454,12 +520,26 @@ where
     let run_hermes = hermes || !wsl;
     let run_wsl = wsl;
 
+    let mut hermes_skipped_reason = None;
     let hermes_profiles = if run_hermes {
-        Some(if dry_run {
-            hermes_profiles::preview_hermes_profiles(store)?
+        if !run_wsl {
+            if let Some(reason) = local_only_hermes_root_skip_reason(store) {
+                hermes_skipped_reason = Some(reason);
+                Some(Vec::new())
+            } else {
+                Some(if dry_run {
+                    hermes_profiles::preview_hermes_profiles(store)?
+                } else {
+                    inbox_cmd::discover_hermes_profiles_internal(store).map_err(map_app_err)?
+                })
+            }
         } else {
-            inbox_cmd::discover_hermes_profiles_internal(store).map_err(map_app_err)?
-        })
+            Some(if dry_run {
+                hermes_profiles::preview_hermes_profiles(store)?
+            } else {
+                inbox_cmd::discover_hermes_profiles_internal(store).map_err(map_app_err)?
+            })
+        }
     } else {
         None
     };
@@ -476,6 +556,7 @@ where
         checked_hermes: run_hermes,
         checked_wsl: run_wsl,
         hermes_profiles,
+        hermes_skipped_reason,
         wsl: wsl_report,
     })
 }
@@ -2532,7 +2613,30 @@ mod tests {
         );
         assert!(fs::symlink_metadata(&valid_link).is_ok());
 
-        // ── E. Zero-footprint proof for `targets effective-load` & `skills identity` on unmigrated v10 DB ──
+        // ── E. Zero-footprint proof on seeded OS-read-only unmigrated v10 `skills-manager.db` & absent root ──
+
+        struct ReadOnlyFileGuard {
+            path: PathBuf,
+        }
+        impl ReadOnlyFileGuard {
+            fn lock(path: &Path) -> Self {
+                let mut perms = fs::metadata(path).unwrap().permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(path, perms).unwrap();
+                Self {
+                    path: path.to_path_buf(),
+                }
+            }
+        }
+        impl Drop for ReadOnlyFileGuard {
+            fn drop(&mut self) {
+                if let Ok(meta) = fs::metadata(&self.path) {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&self.path, perms);
+                }
+            }
+        }
 
         drop(store);
         let v10_skills_root = root.join("v10-external-skills");
@@ -2540,15 +2644,120 @@ mod tests {
         let v10_canon = dunce::canonicalize(&v10_skills_root).unwrap();
         let v10_base = central_repo::external_base_dir(&v10_canon);
         fs::create_dir_all(&v10_base).unwrap();
-        let v10_db_path = v10_base.join("skills.db");
+        let v10_db_path = v10_base.join("skills-manager.db");
+
+        // Seed two skills with a duplicate frontmatter name collision, a deployment,
+        // a target_entries row, and a discovered_skills row before downgrading to v10.
+        let v10_dup_a = v10_canon.join("dup-a");
+        let v10_dup_b = v10_canon.join("dup-b");
+        fs::create_dir_all(&v10_dup_a).unwrap();
+        fs::create_dir_all(&v10_dup_b).unwrap();
+        fs::write(
+            v10_dup_a.join("SKILL.md"),
+            "---\nname: shared-v10-name\ndescription: First seeded v10 skill\n---\n# dup-a\n",
+        )
+        .unwrap();
+        fs::write(
+            v10_dup_b.join("SKILL.md"),
+            "---\nname: shared-v10-name\ndescription: Second seeded v10 skill\n---\n# dup-b\n",
+        )
+        .unwrap();
+        let v10_gemini_dir = fake_home.join(".gemini").join("skills");
+        fs::create_dir_all(&v10_gemini_dir).unwrap();
+        let v10_deployed_path = v10_gemini_dir.join("dup-a");
+        create_test_dir_link(&v10_dup_a, &v10_deployed_path);
+
         {
-            let _init = SkillStore::new(&v10_db_path).unwrap();
+            let init = SkillStore::new(&v10_db_path).unwrap();
+            for (sid, sname, spath) in [
+                ("sk-v10-a", "dup-a", &v10_dup_a),
+                ("sk-v10-b", "dup-b", &v10_dup_b),
+            ] {
+                init.insert_skill(&app_lib::core::skill_store::SkillRecord {
+                    id: sid.to_string(),
+                    name: sname.to_string(),
+                    description: Some("v10 seeded".to_string()),
+                    source_type: "local".to_string(),
+                    source_ref: Some(spath.to_string_lossy().to_string()),
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: spath.to_string_lossy().to_string(),
+                    content_hash: None,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+            }
+            init.upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:gemini_cli".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "gemini_cli".to_string(),
+                instance_key: None,
+                display_name: "Gemini CLI".to_string(),
+                project_id: None,
+                skills_dir: v10_gemini_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                sync_mode_override: Some("symlink".to_string()),
+                recursive_scan: false,
+                auto_link_identical: false,
+                enabled: true,
+                hidden: false,
+                discovery_source: "manual".to_string(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+            init.upsert_deployment(&app_lib::core::target_registry::DeploymentRecord {
+                id: "dep-v10-a".to_string(),
+                skill_id: "sk-v10-a".to_string(),
+                target_id: "global:gemini_cli".to_string(),
+                relative_path: "dup-a".to_string(),
+                target_path: v10_deployed_path.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+                synced_at: Some(1),
+            })
+            .unwrap();
+            init.upsert_target_entry(&app_lib::core::target_registry::TargetEntryRecord {
+                id: "te-v10-1".to_string(),
+                target_id: "global:gemini_cli".to_string(),
+                relative_path: "unmanaged-v10".to_string(),
+                found_path: v10_gemini_dir
+                    .join("unmanaged-v10")
+                    .to_string_lossy()
+                    .to_string(),
+                frontmatter_name: Some("unmanaged-v10".to_string()),
+                fingerprint: None,
+                ownership_class: OwnershipClass::AgentAuthored,
+                matched_skill_id: None,
+                user_disposition: UserDisposition::Inbox,
+                owner_hint: None,
+                link_target: None,
+                first_seen_at: 1,
+                last_seen_at: 1,
+            })
+            .unwrap();
         }
-        // Downgrade DB explicitly to unmigrated v10 (no `owner_hint`/`link_target`, journal_mode=DELETE).
+        // Downgrade DB explicitly to unmigrated v10 (no `owner_hint`/`link_target`,
+        // seeded `discovered_skills` row preserved, journal_mode=DELETE).
         {
             let conn = rusqlite::Connection::open(&v10_db_path).unwrap();
             conn.execute_batch(
-                "PRAGMA wal_checkpoint(TRUNCATE);
+                "INSERT INTO discovered_skills (id, tool, found_path, name_guess, fingerprint, found_at, imported_skill_id)
+                 VALUES ('disc-v10-1', 'gemini_cli', '/tmp/disc-v10', 'disc-v10', NULL, 1, NULL);
+                 PRAGMA wal_checkpoint(TRUNCATE);
                  PRAGMA journal_mode = DELETE;
                  ALTER TABLE target_entries DROP COLUMN owner_hint;
                  ALTER TABLE target_entries DROP COLUMN link_target;
@@ -2556,8 +2765,8 @@ mod tests {
             )
             .unwrap();
         }
-        let _ = fs::remove_file(v10_base.join("skills.db-wal"));
-        let _ = fs::remove_file(v10_base.join("skills.db-shm"));
+        let _ = fs::remove_file(v10_base.join("skills-manager.db-wal"));
+        let _ = fs::remove_file(v10_base.join("skills-manager.db-shm"));
 
         let v10_bytes_before = fs::read(&v10_db_path).unwrap();
         let v10_entries_before: Vec<String> = {
@@ -2569,6 +2778,43 @@ mod tests {
             names
         };
 
+        // Mark `skills-manager.db` OS read-only so any write attempt fails immediately.
+        let _ro_guard = ReadOnlyFileGuard::lock(&v10_db_path);
+
+        // Verify the read-only CLI opener genuinely loads our seeded v10 skills & collision!
+        {
+            let ro_store =
+                app_lib::core::app_state::initialize_cli_store_dry_run(Some(&v10_skills_root))
+                    .unwrap();
+            let id_report =
+                target_deploy_cmd::audit_library_skill_identity_internal(&ro_store).unwrap();
+            assert!(
+                id_report
+                    .duplicate_frontmatter_groups
+                    .iter()
+                    .any(|g| g.frontmatter_name == "shared-v10-name" && g.members.len() == 2),
+                "read-only v10 opener must read seeded skills-manager.db collision group"
+            );
+            let el_report =
+                app_lib::commands::effective_load::evaluate_effective_load_surface_internal(
+                    &ro_store,
+                    "gemini_cli",
+                    None,
+                    true,
+                )
+                .unwrap();
+            assert!(
+                el_report
+                    .entries
+                    .iter()
+                    .any(|e| e.deployment_id.as_deref() == Some("dep-v10-a")),
+                "read-only v10 effective-load must observe seeded deployment"
+            );
+        }
+
+        // Exercise ALL FIVE passive verbs through the real CLI dispatcher (`run`).
+        // `skills status dup-a` and `skills show dup-a` will FAIL if `skills-manager.db`
+        // were not actually opened and read!
         for argv in [
             vec![
                 "skills-manager-cli",
@@ -2587,11 +2833,40 @@ mod tests {
                 "skills",
                 "identity",
             ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                v10_skills_root.to_str().unwrap(),
+                "skills",
+                "status",
+                "dup-a",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                v10_skills_root.to_str().unwrap(),
+                "skills",
+                "show",
+                "dup-a",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                v10_skills_root.to_str().unwrap(),
+                "health",
+            ],
         ] {
             let parsed = Cli::try_parse_from(argv).unwrap();
             run(parsed).unwrap();
         }
 
+        assert!(
+            fs::metadata(&v10_db_path).unwrap().permissions().readonly(),
+            "skills-manager.db must remain OS read-only"
+        );
         let v10_bytes_after = fs::read(&v10_db_path).unwrap();
         let v10_entries_after: Vec<String> = {
             let mut names: Vec<String> = fs::read_dir(&v10_base)
@@ -2603,11 +2878,11 @@ mod tests {
         };
         assert_eq!(
             v10_entries_after, v10_entries_before,
-            "read-only Wave 2 CLI verbs must leave ZERO new sidecars in v10 DB dir"
+            "passive CLI verbs must leave ZERO new sidecars in v10 DB dir"
         );
         assert_eq!(
             v10_bytes_after, v10_bytes_before,
-            "read-only Wave 2 CLI verbs must leave unmigrated v10 DB bytes 100% unchanged"
+            "passive CLI verbs must leave unmigrated v10 skills-manager.db bytes 100% unchanged"
         );
         let check_conn = rusqlite::Connection::open_with_flags(
             &v10_db_path,
@@ -2618,5 +2893,435 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, 10, "unmigrated v10 DB must remain at user_version 10");
+        let disc_count: i64 = check_conn
+            .query_row(
+                "SELECT COUNT(*) FROM discovered_skills WHERE id = 'disc-v10-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(disc_count, 1, "discovered_skills row must be preserved untouched");
+        drop(check_conn);
+        drop(_ro_guard);
+
+        // ── F. Passive CLI commands against a non-existent `--skills-root` never create it ──
+
+        let absent_skills_root = root.join("never-created-skills-root");
+        let absent_base = central_repo::external_base_dir(&absent_skills_root);
+        assert!(!absent_skills_root.exists());
+        assert!(!absent_base.exists());
+
+        for argv in [
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                absent_skills_root.to_str().unwrap(),
+                "targets",
+                "effective-load",
+                "gemini_cli",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                absent_skills_root.to_str().unwrap(),
+                "skills",
+                "identity",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                absent_skills_root.to_str().unwrap(),
+                "health",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            run(parsed).unwrap();
+        }
+        for argv in [
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                absent_skills_root.to_str().unwrap(),
+                "skills",
+                "status",
+                "missing-skill",
+            ],
+            vec![
+                "skills-manager-cli",
+                "--json",
+                "--skills-root",
+                absent_skills_root.to_str().unwrap(),
+                "skills",
+                "show",
+                "missing-skill",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            assert!(run(parsed).is_err());
+        }
+        assert!(
+            !absent_skills_root.exists(),
+            "passive CLI commands must NEVER create an absent --skills-root directory"
+        );
+        assert!(
+            !absent_base.exists(),
+            "passive CLI commands must NEVER create an absent external base dir"
+        );
+    }
+
+    struct R1RuntimeOverrideGuard;
+
+    impl R1RuntimeOverrideGuard {
+        fn install(root: &Path, home_dir: &Path) -> Self {
+            let base = root.join("base");
+            let skills = root.join("skills");
+            fs::create_dir_all(&base).unwrap();
+            fs::create_dir_all(&skills).unwrap();
+            central_repo::set_runtime_home_dir_override(Some(home_dir.to_path_buf()));
+            central_repo::set_runtime_base_dir_override(Some(base));
+            central_repo::set_runtime_skills_dir_override(Some(skills));
+            Self
+        }
+    }
+
+    impl Drop for R1RuntimeOverrideGuard {
+        fn drop(&mut self) {
+            central_repo::set_runtime_skills_dir_override(None);
+            central_repo::set_runtime_base_dir_override(None);
+            central_repo::set_runtime_home_dir_override(None);
+        }
+    }
+
+    static R1_CLI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn r1_codex7_targets_discover_local_only_skips_configured_wsl_and_over_budget_hermes_roots() {
+        let _lock = R1_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let _runtime = R1RuntimeOverrideGuard::install(tmp.path(), &home_dir);
+
+        let store = SkillStore::new(&tmp.path().join("discover-local-only.db")).unwrap();
+
+        // 1. Configured WSL UNC Hermes root: default `targets discover` (without `--wsl`)
+        //    must skip it cleanly and never invoke the WSL provider.
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({
+                    "hermes": r"\\wsl.localhost\Ubuntu-24.04\home\alice\.hermes\skills"
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let mut wsl_called = false;
+        let report_wsl_cfg = execute_targets_discover(&store, false, false, true, |_, _| {
+            wsl_called = true;
+            unreachable!("--wsl not passed")
+        })
+        .unwrap();
+        assert!(!wsl_called);
+        assert!(report_wsl_cfg.checked_hermes);
+        assert!(!report_wsl_cfg.checked_wsl);
+        assert_eq!(report_wsl_cfg.hermes_profiles.as_deref(), Some(&[][..]));
+        assert!(
+            report_wsl_cfg
+                .hermes_skipped_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("WSL")),
+            "expected WSL skip reason, got: {:?}",
+            report_wsl_cfg.hermes_skipped_reason
+        );
+
+        // 2. Local Hermes root whose path traverses an 18-hop symlink chain:
+        //    local-only discovery skips it cleanly without erroring or looping.
+        let hops_dir = tmp.path().join("hermes-hops");
+        fs::create_dir_all(&hops_dir).unwrap();
+        let mut prev = tmp.path().join("hermes-target-skills");
+        fs::create_dir_all(&prev).unwrap();
+        for idx in (1..=18).rev() {
+            let link = hops_dir.join(format!("h-{idx:02}"));
+            create_test_dir_link(&prev, &link);
+            prev = link;
+        }
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::json!({
+                    "hermes": prev.to_string_lossy().to_string()
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let report_hops = execute_targets_discover(&store, false, false, false, |_, _| {
+            unreachable!("--wsl not passed")
+        })
+        .unwrap();
+        assert_eq!(report_hops.hermes_profiles.as_deref(), Some(&[][..]));
+        assert!(
+            report_hops
+                .hermes_skipped_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("hop limit")),
+            "expected hop-limit skip reason, got: {:?}",
+            report_hops.hermes_skipped_reason
+        );
+    }
+
+    #[test]
+    fn r1_codex15_skills_show_exposes_pointer_issues_on_foreign_replaced() {
+        let _lock = R1_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let _runtime = R1RuntimeOverrideGuard::install(tmp.path(), &home_dir);
+
+        let store = SkillStore::new(&tmp.path().join("show-pointer-issues.db")).unwrap();
+        let central = central_repo::skills_dir();
+        let central_skill = central.join("alpha-ptr");
+        fs::create_dir_all(&central_skill).unwrap();
+        fs::write(
+            central_skill.join("SKILL.md"),
+            "---\nname: alpha-ptr\ndescription: Pointer issue test\n---\n# alpha-ptr\n",
+        )
+        .unwrap();
+        store
+            .insert_skill(&app_lib::core::skill_store::SkillRecord {
+                id: "sk-ptr".to_string(),
+                name: "alpha-ptr".to_string(),
+                description: Some("Pointer issue test".to_string()),
+                source_type: "local".to_string(),
+                source_ref: Some(central_skill.to_string_lossy().to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: central_skill.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        let claude_skills = home_dir.join(".claude").join("skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+        let foreign_src = tmp.path().join("foreign-alpha");
+        fs::create_dir_all(&foreign_src).unwrap();
+        fs::write(
+            foreign_src.join("SKILL.md"),
+            "---\nname: alpha-ptr\n---\n# foreign\n",
+        )
+        .unwrap();
+        let deployed_link = claude_skills.join("alpha-ptr");
+        create_test_dir_link(&foreign_src, &deployed_link);
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                display_name: "Claude Code".to_string(),
+                project_id: None,
+                skills_dir: claude_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                sync_mode_override: Some("symlink".to_string()),
+                recursive_scan: false,
+                auto_link_identical: false,
+                enabled: true,
+                hidden: false,
+                discovery_source: "manual".to_string(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .upsert_deployment(&app_lib::core::target_registry::DeploymentRecord {
+                id: "dep-ptr".to_string(),
+                skill_id: "sk-ptr".to_string(),
+                target_id: "global:claude_code".to_string(),
+                relative_path: "alpha-ptr".to_string(),
+                target_path: deployed_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+                synced_at: Some(1),
+            })
+            .unwrap();
+
+        let show_json = serde_json::to_value(show_skill(&store, "alpha-ptr").unwrap()).unwrap();
+        let status_json = serde_json::to_value(skill_status(&store, "alpha-ptr").unwrap()).unwrap();
+        let show_issues = show_json["pointer_issues"]
+            .as_array()
+            .expect("skills show JSON must include pointer_issues on foreign_replaced");
+        let status_issues = status_json["pointer_issues"]
+            .as_array()
+            .expect("skills status JSON must include pointer_issues");
+        assert_eq!(show_issues.len(), 1);
+        assert_eq!(show_issues[0]["observed_status"], "foreign_replaced");
+        assert_eq!(show_issues, status_issues);
+    }
+
+    #[test]
+    fn r1_codex16_multi_target_deploy_preflight_dedup_and_partial_failure_receipts() {
+        let _lock = R1_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let _runtime = R1RuntimeOverrideGuard::install(tmp.path(), &home_dir);
+
+        let store = SkillStore::new(&tmp.path().join("multi-target-deploy.db")).unwrap();
+        let central = central_repo::skills_dir();
+        let central_skill = central.join("multi-skill");
+        fs::create_dir_all(&central_skill).unwrap();
+        fs::write(
+            central_skill.join("SKILL.md"),
+            "---\nname: multi-skill\ndescription: Multi-target test\n---\n# multi-skill\n",
+        )
+        .unwrap();
+        store
+            .insert_skill(&app_lib::core::skill_store::SkillRecord {
+                id: "sk-multi".to_string(),
+                name: "multi-skill".to_string(),
+                description: Some("Multi-target test".to_string()),
+                source_type: "local".to_string(),
+                source_ref: Some(central_skill.to_string_lossy().to_string()),
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: central_skill.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        let claude_dir = home_dir.join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                display_name: "Claude Code".to_string(),
+                project_id: None,
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                sync_mode_override: Some("copy".to_string()),
+                recursive_scan: false,
+                auto_link_identical: false,
+                enabled: true,
+                hidden: false,
+                discovery_source: "manual".to_string(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let offline_wsl_target = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:stopped-multi".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("wsl:stopped-multi".to_string()),
+            display_name: "Hermes (stopped-multi)".to_string(),
+            project_id: None,
+            skills_dir: r"\\wsl.localhost\stopped-multi\home\me\.hermes\skills".to_string(),
+            disabled_dir: None,
+            sync_mode_override: Some("copy".to_string()),
+            recursive_scan: false,
+            auto_link_identical: false,
+            enabled: true,
+            hidden: false,
+            discovery_source: "manual".to_string(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&offline_wsl_target).unwrap();
+
+        // 1. Invalid shared `--mode bogus` fails preflight BEFORE mutating target 1!
+        let bad_mode = run_skill_target_deployment(
+            &store,
+            &["multi-skill".to_string()],
+            &["claude_code".to_string()],
+            &["global:claude_code".to_string()],
+            TargetDeployOptions {
+                mode_override: Some("bogus".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        );
+        assert!(bad_mode.is_err());
+        assert!(
+            !claude_dir.join("multi-skill").exists(),
+            "failed preflight must NOT mutate disk"
+        );
+
+        // 2. Mixed `--agent claude_code --target global:claude_code` deduplicates to ONE execution.
+        let dedup_dry = run_skill_target_deployment(
+            &store,
+            &["multi-skill".to_string()],
+            &["claude_code".to_string()],
+            &["global:claude_code".to_string()],
+            TargetDeployOptions {
+                dry_run: true,
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(dedup_dry.ok);
+        assert!(
+            dedup_dry.agent_report.is_none(),
+            "duplicate --agent matching --target must be deduplicated"
+        );
+        assert_eq!(dedup_dry.targets, vec!["global:claude_code".to_string()]);
+        assert_eq!(dedup_dry.changed_count, 1);
+
+        // 3. Valid target 1 + unavailable target 2: preserves target 1's receipt AND
+        //    captures target 2's structured failure in aggregate report (no mid-loop abort).
+        let partial = run_skill_target_deployment(
+            &store,
+            &["multi-skill".to_string()],
+            &[],
+            &[
+                "global:claude_code".to_string(),
+                offline_wsl_target.id.clone(),
+            ],
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(!partial.ok);
+        assert_eq!(partial.changed_count, 1);
+        assert_eq!(partial.failed_count, 1);
+        assert_eq!(partial.target_results.len(), 2);
+        assert!(partial.target_results[0].ok);
+        assert_eq!(partial.target_results[0].target_id, "global:claude_code");
+        assert_eq!(partial.target_results[0].deployed.len(), 1);
+        assert!(!partial.target_results[1].ok);
+        assert_eq!(partial.target_results[1].target_id, offline_wsl_target.id);
+        assert_eq!(partial.target_results[1].failed.len(), 1);
+        assert!(claude_dir.join("multi-skill/SKILL.md").is_file());
     }
 }

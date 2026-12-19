@@ -189,6 +189,44 @@ pub struct SurfaceOverrideConfig {
 /// Map of `surface_id -> SurfaceOverrideConfig` persisted in device-local SQLite `settings`.
 pub type SurfaceOverridesMap = BTreeMap<String, SurfaceOverrideConfig>;
 
+/// Canonical framing character overhead added to each non-empty `NameDescPath`
+/// prompt listing entry (`§2.1` & `§4.2`).
+pub const NAME_DESC_PATH_FRAMING_CHARS: usize = 12;
+
+/// Canonical framing character overhead added to each non-empty `CompactNamePath`
+/// prompt listing entry (Codex 0.178+, `§2.1` & `§4.2`).
+pub const COMPACT_NAME_PATH_FRAMING_CHARS: usize = 8;
+
+/// Estimate the token cost of one skill entry from pre-computed Unicode scalar
+/// character counts (shared by [`estimate_entry_listing_tokens`] and
+/// `core::effective_load`).
+///
+/// Matches §2.1 & §4.2 empirical measurements:
+/// - `NameDescPath`: `ceil((name_chars + description_chars + display_path_chars + 12) / 4)`
+/// - `CompactNamePath` (Codex 0.178+): `ceil((name_chars + display_path_chars + 8) / 4)`
+pub fn estimate_entry_listing_tokens_from_char_counts(
+    format: PromptListingFormat,
+    name_chars: usize,
+    description_chars: usize,
+    display_path_chars: usize,
+) -> u32 {
+    let total_chars = match format {
+        PromptListingFormat::NameDescPath => {
+            if name_chars == 0 && description_chars == 0 && display_path_chars == 0 {
+                return 0;
+            }
+            name_chars + description_chars + display_path_chars + NAME_DESC_PATH_FRAMING_CHARS
+        }
+        PromptListingFormat::CompactNamePath => {
+            if name_chars == 0 && display_path_chars == 0 {
+                return 0;
+            }
+            name_chars + display_path_chars + COMPACT_NAME_PATH_FRAMING_CHARS
+        }
+    };
+    total_chars.div_ceil(4) as u32
+}
+
 /// Estimate the token cost of one skill entry in a surface's prompt listing.
 ///
 /// Matches §2.1 & §4.2 empirical measurements:
@@ -200,24 +238,12 @@ pub fn estimate_entry_listing_tokens(
     description: &str,
     display_path: &str,
 ) -> u32 {
-    let name_chars = name.trim().chars().count();
-    let path_chars = display_path.trim().chars().count();
-    let total_chars = match format {
-        PromptListingFormat::NameDescPath => {
-            let desc_chars = description.trim().chars().count();
-            if name_chars == 0 && desc_chars == 0 && path_chars == 0 {
-                return 0;
-            }
-            name_chars + desc_chars + path_chars + 12
-        }
-        PromptListingFormat::CompactNamePath => {
-            if name_chars == 0 && path_chars == 0 {
-                return 0;
-            }
-            name_chars + path_chars + 8
-        }
-    };
-    total_chars.div_ceil(4) as u32
+    estimate_entry_listing_tokens_from_char_counts(
+        format,
+        name.trim().chars().count(),
+        description.trim().chars().count(),
+        display_path.trim().chars().count(),
+    )
 }
 
 /// Parse and validate a raw JSON `surface_readset_overrides` payload.

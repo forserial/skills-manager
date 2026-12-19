@@ -1004,6 +1004,9 @@ struct SkillDetail {
     /// Frontmatter slug-mismatch or duplicate-name warnings for this skill (B-11).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     identity_warnings: Vec<SkillStatusIdentityWarning>,
+    /// Live pointer drift observations (e.g. `foreign_replaced` link target / owner hint, A-5/F5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pointer_issues: Vec<inbox_cmd::PointerReconcileItemDto>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1368,16 +1371,20 @@ fn uses_read_only_cli_store(command: &Commands) -> bool {
                 | targets_cli::TargetsCommand::CleanBroken { dry_run: true, .. }
         }) | Commands::Skills(SkillsArgs {
             command: SkillsCommand::Identity(_)
+                | SkillsCommand::Status { .. }
+                | SkillsCommand::Show { .. }
                 | SkillsCommand::Deploy { dry_run: true, .. }
                 | SkillsCommand::Undeploy { dry_run: true, .. }
-        }) | Commands::Inbox(InboxArgs {
-            command: inbox_cli::InboxCommand::Adopt { dry_run: true, .. }
-                | inbox_cli::InboxCommand::Ignore { dry_run: true, .. }
-        }) | Commands::Sync(SyncTargetsArgs {
-            command: sync_targets_cli::SyncTargetsCommand::Pull { dry_run: true, .. }
-                | sync_targets_cli::SyncTargetsCommand::Push { dry_run: true, .. }
-                | sync_targets_cli::SyncTargetsCommand::Merge { dry_run: true, .. }
-        })
+        }) | Commands::Health(_)
+            | Commands::Inbox(InboxArgs {
+                command: inbox_cli::InboxCommand::Adopt { dry_run: true, .. }
+                    | inbox_cli::InboxCommand::Ignore { dry_run: true, .. }
+            })
+            | Commands::Sync(SyncTargetsArgs {
+                command: sync_targets_cli::SyncTargetsCommand::Pull { dry_run: true, .. }
+                    | sync_targets_cli::SyncTargetsCommand::Push { dry_run: true, .. }
+                    | sync_targets_cli::SyncTargetsCommand::Merge { dry_run: true, .. }
+            })
     )
 }
 
@@ -2435,14 +2442,217 @@ fn collect_skill_pointer_issues(
         .collect()
 }
 
-fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail> {
-    project_cmd::ensure_projects_reconciled_if_needed(store);
-    let skill = resolve_skill(store, reference)?;
-
-    let summary = list_skills(store)?
+fn build_skill_summary_read_only(
+    store: &SkillStore,
+    skill: &app_lib::core::skill_store::SkillRecord,
+) -> anyhow::Result<SkillSummary> {
+    let tags_map = store.get_tags_map()?;
+    let targets = store.get_targets_for_skill(&skill.id)?;
+    let scenarios = store.get_all_scenarios()?;
+    let scenario_lookup: std::collections::HashMap<String, String> =
+        scenarios.into_iter().map(|s| (s.id, s.name)).collect();
+    let preset_ids = store.get_scenarios_for_skill(&skill.id)?;
+    let preset_names = preset_ids
+        .iter()
+        .filter_map(|id| scenario_lookup.get(id).cloned())
+        .collect();
+    let mut deployed_to: Vec<String> = targets
         .into_iter()
-        .find(|item| item.id == skill.id)
-        .ok_or_else(|| anyhow!("skill summary missing"))?;
+        .filter(|target| target.status == "ok")
+        .map(|target| target.tool)
+        .collect();
+    deployed_to.sort();
+    deployed_to.dedup();
+    Ok(SkillSummary {
+        id: skill.id.clone(),
+        name: skill.name.clone(),
+        description: skill.description.clone(),
+        path: skill.central_path.clone(),
+        enabled: skill.enabled,
+        tags: tags_map.get(&skill.id).cloned().unwrap_or_default(),
+        source_type: skill.source_type.clone(),
+        source_ref: skill.source_ref.clone(),
+        preset_ids,
+        presets: preset_names,
+        deployed_to,
+    })
+}
+
+/// Strictly non-mutating deployment projection view for passive `skills show`
+/// and `skills status` (`CODEX-W8-W2-12`).
+///
+/// Reads persisted unified deployment projections from SQLite and, when the
+/// one-time `projects_v10_reconciled` backfill has not yet been written (e.g.
+/// on an unmigrated read-only v10 snapshot), synthesizes project/linked-workspace
+/// deployment projections purely in memory without writing to SQLite or waking
+/// stopped WSL roots.
+fn list_skill_deployments_read_only(
+    store: &SkillStore,
+    skill: &app_lib::core::skill_store::SkillRecord,
+) -> anyhow::Result<Vec<cmd::SkillDeploymentDto>> {
+    use app_lib::core::{project_scanner, skill_identity, target_registry};
+
+    let mut projections: Vec<cmd::SkillDeploymentDto> = store
+        .list_skill_deployment_projections_for_skill(&skill.id)?
+        .into_iter()
+        .map(cmd::SkillDeploymentDto::from)
+        .collect();
+
+    let reconciled = store
+        .get_setting("projects_v10_reconciled")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    if reconciled {
+        return Ok(projections);
+    }
+
+    let projects = store.get_all_projects().unwrap_or_default();
+    if projects.is_empty() {
+        return Ok(projections);
+    }
+
+    let skill_dir = Path::new(&skill.central_path);
+    let skill_slug = skill_identity::folder_slug_from_path(&skill.central_path, &skill.name);
+    let mut grouped_configs: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for adapter in tool_adapters::all_tool_adapters(store) {
+        let rel_dir = adapter.project_relative_skills_dir().to_string();
+        if rel_dir.is_empty() {
+            continue;
+        }
+        if let Some((_, agents)) = grouped_configs
+            .iter_mut()
+            .find(|(dir, _)| *dir == rel_dir)
+        {
+            agents.push((adapter.key, adapter.display_name));
+        } else {
+            grouped_configs.push((rel_dir, vec![(adapter.key, adapter.display_name)]));
+        }
+    }
+    let configs: Vec<project_scanner::AgentSkillConfig> = grouped_configs
+        .into_iter()
+        .filter_map(|(relative_skills_dir, agents)| {
+            let (key, first_display_name) = agents.first()?.clone();
+            let display_name = if agents.len() == 1 {
+                first_display_name
+            } else {
+                agents
+                    .into_iter()
+                    .map(|(_, name)| name)
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            };
+            Some(project_scanner::AgentSkillConfig {
+                key,
+                display_name,
+                relative_skills_dir,
+            })
+        })
+        .collect();
+
+    for project in &projects {
+        if skill_identity::is_offline_or_stopped_wsl_path(&project.path).is_some() {
+            continue;
+        }
+        let project_path = Path::new(&project.path);
+        let (target_kind, scanned) = if project.workspace_type == "linked" {
+            let agent_key = project
+                .linked_agent_key
+                .as_deref()
+                .unwrap_or("linked_workspace");
+            let agent_name = project
+                .linked_agent_name
+                .as_deref()
+                .unwrap_or(agent_key);
+            (
+                "linked_workspace",
+                project_scanner::scan_linked_workspace(
+                    project_path,
+                    project.disabled_path.as_deref().map(Path::new),
+                    agent_key,
+                    agent_name,
+                    false,
+                )
+                .skills,
+            )
+        } else {
+            (
+                "project_dir",
+                project_scanner::scan_project_workspace(project_path, &configs).skills,
+            )
+        };
+
+        for item in scanned {
+            let item_path = Path::new(&item.path);
+            let entry_kind = app_lib::core::sync_engine::entry_kind(item_path).ok();
+            let is_link = matches!(
+                entry_kind,
+                Some(
+                    app_lib::core::sync_engine::EntryKind::Symlink
+                        | app_lib::core::sync_engine::EntryKind::Junction
+                )
+            );
+            let matches_skill = item.dir_name.eq_ignore_ascii_case(&skill_slug)
+                || item.name.eq_ignore_ascii_case(&skill.name)
+                || (is_link
+                    && skill_identity::same_physical_dir_root_non_waking(item_path, skill_dir));
+            if !matches_skill {
+                continue;
+            }
+            let rel_skills_dir = configs
+                .iter()
+                .find(|c| c.key == item.agent)
+                .map(|c| c.relative_skills_dir.as_str())
+                .unwrap_or(&item.agent);
+            let target_id = if target_kind == "linked_workspace" {
+                format!("linked:{}", project.id)
+            } else {
+                target_registry::project_dir_target_id(&project.id, rel_skills_dir)
+            };
+            let rel_path = if item.relative_path.trim().is_empty() {
+                item.dir_name.clone()
+            } else {
+                item.relative_path.clone()
+            };
+            let already_present = projections.iter().any(|existing| {
+                existing.target_id == target_id
+                    && existing.relative_path.eq_ignore_ascii_case(&rel_path)
+            });
+            if already_present {
+                continue;
+            }
+            projections.push(cmd::SkillDeploymentDto {
+                id: format!("ro:{target_id}:{rel_path}"),
+                target_id,
+                target_kind: target_kind.to_string(),
+                agent_key: item.agent.clone(),
+                instance_key: None,
+                display_name: format!("{} ({})", project.name, item.agent_display_name),
+                project_id: Some(project.id.clone()),
+                project_name: Some(project.name.clone()),
+                relative_path: rel_path,
+                target_path: item.path.clone(),
+                mode: if is_link {
+                    "symlink".to_string()
+                } else {
+                    "copy".to_string()
+                },
+                enabled: item.enabled,
+                target_enabled: true,
+                effectively_enabled: item.enabled,
+                status: "ok".to_string(),
+                synced_at: None,
+            });
+        }
+    }
+
+    Ok(projections)
+}
+
+fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail> {
+    let skill = resolve_skill(store, reference)?;
+    let summary = build_skill_summary_read_only(store, &skill)?;
 
     let skill_dir = PathBuf::from(&skill.central_path);
     let skill_file = [skill_dir.join("SKILL.md"), skill_dir.join("skill.md")]
@@ -2451,12 +2661,9 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
         .ok_or_else(|| anyhow!("no SKILL.md found for {}", skill.name))?;
     let markdown = std::fs::read_to_string(&skill_file)?;
 
-    let deployments = store
-        .list_skill_deployment_projections_for_skill(&skill.id)?
-        .into_iter()
-        .map(cmd::SkillDeploymentDto::from)
-        .collect();
+    let deployments = list_skill_deployments_read_only(store, &skill)?;
     let identity_warnings = collect_skill_identity_warnings(store, &skill.id);
+    let pointer_issues = collect_skill_pointer_issues(store, &skill.id);
 
     Ok(SkillDetail {
         summary,
@@ -2469,16 +2676,13 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
         // skill (sm-2eo.4) is ignored.
         baseline: app_lib::core::baseline::summary_for_skill(&skill),
         identity_warnings,
+        pointer_issues,
     })
 }
 
 fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStatusReport> {
-    project_cmd::ensure_projects_reconciled_if_needed(store);
     let skill = resolve_skill(store, reference)?;
-    let summary = list_skills(store)?
-        .into_iter()
-        .find(|item| item.id == skill.id)
-        .ok_or_else(|| anyhow!("skill summary missing"))?;
+    let summary = build_skill_summary_read_only(store, &skill)?;
     let targets = store.get_targets_for_skill(&skill.id)?;
     let mut agents: Vec<SkillAgentStatus> = tool_service::list_tool_info(store)
         .into_iter()
@@ -2509,11 +2713,7 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
             target_path: Some(target.target_path.clone()),
         });
     }
-    let deployments = store
-        .list_skill_deployment_projections_for_skill(&skill.id)?
-        .into_iter()
-        .map(cmd::SkillDeploymentDto::from)
-        .collect();
+    let deployments = list_skill_deployments_read_only(store, &skill)?;
     let identity_warnings = collect_skill_identity_warnings(store, &skill.id);
     let pointer_issues = collect_skill_pointer_issues(store, &skill.id);
 
@@ -3100,19 +3300,145 @@ fn run_skill_deployment(
     })
 }
 
+fn preflight_shared_target_deploy_options(opts: &TargetDeployOptions) -> anyhow::Result<()> {
+    if let Some(ref mode) = opts.mode_override {
+        let trimmed = mode.trim();
+        if !trimmed.eq_ignore_ascii_case("copy") && !trimmed.eq_ignore_ascii_case("symlink") {
+            return Err(map_app_err(AppError::invalid_input(format!(
+                "Invalid --mode '{}': expected 'copy' or 'symlink'",
+                mode
+            ))));
+        }
+    }
+    if let Some(ref cat) = opts.category_rel_dir {
+        let trimmed = cat.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || trimmed.chars().any(char::is_control)
+            || trimmed.contains(':')
+            || trimmed
+                .replace('\\', "/")
+                .split('/')
+                .any(|seg| seg == ".." || seg == ".")
+        {
+            return Err(map_app_err(AppError::invalid_input(format!(
+                "Invalid --category '{}': must be a clean relative subdirectory path",
+                cat
+            ))));
+        }
+    }
+    Ok(())
+}
+
+fn effective_agent_skills_dir(store: &SkillStore, agent_key: &str) -> Option<String> {
+    let custom_paths = tool_adapters::custom_tool_paths(store);
+    if let Some(custom) = custom_paths
+        .get(agent_key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(custom.to_string());
+    }
+    tool_adapters::all_tool_adapters(store)
+        .into_iter()
+        .find(|a| a.key == agent_key)
+        .map(|a| a.skills_dir().to_string_lossy().to_string())
+}
+
 fn resolve_unique_deploy_targets(
     store: &SkillStore,
     raw_targets: &[String],
-) -> anyhow::Result<Vec<app_lib::core::target_registry::DeploymentTargetRecord>> {
-    let mut resolved = Vec::new();
+) -> anyhow::Result<Vec<(app_lib::core::target_registry::DeploymentTargetRecord, String)>> {
+    use app_lib::core::skill_identity;
+
+    let mut resolved: Vec<(app_lib::core::target_registry::DeploymentTargetRecord, String)> =
+        Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
+
     for raw in raw_targets {
         let target = targets_cli::resolve_deploy_target_ref(store, raw)?;
-        if seen_ids.insert(target.id.clone()) {
-            resolved.push(target);
+        if !seen_ids.insert(target.id.clone()) {
+            continue;
         }
+        let eff_dir = skill_identity::effective_target_skills_dir(store, &target);
+        let duplicate_physical = resolved.iter().any(|(_, existing_dir)| {
+            !eff_dir.trim().is_empty()
+                && !existing_dir.trim().is_empty()
+                && skill_identity::same_physical_dir_root_non_waking(
+                    Path::new(existing_dir),
+                    Path::new(&eff_dir),
+                )
+        });
+        if duplicate_physical {
+            continue;
+        }
+        resolved.push((target, eff_dir));
     }
     Ok(resolved)
+}
+
+fn filter_agents_not_covered_by_targets(
+    store: &SkillStore,
+    agent_keys: Vec<String>,
+    resolved_targets: &[(app_lib::core::target_registry::DeploymentTargetRecord, String)],
+) -> Vec<String> {
+    use app_lib::core::{skill_identity, target_registry};
+
+    let mut remaining = Vec::new();
+    let mut seen_agent_dirs: Vec<String> = Vec::new();
+
+    for key in agent_keys {
+        let global_id = target_registry::global_target_id(&key);
+        let agent_dir = effective_agent_skills_dir(store, &key);
+        let covered_by_target = resolved_targets.iter().any(|(target, target_dir)| {
+            target.id == global_id
+                || agent_dir.as_deref().is_some_and(|adir| {
+                    !adir.trim().is_empty()
+                        && !target_dir.trim().is_empty()
+                        && skill_identity::same_physical_dir_root_non_waking(
+                            Path::new(target_dir),
+                            Path::new(adir),
+                        )
+                })
+        });
+        if covered_by_target {
+            continue;
+        }
+        if let Some(ref adir) = agent_dir {
+            let duplicate_agent = seen_agent_dirs.iter().any(|existing| {
+                !adir.trim().is_empty()
+                    && !existing.trim().is_empty()
+                    && skill_identity::same_physical_dir_root_non_waking(
+                        Path::new(existing),
+                        Path::new(adir),
+                    )
+            });
+            if duplicate_agent {
+                continue;
+            }
+            seen_agent_dirs.push(adir.clone());
+        }
+        remaining.push(key);
+    }
+
+    remaining
+}
+
+fn app_error_kind_label(kind: &app_lib::core::error::ErrorKind) -> &'static str {
+    use app_lib::core::error::ErrorKind;
+    match kind {
+        ErrorKind::Database => "database",
+        ErrorKind::Io => "io",
+        ErrorKind::Network => "network",
+        ErrorKind::Git => "git",
+        ErrorKind::NotFound => "not_found",
+        ErrorKind::InvalidInput | ErrorKind::SkillPinned => "invalid_input",
+        ErrorKind::Cancelled => "cancelled",
+        ErrorKind::Internal => "internal",
+        ErrorKind::TargetConflict => "target_conflict",
+        ErrorKind::Agent => "agent",
+    }
 }
 
 fn run_skill_target_deployment(
@@ -3122,56 +3448,118 @@ fn run_skill_target_deployment(
     requested_targets: &[String],
     opts: TargetDeployOptions,
 ) -> anyhow::Result<SkillTargetDeploymentReport> {
+    // Preflight ALL shared options, skills, targets, and agents BEFORE mutating
+    // any destination (`CODEX-W8-W2-16`).
+    preflight_shared_target_deploy_options(&opts)?;
     let skills = resolve_skill_references(store, references)?;
     let skill_ids: Vec<String> = skills.iter().map(|skill| skill.id.clone()).collect();
-    let targets = resolve_unique_deploy_targets(store, requested_targets)?;
-
-    let agent_report = if requested_agents.is_empty() {
-        None
+    let resolved_targets = resolve_unique_deploy_targets(store, requested_targets)?;
+    let preflight_agents = if requested_agents.is_empty() {
+        Vec::new()
     } else {
-        Some(run_skill_deployment(
-            store,
-            references,
-            requested_agents,
-            true,
-            opts.dry_run,
-        )?)
+        select_preset_agents(store, requested_agents, true)?
+            .into_iter()
+            .map(|agent| agent.key)
+            .collect()
     };
+    let remaining_agents =
+        filter_agents_not_covered_by_targets(store, preflight_agents, &resolved_targets);
 
-    let mut target_results = Vec::with_capacity(targets.len());
+    let mut target_results = Vec::with_capacity(resolved_targets.len());
     let mut identity_warnings = Vec::new();
-    let mut changed_count = agent_report.as_ref().map_or(0, |r| r.changed_pairs);
+    let mut changed_count = 0usize;
     let mut failed_count = 0usize;
 
-    for target in &targets {
-        let batch = target_deploy_cmd::batch_deploy_to_target_internal(
+    // Execute every resolved target uniformly, capturing target-level preflight
+    // or runtime errors into `target_results` rather than aborting mid-loop and
+    // discarding earlier target receipts (`CODEX-W8-W2-16`).
+    for (target, _) in &resolved_targets {
+        match target_deploy_cmd::batch_deploy_to_target_internal(
             store,
             &skill_ids,
             &target.id,
             opts.clone(),
-        )
-        .map_err(map_app_err)?;
-        for outcome in &batch.deployed {
-            if outcome.changed {
-                changed_count += 1;
-                if !opts.dry_run {
-                    store.log_audit(
-                        AuditDraft::new("deploy")
-                            .skill(outcome.skill_id.clone(), outcome.skill_name.clone())
-                            .tool(outcome.target_id.clone())
-                            .ok(),
-                    );
+        ) {
+            Ok(batch) => {
+                for outcome in &batch.deployed {
+                    if outcome.changed {
+                        changed_count += 1;
+                        if !opts.dry_run {
+                            store.log_audit(
+                                AuditDraft::new("deploy")
+                                    .skill(outcome.skill_id.clone(), outcome.skill_name.clone())
+                                    .tool(outcome.target_id.clone())
+                                    .ok(),
+                            );
+                        }
+                    }
+                    for warning in &outcome.identity_warnings {
+                        if !identity_warnings.contains(warning) {
+                            identity_warnings.push(warning.clone());
+                        }
+                    }
                 }
+                failed_count += batch.failed.len();
+                target_results.push(batch);
             }
-            for warning in &outcome.identity_warnings {
-                if !identity_warnings.contains(warning) {
-                    identity_warnings.push(warning.clone());
-                }
+            Err(app_err) => {
+                let err_kind = app_error_kind_label(&app_err.kind).to_string();
+                let err_msg = app_err.to_string();
+                let failures: Vec<app_lib::core::target_deploy::BatchTargetDeployFailure> =
+                    skill_ids
+                        .iter()
+                        .map(|sid| app_lib::core::target_deploy::BatchTargetDeployFailure {
+                            skill_id: sid.clone(),
+                            error_kind: err_kind.clone(),
+                            message: err_msg.clone(),
+                        })
+                        .collect();
+                failed_count += failures.len();
+                target_results.push(BatchTargetDeployOutcome {
+                    ok: false,
+                    dry_run: opts.dry_run,
+                    target_id: target.id.clone(),
+                    deployed: Vec::new(),
+                    failed: failures,
+                });
             }
         }
-        failed_count += batch.failed.len();
-        target_results.push(batch);
     }
+
+    let agent_report = if remaining_agents.is_empty() {
+        None
+    } else {
+        match run_skill_deployment(store, references, &remaining_agents, true, opts.dry_run) {
+            Ok(report) => {
+                changed_count += report.changed_pairs;
+                Some(report)
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                for agent_key in &remaining_agents {
+                    let target_id = app_lib::core::target_registry::global_target_id(agent_key);
+                    let failures: Vec<app_lib::core::target_deploy::BatchTargetDeployFailure> =
+                        skill_ids
+                            .iter()
+                            .map(|sid| app_lib::core::target_deploy::BatchTargetDeployFailure {
+                                skill_id: sid.clone(),
+                                error_kind: "agent".to_string(),
+                                message: err_msg.clone(),
+                            })
+                            .collect();
+                    failed_count += failures.len();
+                    target_results.push(BatchTargetDeployOutcome {
+                        ok: false,
+                        dry_run: opts.dry_run,
+                        target_id,
+                        deployed: Vec::new(),
+                        failed: failures,
+                    });
+                }
+                None
+            }
+        }
+    };
 
     Ok(SkillTargetDeploymentReport {
         ok: failed_count == 0,
@@ -3179,7 +3567,7 @@ fn run_skill_target_deployment(
         dry_run: opts.dry_run,
         skill_count: skills.len(),
         skills: skills.into_iter().map(|s| s.name).collect(),
-        targets: targets.into_iter().map(|t| t.id).collect(),
+        targets: resolved_targets.into_iter().map(|(t, _)| t.id).collect(),
         changed_count,
         failed_count,
         agent_report,
@@ -3251,25 +3639,22 @@ fn run_skill_target_undeploy(
     opts: TargetUndeployOptions,
 ) -> anyhow::Result<SkillTargetUndeployReport> {
     let skills = resolve_skill_references(store, references)?;
-    let targets = resolve_unique_deploy_targets(store, requested_targets)?;
-
-    let agent_report = if requested_agents.is_empty() {
-        None
+    let skill_ids: Vec<String> = skills.iter().map(|skill| skill.id.clone()).collect();
+    let resolved_targets = resolve_unique_deploy_targets(store, requested_targets)?;
+    let preflight_agents = if requested_agents.is_empty() {
+        Vec::new()
     } else {
-        Some(run_skill_deployment(
-            store,
-            references,
-            requested_agents,
-            false,
-            opts.dry_run,
-        )?)
+        let existing_targets = store.get_all_targets()?;
+        select_agent_keys_for_removal(store, requested_agents, &skill_ids, &existing_targets)?
     };
+    let remaining_agents =
+        filter_agents_not_covered_by_targets(store, preflight_agents, &resolved_targets);
 
     let mut undeployed = Vec::new();
     let mut failed = Vec::new();
-    let mut changed_count = agent_report.as_ref().map_or(0, |r| r.changed_pairs);
+    let mut changed_count = 0usize;
 
-    for target in &targets {
+    for (target, _) in &resolved_targets {
         for skill in &skills {
             match target_deploy_cmd::undeploy_skill_from_target_internal(
                 store,
@@ -3302,6 +3687,31 @@ fn run_skill_target_undeploy(
         }
     }
 
+    let agent_report = if remaining_agents.is_empty() {
+        None
+    } else {
+        match run_skill_deployment(store, references, &remaining_agents, false, opts.dry_run) {
+            Ok(report) => {
+                changed_count += report.changed_pairs;
+                Some(report)
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                for agent_key in &remaining_agents {
+                    let target_id = app_lib::core::target_registry::global_target_id(agent_key);
+                    for skill in &skills {
+                        failed.push(SkillTargetUndeployFailure {
+                            skill_id: skill.id.clone(),
+                            target_id: target_id.clone(),
+                            message: err_msg.clone(),
+                        });
+                    }
+                }
+                None
+            }
+        }
+    };
+
     let failed_count = failed.len();
     Ok(SkillTargetUndeployReport {
         ok: failed_count == 0,
@@ -3309,7 +3719,7 @@ fn run_skill_target_undeploy(
         dry_run: opts.dry_run,
         skill_count: skills.len(),
         skills: skills.into_iter().map(|s| s.name).collect(),
-        targets: targets.into_iter().map(|t| t.id).collect(),
+        targets: resolved_targets.into_iter().map(|(t, _)| t.id).collect(),
         changed_count,
         failed_count,
         agent_report,
