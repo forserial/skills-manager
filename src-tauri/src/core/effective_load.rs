@@ -1101,6 +1101,67 @@ fn is_flow_mapping_colon_boundary(after_colon: &str) -> bool {
         )
 }
 
+fn strip_yaml_node_properties(raw: &str) -> &str {
+    let mut rest = raw.trim_start_matches([' ', '\t']);
+    let mut saw_anchor = false;
+    let mut saw_tag = false;
+
+    for _ in 0..2 {
+        if let Some(after_amp) = rest.strip_prefix('&') {
+            if saw_anchor {
+                break;
+            }
+            let end = after_amp
+                .find(|c: char| matches!(c, ' ' | '\t' | ',' | '[' | ']' | '{' | '}'))
+                .unwrap_or(after_amp.len());
+            if end == 0 {
+                break;
+            }
+            let tail = &after_amp[end..];
+            if !tail.is_empty() && !matches!(tail.as_bytes()[0], b' ' | b'\t') {
+                break;
+            }
+            saw_anchor = true;
+            rest = tail.trim_start_matches([' ', '\t']);
+            continue;
+        }
+
+        if let Some(after_bang) = rest.strip_prefix('!') {
+            if saw_tag {
+                break;
+            }
+            let after_tag = if let Some(after_lt) = after_bang.strip_prefix('<') {
+                let Some(close_idx) = after_lt.find('>') else {
+                    break;
+                };
+                if close_idx == 0
+                    || after_lt[..close_idx]
+                        .chars()
+                        .any(|c| matches!(c, ' ' | '\t'))
+                {
+                    break;
+                }
+                &after_lt[close_idx + 1..]
+            } else {
+                let end = after_bang
+                    .find(|c: char| matches!(c, ' ' | '\t' | ',' | '[' | ']' | '{' | '}'))
+                    .unwrap_or(after_bang.len());
+                &after_bang[end..]
+            };
+            if !after_tag.is_empty() && !matches!(after_tag.as_bytes()[0], b' ' | b'\t') {
+                break;
+            }
+            saw_tag = true;
+            rest = after_tag.trim_start_matches([' ', '\t']);
+            continue;
+        }
+
+        break;
+    }
+
+    rest
+}
+
 fn parse_yaml_mapping_key_value_raw(line: &str) -> Option<(String, bool, &str)> {
     let trimmed = line.trim_start_matches([' ', '\t']);
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -1156,6 +1217,15 @@ fn parse_yaml_mapping_key_value_raw(line: &str) -> Option<(String, bool, &str)> 
             }
             key.push(ch);
         }
+        return None;
+    }
+
+    // YAML 1.2 plain scalars cannot start with flow collection, node-property,
+    // alias, or block-scalar indicators.
+    if matches!(
+        trimmed.chars().next(),
+        Some('{' | '[' | '}' | ']' | ',' | '&' | '!' | '*' | '|' | '>')
+    ) {
         return None;
     }
 
@@ -1350,6 +1420,16 @@ fn scan_yaml_flow_chars(
 
         if ch == '#' && prev_was_ws {
             return false;
+        }
+
+        if at_scalar_start && matches!(ch, '&' | '!') {
+            let after_props = strip_yaml_node_properties(rest);
+            let props_len = rest.len() - after_props.len();
+            if props_len > 0 {
+                cursor += props_len;
+                prev_was_ws = true;
+                continue;
+            }
         }
 
         let expecting_map_key = matches!(
@@ -1577,7 +1657,7 @@ fn scan_yaml_block_value(
     quote_state: &mut YamlQuoteState,
     flow_stack: &mut Vec<YamlFlowContainer>,
 ) -> bool {
-    let trimmed = raw_value.trim_start_matches([' ', '\t']);
+    let trimmed = strip_yaml_node_properties(raw_value);
     let Some(first) = trimmed.chars().next() else {
         return false;
     };
@@ -1641,7 +1721,7 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
     let mut block_scalar_parent_indent: Option<usize> = None;
     let mut in_policy_block: Option<Option<usize>> = None;
     let mut allow_indentless_seq_at_col0 = false;
-    let mut awaiting_indented_value = false;
+    let mut awaiting_indented_value: Option<usize> = None;
 
     for raw_line in body.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -1666,17 +1746,18 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
             block_scalar_parent_indent = None;
         }
 
-        if indent == 0 && trimmed_start.starts_with('{') {
+        let after_props = strip_yaml_node_properties(trimmed_start);
+        if indent == 0 && after_props.starts_with('{') {
             in_policy_block = None;
             allow_indentless_seq_at_col0 = false;
-            awaiting_indented_value = false;
+            awaiting_indented_value = None;
             flow_stack.push(YamlFlowContainer::Map {
                 expecting_key: true,
                 is_target_scope: true,
                 is_root_map: true,
                 pending_policy_value: false,
             });
-            if scan_yaml_flow_chars(&trimmed_start[1..], &mut quote_state, &mut flow_stack) {
+            if scan_yaml_flow_chars(&after_props[1..], &mut quote_state, &mut flow_stack) {
                 return true;
             }
             continue;
@@ -1686,7 +1767,7 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
             || trimmed_start.starts_with("- ")
             || trimmed_start.starts_with("-\t");
         if is_seq_item {
-            awaiting_indented_value = false;
+            awaiting_indented_value = None;
             if indent == 0 {
                 in_policy_block = None;
                 if is_unclosed_fence && !allow_indentless_seq_at_col0 {
@@ -1694,16 +1775,33 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
                 }
             }
             let after_dash = trimmed_start[1..].trim_start_matches([' ', '\t']);
-            if is_yaml_block_scalar_header(strip_yaml_inline_comment(after_dash)) {
+            let after_dash_props = strip_yaml_node_properties(after_dash);
+            let after_dash_no_comment = strip_yaml_inline_comment(after_dash_props).trim();
+            if after_dash_no_comment.is_empty() {
+                awaiting_indented_value = Some(indent);
+            } else if is_yaml_block_scalar_header(after_dash_no_comment) {
                 block_scalar_parent_indent = Some(indent);
-            } else if let Some((_, _, val)) = parse_yaml_mapping_key_value_raw(after_dash) {
-                let val_no_comment = strip_yaml_inline_comment(val).trim();
-                if is_yaml_block_scalar_header(val_no_comment) {
+            } else if let Some((_, _, val)) = parse_yaml_mapping_key_value_raw(after_dash_props) {
+                let val_after_props = strip_yaml_node_properties(val);
+                let val_no_comment = strip_yaml_inline_comment(val_after_props).trim();
+                if val_no_comment.is_empty() {
+                    awaiting_indented_value = Some(indent);
+                } else if is_yaml_block_scalar_header(val_no_comment) {
                     block_scalar_parent_indent = Some(indent);
-                } else if scan_yaml_block_value(val, false, &mut quote_state, &mut flow_stack) {
+                } else if scan_yaml_block_value(
+                    val_after_props,
+                    false,
+                    &mut quote_state,
+                    &mut flow_stack,
+                ) {
                     return true;
                 }
-            } else if scan_yaml_block_value(after_dash, false, &mut quote_state, &mut flow_stack) {
+            } else if scan_yaml_block_value(
+                after_dash_props,
+                false,
+                &mut quote_state,
+                &mut flow_stack,
+            ) {
                 return true;
             }
             continue;
@@ -1712,7 +1810,7 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
         if indent == 0 {
             in_policy_block = None;
             allow_indentless_seq_at_col0 = false;
-            awaiting_indented_value = false;
+            awaiting_indented_value = None;
 
             if let Some((key, was_quoted, raw_val)) = parse_yaml_mapping_key_value_raw(line) {
                 if is_unclosed_fence && !was_quoted && !is_plausible_frontmatter_key(&key) {
@@ -1721,10 +1819,11 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
                 if is_invocation_directive_key(&key) {
                     return true;
                 }
-                let val_no_comment = strip_yaml_inline_comment(raw_val).trim();
+                let val_after_props = strip_yaml_node_properties(raw_val);
+                let val_no_comment = strip_yaml_inline_comment(val_after_props).trim();
                 let is_policy = key.eq_ignore_ascii_case("policy");
                 if val_no_comment.is_empty() {
-                    awaiting_indented_value = true;
+                    awaiting_indented_value = Some(0);
                     if is_policy {
                         in_policy_block = Some(None);
                     } else {
@@ -1733,7 +1832,7 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
                 } else if is_yaml_block_scalar_header(val_no_comment) {
                     block_scalar_parent_indent = Some(0);
                 } else if scan_yaml_block_value(
-                    raw_val,
+                    val_after_props,
                     is_policy,
                     &mut quote_state,
                     &mut flow_stack,
@@ -1749,6 +1848,13 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
             continue;
         }
 
+        let consumed_props = after_props.len() < trimmed_start.len();
+        let after_props_no_comment = strip_yaml_inline_comment(after_props).trim();
+        if awaiting_indented_value.is_some() && consumed_props && after_props_no_comment.is_empty()
+        {
+            continue;
+        }
+
         let in_direct_policy_scope = match in_policy_block {
             Some(None) => {
                 in_policy_block = Some(Some(indent));
@@ -1757,23 +1863,51 @@ fn yaml_fallback_declares_invocation_key(body: &str, is_unclosed_fence: bool) ->
             Some(Some(policy_indent)) => indent == policy_indent,
             None => false,
         };
-        let was_awaiting_indented_value = std::mem::take(&mut awaiting_indented_value);
+        let was_awaiting_indented_value = awaiting_indented_value.take();
 
-        if let Some((key, _, raw_val)) = parse_yaml_mapping_key_value_raw(line) {
+        // Check pending indented flow collections and block-scalar headers
+        // before attempting block mapping key parsing so `{...}` under `policy:`
+        // preserves immediate policy scope.
+        if after_props.starts_with('{') || after_props.starts_with('[') {
+            if scan_yaml_block_value(
+                after_props,
+                was_awaiting_indented_value.is_some() && in_direct_policy_scope,
+                &mut quote_state,
+                &mut flow_stack,
+            ) {
+                return true;
+            }
+            continue;
+        }
+
+        if let Some(parent_indent) = was_awaiting_indented_value {
+            if is_yaml_block_scalar_header(after_props_no_comment) {
+                block_scalar_parent_indent = Some(parent_indent);
+                continue;
+            }
+        }
+
+        if let Some((key, _, raw_val)) = parse_yaml_mapping_key_value_raw(after_props) {
             if in_direct_policy_scope && is_invocation_directive_key(&key) {
                 return true;
             }
-            let val_no_comment = strip_yaml_inline_comment(raw_val).trim();
+            let val_after_props = strip_yaml_node_properties(raw_val);
+            let val_no_comment = strip_yaml_inline_comment(val_after_props).trim();
             if val_no_comment.is_empty() {
-                awaiting_indented_value = true;
+                awaiting_indented_value = Some(indent);
             } else if is_yaml_block_scalar_header(val_no_comment) {
                 block_scalar_parent_indent = Some(indent);
-            } else if scan_yaml_block_value(raw_val, false, &mut quote_state, &mut flow_stack) {
+            } else if scan_yaml_block_value(
+                val_after_props,
+                false,
+                &mut quote_state,
+                &mut flow_stack,
+            ) {
                 return true;
             }
-        } else if was_awaiting_indented_value
+        } else if was_awaiting_indented_value.is_some()
             && scan_yaml_block_value(
-                trimmed_start,
+                after_props,
                 in_direct_policy_scope,
                 &mut quote_state,
                 &mut flow_stack,
@@ -10924,6 +11058,178 @@ stamp = 2026-12-19T08:30Z
         assert!(
             g2_report.incomplete_roots.is_empty(),
             "G2 multiline quoted description guides must produce 0 incomplete_roots warnings: {:?}",
+            g2_report.incomplete_roots
+        );
+    }
+
+    #[test]
+    fn final_gj_p3_indented_policy_flow_and_anchored_multiline_scalars() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        // Direct validator assertions covering G1 pending indented flow collections
+        // and G2 YAML node properties (&anchor / !tag) in block, next-line, and
+        // flow positions.
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\nname: guide\npolicy:\n  {allow_implicit_invocation: true,\n   audience: everyone}\n",
+        )
+        .is_err());
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\nname: guide\npolicy:\n  {allow_implicit_invocation: true,\n   audience: everyone}\nother: one: two\n",
+        )
+        .is_err());
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\nname: guide\npolicy: &pol\n  {allow_implicit_invocation: true, audience: everyone}\nother: one: two\n",
+        )
+        .is_err());
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\nname: guide\npolicy:\n  &pol {allow_implicit_invocation: true}\nother: one: two\n",
+        )
+        .is_err());
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\n{ name: guide, policy: &p { allow_implicit_invocation: false } }\nother: one: two\n",
+        )
+        .is_err());
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\nname: g\npolicy:\n  {allow_implicit_invocation: \"nope\"}\nother: one: two\n---\n# Guide\n",
+        )
+        .is_err());
+
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\nname: g\ndescription:\n  \"Line one\ndisable-model-invocation: true\nlast line\"\nother: one: two\n---\n# Guide\n",
+        )
+        .is_ok());
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\nname: g\ndescription:\n  |\n  disable-model-invocation: true\nother: one: two\n---\n# Guide\n",
+        )
+        .is_ok());
+        assert!(validate_skill_md_invocation_frontmatter(
+            "---\nname: g\ndescription:\n  {allow_implicit_invocation: false}\nother: one: two\n---\n# Guide\n",
+        )
+        .is_ok());
+
+        // G1 evaluator checks: all indented `policy:` flow mappings (unclosed
+        // valid, unclosed malformed, anchored `policy: &pol`, anchored flow,
+        // and closed malformed) MUST be withheld with `invalid_invocation_metadata`.
+        let codex_dir = home.join(".codex").join("skills");
+        let g1_cases = [
+            (
+                "g1-p3-unclosed-indented-policy-flow-valid",
+                "---\nname: guide\npolicy:\n  {allow_implicit_invocation: true,\n   audience: everyone}\n",
+            ),
+            (
+                "g1-p3-unclosed-indented-policy-flow-malformed",
+                "---\nname: guide\npolicy:\n  {allow_implicit_invocation: true,\n   audience: everyone}\nother: one: two\n",
+            ),
+            (
+                "g1-p3-unclosed-anchored-policy-indented-flow",
+                "---\nname: guide\npolicy: &pol\n  {allow_implicit_invocation: true, audience: everyone}\nother: one: two\n",
+            ),
+            (
+                "g1-p3-closed-malformed-indented-policy-flow",
+                "---\nname: g\npolicy:\n  {allow_implicit_invocation: \"nope\"}\nother: one: two\n---\n# Guide\n",
+            ),
+            (
+                "g1-p3-root-flow-anchored-policy",
+                "---\n{ name: guide, policy: &p { allow_implicit_invocation: false } }\nother: one: two\n",
+            ),
+        ];
+
+        for (slug, content) in g1_cases {
+            let dir = codex_dir.join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let g1_report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            g1_report.counts.active_visible, 0,
+            "all G1 indented policy flow cases must be withheld: {:?}",
+            g1_report.incomplete_roots
+        );
+        assert_eq!(
+            g1_report
+                .incomplete_roots
+                .iter()
+                .filter(|r| r.kind == "invalid_invocation_metadata")
+                .count(),
+            g1_cases.len(),
+            "expected {} invalid_invocation_metadata warnings for G1 cases: {:?}",
+            g1_cases.len(),
+            g1_report.incomplete_roots
+        );
+
+        // G2 evaluator checks: anchored/tagged multiline descriptions (double-quoted,
+        // single-quoted, tag+anchor in both orders, anchored block scalar,
+        // next-line indented anchored scalar, and anchored scalar inside flow
+        // mapping) MUST all load visibly with 0 `incomplete_roots` warnings.
+        let gemini_dir = home.join(".gemini").join("skills");
+        let g2_cases = [
+            (
+                "g2-p3-anchored-double",
+                "---\nname: guide-double\ndescription: &summary \"Line one\ndisable-model-invocation: true\nlast line\"\nother: one: two\n---\n# Guide\n",
+            ),
+            (
+                "g2-p3-anchored-single",
+                "---\nname: guide-single\ndescription: &summary 'Line one\ndisable-model-invocation: true\nlast line'\nother: one: two\n---\n# Guide\n",
+            ),
+            (
+                "g2-p3-tag-then-anchor",
+                "---\nname: guide-tag-anchor\ndescription: !!str &summary \"Line one\ndisable-model-invocation: true\nlast line\"\nother: one: two\n---\n# Guide\n",
+            ),
+            (
+                "g2-p3-anchor-then-tag",
+                "---\nname: guide-anchor-tag\ndescription: &summary !!str \"Line one\ndisable-model-invocation: true\nlast line\"\nother: one: two\n---\n# Guide\n",
+            ),
+            (
+                "g2-p3-anchored-block-scalar",
+                "---\nname: guide-block\ndescription: &summary |\n  disable-model-invocation: true\nother: one: two\n---\n# Guide\n",
+            ),
+            (
+                "g2-p3-next-line-indented-anchored",
+                "---\nname: guide-indented\ndescription:\n  &summary \"Line one\ndisable-model-invocation: true\nlast line\"\nother: one: two\n---\n# Guide\n",
+            ),
+            (
+                "g2-p3-flow-anchored-scalar",
+                "---\n{ name: g, description: &s \"Line one\ndisable-model-invocation: true\nlast line\" }\nother: one: two\n---\n# Guide\n",
+            ),
+        ];
+
+        for (slug, content) in g2_cases {
+            let dir = gemini_dir.join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let g2_report = evaluate_surface(
+            &store,
+            "gemini_cli",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            g2_report.counts.active_visible,
+            g2_cases.len(),
+            "all {} G2 anchored/tagged multiline description guides must load visibly: {:?}",
+            g2_cases.len(),
+            g2_report.incomplete_roots
+        );
+        assert!(
+            g2_report.incomplete_roots.is_empty(),
+            "G2 anchored/tagged multiline description guides must produce 0 incomplete_roots warnings: {:?}",
             g2_report.incomplete_roots
         );
     }
