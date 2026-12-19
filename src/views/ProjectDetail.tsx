@@ -1194,7 +1194,12 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         overlap.project_agent_group,
         discardEdits
       );
-      if (!aliveRef.current) return;
+      // Always refresh shared projections even if the user navigated away mid-flight (`sm-3lz`).
+      const sharedRefresh = Promise.all([refreshProjects(), refreshManagedSkills()]);
+      if (!aliveRef.current) {
+        void sharedRefresh;
+        return;
+      }
       toast.success(
         discardEdits
           ? t("project.diagnostics.discardedOverlapToast", {
@@ -1206,7 +1211,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
               name: overlap.frontmatter_name,
             })
       );
-      await Promise.all([loadSkills(), refreshProjects(), refreshManagedSkills()]);
+      await Promise.all([loadSkills(), sharedRefresh]);
     } catch (error) {
       if (!aliveRef.current) return;
       if (!discardEdits && isAppError(error) && error.kind === "target_conflict") {
@@ -1375,14 +1380,19 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
     setExactSyncBusyKey(`link:${deploymentId}`);
     try {
       await convertCopyToSymlink(deploymentId);
-      if (!aliveRef.current) return;
+      // Always refresh shared projections even if the user navigated away mid-flight (`sm-3lz`).
+      const sharedRefresh = Promise.all([refreshProjects(), refreshManagedSkills()]);
+      if (!aliveRef.current) {
+        void sharedRefresh;
+        return;
+      }
       toast.success(
         t("project.exactSync.convertedToSymlinkToast", {
           defaultValue: "Converted {{name}} to symlink",
           name: skillName,
         })
       );
-      await Promise.all([loadSkills(), refreshProjects(), refreshManagedSkills()]);
+      await Promise.all([loadSkills(), sharedRefresh]);
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));

@@ -1006,3 +1006,244 @@ it("renders an informational Review Queue card separately from error cards for l
 
   unsub();
 });
+
+it("renders Deployment Integrity & Identity card with foreign_replaced, broken_links, missing_deployments, identity collisions, and Reconcile Pointers", async () => {
+  const integrityReport: HealthReport = {
+    ...healthy,
+    deployment_integrity: {
+      foreign_replaced_count: 1,
+      foreign_replaced: [
+        {
+          deployment_id: "dep-orca-1",
+          skill_id: "skill-orca",
+          skill_name: "orca-cli",
+          target_id: "global:claude_code",
+          target_label: "Claude Code",
+          target_path: "/home/.claude/skills/orca-cli",
+          actual_link_target: "/home/.agents/skills/orca-cli",
+          owner_hint: "orca",
+        },
+      ],
+      missing_deployment_count: 1,
+      missing_deployments: [
+        {
+          deployment_id: "dep-missing-1",
+          skill_id: "skill-missing",
+          skill_name: "missing-skill",
+          target_id: "shared:user_agents",
+          target_label: "Shared (~/.agents/skills)",
+          target_path: "/home/.agents/skills/missing-skill",
+        },
+      ],
+      broken_link_count: 2,
+      broken_links: [
+        {
+          entry_id: "entry-broken-1",
+          deployment_id: null,
+          skill_id: null,
+          skill_name: null,
+          source_kind: "unmanaged_entry",
+          target_id: "global:codex",
+          target_label: "Codex",
+          relative_path: "stale-link",
+          path: "/home/.codex/skills/stale-link",
+          link_target: "/deleted/stale-link",
+        },
+        {
+          entry_id: null,
+          deployment_id: "dep-broken-tracked",
+          skill_id: "skill-tracked",
+          skill_name: "tracked-dangling",
+          source_kind: "tracked_deployment",
+          target_id: "global:claude_code",
+          target_label: "Claude Code",
+          relative_path: "tracked-dangling",
+          path: "/home/.claude/skills/tracked-dangling",
+          link_target: "/deleted/tracked-dangling",
+        },
+      ],
+      identity_collision_count: 1,
+      slug_mismatch_count: 1,
+      identity_report: {
+        total_skills_scanned: 10,
+        duplicate_frontmatter_groups: [
+          {
+            frontmatter_name: "handoff",
+            normalized_key: "handoff",
+            members: [
+              {
+                skill_id: "sk-handoff-1",
+                name: "handoff",
+                folder_slug: "handoff",
+                frontmatter_name: "handoff",
+                central_path: "/lib/handoff",
+                active_deployment_count: 2,
+              },
+              {
+                skill_id: "sk-handoff-2",
+                name: "handoff",
+                folder_slug: "handoff-2",
+                frontmatter_name: "handoff",
+                central_path: "/lib/handoff-2",
+                active_deployment_count: 1,
+              },
+            ],
+          },
+        ],
+        slug_name_mismatches: [
+          {
+            skill_id: "sk-handoff-2",
+            name: "handoff",
+            folder_slug: "handoff-2",
+            frontmatter_name: "handoff",
+            central_path: "/lib/handoff-2",
+            collides_with_skill_ids: ["sk-handoff-1"],
+          },
+        ],
+      },
+      hindsight_diverged_count: 1,
+      inspection_incomplete: true,
+      inspection_warnings: ["Skipped target WSL: wsl_distro_stopped:ubuntu"],
+    },
+  };
+
+  await render(integrityReport, {
+    reconcile_global_deployment_pointers: {
+      dry_run: false,
+      targets_checked: 3,
+      deployments_checked: 10,
+      updated_count: 1,
+      ok_count: 8,
+      foreign_replaced_count: 1,
+      missing_count: 1,
+      broken_link_count: 0,
+      skipped_targets: [],
+      items: [],
+    },
+    forget_deployment_db_only: {},
+    remove_broken_link_entry: {
+      ok: true,
+      dry_run: false,
+      entry_id: "entry-broken-1",
+      target_id: "global:codex",
+      target_display_name: "Codex",
+      relative_path: "stale-link",
+      path: "/home/.codex/skills/stale-link",
+      removed_from_disk: true,
+      db_entry_removed: true,
+    },
+    deploy_skill_to_target: {
+      ok: true,
+      dry_run: false,
+      changed: true,
+      skill_id: "skill-missing",
+      skill_name: "missing-skill",
+      target_id: "shared:user_agents",
+      target_display_name: "Shared (~/.agents/skills)",
+      target_kind: "shared_dir",
+      relative_path: "missing-skill",
+      target_path: "/home/.agents/skills/missing-skill",
+      mode: "symlink",
+      identity_warnings: [],
+    },
+    undeploy_skill_from_target: {
+      ok: true,
+      dry_run: false,
+      changed: true,
+      removed_from_disk: false,
+      removed_db_record: true,
+      skill_id: "skill-missing",
+      skill_name: "missing-skill",
+      target_id: "shared:user_agents",
+      target_display_name: "Shared (~/.agents/skills)",
+      target_kind: "shared_dir",
+    },
+  });
+
+  const card = node.querySelector<HTMLElement>('[data-testid="health-deployment-integrity-card"]')!;
+  expect(card).not.toBeNull();
+  expect(card.textContent).toContain("wsl_distro_stopped:ubuntu");
+  expect(card.querySelector('[data-testid="integrity-hindsight-diverged"]')).not.toBeNull();
+
+  // Foreign-replaced row: primary Forget Record (DB-only), NO overwrite Re-link button
+  const foreignRow = card.querySelector<HTMLElement>('[data-testid="integrity-foreign-dep-orca-1"]')!;
+  expect(foreignRow.textContent).toContain("orca-cli");
+  expect(foreignRow.textContent).toContain("Orca");
+  expect(foreignRow.textContent).not.toContain("Re-link");
+  await click(
+    [...foreignRow.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("health.deploymentIntegrity.forgetRecord")
+    )!
+  );
+  expect(calls("forget_deployment_db_only")).toEqual([
+    { deploymentId: "dep-orca-1", markExternalOwned: true },
+  ]);
+
+  // Broken links: unmanaged entry calls remove_broken_link_entry; tracked deployment calls forget_deployment_db_only
+  const unmanagedBroken = card.querySelector<HTMLElement>('[data-testid="integrity-broken-entry-broken-1"]')!;
+  expect(unmanagedBroken.textContent).toContain("health.deploymentIntegrity.unmanagedEntryBadge");
+  await click(
+    [...unmanagedBroken.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("health.deploymentIntegrity.removeBrokenLink")
+    )!
+  );
+  expect(calls("remove_broken_link_entry")).toEqual([
+    { entryId: "entry-broken-1", dryRun: false },
+  ]);
+
+  const trackedBroken = card.querySelector<HTMLElement>('[data-testid="integrity-broken-dep-broken-tracked"]')!;
+  expect(trackedBroken.textContent).toContain("health.deploymentIntegrity.trackedDeploymentBadge");
+  await click(
+    [...trackedBroken.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("health.deploymentIntegrity.forgetRecord")
+    )!
+  );
+  expect(calls("forget_deployment_db_only")).toContainEqual({
+    deploymentId: "dep-broken-tracked",
+    markExternalOwned: true,
+  });
+
+  // Missing deployment: Re-deploy & Remove Record
+  const missingRow = card.querySelector<HTMLElement>('[data-testid="integrity-missing-dep-missing-1"]')!;
+  await click(
+    [...missingRow.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("health.deploymentIntegrity.redeploy")
+    )!
+  );
+  expect(calls("deploy_skill_to_target")).toEqual([
+    {
+      skillId: "skill-missing",
+      targetId: "shared:user_agents",
+      modeOverride: null,
+      categoryRelDir: null,
+      forceOverwriteDiverged: false,
+      dryRun: false,
+    },
+  ]);
+
+  await click(
+    [...missingRow.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("health.deploymentIntegrity.removeRecord")
+    )!
+  );
+  expect(calls("undeploy_skill_from_target")).toEqual([
+    {
+      skillId: "skill-missing",
+      targetId: "shared:user_agents",
+      discardUnpushedCopyEdits: false,
+      dryRun: false,
+    },
+  ]);
+
+  // Reconcile Pointers button
+  await click(card.querySelector<HTMLButtonElement>('[data-testid="health-reconcile-pointers-btn"]')!);
+  expect(calls("reconcile_global_deployment_pointers")).toEqual([
+    { targetId: null, dryRun: false },
+  ]);
+
+  // Identity collision group & slug mismatch link opens skill detail
+  const collisionGroup = card.querySelector<HTMLElement>('[data-testid="identity-collision-group-handoff"]')!;
+  expect(collisionGroup.textContent).toContain("handoff-2");
+  await click(card.querySelector<HTMLButtonElement>('[data-testid="identity-slug-mismatch-sk-handoff-2"]')!);
+  expect(openSkillDetailById).toHaveBeenCalledWith("sk-handoff-2");
+});

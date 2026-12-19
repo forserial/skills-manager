@@ -5,6 +5,7 @@ import {
   deploymentScopeOf,
   deriveProjectAgentTargets,
   formatInstanceLabel,
+  formatSharedLabel,
   getSkillDeployments,
   groupDeploymentsByScope,
   hasDeploymentWarning,
@@ -66,6 +67,7 @@ function makeDeployment(overrides: Partial<SkillDeployment> = {}): SkillDeployme
 describe("skillDeployments helpers", () => {
   it("maps target_kind values to unified scopes", () => {
     expect(deploymentScopeOf("global_agent")).toBe("global");
+    expect(deploymentScopeOf("shared_dir")).toBe("shared");
     expect(deploymentScopeOf("agent_instance")).toBe("instance");
     expect(deploymentScopeOf("project_dir")).toBe("project");
     expect(deploymentScopeOf("linked_workspace")).toBe("project");
@@ -152,6 +154,7 @@ describe("skillDeployments helpers", () => {
       deployed: 3,
       dormant: 3,
       global: 1,
+      shared: 0,
       instance: 1,
       project: 1,
     });
@@ -351,7 +354,45 @@ describe("skillDeployments helpers", () => {
       deployed: 1,
       dormant: 2,
       global: 0,
+      shared: 0,
       instance: 1,
+      project: 0,
+    });
+  });
+
+  it("supports shared_dir (~/.agents/skills) in scopes, counts, grouping, and filters", () => {
+    const sharedDeployment = makeDeployment({
+      id: "d-shared",
+      target_id: "shared:user_agents",
+      target_kind: "shared_dir",
+      agent_key: "agents_shared",
+      display_name: "Shared (~/.agents/skills)",
+      target_path: "/home/.agents/skills/demo",
+      mode: "symlink",
+      enabled: true,
+      status: "ok",
+    });
+    const sharedSkill = makeSkill({
+      id: "shared-only",
+      deployments: [sharedDeployment],
+    });
+
+    expect(isSkillDeployed(sharedSkill)).toBe(true);
+    expect(isSkillDormant(sharedSkill)).toBe(false);
+    expect(matchesDeploymentFilter(sharedSkill, "shared")).toBe(true);
+    expect(matchesDeploymentFilter(sharedSkill, "global")).toBe(false);
+    expect(formatSharedLabel(sharedDeployment)).toBe("Shared (~/.agents/skills)");
+
+    const grouped = groupDeploymentsByScope([sharedDeployment]);
+    expect(grouped.shared).toHaveLength(1);
+    expect(grouped.global).toHaveLength(0);
+
+    expect(countSkillsByDeployment([sharedSkill])).toEqual({
+      deployed: 1,
+      dormant: 0,
+      global: 0,
+      shared: 1,
+      instance: 0,
       project: 0,
     });
   });

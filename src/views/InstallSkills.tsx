@@ -22,6 +22,7 @@ import {
   MoreHorizontal,
   Pencil,
   Calendar,
+  Inbox,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -35,6 +36,7 @@ import { useSearchParams, useNavigate } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { StatusBanner } from "../components/StatusBanner";
 import { getErrorMessage, getErrorKind } from "../lib/error";
+import { notifySyncInboxChanged, openSyncInbox } from "../components/sync-inbox/inboxEvents";
 
 const MARKET_PAGE_SIZE = 24;
 const MARKET_SEARCH_STEP = 60;
@@ -44,7 +46,7 @@ const MARKET_SEARCH_CACHE_MAX_ENTRIES = 150;
 
 export function InstallSkills() {
   const { t } = useTranslation();
-  const { refreshPresets, refreshManagedSkills, managedSkills, openSkillDetailById } = useApp();
+  const { refreshPresets, refreshManagedSkills, managedSkills, openSkillDetailById, tools } = useApp();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const [activeTab, setActiveTab] = useState<"market" | "local" | "git">("market");
@@ -190,12 +192,26 @@ export function InstallSkills() {
     setSearchParams({ tab });
   };
 
+  const formatScanTargetLabel = useCallback(
+    (toolKey: string) => {
+      if (toolKey === "agents_shared") {
+        return t("deployments.scope.shared", {
+          defaultValue: "Shared (~/.agents/skills)",
+        });
+      }
+      const matched = tools?.find((tool) => tool.key === toolKey);
+      return matched?.display_name || toolKey;
+    },
+    [t, tools]
+  );
+
   const runScan = useCallback(async () => {
     setScanLoading(true);
     setLocalError(null);
     try {
       const result = await api.scanLocalSkills();
       setScanResult(result);
+      notifySyncInboxChanged();
     } catch (error: unknown) {
       console.error(error);
       const message = getErrorMessage(error, t("common.error"));
@@ -569,6 +585,7 @@ export function InstallSkills() {
         runScanSilent(),
       ]);
       warnRejected(results, "post-import refresh");
+      notifySyncInboxChanged();
     } finally {
       setImportingPaths((prev) => {
         const next = new Set(prev);
@@ -594,6 +611,7 @@ export function InstallSkills() {
         runScanSilent(),
       ]);
       warnRejected(results, "post-import refresh");
+      notifySyncInboxChanged();
     } finally {
       setImportingAll(false);
     }
@@ -1264,8 +1282,8 @@ export function InstallSkills() {
           ) : null}
 
           <section className="app-panel overflow-hidden">
-            <div className="flex items-center justify-between gap-4 border-b border-border-subtle px-4 py-3.5">
-              <div>
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border-subtle px-4 py-3.5">
+              <div className="min-w-0 flex-1">
                 <h2 className="text-[13px] font-semibold text-secondary">{t("install.scan.title")}</h2>
                 <p className="mt-0.5 text-[13px] text-muted">
                   {scanResult
@@ -1275,9 +1293,27 @@ export function InstallSkills() {
                       })
                     : t("install.scan.initial")}
                 </p>
+                <p
+                  data-testid="install-unified-scan-note"
+                  className="mt-1 text-[12px] text-faint"
+                >
+                  {t("installSkills.unifiedScan.note", {
+                    defaultValue:
+                      "Scans reachable registered targets only; bundled, ignored, external-owned, and stopped WSL entries are excluded.",
+                  })}
+                </p>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="install-open-sync-inbox-btn"
+                  onClick={() => openSyncInbox()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface-hover"
+                >
+                  <Inbox className="h-3.5 w-3.5" />
+                  {t("workspaceInstances.openInbox", { defaultValue: "Open Inbox" })}
+                </button>
                 <button
                   onClick={runScan}
                   disabled={scanLoading}
@@ -1399,8 +1435,11 @@ export function InstallSkills() {
 
                               {primaryLocation ? (
                                 <div className="flex min-w-0 items-center gap-2">
-                                  <span className="inline-flex shrink-0 rounded-full border border-border-subtle bg-surface px-1.5 py-px text-[13px] font-medium text-tertiary">
-                                    {primaryLocation.tool}
+                                  <span
+                                    data-testid="scan-location-target-label"
+                                    className="inline-flex shrink-0 rounded-full border border-border-subtle bg-surface px-1.5 py-px text-[13px] font-medium text-tertiary"
+                                  >
+                                    {formatScanTargetLabel(primaryLocation.tool)}
                                   </span>
                                   <code className="block min-w-0 truncate text-[13px] text-tertiary">
                                     {primaryLocation.found_path}
@@ -1432,8 +1471,11 @@ export function InstallSkills() {
                               <div className="space-y-1">
                                 {otherLocations.map((location) => (
                                   <div key={location.id} className="flex min-w-0 items-center gap-2">
-                                    <span className="inline-flex shrink-0 rounded-full border border-border-subtle bg-surface px-1.5 py-px text-[13px] font-medium text-tertiary">
-                                      {location.tool}
+                                    <span
+                                      data-testid="scan-location-target-label"
+                                      className="inline-flex shrink-0 rounded-full border border-border-subtle bg-surface px-1.5 py-px text-[13px] font-medium text-tertiary"
+                                    >
+                                      {formatScanTargetLabel(location.tool)}
                                     </span>
                                     <code className="block min-w-0 truncate text-[13px] text-muted">
                                       {location.found_path}
