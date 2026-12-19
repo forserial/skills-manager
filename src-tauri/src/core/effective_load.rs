@@ -2550,15 +2550,23 @@ fn partition_yaml_top_level_entries(body: &str, is_unclosed_fence: bool) -> Vec<
     entries
 }
 
-fn format_yaml_slice_as_seq_item(slice: &str) -> String {
+fn format_yaml_slice_as_seq_item(slice: &str, ensure_trailing_newline: bool) -> String {
+    let has_trailing_nl = slice.ends_with('\n');
     let mut out = String::with_capacity(slice.len() + 32);
     out.push_str("-\n");
-    for line in slice.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut first = true;
+    for raw_line in slice.split_terminator('\n') {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if !line.is_empty() {
             out.push_str("  ");
             out.push_str(line);
         }
+    }
+    if has_trailing_nl || ensure_trailing_newline {
         out.push('\n');
     }
     out
@@ -2592,13 +2600,13 @@ fn partition_and_check_valid_yaml_entries(body: &str, is_unclosed_fence: bool) -
                 return true;
             }
             if slice.contains('&') {
-                preceding_anchor_items.push(format_yaml_slice_as_seq_item(slice));
+                preceding_anchor_items.push(format_yaml_slice_as_seq_item(slice, true));
             }
             continue;
         }
 
         if slice.contains('*') && !preceding_anchor_items.is_empty() {
-            let candidate_item = format_yaml_slice_as_seq_item(slice);
+            let candidate_item = format_yaml_slice_as_seq_item(slice, false);
             let mut seq_doc = String::with_capacity(
                 preceding_anchor_items
                     .iter()
@@ -2622,7 +2630,11 @@ fn partition_and_check_valid_yaml_entries(body: &str, is_unclosed_fence: bool) -
                     return true;
                 }
                 if slice.contains('&') {
-                    preceding_anchor_items.push(candidate_item);
+                    let mut item = candidate_item;
+                    if !item.ends_with('\n') {
+                        item.push('\n');
+                    }
+                    preceding_anchor_items.push(item);
                 }
                 continue;
             }
@@ -12958,5 +12970,363 @@ stamp = 2026-12-19T08:30Z
             "expected warning path to name 'latest-invocation', got {:?}",
             invocation_warnings[0].path
         );
+    }
+
+    #[test]
+    fn final_gj_p8_kept_block_scalar_line_endings_in_prefix_and_candidate() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        // 1. Direct `format_yaml_slice_as_seq_item` + `serde_yaml` decoder parity
+        //    across all block scalar headers (`|+`, `|`, `|-`, `>+`, `>`, `>-`),
+        //    trailing blank-line counts (0, 1, 2), CRLF endings, and EOF without `\n`.
+        let headers = ["|+", "|", "|-", ">+", ">", ">-"];
+        let endings = [
+            ("lf-0-blank", "\n", "\n"),
+            ("lf-1-blank", "\n", "\n\n"),
+            ("lf-2-blank", "\n", "\n\n\n"),
+            ("crlf-0-blank", "\r\n", "\r\n"),
+            ("crlf-1-blank", "\r\n", "\r\n\r\n"),
+            ("crlf-2-blank", "\r\n", "\r\n\r\n\r\n"),
+            ("eof-no-nl", "\n", ""),
+        ];
+
+        for header in headers {
+            for (end_label, sep, tail) in endings {
+                let slice = format!("val: {header}{sep}  choice{tail}");
+                let standalone: serde_yaml::Value = serde_yaml::from_str(&slice)
+                    .unwrap_or_else(|err| panic!("{header}/{end_label}: standalone failed: {err}"));
+                let expected = standalone
+                    .get("val")
+                    .and_then(serde_yaml::Value::as_str)
+                    .expect("standalone scalar string");
+
+                // Candidate item (at end of sequence doc; preserves no-trailing-newline EOF).
+                let candidate_doc = format_yaml_slice_as_seq_item(&slice, false);
+                let candidate_parsed: serde_yaml::Value = serde_yaml::from_str(&candidate_doc)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{header}/{end_label}: candidate wrap failed: {err}\n{candidate_doc}"
+                        )
+                    });
+                let candidate_val = candidate_parsed
+                    .as_sequence()
+                    .and_then(|items| items.first())
+                    .and_then(|item| item.get("val"))
+                    .and_then(serde_yaml::Value::as_str)
+                    .expect("wrapped candidate scalar string");
+                assert_eq!(
+                    candidate_val, expected,
+                    "{header}/{end_label}: candidate sequence-wrapped value mismatch"
+                );
+
+                // Preceding anchor item (always newline-terminated in partitioned slices)
+                // followed by a subsequent sequence item.
+                if !tail.is_empty() {
+                    let prefix_doc = format!(
+                        "{}-\n  next: 1\n",
+                        format_yaml_slice_as_seq_item(&slice, true)
+                    );
+                    let prefix_parsed: serde_yaml::Value = serde_yaml::from_str(&prefix_doc)
+                        .unwrap_or_else(|err| {
+                            panic!("{header}/{end_label}: prefix wrap failed: {err}\n{prefix_doc}")
+                        });
+                    let prefix_val = prefix_parsed
+                        .as_sequence()
+                        .and_then(|items| items.first())
+                        .and_then(|item| item.get("val"))
+                        .and_then(serde_yaml::Value::as_str)
+                        .expect("wrapped prefix scalar string");
+                    assert_eq!(
+                        prefix_val, expected,
+                        "{header}/{end_label}: prefix sequence-wrapped value mismatch"
+                    );
+                }
+            }
+        }
+
+        // 2. Candidate policy key kept scalar (`? |+\n    choice` vs `*label "choice\n\n"`),
+        //    in both latest-field directions, both fence forms, with malformed sibling both
+        //    after `policy:` and before `policy:` right above `---`, plus EOF without `\n`
+        //    and intentional blank line before closing `---`.
+        let directions = [
+            ("invocation", "audience", "allow_implicit_invocation", true),
+            ("audience", "allow_implicit_invocation", "audience", false),
+        ];
+
+        for (dir_label, old_field, latest_field, expected_declares) in directions {
+            let valid_body = format!(
+                "old: &field {old_field}\n'1': &label \"choice\\n\\n\"\n1: &field {latest_field}\npolicy:\n  *field : true\n  *label : true\n  ? |+\n    choice\n"
+            );
+            let parsed = serde_yaml::from_str::<serde_yaml::Value>(&valid_body)
+                .unwrap_or_else(|err| panic!("candidate/{dir_label}: control parse failed: {err}"));
+            assert_eq!(
+                parsed
+                    .as_mapping()
+                    .is_some_and(yaml_mapping_declares_invocation_key),
+                expected_declares,
+                "candidate/{dir_label}: serde_yaml control mismatch"
+            );
+
+            let malformed_after = format!("{valid_body}other: one: two\n");
+            let malformed_before = format!(
+                "old: &field {old_field}\n'1': &label \"choice\\n\\n\"\n1: &field {latest_field}\nother: one: two\npolicy:\n  *field : true\n  *label : true\n  ? |+\n    choice\n"
+            );
+            let malformed_before_eof_no_nl = malformed_before.trim_end_matches('\n').to_string();
+
+            assert!(serde_yaml::from_str::<serde_yaml::Value>(&malformed_after).is_err());
+            assert!(serde_yaml::from_str::<serde_yaml::Value>(&malformed_before).is_err());
+
+            let cases = [
+                (
+                    "after/closed",
+                    format!("---\n{malformed_after}---\n# Guide\n"),
+                ),
+                ("after/unclosed-lf", format!("---\n{malformed_after}")),
+                (
+                    "after/unclosed-no-nl",
+                    format!("---\n{}", malformed_after.trim_end_matches('\n')),
+                ),
+                (
+                    "before/closed",
+                    format!("---\n{malformed_before}---\n# Guide\n"),
+                ),
+                ("before/unclosed-lf", format!("---\n{malformed_before}")),
+                (
+                    "before/unclosed-eof-no-nl",
+                    format!("---\n{malformed_before_eof_no_nl}"),
+                ),
+            ];
+            for (case_label, doc) in cases {
+                assert_eq!(
+                    validate_skill_md_invocation_frontmatter(&doc).is_err(),
+                    expected_declares,
+                    "candidate/{dir_label}/{case_label}: mismatch"
+                );
+            }
+
+            // Unclosed EOF without trailing `\n`: `? |+\n    choice` yields `"choice"`,
+            // which must stay distinct from `*label "choice\n"`.
+            let valid_eof_no_nl = format!(
+                "old: &field {old_field}\n'1': &label \"choice\\n\"\n1: &field {latest_field}\npolicy:\n  *field : true\n  *label : true\n  ? |+\n    choice"
+            );
+            let parsed_eof = serde_yaml::from_str::<serde_yaml::Value>(&valid_eof_no_nl)
+                .unwrap_or_else(|err| panic!("candidate-eof/{dir_label}: control failed: {err}"));
+            assert_eq!(
+                parsed_eof
+                    .as_mapping()
+                    .is_some_and(yaml_mapping_declares_invocation_key),
+                expected_declares,
+                "candidate-eof/{dir_label}: serde_yaml control mismatch"
+            );
+            let malformed_eof_no_nl = format!(
+                "---\nold: &field {old_field}\n'1': &label \"choice\\n\"\n1: &field {latest_field}\nother: one: two\npolicy:\n  *field : true\n  *label : true\n  ? |+\n    choice"
+            );
+            assert_eq!(
+                validate_skill_md_invocation_frontmatter(&malformed_eof_no_nl).is_err(),
+                expected_declares,
+                "candidate-eof/{dir_label}: unclosed EOF without trailing newline must not add '\\n'"
+            );
+
+            // Intentional blank line before closing `---`: `? |+\n    choice\n\n` yields
+            // `"choice\n\n"`, distinct from `*label "choice\n\n\n"`.
+            let valid_blank_before_fence = format!(
+                "old: &field {old_field}\n'1': &label \"choice\\n\\n\\n\"\n1: &field {latest_field}\npolicy:\n  *field : true\n  *label : true\n  ? |+\n    choice\n\n"
+            );
+            let parsed_blank = serde_yaml::from_str::<serde_yaml::Value>(&valid_blank_before_fence)
+                .unwrap_or_else(|err| panic!("candidate-blank/{dir_label}: control failed: {err}"));
+            assert_eq!(
+                parsed_blank
+                    .as_mapping()
+                    .is_some_and(yaml_mapping_declares_invocation_key),
+                expected_declares,
+                "candidate-blank/{dir_label}: serde_yaml control mismatch"
+            );
+            let malformed_blank_before_fence = format!(
+                "---\nold: &field {old_field}\n'1': &label \"choice\\n\\n\\n\"\n1: &field {latest_field}\nother: one: two\npolicy:\n  *field : true\n  *label : true\n  ? |+\n    choice\n\n---\n# Guide\n"
+            );
+            assert_eq!(
+                validate_skill_md_invocation_frontmatter(&malformed_blank_before_fence).is_err(),
+                expected_declares,
+                "candidate-blank/{dir_label}: intentional blank line before closing '---' mismatch"
+            );
+        }
+
+        // 3. Preceding anchor value kept scalar (`'1': &flag |+\n  choice` used as key
+        //    alongside `"choice\n\n"` in `1: &plan`), both latest-field directions,
+        //    both fence forms, with and without trailing EOF `\n`.
+        for (dir_label, old_field, latest_field, expected_declares) in directions {
+            let valid_body = format!(
+                "old: &plan {{{old_field}: true}}\n'1': &flag |+\n  choice\n1: &plan\n  {latest_field}: true\n  *flag : 1\n  \"choice\\n\\n\": 2\npolicy: *plan\n"
+            );
+            let parsed = serde_yaml::from_str::<serde_yaml::Value>(&valid_body)
+                .unwrap_or_else(|err| panic!("prefix/{dir_label}: control parse failed: {err}"));
+            assert_eq!(
+                parsed
+                    .as_mapping()
+                    .is_some_and(yaml_mapping_declares_invocation_key),
+                expected_declares,
+                "prefix/{dir_label}: serde_yaml control mismatch"
+            );
+
+            let malformed_body = format!("{valid_body}other: one: two\n");
+            assert!(serde_yaml::from_str::<serde_yaml::Value>(&malformed_body).is_err());
+
+            let cases = [
+                ("closed", format!("---\n{malformed_body}---\n# Guide\n")),
+                ("unclosed-lf", format!("---\n{malformed_body}")),
+                (
+                    "unclosed-no-nl",
+                    format!("---\n{}", malformed_body.trim_end_matches('\n')),
+                ),
+            ];
+            for (case_label, doc) in cases {
+                assert_eq!(
+                    validate_skill_md_invocation_frontmatter(&doc).is_err(),
+                    expected_declares,
+                    "prefix/{dir_label}/{case_label}: mismatch"
+                );
+            }
+        }
+
+        // 4. End-to-end 8-guide Gemini CLI `evaluate_surface` identity check matching
+        //    Codex's Part 7 matrix: `{candidate, prefix}` x `{invocation, audience}` x
+        //    `{closed, unclosed}`.
+        let gemini_dir = home.join(".gemini").join("skills");
+        let candidate_body = |old_field: &str, latest_field: &str| {
+            format!(
+                "old: &field {old_field}\n'1': &label \"choice\\n\\n\"\n1: &field {latest_field}\npolicy:\n  *field : true\n  *label : true\n  ? |+\n    choice\nother: one: two\n"
+            )
+        };
+        let prefix_body = |old_field: &str, latest_field: &str| {
+            format!(
+                "old: &plan {{{old_field}: true}}\n'1': &flag |+\n  choice\n1: &plan\n  {latest_field}: true\n  *flag : 1\n  \"choice\\n\\n\": 2\npolicy: *plan\nother: one: two\n"
+            )
+        };
+
+        let guides = [
+            (
+                "candidate-audience-closed",
+                format!(
+                    "---\n{}---\n# Guide\n",
+                    candidate_body("allow_implicit_invocation", "audience")
+                ),
+            ),
+            (
+                "candidate-audience-unclosed",
+                format!(
+                    "---\n{}",
+                    candidate_body("allow_implicit_invocation", "audience")
+                ),
+            ),
+            (
+                "candidate-invocation-closed",
+                format!(
+                    "---\n{}---\n# Guide\n",
+                    candidate_body("audience", "allow_implicit_invocation")
+                ),
+            ),
+            (
+                "candidate-invocation-unclosed",
+                format!(
+                    "---\n{}",
+                    candidate_body("audience", "allow_implicit_invocation")
+                ),
+            ),
+            (
+                "prefix-audience-closed",
+                format!(
+                    "---\n{}---\n# Guide\n",
+                    prefix_body("allow_implicit_invocation", "audience")
+                ),
+            ),
+            (
+                "prefix-audience-unclosed",
+                format!(
+                    "---\n{}",
+                    prefix_body("allow_implicit_invocation", "audience")
+                ),
+            ),
+            (
+                "prefix-invocation-closed",
+                format!(
+                    "---\n{}---\n# Guide\n",
+                    prefix_body("audience", "allow_implicit_invocation")
+                ),
+            ),
+            (
+                "prefix-invocation-unclosed",
+                format!(
+                    "---\n{}",
+                    prefix_body("audience", "allow_implicit_invocation")
+                ),
+            ),
+        ];
+
+        for (slug, content) in &guides {
+            let dir = gemini_dir.join(slug);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), content).unwrap();
+        }
+
+        let report = evaluate_surface(
+            &store,
+            "gemini_cli",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            report.counts.active_visible, 4,
+            "expected exactly 4 visible audience guides: {:?}",
+            report.incomplete_roots
+        );
+        let mut visible_slugs: Vec<String> = report
+            .entries
+            .iter()
+            .map(|entry| entry.slug.clone())
+            .collect();
+        visible_slugs.sort();
+        assert_eq!(
+            visible_slugs,
+            vec![
+                "candidate-audience-closed",
+                "candidate-audience-unclosed",
+                "prefix-audience-closed",
+                "prefix-audience-unclosed",
+            ],
+            "unexpected visible Gemini guide slugs"
+        );
+
+        let invocation_warnings: Vec<_> = report
+            .incomplete_roots
+            .iter()
+            .filter(|r| r.kind == "invalid_invocation_metadata")
+            .collect();
+        assert_eq!(
+            invocation_warnings.len(),
+            4,
+            "expected exactly 4 invalid_invocation_metadata warnings: {:?}",
+            report.incomplete_roots
+        );
+        for expected_slug in [
+            "candidate-invocation-closed",
+            "candidate-invocation-unclosed",
+            "prefix-invocation-closed",
+            "prefix-invocation-unclosed",
+        ] {
+            assert!(
+                invocation_warnings
+                    .iter()
+                    .any(|w| { w.path.as_deref().is_some_and(|p| p.contains(expected_slug)) }),
+                "expected invalid_invocation_metadata warning for '{expected_slug}', got {:?}",
+                invocation_warnings
+            );
+        }
     }
 }
