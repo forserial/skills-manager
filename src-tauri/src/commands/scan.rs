@@ -1,15 +1,19 @@
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::State;
 
 use crate::core::{
     error::AppError,
-    installer, scanner, skill_identity,
+    installer, scanner,
+    skill_identity::{self, NonWakingPathStatus},
     skill_store::{DiscoveredSkillRecord, SkillRecord, SkillStore},
     sync_metadata,
-    target_registry::{self, DeploymentTargetRecord, OwnershipClass, UserDisposition},
+    target_registry::{
+        self, DeploymentTargetRecord, OwnershipClass, TargetKind, UserDisposition,
+    },
+    tool_adapters,
 };
 
 #[path = "inbox.rs"]
@@ -56,20 +60,129 @@ fn entry_leaf_name(relative_path: &str) -> &str {
         .unwrap_or(relative_path)
 }
 
+fn paths_match_exact_or_physical(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    skill_identity::same_physical_entry_non_waking(Path::new(a), Path::new(b))
+}
+
+fn dir_is_reachable_non_waking(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || skill_identity::is_offline_or_stopped_wsl_path(trimmed).is_some() {
+        return false;
+    }
+    matches!(
+        skill_identity::resolve_path_non_waking(Path::new(trimmed), true, false),
+        NonWakingPathStatus::Resolved { is_dir: true, .. }
+    )
+}
+
+/// Idempotently seed `global:<adapter.key>` scanner targets for enabled,
+/// installed adapters on first run before unified target scanning (`AGY-W8-W2-1`,
+/// `CODEX-W8-W2-3`).
+///
+/// Honors `disabled_tools`, preserves existing `enabled`/`hidden` user toggles,
+/// never auto-seeds opt-in `shared:user_agents`, never wakes stopped WSL distros,
+/// and avoids duplicating roots already covered by another registered target.
+fn ensure_installed_global_scan_targets(store: &SkillStore) -> Result<(), AppError> {
+    let disabled: HashSet<String> = store
+        .get_setting("disabled_tools")
+        .map_err(AppError::db)?
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+    let existing_targets = store.list_deployment_targets().map_err(AppError::db)?;
+    let existing_ids: HashSet<String> = existing_targets.iter().map(|t| t.id.clone()).collect();
+    let mut covered_roots: Vec<PathBuf> = existing_targets
+        .iter()
+        .filter_map(|target| {
+            let eff = skill_identity::effective_target_skills_dir(store, target);
+            dir_is_reachable_non_waking(&eff).then(|| PathBuf::from(eff))
+        })
+        .collect();
+
+    let now = chrono::Utc::now().timestamp_millis();
+    for adapter in tool_adapters::all_tool_adapters(store) {
+        if disabled.contains(&adapter.key) {
+            continue;
+        }
+        let target_id = target_registry::global_target_id(&adapter.key);
+        if existing_ids.contains(&target_id) {
+            continue;
+        }
+
+        let skills_dir = adapter.skills_dir();
+        let skills_dir_str = skills_dir.to_string_lossy().to_string();
+        if !dir_is_reachable_non_waking(&skills_dir_str) {
+            continue;
+        }
+        if covered_roots
+            .iter()
+            .any(|root| skill_identity::same_physical_dir_root_non_waking(root, &skills_dir))
+        {
+            continue;
+        }
+
+        let stored_skills_dir = if adapter.override_skills_dir.is_some() || adapter.is_custom {
+            skills_dir_str
+        } else {
+            format!("global://{}", adapter.key)
+        };
+        let record = DeploymentTargetRecord {
+            id: target_id,
+            kind: TargetKind::GlobalAgent,
+            agent_key: adapter.key.clone(),
+            instance_key: None,
+            project_id: None,
+            display_name: adapter.display_name.clone(),
+            skills_dir: stored_skills_dir,
+            disabled_dir: None,
+            recursive_scan: adapter.recursive_scan || adapter.key == "hermes",
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: if adapter.is_custom {
+                "custom_tool".to_string()
+            } else {
+                "builtin".to_string()
+            },
+            enabled: true,
+            hidden: false,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .upsert_discovered_target_preserving_prefs(&record)
+            .map_err(AppError::db)?;
+        covered_roots.push(skills_dir);
+    }
+
+    Ok(())
+}
+
 /// Project actionable unmanaged `target_entries` into `DiscoveredSkillRecord`
 /// rows without writing to the retired `discovered_skills` table (`F6`).
+///
+/// Excludes disabled/hidden targets, offline/stopped-WSL or incomplete targets,
+/// and entries whose live path is offline or inaccessible (`AGY-W8-W2-3`,
+/// `CODEX-W8-W2-4`, `CODEX-W8-W2-5`).
 fn project_actionable_target_entries(
     store: &SkillStore,
+    allowed_target_ids: Option<&HashSet<String>>,
 ) -> Result<Vec<DiscoveredSkillRecord>, AppError> {
     let targets = store.list_deployment_targets().map_err(AppError::db)?;
     let enabled_targets: HashMap<String, DeploymentTargetRecord> = targets
         .into_iter()
         .filter(|t| t.enabled && !t.hidden)
+        .filter(|t| allowed_target_ids.is_none_or(|allowed| allowed.contains(&t.id)))
         .map(|t| (t.id.clone(), t))
         .collect();
     let entries = store.list_target_entries(None).map_err(AppError::db)?;
     let managed_skills = store.get_all_skills().map_err(AppError::db)?;
 
+    let mut root_reachable_cache: HashMap<String, bool> = HashMap::new();
     let mut projected: Vec<DiscoveredSkillRecord> = Vec::new();
     for entry in entries {
         if entry.user_disposition != UserDisposition::Inbox {
@@ -87,13 +200,19 @@ fn project_actionable_target_entries(
             continue;
         };
 
-        let already_seen = projected.iter().any(|existing| {
-            target_registry::same_platform_path(&existing.found_path, &entry.found_path)
-                || skill_identity::same_physical_entry_non_waking(
-                    Path::new(&existing.found_path),
-                    Path::new(&entry.found_path),
-                )
-        });
+        let root_ok = *root_reachable_cache
+            .entry(target.id.clone())
+            .or_insert_with(|| {
+                let effective_root = skill_identity::effective_target_skills_dir(store, target);
+                dir_is_reachable_non_waking(&effective_root)
+            });
+        if !root_ok || !dir_is_reachable_non_waking(&entry.found_path) {
+            continue;
+        }
+
+        let already_seen = projected
+            .iter()
+            .any(|existing| paths_match_exact_or_physical(&existing.found_path, &entry.found_path));
         if already_seen {
             continue;
         }
@@ -129,14 +248,11 @@ fn retire_imported_target_entries(store: &SkillStore, source_path: &str) {
     let Ok(entries) = store.list_target_entries(None) else {
         return;
     };
-    let source = Path::new(source_path);
     for entry in entries {
         if entry.user_disposition != UserDisposition::Inbox {
             continue;
         }
-        if target_registry::same_platform_path(&entry.found_path, source_path)
-            || skill_identity::same_physical_entry_non_waking(Path::new(&entry.found_path), source)
-        {
+        if paths_match_exact_or_physical(&entry.found_path, source_path) {
             let _ = store.delete_target_entry(&entry.id);
         }
     }
@@ -152,16 +268,22 @@ pub struct ScanResultDto {
 /// Unified local skill scanner delegating to registered `deployment_targets`
 /// + `target_entries` (`F6`, Owner Decision #4).
 ///
-/// Clears any leftover rows in the retired `discovered_skills` table and never
-/// repopulates it, returning only actionable unmanaged `Inbox` entries
-/// (`AgentAuthored`, `LibraryDiverged`, `LibraryMatch`) while excluding
-/// `.bundled_manifest` vendor skills, `ExternalOwned` stubs, and `BrokenLink`s.
+/// Seeds missing `global:<key>` targets for enabled, installed adapters on first
+/// run, clears any leftover rows in the retired `discovered_skills` table and
+/// never repopulates it, and returns only actionable unmanaged `Inbox` entries
+/// from reachable, complete scans.
 pub fn scan_local_skills_internal(store: &SkillStore) -> Result<ScanResultDto, AppError> {
     store.clear_discovered().map_err(AppError::db)?;
+    ensure_installed_global_scan_targets(store)?;
 
     let summaries = inbox::scan_all_deployment_targets_internal(store, false)?;
     let tools_scanned = summaries.iter().filter(|s| !s.skipped_offline).count();
-    let projected = project_actionable_target_entries(store)?;
+    let complete_target_ids: HashSet<String> = summaries
+        .iter()
+        .filter(|s| !s.skipped_offline && s.complete)
+        .map(|s| s.target_id.clone())
+        .collect();
+    let projected = project_actionable_target_entries(store, Some(&complete_target_ids))?;
     let skills_found = projected.len();
     let groups = scanner::group_discovered(&projected);
 
@@ -204,6 +326,16 @@ pub(crate) fn import_existing_skill_unlocked(
     source_path: String,
     name: Option<String>,
 ) -> anyhow::Result<()> {
+    skill_identity::ensure_path_not_offline(&source_path)?;
+    match skill_identity::resolve_path_non_waking(Path::new(&source_path), true, false) {
+        NonWakingPathStatus::Resolved { is_dir: true, .. } => {}
+        NonWakingPathStatus::UnavailableOffline { reason } => anyhow::bail!("{reason}"),
+        other => anyhow::bail!(
+            "Import source '{}' is unavailable or not an accessible skill directory ({other:?})",
+            source_path
+        ),
+    }
+
     let path = PathBuf::from(&source_path);
     let resolved_name = installer::resolve_local_skill_name(&path, name.as_deref())?;
 
@@ -270,14 +402,24 @@ pub async fn import_all_discovered(store: State<'_, Arc<SkillStore>>) -> Result<
 
 /// The body of [`import_all_discovered`]; the caller holds the repo lock.
 pub(crate) fn import_all_discovered_unlocked(store: &SkillStore) -> anyhow::Result<()> {
-    let mut combined = store.get_all_discovered()?;
-    if let Ok(projected) = project_actionable_target_entries(store) {
-        for item in projected {
+    let mut combined = project_actionable_target_entries(store, None)
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+
+    // Unified `target_entries` is authoritative whenever `deployment_targets`
+    // is populated. Only fall back to legacy `discovered_skills` rows when a
+    // library has zero registered targets, and still guard every legacy path
+    // with the non-waking resolver (`AGY-W8-W2-3`, `CODEX-W8-W2-4`).
+    let has_targets = !store.list_deployment_targets()?.is_empty();
+    if !has_targets {
+        for legacy in store.get_all_discovered()? {
+            if !dir_is_reachable_non_waking(&legacy.found_path) {
+                continue;
+            }
             if !combined
                 .iter()
-                .any(|existing| target_registry::same_platform_path(&existing.found_path, &item.found_path))
+                .any(|existing| paths_match_exact_or_physical(&existing.found_path, &legacy.found_path))
             {
-                combined.push(item);
+                combined.push(legacy);
             }
         }
     }
@@ -290,6 +432,9 @@ pub(crate) fn import_all_discovered_unlocked(store: &SkillStore) -> anyhow::Resu
             continue;
         }
         if let Some(first) = group.locations.first() {
+            if !dir_is_reachable_non_waking(&first.found_path) {
+                continue;
+            }
             let path = PathBuf::from(&first.found_path);
 
             if let Ok(result) = installer::install_from_local(&path, Some(&group.name)) {
@@ -552,5 +697,290 @@ mod tests {
             .filter(|e| e.relative_path == "my-authored-skill")
             .collect();
         assert!(remaining_inbox.is_empty());
+    }
+
+    #[test]
+    fn w2_r1_first_run_scan_local_discovers_installed_enabled_global_adapter_and_excludes_disabled()
+    {
+        use super::scan_local_skills_internal;
+        use crate::core::central_repo;
+        use crate::core::skill_store::SkillStore;
+        use crate::core::target_registry;
+        use std::fs;
+
+        let _scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        assert!(
+            store.list_deployment_targets().unwrap().is_empty(),
+            "fresh library starts with 0 deployment_targets"
+        );
+
+        let home = target_registry::effective_home_dir().unwrap();
+        let claude_skill = home.join(".claude").join("skills").join("my-skill");
+        fs::create_dir_all(&claude_skill).unwrap();
+        fs::write(
+            claude_skill.join("SKILL.md"),
+            "---\nname: my-skill\ndescription: first run personal skill\n---\n# body\n",
+        )
+        .unwrap();
+
+        // Seed a skill in a disabled tool (`openclaw`) and mark it disabled in settings.
+        let openclaw_skill = home.join(".openclaw").join("skills").join("disabled-skill");
+        fs::create_dir_all(&openclaw_skill).unwrap();
+        fs::write(
+            openclaw_skill.join("SKILL.md"),
+            "---\nname: disabled-skill\ndescription: excluded\n---\n# body\n",
+        )
+        .unwrap();
+        store
+            .set_setting("disabled_tools", r#"["openclaw"]"#)
+            .unwrap();
+
+        let result = scan_local_skills_internal(&store).unwrap();
+        assert!(result.tools_scanned >= 1);
+        assert_eq!(result.skills_found, 1);
+        assert_eq!(result.groups.len(), 1);
+        assert_eq!(result.groups[0].name, "my-skill");
+        assert!(
+            store.get_all_discovered().unwrap().is_empty(),
+            "discovered_skills must remain at 0 rows"
+        );
+        assert!(
+            store
+                .get_deployment_target(target_registry::SHARED_USER_AGENTS_TARGET_ID)
+                .unwrap()
+                .is_none(),
+            "opt-in shared:user_agents must not be auto-seeded"
+        );
+        assert!(
+            store
+                .get_deployment_target("global:openclaw")
+                .unwrap()
+                .is_none(),
+            "disabled tools must not be seeded"
+        );
+        let entries = store.list_target_entries(Some("global:claude_code")).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].relative_path, "my-skill");
+
+        // Disabling global:claude_code must be preserved across future scans.
+        let mut target = store
+            .get_deployment_target("global:claude_code")
+            .unwrap()
+            .unwrap();
+        target.enabled = false;
+        store.upsert_deployment_target(&target).unwrap();
+
+        let after_disable = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(after_disable.skills_found, 0);
+        assert!(
+            !store
+                .get_deployment_target("global:claude_code")
+                .unwrap()
+                .unwrap()
+                .enabled,
+            "disabled toggle on global:claude_code must be preserved"
+        );
+    }
+
+    #[test]
+    fn w2_r1_scan_and_import_exclude_offline_and_incomplete_targets_without_waking() {
+        use super::{
+            import_all_discovered_unlocked, import_existing_skill_unlocked,
+            scan_local_skills_internal,
+        };
+        use crate::commands::inbox::register_agent_instance_target_internal;
+        use crate::core::central_repo;
+        use crate::core::skill_identity::{FsAccessLogGuard, OfflineRootGuard};
+        use crate::core::skill_store::SkillStore;
+        use crate::core::target_registry;
+        use std::fs;
+
+        let scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let offline_root = scratch.path().join("simulated-wsl-root");
+        let offline_skill = offline_root.join("wsl-authored");
+        fs::create_dir_all(&offline_skill).unwrap();
+        fs::write(
+            offline_skill.join("SKILL.md"),
+            "---\nname: wsl-authored\ndescription: wsl skill\n---\n# wsl\n",
+        )
+        .unwrap();
+
+        register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:offline-test",
+            "Hermes (offline-test)",
+            &offline_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // First scan while reachable populates target_entries.
+        let online_scan = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(online_scan.skills_found, 1);
+
+        // Also seed a second local target whose `.hub` links into `offline_root`
+        // so its scan is incomplete (`complete == false`).
+        let incomplete_root = scratch.path().join("incomplete-local-root");
+        let incomplete_skill = incomplete_root.join("incomplete-authored");
+        fs::create_dir_all(&incomplete_skill).unwrap();
+        fs::write(
+            incomplete_skill.join("SKILL.md"),
+            "---\nname: incomplete-authored\ndescription: incomplete\n---\n# inc\n",
+        )
+        .unwrap();
+        let hub_link = incomplete_root.join(".hub");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &hub_link).is_err() {
+                junction::create(&offline_root, &hub_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &hub_link).unwrap();
+        }
+        register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:incomplete-test",
+            "Hermes (incomplete-test)",
+            &incomplete_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Manually seed a stale discovered_skills row pointing at the offline root.
+        store
+            .insert_discovered(&discovered(
+                &offline_skill.to_string_lossy(),
+                "wsl-authored",
+                None,
+            ))
+            .unwrap();
+
+        // Now mark `offline_root` offline and record all OS syscalls.
+        let _offline_guard = OfflineRootGuard::new(vec![offline_root.clone()]);
+        let access_log = FsAccessLogGuard::start();
+
+        let offline_scan = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(
+            offline_scan.skills_found, 0,
+            "both offline and incomplete targets must be excluded from scan projection"
+        );
+
+        // Re-seed stale discovered_skills row after scan cleared it, then run bulk import.
+        store
+            .insert_discovered(&discovered(
+                &offline_skill.to_string_lossy(),
+                "wsl-authored",
+                None,
+            ))
+            .unwrap();
+        import_all_discovered_unlocked(&store).unwrap();
+        assert!(
+            store
+                .get_all_skills()
+                .unwrap()
+                .iter()
+                .all(|s| s.name != "wsl-authored"),
+            "offline skill must never be imported during bulk import"
+        );
+
+        let direct_err =
+            import_existing_skill_unlocked(&store, offline_skill.to_string_lossy().to_string(), None)
+                .unwrap_err();
+        assert!(
+            direct_err.to_string().to_lowercase().contains("offline"),
+            "direct import must fail closed on offline root: {direct_err}"
+        );
+
+        let offline_str = offline_root.to_string_lossy();
+        let touched_offline: Vec<_> = access_log
+            .snapshot()
+            .into_iter()
+            .filter(|p| {
+                let ps = p.to_string_lossy();
+                target_registry::same_platform_path(&ps, &offline_str)
+                    || target_registry::strip_lexical_prefix(&ps, &offline_str).is_some()
+            })
+            .collect();
+        assert!(
+            touched_offline.is_empty(),
+            "zero OS syscalls may touch offline root: {touched_offline:?}"
+        );
+    }
+
+    #[test]
+    fn w2_r1_scan_projection_and_retirement_keep_eszett_and_ss_distinct() {
+        use super::{import_existing_skill_unlocked, scan_local_skills_internal};
+        use crate::commands::inbox::register_agent_instance_target_internal;
+        use crate::core::central_repo;
+        use crate::core::skill_store::SkillStore;
+        use std::fs;
+
+        let scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let root = scratch.path().join("eszett-scan-root");
+        let dir_eszett = root.join("Straße");
+        let dir_ss = root.join("STRASSE");
+        fs::create_dir_all(&dir_eszett).unwrap();
+        fs::create_dir_all(&dir_ss).unwrap();
+        fs::write(
+            dir_eszett.join("SKILL.md"),
+            "---\nname: Straße\ndescription: eszett\n---\n# eszett\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_ss.join("SKILL.md"),
+            "---\nname: STRASSE\ndescription: ss\n---\n# ss\n",
+        )
+        .unwrap();
+
+        // Skip if host FS conflated the two spellings into one physical dir.
+        if crate::core::skill_identity::same_physical_entry_non_waking(&dir_eszett, &dir_ss) {
+            return;
+        }
+
+        register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:eszett-scan",
+            "Hermes (eszett-scan)",
+            &root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        let scanned = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(
+            scanned.skills_found, 2,
+            "distinct coexisting Straße and STRASSE must both appear in projection"
+        );
+
+        import_existing_skill_unlocked(&store, dir_eszett.to_string_lossy().to_string(), None)
+            .unwrap();
+
+        let remaining: Vec<String> = store
+            .list_target_entries(None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.relative_path)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec!["STRASSE".to_string()],
+            "importing Straße must retire only Straße and leave STRASSE intact"
+        );
     }
 }
