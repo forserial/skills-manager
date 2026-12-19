@@ -498,4 +498,39 @@ describe("MySkills unified deployment Deployed/Dormant & scope filtering (F7)", 
     // SkillDetailPanel must wire onProjectsChanged to refreshProjects (AGY-W3-4).
     expect(mocks.lastDetailPanelProps?.onProjectsChanged).toBe(mocks.refreshProjects);
   });
+
+  it("supports Shared (~/.agents/skills) scope filter pill and scope badge", async () => {
+    fixture.skills = [
+      ...fixture.skills,
+      {
+        ...skill("sigma-shared", "repo-a", []),
+        deployments: [
+          {
+            id: "d-shared",
+            target_id: "shared:user_agents",
+            target_kind: "shared_dir",
+            agent_key: "agents_shared",
+            instance_key: null,
+            display_name: "Shared (~/.agents/skills)",
+            project_id: null,
+            project_name: null,
+            relative_path: "sigma-shared",
+            target_path: "/home/.agents/skills/sigma-shared",
+            mode: "symlink",
+            enabled: true,
+            status: "ok",
+            synced_at: 100,
+          },
+        ],
+      },
+    ];
+    fixture.viewMode = "grid";
+
+    const node = await render();
+    expect(node.querySelector('[data-testid="deployment-count-shared"]')?.textContent).toBe("1");
+    expect(node.querySelectorAll('[data-testid="skill-shared-scope-badge"]')).toHaveLength(1);
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-shared"]')!);
+    expectSkills(node, ["sigma-shared"]);
+  });
 });

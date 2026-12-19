@@ -14,6 +14,14 @@ const apiMocks = vi.hoisted(() => ({
   deleteProjectSkill: vi.fn(),
   refreshManagedSkills: vi.fn(async () => {}),
 }));
+const targetApiMocks = vi.hoisted(() => ({
+  listDeploymentTargets: vi.fn(async () => [] as unknown[]),
+  ensureSharedUserAgentsTarget: vi.fn(),
+  checkTargetDeployIdentity: vi.fn(async () => [] as unknown[]),
+  deploySkillToTarget: vi.fn(),
+  undeploySkillFromTarget: vi.fn(),
+  forgetDeploymentDbOnly: vi.fn(async () => {}),
+}));
 const toastMocks = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 const appFixture = vi.hoisted(() => ({
   tools: [] as ToolInfo[],
@@ -41,6 +49,15 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   slugifySkillNames: apiMocks.slugifySkillNames,
   exportSkillToProject: apiMocks.exportSkillToProject,
   deleteProjectSkill: apiMocks.deleteProjectSkill,
+}));
+vi.mock("../lib/targetSyncApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/targetSyncApi")>()),
+  listDeploymentTargets: targetApiMocks.listDeploymentTargets,
+  ensureSharedUserAgentsTarget: targetApiMocks.ensureSharedUserAgentsTarget,
+  checkTargetDeployIdentity: targetApiMocks.checkTargetDeployIdentity,
+  deploySkillToTarget: targetApiMocks.deploySkillToTarget,
+  undeploySkillFromTarget: targetApiMocks.undeploySkillFromTarget,
+  forgetDeploymentDbOnly: targetApiMocks.forgetDeploymentDbOnly,
 }));
 
 const baseSkill: ManagedSkill = {
@@ -460,5 +477,173 @@ describe("SkillProjectsSection unified scope deployments", () => {
     expect(instanceSection.querySelector('[data-testid="deployment-paused-badge"]')?.textContent).toBe("Paused");
     // Only the active linked deployment counts toward activeCount (paused profile is excluded).
     expect(container.querySelector('[data-testid="deployments-active-count"]')?.textContent).toContain("1");
+  });
+
+  it("enables opt-in Shared (~/.agents/skills) target, previews identity collisions, deploys, and undeploys", async () => {
+    const sharedTarget = {
+      id: "shared:user_agents",
+      kind: "shared_dir" as const,
+      agent_key: "agents_shared",
+      instance_key: null,
+      project_id: null,
+      display_name: "Shared (~/.agents/skills)",
+      skills_dir: "/home/.agents/skills",
+      disabled_dir: null,
+      recursive_scan: false,
+      sync_mode_override: null,
+      auto_link_identical: false,
+      discovery_source: "builtin_shared",
+      enabled: true,
+      hidden: false,
+      created_at: 1,
+      updated_at: 2,
+    };
+    targetApiMocks.listDeploymentTargets.mockResolvedValueOnce([]);
+    targetApiMocks.ensureSharedUserAgentsTarget.mockResolvedValueOnce(sharedTarget);
+    targetApiMocks.checkTargetDeployIdentity.mockResolvedValueOnce([
+      {
+        frontmatter_name: "smart-home-stack",
+        normalized_key: "smart-home-stack",
+        target_id: "shared:user_agents",
+        candidate_skill_id: "s-demo",
+        candidate_relative_path: "smart-home-stack",
+        colliding_relative_path: "smart-home-stack-2",
+        colliding_path: "/home/.agents/skills/smart-home-stack-2",
+        colliding_skill_id: "s-other",
+        colliding_source: "tracked_deployment",
+        message: "Another skill already uses frontmatter name 'smart-home-stack'",
+      },
+    ]);
+    targetApiMocks.deploySkillToTarget.mockResolvedValueOnce({
+      ok: true,
+      dry_run: false,
+      changed: true,
+      skill_id: "s-demo",
+      skill_name: "smart-home-stack",
+      target_id: "shared:user_agents",
+      target_display_name: "Shared (~/.agents/skills)",
+      target_kind: "shared_dir",
+      deployment_id: "dep-shared-1",
+      relative_path: "smart-home-stack",
+      target_path: "/home/.agents/skills/smart-home-stack",
+      mode: "symlink",
+      identity_warnings: [],
+    });
+    targetApiMocks.undeploySkillFromTarget.mockResolvedValueOnce({
+      ok: true,
+      dry_run: false,
+      changed: true,
+      removed_from_disk: true,
+      removed_db_record: true,
+      skill_id: "s-demo",
+      skill_name: "smart-home-stack",
+      target_id: "shared:user_agents",
+      target_display_name: "Shared (~/.agents/skills)",
+      target_kind: "shared_dir",
+      deployment_id: "dep-shared-1",
+    });
+
+    await act(async () =>
+      root.render(
+        <SkillProjectsSection skill={{ ...baseSkill, deployments: [] }} projects={[]} />,
+      ),
+    );
+
+    // 1-click opt-in Enable Shared target
+    const enableBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="enable-shared-target-btn"]',
+    )!;
+    expect(enableBtn).not.toBeNull();
+    await act(async () => enableBtn.click());
+    expect(targetApiMocks.ensureSharedUserAgentsTarget).toHaveBeenCalledTimes(1);
+
+    // Click Deploy -> pre-deploy identity collision preview appears before writing
+    const sharedRow = container.querySelector<HTMLElement>('[data-testid="shared-target-row"]')!;
+    const deployBtn = [...sharedRow.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Deploy"),
+    )!;
+    await act(async () => deployBtn.click());
+    expect(targetApiMocks.checkTargetDeployIdentity).toHaveBeenCalledWith(
+      "s-demo",
+      "shared:user_agents",
+    );
+    expect(targetApiMocks.deploySkillToTarget).not.toHaveBeenCalled();
+
+    const banner = container.querySelector<HTMLElement>('[data-testid="identity-collision-banner"]')!;
+    expect(banner).not.toBeNull();
+    expect(banner.textContent).toContain("smart-home-stack-2");
+
+    // Click Deploy Anyway -> executes deploy_skill_to_target
+    const proceedBtn = [...banner.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Deploy Anyway"),
+    )!;
+    await act(async () => proceedBtn.click());
+    expect(targetApiMocks.deploySkillToTarget).toHaveBeenCalledWith("s-demo", "shared:user_agents");
+
+    // Now Undeploy is offered on the deployed shared row
+    const undeployBtn = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Undeploy"),
+    )!;
+    await act(async () => undeployBtn.click());
+    expect(targetApiMocks.undeploySkillFromTarget).toHaveBeenCalledWith(
+      "s-demo",
+      "shared:user_agents",
+    );
+  });
+
+  it("offers Forget Record (DB-only) for foreign_replaced agent instance deployments", async () => {
+    targetApiMocks.listDeploymentTargets.mockResolvedValueOnce([
+      {
+        id: "instance:hermes:wsl:openclaw",
+        kind: "agent_instance",
+        agent_key: "hermes",
+        instance_key: "wsl:openclaw",
+        project_id: null,
+        display_name: "Hermes (openclaw)",
+        skills_dir: "\\\\wsl.localhost\\openclaw\\home\\openclaw\\.hermes\\skills",
+        disabled_dir: null,
+        recursive_scan: true,
+        sync_mode_override: "copy",
+        auto_link_identical: false,
+        discovery_source: "wsl_probe",
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 2,
+      },
+    ]);
+
+    const foreignDep: SkillDeployment = {
+      id: "dep-wsl-foreign",
+      target_id: "instance:hermes:wsl:openclaw",
+      target_kind: "agent_instance",
+      agent_key: "hermes",
+      instance_key: "wsl:openclaw",
+      display_name: "Hermes (openclaw)",
+      project_id: null,
+      project_name: null,
+      relative_path: "smart-home-stack",
+      target_path: "\\\\wsl.localhost\\openclaw\\home\\openclaw\\.hermes\\skills\\smart-home-stack",
+      mode: "copy",
+      enabled: true,
+      status: "foreign_replaced",
+      synced_at: 100,
+    };
+
+    await act(async () =>
+      root.render(
+        <SkillProjectsSection skill={{ ...baseSkill, deployments: [foreignDep] }} projects={[]} />,
+      ),
+    );
+
+    const row = container.querySelector<HTMLElement>(
+      '[data-testid="instance-target-row-instance:hermes:wsl:openclaw"]',
+    )!;
+    expect(row.textContent).toContain("WSL");
+    const forgetBtn = [...row.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Forget Record"),
+    )!;
+    await act(async () => forgetBtn.click());
+    expect(targetApiMocks.forgetDeploymentDbOnly).toHaveBeenCalledWith("dep-wsl-foreign", true);
   });
 });

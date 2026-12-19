@@ -390,4 +390,221 @@ describe("WorkspaceView Hermes profiles & agent instances", () => {
       syncModeOverride: "copy",
     });
   });
+
+  it("supports opt-in non-waking WSL discovery, deep-links into /effective-load, and filters cached hidden rows when Show Hidden reload rejects (sm-3lz)", async () => {
+    const wslTarget: DeploymentTargetRecord = {
+      ...CADENCE_PROFILE,
+      id: "instance:hermes:wsl:openclaw:openclaw",
+      instance_key: "wsl:openclaw:openclaw",
+      display_name: "Hermes (openclaw)",
+      skills_dir: "\\\\wsl.localhost\\openclaw\\home\\openclaw\\.hermes\\skills",
+      discovery_source: "wsl_probe",
+    };
+
+    let listCallCount = 0;
+    let rejectNextVisibleOnly = false;
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_global_local_skills") return [];
+      if (cmd === "list_deployment_targets") {
+        listCallCount += 1;
+        if (!args?.includeHidden && rejectNextVisibleOnly) {
+          throw new Error("temporary db busy");
+        }
+        return args?.includeHidden ? [CADENCE_PROFILE, HIDDEN_PROFILE] : [CADENCE_PROFILE];
+      }
+      if (cmd === "discover_wsl_targets") {
+        return {
+          dry_run: false,
+          running_distros: ["openclaw"],
+          skipped_infra_distros: ["docker-desktop"],
+          discovered: [
+            {
+              target: wslTarget,
+              distro: "openclaw",
+              linux_user: "openclaw",
+              profile_name: null,
+              status: "created",
+            },
+          ],
+          skipped_existing: [
+            {
+              distro: "openclaw",
+              linux_user: "openclaw",
+              agent_key: "freehand",
+              skills_dir: "\\\\wsl.localhost\\openclaw\\home\\openclaw\\.freehand\\skills",
+              reason: "already registered",
+              existing_target_id: "global:freehand",
+            },
+          ],
+        };
+      }
+      return {};
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/lobster-workspace/hermes"]}>
+        <Routes>
+          <Route
+            path="/lobster-workspace/:agentKey"
+            element={<WorkspaceView config={LOBSTER_WORKSPACE_CONFIG} />}
+          />
+          <Route
+            path="/effective-load"
+            element={
+              <div data-testid="effective-load-route">
+                Effective Load Route
+              </div>
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // Opt-in invariant: discover_wsl_targets MUST NOT run automatically on mount!
+    expect(invoke).not.toHaveBeenCalledWith("discover_wsl_targets", expect.anything());
+    expect(listCallCount).toBeGreaterThan(0);
+
+    // Click opt-in Scan Running WSL Distros -> invokes discover_wsl_targets and renders feedback
+    const wslBtn = node.querySelector<HTMLButtonElement>('[data-testid="scan-running-wsl-btn"]')!;
+    await act(async () => {
+      wslBtn.click();
+    });
+    expect(invoke).toHaveBeenCalledWith("discover_wsl_targets", { dryRun: false });
+
+    const feedback = node.querySelector<HTMLElement>('[data-testid="wsl-discovery-feedback"]')!;
+    expect(feedback).not.toBeNull();
+    expect(feedback.textContent).toContain("openclaw");
+    expect(feedback.textContent).toContain("docker-desktop");
+    expect(feedback.textContent).toContain("stopped distributions were never woken");
+
+    // sm-3lz #1: Show Hidden ON -> loads HIDDEN_PROFILE -> Show Hidden OFF with failing reload
+    // must still strip HIDDEN_PROFILE from the rendered list.
+    const showHiddenCheckbox = node.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    await act(async () => {
+      showHiddenCheckbox.click();
+    });
+    expect(node.querySelector(`[data-instance-target="${HIDDEN_PROFILE.id}"]`)).not.toBeNull();
+
+    rejectNextVisibleOnly = true;
+    await act(async () => {
+      showHiddenCheckbox.click();
+    });
+    expect(node.querySelector(`[data-instance-target="${HIDDEN_PROFILE.id}"]`)).toBeNull();
+
+    // Per-instance Effective Load deep-link navigates to /effective-load?target=...
+    const instanceEffectiveBtn = node.querySelector<HTMLButtonElement>(
+      `[data-testid="instance-effective-load-${CADENCE_PROFILE.id}"]`
+    )!;
+    await act(async () => {
+      instanceEffectiveBtn.click();
+    });
+    expect(node.querySelector('[data-testid="effective-load-route"]')).not.toBeNull();
+  });
+
+  it("deep-links WorkspaceView header Inspect Effective Load button to /effective-load?agent=<agentKey>", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_global_local_skills") return [];
+      if (cmd === "list_deployment_targets") return [CADENCE_PROFILE];
+      return {};
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/lobster-workspace/hermes"]}>
+        <Routes>
+          <Route
+            path="/lobster-workspace/:agentKey"
+            element={<WorkspaceView config={LOBSTER_WORKSPACE_CONFIG} />}
+          />
+          <Route
+            path="/effective-load"
+            element={<div data-testid="effective-load-landing">Effective Load</div>}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    const headerBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="workspace-effective-load-btn"]'
+    )!;
+    expect(headerBtn).not.toBeNull();
+    await act(async () => {
+      headerBtn.click();
+    });
+    expect(node.querySelector('[data-testid="effective-load-landing"]')).not.toBeNull();
+  });
+
+  it("refreshes managedSkills even if unmounted while pause mutation is in flight and includes reason breakdown on incomplete batch scans (sm-3lz)", async () => {
+    let resolveToggle!: (value: DeploymentTargetRecord) => void;
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_global_local_skills") return Promise.resolve([]);
+      if (cmd === "list_deployment_targets") return Promise.resolve([CADENCE_PROFILE]);
+      if (cmd === "discover_hermes_profiles") return Promise.resolve([CADENCE_PROFILE]);
+      if (cmd === "scan_all_deployment_targets") {
+        return Promise.resolve([
+          {
+            target_id: CADENCE_PROFILE.id,
+            display_name: CADENCE_PROFILE.display_name,
+            kind: "agent_instance",
+            agent_key: "hermes",
+            complete: false,
+            skipped_offline: false,
+            skip_reason: "stale_scan_epoch",
+            tracked_deployments: 0,
+            reconciled_symlinks: 0,
+            agent_authored_count: 0,
+            vendor_bundled_count: 0,
+            vendor_bundled_edited_count: 0,
+            library_match_count: 0,
+            library_diverged_count: 0,
+            third_party_count: 0,
+            pruned_entries: 0,
+          },
+        ]);
+      }
+      if (cmd === "set_deployment_target_enabled") {
+        return new Promise<DeploymentTargetRecord>((resolve) => {
+          resolveToggle = resolve;
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/lobster-workspace"]}>
+        <Routes>
+          <Route
+            path="/lobster-workspace"
+            element={<WorkspaceView config={LOBSTER_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // Incomplete batch scan toast includes reason breakdown (`superseded`) + target display name
+    await act(async () => {
+      findButton(node, "Discover Hermes Profiles & Scan").click();
+    });
+    expect(toast.warning).toHaveBeenCalledWith(
+      expect.stringContaining("1 superseded: Hermes (Cadence)")
+    );
+
+    // Start pause mutation, then unmount BEFORE it settles -> refreshManagedSkills must still run!
+    refreshManagedSkills.mockClear();
+    const card = node.querySelector<HTMLElement>(`[data-instance-target="${CADENCE_PROFILE.id}"]`)!;
+    const pauseSwitch = card.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Pause target"]'
+    )!;
+    await act(async () => {
+      pauseSwitch.click();
+    });
+    cleanup();
+
+    await act(async () => {
+      resolveToggle({ ...CADENCE_PROFILE, enabled: false });
+    });
+    expect(refreshManagedSkills).toHaveBeenCalledTimes(1);
+  });
 });

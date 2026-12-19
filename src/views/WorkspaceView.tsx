@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Download,
   FileText,
+  Gauge,
   Globe,
   Inbox,
   LayoutGrid,
@@ -841,14 +842,27 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
                 <span className="app-badge">{installedTools.length}</span>
               </h1>
             </div>
-            <button
-              type="button"
-              onClick={() => openSyncInbox()}
-              className="app-toolbar-button app-toolbar-button-secondary px-3"
-            >
-              <Inbox className="h-3.5 w-3.5" />
-              {t("workspaceInstances.openInbox", { defaultValue: "Open Inbox" })}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="workspace-effective-load-btn"
+                onClick={() => navigate("/effective-load")}
+                className="app-toolbar-button app-toolbar-button-secondary px-3"
+              >
+                <Gauge className="h-3.5 w-3.5" />
+                {t("workspaceInstances.inspectEffectiveLoad", {
+                  defaultValue: "Inspect Effective Load",
+                })}
+              </button>
+              <button
+                type="button"
+                onClick={() => openSyncInbox()}
+                className="app-toolbar-button app-toolbar-button-secondary px-3"
+              >
+                <Inbox className="h-3.5 w-3.5" />
+                {t("workspaceInstances.openInbox", { defaultValue: "Open Inbox" })}
+              </button>
+            </div>
           </div>
 
           {presets.length > 0 && (
@@ -977,6 +991,20 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
                 {isMultiSelect ? t("globalWorkspace.cancelSelect") : t("globalWorkspace.selectMode")}
               </button>
             </div>
+
+            <button
+              type="button"
+              data-testid="workspace-effective-load-btn"
+              onClick={() =>
+                navigate(`/effective-load?agent=${encodeURIComponent(currentTool.key)}`)
+              }
+              className="app-toolbar-button app-toolbar-button-secondary px-2.5"
+            >
+              <Gauge className="h-3.5 w-3.5" />
+              {t("workspaceInstances.inspectEffectiveLoad", {
+                defaultValue: "Inspect Effective Load",
+              })}
+            </button>
 
             <button
               type="button"

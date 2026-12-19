@@ -9,16 +9,19 @@ import {
   GitFork,
   History,
   Link2,
+  Link2Off,
   Loader2,
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Upload,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { cn } from "../../utils";
+import { cn, compactHomePath } from "../../utils";
 import {
   canLinkInboxEntry,
+  formatOwnerHintLabel,
   type DeploymentTargetRecord,
   type InboxItemDto,
   type OwnershipClass,
@@ -37,6 +40,7 @@ interface InboxItemCardProps {
     item: InboxItemDto,
     disposition: UserDisposition
   ) => Promise<void>;
+  onRemoveBrokenLink?: (item: InboxItemDto) => Promise<void>;
   onOpenMatchedSkill?: (skillId: string) => void;
   onViewDiff?: (item: InboxItemDto) => void;
   onReconcileDiverged?: (item: InboxItemDto, direction: "pull" | "push") => void;
@@ -91,6 +95,12 @@ function ownershipBadgeMeta(
         label: t("syncInbox.badge.thirdParty", { defaultValue: "Third-Party" }),
         className: "border border-border-subtle bg-bg-secondary text-muted",
       };
+    case "broken_link":
+      return {
+        label: t("syncInbox.badge.brokenLink", { defaultValue: "Broken Link" }),
+        className:
+          "border border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+      };
     default:
       return {
         label: ownershipClass,
@@ -105,6 +115,7 @@ export function InboxItemCard({
   busy,
   onAdopt,
   onSetDisposition,
+  onRemoveBrokenLink,
   onOpenMatchedSkill,
   onViewDiff,
   onReconcileDiverged,
@@ -115,7 +126,12 @@ export function InboxItemCard({
 
   const displayName = item.frontmatter_name?.trim() || leafName(item.relative_path);
   const badge = ownershipBadgeMeta(item.ownership_class, t);
+  const ownerHintLabel = formatOwnerHintLabel(item.owner_hint, t);
+  const showOwnerHintBadge =
+    Boolean(ownerHintLabel) &&
+    !(item.ownership_class === "broken_link" && item.owner_hint === "broken_link");
   const isDismissed = item.user_disposition !== "inbox";
+  const isBrokenLink = item.ownership_class === "broken_link";
   const isEditedBundled = item.ownership_class === "vendor_bundled_edited";
   const isUntouchedBundled = item.ownership_class === "vendor_bundled";
   const isDiverged = item.ownership_class === "library_diverged";
@@ -152,6 +168,15 @@ export function InboxItemCard({
             >
               {badge.label}
             </span>
+            {showOwnerHintBadge && (
+              <span
+                data-testid="inbox-owner-hint-badge"
+                data-owner-hint={item.owner_hint ?? undefined}
+                className="inline-flex items-center rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+              >
+                {ownerHintLabel}
+              </span>
+            )}
             {isDismissed && (
               <span className="inline-flex items-center rounded-full border border-border-subtle bg-surface-hover px-2 py-0.5 text-[11px] font-medium text-muted">
                 {item.user_disposition === "external_owned"
@@ -171,8 +196,54 @@ export function InboxItemCard({
               {item.relative_path}
             </span>
           </div>
+
+          {item.link_target && (
+            <div
+              data-testid="inbox-link-target"
+              className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] text-muted"
+            >
+              {isBrokenLink ? (
+                <Link2Off className="h-3 w-3 shrink-0 text-red-500" />
+              ) : (
+                <Link2 className="h-3 w-3 shrink-0 text-faint" />
+              )}
+              <span
+                className={cn(
+                  "truncate font-mono",
+                  isBrokenLink ? "text-red-600 dark:text-red-400" : "text-secondary"
+                )}
+                title={item.link_target}
+              >
+                → {compactHomePath(item.link_target)}
+              </span>
+            </div>
+          )}
         </div>
       </div>
+
+      {item.hindsight_diverged && (
+        <div
+          data-testid="inbox-hindsight-diverged"
+          className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-secondary"
+        >
+          {t("syncInbox.hindsightDivergedHint", {
+            defaultValue:
+              "This Hindsight skill copy differs from ~/.agents/skills.",
+          })}
+        </div>
+      )}
+
+      {isBrokenLink && (
+        <div className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] leading-5 text-secondary">
+          <Link2Off className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-500" />
+          <p>
+            {t("syncInbox.brokenLinkHint", {
+              defaultValue:
+                "This symlink or junction points to a missing destination and cannot be adopted. Remove the dangling link to clean up the target folder.",
+            })}
+          </p>
+        </div>
+      )}
 
       {item.provenance && (
         <div className="flex items-center gap-1.5 text-[12px] text-muted">
@@ -246,7 +317,39 @@ export function InboxItemCard({
         </div>
       )}
 
-      {!isDismissed && (
+      {!isDismissed && isBrokenLink && (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {onRemoveBrokenLink && (
+            <button
+              type="button"
+              data-testid={`remove-broken-link-${item.id}`}
+              disabled={busy}
+              onClick={() => void onRemoveBrokenLink(item)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-[12px] font-medium text-red-700 transition-colors hover:bg-red-500/20 disabled:opacity-50 dark:text-red-300"
+            >
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              {t("syncInbox.actions.removeBrokenLink", {
+                defaultValue: "Remove Broken Link",
+              })}
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onSetDisposition(item, "ignored")}
+            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+            {t("syncInbox.actions.ignore", { defaultValue: "Ignore" })}
+          </button>
+        </div>
+      )}
+
+      {!isDismissed && !isBrokenLink && (
         <div className="flex flex-col gap-2.5 pt-1">
           {showSlugInput && (
             <div className="flex flex-wrap items-center gap-2">

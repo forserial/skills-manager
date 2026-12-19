@@ -930,4 +930,126 @@ describe("SyncInboxSheet", () => {
     expect(warning?.textContent).toContain("Retry");
     expect(document.body.textContent).not.toContain("Nothing waiting in this view");
   });
+
+  it("renders owner_hint provenance badges, link_target, hindsight_diverged note, and 1-click Remove Broken Link without Adopt for broken_link items", async () => {
+    const ORCA_EXTERNAL_ITEM: InboxItemDto = {
+      id: "entry-orca",
+      target_id: "global:hermes",
+      target_kind: "global_agent",
+      target_display_name: "Claude Code",
+      agent_key: "claude_code",
+      instance_key: null,
+      relative_path: "orca-cli",
+      found_path: "C:\\Users\\me\\.claude\\skills\\orca-cli",
+      frontmatter_name: "orca-cli",
+      fingerprint: null,
+      ownership_class: "third_party",
+      matched_skill_id: null,
+      matched_skill_name: null,
+      user_disposition: "external_owned",
+      owner_hint: "orca",
+      link_target: "C:\\Users\\me\\.agents\\skills\\orca-cli",
+      hindsight_diverged: false,
+      first_seen_at: 1,
+      last_seen_at: 2,
+      provenance: null,
+    };
+
+    const HINDSIGHT_ITEM: InboxItemDto = {
+      ...ORCA_EXTERNAL_ITEM,
+      id: "entry-hindsight",
+      relative_path: "hindsight-coding-agent",
+      frontmatter_name: "hindsight-coding-agent",
+      owner_hint: "hindsight",
+      link_target: null,
+      hindsight_diverged: true,
+    };
+
+    const BROKEN_LINK_ITEM: InboxItemDto = {
+      id: "entry-broken-1",
+      target_id: "global:hermes",
+      target_kind: "global_agent",
+      target_display_name: "Hermes Agent",
+      agent_key: "hermes",
+      instance_key: null,
+      relative_path: "dangling-skill",
+      found_path: "C:\\Users\\me\\AppData\\Local\\hermes\\skills\\dangling-skill",
+      frontmatter_name: null,
+      fingerprint: null,
+      ownership_class: "broken_link",
+      matched_skill_id: null,
+      matched_skill_name: null,
+      user_disposition: "inbox",
+      owner_hint: "broken_link",
+      link_target: "C:\\deleted\\missing-target",
+      first_seen_at: 1,
+      last_seen_at: 2,
+      provenance: null,
+    };
+
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_inbox_items") {
+        return makeInbox([ORCA_EXTERNAL_ITEM, HINDSIGHT_ITEM, BROKEN_LINK_ITEM]);
+      }
+      if (cmd === "list_deployment_targets") return [HERMES_GLOBAL_TARGET];
+      if (cmd === "classify_target_deployments") return [];
+      if (cmd === "remove_broken_link_entry") {
+        return {
+          ok: true,
+          dry_run: false,
+          entry_id: "entry-broken-1",
+          target_id: "global:hermes",
+          target_display_name: "Hermes Agent",
+          relative_path: "dangling-skill",
+          path: BROKEN_LINK_ITEM.found_path,
+          link_target: BROKEN_LINK_ITEM.link_target,
+          removed_from_disk: true,
+          db_entry_removed: true,
+        };
+      }
+      return {};
+    });
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet open={true} onClose={vi.fn()} />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    const orcaCard = document.body.querySelector<HTMLElement>('[data-inbox-item="entry-orca"]')!;
+    expect(orcaCard.querySelector('[data-testid="inbox-owner-hint-badge"]')?.textContent).toBe("Orca");
+    expect(orcaCard.querySelector('[data-testid="inbox-link-target"]')?.textContent).toContain(
+      "orca-cli"
+    );
+
+    const hindsightCard = document.body.querySelector<HTMLElement>(
+      '[data-inbox-item="entry-hindsight"]'
+    )!;
+    expect(
+      hindsightCard.querySelector('[data-testid="inbox-owner-hint-badge"]')?.textContent
+    ).toBe("Hindsight");
+    expect(hindsightCard.querySelector('[data-testid="inbox-hindsight-diverged"]')).not.toBeNull();
+
+    const brokenCard = document.body.querySelector<HTMLElement>(
+      '[data-inbox-item="entry-broken-1"]'
+    )!;
+    expect(brokenCard.textContent).toContain("Broken Link");
+    expect(brokenCard.querySelector('[data-testid="inbox-link-target"]')?.textContent).toContain(
+      "missing-target"
+    );
+    // Broken links MUST NOT render Adopt buttons
+    expect(brokenCard.textContent).not.toContain("Adopt");
+
+    const removeBtn = brokenCard.querySelector<HTMLButtonElement>(
+      '[data-testid="remove-broken-link-entry-broken-1"]'
+    )!;
+    await act(async () => {
+      removeBtn.click();
+    });
+    expect(invoke).toHaveBeenCalledWith("remove_broken_link_entry", {
+      entryId: "entry-broken-1",
+      dryRun: false,
+    });
+  });
 });

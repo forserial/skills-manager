@@ -3,8 +3,11 @@ import type { Project, ProjectAgentTarget, ProjectSkill } from "./tauri";
 
 // ── Shared Target & Sync Enums ──
 
+export const SHARED_USER_AGENTS_TARGET_ID = "shared:user_agents";
+
 export type TargetKind =
   | "global_agent"
+  | "shared_dir"
   | "agent_instance"
   | "project_dir"
   | "linked_workspace";
@@ -14,6 +17,7 @@ export type OwnershipClass =
   | "vendor_bundled"
   | "vendor_bundled_edited"
   | "third_party"
+  | "broken_link"
   | "archived"
   | "stray"
   | "library_match"
@@ -71,6 +75,8 @@ export interface TargetEntryRecord {
   ownership_class: OwnershipClass;
   matched_skill_id: string | null;
   user_disposition: UserDisposition;
+  owner_hint?: string | null;
+  link_target?: string | null;
   first_seen_at: number;
   last_seen_at: number;
 }
@@ -98,6 +104,7 @@ export interface TargetScanSummaryDto {
   library_match_count: number;
   library_diverged_count: number;
   third_party_count: number;
+  broken_link_count?: number;
   pruned_entries: number;
 }
 
@@ -116,6 +123,9 @@ export interface InboxItemDto {
   matched_skill_id: string | null;
   matched_skill_name: string | null;
   user_disposition: UserDisposition;
+  owner_hint?: string | null;
+  link_target?: string | null;
+  hindsight_diverged?: boolean;
   first_seen_at: number;
   last_seen_at: number;
   provenance?: ProvenanceHintDto | null;
@@ -137,6 +147,7 @@ export interface InboxTargetSummaryDto {
   library_match_count: number;
   vendor_bundled_count: number;
   third_party_count: number;
+  broken_link_count?: number;
   ignored_count: number;
   external_owned_count: number;
 }
@@ -147,6 +158,7 @@ export interface InboxListDto {
   library_match_count: number;
   vendor_bundled_count: number;
   third_party_count: number;
+  broken_link_count?: number;
   ignored_count: number;
   external_owned_count: number;
   targets: InboxTargetSummaryDto[];
@@ -366,10 +378,186 @@ export interface ProjectWithDiagnostics extends Project {
 
 export interface ProjectDetailDto {
   project: ProjectWithDiagnostics;
+  linked_agent_key?: string | null;
   agents: ProjectAgentTarget[];
   skills: ProjectSkillWithSync[];
   overlaps: DeploymentOverlapDto[];
   name_collisions: NameCollisionDto[];
+}
+
+// ── Multi-Instance Target Deploy, WSL Discovery, Identity & Reconciliation DTOs ──
+
+export interface TargetDeployOptions {
+  category_rel_dir?: string | null;
+  mode_override?: string | null;
+  dry_run?: boolean;
+  force_overwrite_diverged?: boolean;
+}
+
+export interface IdentityCollisionWarningDto {
+  frontmatter_name: string;
+  normalized_key: string;
+  target_id: string;
+  candidate_skill_id: string;
+  candidate_relative_path: string;
+  colliding_relative_path: string;
+  colliding_path: string;
+  colliding_skill_id?: string | null;
+  colliding_source: "tracked_deployment" | "unmanaged_live_entry" | (string & {});
+  message: string;
+}
+
+export interface FrontmatterCollisionMemberDto {
+  skill_id: string;
+  name: string;
+  folder_slug: string;
+  frontmatter_name: string;
+  central_path: string;
+  active_deployment_count: number;
+}
+
+export interface FrontmatterCollisionGroupDto {
+  frontmatter_name: string;
+  normalized_key: string;
+  members: FrontmatterCollisionMemberDto[];
+}
+
+export interface SlugNameMismatchDto {
+  skill_id: string;
+  name: string;
+  folder_slug: string;
+  frontmatter_name: string;
+  central_path: string;
+  collides_with_skill_ids: string[];
+}
+
+export interface LibraryIdentityReportDto {
+  total_skills_scanned: number;
+  duplicate_frontmatter_groups: FrontmatterCollisionGroupDto[];
+  slug_name_mismatches: SlugNameMismatchDto[];
+}
+
+export interface TargetDeployOutcome {
+  ok: boolean;
+  dry_run: boolean;
+  changed: boolean;
+  skill_id: string;
+  skill_name: string;
+  target_id: string;
+  target_display_name: string;
+  target_kind: TargetKind;
+  deployment_id?: string | null;
+  relative_path: string;
+  target_path: string;
+  mode: string;
+  deployed_tree_oid?: string | null;
+  identity_warnings?: IdentityCollisionWarningDto[];
+}
+
+export interface TargetUndeployOutcome {
+  ok: boolean;
+  dry_run: boolean;
+  changed: boolean;
+  removed_from_disk: boolean;
+  removed_db_record: boolean;
+  skill_id: string;
+  skill_name: string;
+  target_id: string;
+  target_display_name: string;
+  target_kind: TargetKind;
+  deployment_id?: string | null;
+  relative_path?: string | null;
+  target_path?: string | null;
+}
+
+export interface BatchTargetDeployFailure {
+  skill_id: string;
+  error_kind: string;
+  message: string;
+}
+
+export interface BatchTargetDeployOutcome {
+  ok: boolean;
+  dry_run: boolean;
+  target_id: string;
+  deployed: TargetDeployOutcome[];
+  failed: BatchTargetDeployFailure[];
+}
+
+export interface WslDiscoveredTargetDto {
+  target: DeploymentTargetRecord;
+  distro: string;
+  linux_user: string;
+  profile_name?: string | null;
+  status: "created" | "updated" | "would_create" | "would_update" | (string & {});
+}
+
+export interface WslSkippedTargetDto {
+  distro: string;
+  linux_user: string;
+  agent_key: string;
+  skills_dir: string;
+  reason: string;
+  existing_target_id?: string | null;
+}
+
+export interface WslDiscoveryReportDto {
+  dry_run: boolean;
+  running_distros: string[];
+  skipped_infra_distros: string[];
+  discovered: WslDiscoveredTargetDto[];
+  skipped_existing: WslSkippedTargetDto[];
+}
+
+export interface PointerReconcileItemDto {
+  deployment_id: string;
+  skill_id: string;
+  skill_name: string;
+  target_id: string;
+  target_display_name: string;
+  target_path: string;
+  relative_path: string;
+  previous_status: string;
+  observed_status: string;
+  changed: boolean;
+  is_broken_link: boolean;
+  actual_link_target?: string | null;
+  owner_hint?: string | null;
+  reason?: string | null;
+}
+
+export interface SkippedReconcileTargetDto {
+  target_id: string;
+  display_name: string;
+  reason: string;
+}
+
+export interface PointerReconcileReportDto {
+  dry_run: boolean;
+  targets_checked: number;
+  deployments_checked: number;
+  updated_count: number;
+  ok_count: number;
+  foreign_replaced_count: number;
+  missing_count: number;
+  broken_link_count: number;
+  skipped_targets: SkippedReconcileTargetDto[];
+  unverified_warnings?: string[];
+  items: PointerReconcileItemDto[];
+}
+
+export interface RemoveBrokenLinkOutcomeDto {
+  ok: boolean;
+  dry_run: boolean;
+  entry_id: string;
+  target_id: string;
+  target_display_name: string;
+  relative_path: string;
+  path: string;
+  link_target?: string | null;
+  removed_from_disk: boolean;
+  db_entry_removed: boolean;
+  pruned_parent_dirs?: string[];
 }
 
 // ── Path & Policy Helpers ──
@@ -396,7 +584,8 @@ export function canLinkInboxEntry(
   if (
     item.ownership_class === "vendor_bundled" ||
     item.ownership_class === "vendor_bundled_edited" ||
-    item.ownership_class === "third_party"
+    item.ownership_class === "third_party" ||
+    item.ownership_class === "broken_link"
   ) {
     return false;
   }
@@ -416,6 +605,19 @@ export interface ScanBatchBreakdown {
   completed: number;
   incomplete: number;
   offline: number;
+}
+
+export interface IncompleteScanTargetDetail {
+  targetId: string;
+  displayName: string;
+  reason: string | null;
+}
+
+export interface IncompleteScanBreakdown {
+  staleCount: number;
+  partialCount: number;
+  otherCount: number;
+  targets: IncompleteScanTargetDetail[];
 }
 
 /** Partition scan summaries truthfully so partial or superseded (`stale_scan_epoch`)
@@ -438,6 +640,68 @@ export function summarizeScanBatch(
   }
 
   return { completed, incomplete, offline };
+}
+
+/** Break down incomplete scan summaries by cause (`stale_scan_epoch` vs partial
+ *  walk vs other) and affected target names for actionable toast/banner details (`sm-3lz`). */
+export function describeIncompleteScans(
+  summaries: readonly TargetScanSummaryDto[]
+): IncompleteScanBreakdown {
+  let staleCount = 0;
+  let partialCount = 0;
+  let otherCount = 0;
+  const targets: IncompleteScanTargetDetail[] = [];
+
+  for (const summary of summaries) {
+    if (summary.skipped_offline || summary.complete) continue;
+    const reason = summary.skip_reason ?? null;
+    if (reason === "stale_scan_epoch") {
+      staleCount += 1;
+    } else if (!reason || reason === "partial_walk") {
+      partialCount += 1;
+    } else {
+      otherCount += 1;
+    }
+    targets.push({
+      targetId: summary.target_id,
+      displayName: summary.display_name,
+      reason,
+    });
+  }
+
+  return { staleCount, partialCount, otherCount, targets };
+}
+
+export const OWNER_HINT_METADATA: Record<
+  string,
+  { i18nKey: string; defaultLabel: string }
+> = {
+  orca: { i18nKey: "syncInbox.ownerHint.orca", defaultLabel: "Orca" },
+  hindsight: { i18nKey: "syncInbox.ownerHint.hindsight", defaultLabel: "Hindsight" },
+  "cua-driver": { i18nKey: "syncInbox.ownerHint.cuaDriver", defaultLabel: "CUA Driver" },
+  hermes_hub: { i18nKey: "syncInbox.ownerHint.hermesHub", defaultLabel: "Hermes Hub" },
+  codex_system: { i18nKey: "syncInbox.ownerHint.codexSystem", defaultLabel: "Codex System" },
+  claude_synced: { i18nKey: "syncInbox.ownerHint.claudeSynced", defaultLabel: "Claude Synced" },
+  dev_override: { i18nKey: "syncInbox.ownerHint.devOverride", defaultLabel: "Dev Override" },
+  hermes_bundled: {
+    i18nKey: "syncInbox.ownerHint.hermesBundled",
+    defaultLabel: "Hermes Bundled",
+  },
+  broken_link: { i18nKey: "syncInbox.ownerHint.brokenLink", defaultLabel: "Broken Link" },
+};
+
+export function formatOwnerHintLabel(
+  ownerHint: string | null | undefined,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): string | null {
+  if (!ownerHint) return null;
+  const normalized = ownerHint.trim();
+  if (!normalized) return null;
+  const known = OWNER_HINT_METADATA[normalized];
+  if (known) {
+    return t(known.i18nKey, { defaultValue: known.defaultLabel });
+  }
+  return normalized;
 }
 
 // ── 7 Two-Way Target Sync Commands ──
@@ -619,4 +883,103 @@ export const removeRedundantProjectSkill = (
     skillRelativePath,
     agent,
     allowDiscardEdits,
+  });
+
+// ── Multi-Instance Target Deploy, Shared Dir, WSL Discovery, Identity & Integrity Commands ──
+
+export const deploySkillToTarget = (
+  skillId: string,
+  targetId: string,
+  options?: {
+    modeOverride?: string | null;
+    categoryRelDir?: string | null;
+    forceOverwriteDiverged?: boolean;
+    dryRun?: boolean;
+  }
+) =>
+  invoke<TargetDeployOutcome>("deploy_skill_to_target", {
+    skillId,
+    targetId,
+    modeOverride: options?.modeOverride ?? null,
+    categoryRelDir: options?.categoryRelDir ?? null,
+    forceOverwriteDiverged: options?.forceOverwriteDiverged ?? false,
+    dryRun: options?.dryRun ?? false,
+  });
+
+export const undeploySkillFromTarget = (
+  skillId: string,
+  targetId: string,
+  options?: {
+    discardUnpushedCopyEdits?: boolean;
+    dryRun?: boolean;
+  }
+) =>
+  invoke<TargetUndeployOutcome>("undeploy_skill_from_target", {
+    skillId,
+    targetId,
+    discardUnpushedCopyEdits: options?.discardUnpushedCopyEdits ?? false,
+    dryRun: options?.dryRun ?? false,
+  });
+
+export const batchDeployToTarget = (
+  skillIds: string[],
+  targetId: string,
+  opts?: TargetDeployOptions | null
+) =>
+  invoke<BatchTargetDeployOutcome>("batch_deploy_to_target", {
+    skillIds,
+    targetId,
+    opts: opts ?? null,
+  });
+
+export const ensureSharedUserAgentsTarget = () =>
+  invoke<DeploymentTargetRecord>("ensure_shared_user_agents_target");
+
+export const discoverWslTargets = (options?: { dryRun?: boolean }) =>
+  invoke<WslDiscoveryReportDto>("discover_wsl_targets", {
+    dryRun: options?.dryRun ?? false,
+  });
+
+export const reconcileGlobalDeploymentPointers = (options?: {
+  targetId?: string | null;
+  dryRun?: boolean;
+}) =>
+  invoke<PointerReconcileReportDto>("reconcile_global_deployment_pointers", {
+    targetId: options?.targetId ?? null,
+    dryRun: options?.dryRun ?? false,
+  });
+
+export const removeBrokenLinkEntry = (
+  entryId: string,
+  options?: { dryRun?: boolean }
+) =>
+  invoke<RemoveBrokenLinkOutcomeDto>("remove_broken_link_entry", {
+    entryId,
+    dryRun: options?.dryRun ?? false,
+  });
+
+/** Remove a stale/foreign-replaced deployment record from SQLite without
+ *  touching disk. Contract aligned across W3-A, W3-B, and W3-C command wiring. */
+export async function forgetDeploymentDbOnly(
+  deploymentId: string,
+  markExternalOwned = true
+): Promise<void> {
+  await invoke("forget_deployment_db_only", {
+    deploymentId,
+    markExternalOwned,
+  });
+}
+
+export const auditLibrarySkillIdentity = () =>
+  invoke<LibraryIdentityReportDto>("audit_library_skill_identity");
+
+export const checkTargetDeployIdentity = (
+  skillId: string,
+  targetId: string,
+  destRelPath?: string | null
+) =>
+  invoke<IdentityCollisionWarningDto[]>("check_target_deploy_identity", {
+    skillId,
+    targetId,
+    destRelPath: destRelPath ?? null,
   });
