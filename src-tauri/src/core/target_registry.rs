@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use unicode_normalization::UnicodeNormalization;
 
 use super::skill_store::{SkillStore, SkillTargetRecord};
@@ -320,13 +320,22 @@ pub(crate) fn load_global_tool_specs(conn: &Connection) -> Result<HashMap<String
 }
 
 /// Normalize a relative path to POSIX `/` separators with no leading or trailing slashes.
+pub(crate) fn normalize_relative_path_cow(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.is_empty() && path != "." && !path.bytes().any(|b| b == b'\\' || b == b'/') {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    std::borrow::Cow::Owned(
+        path.replace('\\', "/")
+            .trim_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty() && *segment != ".")
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
 pub fn normalize_relative_path(path: &str) -> String {
-    path.replace('\\', "/")
-        .trim_matches('/')
-        .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .collect::<Vec<_>>()
-        .join("/")
+    normalize_relative_path_cow(path).into_owned()
 }
 
 /// Path flavor used for platform-aware lexical path normalization and comparison.
@@ -892,7 +901,11 @@ pub fn ensure_shared_user_agents_target(store: &SkillStore) -> Result<Deployment
 /// True when `raw` is a WSL UNC path (`\\wsl.localhost\<distro>\...`, `\\wsl$\<distro>\...`,
 /// or forward-slash equivalents). Purely lexical — never touches the filesystem or wakes WSL.
 pub fn is_wsl_unc_path(raw: &str) -> bool {
-    matches!(split_lexical_path(raw.trim()).0, LexicalPathFlavor::WslUnc)
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with(r"\\") || trimmed.starts_with("//")) {
+        return false;
+    }
+    matches!(split_lexical_path(trimmed).0, LexicalPathFlavor::WslUnc)
 }
 
 /// Extract the WSL distribution name from a WSL UNC path (purely lexical, never wakes WSL).
@@ -1420,6 +1433,9 @@ pub(crate) fn delete_global_target_deployment(
 pub(crate) fn fold_relative_path_for_fs(rel: &str, case_insensitive: bool) -> String {
     let normalized = normalize_relative_path(rel);
     if case_insensitive {
+        if normalized.is_ascii() {
+            return normalized.to_ascii_lowercase();
+        }
         let nfc: String = normalized.nfc().collect();
         caseless::default_case_fold_str(&nfc)
     } else {
@@ -1935,6 +1951,144 @@ pub(crate) fn upsert_deployment_observation_with_scoped_legacy_sync_in_conn(
 }
 
 const TARGET_ENTRY_EXPLICIT_DISPOSITIONS_KEY: &str = "target_entry_explicit_dispositions";
+const TARGET_ENTRY_BROKEN_LINK_IDENTITIES_KEY: &str = "target_entry_broken_link_identities";
+const TARGET_LAST_SCAN_INCOMPLETE_KEY: &str = "target_last_scan_incomplete";
+
+/// Scan-time physical identity of a `BrokenLink` `target_entries` row stored in
+/// the device-local `settings` table (no `v11` DDL change) so broken-link
+/// cleanup refuses if a dangling link is replaced at the exact same path with
+/// the exact same destination (`CODEX-W8-W2-2`, `CODEX-W8-W2-15`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredBrokenLinkIdentity {
+    pub parent_physical_id: String,
+    pub leaf_physical_id: String,
+    pub entry_kind: String, // "symlink" | "junction"
+    pub found_path: String,
+    pub link_target: String,
+}
+
+pub(crate) fn read_broken_link_identities_in_conn(
+    conn: &Connection,
+) -> rusqlite::Result<BTreeMap<String, StoredBrokenLinkIdentity>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![TARGET_ENTRY_BROKEN_LINK_IDENTITIES_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|json| {
+            serde_json::from_str::<BTreeMap<String, StoredBrokenLinkIdentity>>(&json).ok()
+        })
+        .unwrap_or_default())
+}
+
+fn write_broken_link_identities_in_conn(
+    conn: &Connection,
+    map: &BTreeMap<String, StoredBrokenLinkIdentity>,
+) -> rusqlite::Result<()> {
+    if map.is_empty() {
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![TARGET_ENTRY_BROKEN_LINK_IDENTITIES_KEY],
+        )?;
+        return Ok(());
+    }
+    let json = serde_json::to_string(map).map_err(|err| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(err.to_string())))
+    })?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![TARGET_ENTRY_BROKEN_LINK_IDENTITIES_KEY, json],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn upsert_broken_link_identity_in_conn(
+    conn: &Connection,
+    entry_id: &str,
+    identity: &StoredBrokenLinkIdentity,
+) -> rusqlite::Result<()> {
+    let mut map = read_broken_link_identities_in_conn(conn)?;
+    map.insert(entry_id.to_string(), identity.clone());
+    write_broken_link_identities_in_conn(conn, &map)
+}
+
+pub(crate) fn prune_broken_link_identities_in_conn(
+    conn: &Connection,
+    entry_ids: &[String],
+) -> rusqlite::Result<()> {
+    if entry_ids.is_empty() {
+        return Ok(());
+    }
+    let mut map = read_broken_link_identities_in_conn(conn)?;
+    let mut changed = false;
+    for id in entry_ids {
+        if map.remove(id).is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        write_broken_link_identities_in_conn(conn, &map)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_incomplete_scan_targets_in_conn(
+    conn: &Connection,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![TARGET_LAST_SCAN_INCOMPLETE_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|json| serde_json::from_str::<BTreeSet<String>>(&json).ok())
+        .unwrap_or_default())
+}
+
+fn write_incomplete_scan_targets_in_conn(
+    conn: &Connection,
+    set: &BTreeSet<String>,
+) -> rusqlite::Result<()> {
+    if set.is_empty() {
+        conn.execute(
+            "DELETE FROM settings WHERE key = ?1",
+            params![TARGET_LAST_SCAN_INCOMPLETE_KEY],
+        )?;
+        return Ok(());
+    }
+    let json = serde_json::to_string(set).map_err(|err| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(err.to_string())))
+    })?;
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![TARGET_LAST_SCAN_INCOMPLETE_KEY, json],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_target_scan_incomplete_in_conn(
+    conn: &Connection,
+    target_id: &str,
+    incomplete: bool,
+) -> rusqlite::Result<()> {
+    let mut set = read_incomplete_scan_targets_in_conn(conn)?;
+    let changed = if incomplete {
+        set.insert(target_id.to_string())
+    } else {
+        set.remove(target_id)
+    };
+    if changed {
+        write_incomplete_scan_targets_in_conn(conn, &set)?;
+    }
+    Ok(())
+}
 
 pub(crate) fn read_explicit_entry_dispositions_in_conn(
     conn: &Connection,
@@ -2434,8 +2588,16 @@ pub(crate) fn delete_deployment_target_in_conn(
             }
         }
     }
+    let target_entry_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM target_entries WHERE target_id = ?1")?;
+        let rows = stmt.query_map(params![id], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let changed = conn.execute("DELETE FROM deployment_targets WHERE id = ?1", params![id])?;
     if changed > 0 {
+        prune_explicit_entry_dispositions_in_conn(conn, &target_entry_ids)?;
+        prune_broken_link_identities_in_conn(conn, &target_entry_ids)?;
+        set_target_scan_incomplete_in_conn(conn, id, false)?;
         bump_target_mutation_epoch_in_conn(conn, id)?;
     }
     Ok(changed > 0)
@@ -2457,11 +2619,23 @@ pub(crate) fn list_deployments_for_target_in_conn(
     conn: &Connection,
     target_id: &str,
 ) -> rusqlite::Result<Vec<DeploymentRecord>> {
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE target_id = ?1 ORDER BY relative_path"
     ))?;
     let rows = stmt
         .query_map(params![target_id], map_deployment_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn list_all_target_deployments_in_conn(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<DeploymentRecord>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DEPLOYMENT_COLUMNS} FROM deployments ORDER BY target_id, relative_path"
+    ))?;
+    let rows = stmt
+        .query_map([], map_deployment_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -2541,7 +2715,7 @@ pub(crate) fn list_target_entries_in_conn(
     target_id: Option<&str>,
 ) -> rusqlite::Result<Vec<TargetEntryRecord>> {
     if let Some(target_id) = target_id {
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = conn.prepare_cached(&format!(
             "SELECT {ENTRY_COLUMNS} FROM target_entries WHERE target_id = ?1 ORDER BY relative_path"
         ))?;
         let rows = stmt
@@ -2550,7 +2724,7 @@ pub(crate) fn list_target_entries_in_conn(
         return Ok(rows);
     }
 
-    let mut stmt = conn.prepare(&format!(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT {ENTRY_COLUMNS} FROM target_entries ORDER BY target_id, relative_path"
     ))?;
     let rows = stmt
@@ -2703,6 +2877,7 @@ pub(crate) fn delete_target_entry_in_conn(
     let changed = conn.execute("DELETE FROM target_entries WHERE id = ?1", params![entry_id])?;
     if changed > 0 {
         prune_explicit_entry_dispositions_in_conn(conn, &[entry_id.to_string()])?;
+        prune_broken_link_identities_in_conn(conn, &[entry_id.to_string()])?;
         if let Some(tid) = target_id {
             bump_target_mutation_epoch_in_conn(conn, &tid)?;
         }
@@ -2729,7 +2904,8 @@ pub(crate) fn delete_target_entry_by_path_in_conn(
     )?;
     if changed > 0 {
         if let Some(id) = existing_id {
-            prune_explicit_entry_dispositions_in_conn(conn, &[id])?;
+            prune_explicit_entry_dispositions_in_conn(conn, &[id.clone()])?;
+            prune_broken_link_identities_in_conn(conn, &[id])?;
         }
         bump_target_mutation_epoch_in_conn(conn, target_id)?;
     }
@@ -2758,7 +2934,8 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
         )?;
         if changed > 0 {
             if let Some(id) = existing_id {
-                prune_explicit_entry_dispositions_in_conn(conn, &[id])?;
+                prune_explicit_entry_dispositions_in_conn(conn, &[id.clone()])?;
+                prune_broken_link_identities_in_conn(conn, &[id])?;
             }
             bump_target_mutation_epoch_in_conn(conn, target_id)?;
         }
@@ -2783,6 +2960,7 @@ pub(crate) fn delete_target_entry_by_path_platform_in_conn(
     }
     if removed > 0 {
         prune_explicit_entry_dispositions_in_conn(conn, &ids)?;
+        prune_broken_link_identities_in_conn(conn, &ids)?;
         bump_target_mutation_epoch_in_conn(conn, target_id)?;
     }
     Ok(removed)
@@ -2941,16 +3119,22 @@ pub(crate) fn remap_global_agent_targets_in_conn(
     Ok(())
 }
 
+pub(crate) fn list_deployment_targets_in_conn(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<DeploymentTargetRecord>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {TARGET_COLUMNS} FROM deployment_targets ORDER BY kind, display_name, id"
+    ))?;
+    let rows = stmt
+        .query_map([], map_target_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 impl SkillStore {
     pub fn list_deployment_targets(&self) -> Result<Vec<DeploymentTargetRecord>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {TARGET_COLUMNS} FROM deployment_targets ORDER BY kind, display_name, id"
-        ))?;
-        let rows = stmt
-            .query_map([], map_target_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        Ok(list_deployment_targets_in_conn(&conn)?)
     }
 
     pub fn list_deployment_targets_by_kind(
@@ -3804,6 +3988,9 @@ impl SkillStore {
                     .optional()?;
                 if let Some(id) = entry_id {
                     record_explicit_entry_disposition_in_conn(conn, &id, disposition)?;
+                    if disposition == UserDisposition::ExternalOwned {
+                        prune_broken_link_identities_in_conn(conn, &[id])?;
+                    }
                 }
                 bump_target_mutation_epoch_in_conn(conn, target_id)?;
             }
@@ -3975,6 +4162,9 @@ impl SkillStore {
                 .optional()?;
             if let Some(ref entry) = updated {
                 record_explicit_entry_disposition_in_conn(conn, &entry.id, disposition)?;
+                if entry.ownership_class != OwnershipClass::BrokenLink {
+                    prune_broken_link_identities_in_conn(conn, &[entry.id.clone()])?;
+                }
                 bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
             }
             Ok(updated)
@@ -3984,6 +4174,29 @@ impl SkillStore {
     pub(crate) fn list_explicit_entry_dispositions(&self) -> Result<BTreeMap<String, String>> {
         let conn = self.conn.lock().unwrap();
         Ok(read_explicit_entry_dispositions_in_conn(&conn)?)
+    }
+
+    pub(crate) fn get_broken_link_identity(
+        &self,
+        entry_id: &str,
+    ) -> Result<Option<StoredBrokenLinkIdentity>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(read_broken_link_identities_in_conn(&conn)?.remove(entry_id))
+    }
+
+    pub(crate) fn list_incomplete_scan_targets(&self) -> Result<BTreeSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(read_incomplete_scan_targets_in_conn(&conn)?)
+    }
+
+    pub(crate) fn set_target_scan_incomplete(
+        &self,
+        target_id: &str,
+        incomplete: bool,
+    ) -> Result<()> {
+        self.in_write_transaction(|conn| {
+            set_target_scan_incomplete_in_conn(conn, target_id, incomplete)
+        })
     }
 
     pub fn list_target_entries(&self, target_id: Option<&str>) -> Result<Vec<TargetEntryRecord>> {

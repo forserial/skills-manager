@@ -510,18 +510,172 @@ pub fn list_agent_surfaces(
     Ok(surfaces)
 }
 
-/// Look up one [`AgentSurfaceSpec`] by `surface_id` (including hidden surfaces).
+/// Look up one [`AgentSurfaceSpec`] by `surface_id` (including hidden surfaces)
+/// without probing unrelated tool adapters or Hermes roots on disk (`CODEX-W8-W2-18`).
 pub fn get_agent_surface(
     store: &SkillStore,
     surface_id: &str,
+) -> Result<Option<AgentSurfaceSpec>> {
+    let all_targets = store.list_deployment_targets()?;
+    get_agent_surface_with_targets(store, surface_id, &all_targets, None)
+}
+
+/// Same as [`get_agent_surface`], reusing a preloaded `all_targets` slice and
+/// optional preloaded `overrides` map from a single SQLite read snapshot
+/// (`CODEX-W8-W2-18`).
+pub(crate) fn get_agent_surface_with_targets(
+    store: &SkillStore,
+    surface_id: &str,
+    all_targets: &[DeploymentTargetRecord],
+    preloaded_overrides: Option<&SurfaceOverridesMap>,
 ) -> Result<Option<AgentSurfaceSpec>> {
     let wanted = surface_id.trim();
     if wanted.is_empty() {
         return Ok(None);
     }
-    Ok(list_agent_surfaces(store, true)?
-        .into_iter()
-        .find(|surface| surface.surface_id == wanted))
+
+    let home = effective_home_dir();
+    let target_by_id: HashMap<&str, &DeploymentTargetRecord> = all_targets
+        .iter()
+        .map(|target| (target.id.as_str(), target))
+        .collect();
+
+    // Fast path for the 6 built-in surfaces: avoid instantiating all ~54
+    // built-in tool adapters when only 0–2 adapter keys are referenced
+    // (`CODEX-W8-W2-18`).
+    if BUILTIN_SURFACE_IDS.contains(&wanted) {
+        let empty_adapters: HashMap<&str, &ToolAdapter> = HashMap::new();
+        let ctx = ResolutionContext {
+            store,
+            home: home.as_deref(),
+            target_by_id: &target_by_id,
+            adapter_by_key: &empty_adapters,
+        };
+        let Some(mut surface) = build_builtin_surface_by_id(&ctx, wanted) else {
+            return Ok(None);
+        };
+        let owned_overrides;
+        let overrides = match preloaded_overrides {
+            Some(ov) => ov,
+            None => {
+                owned_overrides = load_surface_overrides(store)?;
+                &owned_overrides
+            }
+        };
+        if let Some(cfg) = overrides.get(&surface.surface_id) {
+            apply_surface_override(&mut surface, cfg, home.as_deref());
+        }
+        return Ok(Some(surface));
+    }
+
+    let adapters = tool_adapters::all_tool_adapters(store);
+    let adapter_by_key: HashMap<&str, &ToolAdapter> = adapters
+        .iter()
+        .map(|adapter| (adapter.key.as_str(), adapter))
+        .collect();
+
+    let ctx = ResolutionContext {
+        store,
+        home: home.as_deref(),
+        target_by_id: &target_by_id,
+        adapter_by_key: &adapter_by_key,
+    };
+
+    let mut found = None;
+
+    if found.is_none() {
+        // Dynamic projection 1: enabled `AgentInstance` targets (pure DB, no FS).
+        let mut instances: Vec<&DeploymentTargetRecord> = all_targets
+            .iter()
+            .filter(|t| t.kind == TargetKind::AgentInstance && t.enabled)
+            .collect();
+        instances.sort_by(|a, b| {
+            a.agent_key
+                .cmp(&b.agent_key)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut seen_ids: HashSet<String> = BUILTIN_SURFACE_IDS
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+        for instance in instances {
+            let mut spec = project_instance_surface(instance);
+            if !seen_ids.insert(spec.surface_id.clone()) {
+                let disambiguated = format!("{}::{}", spec.surface_id, instance.id);
+                if !seen_ids.insert(disambiguated.clone()) {
+                    bail!(
+                        "Duplicate agent surface_id '{}' generated for target '{}'",
+                        spec.surface_id,
+                        instance.id
+                    );
+                }
+                spec.surface_id = disambiguated;
+            }
+            if spec.surface_id == wanted {
+                found = Some(spec);
+                break;
+            }
+        }
+    }
+
+    if found.is_none() && !BUILTIN_COVERED_AGENT_KEYS.contains(&wanted) {
+        let disabled_tools: HashSet<String> = store
+            .get_setting("disabled_tools")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if !disabled_tools.contains(wanted) {
+            if let Some(adapter) = adapter_by_key.get(wanted).copied() {
+                let has_enabled_target = target_by_id
+                    .get(global_target_id(&adapter.key).as_str())
+                    .is_some_and(|t| t.enabled && !t.hidden);
+                if adapter.is_installed() || has_enabled_target {
+                    found = Some(project_adapter_surface(&ctx, adapter));
+                }
+            } else if let Some(target) = all_targets.iter().find(|t| {
+                t.kind == TargetKind::GlobalAgent
+                    && t.instance_key.is_none()
+                    && t.enabled
+                    && t.agent_key == wanted
+            }) {
+                found = Some(AgentSurfaceSpec {
+                    surface_id: target.agent_key.clone(),
+                    display_name: target.display_name.clone(),
+                    primary_agent_key: target.agent_key.clone(),
+                    instance_target_id: None,
+                    read_roots: vec![SurfaceReadRoot {
+                        label: target.display_name.clone(),
+                        root: SurfaceRootKind::GlobalAgentDir {
+                            agent_key: target.agent_key.clone(),
+                            recursive: target.recursive_scan,
+                        },
+                        is_vendor_tier: false,
+                        resolved_path: non_placeholder_path(&target.skills_dir),
+                        target_id: Some(target.id.clone()),
+                    }],
+                    collision_policy: CollisionPolicy::FirstWinsByName,
+                    prompt_format: PromptListingFormat::NameDescPath,
+                    honors_disable_model_invocation: false,
+                    token_budget: None,
+                    hidden: target.hidden,
+                    is_builtin: false,
+                });
+            }
+        }
+    }
+
+    let Some(mut surface) = found else {
+        return Ok(None);
+    };
+    let overrides = load_surface_overrides(store)?;
+    if let Some(cfg) = overrides.get(&surface.surface_id) {
+        apply_surface_override(&mut surface, cfg, home.as_deref());
+    }
+    Ok(Some(surface))
 }
 
 // ── Internal builders & helpers ──
@@ -672,14 +826,26 @@ fn resolve_global_agent_dir_path(
     None
 }
 
-fn build_builtin_surfaces(ctx: &ResolutionContext<'_>) -> Vec<AgentSurfaceSpec> {
-    let agy_budget = TokenBudgetSpec {
+const BUILTIN_SURFACE_IDS: &[&str] = &[
+    "antigravity_cli",
+    "antigravity_ide",
+    "gemini_cli",
+    "codex",
+    "claude_code",
+    "hermes",
+];
+
+fn build_builtin_surface_by_id(
+    ctx: &ResolutionContext<'_>,
+    surface_id: &str,
+) -> Option<AgentSurfaceSpec> {
+    let agy_budget = || TokenBudgetSpec {
         ceiling_tokens: ANTIGRAVITY_SHARED_BUDGET_TOKENS,
         shared_budget_note: ANTIGRAVITY_SHARED_BUDGET_NOTE.to_string(),
     };
 
-    vec![
-        AgentSurfaceSpec {
+    match surface_id {
+        "antigravity_cli" => Some(AgentSurfaceSpec {
             surface_id: "antigravity_cli".to_string(),
             display_name: "Antigravity CLI".to_string(),
             primary_agent_key: "antigravity".to_string(),
@@ -702,11 +868,11 @@ fn build_builtin_surfaces(ctx: &ResolutionContext<'_>) -> Vec<AgentSurfaceSpec> 
             collision_policy: CollisionPolicy::FirstWinsByName,
             prompt_format: PromptListingFormat::NameDescPath,
             honors_disable_model_invocation: false,
-            token_budget: Some(agy_budget.clone()),
+            token_budget: Some(agy_budget()),
             hidden: false,
             is_builtin: true,
-        },
-        AgentSurfaceSpec {
+        }),
+        "antigravity_ide" => Some(AgentSurfaceSpec {
             surface_id: "antigravity_ide".to_string(),
             display_name: "Antigravity App / IDE".to_string(),
             primary_agent_key: "antigravity".to_string(),
@@ -726,11 +892,11 @@ fn build_builtin_surfaces(ctx: &ResolutionContext<'_>) -> Vec<AgentSurfaceSpec> 
             collision_policy: CollisionPolicy::FirstWinsByName,
             prompt_format: PromptListingFormat::NameDescPath,
             honors_disable_model_invocation: false,
-            token_budget: Some(agy_budget),
+            token_budget: Some(agy_budget()),
             hidden: false,
             is_builtin: true,
-        },
-        AgentSurfaceSpec {
+        }),
+        "gemini_cli" => Some(AgentSurfaceSpec {
             surface_id: "gemini_cli".to_string(),
             display_name: "Gemini CLI".to_string(),
             primary_agent_key: "gemini_cli".to_string(),
@@ -747,8 +913,8 @@ fn build_builtin_surfaces(ctx: &ResolutionContext<'_>) -> Vec<AgentSurfaceSpec> 
             token_budget: None,
             hidden: false,
             is_builtin: true,
-        },
-        AgentSurfaceSpec {
+        }),
+        "codex" => Some(AgentSurfaceSpec {
             surface_id: "codex".to_string(),
             display_name: "Codex".to_string(),
             primary_agent_key: "codex".to_string(),
@@ -775,8 +941,8 @@ fn build_builtin_surfaces(ctx: &ResolutionContext<'_>) -> Vec<AgentSurfaceSpec> 
             token_budget: None,
             hidden: false,
             is_builtin: true,
-        },
-        AgentSurfaceSpec {
+        }),
+        "claude_code" => Some(AgentSurfaceSpec {
             surface_id: "claude_code".to_string(),
             display_name: "Claude Code".to_string(),
             primary_agent_key: "claude_code".to_string(),
@@ -801,8 +967,8 @@ fn build_builtin_surfaces(ctx: &ResolutionContext<'_>) -> Vec<AgentSurfaceSpec> 
             token_budget: None,
             hidden: false,
             is_builtin: true,
-        },
-        AgentSurfaceSpec {
+        }),
+        "hermes" => Some(AgentSurfaceSpec {
             surface_id: "hermes".to_string(),
             display_name: "Hermes (Default)".to_string(),
             primary_agent_key: "hermes".to_string(),
@@ -814,8 +980,16 @@ fn build_builtin_surfaces(ctx: &ResolutionContext<'_>) -> Vec<AgentSurfaceSpec> 
             token_budget: None,
             hidden: false,
             is_builtin: true,
-        },
-    ]
+        }),
+        _ => None,
+    }
+}
+
+fn build_builtin_surfaces(ctx: &ResolutionContext<'_>) -> Vec<AgentSurfaceSpec> {
+    BUILTIN_SURFACE_IDS
+        .iter()
+        .filter_map(|id| build_builtin_surface_by_id(ctx, id))
+        .collect()
 }
 
 fn instance_surface_id(target: &DeploymentTargetRecord) -> String {

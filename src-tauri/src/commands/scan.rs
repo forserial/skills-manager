@@ -13,7 +13,7 @@ use crate::core::{
     target_registry::{
         self, DeploymentTargetRecord, OwnershipClass, TargetKind, UserDisposition,
     },
-    tool_adapters,
+    target_sync, tool_adapters,
 };
 
 #[path = "inbox.rs"]
@@ -113,6 +113,9 @@ fn ensure_installed_global_scan_targets(store: &SkillStore) -> Result<(), AppErr
         if existing_ids.contains(&target_id) {
             continue;
         }
+        if !adapter.is_installed() {
+            continue;
+        }
 
         let skills_dir = adapter.skills_dir();
         let skills_dir_str = skills_dir.to_string_lossy().to_string();
@@ -172,10 +175,12 @@ fn project_actionable_target_entries(
     store: &SkillStore,
     allowed_target_ids: Option<&HashSet<String>>,
 ) -> Result<Vec<DiscoveredSkillRecord>, AppError> {
+    let incomplete_targets = store.list_incomplete_scan_targets().map_err(AppError::db)?;
     let targets = store.list_deployment_targets().map_err(AppError::db)?;
     let enabled_targets: HashMap<String, DeploymentTargetRecord> = targets
         .into_iter()
         .filter(|t| t.enabled && !t.hidden)
+        .filter(|t| !incomplete_targets.contains(&t.id))
         .filter(|t| allowed_target_ids.is_none_or(|allowed| allowed.contains(&t.id)))
         .map(|t| (t.id.clone(), t))
         .collect();
@@ -205,6 +210,7 @@ fn project_actionable_target_entries(
             .or_insert_with(|| {
                 let effective_root = skill_identity::effective_target_skills_dir(store, target);
                 dir_is_reachable_non_waking(&effective_root)
+                    && target_sync::TargetProtectionGuard::load(Path::new(&effective_root)).is_ok()
             });
         if !root_ok || !dir_is_reachable_non_waking(&entry.found_path) {
             continue;
@@ -334,6 +340,43 @@ pub(crate) fn import_existing_skill_unlocked(
             "Import source '{}' is unavailable or not an accessible skill directory ({other:?})",
             source_path
         ),
+    }
+
+    // Fail closed if `source_path` resides inside any registered target whose
+    // last scan was incomplete or whose protection metadata cannot be verified
+    // non-waking (`CODEX-W8-W2-4`).
+    let incomplete_targets = store.list_incomplete_scan_targets()?;
+    let canon_source = skill_identity::canonicalize_dir_non_waking(Path::new(&source_path));
+    for target in store.list_deployment_targets()? {
+        let effective_root = skill_identity::effective_target_skills_dir(store, &target);
+        if effective_root.trim().is_empty()
+            || skill_identity::is_offline_or_stopped_wsl_path(&effective_root).is_some()
+        {
+            continue;
+        }
+        let inside_target =
+            target_registry::strip_lexical_prefix(&source_path, &effective_root).is_some()
+                || canon_source.as_ref().is_some_and(|src| {
+                    skill_identity::canonicalize_dir_non_waking(Path::new(&effective_root))
+                        .is_some_and(|root| src.starts_with(&root))
+                });
+        if !inside_target {
+            continue;
+        }
+        if incomplete_targets.contains(&target.id) {
+            anyhow::bail!(
+                "Refusing to import '{}': owning target '{}' had an incomplete scan; re-scan when target metadata is accessible",
+                source_path,
+                target.id
+            );
+        }
+        if let Err(err) = target_sync::TargetProtectionGuard::load(Path::new(&effective_root)) {
+            anyhow::bail!(
+                "Refusing to import '{}': owning target '{}' protection metadata could not be verified ({err:#})",
+                source_path,
+                target.id
+            );
+        }
     }
 
     let path = PathBuf::from(&source_path);
@@ -981,6 +1024,177 @@ mod tests {
             remaining,
             vec!["STRASSE".to_string()],
             "importing Straße must retire only Straße and leave STRASSE intact"
+        );
+    }
+
+    #[test]
+    fn w2_r2_item_b_shared_agents_dir_never_seeds_uninstalled_cline_or_warp() {
+        use super::*;
+        use crate::core::central_repo;
+        use std::fs;
+
+        let scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        let home = scratch.path().join("home");
+
+        // Create `~/.agents/skills/shared-only/SKILL.md` with NO `~/.cline` and NO `~/.warp`.
+        let shared_skill = home.join(".agents").join("skills").join("shared-only");
+        fs::create_dir_all(&shared_skill).unwrap();
+        fs::write(
+            shared_skill.join("SKILL.md"),
+            "---\nname: shared-only\ndescription: shared agents skill\n---\n# shared\n",
+        )
+        .unwrap();
+
+        // Create installed Claude (`~/.claude` + `~/.claude/skills/claude-skill`).
+        let claude_skill = home.join(".claude").join("skills").join("claude-skill");
+        fs::create_dir_all(&claude_skill).unwrap();
+        fs::write(
+            claude_skill.join("SKILL.md"),
+            "---\nname: claude-skill\ndescription: claude skill\n---\n# claude\n",
+        )
+        .unwrap();
+
+        // Confirm precondition: `cline` and `warp` report NOT installed while `claude_code` IS installed.
+        let adapters = tool_adapters::all_tool_adapters(&store);
+        let cline = adapters.iter().find(|a| a.key == "cline").unwrap();
+        let warp = adapters.iter().find(|a| a.key == "warp").unwrap();
+        let claude = adapters.iter().find(|a| a.key == "claude_code").unwrap();
+        assert!(!cline.is_installed(), "cline must not be installed");
+        assert!(!warp.is_installed(), "warp must not be installed");
+        assert!(claude.is_installed(), "claude_code must be installed");
+
+        // Fresh store (`0` rows in `deployment_targets`).
+        assert!(store.list_deployment_targets().unwrap().is_empty());
+
+        let result = scan_local_skills_internal(&store).unwrap();
+        let target_ids: Vec<String> = store
+            .list_deployment_targets()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+
+        assert!(
+            target_ids.contains(&"global:claude_code".to_string()),
+            "installed global:claude_code must be seeded: {target_ids:?}"
+        );
+        assert!(
+            !target_ids.contains(&"global:cline".to_string()),
+            "uninstalled global:cline must NOT be seeded over ~/.agents/skills: {target_ids:?}"
+        );
+        assert!(
+            !target_ids.contains(&"global:warp".to_string()),
+            "uninstalled global:warp must NOT be seeded over ~/.agents/skills: {target_ids:?}"
+        );
+        assert!(
+            !target_ids.contains(&target_registry::SHARED_USER_AGENTS_TARGET_ID.to_string()),
+            "opt-in shared:user_agents must NOT be auto-seeded: {target_ids:?}"
+        );
+
+        let discovered_names: Vec<String> = result.groups.iter().map(|g| g.name.clone()).collect();
+        assert_eq!(discovered_names, vec!["claude-skill".to_string()]);
+    }
+
+    #[test]
+    fn w2_r2_item_c_incomplete_walk_target_excluded_from_bulk_and_direct_import() {
+        use super::*;
+        use crate::commands::scan::inbox::register_agent_instance_target_internal;
+        use crate::core::central_repo;
+        use crate::core::skill_identity::{FsAccessLogGuard, OfflineRootGuard};
+        use std::fs;
+
+        let scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let t2_root = scratch.path().join("t2-hermes-skills");
+        let authored_dir = t2_root.join("incomplete-authored");
+        fs::create_dir_all(&authored_dir).unwrap();
+        fs::write(
+            authored_dir.join("SKILL.md"),
+            "---\nname: incomplete-authored\ndescription: authored before hub broke\n---\n# body\n",
+        )
+        .unwrap();
+
+        let target = register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:t2-incomplete",
+            "Hermes (t2-incomplete)",
+            &t2_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // 1. Healthy online scan persists `incomplete-authored` into `target_entries`.
+        let first_scan = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(first_scan.skills_found, 1);
+        assert!(!store
+            .list_incomplete_scan_targets()
+            .unwrap()
+            .contains(&target.id));
+
+        // 2. Replace `<T2>/.hub` with a symlink pointing into an offline root.
+        let offline_root = scratch.path().join("offline-hub-root");
+        fs::create_dir_all(&offline_root).unwrap();
+        let hub_link = t2_root.join(".hub");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &hub_link).is_err() {
+                junction::create(&offline_root, &hub_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &hub_link).unwrap();
+        }
+
+        let _offline = OfflineRootGuard::new(vec![offline_root.clone()]);
+        let access_log = FsAccessLogGuard::start();
+
+        // 3. Scan Local returns 0 skills and records T2 as incomplete.
+        let second_scan = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(second_scan.skills_found, 0);
+        assert!(store
+            .list_incomplete_scan_targets()
+            .unwrap()
+            .contains(&target.id));
+
+        // 4. Standalone bulk import MUST import 0 skills from the incomplete target.
+        import_all_discovered_unlocked(&store).unwrap();
+        assert!(
+            store.get_all_skills().unwrap().is_empty(),
+            "bulk import must NOT import stale rows from an incomplete-walk target"
+        );
+
+        // 5. Direct import of a path inside the incomplete target MUST fail closed.
+        let direct_err = import_existing_skill_unlocked(
+            &store,
+            authored_dir.to_string_lossy().to_string(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            direct_err.to_string().contains("incomplete")
+                || direct_err.to_string().contains("protection metadata"),
+            "unexpected direct import error: {direct_err:#}"
+        );
+        assert!(store.get_all_skills().unwrap().is_empty());
+
+        // 6. Zero OS accesses to `offline_root`!
+        let offline_str = offline_root.to_string_lossy().to_ascii_lowercase();
+        let bad_accesses: Vec<String> = access_log
+            .snapshot()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|p| p.to_ascii_lowercase().starts_with(&offline_str))
+            .collect();
+        assert!(
+            bad_accesses.is_empty(),
+            "expected zero accesses to offline_root, got: {bad_accesses:?}"
         );
     }
 }

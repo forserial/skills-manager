@@ -528,9 +528,10 @@ where
                 Some(Vec::new())
             } else {
                 Some(if dry_run {
-                    hermes_profiles::preview_hermes_profiles(store)?
+                    hermes_profiles::preview_hermes_profiles_with_policy(store, true)?
                 } else {
-                    inbox_cmd::discover_hermes_profiles_internal(store).map_err(map_app_err)?
+                    inbox_cmd::discover_hermes_profiles_with_policy_internal(store, true)
+                        .map_err(map_app_err)?
                 })
             }
         } else {
@@ -3379,5 +3380,315 @@ mod tests {
         assert_eq!(partial.target_results[1].target_id, offline_wsl_target.id);
         assert_eq!(partial.target_results[1].failed.len(), 1);
         assert!(claude_dir.join("multi-skill/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn w2_r2_item_d_local_only_hermes_discovery_skips_running_wsl_child_links_with_zero_wsl_access() {
+        let _lock = R1_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&home_dir).unwrap();
+        let _runtime = R1RuntimeOverrideGuard::install(tmp.path(), &home_dir);
+        let store = SkillStore::new(&tmp.path().join("hermes-local-cli.db")).unwrap();
+
+        let hermes_home = tmp.path().join("hermes-home-local");
+        let hermes_skills = hermes_home.join("skills");
+        let local_prof_skills = hermes_home
+            .join("profiles")
+            .join("local-prof")
+            .join("skills");
+        let hybrid_prof_dir = hermes_home.join("profiles").join("hybrid");
+        fs::create_dir_all(&hermes_skills).unwrap();
+        fs::create_dir_all(&local_prof_skills).unwrap();
+        fs::create_dir_all(&hybrid_prof_dir).unwrap();
+
+        // Point Hermes custom path at our local scratch Hermes skills dir.
+        let mut custom_paths = std::collections::HashMap::new();
+        custom_paths.insert(
+            "hermes".to_string(),
+            hermes_skills.to_string_lossy().to_string(),
+        );
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::to_string(&custom_paths).unwrap(),
+            )
+            .unwrap();
+
+        // Create two child links pointing at a *running* WSL distro UNC path
+        // (NO `StoppedWsl` override!):
+        //   1. `profiles/wsl-prof -> \\wsl.localhost\RunningDistro\home\u\.hermes\profiles\p1`
+        //   2. `profiles/hybrid/skills -> \\wsl.localhost\RunningDistro\home\u\.hermes\skills`
+        let running_wsl_prof = Path::new(r"\\wsl.localhost\RunningDistro\home\u\.hermes\profiles\p1");
+        let running_wsl_skills = Path::new(r"\\wsl.localhost\RunningDistro\home\u\.hermes\skills");
+        let wsl_prof_link = hermes_home.join("profiles").join("wsl-prof");
+        let hybrid_skills_link = hybrid_prof_dir.join("skills");
+        let mut created_links = true;
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(running_wsl_prof, &wsl_prof_link).is_err() {
+                created_links = false;
+            }
+            if std::os::windows::fs::symlink_dir(running_wsl_skills, &hybrid_skills_link).is_err() {
+                created_links = false;
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/mnt/wsl/RunningDistro/home/u/.hermes/profiles/p1", &wsl_prof_link)
+                .unwrap();
+            std::os::unix::fs::symlink("/mnt/wsl/RunningDistro/home/u/.hermes/skills", &hybrid_skills_link)
+                .unwrap();
+        }
+
+        // Also directly assert lexical rejection for `\\?\UNC\wsl.localhost\...` and `/mnt/wsl/...`.
+        assert!(
+            app_lib::core::skill_identity::is_any_wsl_path_lexical(
+                r"\\?\UNC\wsl.localhost\RunningDistro\home\u\.hermes"
+            )
+            .is_some()
+        );
+        assert!(
+            app_lib::core::skill_identity::is_any_wsl_path_lexical("/mnt/wsl/RunningDistro/home/u")
+                .is_some()
+        );
+
+        let report = execute_targets_discover(&store, false, false, false, |_, _| {
+            panic!("WSL discovery must NOT run without --wsl")
+        })
+        .unwrap();
+
+        let profiles = report.hermes_profiles.expect("hermes discovery ran");
+        let profile_ids: Vec<String> = profiles.iter().map(|t| t.id.clone()).collect();
+        assert_eq!(
+            profile_ids,
+            vec!["instance:hermes:profile:local-prof".to_string()],
+            "only local-prof must be discovered; wsl-prof and hybrid must be skipped (links_created={created_links})"
+        );
+    }
+
+    #[test]
+    fn w2_r2_item_j_mixed_target_and_agent_deploy_and_undeploy_preserve_per_pair_outcomes() {
+        let _lock = R1_CLI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let _runtime = R1RuntimeOverrideGuard::install(tmp.path(), &home);
+        let store = SkillStore::new(&tmp.path().join("mixed-deploy.db")).unwrap();
+
+        // Ensure `shared:user_agents` exists as a registered target, while `cursor`
+        // is an unseeded global `--agent` destination (no `global:cursor` row!).
+        let shared_target =
+            app_lib::core::target_registry::ensure_shared_user_agents_target(&store).unwrap();
+        assert_eq!(shared_target.id, SHARED_USER_AGENTS_TARGET_ID);
+        assert!(store
+            .get_deployment_target("global:cursor")
+            .unwrap()
+            .is_none());
+
+        // Set up `cursor` detect directory so it is selectable by `--agent cursor`.
+        let cursor_root = home.join(".cursor");
+        fs::create_dir_all(cursor_root.join("skills")).unwrap();
+
+        // Create two skills: `good-skill` (present on disk) and `broken-source-skill`
+        // (central_path missing on disk, triggering partial failure).
+        let central = central_repo::skills_dir();
+        let good_dir = central.join("good-skill");
+        fs::create_dir_all(&good_dir).unwrap();
+        fs::write(
+            good_dir.join("SKILL.md"),
+            "---\nname: good-skill\ndescription: Valid skill\n---\n# good\n",
+        )
+        .unwrap();
+        let missing_dir = central.join("broken-source-skill");
+        let now = chrono::Utc::now().timestamp_millis();
+        for (id, name, path) in [
+            ("sk-good", "good-skill", &good_dir),
+            ("sk-broken", "broken-source-skill", &missing_dir),
+        ] {
+            store
+                .upsert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: Some(format!("desc {name}")),
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: path.to_string_lossy().to_string(),
+                    content_hash: Some(format!("hash-{id}")),
+                    enabled: true,
+                    created_at: now,
+                    updated_at: now,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+
+        // 1. Mixed deploy: `--target shared:user_agents --agent cursor` with [good-skill, broken-source-skill].
+        let deploy_rep = run_skill_target_deployment(
+            &store,
+            &[
+                "good-skill".to_string(),
+                "broken-source-skill".to_string(),
+            ],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(!deploy_rep.ok, "partial failure must mark report ok=false");
+        assert_eq!(
+            deploy_rep.changed_count, 2,
+            "good-skill succeeded on BOTH shared:user_agents and cursor: {deploy_rep:?}"
+        );
+        assert_eq!(
+            deploy_rep.failed_count, 2,
+            "broken-source-skill failed on BOTH shared:user_agents and cursor: {deploy_rep:?}"
+        );
+
+        let shared_batch = deploy_rep
+            .target_results
+            .iter()
+            .find(|b| b.target_id == SHARED_USER_AGENTS_TARGET_ID)
+            .expect("shared:user_agents batch");
+        assert_eq!(shared_batch.deployed.len(), 1);
+        assert_eq!(shared_batch.deployed[0].skill_id, "sk-good");
+        assert!(shared_batch.deployed[0].changed);
+        assert_eq!(shared_batch.failed.len(), 1);
+        assert_eq!(shared_batch.failed[0].skill_id, "sk-broken");
+
+        let cursor_batch = deploy_rep
+            .target_results
+            .iter()
+            .find(|b| b.target_id == "global:cursor")
+            .expect("global:cursor batch in target_results");
+        assert_eq!(cursor_batch.deployed.len(), 1);
+        assert_eq!(cursor_batch.deployed[0].skill_id, "sk-good");
+        assert!(cursor_batch.deployed[0].changed);
+        assert_eq!(cursor_batch.failed.len(), 1);
+        assert_eq!(cursor_batch.failed[0].skill_id, "sk-broken");
+
+        let agent_rep = deploy_rep.agent_report.as_ref().expect("agent_report");
+        assert!(!agent_rep.ok);
+        assert_eq!(agent_rep.changed_pairs, 1);
+
+        // Verify disk + audit log agree with the structured report!
+        assert!(PathBuf::from(&shared_target.skills_dir)
+            .join("good-skill/SKILL.md")
+            .is_file());
+        assert!(cursor_root.join("skills/good-skill/SKILL.md").is_file());
+        let audit = store.list_audit(Some(20)).unwrap();
+        assert!(audit
+            .iter()
+            .any(|e| e.action == "deploy" && e.skill_id.as_deref() == Some("sk-good") && e.tool.as_deref() == Some(SHARED_USER_AGENTS_TARGET_ID)));
+        assert!(audit
+            .iter()
+            .any(|e| e.action == "deploy" && e.skill_id.as_deref() == Some("sk-good") && e.tool.as_deref() == Some("cursor")));
+
+        // 2. Mixed undeploy partial-success test:
+        //    Add a second valid skill `edited-skill`, deploy it to both `shared:user_agents`
+        //    and `cursor`, then make an unpushed local edit on `shared:user_agents/edited-skill`
+        //    so undeploying `edited-skill` from `shared:user_agents` fails while `good-skill`
+        //    undeploys cleanly from BOTH `shared:user_agents` and `cursor` (and `edited-skill`
+        //    undeploys cleanly from `cursor`!).
+        let edited_dir = central.join("edited-skill");
+        fs::create_dir_all(&edited_dir).unwrap();
+        fs::write(
+            edited_dir.join("SKILL.md"),
+            "---\nname: edited-skill\ndescription: Edited skill\n---\n# edited\n",
+        )
+        .unwrap();
+        store
+            .upsert_skill(&SkillRecord {
+                id: "sk-edited".to_string(),
+                name: "edited-skill".to_string(),
+                description: Some("desc edited".to_string()),
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: edited_dir.to_string_lossy().to_string(),
+                content_hash: Some("hash-sk-edited".to_string()),
+                enabled: true,
+                created_at: now,
+                updated_at: now,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        let seed_edited = run_skill_target_deployment(
+            &store,
+            &["edited-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetDeployOptions {
+                mode_override: Some("copy".to_string()),
+                ..TargetDeployOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(seed_edited.ok);
+
+        // Introduce an unpushed local edit on `shared:user_agents/edited-skill` so
+        // undeploying without `--force-discard` fails on `shared:user_agents`.
+        fs::write(
+            PathBuf::from(&shared_target.skills_dir).join("edited-skill/local-only.txt"),
+            "unpushed edit",
+        )
+        .unwrap();
+
+        let undeploy_rep = run_skill_target_undeploy(
+            &store,
+            &["good-skill".to_string(), "edited-skill".to_string()],
+            &["cursor".to_string()],
+            &[SHARED_USER_AGENTS_TARGET_ID.to_string()],
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(!undeploy_rep.ok, "unpushed edit on shared:user_agents must fail that pair");
+        assert_eq!(undeploy_rep.failed_count, 1);
+        assert_eq!(undeploy_rep.failed[0].skill_id, "sk-edited");
+        assert_eq!(undeploy_rep.failed[0].target_id, SHARED_USER_AGENTS_TARGET_ID);
+        // `good-skill` succeeded on shared + cursor, AND `edited-skill` succeeded on cursor!
+        assert_eq!(
+            undeploy_rep.changed_count, 3,
+            "all 3 clean undeploy pairs must be credited: {undeploy_rep:?}"
+        );
+        assert!(undeploy_rep
+            .undeployed
+            .iter()
+            .any(|u| u.skill_id == "sk-good" && u.target_id == SHARED_USER_AGENTS_TARGET_ID && u.changed));
+        assert!(undeploy_rep
+            .undeployed
+            .iter()
+            .any(|u| u.skill_id == "sk-good" && u.target_id == "global:cursor" && u.changed));
+        assert!(undeploy_rep
+            .undeployed
+            .iter()
+            .any(|u| u.skill_id == "sk-edited" && u.target_id == "global:cursor" && u.changed));
+        assert!(!PathBuf::from(&shared_target.skills_dir)
+            .join("good-skill")
+            .exists());
+        assert!(!cursor_root.join("skills/good-skill").exists());
+        assert!(!cursor_root.join("skills/edited-skill").exists());
+        assert!(PathBuf::from(&shared_target.skills_dir)
+            .join("edited-skill/local-only.txt")
+            .is_file());
     }
 }

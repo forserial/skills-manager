@@ -20,13 +20,15 @@ use crate::core::ownership_classifier::{
     OWNER_HINT_CODEX_SYSTEM, OWNER_HINT_CUA_DRIVER, OWNER_HINT_DEV_OVERRIDE,
     OWNER_HINT_HERMES_BUNDLED, OWNER_HINT_HERMES_HUB, OWNER_HINT_HINDSIGHT, OWNER_HINT_ORCA,
 };
-use crate::core::skill_identity::{self, NonWakingPathStatus, SafeEntryResolution};
+use crate::core::skill_identity::{
+    self, NonWakingPathStatus, PhysicalEntryId, SafeEntryResolution,
+};
 use crate::core::target_registry::hermes_profiles::{
     self, BundledManifest, HubLockIndex, ProvenanceHintDto, TargetRootAccessibility,
 };
 use crate::core::target_registry::{
-    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetEntryRecord, TargetKind,
-    UserDisposition,
+    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, StoredBrokenLinkIdentity,
+    TargetEntryRecord, TargetKind, UserDisposition,
 };
 use crate::core::{
     baseline, central_repo, content_hash, deployment_diagnostics,
@@ -233,6 +235,14 @@ pub fn discover_hermes_profiles_internal(
     hermes_profiles::discover_and_register_hermes_profiles(store).map_err(AppError::io)
 }
 
+pub fn discover_hermes_profiles_with_policy_internal(
+    store: &SkillStore,
+    local_only: bool,
+) -> Result<Vec<DeploymentTargetRecord>, AppError> {
+    hermes_profiles::discover_and_register_hermes_profiles_with_policy(store, local_only)
+        .map_err(AppError::io)
+}
+
 pub fn register_agent_instance_target_internal(
     store: &SkillStore,
     agent_key: &str,
@@ -327,6 +337,7 @@ struct ObservedDangling {
     relative_path: String,
     found_path: String,
     link_target: Option<String>,
+    broken_identity: Option<StoredBrokenLinkIdentity>,
 }
 
 struct ObservedRedirectedLink {
@@ -357,6 +368,13 @@ fn is_embedded_bundle_container(root: &Path, dir: &Path) -> bool {
 
 fn is_link_kind(kind: EntryKind) -> bool {
     matches!(kind, EntryKind::Symlink | EntryKind::Junction)
+}
+
+fn broken_link_kind_str(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::Junction => "junction",
+        _ => "symlink",
+    }
 }
 
 fn exact_rel_key(rel: &str) -> String {
@@ -656,12 +674,37 @@ fn walk_target_dir_recursive(
                     first_leaf_link_target,
                 } => {
                     let link_target = first_leaf_link_target
+                        .or_else(|| std::fs::read_link(&resolved_entry).ok())
                         .as_deref()
-                        .map(ownership_classifier::clean_link_target_display);
+                        .map(ownership_classifier::clean_link_target_display)
+                        .filter(|s| !s.trim().is_empty());
+                    let found_path = path.to_string_lossy().to_string();
+                    let parent_phys = resolved_entry
+                        .parent()
+                        .and_then(skill_identity::physical_entry_id_no_follow);
+                    let leaf_phys = skill_identity::physical_entry_id_no_follow(&resolved_entry);
+                    let broken_identity = match (parent_phys, leaf_phys, link_target.as_ref()) {
+                        (Some(parent_id), Some(leaf_id), Some(target_str)) => {
+                            Some(StoredBrokenLinkIdentity {
+                                parent_physical_id: skill_identity::format_physical_entry_id(
+                                    parent_id,
+                                ),
+                                leaf_physical_id: skill_identity::format_physical_entry_id(leaf_id),
+                                entry_kind: broken_link_kind_str(entry_kind).to_string(),
+                                found_path: found_path.clone(),
+                                link_target: target_str.clone(),
+                            })
+                        }
+                        _ => {
+                            out.walk_incomplete = true;
+                            None
+                        }
+                    };
                     out.dangling.push(ObservedDangling {
                         relative_path: rel_path,
-                        found_path: path.to_string_lossy().to_string(),
+                        found_path,
                         link_target,
+                        broken_identity,
                     });
                 }
                 NonWakingPathStatus::HopLimitOrLoop { .. }
@@ -1889,6 +1932,7 @@ fn scan_deployment_target_unlocked(
         };
 
         if let Err(skip_reason) = check_scan_root_non_waking(&effective_skills_dir) {
+            let _ = store.set_target_scan_incomplete(&target.id, true);
             return Ok(empty_offline_summary(&target, skip_reason));
         }
 
@@ -2182,6 +2226,12 @@ fn scan_deployment_target_unlocked(
                         &entry,
                         resolved.force_write_class_and_disposition,
                     )?;
+                    if entry.ownership_class != OwnershipClass::BrokenLink {
+                        target_registry::prune_broken_link_identities_in_conn(
+                            conn,
+                            &[saved_id.clone()],
+                        )?;
+                    }
                     seen_entry_ids.insert(saved_id);
                 }
 
@@ -2246,6 +2296,20 @@ fn scan_deployment_target_unlocked(
                         continue;
                     }
 
+                    let Some(ref broken_identity) = item.broken_identity else {
+                        // Physical identity could not be captured at scan time:
+                        // fail closed rather than persisting an unverifiable
+                        // cleanup candidate (`CODEX-W8-W2-2`).
+                        if let Some(existing) = entry_by_exact.get(&exact_key).copied() {
+                            seen_entry_ids.insert(existing.id.clone());
+                            target_registry::prune_broken_link_identities_in_conn(
+                                conn,
+                                &[existing.id.clone()],
+                            )?;
+                        }
+                        continue;
+                    };
+
                     let existing_entry = entry_by_exact.get(&exact_key).copied();
                     let resolved = resolve_rescan_entry_state(
                         existing_entry,
@@ -2282,6 +2346,18 @@ fn scan_deployment_target_unlocked(
                         &entry,
                         resolved.force_write_class_and_disposition,
                     )?;
+                    if entry.ownership_class == OwnershipClass::BrokenLink {
+                        target_registry::upsert_broken_link_identity_in_conn(
+                            conn,
+                            &saved_id,
+                            broken_identity,
+                        )?;
+                    } else {
+                        target_registry::prune_broken_link_identities_in_conn(
+                            conn,
+                            &[saved_id.clone()],
+                        )?;
+                    }
                     seen_entry_ids.insert(saved_id);
                 }
 
@@ -2335,6 +2411,11 @@ fn scan_deployment_target_unlocked(
                     }
                 }
 
+                target_registry::set_target_scan_incomplete_in_conn(
+                    conn,
+                    &target.id,
+                    !scan_complete,
+                )?;
                 target_registry::bump_target_mutation_epoch_in_conn(conn, &target.id)?;
                 Ok(ScanTxOutcome::Committed(auto_heal_dep_ids))
             })
@@ -2350,6 +2431,7 @@ fn scan_deployment_target_unlocked(
                 if attempt + 1 < attempts {
                     continue;
                 }
+                let _ = store.set_target_scan_incomplete(&target.id, true);
                 summary.complete = false;
                 summary.skip_reason = Some("stale_scan_epoch".to_string());
                 return Ok(summary);
@@ -2370,6 +2452,9 @@ fn scan_deployment_target_unlocked(
                         || !reconcile_report.unverified_warnings.is_empty()
                     {
                         summary.complete = false;
+                        store
+                            .set_target_scan_incomplete(&target.id, true)
+                            .map_err(AppError::db)?;
                     }
                 }
                 return Ok(summary);
@@ -4561,66 +4646,6 @@ fn collect_root_sharing_target_ids(
     ids
 }
 
-/// OS-level physical entry identity `(volume/device, file_index/inode)` of an
-/// already-validated path WITHOUT following a leaf symlink or junction.
-#[cfg(windows)]
-fn physical_entry_id_no_follow(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
-
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path that outlives `CreateFileW`.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    unsafe {
-        CloseHandle(handle);
-    }
-    if ok == 0 {
-        return None;
-    }
-    let volume = u64::from(info.dwVolumeSerialNumber);
-    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    if volume == 0 && index == 0 {
-        return None;
-    }
-    Some((volume, index))
-}
-
-#[cfg(unix)]
-fn physical_entry_id_no_follow(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(any(windows, unix)))]
-fn physical_entry_id_no_follow(_path: &Path) -> Option<(u64, u64)> {
-    None
-}
-
 struct VerifiedBrokenLinkPlan {
     entry: TargetEntryRecord,
     target: DeploymentTargetRecord,
@@ -4628,10 +4653,11 @@ struct VerifiedBrokenLinkPlan {
     rel_path: String,
     entry_path: PathBuf,
     parent_dir: PathBuf,
-    planned_parent_id: Option<(u64, u64)>,
-    planned_leaf_id: Option<(u64, u64)>,
+    planned_parent_id: PhysicalEntryId,
+    planned_leaf_id: PhysicalEntryId,
     planned_entry_kind: EntryKind,
     live_link_target: String,
+    stored_identity: StoredBrokenLinkIdentity,
     fence: PointerReconcileTargetFence,
 }
 
@@ -5047,8 +5073,76 @@ fn validate_broken_link_removal_plan(
         ));
     }
 
-    let planned_parent_id = physical_entry_id_no_follow(&parent_dir);
-    let planned_leaf_id = physical_entry_id_no_follow(&leaf_resolved);
+    // Row-to-disk scan-time physical identity binding (`CODEX-W8-W2-2`):
+    // require a persisted `StoredBrokenLinkIdentity` AND mandatory (`Some`)
+    // live OS physical identities for BOTH parent dir and leaf link, matching
+    // every recorded field so a replacement link at the same path and same
+    // destination cannot satisfy cleanup.
+    let stored_identity = store
+        .get_broken_link_identity(&entry.id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| {
+            AppError::target_conflict(
+                format!(
+                    "Refusing to remove '{}': entry is missing scan-time physical link identity; run `targets scan` first",
+                    entry.relative_path
+                ),
+                vec![TargetConflictDetail {
+                    path: entry_path.to_string_lossy().to_string(),
+                    reason: "missing scan-time broken-link identity".to_string(),
+                }],
+            )
+        })?;
+
+    let Some(planned_parent_id) = skill_identity::physical_entry_id_no_follow(&parent_dir) else {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': could not verify physical identity of parent directory '{}'",
+                entry.relative_path,
+                parent_dir.display()
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "parent physical identity unavailable".to_string(),
+            }],
+        ));
+    };
+    let Some(planned_leaf_id) = skill_identity::physical_entry_id_no_follow(&leaf_resolved) else {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': could not verify physical identity of broken link '{}'",
+                entry.relative_path,
+                leaf_resolved.display()
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "leaf physical identity unavailable".to_string(),
+            }],
+        ));
+    };
+
+    let live_parent_id_str = skill_identity::format_physical_entry_id(planned_parent_id);
+    let live_leaf_id_str = skill_identity::format_physical_entry_id(planned_leaf_id);
+    let live_kind_str = broken_link_kind_str(planned_entry_kind);
+
+    if live_parent_id_str != stored_identity.parent_physical_id
+        || live_leaf_id_str != stored_identity.leaf_physical_id
+        || live_kind_str != stored_identity.entry_kind
+        || entry.found_path != stored_identity.found_path
+        || live_link_target != stored_identity.link_target
+        || entry.link_target.as_deref() != Some(stored_identity.link_target.as_str())
+    {
+        return Err(AppError::target_conflict(
+            format!(
+                "Refusing to remove '{}': on-disk link identity no longer matches scanned entry; run `targets scan` first",
+                entry.relative_path
+            ),
+            vec![TargetConflictDetail {
+                path: entry_path.to_string_lossy().to_string(),
+                reason: "broken link physical identity changed since scan".to_string(),
+            }],
+        ));
+    }
 
     let fence = build_pointer_target_fence(
         &target,
@@ -5068,6 +5162,7 @@ fn validate_broken_link_removal_plan(
         planned_leaf_id,
         planned_entry_kind,
         live_link_target,
+        stored_identity,
         fence,
     })
 }
@@ -5076,15 +5171,14 @@ fn verify_quarantined_broken_link(
     quarantine_path: &Path,
     plan: &VerifiedBrokenLinkPlan,
 ) -> Result<(), String> {
-    if let (Some(expected_parent), Some(actual_parent)) = (
-        plan.planned_parent_id,
-        quarantine_path
-            .parent()
-            .and_then(physical_entry_id_no_follow),
-    ) {
-        if expected_parent != actual_parent {
-            return Err("parent directory identity changed during quarantine".to_string());
-        }
+    let Some(actual_parent) = quarantine_path
+        .parent()
+        .and_then(skill_identity::physical_entry_id_no_follow)
+    else {
+        return Err("parent directory identity unavailable during quarantine".to_string());
+    };
+    if actual_parent != plan.planned_parent_id {
+        return Err("parent directory identity changed during quarantine".to_string());
     }
 
     let (q_resolved, q_kind) =
@@ -5106,13 +5200,11 @@ fn verify_quarantined_broken_link(
         ));
     }
 
-    if let (Some(expected_leaf), Some(actual_leaf)) = (
-        plan.planned_leaf_id,
-        physical_entry_id_no_follow(&q_resolved),
-    ) {
-        if expected_leaf != actual_leaf {
-            return Err("quarantined leaf identity no longer matches planned link".to_string());
-        }
+    let Some(actual_leaf) = skill_identity::physical_entry_id_no_follow(&q_resolved) else {
+        return Err("quarantined leaf identity unavailable after quarantine".to_string());
+    };
+    if actual_leaf != plan.planned_leaf_id {
+        return Err("quarantined leaf identity no longer matches planned link".to_string());
     }
 
     let raw_target = std::fs::read_link(&q_resolved)
@@ -5412,9 +5504,13 @@ pub fn remove_broken_link_entry_internal(
         ));
     }
 
-    // 3. Commit SQLite deletion with fence + row-identity re-verification; rollback quarantine on failure.
+    // 3. Commit SQLite deletion with fence + row-identity + scan-time identity
+    //    re-verification; rollback quarantine on failure.
     enum DeleteTxOutcome {
-        Deleted(bool),
+        Deleted {
+            removed: bool,
+            prev_explicit_disposition: Option<UserDisposition>,
+        },
         Conflict(String),
     }
     let tx_res = store.in_write_transaction(|conn| {
@@ -5443,12 +5539,29 @@ pub fn remove_broken_link_entry_internal(
                 plan.entry.id
             )));
         }
+        let stored_identities = target_registry::read_broken_link_identities_in_conn(conn)?;
+        if stored_identities.get(&plan.entry.id) != Some(&plan.stored_identity) {
+            return Ok(DeleteTxOutcome::Conflict(format!(
+                "Scan-time identity for '{}' changed concurrently before commit; re-scan target",
+                plan.entry.id
+            )));
+        }
+        let prev_explicit_disposition =
+            target_registry::read_explicit_entry_dispositions_in_conn(conn)?
+                .get(&plan.entry.id)
+                .and_then(|raw| UserDisposition::parse(raw).ok());
         let deleted = target_registry::delete_target_entry_in_conn(conn, &plan.entry.id)?;
-        Ok(DeleteTxOutcome::Deleted(deleted))
+        Ok(DeleteTxOutcome::Deleted {
+            removed: deleted,
+            prev_explicit_disposition,
+        })
     });
 
-    let db_entry_removed = match tx_res {
-        Ok(DeleteTxOutcome::Deleted(deleted)) => deleted,
+    let (db_entry_removed, prev_explicit_disposition) = match tx_res {
+        Ok(DeleteTxOutcome::Deleted {
+            removed,
+            prev_explicit_disposition,
+        }) => (removed, prev_explicit_disposition),
         Ok(DeleteTxOutcome::Conflict(reason)) => {
             let full_reason = match rollback_quarantined_entry(&quarantine_path, &plan.entry_path) {
                 Ok(()) => format!("{reason}; restored entry on disk"),
@@ -5471,8 +5584,15 @@ pub fn remove_broken_link_entry_internal(
         }
     };
 
-    // 4. Only AFTER SQLite commits, unlink the quarantined link using kind-exact removal.
-    unlink_verified_quarantined_link(&quarantine_path, plan.planned_entry_kind)?;
+    // 4. Only AFTER SQLite commits, unlink the quarantined link using kind-exact
+    //    removal, restoring disk + DB (or reporting preserved quarantine path) on failure.
+    finalize_broken_link_unlink_with_recovery(
+        store,
+        &plan,
+        &quarantine_path,
+        prev_explicit_disposition,
+        unlink_verified_quarantined_link,
+    )?;
     let pruned_parent_dirs =
         prune_empty_category_parents(Path::new(&plan.effective_root), &plan.entry_path);
 
@@ -5489,6 +5609,97 @@ pub fn remove_broken_link_entry_internal(
         db_entry_removed,
         pruned_parent_dirs,
     })
+}
+
+fn restore_deleted_broken_link_record_in_db(
+    store: &SkillStore,
+    entry: &TargetEntryRecord,
+    stored_identity: &StoredBrokenLinkIdentity,
+    prev_explicit_disposition: Option<UserDisposition>,
+) -> anyhow::Result<()> {
+    store.in_write_transaction(|conn| {
+        let normalized_rel = target_registry::normalize_relative_path(&entry.relative_path);
+        conn.execute(
+            "INSERT INTO target_entries (
+                id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
+                ownership_class, matched_skill_id, user_disposition, owner_hint, link_target,
+                first_seen_at, last_seen_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                found_path = excluded.found_path,
+                ownership_class = excluded.ownership_class,
+                user_disposition = excluded.user_disposition,
+                owner_hint = excluded.owner_hint,
+                link_target = excluded.link_target,
+                last_seen_at = excluded.last_seen_at",
+            params![
+                entry.id,
+                entry.target_id,
+                normalized_rel,
+                entry.found_path,
+                entry.frontmatter_name,
+                entry.fingerprint,
+                entry.ownership_class.as_str(),
+                entry.matched_skill_id,
+                entry.user_disposition.as_str(),
+                entry.owner_hint,
+                entry.link_target,
+                entry.first_seen_at,
+                entry.last_seen_at,
+            ],
+        )?;
+        target_registry::upsert_broken_link_identity_in_conn(conn, &entry.id, stored_identity)?;
+        if let Some(disposition) = prev_explicit_disposition {
+            target_registry::record_explicit_entry_disposition_in_conn(
+                conn,
+                &entry.id,
+                disposition,
+            )?;
+        }
+        target_registry::bump_target_mutation_epoch_in_conn(conn, &entry.target_id)?;
+        Ok(())
+    })
+}
+
+fn finalize_broken_link_unlink_with_recovery<F>(
+    store: &SkillStore,
+    plan: &VerifiedBrokenLinkPlan,
+    quarantine_path: &Path,
+    prev_explicit_disposition: Option<UserDisposition>,
+    unlink_fn: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&Path, EntryKind) -> Result<(), AppError>,
+{
+    match unlink_fn(quarantine_path, plan.planned_entry_kind) {
+        Ok(()) => Ok(()),
+        Err(unlink_err) => {
+            match sync_engine::rename_noreplace(quarantine_path, &plan.entry_path) {
+                Ok(()) => {
+                    let db_note = match restore_deleted_broken_link_record_in_db(
+                        store,
+                        &plan.entry,
+                        &plan.stored_identity,
+                        prev_explicit_disposition,
+                    ) {
+                        Ok(()) => "restored link on disk and rolled back database record".to_string(),
+                        Err(db_err) => format!(
+                            "restored link on disk, but failed to restore database record ({db_err}); run `targets scan`"
+                        ),
+                    };
+                    Err(AppError::io(format!(
+                        "unlink failed ({unlink_err}); {db_note}"
+                    )))
+                }
+                Err(rename_err) => Err(AppError::io(format!(
+                    "unlink failed ({unlink_err}); could not restore '{}' ({rename_err}); quarantined link preserved for recovery at {}",
+                    plan.entry_path.display(),
+                    quarantine_path.display()
+                ))),
+            }
+        }
+    }
 }
 
 // ── deterministic test hooks for scan & adopt races ──
@@ -10912,5 +11123,229 @@ mod tests {
                 "post-scan pointer reconciliation error must propagate instead of being discarded"
             );
         }
+    }
+
+    #[test]
+    fn w2_r2_item_a_h_same_path_same_target_replacement_refused_and_emits_scan_target() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("item-a-h.db")).unwrap();
+        let home = scratch.path().join("home");
+        let claude_dir = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        // Create a dangling link and scan it (persisting `StoredBrokenLinkIdentity`).
+        let missing_dest = scratch.path().join("same-missing-dest");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_path = claude_dir.join("replaced-slot");
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+        let entry = store
+            .list_target_entries(Some("global:claude_code"))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "replaced-slot")
+            .expect("scanned broken link entry");
+        assert!(store.get_broken_link_identity(&entry.id).unwrap().is_some());
+
+        // Before replacement: EffectiveLoad advertises `RemoveBrokenLink` with this `entry.id`.
+        let before = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let before_entry = before
+            .entries
+            .iter()
+            .find(|e| e.slug == "replaced-slot")
+            .expect("before entry");
+        assert!(before_entry.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { entry_id, .. }
+                if entry_id == &entry.id
+        )));
+
+        // Delete the dangling link, allocate a dummy file so the OS assigns a fresh
+        // file-index/inode, and recreate a NEW dangling link at the EXACT same path
+        // pointing to the EXACT same missing destination!
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_path).or_else(|_| fs::remove_file(&link_path));
+        #[cfg(not(windows))]
+        fs::remove_file(&link_path).unwrap();
+        let dummy = claude_dir.join(".inode-bump-dummy");
+        fs::write(&dummy, b"bump").unwrap();
+        fs::create_dir_all(&missing_dest).unwrap();
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        // EffectiveLoad must now emit `ScanTarget` (NOT `RemoveBrokenLink`).
+        let after = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let after_entry = after
+            .entries
+            .iter()
+            .find(|e| e.slug == "replaced-slot")
+            .expect("after entry");
+        assert!(
+            after_entry.remediations.iter().any(|h| matches!(
+                h,
+                crate::core::effective_load::EffectiveLoadActionHint::ScanTarget { target_id, .. }
+                    if target_id == "global:claude_code"
+            )),
+            "replaced link with new leaf physical ID must advertise ScanTarget: {:?}",
+            after_entry.remediations
+        );
+        assert!(!after_entry.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { .. }
+        )));
+
+        // Both dry-run and live cleanup MUST refuse with `TargetConflict` and preserve the replacement!
+        let err_dry = remove_broken_link_entry_internal(&store, &entry.id, true).unwrap_err();
+        assert_eq!(err_dry.kind, crate::core::error::ErrorKind::TargetConflict);
+        let err_live = remove_broken_link_entry_internal(&store, &entry.id, false).unwrap_err();
+        assert_eq!(err_live.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(
+            fs::symlink_metadata(&link_path).is_ok(),
+            "replacement link at same path/same target must remain untouched on disk"
+        );
+    }
+
+    #[test]
+    fn w2_r2_item_a_final_unlink_failure_restores_disk_and_db_or_preserves_quarantine() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("item-a-recovery.db")).unwrap();
+        let root = scratch.path().join("recovery-target");
+        fs::create_dir_all(&root).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:profile:rec".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("profile:rec".to_string()),
+                project_id: None,
+                display_name: "Hermes (rec)".to_string(),
+                skills_dir: root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "hermes_profile".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let missing_dest = scratch.path().join("rec-missing");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_path = root.join("broken-rec");
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        scan_deployment_target_internal(&store, "instance:hermes:profile:rec").unwrap();
+        let entry = store
+            .list_target_entries(Some("instance:hermes:profile:rec"))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "broken-rec")
+            .unwrap();
+        // Record an explicit disposition to prove recovery restores it too.
+        store
+            .set_target_entry_disposition_by_id(&entry.id, UserDisposition::Ignored)
+            .unwrap();
+
+        // Branch 1: `entry_path` is free -> final unlink error restores link + DB row + StoredBrokenLinkIdentity + explicit disposition!
+        let plan = validate_broken_link_removal_plan(&store, &entry.id).unwrap();
+        let q1 = plan.parent_dir.join(".sm-broken-unlink-test-1");
+        sync_engine::rename_noreplace(&plan.entry_path, &q1).unwrap();
+        store.delete_target_entry(&entry.id).unwrap();
+        assert!(store.get_target_entry(&entry.id).unwrap().is_none());
+        assert!(store.get_broken_link_identity(&entry.id).unwrap().is_none());
+
+        let err1 = finalize_broken_link_unlink_with_recovery(
+            &store,
+            &plan,
+            &q1,
+            Some(UserDisposition::Ignored),
+            |_, _| Err(AppError::io("simulated unlink permission denied")),
+        )
+        .unwrap_err();
+        assert!(err1.to_string().contains("rolled back database record"));
+        assert!(
+            fs::symlink_metadata(&plan.entry_path).is_ok(),
+            "quarantined link must be restored to original path"
+        );
+        assert!(fs::symlink_metadata(&q1).is_err());
+        let restored_row = store
+            .get_target_entry(&entry.id)
+            .unwrap()
+            .expect("DB row must be restored");
+        assert_eq!(restored_row.user_disposition, UserDisposition::Ignored);
+        assert_eq!(
+            store.get_broken_link_identity(&entry.id).unwrap(),
+            Some(plan.stored_identity.clone())
+        );
+        assert_eq!(
+            store
+                .list_explicit_entry_dispositions()
+                .unwrap()
+                .get(&entry.id)
+                .map(String::as_str),
+            Some("ignored")
+        );
+
+        // Branch 2: `entry_path` became occupied concurrently -> quarantine path is preserved and named in error!
+        let q2 = plan.parent_dir.join(".sm-broken-unlink-test-2");
+        sync_engine::rename_noreplace(&plan.entry_path, &q2).unwrap();
+        fs::create_dir_all(&plan.entry_path).unwrap();
+        let err2 = finalize_broken_link_unlink_with_recovery(
+            &store,
+            &plan,
+            &q2,
+            None,
+            |_, _| Err(AppError::io("simulated unlink busy")),
+        )
+        .unwrap_err();
+        let err2_msg = err2.to_string();
+        assert!(
+            err2_msg.contains(&q2.display().to_string()),
+            "error must name preserved quarantine path: {err2_msg}"
+        );
+        assert!(
+            fs::symlink_metadata(&q2).is_ok(),
+            "quarantined link must remain preserved on disk for recovery"
+        );
     }
 }

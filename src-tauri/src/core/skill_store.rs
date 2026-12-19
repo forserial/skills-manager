@@ -225,6 +225,14 @@ pub struct SkillStore {
     /// Temporary directory owning the private copy opened by `open_read_only`
     /// so WAL recovery never creates `-shm` sidecars in the live library (`R2-14`).
     _ro_snapshot_dir: Option<tempfile::TempDir>,
+    /// Monotonic process-local store identifier so read-only snapshot caches
+    /// never alias across recreated `SkillStore` instances.
+    instance_id: u64,
+}
+
+fn next_skill_store_instance_id() -> u64 {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -407,6 +415,7 @@ impl SkillStore {
             state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
             audit_owner: Default::default(),
             _ro_snapshot_dir: None,
+            instance_id: next_skill_store_instance_id(),
         };
         // Audit rows journaled or kept as intents but not written, as when
         // the app stopped after an update decided (sm-2eo.2).
@@ -431,6 +440,7 @@ impl SkillStore {
             state_dir: PathBuf::new(),
             audit_owner: Default::default(),
             _ro_snapshot_dir: None,
+            instance_id: next_skill_store_instance_id(),
         })
     }
 
@@ -559,7 +569,13 @@ impl SkillStore {
             state_dir: db_path.parent().map(Path::to_path_buf).unwrap_or_default(),
             audit_owner: Default::default(),
             _ro_snapshot_dir: Some(snapshot_dir),
+            instance_id: next_skill_store_instance_id(),
         })
+    }
+
+    /// Monotonic process-local store identifier.
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// The directory holding the database: the library's base directory, or a

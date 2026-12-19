@@ -3526,39 +3526,125 @@ fn run_skill_target_deployment(
         }
     }
 
+    // Execute remaining `--agent` destinations per `(agent, skill)` pair so
+    // partial successes inside a mixed `--target` + `--agent` batch are
+    // accurately credited in `target_results`, `changed_count`, and
+    // `agent_report` instead of marking every pair failed (`CODEX-W8-W2-16`).
     let agent_report = if remaining_agents.is_empty() {
         None
     } else {
-        match run_skill_deployment(store, references, &remaining_agents, true, opts.dry_run) {
-            Ok(report) => {
-                changed_count += report.changed_pairs;
-                Some(report)
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                for agent_key in &remaining_agents {
-                    let target_id = app_lib::core::target_registry::global_target_id(agent_key);
-                    let failures: Vec<app_lib::core::target_deploy::BatchTargetDeployFailure> =
-                        skill_ids
-                            .iter()
-                            .map(|sid| app_lib::core::target_deploy::BatchTargetDeployFailure {
-                                skill_id: sid.clone(),
+        let mut agent_changed_pairs = 0usize;
+        let mut agent_failed_pairs = 0usize;
+        let mut agent_preserved = Vec::new();
+        let mut agent_conversions = Vec::new();
+        let adapters_by_key: std::collections::HashMap<
+            String,
+            app_lib::core::tool_adapters::ToolAdapter,
+        > = app_lib::core::tool_adapters::all_tool_adapters(store)
+            .into_iter()
+            .map(|a| (a.key.clone(), a))
+            .collect();
+        let sync_mode_setting = store
+            .get_setting("sync_mode")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "auto".to_string());
+
+        for agent_key in &remaining_agents {
+            let target_id = app_lib::core::target_registry::global_target_id(agent_key);
+            let adapter = adapters_by_key.get(agent_key);
+            let target_display_name = adapter
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| agent_key.clone());
+            let mut batch_deployed = Vec::new();
+            let mut batch_failed = Vec::new();
+
+            for skill in &skills {
+                match run_skill_deployment(
+                    store,
+                    std::slice::from_ref(&skill.id),
+                    std::slice::from_ref(agent_key),
+                    true,
+                    opts.dry_run,
+                ) {
+                    Ok(pair_report) => {
+                        let pair_changed = pair_report.changed_pairs > 0;
+                        agent_changed_pairs += pair_report.changed_pairs;
+                        changed_count += pair_report.changed_pairs;
+                        agent_preserved.extend(pair_report.preserved);
+                        agent_conversions.extend(pair_report.conversions);
+
+                        let saved_target = store
+                            .get_targets_for_skill(&skill.id)
+                            .ok()
+                            .and_then(|rows| rows.into_iter().find(|row| row.tool == *agent_key));
+                        let slug = app_lib::core::skill_identity::folder_slug_from_path(
+                            &skill.central_path,
+                            &skill.name,
+                        );
+                        let (target_path, mode) = match saved_target {
+                            Some(row) => (row.target_path, row.mode),
+                            None => {
+                                let predicted_path = adapter
+                                    .map(|a| a.skills_dir().join(&slug).to_string_lossy().to_string())
+                                    .unwrap_or_else(|| slug.clone());
+                                (predicted_path, sync_mode_setting.clone())
+                            }
+                        };
+                        batch_deployed.push(
+                            app_lib::core::target_deploy::TargetDeployOutcome {
+                                ok: true,
+                                dry_run: opts.dry_run,
+                                changed: pair_changed,
+                                skill_id: skill.id.clone(),
+                                skill_name: skill.name.clone(),
+                                target_id: target_id.clone(),
+                                target_display_name: target_display_name.clone(),
+                                target_kind: app_lib::core::target_registry::TargetKind::GlobalAgent,
+                                deployment_id: None,
+                                relative_path: slug,
+                                target_path,
+                                mode,
+                                deployed_tree_oid: None,
+                                identity_warnings: Vec::new(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        agent_failed_pairs += 1;
+                        failed_count += 1;
+                        batch_failed.push(
+                            app_lib::core::target_deploy::BatchTargetDeployFailure {
+                                skill_id: skill.id.clone(),
                                 error_kind: "agent".to_string(),
-                                message: err_msg.clone(),
-                            })
-                            .collect();
-                    failed_count += failures.len();
-                    target_results.push(BatchTargetDeployOutcome {
-                        ok: false,
-                        dry_run: opts.dry_run,
-                        target_id,
-                        deployed: Vec::new(),
-                        failed: failures,
-                    });
+                                message: err.to_string(),
+                            },
+                        );
+                    }
                 }
-                None
             }
+
+            target_results.push(BatchTargetDeployOutcome {
+                ok: batch_failed.is_empty(),
+                dry_run: opts.dry_run,
+                target_id,
+                deployed: batch_deployed,
+                failed: batch_failed,
+            });
         }
+
+        Some(SkillDeploymentReport {
+            ok: agent_failed_pairs == 0,
+            action: "deploy".to_string(),
+            agents: remaining_agents.clone(),
+            dry_run: opts.dry_run,
+            skill_count: skills.len(),
+            pair_count: skills.len() * remaining_agents.len(),
+            changed_pairs: agent_changed_pairs,
+            skills: skills.iter().map(|s| s.name.clone()).collect(),
+            preserved: agent_preserved,
+            conversions: agent_conversions,
+        })
     };
 
     Ok(SkillTargetDeploymentReport {
@@ -3687,29 +3773,96 @@ fn run_skill_target_undeploy(
         }
     }
 
+    // Execute remaining `--agent` destinations per `(agent, skill)` pair so
+    // partial undeploy successes inside a mixed `--target` + `--agent` batch
+    // are accurately recorded in `undeployed`, `changed_count`, and
+    // `agent_report` (`CODEX-W8-W2-16`).
     let agent_report = if remaining_agents.is_empty() {
         None
     } else {
-        match run_skill_deployment(store, references, &remaining_agents, false, opts.dry_run) {
-            Ok(report) => {
-                changed_count += report.changed_pairs;
-                Some(report)
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                for agent_key in &remaining_agents {
-                    let target_id = app_lib::core::target_registry::global_target_id(agent_key);
-                    for skill in &skills {
+        let mut agent_changed_pairs = 0usize;
+        let mut agent_failed_pairs = 0usize;
+        let mut agent_preserved = Vec::new();
+        let mut agent_conversions = Vec::new();
+        let adapters_by_key: std::collections::HashMap<
+            String,
+            app_lib::core::tool_adapters::ToolAdapter,
+        > = app_lib::core::tool_adapters::all_tool_adapters(store)
+            .into_iter()
+            .map(|a| (a.key.clone(), a))
+            .collect();
+
+        for agent_key in &remaining_agents {
+            let target_id = app_lib::core::target_registry::global_target_id(agent_key);
+            let target_display_name = adapters_by_key
+                .get(agent_key)
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| agent_key.clone());
+
+            for skill in &skills {
+                let existing_row = store
+                    .get_targets_for_skill(&skill.id)
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|row| row.tool == *agent_key));
+                let slug = app_lib::core::skill_identity::folder_slug_from_path(
+                    &skill.central_path,
+                    &skill.name,
+                );
+
+                match run_skill_deployment(
+                    store,
+                    std::slice::from_ref(&skill.id),
+                    std::slice::from_ref(agent_key),
+                    false,
+                    opts.dry_run,
+                ) {
+                    Ok(pair_report) => {
+                        let pair_changed = pair_report.changed_pairs > 0;
+                        agent_changed_pairs += pair_report.changed_pairs;
+                        changed_count += pair_report.changed_pairs;
+                        agent_preserved.extend(pair_report.preserved);
+                        agent_conversions.extend(pair_report.conversions);
+
+                        undeployed.push(app_lib::core::target_deploy::TargetUndeployOutcome {
+                            ok: true,
+                            dry_run: opts.dry_run,
+                            changed: pair_changed,
+                            removed_from_disk: pair_changed && !opts.dry_run,
+                            removed_db_record: pair_changed && !opts.dry_run,
+                            skill_id: skill.id.clone(),
+                            skill_name: skill.name.clone(),
+                            target_id: target_id.clone(),
+                            target_display_name: target_display_name.clone(),
+                            target_kind: app_lib::core::target_registry::TargetKind::GlobalAgent,
+                            deployment_id: None,
+                            relative_path: existing_row.as_ref().map(|_| slug),
+                            target_path: existing_row.map(|row| row.target_path),
+                        });
+                    }
+                    Err(err) => {
+                        agent_failed_pairs += 1;
                         failed.push(SkillTargetUndeployFailure {
                             skill_id: skill.id.clone(),
                             target_id: target_id.clone(),
-                            message: err_msg.clone(),
+                            message: err.to_string(),
                         });
                     }
                 }
-                None
             }
         }
+
+        Some(SkillDeploymentReport {
+            ok: agent_failed_pairs == 0,
+            action: "undeploy".to_string(),
+            agents: remaining_agents.clone(),
+            dry_run: opts.dry_run,
+            skill_count: skills.len(),
+            pair_count: skills.len() * remaining_agents.len(),
+            changed_pairs: agent_changed_pairs,
+            skills: skills.iter().map(|s| s.name.clone()).collect(),
+            preserved: agent_preserved,
+            conversions: agent_conversions,
+        })
     };
 
     let failed_count = failed.len();

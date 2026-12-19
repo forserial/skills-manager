@@ -106,7 +106,11 @@ pub(crate) struct ProjectedBatchEntry {
 
 /// Canonical case-folded Unicode NFC comparison key for frontmatter `name:` matching.
 pub fn normalize_identity_key(name: &str) -> String {
-    let nfc: String = name.trim().nfc().collect();
+    let trimmed = name.trim();
+    if trimmed.is_ascii() {
+        return trimmed.to_ascii_lowercase();
+    }
+    let nfc: String = trimmed.nfc().collect();
     caseless::default_case_fold_str(&nfc)
 }
 
@@ -223,6 +227,18 @@ impl Drop for FsAccessLogGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
         TEST_FS_ACCESS_LOG.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[inline]
+pub(crate) fn has_test_offline_roots() -> bool {
+    #[cfg(test)]
+    {
+        TEST_OFFLINE_ROOTS.with(|slot| !slot.borrow().is_empty())
+    }
+    #[cfg(not(test))]
+    {
+        false
     }
 }
 
@@ -409,13 +425,61 @@ pub(crate) enum NonWakingPathStatus {
     IoError(String),
 }
 
+/// Lexical check for ANY WSL path (running or stopped) without executing any
+/// OS filesystem call: matches `\\wsl.localhost\<distro>...`,
+/// `\\wsl$\<distro>...`, `\\?\UNC\wsl.localhost\...`, `\\?\UNC\wsl$\...`,
+/// `//wsl.localhost/...`, `//wsl$/...`, and `/mnt/wsl/...` (`CODEX-W8-W2-7`).
+pub fn is_any_wsl_path_lexical(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let unprefixed = if normalized.len() >= 8
+        && normalized[..8].eq_ignore_ascii_case("//?/unc/")
+    {
+        format!("//{}", &normalized[8..])
+    } else if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("//./unc/") {
+        format!("//{}", &normalized[8..])
+    } else {
+        normalized.clone()
+    };
+
+    if target_registry::is_wsl_unc_path(&unprefixed) {
+        let distro = target_registry::wsl_distro_from_unc_path(&unprefixed)
+            .unwrap_or_else(|| "wsl".to_string());
+        return Some(format!(
+            "WSL path for distribution '{distro}' is disallowed in local-only mode; pass `--wsl` to discover WSL targets"
+        ));
+    }
+
+    let lower = unprefixed.to_ascii_lowercase();
+    if lower == "/mnt/wsl" || lower.starts_with("/mnt/wsl/") {
+        return Some(
+            "WSL path '/mnt/wsl/...' is disallowed in local-only mode; pass `--wsl` to discover WSL targets"
+                .to_string(),
+        );
+    }
+    None
+}
+
+fn check_path_blocked_by_policy(raw: &str, local_only: bool) -> Option<String> {
+    if local_only {
+        if let Some(reason) = is_any_wsl_path_lexical(raw) {
+            return Some(reason);
+        }
+    }
+    is_offline_or_stopped_wsl_path(raw)
+}
+
 /// Walk `path` component-by-component from its root prefix with a shared total
 /// budget of `MAX_LINK_HOPS` (16) symlink/junction expansions across all
 /// ancestor and leaf hops (`R2-05`).
 ///
 /// Guarantees:
 /// - Never calls `symlink_metadata`, `read_link`, `entry_kind`, `metadata`, or
-///   `canonicalize` on any stopped WSL path or simulated offline root.
+///   `canonicalize` on any stopped WSL path or simulated offline root (nor on
+///   ANY WSL path when `local_only == true`).
 /// - Only calls `symlink_metadata(&cur_plus_seg)` AFTER `cur` was already
 ///   verified to be a real, non-link, non-offline directory.
 /// - Fails closed on offline roots, hop-budget exhaustion, cycles, and broken
@@ -425,8 +489,89 @@ pub(crate) fn resolve_path_non_waking(
     follow_leaf: bool,
     allow_missing_tail: bool,
 ) -> NonWakingPathStatus {
+    resolve_path_non_waking_with_policy(path, follow_leaf, allow_missing_tail, false)
+}
+
+/// Lightweight no-follow attribute probe for `resolve_path_non_waking_with_policy`.
+/// On Windows uses `GetFileAttributesExW` (no kernel handle open / AV filter
+/// overhead) and only invokes `sync_engine::entry_kind` when
+/// `FILE_ATTRIBUTE_REPARSE_POINT` is set.
+#[cfg(windows)]
+fn probe_path_component_no_follow(path: &Path) -> std::io::Result<(sync_engine::EntryKind, bool, bool)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
+    };
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileAttributesExW(
+            wide.as_ptr(),
+            GetFileExInfoStandard,
+            &mut data as *mut _ as *mut _,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let attrs = data.dwFileAttributes;
+    let is_reparse_attr = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if !is_reparse_attr {
+        let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        return Ok((sync_engine::EntryKind::Other, false, is_dir));
+    }
+    let kind = sync_engine::entry_kind(path)?;
+    let is_link = matches!(
+        kind,
+        sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+    );
+    let is_dir = !is_link && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    Ok((kind, is_link, is_dir))
+}
+
+#[cfg(not(windows))]
+fn probe_path_component_no_follow(path: &Path) -> std::io::Result<(sync_engine::EntryKind, bool, bool)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        Ok((sync_engine::EntryKind::Symlink, true, false))
+    } else {
+        Ok((sync_engine::EntryKind::Other, false, meta.file_type().is_dir()))
+    }
+}
+
+/// Policy-aware non-waking path resolver (`CODEX-W8-W2-7`).
+///
+/// When `local_only == true`, rejects ANY WSL path (both running and stopped)
+/// lexically BEFORE the first OS metadata call on the input path or any
+/// symlink/junction hop destination.
+pub(crate) fn resolve_path_non_waking_with_policy(
+    path: &Path,
+    follow_leaf: bool,
+    allow_missing_tail: bool,
+    local_only: bool,
+) -> NonWakingPathStatus {
+    resolve_path_non_waking_cached_ancestors(path, follow_leaf, allow_missing_tail, local_only, None)
+}
+
+/// Same as [`resolve_path_non_waking_with_policy`], optionally reusing a
+/// caller-scoped set of already-verified non-link, non-offline real ancestor
+/// directories within a single evaluation pass (`CODEX-W8-W2-18`).
+pub(crate) fn resolve_path_non_waking_cached_ancestors(
+    path: &Path,
+    follow_leaf: bool,
+    allow_missing_tail: bool,
+    local_only: bool,
+    mut verified_non_link_dirs: Option<&mut HashSet<PathBuf>>,
+) -> NonWakingPathStatus {
     let initial_str = path.to_string_lossy();
-    if let Some(reason) = is_offline_or_stopped_wsl_path(&initial_str) {
+    if let Some(reason) = check_path_blocked_by_policy(&initial_str, local_only) {
         return NonWakingPathStatus::UnavailableOffline { reason };
     }
 
@@ -437,7 +582,7 @@ pub(crate) fn resolve_path_non_waking(
 
     loop {
         let current_str = current.to_string_lossy();
-        if let Some(reason) = is_offline_or_stopped_wsl_path(&current_str) {
+        if let Some(reason) = check_path_blocked_by_policy(&current_str, local_only) {
             return NonWakingPathStatus::UnavailableOffline { reason };
         }
 
@@ -488,7 +633,7 @@ pub(crate) fn resolve_path_non_waking(
                     resolved.push(seg);
 
                     let resolved_str = resolved.to_string_lossy();
-                    if let Some(reason) = is_offline_or_stopped_wsl_path(&resolved_str) {
+                    if let Some(reason) = check_path_blocked_by_policy(&resolved_str, local_only) {
                         return NonWakingPathStatus::UnavailableOffline { reason };
                     }
 
@@ -497,47 +642,42 @@ pub(crate) fn resolve_path_non_waking(
                             .iter()
                             .all(|c| matches!(c, Component::CurDir));
 
+                    if !is_last {
+                        if let Some(ref cache) = verified_non_link_dirs {
+                            if cache.contains(&resolved) {
+                                continue;
+                            }
+                        }
+                    }
+
                     record_test_fs_access(&resolved);
-                    let meta = match std::fs::symlink_metadata(&resolved) {
-                        Ok(meta) => meta,
-                        Err(err) if is_not_found_io_error(&err) => {
-                            if allow_missing_tail && first_leaf_link_target.is_none() {
-                                let mut tail = PathBuf::new();
-                                for tail_comp in &components[idx..] {
-                                    if !matches!(tail_comp, Component::CurDir) {
-                                        tail.push(tail_comp);
+                    let (kind, is_reparse, entry_is_dir) =
+                        match probe_path_component_no_follow(&resolved) {
+                            Ok(info) => info,
+                            Err(err) if is_not_found_io_error(&err) => {
+                                if allow_missing_tail && first_leaf_link_target.is_none() {
+                                    let mut tail = PathBuf::new();
+                                    for tail_comp in &components[idx..] {
+                                        if !matches!(tail_comp, Component::CurDir) {
+                                            tail.push(tail_comp);
+                                        }
                                     }
+                                    return NonWakingPathStatus::MissingTail {
+                                        existing_ancestor: prev_dir,
+                                        tail,
+                                    };
                                 }
-                                return NonWakingPathStatus::MissingTail {
-                                    existing_ancestor: prev_dir,
-                                    tail,
+                                return NonWakingPathStatus::Broken {
+                                    first_leaf_link_target,
                                 };
                             }
-                            return NonWakingPathStatus::Broken {
-                                first_leaf_link_target,
-                            };
-                        }
-                        Err(err) if is_broken_link_io_error(&err) => {
-                            return NonWakingPathStatus::Broken {
-                                first_leaf_link_target,
-                            };
-                        }
-                        Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
-                    };
-
-                    let kind = match sync_engine::entry_kind(&resolved) {
-                        Ok(k) => k,
-                        Err(err) if is_broken_link_io_error(&err) => {
-                            return NonWakingPathStatus::Broken {
-                                first_leaf_link_target,
-                            };
-                        }
-                        Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
-                    };
-                    let is_reparse = matches!(
-                        kind,
-                        sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
-                    ) || meta.file_type().is_symlink();
+                            Err(err) if is_broken_link_io_error(&err) => {
+                                return NonWakingPathStatus::Broken {
+                                    first_leaf_link_target,
+                                };
+                            }
+                            Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
+                        };
 
                     if !is_last {
                         if is_reparse {
@@ -566,30 +706,42 @@ pub(crate) fn resolve_path_non_waking(
                                 }
                                 Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
                             };
+                            let raw_str = raw_target.to_string_lossy();
+                            if let Some(reason) = check_path_blocked_by_policy(&raw_str, local_only)
+                            {
+                                return NonWakingPathStatus::UnavailableOffline { reason };
+                            }
                             let clean_raw = clean_link_target_display(&raw_target);
-                            if let Some(reason) = is_offline_or_stopped_wsl_path(&clean_raw) {
+                            if let Some(reason) =
+                                check_path_blocked_by_policy(&clean_raw, local_only)
+                            {
                                 return NonWakingPathStatus::UnavailableOffline { reason };
                             }
                             let mut rebuilt = resolve_link_target_lexical(&resolved, &raw_target);
-                            if let Some(reason) =
-                                is_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy())
-                            {
+                            if let Some(reason) = check_path_blocked_by_policy(
+                                &rebuilt.to_string_lossy(),
+                                local_only,
+                            ) {
                                 return NonWakingPathStatus::UnavailableOffline { reason };
                             }
                             rebuilt.push(&tail);
-                            if let Some(reason) =
-                                is_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy())
-                            {
+                            if let Some(reason) = check_path_blocked_by_policy(
+                                &rebuilt.to_string_lossy(),
+                                local_only,
+                            ) {
                                 return NonWakingPathStatus::UnavailableOffline { reason };
                             }
                             expanded_next = Some(rebuilt);
                             break;
                         }
 
-                        if !meta.file_type().is_dir() {
+                        if !entry_is_dir {
                             return NonWakingPathStatus::Broken {
                                 first_leaf_link_target,
                             };
+                        }
+                        if let Some(ref mut cache) = verified_non_link_dirs {
+                            cache.insert(resolved.clone());
                         }
                     } else if is_reparse && follow_leaf {
                         record_test_fs_access(&resolved);
@@ -605,8 +757,12 @@ pub(crate) fn resolve_path_non_waking(
                         if first_leaf_link_target.is_none() {
                             first_leaf_link_target = Some(raw_target.clone());
                         }
+                        let raw_str = raw_target.to_string_lossy();
+                        if let Some(reason) = check_path_blocked_by_policy(&raw_str, local_only) {
+                            return NonWakingPathStatus::UnavailableOffline { reason };
+                        }
                         let clean_raw = clean_link_target_display(&raw_target);
-                        if let Some(reason) = is_offline_or_stopped_wsl_path(&clean_raw) {
+                        if let Some(reason) = check_path_blocked_by_policy(&clean_raw, local_only) {
                             return NonWakingPathStatus::UnavailableOffline { reason };
                         }
                         let visit_key = format!(
@@ -620,9 +776,10 @@ pub(crate) fn resolve_path_non_waking(
                             };
                         }
                         let rebuilt = resolve_link_target_lexical(&resolved, &raw_target);
-                        if let Some(reason) =
-                            is_offline_or_stopped_wsl_path(&rebuilt.to_string_lossy())
-                        {
+                        if let Some(reason) = check_path_blocked_by_policy(
+                            &rebuilt.to_string_lossy(),
+                            local_only,
+                        ) {
                             return NonWakingPathStatus::UnavailableOffline { reason };
                         }
                         expanded_next = Some(rebuilt);
@@ -639,7 +796,7 @@ pub(crate) fn resolve_path_non_waking(
                             sync_engine::EntryKind::Other
                         };
                         let is_dir = effective_kind == sync_engine::EntryKind::Other
-                            && meta.file_type().is_dir();
+                            && entry_is_dir;
                         return NonWakingPathStatus::Resolved {
                             resolved_path: resolved,
                             entry_kind: effective_kind,
@@ -871,15 +1028,38 @@ fn physical_entry_file_id_validated(_path: &Path) -> Option<(u64, u64)> {
 /// `symlink_metadata`). Never follows a leaf symlink or Windows junction.
 pub type PhysicalEntryId = (u64, u64);
 
-/// Compute the OS-level [`PhysicalEntryId`] for a leaf entry whose parent
-/// directory has **already** been validated non-waking, avoiding redundant
-/// root-to-parent ancestor walks during per-root scans (`CODEX-W8-W2-18`).
-pub(crate) fn physical_entry_id_under_validated_parent(path: &Path) -> Option<PhysicalEntryId> {
+/// Deterministically serialize a [`PhysicalEntryId`] for persisted scan-time
+/// broken-link identity verification (`CODEX-W8-W2-2`).
+pub fn format_physical_entry_id(id: PhysicalEntryId) -> String {
+    #[cfg(windows)]
+    {
+        format!("win:{:016x}:{:016x}", id.0, id.1)
+    }
+    #[cfg(unix)]
+    {
+        format!("unix:{:016x}:{:016x}", id.0, id.1)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        format!("phys:{:016x}:{:016x}", id.0, id.1)
+    }
+}
+
+/// Compute the OS-level [`PhysicalEntryId`] for an already-validated path
+/// without following a leaf symlink or Windows junction.
+pub(crate) fn physical_entry_id_no_follow(path: &Path) -> Option<PhysicalEntryId> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() || is_offline_or_stopped_wsl_path(&raw).is_some() {
         return None;
     }
     physical_entry_file_id_validated(path)
+}
+
+/// Compute the OS-level [`PhysicalEntryId`] for a leaf entry whose parent
+/// directory has **already** been validated non-waking, avoiding redundant
+/// root-to-parent ancestor walks during per-root scans (`CODEX-W8-W2-18`).
+pub(crate) fn physical_entry_id_under_validated_parent(path: &Path) -> Option<PhysicalEntryId> {
+    physical_entry_id_no_follow(path)
 }
 
 /// Compute the OS-level [`PhysicalEntryId`] of an already-validated real
@@ -906,41 +1086,64 @@ pub(crate) fn physical_entry_id_non_waking(path: &Path) -> Option<PhysicalEntryI
 }
 
 /// Verify that a candidate root stays strictly local (not a WSL UNC path, not
-/// offline/stopped WSL, not a symlink/junction resolving into WSL/offline, and
-/// not exceeding the link-hop budget) before local-only discovery walks it.
+/// offline/stopped WSL, not a symlink/junction resolving into ANY running or
+/// stopped WSL root, and not exceeding the link-hop budget) before local-only
+/// discovery walks it (`CODEX-W8-W2-7`).
 pub fn check_local_only_root_non_waking(path: &Path) -> Result<(), String> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() {
         return Ok(());
     }
-    if target_registry::is_wsl_unc_path(&raw) {
-        return Err(
-            "configured root is a WSL UNC path; pass `--wsl` to discover WSL targets".to_string(),
-        );
-    }
-    if let Some(reason) = is_offline_or_stopped_wsl_path(&raw) {
+    if let Some(reason) = check_path_blocked_by_policy(&raw, true) {
         return Err(reason);
     }
-    match resolve_path_non_waking(path, true, true) {
+    match resolve_path_non_waking_with_policy(path, true, true, true) {
         NonWakingPathStatus::UnavailableOffline { reason } => Err(reason),
         NonWakingPathStatus::HopLimitOrLoop { .. } => Err(format!(
             "symlink/junction chain exceeded hop limit or looped at {}",
             path.display()
         )),
         NonWakingPathStatus::IoError(msg) => Err(msg),
-        NonWakingPathStatus::Resolved { resolved_path, .. }
-            if target_registry::is_wsl_unc_path(&resolved_path.to_string_lossy()) =>
-        {
-            Err("configured root resolves to a WSL UNC path; pass `--wsl` to discover WSL targets"
-                .to_string())
+        NonWakingPathStatus::Resolved { resolved_path, .. } => {
+            if let Some(reason) = is_any_wsl_path_lexical(&resolved_path.to_string_lossy()) {
+                Err(reason)
+            } else {
+                Ok(())
+            }
         }
         NonWakingPathStatus::MissingTail {
             existing_ancestor, ..
-        } if target_registry::is_wsl_unc_path(&existing_ancestor.to_string_lossy()) => Err(
-            "configured root ancestor resolves to a WSL UNC path; pass `--wsl` to discover WSL targets"
-                .to_string(),
-        ),
+        } => {
+            if let Some(reason) = is_any_wsl_path_lexical(&existing_ancestor.to_string_lossy()) {
+                Err(reason)
+            } else {
+                Ok(())
+            }
+        }
         _ => Ok(()),
+    }
+}
+
+/// Canonicalize `path` ONLY after verifying component-by-component under the
+/// given `local_only` policy that it resolves to an accessible, non-offline
+/// directory within `MAX_LINK_HOPS` (`CODEX-W8-W2-7`).
+pub(crate) fn canonicalize_dir_non_waking_with_policy(
+    path: &Path,
+    local_only: bool,
+) -> Option<PathBuf> {
+    match resolve_path_non_waking_with_policy(path, true, false, local_only) {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => {
+            if local_only && is_any_wsl_path_lexical(&resolved_path.to_string_lossy()).is_some() {
+                return None;
+            }
+            record_test_fs_access(&resolved_path);
+            dunce::canonicalize(&resolved_path).ok().or(Some(resolved_path))
+        }
+        _ => None,
     }
 }
 
