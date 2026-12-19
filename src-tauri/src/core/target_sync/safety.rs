@@ -367,28 +367,45 @@ pub(crate) fn validated_target_path(
     relative_path: &str,
     recorded_target_path: &str,
 ) -> Result<PathBuf> {
+    validated_target_path_under_root(
+        &target.id,
+        "skills_dir",
+        &target.skills_dir,
+        relative_path,
+        recorded_target_path,
+    )
+}
+
+/// Root-parameterized variant of [`validated_target_path`] so `ProjectDir` /
+/// `LinkedWorkspace` deployments stored in `target.disabled_dir` receive the
+/// exact same lexical, non-waking WSL, symlink-ancestor, and canonical checks.
+pub(crate) fn validated_target_path_under_root(
+    target_id: &str,
+    root_label: &str,
+    root_dir: &str,
+    relative_path: &str,
+    recorded_target_path: &str,
+) -> Result<PathBuf> {
     let rel = validate_relative_path(relative_path)?;
-    if recorded_target_path.contains('\0') || target.skills_dir.contains('\0') {
+    if recorded_target_path.contains('\0') || root_dir.contains('\0') {
         bail!("deployment target path contains a NUL byte");
     }
-    if target.skills_dir.trim().is_empty() {
-        bail!("deployment target {} has an empty skills_dir", target.id);
+    if root_dir.trim().is_empty() {
+        bail!("deployment target {target_id} has an empty {root_label}");
     }
 
-    let stripped =
-        match target_registry::strip_lexical_prefix(recorded_target_path, &target.skills_dir) {
-            Some(rel_part) => Some(rel_part),
-            None => match_canonical_local_root_alias(recorded_target_path, &target.skills_dir, &rel),
-        }
-        .with_context(|| {
-            format!(
-                "deployment target_path {:?} escapes target skills_dir {:?}",
-                recorded_target_path, target.skills_dir
-            )
-        })?;
+    let stripped = match target_registry::strip_lexical_prefix(recorded_target_path, root_dir) {
+        Some(rel_part) => Some(rel_part),
+        None => match_canonical_local_root_alias(recorded_target_path, root_dir, &rel),
+    }
+    .with_context(|| {
+        format!(
+            "deployment target_path {:?} escapes target {} {:?}",
+            recorded_target_path, root_label, root_dir
+        )
+    })?;
 
-    let case_insensitive_rel =
-        target_registry::path_uses_case_insensitive_segments(&target.skills_dir);
+    let case_insensitive_rel = target_registry::path_uses_case_insensitive_segments(root_dir);
     let rel_matches = if case_insensitive_rel {
         stripped.eq_ignore_ascii_case(&rel)
     } else {
@@ -399,15 +416,15 @@ pub(crate) fn validated_target_path(
             "deployment target_path {:?} does not match relative_path {:?} under {:?}",
             recorded_target_path,
             rel,
-            target.skills_dir
+            root_dir
         );
     }
 
     // Lexical non-waking WSL pre-check BEFORE any filesystem syscall.
-    hermes_profiles::ensure_wsl_path_running(&target.skills_dir)?;
+    hermes_profiles::ensure_wsl_path_running(root_dir)?;
     hermes_profiles::ensure_wsl_path_running(recorded_target_path)?;
 
-    let root = PathBuf::from(&target.skills_dir);
+    let root = PathBuf::from(root_dir);
     #[cfg(test)]
     record_fs_probe(&root);
 
@@ -422,7 +439,7 @@ pub(crate) fn validated_target_path(
 
     let root_canon = root.canonicalize().with_context(|| {
         format!(
-            "failed to canonicalize target skills_dir {}",
+            "failed to canonicalize target {root_label} {}",
             root.display()
         )
     })?;
@@ -442,8 +459,9 @@ pub(crate) fn validated_target_path(
                 })?;
                 if !target_canon.starts_with(&root_canon) || target_canon == root_canon {
                     bail!(
-                        "deployment target path {} resolves outside target skills_dir {}",
+                        "deployment target path {} resolves outside target {} {}",
                         resolved.display(),
+                        root_label,
                         root.display()
                     );
                 }
@@ -471,8 +489,9 @@ pub(crate) fn validated_target_path(
                 })?;
                 if !anc_canon.starts_with(&root_canon) || anc_canon == root_canon {
                     bail!(
-                        "parent directory {} resolves outside target skills_dir {}",
+                        "parent directory {} resolves outside target {} {}",
                         ancestor.display(),
+                        root_label,
                         root.display()
                     );
                 }
@@ -1618,7 +1637,7 @@ fn file_unix_mode(_path: &Path) -> Option<u32> {
     None
 }
 
-fn backup_sibling(dest: &Path) -> PathBuf {
+pub(crate) fn backup_sibling(dest: &Path) -> PathBuf {
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().to_string())

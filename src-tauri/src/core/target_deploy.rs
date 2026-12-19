@@ -1,31 +1,47 @@
 //! Unified multi-instance target deploy & undeploy engine (`B-6`).
 //!
-//! Operates on any `deployment_targets.id`:
-//! - `TargetKind::GlobalAgent`: delegates to `scenario_service` so `skill_targets`,
-//!   `deployments`, copy base trees, and active-preset toggles remain 100% consistent.
-//! - `TargetKind::AgentInstance`, `TargetKind::SharedDir`, `TargetKind::ProjectDir`,
-//!   `TargetKind::LinkedWorkspace`: enforces lexical non-waking WSL guards, Hermes
-//!   `.bundled_manifest`/`.hub/lock.json` protection, `NoClobber` against unmanaged
-//!   or foreign targets, copy base-tree pinning (`refs/deployments/<id>`), and
-//!   unpushed-edit protection on undeploy.
+//! Operates uniformly across all `deployment_targets.id` kinds (`GlobalAgent`,
+//! `AgentInstance`, `SharedDir`, `ProjectDir`, and `LinkedWorkspace`) under one
+//! canonical `RepoLock -> sorted TargetLockLease` lock boundary:
+//! - Lexical non-waking WSL guards and central-library destination exclusion.
+//! - Hermes `.bundled_manifest` / `.hub/lock.json` and `ExternalOwned` protection
+//!   on both deploy and undeploy.
+//! - Full on-disk copy observation preserving target-only `.gitignore` files on
+//!   copy refreshes and refusing lossy copy-to-symlink conversions or nested `.git`.
+//! - Cross-target physical reader survivor checks and sibling pin synchronization.
+//! - Two-phase disk staging/backup with rollback if `baselines.git` pinning or
+//!   the single atomic SQLite commit transaction fails.
 
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::core::baseline::{self, CommittedRefPin, DeploymentTreeData};
 use crate::core::error::{AppError, ErrorKind, TargetConflictDetail};
-use crate::core::skill_identity::{self, IdentityCollisionWarningDto};
-use crate::core::skill_store::{SkillRecord, SkillStore};
+use crate::core::skill_identity::{
+    self, IdentityCollisionWarningDto, ProjectedBatchEntry,
+};
+use crate::core::skill_placement;
+use crate::core::skill_store::{SkillRecord, SkillStore, SkillTargetRecord};
+use crate::core::skill_update_merge::exposure::{
+    ensure_replacement_keeps_local_only, CheckFiles,
+};
 use crate::core::target_registry::hermes_profiles;
-use crate::core::target_registry::{self, DeploymentRecord, DeploymentTargetRecord, TargetKind};
+use crate::core::target_registry::{
+    self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetKind, UserDisposition,
+};
 use crate::core::target_sync::safety::{
-    self, TargetMutationLock, TargetProtectionGuard,
+    self, CommittedDirSwap, CommittedSymlinkSwap, FullInventory, ObservedSkillDir,
+    StagedTargetSync, TargetMutationLock, TargetProtectionGuard,
 };
 use crate::core::target_sync::{self, TargetSyncState};
 use crate::core::{
-    baseline, content_hash, deployment_diagnostics, file_watcher, scenario_service,
-    skill_metadata, sync_engine, tool_adapters, tool_service,
+    content_hash, deployment_diagnostics, file_watcher, scenario_service, skill_metadata,
+    sync_engine, tool_adapters, tool_service,
 };
+
+const MAX_LOCK_RELOAD_ATTEMPTS: usize = 4;
 
 /// Options controlling a single or batch target deployment.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,20 +159,8 @@ fn can_use_base_store() -> bool {
 }
 
 fn ensure_wsl_running_app_err(path: &str) -> Result<(), AppError> {
-    hermes_profiles::ensure_wsl_path_running(path).map_err(|e| AppError::invalid_input(format!("{e:#}")))
-}
-
-fn map_deploy_err(err: anyhow::Error) -> AppError {
-    if let Some(refused) = err.downcast_ref::<sync_engine::ReplaceRefused>() {
-        return AppError::target_conflict(
-            refused.to_string(),
-            vec![TargetConflictDetail {
-                path: refused.target.to_string_lossy().to_string(),
-                reason: refused.reason.to_string(),
-            }],
-        );
-    }
-    AppError::io(format!("{err:#}"))
+    hermes_profiles::ensure_wsl_path_running(path)
+        .map_err(|e| AppError::invalid_input(format!("{e:#}")))
 }
 
 fn conflict_single(path: &Path, reason: impl Into<String>, message: impl Into<String>) -> AppError {
@@ -179,8 +183,18 @@ fn parse_explicit_mode(raw: &str) -> Result<sync_engine::SyncMode, AppError> {
     }
 }
 
+fn anyhow_to_rusqlite(err: anyhow::Error) -> rusqlite::Error {
+    match err.downcast::<rusqlite::Error>() {
+        Ok(sql_err) => sql_err,
+        Err(other) => {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(other.to_string())))
+        }
+    }
+}
+
 /// Look up `target_id` in SQLite, falling back to an in-memory preview for
-/// `shared:user_agents` so dry-run and validation calls never mutate SQLite.
+/// `shared:user_agents` so dry-run, validation, and refused live deploys never
+/// mutate SQLite (`AGY-W8-W1-8`).
 /// Returns `(target, is_unseeded_shared)`.
 fn resolve_deploy_target(
     store: &SkillStore,
@@ -204,6 +218,106 @@ fn resolve_deploy_target(
     )))
 }
 
+fn effective_target_skills_dir(store: &SkillStore, target: &DeploymentTargetRecord) -> String {
+    if target.kind == TargetKind::GlobalAgent
+        && target.instance_key.is_none()
+        && target.skills_dir.trim().starts_with("global://")
+    {
+        if let Some(adapter) = tool_adapters::find_adapter_with_store(store, &target.agent_key) {
+            return adapter.skills_dir().to_string_lossy().to_string();
+        }
+    }
+    target.skills_dir.clone()
+}
+
+/// Collect `target.id` plus every registered target sharing the same physical
+/// `skills_dir` or `disabled_dir` root so `TargetMutationLock::acquire_many`
+/// serializes all physical readers under `RepoLock -> sorted TargetLockLease`
+/// (`AGY-W8-W1-1`, `CODEX-W8-W1-3`, `CODEX-W8-W1-6`).
+fn collect_sharing_target_ids(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+) -> Result<Vec<String>, AppError> {
+    let mut target_roots: HashSet<String> = HashSet::new();
+    let active_dir = effective_target_skills_dir(store, target);
+    let active_key = skill_identity::canonical_wsl_or_local_dir_key(&active_dir);
+    if !active_key.is_empty() {
+        target_roots.insert(active_key);
+    }
+    if let Some(ref disabled_dir) = target.disabled_dir {
+        let disabled_key = skill_identity::canonical_wsl_or_local_dir_key(disabled_dir);
+        if !disabled_key.is_empty() {
+            target_roots.insert(disabled_key);
+        }
+    }
+
+    let mut ids = vec![target.id.clone()];
+    for other in store.list_deployment_targets().map_err(AppError::db)? {
+        if other.id == target.id {
+            continue;
+        }
+        let other_active = effective_target_skills_dir(store, &other);
+        let other_active_key = skill_identity::canonical_wsl_or_local_dir_key(&other_active);
+        let shares_active = !other_active_key.is_empty() && target_roots.contains(&other_active_key);
+        let shares_disabled = other.disabled_dir.as_deref().is_some_and(|d| {
+            let key = skill_identity::canonical_wsl_or_local_dir_key(d);
+            !key.is_empty() && target_roots.contains(&key)
+        });
+        if shares_active || shares_disabled {
+            ids.push(other.id);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// Acquire `TargetMutationLock` (`RepoLock` -> sorted `TargetLockLease`s across
+/// all physical-root-sharing targets) and reload `target` and `skill` strictly
+/// INSIDE the lock boundary (`CODEX-W8-W1-6`).
+fn acquire_target_lock_and_reload(
+    store: &SkillStore,
+    target_id: &str,
+    skill_id: &str,
+    reason: &str,
+) -> Result<(TargetMutationLock, DeploymentTargetRecord, bool, SkillRecord), AppError> {
+    for _ in 0..MAX_LOCK_RELOAD_ATTEMPTS {
+        let (preview_target, _) = resolve_deploy_target(store, target_id)?;
+        let preview_skills_dir = effective_target_skills_dir(store, &preview_target);
+        ensure_wsl_running_app_err(&preview_skills_dir)?;
+        if let Some(ref disabled_dir) = preview_target.disabled_dir {
+            ensure_wsl_running_app_err(disabled_dir)?;
+        }
+
+        let lock_ids = collect_sharing_target_ids(store, &preview_target)?;
+        let lock = TargetMutationLock::acquire_many(lock_ids.clone(), reason)
+            .map_err(|e| AppError::io(format!("{e:#}")))?;
+
+        let (reloaded_target, is_unseeded_shared) = resolve_deploy_target(store, target_id)?;
+        let reloaded_skills_dir = effective_target_skills_dir(store, &reloaded_target);
+        ensure_wsl_running_app_err(&reloaded_skills_dir)?;
+        if let Some(ref disabled_dir) = reloaded_target.disabled_dir {
+            ensure_wsl_running_app_err(disabled_dir)?;
+        }
+
+        let reloaded_lock_ids = collect_sharing_target_ids(store, &reloaded_target)?;
+        let held: HashSet<&str> = lock_ids.iter().map(String::as_str).collect();
+        if reloaded_lock_ids.iter().all(|id| held.contains(id.as_str())) {
+            let skill = store
+                .get_skill_by_id(skill_id)
+                .map_err(AppError::db)?
+                .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
+            return Ok((lock, reloaded_target, is_unseeded_shared, skill));
+        }
+        // Target root changed while waiting on the lock; drop and re-acquire with the updated set.
+        drop(lock);
+    }
+
+    Err(AppError::io(format!(
+        "Target '{target_id}' changed concurrently too many times while acquiring mutation lock; retry"
+    )))
+}
+
 /// Deploy a managed library skill to any registered `deployment_targets.id`.
 pub fn deploy_skill_to_target(
     store: &SkillStore,
@@ -211,32 +325,49 @@ pub fn deploy_skill_to_target(
     target_id: &str,
     opts: TargetDeployOptions,
 ) -> Result<TargetDeployOutcome, AppError> {
-    let (preview_target, is_unseeded_shared) = resolve_deploy_target(store, target_id)?;
-    let skill = store
-        .get_skill_by_id(skill_id)
-        .map_err(AppError::db)?
-        .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
+    deploy_skill_to_target_with_projected(store, skill_id, target_id, opts, &[])
+}
 
-    // Lexical non-waking WSL check BEFORE any filesystem syscall.
-    ensure_wsl_running_app_err(&preview_target.skills_dir)?;
-
-    let target = if !opts.dry_run && is_unseeded_shared {
-        // Persist `shared:user_agents` on the first live deploy so `--dry-run`
-        // and invalid-skill requests leave SQLite untouched.
-        target_registry::ensure_shared_user_agents_target(store).map_err(AppError::db)?
-    } else {
-        preview_target
-    };
-
-    match target.kind {
-        TargetKind::GlobalAgent => deploy_to_global_agent(store, &skill, &target, opts),
-        TargetKind::AgentInstance
-        | TargetKind::SharedDir
-        | TargetKind::ProjectDir
-        | TargetKind::LinkedWorkspace => {
-            deploy_to_standalone_target_dir(store, &skill, &target, opts)
-        }
+fn deploy_skill_to_target_with_projected(
+    store: &SkillStore,
+    skill_id: &str,
+    target_id: &str,
+    opts: TargetDeployOptions,
+    projected_additions: &[ProjectedBatchEntry],
+) -> Result<TargetDeployOutcome, AppError> {
+    if opts.dry_run {
+        let (target, _) = resolve_deploy_target(store, target_id)?;
+        let skill = store
+            .get_skill_by_id(skill_id)
+            .map_err(AppError::db)?
+            .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
+        let plan = plan_target_deploy(store, &skill, &target, &opts, projected_additions)?;
+        return Ok(TargetDeployOutcome {
+            ok: true,
+            dry_run: true,
+            changed: !plan.already_current,
+            skill_id: skill.id,
+            skill_name: skill.name,
+            target_id: target.id,
+            target_display_name: target.display_name,
+            target_kind: target.kind,
+            deployment_id: plan.owned_dep.as_ref().map(|d| d.id.clone()),
+            relative_path: plan.relative_path,
+            target_path: plan.dest_path.to_string_lossy().to_string(),
+            mode: plan.desired_mode.as_str().to_string(),
+            deployed_tree_oid: plan
+                .owned_dep
+                .as_ref()
+                .and_then(|d| d.deployed_tree_oid.clone()),
+            identity_warnings: plan.identity_warnings,
+        });
     }
+
+    let (_lock, target, is_unseeded_shared, skill) =
+        acquire_target_lock_and_reload(store, target_id, skill_id, "deploy skill to target")?;
+
+    let plan = plan_target_deploy(store, &skill, &target, &opts, projected_additions)?;
+    execute_deploy_plan(store, &skill, &target, is_unseeded_shared, &opts, plan)
 }
 
 /// Undeploy a managed library skill from any registered `deployment_targets.id`.
@@ -246,28 +377,59 @@ pub fn undeploy_skill_from_target(
     target_id: &str,
     opts: TargetUndeployOptions,
 ) -> Result<TargetUndeployOutcome, AppError> {
-    let (target, _) = resolve_deploy_target(store, target_id)?;
-    let skill = store
-        .get_skill_by_id(skill_id)
-        .map_err(AppError::db)?
-        .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
-
-    // Lexical non-waking WSL check BEFORE any filesystem syscall.
-    ensure_wsl_running_app_err(&target.skills_dir)?;
-
-    match target.kind {
-        TargetKind::GlobalAgent => undeploy_from_global_agent(store, &skill, &target, opts),
-        TargetKind::AgentInstance
-        | TargetKind::SharedDir
-        | TargetKind::ProjectDir
-        | TargetKind::LinkedWorkspace => {
-            undeploy_from_standalone_target_dir(store, &skill, &target, opts)
+    if opts.dry_run {
+        let (target, _) = resolve_deploy_target(store, target_id)?;
+        let skill = store
+            .get_skill_by_id(skill_id)
+            .map_err(AppError::db)?
+            .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
+        let skills_dir = effective_target_skills_dir(store, &target);
+        ensure_wsl_running_app_err(&skills_dir)?;
+        if let Some(ref disabled_dir) = target.disabled_dir {
+            ensure_wsl_running_app_err(disabled_dir)?;
         }
+
+        let Some(plan) = plan_target_undeploy(store, &skill, &target, &opts)? else {
+            return Ok(noop_undeploy_outcome(&skill, &target, true));
+        };
+        let first = &plan.items[0];
+        let any_disk = plan
+            .items
+            .iter()
+            .any(|item| !item.has_surviving_reader && item.disk_state != sync_engine::TargetState::Absent);
+        return Ok(TargetUndeployOutcome {
+            ok: true,
+            dry_run: true,
+            changed: true,
+            removed_from_disk: any_disk,
+            removed_db_record: true,
+            skill_id: skill.id,
+            skill_name: skill.name,
+            target_id: target.id,
+            target_display_name: target.display_name,
+            target_kind: target.kind,
+            deployment_id: Some(first.dep_id.clone()),
+            relative_path: Some(first.relative_path.clone()),
+            target_path: Some(first.dest_path.to_string_lossy().to_string()),
+        });
     }
+
+    let (_lock, target, _, skill) =
+        acquire_target_lock_and_reload(store, target_id, skill_id, "undeploy skill from target")?;
+
+    let Some(plan) = plan_target_undeploy(store, &skill, &target, &opts)? else {
+        return Ok(noop_undeploy_outcome(&skill, &target, false));
+    };
+
+    execute_undeploy_plan(store, &skill, &target, plan)
 }
 
 /// Deploy multiple skills sequentially into one `deployment_targets.id`,
 /// preserving per-skill atomicity and returning all successes and failures.
+///
+/// In `dry_run` mode, tracks projected successful additions in memory so later
+/// batch members see earlier members' slot occupancy and frontmatter `name:`
+/// collisions identically to live execution (`CODEX-W8-W1-13`).
 pub fn batch_deploy_to_target(
     store: &SkillStore,
     skill_ids: &[String],
@@ -275,18 +437,58 @@ pub fn batch_deploy_to_target(
     opts: TargetDeployOptions,
 ) -> Result<BatchTargetDeployOutcome, AppError> {
     let (target, _) = resolve_deploy_target(store, target_id)?;
-    ensure_wsl_running_app_err(&target.skills_dir)?;
+    let skills_dir = effective_target_skills_dir(store, &target);
+    ensure_wsl_running_app_err(&skills_dir)?;
 
     let mut seen = HashSet::new();
     let mut deployed = Vec::new();
     let mut failed = Vec::new();
+    let mut projected: Vec<ProjectedBatchEntry> = Vec::new();
 
     for skill_id in skill_ids {
         if !seen.insert(skill_id.as_str()) {
             continue;
         }
-        match deploy_skill_to_target(store, skill_id, target_id, opts.clone()) {
-            Ok(outcome) => deployed.push(outcome),
+        let batch_slice = if opts.dry_run {
+            projected.as_slice()
+        } else {
+            &[]
+        };
+        match deploy_skill_to_target_with_projected(
+            store,
+            skill_id,
+            target_id,
+            opts.clone(),
+            batch_slice,
+        ) {
+            Ok(outcome) => {
+                if opts.dry_run {
+                    if let Ok(Some(skill)) = store.get_skill_by_id(skill_id) {
+                        let slug =
+                            skill_identity::folder_slug_from_path(&skill.central_path, &skill.name);
+                        let fallback = if slug.is_empty() {
+                            skill.name.as_str()
+                        } else {
+                            slug.as_str()
+                        };
+                        let (fm_name, _) = skill_identity::resolve_dir_frontmatter_name(
+                            Path::new(&skill.central_path),
+                            fallback,
+                        );
+                        let norm_key = skill_identity::normalize_identity_key(&fm_name);
+                        if !norm_key.is_empty() {
+                            projected.push(ProjectedBatchEntry {
+                                skill_id: skill.id,
+                                frontmatter_name: fm_name,
+                                normalized_key: norm_key,
+                                relative_path: outcome.relative_path.clone(),
+                                target_path: outcome.target_path.clone(),
+                            });
+                        }
+                    }
+                }
+                deployed.push(outcome);
+            }
             Err(err) => failed.push(BatchTargetDeployFailure {
                 skill_id: skill_id.clone(),
                 error_kind: error_kind_label(&err.kind).to_string(),
@@ -304,7 +506,7 @@ pub fn batch_deploy_to_target(
     })
 }
 
-// ── path & mode resolution helpers ──
+// ── path, mode & protection helpers ──
 
 fn validate_category_rel_dir(raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
@@ -353,6 +555,11 @@ fn build_dest_relative_path(
 ) -> Result<String, AppError> {
     let raw_cat = category_rel_dir.map(str::trim).filter(|s| !s.is_empty());
     if let Some(cat) = raw_cat {
+        if target.kind == TargetKind::GlobalAgent {
+            return Err(AppError::invalid_input(
+                "category_rel_dir is not supported when deploying via a GlobalAgent target",
+            ));
+        }
         if !target.recursive_scan {
             return Err(AppError::invalid_input(format!(
                 "Target '{}' does not support nested category directories ({cat:?})",
@@ -362,7 +569,8 @@ fn build_dest_relative_path(
         let validated_cat = validate_category_rel_dir(cat)?;
         let leaf = validated_skill_leaf_slug(central_dir, &skill.name)?;
         let combined = format!("{validated_cat}/{leaf}");
-        safety::validate_relative_path(&combined).map_err(|e| AppError::invalid_input(e.to_string()))?;
+        safety::validate_relative_path(&combined)
+            .map_err(|e| AppError::invalid_input(e.to_string()))?;
         return Ok(combined);
     }
 
@@ -391,14 +599,43 @@ fn validated_skill_leaf_slug(central_dir: &Path, skill_name: &str) -> Result<Str
     Ok(leaf)
 }
 
-fn resolve_standalone_sync_mode(
+fn link_fallback_for_shared_root(
     store: &SkillStore,
     target: &DeploymentTargetRecord,
+    effective_skills_dir: &str,
+) -> sync_engine::LinkFallback {
+    if target.agent_key == sync_engine::ANTIGRAVITY
+        || target.agent_key == target_registry::SHARED_USER_AGENTS_KEY
+    {
+        return sync_engine::LinkFallback::Copy;
+    }
+
+    let root_key = skill_identity::canonical_wsl_or_local_dir_key(effective_skills_dir);
+    if !root_key.is_empty() {
+        if let Ok(all_targets) = store.list_deployment_targets() {
+            for other in all_targets {
+                let other_dir = effective_target_skills_dir(store, &other);
+                if skill_identity::canonical_wsl_or_local_dir_key(&other_dir) == root_key
+                    && (other.agent_key == sync_engine::ANTIGRAVITY
+                        || other.agent_key == target_registry::SHARED_USER_AGENTS_KEY)
+                {
+                    return sync_engine::LinkFallback::Copy;
+                }
+            }
+        }
+    }
+
+    sync_engine::link_fallback_for_tool(&target.agent_key)
+}
+
+fn resolve_target_sync_mode(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+    effective_skills_dir: &str,
     opts: &TargetDeployOptions,
 ) -> Result<(sync_engine::SyncMode, sync_engine::LinkFallback), AppError> {
-    let is_wsl = target_registry::is_wsl_unc_path(&target.skills_dir);
+    let is_wsl = target_registry::is_wsl_unc_path(effective_skills_dir);
     let symlink_unsupported = safety::unsupported_symlink_target_reason(store, target);
-
     let explicit_override = match opts.mode_override.as_deref() {
         Some(raw) => Some(parse_explicit_mode(raw)?),
         None => None,
@@ -414,6 +651,24 @@ fn resolve_standalone_sync_mode(
         return Ok((sync_engine::SyncMode::Copy, sync_engine::LinkFallback::Copy));
     }
 
+    if target.kind == TargetKind::GlobalAgent {
+        let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+        let global_mode =
+            sync_engine::sync_mode_for_tool(&target.agent_key, configured_mode.as_deref());
+        if let Some(requested) = explicit_override {
+            if requested != global_mode {
+                return Err(AppError::invalid_input(format!(
+                    "GlobalAgent target '{}' uses the global sync_mode ('{}'); change sync_mode setting rather than passing mode_override='{}'",
+                    target.display_name,
+                    global_mode.as_str(),
+                    requested.as_str()
+                )));
+            }
+        }
+        let fallback = link_fallback_for_shared_root(store, target, effective_skills_dir);
+        return Ok((global_mode, fallback));
+    }
+
     let desired = if let Some(mode) = explicit_override {
         mode
     } else if let Some(target_override) = target.sync_mode_override.as_deref() {
@@ -426,33 +681,26 @@ fn resolve_standalone_sync_mode(
         sync_engine::configured_sync_mode(configured.as_deref())
     };
 
-    // Antigravity skips Windows NTFS directory junctions (`#653`) and reads `~/.agents/skills`,
-    // so both `antigravity` and `agents_shared` must fall back directly to copy when symlink fails.
-    let fallback = if target.agent_key == sync_engine::ANTIGRAVITY
-        || target.agent_key == target_registry::SHARED_USER_AGENTS_KEY
-    {
-        sync_engine::LinkFallback::Copy
-    } else {
-        sync_engine::link_fallback_for_tool(&target.agent_key)
-    };
-
+    let fallback = link_fallback_for_shared_root(store, target, effective_skills_dir);
     Ok((desired, fallback))
 }
 
 fn check_target_protection_guard(
-    target: &DeploymentTargetRecord,
+    root_dir: &str,
+    target_display_name: &str,
     relative_path: &str,
     dest_path: &Path,
     central_dir: &Path,
     skill: &SkillRecord,
+    verb: &str,
 ) -> Result<(), AppError> {
-    let guard = TargetProtectionGuard::load(Path::new(&target.skills_dir)).map_err(|err| {
+    let guard = TargetProtectionGuard::load(Path::new(root_dir)).map_err(|err| {
         conflict_single(
             dest_path,
             format!("{err:#}"),
             format!(
-                "Refusing to deploy '{}' to '{}': target protection metadata could not be verified ({err:#})",
-                skill.name, target.display_name
+                "Refusing to {verb} '{}' on '{}': target protection metadata could not be verified ({err:#})",
+                skill.name, target_display_name
             ),
         )
     })?;
@@ -462,49 +710,87 @@ fn check_target_protection_guard(
             dest_path,
             reason,
             format!(
-                "Refusing to deploy '{}' over protected entry '{}' ({reason})",
+                "Refusing to {verb} '{}' on protected entry '{}' ({reason})",
                 skill.name, relative_path
             ),
         ));
     }
 
-    let central_fm_name = skill_metadata::parse_skill_md(central_dir).name;
-    if let Some(ref fm) = central_fm_name {
+    if let Some(ref fm) = skill_metadata::parse_skill_md(central_dir).name {
         if let Some(reason) = guard.protected_reason(relative_path, dest_path, Some(fm)) {
             return Err(conflict_single(
                 dest_path,
                 reason,
                 format!(
-                    "Refusing to deploy '{}' (frontmatter name '{fm}') over protected entry '{}' ({reason})",
+                    "Refusing to {verb} '{}' (frontmatter name '{fm}') on protected entry '{}' ({reason})",
                     skill.name, relative_path
                 ),
             ));
         }
     }
 
+    if dest_path.is_dir() {
+        if let Some(ref fm) = skill_metadata::parse_skill_md(dest_path).name {
+            if let Some(reason) = guard.protected_reason(relative_path, dest_path, Some(fm)) {
+                return Err(conflict_single(
+                    dest_path,
+                    reason,
+                    format!(
+                        "Refusing to {verb} '{}' (on-disk frontmatter name '{fm}') on protected entry '{}' ({reason})",
+                        skill.name, relative_path
+                    ),
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
-// ── standalone target deploy / undeploy (AgentInstance, SharedDir, ProjectDir, LinkedWorkspace) ──
+// ── unified deploy planning & execution ──
 
-struct StandaloneDeployPlan {
+enum DeployDiskAction {
+    NoOp,
+    AdoptExistingLink,
+    AdoptExistingCopy {
+        existing_tree_oid: Option<String>,
+    },
+    ReplaceCopy {
+        center_obs: ObservedSkillDir,
+        target_obs: Option<ObservedSkillDir>,
+        base_tree: Option<DeploymentTreeData>,
+    },
+    ConvertCopyToSymlink {
+        center_obs: ObservedSkillDir,
+        target_obs: Option<ObservedSkillDir>,
+        base_tree: Option<DeploymentTreeData>,
+    },
+    FreshWrite {
+        prev_state: sync_engine::TargetState,
+    },
+}
+
+struct UnifiedDeployPlan {
+    effective_skills_dir: String,
     central_dir: PathBuf,
     relative_path: String,
     dest_path: PathBuf,
     desired_mode: sync_engine::SyncMode,
     fallback: sync_engine::LinkFallback,
     owned_dep: Option<DeploymentRecord>,
-    replace_policy_mode: Option<String>,
+    sibling_deps: Vec<DeploymentRecord>,
     already_current: bool,
+    disk_action: DeployDiskAction,
     identity_warnings: Vec<IdentityCollisionWarningDto>,
 }
 
-fn plan_standalone_deploy(
+fn plan_target_deploy(
     store: &SkillStore,
     skill: &SkillRecord,
     target: &DeploymentTargetRecord,
     opts: &TargetDeployOptions,
-) -> Result<StandaloneDeployPlan, AppError> {
+    projected_additions: &[ProjectedBatchEntry],
+) -> Result<UnifiedDeployPlan, AppError> {
     if !target.enabled {
         return Err(AppError::invalid_input(format!(
             "Deployment target '{}' is disabled",
@@ -512,18 +798,77 @@ fn plan_standalone_deploy(
         )));
     }
 
+    // GlobalAgent preconditions (`CODEX-W8-W1-4`, `CODEX-W8-W1-18`).
+    if target.kind == TargetKind::GlobalAgent {
+        if opts
+            .category_rel_dir
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+        {
+            return Err(AppError::invalid_input(
+                "category_rel_dir is not supported when deploying via a GlobalAgent target",
+            ));
+        }
+        if target.instance_key.is_some() {
+            return Err(AppError::invalid_input(format!(
+                "Secondary legacy global target '{}' cannot accept new deployments; deploy to the primary target '{}' instead",
+                target.id,
+                target_registry::global_target_id(&target.agent_key)
+            )));
+        }
+        let tool = target.agent_key.as_str();
+        let adapter = tool_adapters::find_adapter_with_store(store, tool)
+            .ok_or_else(|| AppError::not_found(format!("Unknown tool: {tool}")))?;
+        if !adapter.is_installed() {
+            return Err(AppError::not_found(format!(
+                "{} is not installed",
+                adapter.display_name
+            )));
+        }
+        if tool_service::get_disabled_tools(store).contains(&tool.to_string()) {
+            return Err(AppError::invalid_input(format!(
+                "{} is disabled",
+                adapter.display_name
+            )));
+        }
+    }
+
+    let effective_skills_dir = effective_target_skills_dir(store, target);
+    ensure_wsl_running_app_err(&effective_skills_dir)?;
+
     let central_dir = safety::validated_library_dir(&skill.name, &skill.central_path)
         .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
 
-    let (desired_mode, fallback) = resolve_standalone_sync_mode(store, target, opts)?;
+    let (desired_mode, fallback) =
+        resolve_target_sync_mode(store, target, &effective_skills_dir, opts)?;
 
     let target_deployments = store
         .list_deployments_for_target(&target.id)
         .map_err(AppError::db)?;
-    let existing_for_skill = target_deployments
+    let skill_deps: Vec<&DeploymentRecord> = target_deployments
         .iter()
-        .find(|d| d.skill_id == skill.id && d.enabled)
-        .or_else(|| target_deployments.iter().find(|d| d.skill_id == skill.id));
+        .filter(|d| d.skill_id == skill.id)
+        .collect();
+
+    // Disabled deployment guard (`AGY-W8-W1-2`, `CODEX-W8-W1-7`).
+    if target.disabled_dir.is_some() {
+        if let Some(disabled_dep) = skill_deps.iter().find(|d| !d.enabled) {
+            return Err(conflict_single(
+                Path::new(&disabled_dep.target_path),
+                "skill has a disabled deployment in disabled_dir",
+                format!(
+                    "Refusing to deploy '{}' to '{}': a disabled deployment already exists at '{}'; re-enable or undeploy it first",
+                    skill.name, target.display_name, disabled_dep.target_path
+                ),
+            ));
+        }
+    }
+
+    let existing_for_skill = skill_deps
+        .iter()
+        .copied()
+        .find(|d| d.enabled)
+        .or_else(|| skill_deps.first().copied());
 
     let relative_path = build_dest_relative_path(
         target,
@@ -533,23 +878,99 @@ fn plan_standalone_deploy(
         opts.category_rel_dir.as_deref(),
     )?;
 
-    let raw_dest_path = safety::join_rel_segments(Path::new(&target.skills_dir), &relative_path);
-    let raw_dest_str = raw_dest_path.to_string_lossy().to_string();
-    let dest_path = safety::validated_target_path(target, &relative_path, &raw_dest_str)
-        .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
+    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&effective_skills_dir);
+    let skills_root = Path::new(&effective_skills_dir);
 
-    let identity_warnings = skill_identity::check_target_deploy_collisions_for_target(
-        store,
-        skill,
-        target,
+    // Deterministic single-placement invariant per `(target_id, skill_id)` (`CODEX-W8-W1-21`).
+    for dep in &skill_deps {
+        if !target_registry::same_target_relative_path(
+            Some(skills_root),
+            &dep.relative_path,
+            &relative_path,
+            case_insensitive,
+        ) {
+            return Err(conflict_single(
+                Path::new(&dep.target_path),
+                format!(
+                    "skill is already deployed on this target at '{}'",
+                    dep.relative_path
+                ),
+                format!(
+                    "Refusing to deploy '{}' to '{}' at '{}': skill is already deployed on this target at '{}'; undeploy it before changing category",
+                    skill.name, target.display_name, relative_path, dep.relative_path
+                ),
+            ));
+        }
+    }
+
+    let raw_dest_path = safety::join_rel_segments(skills_root, &relative_path);
+    let raw_dest_str = raw_dest_path.to_string_lossy().to_string();
+    let dest_path = safety::validated_target_path_under_root(
+        &target.id,
+        "skills_dir",
+        &effective_skills_dir,
         &relative_path,
+        &raw_dest_str,
+    )
+    .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
+
+    // Central library destination exclusion (`CODEX-W8-W1-1`).
+    deployment_diagnostics::ensure_deploy_destination_outside_central_library(
+        &dest_path,
+        skills_root,
+        Some(&central_dir),
+    )
+    .map_err(|e| {
+        conflict_single(
+            &dest_path,
+            "overlaps central library storage",
+            format!("{e:#}"),
+        )
+    })?;
+
+    // Disabled directory foreign/disabled occupant check (`AGY-W8-W1-2`, `CODEX-W8-W1-7`).
+    if let Some(ref disabled_dir) = target.disabled_dir {
+        if !disabled_dir.trim().is_empty() {
+            ensure_wsl_running_app_err(disabled_dir)?;
+            let raw_disabled = safety::join_rel_segments(Path::new(disabled_dir), &relative_path);
+            let raw_disabled_str = raw_disabled.to_string_lossy().to_string();
+            let disabled_dest = safety::validated_target_path_under_root(
+                &target.id,
+                "disabled_dir",
+                disabled_dir,
+                &relative_path,
+                &raw_disabled_str,
+            )
+            .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
+            let disabled_state = sync_engine::classify_target(&disabled_dest, Some(&central_dir))
+                .map_err(|e| AppError::io(format!("{e:#}")))?;
+            if disabled_state != sync_engine::TargetState::Absent {
+                return Err(conflict_single(
+                    &disabled_dest,
+                    "slot is occupied in disabled_dir",
+                    format!(
+                        "Refusing to deploy '{}' to '{}': disabled entry already exists at '{}'; resolve or remove it first",
+                        skill.name,
+                        target.display_name,
+                        disabled_dest.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Hermes `.bundled_manifest` & `.hub/lock.json` protection across ALL target kinds (`CODEX-W8-W1-8`).
+    check_target_protection_guard(
+        &effective_skills_dir,
+        &target.display_name,
+        &relative_path,
+        &dest_path,
+        &central_dir,
+        skill,
+        "deploy",
     )?;
 
-    check_target_protection_guard(target, &relative_path, &dest_path, &central_dir, skill)?;
-
-    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
-    let skills_root = Path::new(&target.skills_dir);
-
+    // Check same-target slot collision + intra-batch dry-run slot collision (`CODEX-W8-W1-13`).
     let mut owned_dep: Option<DeploymentRecord> = None;
     for dep in &target_deployments {
         let same_slot = target_registry::same_target_relative_path(
@@ -574,10 +995,165 @@ fn plan_standalone_deploy(
         owned_dep = Some(dep.clone());
     }
 
+    for proj in projected_additions {
+        if proj.skill_id == skill.id {
+            continue;
+        }
+        if target_registry::same_target_relative_path(
+            Some(skills_root),
+            &proj.relative_path,
+            &relative_path,
+            case_insensitive,
+        ) {
+            return Err(conflict_single(
+                &dest_path,
+                format!("slot is already planned for skill '{}'", proj.skill_id),
+                format!(
+                    "Refusing to deploy '{}' to '{}': slot '{}' is already occupied by skill '{}' in this batch",
+                    skill.name, target.display_name, relative_path, proj.skill_id
+                ),
+            ));
+        }
+    }
+
+    // Recorded `ExternalOwned` / `VendorBundled` disposition guard (`CODEX-W8-W1-8`).
+    if owned_dep.is_none() {
+        let entries = store
+            .list_target_entries(Some(&target.id))
+            .map_err(AppError::db)?;
+        for entry in entries {
+            if !target_registry::same_target_relative_path(
+                Some(skills_root),
+                &entry.relative_path,
+                &relative_path,
+                case_insensitive,
+            ) {
+                continue;
+            }
+            if entry.user_disposition == UserDisposition::ExternalOwned
+                || entry.ownership_class == OwnershipClass::VendorBundled
+            {
+                return Err(conflict_single(
+                    &dest_path,
+                    "slot is recorded as external_owned or vendor_bundled",
+                    format!(
+                        "Refusing to deploy '{}' to '{}': slot '{}' is marked '{}' ({}); change its disposition explicitly before deploying",
+                        skill.name,
+                        target.display_name,
+                        relative_path,
+                        entry.user_disposition.as_str(),
+                        entry.ownership_class.as_str()
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Cross-target physical sibling resolution (`AGY-W8-W1-1`, `CODEX-W8-W1-3`, `CODEX-W8-W1-18`).
+    let mut parent_memo: HashMap<PathBuf, String> = HashMap::new();
+    let dest_phys_key = skill_identity::physical_entry_key(&dest_path, &mut parent_memo);
+    let all_deployments = skill_identity::list_all_deployments_from_store(store)?;
+    let all_legacy_targets = store.get_all_targets().map_err(AppError::db)?;
+
+    let mut sibling_deps: Vec<DeploymentRecord> = Vec::new();
+    let mut sibling_modes: HashSet<String> = HashSet::new();
+    for dep in &all_deployments {
+        if dep.target_id == target.id {
+            continue;
+        }
+        if skill_identity::physical_entry_key(Path::new(&dep.target_path), &mut parent_memo)
+            != dest_phys_key
+        {
+            continue;
+        }
+        if dep.skill_id != skill.id {
+            return Err(conflict_single(
+                &dest_path,
+                format!(
+                    "physical slot is already owned by skill '{}' on target '{}'",
+                    dep.skill_id, dep.target_id
+                ),
+                format!(
+                    "Refusing to deploy '{}' to '{}': shared physical directory '{}' is already owned by skill '{}' on target '{}'",
+                    skill.name,
+                    target.display_name,
+                    dest_path.display(),
+                    dep.skill_id,
+                    dep.target_id
+                ),
+            ));
+        }
+        let normalized_mode = if dep.mode == "copy" { "copy" } else { "symlink" };
+        sibling_modes.insert(normalized_mode.to_string());
+        sibling_deps.push(dep.clone());
+    }
+
+    for leg in &all_legacy_targets {
+        if target.kind == TargetKind::GlobalAgent && leg.tool == target.agent_key {
+            continue;
+        }
+        if skill_identity::physical_entry_key(Path::new(&leg.target_path), &mut parent_memo)
+            != dest_phys_key
+        {
+            continue;
+        }
+        if leg.skill_id != skill.id {
+            return Err(conflict_single(
+                &dest_path,
+                format!(
+                    "physical slot is already owned by skill '{}' on tool '{}'",
+                    leg.skill_id, leg.tool
+                ),
+                format!(
+                    "Refusing to deploy '{}' to '{}': shared physical directory '{}' is already owned by skill '{}' on tool '{}'",
+                    skill.name,
+                    target.display_name,
+                    dest_path.display(),
+                    leg.skill_id,
+                    leg.tool
+                ),
+            ));
+        }
+        let normalized_mode = if leg.mode == "copy" { "copy" } else { "symlink" };
+        sibling_modes.insert(normalized_mode.to_string());
+    }
+
+    if sibling_modes.len() > 1 {
+        return Err(conflict_single(
+            &dest_path,
+            "sibling readers disagree on recorded mode for shared physical slot",
+            format!(
+                "Refusing to deploy '{}' to '{}': sharing readers record conflicting modes for '{}'",
+                skill.name,
+                target.display_name,
+                dest_path.display()
+            ),
+        ));
+    }
+
+    let existing_legacy_row = if target.kind == TargetKind::GlobalAgent {
+        all_legacy_targets
+            .iter()
+            .find(|row| row.skill_id == skill.id && row.tool == target.agent_key)
+    } else {
+        None
+    };
+
+    let identity_warnings = skill_identity::check_target_deploy_collisions_with_projected(
+        store,
+        skill,
+        target,
+        &relative_path,
+        projected_additions,
+    )?;
+
     let disk_state = sync_engine::classify_target(&dest_path, Some(&central_dir))
         .map_err(|e| AppError::io(format!("{e:#}")))?;
 
-    let (replace_policy_mode, already_current) = match &owned_dep {
+    let effective_owner: Option<&DeploymentRecord> =
+        owned_dep.as_ref().or_else(|| sibling_deps.first());
+
+    let (already_current, disk_action) = match effective_owner {
         None => {
             if !matches!(
                 disk_state,
@@ -589,52 +1165,102 @@ fn plan_standalone_deploy(
                     sync_engine::refusal_message(&dest_path, "is not managed by Skills Manager"),
                 ));
             }
-            (None, false)
+            let skipped_junction = disk_state == sync_engine::TargetState::LinkToSource
+                && fallback == sync_engine::LinkFallback::Copy
+                && sync_engine::entry_kind(&dest_path)
+                    .map_err(|e| AppError::io(format!("{e:#}")))?
+                    == sync_engine::EntryKind::Junction;
+            if disk_state == sync_engine::TargetState::LinkToSource
+                && desired_mode == sync_engine::SyncMode::Symlink
+                && !skipped_junction
+            {
+                (false, DeployDiskAction::AdoptExistingLink)
+            } else {
+                (false, DeployDiskAction::FreshWrite { prev_state: disk_state })
+            }
         }
-        Some(existing_dep) => {
-            evaluate_existing_deployment_overwrite(
-                existing_dep,
-                target,
-                skill,
-                &dest_path,
-                disk_state,
-                desired_mode,
-                fallback,
-                opts.force_overwrite_diverged,
-            )?
-        }
+        Some(owner_dep) => plan_existing_owner_action(
+            store,
+            owner_dep,
+            owned_dep.is_some(),
+            existing_legacy_row,
+            target,
+            &effective_skills_dir,
+            skill,
+            &dest_path,
+            disk_state,
+            desired_mode,
+            fallback,
+            opts.force_overwrite_diverged,
+        )?,
     };
 
-    Ok(StandaloneDeployPlan {
+    Ok(UnifiedDeployPlan {
+        effective_skills_dir,
         central_dir,
         relative_path,
         dest_path,
         desired_mode,
         fallback,
         owned_dep,
-        replace_policy_mode,
+        sibling_deps,
         already_current,
+        disk_action,
         identity_warnings,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn evaluate_existing_deployment_overwrite(
-    existing_dep: &DeploymentRecord,
+fn plan_existing_owner_action(
+    store: &SkillStore,
+    owner_dep: &DeploymentRecord,
+    target_owns_row: bool,
+    existing_legacy_row: Option<&SkillTargetRecord>,
     target: &DeploymentTargetRecord,
+    effective_skills_dir: &str,
     skill: &SkillRecord,
     dest_path: &Path,
     disk_state: sync_engine::TargetState,
     desired_mode: sync_engine::SyncMode,
     fallback: sync_engine::LinkFallback,
     force_overwrite_diverged: bool,
-) -> Result<(Option<String>, bool), AppError> {
-    if existing_dep.mode == "copy" {
-        let sync_status = target_sync::classify_deployment_sync_records(existing_dep, target, skill)
-            .map_err(|e| AppError::io(format!("{e:#}")))?;
+) -> Result<(bool, DeployDiskAction), AppError> {
+    let legacy_matches_current = |expected_mode: &str| -> bool {
+        if target.kind != TargetKind::GlobalAgent {
+            return true;
+        }
+        existing_legacy_row.is_some_and(|row| {
+            row.mode == expected_mode
+                && row.status == "ok"
+                && target_registry::same_platform_path(
+                    &row.target_path,
+                    &dest_path.to_string_lossy(),
+                )
+        })
+    };
 
-        match sync_status.state {
-            TargetSyncState::ForeignReplaced => {
+    if owner_dep.mode == "copy" {
+        let owner_target = if owner_dep.target_id == target.id {
+            let mut adjusted = target.clone();
+            adjusted.skills_dir = effective_skills_dir.to_string();
+            adjusted
+        } else {
+            store
+                .get_deployment_target(&owner_dep.target_id)
+                .map_err(AppError::db)?
+                .unwrap_or_else(|| target.clone())
+        };
+        let owner_root = effective_target_skills_dir(store, &owner_target);
+        let observed = target_sync::observe_deployment_for_deploy(
+            owner_dep,
+            &owner_target,
+            skill,
+            Some(("skills_dir", &owner_root)),
+        )
+        .map_err(|e| AppError::io(format!("{e:#}")))?;
+
+        match observed.status.state {
+            TargetSyncState::ForeignReplaced | TargetSyncState::LinkedInSync => {
                 return Err(conflict_single(
                     dest_path,
                     "disk entry no longer matches recorded copy deployment",
@@ -653,93 +1279,524 @@ fn evaluate_existing_deployment_overwrite(
                     dest_path,
                     format!(
                         "copy deployment has unpushed target edits ({})",
-                        sync_status.state.as_str()
+                        observed.status.state.as_str()
                     ),
                     format!(
                         "Refusing to overwrite '{}' ({}) without force_overwrite_diverged: target copy has unpushed edits",
                         dest_path.display(),
-                        sync_status.state.as_str()
+                        observed.status.state.as_str()
                     ),
                 ));
             }
-            TargetSyncState::InSync
-                if desired_mode == sync_engine::SyncMode::Copy
-                    && existing_dep.enabled
-                    && existing_dep.status == "ok"
-                    && sync_status.has_base_tree =>
-            {
-                return Ok((Some(existing_dep.mode.clone()), true));
-            }
-            _ => return Ok((Some(existing_dep.mode.clone()), false)),
+            _ => {}
         }
+
+        let center_obs = observed
+            .center_obs
+            .ok_or_else(|| AppError::io("central library observation missing"))?;
+        let target_obs = observed.target_obs;
+
+        // Unconditional protected-entry guard (nested `.git`, symlinks, junctions,
+        // FIFOs/devices) — NEVER bypassed by `force_overwrite_diverged` (`CODEX-W8-W1-2`).
+        center_obs
+            .ensure_no_protected("Deploy skill to target (library)", &observed.central_dir)
+            .map_err(|e| conflict_single(&observed.central_dir, "protected entries", format!("{e:#}")))?;
+        if let Some(ref t_obs) = target_obs {
+            t_obs
+                .ensure_no_protected("Deploy skill to target (target)", dest_path)
+                .map_err(|e| conflict_single(dest_path, "protected entries", format!("{e:#}")))?;
+        }
+
+        if desired_mode == sync_engine::SyncMode::Symlink {
+            if let Some(ref t_obs) = target_obs {
+                if t_obs.has_local_only_files() && !force_overwrite_diverged {
+                    return Err(conflict_single(
+                        dest_path,
+                        format!(
+                            "target-only ignored files ({}) would be lost by symlink conversion",
+                            t_obs.local_only_files.join(", ")
+                        ),
+                        format!(
+                            "Refusing to convert '{}' to a symlink: target contains target-only ignored files ({}) that replacing with a symlink would destroy",
+                            dest_path.display(),
+                            t_obs.local_only_files.join(", ")
+                        ),
+                    ));
+                }
+            }
+            return Ok((
+                false,
+                DeployDiskAction::ConvertCopyToSymlink {
+                    center_obs,
+                    target_obs,
+                    base_tree: observed.base_tree,
+                },
+            ));
+        }
+
+        // `desired_mode == Copy`.
+        if observed.status.state == TargetSyncState::InSync && observed.status.has_base_tree {
+            if target_owns_row
+                && owner_dep.enabled
+                && owner_dep.status == "ok"
+                && legacy_matches_current("copy")
+            {
+                return Ok((true, DeployDiskAction::NoOp));
+            }
+            return Ok((
+                false,
+                DeployDiskAction::AdoptExistingCopy {
+                    existing_tree_oid: owner_dep.deployed_tree_oid.clone(),
+                },
+            ));
+        }
+
+        // Check if any target-only local file collides with an incoming library file (`CODEX-W8-W1-2`).
+        if !force_overwrite_diverged {
+            if let Some(ref t_obs) = target_obs {
+                let incoming_folded: HashSet<String> = center_obs
+                    .managed_manifest
+                    .content
+                    .iter()
+                    .chain(center_obs.managed_manifest.ignores.iter())
+                    .map(|f| safety::fold_name(&f.path))
+                    .collect();
+                let colliding: Vec<String> = t_obs
+                    .local_only_files
+                    .iter()
+                    .filter(|rel| incoming_folded.contains(&safety::fold_name(rel)))
+                    .cloned()
+                    .collect();
+                if !colliding.is_empty() {
+                    return Err(conflict_single(
+                        dest_path,
+                        format!(
+                            "incoming library files collide with target-only files ({})",
+                            colliding.join(", ")
+                        ),
+                        format!(
+                            "Refusing to refresh '{}': incoming library files would overwrite target-only files ({})",
+                            dest_path.display(),
+                            colliding.join(", ")
+                        ),
+                    ));
+                }
+            }
+        }
+
+        return Ok((
+            false,
+            DeployDiskAction::ReplaceCopy {
+                center_obs,
+                target_obs,
+                base_tree: observed.base_tree,
+            },
+        ));
     }
 
     // Recorded symlink / junction deployment.
     match disk_state {
         sync_engine::TargetState::RealDir
         | sync_engine::TargetState::RealFile
-        | sync_engine::TargetState::ForeignLink => {
-            return Err(conflict_single(
-                dest_path,
-                "does not match its recorded symlink deployment",
-                format!(
-                    "Refusing to overwrite '{}': recorded symlink was replaced by a foreign entry",
-                    dest_path.display()
-                ),
-            ));
-        }
+        | sync_engine::TargetState::ForeignLink => Err(conflict_single(
+            dest_path,
+            "does not match its recorded symlink deployment",
+            format!(
+                "Refusing to overwrite '{}': recorded symlink was replaced by a foreign entry",
+                dest_path.display()
+            ),
+        )),
         sync_engine::TargetState::LinkToSource => {
             let skipped_junction = fallback == sync_engine::LinkFallback::Copy
                 && sync_engine::entry_kind(dest_path)
                     .map_err(|e| AppError::io(format!("{e:#}")))?
                     == sync_engine::EntryKind::Junction;
-            let already_current = !skipped_junction
-                && desired_mode == sync_engine::SyncMode::Symlink
-                && existing_dep.enabled
-                && existing_dep.status == "ok";
-            Ok((Some(existing_dep.mode.clone()), already_current))
+            if !skipped_junction && desired_mode == sync_engine::SyncMode::Symlink {
+                if target_owns_row
+                    && owner_dep.enabled
+                    && owner_dep.status == "ok"
+                    && legacy_matches_current(&owner_dep.mode)
+                {
+                    Ok((true, DeployDiskAction::NoOp))
+                } else {
+                    Ok((false, DeployDiskAction::AdoptExistingLink))
+                }
+            } else {
+                Ok((
+                    false,
+                    DeployDiskAction::FreshWrite {
+                        prev_state: disk_state,
+                    },
+                ))
+            }
         }
-        sync_engine::TargetState::Absent => Ok((Some(existing_dep.mode.clone()), false)),
+        sync_engine::TargetState::Absent => Ok((
+            false,
+            DeployDiskAction::FreshWrite {
+                prev_state: sync_engine::TargetState::Absent,
+            },
+        )),
     }
 }
 
-/// Shared deploy implementation for standalone target directories (`AgentInstance`,
-/// `SharedDir`, `ProjectDir`, and `LinkedWorkspace`).
-pub(crate) fn deploy_to_standalone_target_dir(
+/// RAII guard for generic symlink/fresh-copy replacements retaining any
+/// previous on-disk entry until `finalize()` after SQLite commits.
+struct GenericReplaceGuard {
+    dest: PathBuf,
+    backup: Option<(PathBuf, sync_engine::TargetState)>,
+    placed_mode: sync_engine::SyncMode,
+    published_dir_inv: Option<FullInventory>,
+    finalized: bool,
+}
+
+impl GenericReplaceGuard {
+    fn finalize(mut self) {
+        self.finalized = true;
+        if let Some((backup_path, prev_state)) = self.backup.take() {
+            if let Err(err) = sync_engine::remove_classified_target(&backup_path, prev_state) {
+                log::warn!(
+                    "Deploy succeeded, but previous backup {} could not be removed: {err}",
+                    backup_path.display()
+                );
+            }
+        }
+    }
+
+    fn rollback(mut self) -> anyhow::Result<()> {
+        if self.finalized {
+            return Ok(());
+        }
+        self.finalized = true;
+        rollback_generic_publication(
+            &self.dest,
+            self.backup.take(),
+            self.placed_mode,
+            self.published_dir_inv.as_ref(),
+        )
+    }
+}
+
+impl Drop for GenericReplaceGuard {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            if let Err(err) = rollback_generic_publication(
+                &self.dest,
+                self.backup.take(),
+                self.placed_mode,
+                self.published_dir_inv.as_ref(),
+            ) {
+                log::error!("Deploy publication rollback failed: {err:#}");
+            }
+        }
+    }
+}
+
+/// Deferred two-phase publication handle that retains any previous on-disk
+/// entry as a sibling backup until `finalize()` is called AFTER `baselines.git`
+/// pinning and the single SQLite commit transaction succeed (`CODEX-W8-W1-5`).
+enum CommittedTargetPublication {
+    None,
+    DirSwap(CommittedDirSwap),
+    SymlinkSwap(CommittedSymlinkSwap),
+    GenericReplace(GenericReplaceGuard),
+}
+
+impl CommittedTargetPublication {
+    fn finalize(self) {
+        match self {
+            Self::None => {}
+            Self::DirSwap(swap) => swap.finalize(),
+            Self::SymlinkSwap(swap) => swap.finalize(),
+            Self::GenericReplace(guard) => guard.finalize(),
+        }
+    }
+
+    fn rollback(self) -> anyhow::Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::DirSwap(swap) => swap.rollback(),
+            Self::SymlinkSwap(swap) => swap.rollback(),
+            Self::GenericReplace(guard) => guard.rollback(),
+        }
+    }
+}
+
+fn rollback_generic_publication(
+    dest: &Path,
+    backup: Option<(PathBuf, sync_engine::TargetState)>,
+    placed_mode: sync_engine::SyncMode,
+    published_dir_inv: Option<&FullInventory>,
+) -> anyhow::Result<()> {
+    file_watcher::mute_self_writes(dest);
+    let current_kind = sync_engine::entry_kind(dest)?;
+    match (placed_mode, current_kind) {
+        (sync_engine::SyncMode::Symlink, sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction) => {
+            sync_engine::remove_classified_target(dest, sync_engine::TargetState::LinkToSource)?;
+        }
+        (sync_engine::SyncMode::Copy, sync_engine::EntryKind::Other) => {
+            if let Some(expected_inv) = published_dir_inv {
+                let matches = FullInventory::capture(dest)
+                    .map(|live| live == *expected_inv)
+                    .unwrap_or(false);
+                if !matches {
+                    if let Some((backup_path, _)) = backup {
+                        let preserved = safety::park_recovery_dir(
+                            dest.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("skill"),
+                            &backup_path,
+                            "deploy-recovery",
+                            "pre-deploy",
+                        );
+                        anyhow::bail!(
+                            "Deploy rollback preserved modified {} in place; prior entry saved at {}",
+                            dest.display(),
+                            preserved.display()
+                        );
+                    }
+                    anyhow::bail!(
+                        "Deploy rollback preserved externally modified newly placed {}",
+                        dest.display()
+                    );
+                }
+            }
+            std::fs::remove_dir_all(dest)?;
+        }
+        (_, sync_engine::EntryKind::Absent) => {}
+        (_, other) => {
+            anyhow::bail!(
+                "Deploy rollback refused to remove unexpected entry kind {:?} at {}",
+                other,
+                dest.display()
+            );
+        }
+    }
+
+    if let Some((backup_path, _)) = backup {
+        file_watcher::mute_self_writes(&backup_path);
+        sync_engine::rename_with_retry(&backup_path, dest)?;
+    }
+    Ok(())
+}
+
+fn publish_copy_replacement(
+    central_dir: &Path,
+    dest_path: &Path,
+    target_root: &Path,
+    relative_path: &str,
+    center_obs: &ObservedSkillDir,
+    target_obs: Option<&ObservedSkillDir>,
+    base_tree: Option<&DeploymentTreeData>,
+    force_overwrite_diverged: bool,
+) -> Result<(CommittedTargetPublication, Option<String>), AppError> {
+    let live_central_inv =
+        FullInventory::capture(central_dir).map_err(|e| AppError::io(format!("{e:#}")))?;
+    if live_central_inv != center_obs.inventory {
+        return Err(AppError::io(format!(
+            "Deploy stopped: library directory {} changed externally while staging; retry",
+            central_dir.display()
+        )));
+    }
+
+    safety::ensure_no_symlink_ancestors(target_root, relative_path)
+        .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
+    if let Some(parent) = dest_path.parent() {
+        file_watcher::mute_self_writes(parent);
+        std::fs::create_dir_all(parent).map_err(|e| AppError::io(format!("{e:#}")))?;
+    }
+
+    let stage =
+        StagedTargetSync::new_sibling(dest_path).map_err(|e| AppError::io(format!("{e:#}")))?;
+    let staged = stage.contents();
+    center_obs
+        .write_managed_to(&staged)
+        .map_err(|e| AppError::io(format!("{e:#}")))?;
+
+    // Snapshot managed tree BEFORE carrying over target-side local-only files so
+    // secrets/notes never leak into `baselines.git`.
+    let tree_oid = if can_use_base_store() {
+        Some(
+            baseline::write_deployment_tree_from_entries(&center_obs.managed_tree_entries())
+                .map_err(|e| AppError::io(format!("{e:#}")))?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(t_obs) = target_obs {
+        safety::carry_over_local_only_files(dest_path, &staged, &t_obs.local_only_files)
+            .map_err(|e| AppError::io(format!("{e:#}")))?;
+        safety::preserve_shared_dir_modes(dest_path, &staged)
+            .map_err(|e| AppError::io(format!("{e:#}")))?;
+        if !force_overwrite_diverged {
+            let base_ignores = base_tree.map(target_sync::ignore_files_from_tree);
+            let base_content = base_tree.map(|t| t.content_manifest.as_slice());
+            ensure_replacement_keeps_local_only(
+                "Deploy skill to target",
+                dest_path,
+                &staged,
+                base_ignores.as_deref(),
+                base_content,
+                CheckFiles::ReplacedOrDeleted,
+            )
+            .map_err(|e| conflict_single(dest_path, "local-only file conflict", format!("{e:#}")))?;
+        }
+
+        let committed = safety::swap_dir_checked_deferred(
+            &staged,
+            dest_path,
+            &t_obs.inventory,
+            "Deploy skill to target",
+        )
+        .map_err(|e| AppError::io(format!("{e:#}")))?;
+        drop(stage);
+        Ok((CommittedTargetPublication::DirSwap(committed), tree_oid))
+    } else {
+        let committed =
+            safety::place_new_dir_checked_deferred(&staged, dest_path, "Deploy skill to target")
+                .map_err(|e| AppError::io(format!("{e:#}")))?;
+        drop(stage);
+        Ok((CommittedTargetPublication::DirSwap(committed), tree_oid))
+    }
+}
+
+fn publish_fresh_entry(
+    central_dir: &Path,
+    dest_path: &Path,
+    target_root: &Path,
+    relative_path: &str,
+    desired_mode: sync_engine::SyncMode,
+    fallback: sync_engine::LinkFallback,
+    prev_state: sync_engine::TargetState,
+) -> Result<(CommittedTargetPublication, sync_engine::SyncMode, Option<String>), AppError> {
+    safety::ensure_no_symlink_ancestors(target_root, relative_path)
+        .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
+    if let Some(parent) = dest_path.parent() {
+        file_watcher::mute_self_writes(parent);
+        std::fs::create_dir_all(parent).map_err(|e| AppError::io(format!("{e:#}")))?;
+    }
+
+    if desired_mode == sync_engine::SyncMode::Symlink {
+        let staged_link = skill_placement::staged_sibling(dest_path);
+        file_watcher::mute_self_writes(&staged_link);
+        if sync_engine::create_dir_link_only(central_dir, &staged_link, fallback).is_ok() {
+            let backup = if prev_state != sync_engine::TargetState::Absent {
+                let bak = safety::backup_sibling(dest_path);
+                file_watcher::mute_self_writes(&bak);
+                file_watcher::mute_self_writes(dest_path);
+                if let Err(err) = sync_engine::rename_with_retry(dest_path, &bak) {
+                    let _ = sync_engine::remove_target(&staged_link);
+                    return Err(AppError::io(format!(
+                        "Failed to set aside {}: {err}",
+                        dest_path.display()
+                    )));
+                }
+                Some((bak, prev_state))
+            } else {
+                None
+            };
+            file_watcher::mute_self_writes(dest_path);
+            if let Err(err) = sync_engine::rename_noreplace(&staged_link, dest_path) {
+                let _ = sync_engine::remove_target(&staged_link);
+                if let Some((ref bak, _)) = backup {
+                    let _ = sync_engine::rename_with_retry(bak, dest_path);
+                }
+                return Err(AppError::io(format!(
+                    "Failed to place symlink at {}: {err}",
+                    dest_path.display()
+                )));
+            }
+            return Ok((
+                CommittedTargetPublication::GenericReplace(GenericReplaceGuard {
+                    dest: dest_path.to_path_buf(),
+                    backup,
+                    placed_mode: sync_engine::SyncMode::Symlink,
+                    published_dir_inv: None,
+                    finalized: false,
+                }),
+                sync_engine::SyncMode::Symlink,
+                None,
+            ));
+        }
+        let _ = sync_engine::remove_target(&staged_link);
+        // Symlink/junction creation unavailable on this host: degrade cleanly to Copy.
+    }
+
+    let center_obs =
+        ObservedSkillDir::capture(central_dir, None).map_err(|e| AppError::io(format!("{e:#}")))?;
+    center_obs
+        .ensure_no_protected("Deploy skill to target (library)", central_dir)
+        .map_err(|e| conflict_single(central_dir, "protected entries", format!("{e:#}")))?;
+
+    let stage =
+        StagedTargetSync::new_sibling(dest_path).map_err(|e| AppError::io(format!("{e:#}")))?;
+    let staged = stage.contents();
+    center_obs
+        .write_managed_to(&staged)
+        .map_err(|e| AppError::io(format!("{e:#}")))?;
+
+    let tree_oid = if can_use_base_store() {
+        Some(
+            baseline::write_deployment_tree_from_entries(&center_obs.managed_tree_entries())
+                .map_err(|e| AppError::io(format!("{e:#}")))?,
+        )
+    } else {
+        None
+    };
+
+    if prev_state == sync_engine::TargetState::Absent {
+        let committed =
+            safety::place_new_dir_checked_deferred(&staged, dest_path, "Deploy skill to target")
+                .map_err(|e| AppError::io(format!("{e:#}")))?;
+        drop(stage);
+        return Ok((
+            CommittedTargetPublication::DirSwap(committed),
+            sync_engine::SyncMode::Copy,
+            tree_oid,
+        ));
+    }
+
+    let published_inv =
+        FullInventory::capture(&staged).map_err(|e| AppError::io(format!("{e:#}")))?;
+    let bak = safety::backup_sibling(dest_path);
+    file_watcher::mute_self_writes(&bak);
+    file_watcher::mute_self_writes(dest_path);
+    sync_engine::rename_with_retry(dest_path, &bak).map_err(|e| {
+        AppError::io(format!(
+            "Failed to set aside {}: {e}",
+            dest_path.display()
+        ))
+    })?;
+    if let Err(err) = sync_engine::rename_noreplace(&staged, dest_path) {
+        let _ = sync_engine::rename_with_retry(&bak, dest_path);
+        return Err(AppError::io(format!(
+            "Failed to place copy at {}: {err}",
+            dest_path.display()
+        )));
+    }
+    drop(stage);
+    Ok((
+        CommittedTargetPublication::GenericReplace(GenericReplaceGuard {
+            dest: dest_path.to_path_buf(),
+            backup: Some((bak, prev_state)),
+            placed_mode: sync_engine::SyncMode::Copy,
+            published_dir_inv: Some(published_inv),
+            finalized: false,
+        }),
+        sync_engine::SyncMode::Copy,
+        tree_oid,
+    ))
+}
+
+fn execute_deploy_plan(
     store: &SkillStore,
     skill: &SkillRecord,
     target: &DeploymentTargetRecord,
-    opts: TargetDeployOptions,
+    is_unseeded_shared: bool,
+    opts: &TargetDeployOptions,
+    plan: UnifiedDeployPlan,
 ) -> Result<TargetDeployOutcome, AppError> {
-    if opts.dry_run {
-        let plan = plan_standalone_deploy(store, skill, target, &opts)?;
-        return Ok(TargetDeployOutcome {
-            ok: true,
-            dry_run: true,
-            changed: !plan.already_current,
-            skill_id: skill.id.clone(),
-            skill_name: skill.name.clone(),
-            target_id: target.id.clone(),
-            target_display_name: target.display_name.clone(),
-            target_kind: target.kind,
-            deployment_id: plan.owned_dep.as_ref().map(|d| d.id.clone()),
-            relative_path: plan.relative_path,
-            target_path: plan.dest_path.to_string_lossy().to_string(),
-            mode: plan.desired_mode.as_str().to_string(),
-            deployed_tree_oid: plan
-                .owned_dep
-                .as_ref()
-                .and_then(|d| d.deployed_tree_oid.clone()),
-            identity_warnings: plan.identity_warnings,
-        });
-    }
-
-    let _lock = TargetMutationLock::acquire(&target.id, "deploy skill to target")
-        .map_err(|e| AppError::io(format!("{e:#}")))?;
-
-    // Re-plan under `TargetMutationLock` to close any check-then-act race.
-    let plan = plan_standalone_deploy(store, skill, target, &opts)?;
-
     if plan.already_current {
         let existing = plan.owned_dep.as_ref();
         return Ok(TargetDeployOutcome {
@@ -762,20 +1819,97 @@ pub(crate) fn deploy_to_standalone_target_dir(
         });
     }
 
-    let policy = match plan.replace_policy_mode.as_deref() {
-        Some(mode) => sync_engine::ReplacePolicy::Recorded { mode },
-        None => sync_engine::ReplacePolicy::NoClobber,
+    let target_root = Path::new(&plan.effective_skills_dir);
+    let (publication, actual_mode, tree_oid) = match plan.disk_action {
+        DeployDiskAction::NoOp => unreachable!("handled above"),
+        DeployDiskAction::AdoptExistingLink => (
+            CommittedTargetPublication::None,
+            sync_engine::SyncMode::Symlink,
+            None,
+        ),
+        DeployDiskAction::AdoptExistingCopy { existing_tree_oid } => {
+            let resolved_oid = match existing_tree_oid {
+                Some(oid) => Some(oid),
+                None if can_use_base_store() => Some(
+                    baseline::write_managed_deployment_tree(&plan.dest_path)
+                        .map_err(|e| AppError::io(format!("{e:#}")))?,
+                ),
+                None => None,
+            };
+            (
+                CommittedTargetPublication::None,
+                sync_engine::SyncMode::Copy,
+                resolved_oid,
+            )
+        }
+        DeployDiskAction::ReplaceCopy {
+            center_obs,
+            target_obs,
+            base_tree,
+        } => {
+            let (pub_guard, oid) = publish_copy_replacement(
+                &plan.central_dir,
+                &plan.dest_path,
+                target_root,
+                &plan.relative_path,
+                &center_obs,
+                target_obs.as_ref(),
+                base_tree.as_ref(),
+                opts.force_overwrite_diverged,
+            )?;
+            (pub_guard, sync_engine::SyncMode::Copy, oid)
+        }
+        DeployDiskAction::ConvertCopyToSymlink {
+            center_obs,
+            target_obs,
+            base_tree,
+        } => match target_obs {
+            Some(ref t_obs) => match safety::swap_dir_with_symlink_deferred(
+                &plan.central_dir,
+                &plan.dest_path,
+                &t_obs.inventory,
+                plan.fallback,
+            ) {
+                Ok(swap) => (
+                    CommittedTargetPublication::SymlinkSwap(swap),
+                    sync_engine::SyncMode::Symlink,
+                    None,
+                ),
+                Err(_) => {
+                    // Symlink/junction unavailable on host; fall back safely to copy refresh.
+                    let (pub_guard, oid) = publish_copy_replacement(
+                        &plan.central_dir,
+                        &plan.dest_path,
+                        target_root,
+                        &plan.relative_path,
+                        &center_obs,
+                        Some(t_obs),
+                        base_tree.as_ref(),
+                        opts.force_overwrite_diverged,
+                    )?;
+                    (pub_guard, sync_engine::SyncMode::Copy, oid)
+                }
+            },
+            None => publish_fresh_entry(
+                &plan.central_dir,
+                &plan.dest_path,
+                target_root,
+                &plan.relative_path,
+                sync_engine::SyncMode::Symlink,
+                plan.fallback,
+                sync_engine::TargetState::Absent,
+            )?,
+        },
+        DeployDiskAction::FreshWrite { prev_state } => publish_fresh_entry(
+            &plan.central_dir,
+            &plan.dest_path,
+            target_root,
+            &plan.relative_path,
+            plan.desired_mode,
+            plan.fallback,
+            prev_state,
+        )?,
     };
-
-    file_watcher::mute_self_writes(&plan.dest_path);
-    let deployed = sync_engine::deploy_skill_with_fallback(
-        &plan.central_dir,
-        &plan.dest_path,
-        plan.desired_mode,
-        policy,
-        plan.fallback,
-    )
-    .map_err(map_deploy_err)?;
 
     let deployment_id = plan
         .owned_dep
@@ -787,19 +1921,170 @@ pub(crate) fn deploy_to_standalone_target_dir(
         .ok()
         .or_else(|| skill.content_hash.clone());
 
-    let saved = persist_standalone_deployment(
-        store,
-        &deployment_id,
-        skill,
-        target,
-        &plan.relative_path,
-        &plan.dest_path,
-        &deployed,
-        source_hash,
-        now,
-    )?;
+    // Phase 2: pin `baselines.git` refs for primary AND all same-skill sibling readers.
+    let mut ref_pins: Vec<(String, CommittedRefPin)> = Vec::new();
+    if actual_mode == sync_engine::SyncMode::Copy {
+        if let Some(oid) = tree_oid.as_deref() {
+            let mut pin_ids: Vec<String> = vec![deployment_id.clone()];
+            for sib in &plan.sibling_deps {
+                if !pin_ids.contains(&sib.id) {
+                    pin_ids.push(sib.id.clone());
+                }
+            }
+            for pid in pin_ids {
+                match CommittedRefPin::pin(&pid, oid) {
+                    Ok(pin) => ref_pins.push((pid, pin)),
+                    Err(err) => {
+                        for (_, prev_pin) in ref_pins {
+                            let _ = prev_pin.rollback();
+                        }
+                        let _ = publication.rollback();
+                        return Err(AppError::io(format!("{err:#}")));
+                    }
+                }
+            }
+        }
+    }
 
-    retire_stale_target_entries(store, target, &plan.relative_path)?;
+    let primary_record = DeploymentRecord {
+        id: deployment_id.clone(),
+        skill_id: skill.id.clone(),
+        target_id: target.id.clone(),
+        relative_path: plan.relative_path.clone(),
+        target_path: plan.dest_path.to_string_lossy().to_string(),
+        mode: actual_mode.as_str().to_string(),
+        enabled: true,
+        status: "ok".to_string(),
+        synced_at: Some(now),
+        last_error: None,
+        source_hash: source_hash.clone(),
+        deployed_tree_oid: if actual_mode == sync_engine::SyncMode::Copy {
+            tree_oid.clone()
+        } else {
+            None
+        },
+    };
+
+    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&plan.effective_skills_dir);
+
+    // Phase 3: single atomic SQLite commit transaction (`CODEX-W8-W1-5`).
+    let db_result = store.in_write_transaction(|conn| {
+        if is_unseeded_shared {
+            target_registry::upsert_deployment_target_in_conn(conn, target)?;
+        }
+
+        let saved = target_registry::upsert_deployment_in_conn(conn, &primary_record, true)
+            .map_err(anyhow_to_rusqlite)?;
+
+        if target.kind == TargetKind::GlobalAgent && target.instance_key.is_none() {
+            conn.execute(
+                "INSERT OR REPLACE INTO skill_targets (
+                    id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    saved.id,
+                    saved.skill_id,
+                    target.agent_key,
+                    saved.target_path,
+                    saved.mode,
+                    saved.status,
+                    saved.synced_at,
+                    saved.last_error,
+                    saved.source_hash,
+                ],
+            )?;
+        }
+
+        // Synchronize sibling physical readers sharing this slot (`CODEX-W8-W1-3`).
+        for sib in &plan.sibling_deps {
+            let updated_sib = DeploymentRecord {
+                mode: saved.mode.clone(),
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: source_hash.clone(),
+                deployed_tree_oid: saved.deployed_tree_oid.clone(),
+                ..sib.clone()
+            };
+            let saved_sib = target_registry::upsert_deployment_in_conn(conn, &updated_sib, true)
+                .map_err(anyhow_to_rusqlite)?;
+
+            if let Some(sib_target) =
+                target_registry::get_deployment_target_in_conn(conn, &saved_sib.target_id)?
+            {
+                if sib_target.kind == TargetKind::GlobalAgent && sib_target.instance_key.is_none() {
+                    conn.execute(
+                        "UPDATE skill_targets
+                         SET mode = ?1, status = 'ok', synced_at = ?2, last_error = NULL, source_hash = ?3
+                         WHERE skill_id = ?4 AND tool = ?5",
+                        params![
+                            saved_sib.mode,
+                            now,
+                            source_hash,
+                            saved_sib.skill_id,
+                            sib_target.agent_key,
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        // Retire non-`ExternalOwned` target_entries for this slot (`CODEX-W8-W1-8`).
+        retire_stale_target_entries_in_conn(
+            conn,
+            target,
+            Path::new(&plan.effective_skills_dir),
+            &plan.relative_path,
+            case_insensitive,
+        )?;
+
+        if let Some(ref project_id) = target.project_id {
+            crate::commands::projects::bump_project_reconcile_epoch_in_conn(conn, project_id)?;
+        }
+
+        Ok(saved)
+    });
+
+    let saved = match db_result {
+        Ok(saved) => saved,
+        Err(err) => {
+            for (_, pin) in ref_pins {
+                let _ = pin.rollback();
+            }
+            let _ = publication.rollback();
+            return Err(AppError::db(err));
+        }
+    };
+
+    // Phase 4: finalize pins, disk backup, and lock-aware active preset toggle.
+    if actual_mode == sync_engine::SyncMode::Copy {
+        for (pid, pin) in ref_pins {
+            if pid == deployment_id && saved.id != deployment_id {
+                let _ = pin.rollback();
+                if let Some(oid) = tree_oid.as_deref() {
+                    let _ = baseline::pin_deployment_tree(&saved.id, oid);
+                }
+            } else {
+                pin.finalize();
+            }
+        }
+    } else if can_use_base_store() {
+        baseline::forget_deployment_tree(&saved.id);
+        for sib in &plan.sibling_deps {
+            baseline::forget_deployment_tree(&sib.id);
+        }
+    }
+
+    publication.finalize();
+
+    if target.kind == TargetKind::GlobalAgent && target.instance_key.is_none() {
+        scenario_service::set_active_preset_tool_toggles_unlocked(
+            store,
+            &[skill.id.clone()],
+            &[target.agent_key.clone()],
+            true,
+        )?;
+    }
 
     Ok(TargetDeployOutcome {
         ok: true,
@@ -819,160 +2104,292 @@ pub(crate) fn deploy_to_standalone_target_dir(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn persist_standalone_deployment(
-    store: &SkillStore,
-    deployment_id: &str,
-    skill: &SkillRecord,
+fn retire_stale_target_entries_in_conn(
+    conn: &rusqlite::Connection,
     target: &DeploymentTargetRecord,
+    skills_root: &Path,
     relative_path: &str,
-    dest_path: &Path,
-    deployed: &sync_engine::Deployment,
-    source_hash: Option<String>,
-    now: i64,
-) -> Result<DeploymentRecord, AppError> {
-    let mut record = DeploymentRecord {
-        id: deployment_id.to_string(),
-        skill_id: skill.id.clone(),
-        target_id: target.id.clone(),
-        relative_path: relative_path.to_string(),
-        target_path: dest_path.to_string_lossy().to_string(),
-        mode: deployed.mode.as_str().to_string(),
-        enabled: true,
-        status: "ok".to_string(),
-        synced_at: Some(now),
-        last_error: None,
-        source_hash,
-        deployed_tree_oid: None,
-    };
-
-    if deployed.mode == sync_engine::SyncMode::Copy {
-        let tree_oid = match deployed.written_tree_oid.clone() {
-            Some(oid) => Some(oid),
-            None if can_use_base_store() => Some(
-                baseline::write_managed_deployment_tree(dest_path)
-                    .map_err(|e| AppError::io(format!("{e:#}")))?,
-            ),
-            None => None,
-        };
-
-        let ref_pin = match tree_oid.as_deref() {
-            Some(oid) => Some(
-                baseline::CommittedRefPin::pin(deployment_id, oid)
-                    .map_err(|e| AppError::io(format!("{e:#}")))?,
-            ),
-            None => None,
-        };
-
-        record.deployed_tree_oid = tree_oid.clone();
-        let saved = store.upsert_deployment(&record).map_err(AppError::db)?;
-
-        if let Some(pin) = ref_pin {
-            if saved.id == deployment_id {
-                pin.finalize();
-            } else {
-                let _ = pin.rollback();
-                if let Some(oid) = tree_oid.as_deref() {
-                    baseline::pin_deployment_tree(&saved.id, oid)
-                        .map_err(|e| AppError::io(format!("{e:#}")))?;
-                }
-            }
-        }
-        return Ok(saved);
-    }
-
-    let saved = store.upsert_deployment(&record).map_err(AppError::db)?;
-    if can_use_base_store() {
-        baseline::forget_deployment_tree(&saved.id);
-    }
-    Ok(saved)
-}
-
-fn retire_stale_target_entries(
-    store: &SkillStore,
-    target: &DeploymentTargetRecord,
-    relative_path: &str,
-) -> Result<(), AppError> {
-    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&target.skills_dir);
-    let skills_root = Path::new(&target.skills_dir);
-    let entries = store
-        .list_target_entries(Some(&target.id))
-        .map_err(AppError::db)?;
-
+    case_insensitive: bool,
+) -> rusqlite::Result<()> {
+    let entries = target_registry::list_target_entries_in_conn(conn, Some(&target.id))?;
     for entry in entries {
+        if entry.user_disposition == UserDisposition::ExternalOwned {
+            continue;
+        }
         if target_registry::same_target_relative_path(
             Some(skills_root),
             &entry.relative_path,
             relative_path,
             case_insensitive,
         ) {
-            store.delete_target_entry(&entry.id).map_err(AppError::db)?;
+            target_registry::delete_target_entry_in_conn(conn, &entry.id)?;
         }
     }
     Ok(())
 }
 
-struct StandaloneUndeployPlan {
-    dep: DeploymentRecord,
+// ── unified undeploy planning & execution ──
+
+struct UndeployPlacementItem {
+    dep_id: String,
+    from_unified: bool,
+    relative_path: String,
     dest_path: PathBuf,
+    active_root: PathBuf,
     disk_state: sync_engine::TargetState,
+    has_surviving_reader: bool,
 }
 
-fn plan_standalone_undeploy(
+struct UnifiedUndeployPlan {
+    items: Vec<UndeployPlacementItem>,
+    delete_legacy_tool: Option<String>,
+}
+
+fn resolve_undeploy_root<'a>(
+    target: &'a DeploymentTargetRecord,
+    effective_skills_dir: &'a str,
+    dep: &DeploymentRecord,
+) -> (&'static str, &'a str) {
+    if !dep.enabled {
+        if let Some(ref disabled_dir) = target.disabled_dir {
+            if !disabled_dir.trim().is_empty()
+                && target_registry::strip_lexical_prefix(&dep.target_path, disabled_dir).is_some()
+            {
+                return ("disabled_dir", disabled_dir.as_str());
+            }
+        }
+    }
+    ("skills_dir", effective_skills_dir)
+}
+
+fn plan_target_undeploy(
     store: &SkillStore,
     skill: &SkillRecord,
     target: &DeploymentTargetRecord,
     opts: &TargetUndeployOptions,
-) -> Result<Option<StandaloneUndeployPlan>, AppError> {
-    let deployments = store
+) -> Result<Option<UnifiedUndeployPlan>, AppError> {
+    let effective_skills_dir = effective_target_skills_dir(store, target);
+    let mut matched_deps: Vec<DeploymentRecord> = store
         .list_deployments_for_target(&target.id)
-        .map_err(AppError::db)?;
-    let Some(dep) = deployments
-        .iter()
-        .find(|d| d.skill_id == skill.id && d.enabled)
-        .or_else(|| deployments.iter().find(|d| d.skill_id == skill.id))
-        .cloned()
-    else {
-        return Ok(None);
+        .map_err(AppError::db)?
+        .into_iter()
+        .filter(|d| d.skill_id == skill.id)
+        .collect();
+    matched_deps.sort_by(|a, b| a.relative_path.cmp(&b.relative_path).then_with(|| a.id.cmp(&b.id)));
+
+    let all_legacy_targets = store.get_all_targets().map_err(AppError::db)?;
+    let legacy_for_tool: Option<&SkillTargetRecord> = if target.kind == TargetKind::GlobalAgent {
+        all_legacy_targets
+            .iter()
+            .find(|t| t.skill_id == skill.id && t.tool == target.agent_key)
+    } else {
+        None
     };
 
-    ensure_wsl_running_app_err(&dep.target_path)?;
-
-    let dest_path = safety::validated_target_path(target, &dep.relative_path, &dep.target_path)
-        .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
-
-    let central_dir = PathBuf::from(&skill.central_path);
-    let disk_state = sync_engine::classify_target(&dest_path, Some(&central_dir))
-        .map_err(|e| AppError::io(format!("{e:#}")))?;
-
-    if disk_state != sync_engine::TargetState::Absent {
-        deployment_diagnostics::ensure_removal_preserves_central_library(
-            &dest_path,
-            Some(&central_dir),
-        )
-        .map_err(|e| {
-            conflict_single(
-                &dest_path,
-                "overlaps central library storage",
-                format!("{e:#}"),
-            )
-        })?;
-
-        verify_undeploy_disk_ownership(&dep, target, skill, &dest_path, disk_state, opts)?;
+    // Secondary legacy global targets (`target.instance_key.is_some()`) NEVER fall back
+    // to another root's legacy `skill_targets` row (`CODEX-W8-W1-4`).
+    let mut synthetic_legacy_dep: Option<DeploymentRecord> = None;
+    if matched_deps.is_empty() {
+        if target.kind == TargetKind::GlobalAgent && target.instance_key.is_none() {
+            if let Some(leg) = legacy_for_tool {
+                if target_registry::strip_lexical_prefix(&leg.target_path, &effective_skills_dir)
+                    .is_some()
+                {
+                    let rel = target_registry::derive_relative_path(
+                        &effective_skills_dir,
+                        &leg.target_path,
+                    );
+                    synthetic_legacy_dep = Some(DeploymentRecord {
+                        id: leg.id.clone(),
+                        skill_id: leg.skill_id.clone(),
+                        target_id: target.id.clone(),
+                        relative_path: rel,
+                        target_path: leg.target_path.clone(),
+                        mode: leg.mode.clone(),
+                        enabled: true,
+                        status: leg.status.clone(),
+                        synced_at: leg.synced_at,
+                        last_error: leg.last_error.clone(),
+                        source_hash: leg.source_hash.clone(),
+                        deployed_tree_oid: None,
+                    });
+                }
+            }
+        }
+        if synthetic_legacy_dep.is_none() {
+            return Ok(None);
+        }
     }
 
-    Ok(Some(StandaloneUndeployPlan {
-        dep,
-        dest_path,
-        disk_state,
+    let all_deployments = skill_identity::list_all_deployments_from_store(store)?;
+    let mut parent_memo: HashMap<PathBuf, String> = HashMap::new();
+
+    let removing_ids: HashSet<String> = matched_deps.iter().map(|d| d.id.clone()).collect();
+    let removing_entries: Vec<(DeploymentRecord, bool)> = if let Some(leg_dep) = synthetic_legacy_dep
+    {
+        vec![(leg_dep, false)]
+    } else {
+        matched_deps.into_iter().map(|d| (d, true)).collect()
+    };
+
+    let removing_phys_keys: HashSet<String> = removing_entries
+        .iter()
+        .map(|(d, _)| skill_identity::physical_entry_key(Path::new(&d.target_path), &mut parent_memo))
+        .collect();
+
+    // Decide whether the legacy `skill_targets` row for `(skill.id, tool)` should be removed.
+    let delete_legacy_tool = if target.kind == TargetKind::GlobalAgent {
+        match legacy_for_tool {
+            Some(leg) => {
+                let leg_key =
+                    skill_identity::physical_entry_key(Path::new(&leg.target_path), &mut parent_memo);
+                let matches_removed_path = removing_phys_keys.contains(&leg_key);
+                let other_global_remains = all_deployments.iter().any(|other| {
+                    !removing_ids.contains(&other.id)
+                        && other.skill_id == skill.id
+                        && other.target_id != target.id
+                        && store
+                            .get_deployment_target(&other.target_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|t| {
+                                t.kind == TargetKind::GlobalAgent && t.agent_key == target.agent_key
+                            })
+                });
+                if matches_removed_path
+                    || (target.instance_key.is_none() && !other_global_remains)
+                {
+                    Some(target.agent_key.clone())
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let central_dir = PathBuf::from(&skill.central_path);
+    let mut items = Vec::with_capacity(removing_entries.len());
+
+    for (dep, from_unified) in removing_entries {
+        ensure_wsl_running_app_err(&dep.target_path)?;
+        let (root_label, active_root_str) =
+            resolve_undeploy_root(target, &effective_skills_dir, &dep);
+        ensure_wsl_running_app_err(active_root_str)?;
+
+        let dest_path = safety::validated_target_path_under_root(
+            &target.id,
+            root_label,
+            active_root_str,
+            &dep.relative_path,
+            &dep.target_path,
+        )
+        .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
+
+        let dest_key = skill_identity::physical_entry_key(&dest_path, &mut parent_memo);
+
+        // Unified cross-target survivor check across BOTH `deployments` and `skill_targets`
+        // (`AGY-W8-W1-1`, `CODEX-W8-W1-3`, `CODEX-W8-W1-10`).
+        let other_unified_survives = all_deployments.iter().any(|other| {
+            !removing_ids.contains(&other.id)
+                && skill_identity::physical_entry_key(
+                    Path::new(&other.target_path),
+                    &mut parent_memo,
+                ) == dest_key
+        });
+        let other_legacy_survives = all_legacy_targets.iter().any(|other| {
+            let excluded = delete_legacy_tool
+                .as_deref()
+                .is_some_and(|tool| other.skill_id == skill.id && other.tool == tool);
+            !excluded
+                && skill_identity::physical_entry_key(
+                    Path::new(&other.target_path),
+                    &mut parent_memo,
+                ) == dest_key
+        });
+        let has_surviving_reader = other_unified_survives || other_legacy_survives;
+
+        let disk_state = if has_surviving_reader {
+            sync_engine::TargetState::Absent
+        } else {
+            sync_engine::classify_target(&dest_path, Some(&central_dir))
+                .map_err(|e| AppError::io(format!("{e:#}")))?
+        };
+
+        if !has_surviving_reader && disk_state != sync_engine::TargetState::Absent {
+            deployment_diagnostics::ensure_removal_preserves_central_library(
+                &dest_path,
+                Some(&central_dir),
+            )
+            .map_err(|e| {
+                conflict_single(
+                    &dest_path,
+                    "overlaps central library storage",
+                    format!("{e:#}"),
+                )
+            })?;
+
+            // Vendor protection guard on undeploy across ALL target kinds (`CODEX-W8-W1-8`).
+            check_target_protection_guard(
+                &effective_skills_dir,
+                &target.display_name,
+                &dep.relative_path,
+                &dest_path,
+                &central_dir,
+                skill,
+                "undeploy",
+            )?;
+            if active_root_str != effective_skills_dir {
+                check_target_protection_guard(
+                    active_root_str,
+                    &target.display_name,
+                    &dep.relative_path,
+                    &dest_path,
+                    &central_dir,
+                    skill,
+                    "undeploy",
+                )?;
+            }
+
+            verify_undeploy_disk_ownership(
+                &dep,
+                target,
+                skill,
+                &dest_path,
+                root_label,
+                active_root_str,
+                disk_state,
+                opts,
+            )?;
+        }
+
+        items.push(UndeployPlacementItem {
+            dep_id: dep.id,
+            from_unified,
+            relative_path: dep.relative_path,
+            dest_path,
+            active_root: PathBuf::from(active_root_str),
+            disk_state,
+            has_surviving_reader,
+        });
+    }
+
+    Ok(Some(UnifiedUndeployPlan {
+        items,
+        delete_legacy_tool,
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_undeploy_disk_ownership(
     dep: &DeploymentRecord,
     target: &DeploymentTargetRecord,
     skill: &SkillRecord,
     dest_path: &Path,
+    root_label: &str,
+    active_root: &str,
     disk_state: sync_engine::TargetState,
     opts: &TargetUndeployOptions,
 ) -> Result<(), AppError> {
@@ -1013,32 +2430,49 @@ fn verify_undeploy_disk_ownership(
         ));
     }
 
-    let obs = target_sync::observe_deployment_for_redundancy(dep, target, skill)
-        .map_err(|e| AppError::io(format!("{e:#}")))?;
+    let observed = target_sync::observe_deployment_for_deploy(
+        dep,
+        target,
+        skill,
+        Some((root_label, active_root)),
+    )
+    .map_err(|e| AppError::io(format!("{e:#}")))?;
+
+    let (has_local_only, local_only_files, protected_entries) = match observed.target_obs {
+        Some(obs) => (
+            obs.has_local_only_files(),
+            obs.local_only_files,
+            obs.protected_entries,
+        ),
+        None => (false, Vec::new(), Vec::new()),
+    };
 
     let has_unpushed_edits = matches!(
-        obs.status.state,
+        observed.status.state,
         TargetSyncState::TargetEdited
             | TargetSyncState::Diverged
             | TargetSyncState::DivergedNoBase
     );
     if !opts.allow_discard_unpushed_copy_edits
-        && (has_unpushed_edits || obs.has_local_only_files || !obs.protected_entries.is_empty())
+        && (has_unpushed_edits || has_local_only || !protected_entries.is_empty())
     {
         let mut reasons = Vec::new();
         if has_unpushed_edits {
-            reasons.push(format!("unpushed copy edits ({})", obs.status.state.as_str()));
-        }
-        if obs.has_local_only_files {
             reasons.push(format!(
-                "target-only ignored files ({})",
-                obs.local_only_files.join(", ")
+                "unpushed copy edits ({})",
+                observed.status.state.as_str()
             ));
         }
-        if !obs.protected_entries.is_empty() {
+        if has_local_only {
+            reasons.push(format!(
+                "target-only ignored files ({})",
+                local_only_files.join(", ")
+            ));
+        }
+        if !protected_entries.is_empty() {
             reasons.push(format!(
                 "protected entries ({})",
-                obs.protected_entries.join(", ")
+                protected_entries.join(", ")
             ));
         }
         let reason_text = reasons.join("; ");
@@ -1055,58 +2489,171 @@ fn verify_undeploy_disk_ownership(
     Ok(())
 }
 
-/// Shared undeploy implementation for standalone target directories (`AgentInstance`,
-/// `SharedDir`, `ProjectDir`, and `LinkedWorkspace`).
-pub(crate) fn undeploy_from_standalone_target_dir(
+/// Set-aside backup guard for two-phase undeploy (`CODEX-W8-W1-5`): restores
+/// `backup -> dest` if the SQLite delete transaction fails.
+struct PendingUndeployRemoval {
+    dest: PathBuf,
+    backup: PathBuf,
+    active_root: PathBuf,
+    disk_state: sync_engine::TargetState,
+    finalized: bool,
+}
+
+impl PendingUndeployRemoval {
+    fn set_aside(
+        dest: &Path,
+        active_root: &Path,
+        disk_state: sync_engine::TargetState,
+    ) -> Result<Self, AppError> {
+        let backup = safety::backup_sibling(dest);
+        file_watcher::mute_self_writes(&backup);
+        file_watcher::mute_self_writes(dest);
+        sync_engine::rename_with_retry(dest, &backup).map_err(|e| {
+            AppError::io(format!(
+                "Failed to set aside {} for undeploy: {e}",
+                dest.display()
+            ))
+        })?;
+        Ok(Self {
+            dest: dest.to_path_buf(),
+            backup,
+            active_root: active_root.to_path_buf(),
+            disk_state,
+            finalized: false,
+        })
+    }
+
+    fn finalize(mut self) {
+        self.finalized = true;
+        file_watcher::mute_self_writes(&self.backup);
+        if let Err(err) = sync_engine::remove_classified_target(&self.backup, self.disk_state) {
+            log::warn!(
+                "Undeploy committed for {}, but backup {} could not be removed: {err}",
+                self.dest.display(),
+                self.backup.display()
+            );
+        }
+        prune_empty_parents_up_to(self.dest.parent(), &self.active_root);
+    }
+
+    fn rollback(mut self) {
+        self.finalized = true;
+        file_watcher::mute_self_writes(&self.backup);
+        file_watcher::mute_self_writes(&self.dest);
+        if let Err(err) = sync_engine::rename_with_retry(&self.backup, &self.dest) {
+            log::error!(
+                "Undeploy rollback failed restoring {} from {}: {err}",
+                self.dest.display(),
+                self.backup.display()
+            );
+        }
+    }
+}
+
+impl Drop for PendingUndeployRemoval {
+    fn drop(&mut self) {
+        if !self.finalized {
+            self.finalized = true;
+            let _ = sync_engine::rename_with_retry(&self.backup, &self.dest);
+        }
+    }
+}
+
+fn prune_empty_parents_up_to(start: Option<&Path>, root: &Path) {
+    let Ok(canon_root) = dunce::canonicalize(root) else {
+        return;
+    };
+    let mut cursor = start.map(Path::to_path_buf);
+    while let Some(dir) = cursor {
+        let Ok(canon_dir) = dunce::canonicalize(&dir) else {
+            break;
+        };
+        if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
+            break;
+        }
+        if std::fs::remove_dir(&dir).is_err() {
+            break;
+        }
+        cursor = dir.parent().map(Path::to_path_buf);
+    }
+}
+
+fn execute_undeploy_plan(
     store: &SkillStore,
     skill: &SkillRecord,
     target: &DeploymentTargetRecord,
-    opts: TargetUndeployOptions,
+    plan: UnifiedUndeployPlan,
 ) -> Result<TargetUndeployOutcome, AppError> {
-    if opts.dry_run {
-        let Some(plan) = plan_standalone_undeploy(store, skill, target, &opts)? else {
-            return Ok(noop_undeploy_outcome(skill, target, true));
-        };
-        return Ok(TargetUndeployOutcome {
-            ok: true,
-            dry_run: true,
-            changed: true,
-            removed_from_disk: plan.disk_state != sync_engine::TargetState::Absent,
-            removed_db_record: true,
-            skill_id: skill.id.clone(),
-            skill_name: skill.name.clone(),
-            target_id: target.id.clone(),
-            target_display_name: target.display_name.clone(),
-            target_kind: target.kind,
-            deployment_id: Some(plan.dep.id),
-            relative_path: Some(plan.dep.relative_path),
-            target_path: Some(plan.dest_path.to_string_lossy().to_string()),
-        });
+    // Phase 1: move every non-survivor disk entry aside to a reversible sibling backup.
+    let mut staged_removals: Vec<PendingUndeployRemoval> = Vec::new();
+    for item in &plan.items {
+        if !item.has_surviving_reader && item.disk_state != sync_engine::TargetState::Absent {
+            match PendingUndeployRemoval::set_aside(
+                &item.dest_path,
+                &item.active_root,
+                item.disk_state,
+            ) {
+                Ok(guard) => staged_removals.push(guard),
+                Err(err) => {
+                    for guard in staged_removals.into_iter().rev() {
+                        guard.rollback();
+                    }
+                    return Err(err);
+                }
+            }
+        }
     }
 
-    let _lock = TargetMutationLock::acquire(&target.id, "undeploy skill from target")
-        .map_err(|e| AppError::io(format!("{e:#}")))?;
+    // Phase 2: single atomic SQLite delete transaction (`CODEX-W8-W1-5`).
+    let db_result = store.in_write_transaction(|conn| {
+        for item in &plan.items {
+            if item.from_unified {
+                conn.execute("DELETE FROM deployments WHERE id = ?1", params![item.dep_id])?;
+            }
+        }
+        if let Some(ref tool) = plan.delete_legacy_tool {
+            conn.execute(
+                "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                params![skill.id, tool],
+            )?;
+        }
+        target_registry::bump_target_mutation_epoch_in_conn(conn, &target.id)?;
+        if let Some(ref project_id) = target.project_id {
+            crate::commands::projects::bump_project_reconcile_epoch_in_conn(conn, project_id)?;
+        }
+        Ok(())
+    });
 
-    let Some(plan) = plan_standalone_undeploy(store, skill, target, &opts)? else {
-        return Ok(noop_undeploy_outcome(skill, target, false));
-    };
+    if let Err(err) = db_result {
+        for guard in staged_removals.into_iter().rev() {
+            guard.rollback();
+        }
+        return Err(AppError::db(err));
+    }
 
-    let removed_from_disk = if plan.disk_state != sync_engine::TargetState::Absent {
-        file_watcher::mute_self_writes(&plan.dest_path);
-        sync_engine::remove_classified_target(&plan.dest_path, plan.disk_state)
-            .map_err(|e| AppError::io(format!("{e:#}")))?;
-        true
-    } else {
-        false
-    };
-
-    store
-        .delete_deployment(&plan.dep.id)
-        .map_err(AppError::db)?;
+    // Phase 3: finalize disk deletions, prune empty parents, forget refs, update preset toggle.
+    let removed_from_disk = !staged_removals.is_empty();
+    for guard in staged_removals {
+        guard.finalize();
+    }
     if can_use_base_store() {
-        baseline::forget_deployment_tree(&plan.dep.id);
+        for item in &plan.items {
+            baseline::forget_deployment_tree(&item.dep_id);
+        }
+    }
+    if target.kind == TargetKind::GlobalAgent
+        && target.instance_key.is_none()
+        && plan.delete_legacy_tool.is_some()
+    {
+        scenario_service::set_active_preset_tool_toggles_unlocked(
+            store,
+            &[skill.id.clone()],
+            &[target.agent_key.clone()],
+            false,
+        )?;
     }
 
+    let first = &plan.items[0];
     Ok(TargetUndeployOutcome {
         ok: true,
         dry_run: false,
@@ -1118,9 +2665,9 @@ pub(crate) fn undeploy_from_standalone_target_dir(
         target_id: target.id.clone(),
         target_display_name: target.display_name.clone(),
         target_kind: target.kind,
-        deployment_id: Some(plan.dep.id),
-        relative_path: Some(plan.dep.relative_path),
-        target_path: Some(plan.dest_path.to_string_lossy().to_string()),
+        deployment_id: Some(first.dep_id.clone()),
+        relative_path: Some(first.relative_path.clone()),
+        target_path: Some(first.dest_path.to_string_lossy().to_string()),
     })
 }
 
@@ -1144,304 +2691,6 @@ fn noop_undeploy_outcome(
         relative_path: None,
         target_path: None,
     }
-}
-
-// ── GlobalAgent delegation ──
-
-fn deploy_to_global_agent(
-    store: &SkillStore,
-    skill: &SkillRecord,
-    target: &DeploymentTargetRecord,
-    opts: TargetDeployOptions,
-) -> Result<TargetDeployOutcome, AppError> {
-    if opts
-        .category_rel_dir
-        .as_deref()
-        .is_some_and(|c| !c.trim().is_empty())
-    {
-        return Err(AppError::invalid_input(
-            "category_rel_dir is not supported when deploying via a GlobalAgent target",
-        ));
-    }
-
-    let tool = target.agent_key.as_str();
-    let adapter = tool_adapters::find_adapter_with_store(store, tool)
-        .ok_or_else(|| AppError::not_found(format!("Unknown tool: {tool}")))?;
-    if !adapter.is_installed() {
-        return Err(AppError::not_found(format!(
-            "{} is not installed",
-            adapter.display_name
-        )));
-    }
-    if tool_service::get_disabled_tools(store).contains(&tool.to_string()) {
-        return Err(AppError::invalid_input(format!(
-            "{} is disabled",
-            adapter.display_name
-        )));
-    }
-
-    let central_dir = safety::validated_library_dir(&skill.name, &skill.central_path)
-        .map_err(|e| AppError::invalid_input(format!("{e:#}")))?;
-
-    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
-    let global_mode = sync_engine::sync_mode_for_tool(tool, configured_mode.as_deref());
-    if let Some(raw_override) = opts.mode_override.as_deref() {
-        let requested = parse_explicit_mode(raw_override)?;
-        if requested != global_mode {
-            return Err(AppError::invalid_input(format!(
-                "GlobalAgent target '{}' uses the global sync_mode ('{}'); change sync_mode setting rather than passing mode_override='{}'",
-                target.display_name,
-                global_mode.as_str(),
-                requested.as_str()
-            )));
-        }
-    }
-
-    let existing_targets = store.get_targets_for_skill(&skill.id).map_err(AppError::db)?;
-    let existing_row = existing_targets.iter().find(|t| t.tool == tool);
-    let dest_path = existing_row
-        .map(|row| PathBuf::from(&row.target_path))
-        .unwrap_or_else(|| {
-            adapter
-                .skills_dir()
-                .join(sync_engine::target_dir_name(&central_dir, &skill.name))
-        });
-    let dest_str = dest_path.to_string_lossy().to_string();
-    ensure_wsl_running_app_err(&dest_str)?;
-
-    let relative_path = target_registry::derive_relative_path(&target.skills_dir, &dest_str);
-    let identity_warnings = skill_identity::check_target_deploy_collisions_for_target(
-        store,
-        skill,
-        target,
-        &relative_path,
-    )?;
-
-    if opts.dry_run {
-        let policy = match existing_row {
-            Some(row) => sync_engine::ReplacePolicy::Recorded {
-                mode: row.mode.as_str(),
-            },
-            None => sync_engine::ReplacePolicy::NoClobber,
-        };
-        sync_engine::preflight_replace(&central_dir, &dest_path, global_mode, policy)
-            .map_err(map_deploy_err)?;
-
-        let current = scenario_service::recorded_target_is_current(
-            existing_row,
-            &central_dir,
-            &dest_path,
-            global_mode,
-            skill.content_hash.as_deref(),
-        );
-        return Ok(TargetDeployOutcome {
-            ok: true,
-            dry_run: true,
-            changed: !current,
-            skill_id: skill.id.clone(),
-            skill_name: skill.name.clone(),
-            target_id: target.id.clone(),
-            target_display_name: target.display_name.clone(),
-            target_kind: target.kind,
-            deployment_id: existing_row.map(|r| r.id.clone()),
-            relative_path,
-            target_path: dest_str,
-            mode: global_mode.as_str().to_string(),
-            deployed_tree_oid: None,
-            identity_warnings,
-        });
-    }
-
-    scenario_service::sync_single_skill_to_tool(
-        store,
-        &skill.id,
-        tool,
-        scenario_service::DeployIntent::Managed,
-    )?;
-    scenario_service::set_active_preset_tool_toggles(
-        store,
-        &[skill.id.clone()],
-        &[tool.to_string()],
-        true,
-    )?;
-
-    let dep = store
-        .list_deployments_for_skill(&skill.id)
-        .map_err(AppError::db)?
-        .into_iter()
-        .find(|d| d.target_id == target.id);
-
-    Ok(TargetDeployOutcome {
-        ok: true,
-        dry_run: false,
-        changed: true,
-        skill_id: skill.id.clone(),
-        skill_name: skill.name.clone(),
-        target_id: target.id.clone(),
-        target_display_name: target.display_name.clone(),
-        target_kind: target.kind,
-        deployment_id: dep.as_ref().map(|d| d.id.clone()),
-        relative_path: dep
-            .as_ref()
-            .map(|d| d.relative_path.clone())
-            .unwrap_or(relative_path),
-        target_path: dep
-            .as_ref()
-            .map(|d| d.target_path.clone())
-            .unwrap_or(dest_str),
-        mode: dep
-            .as_ref()
-            .map(|d| d.mode.clone())
-            .unwrap_or_else(|| global_mode.as_str().to_string()),
-        deployed_tree_oid: dep.and_then(|d| d.deployed_tree_oid),
-        identity_warnings,
-    })
-}
-
-fn undeploy_from_global_agent(
-    store: &SkillStore,
-    skill: &SkillRecord,
-    target: &DeploymentTargetRecord,
-    opts: TargetUndeployOptions,
-) -> Result<TargetUndeployOutcome, AppError> {
-    let tool = target.agent_key.as_str();
-    let existing_targets = store.get_targets_for_skill(&skill.id).map_err(AppError::db)?;
-    let existing_dep = store
-        .list_deployments_for_target(&target.id)
-        .map_err(AppError::db)?
-        .into_iter()
-        .find(|d| d.skill_id == skill.id);
-    let existing_legacy = existing_targets.into_iter().find(|t| t.tool == tool);
-
-    if existing_dep.is_none() && existing_legacy.is_none() {
-        return Ok(noop_undeploy_outcome(skill, target, opts.dry_run));
-    }
-
-    let (dep_id, target_path_str, mode, rel_path) = match (&existing_dep, &existing_legacy) {
-        (Some(dep), _) => (
-            dep.id.clone(),
-            dep.target_path.clone(),
-            dep.mode.clone(),
-            dep.relative_path.clone(),
-        ),
-        (None, Some(leg)) => (
-            leg.id.clone(),
-            leg.target_path.clone(),
-            leg.mode.clone(),
-            target_registry::derive_relative_path(&target.skills_dir, &leg.target_path),
-        ),
-        (None, None) => unreachable!(),
-    };
-
-    ensure_wsl_running_app_err(&target_path_str)?;
-    let dest_path = PathBuf::from(&target_path_str);
-    let central_dir = PathBuf::from(&skill.central_path);
-
-    // Survivor check: keep the physical directory when another global tool still
-    // points at the same directory entry (`commands/sync.rs` contract).
-    let mut memo: HashMap<PathBuf, PathBuf> = HashMap::new();
-    let key = scenario_service::ownership_key(&dest_path, &mut memo);
-    let still_referenced = store
-        .get_all_targets()
-        .map_err(AppError::db)?
-        .into_iter()
-        .any(|other| {
-            !(other.skill_id == skill.id && other.tool == tool)
-                && scenario_service::ownership_key(Path::new(&other.target_path), &mut memo) == key
-        });
-
-    let disk_state = if still_referenced {
-        sync_engine::TargetState::Absent
-    } else {
-        sync_engine::classify_target(&dest_path, Some(&central_dir))
-            .map_err(|e| AppError::io(format!("{e:#}")))?
-    };
-
-    if !still_referenced && disk_state != sync_engine::TargetState::Absent {
-        deployment_diagnostics::ensure_removal_preserves_central_library(
-            &dest_path,
-            Some(&central_dir),
-        )
-        .map_err(|e| {
-            conflict_single(
-                &dest_path,
-                "overlaps central library storage",
-                format!("{e:#}"),
-            )
-        })?;
-
-        if let Some(ref dep) = existing_dep {
-            verify_undeploy_disk_ownership(dep, target, skill, &dest_path, disk_state, &opts)?;
-        } else if matches!(mode.as_str(), "symlink" | "junction")
-            && disk_state != sync_engine::TargetState::LinkToSource
-        {
-            return Err(conflict_single(
-                &dest_path,
-                "replaced by a foreign link or real entry",
-                format!(
-                    "Refusing to remove '{}': recorded symlink was replaced on disk",
-                    dest_path.display()
-                ),
-            ));
-        }
-    }
-
-    if opts.dry_run {
-        return Ok(TargetUndeployOutcome {
-            ok: true,
-            dry_run: true,
-            changed: true,
-            removed_from_disk: !still_referenced
-                && disk_state != sync_engine::TargetState::Absent,
-            removed_db_record: true,
-            skill_id: skill.id.clone(),
-            skill_name: skill.name.clone(),
-            target_id: target.id.clone(),
-            target_display_name: target.display_name.clone(),
-            target_kind: target.kind,
-            deployment_id: Some(dep_id),
-            relative_path: Some(rel_path),
-            target_path: Some(target_path_str),
-        });
-    }
-
-    let removed_from_disk = if !still_referenced && disk_state != sync_engine::TargetState::Absent {
-        file_watcher::mute_self_writes(&dest_path);
-        sync_engine::remove_classified_target(&dest_path, disk_state)
-            .map_err(|e| AppError::io(format!("{e:#}")))?;
-        true
-    } else {
-        false
-    };
-
-    store
-        .delete_target(&skill.id, tool)
-        .map_err(AppError::db)?;
-    if can_use_base_store() {
-        baseline::forget_deployment_tree(&dep_id);
-    }
-    scenario_service::set_active_preset_tool_toggles(
-        store,
-        &[skill.id.clone()],
-        &[tool.to_string()],
-        false,
-    )?;
-
-    Ok(TargetUndeployOutcome {
-        ok: true,
-        dry_run: false,
-        changed: true,
-        removed_from_disk,
-        removed_db_record: true,
-        skill_id: skill.id.clone(),
-        skill_name: skill.name.clone(),
-        target_id: target.id.clone(),
-        target_display_name: target.display_name.clone(),
-        target_kind: target.kind,
-        deployment_id: Some(dep_id),
-        relative_path: Some(rel_path),
-        target_path: Some(target_path_str),
-    })
 }
 
 #[cfg(test)]
@@ -2288,6 +3537,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(live_hindsight_err.kind, ErrorKind::TargetConflict);
+        // AGY-W8-W1-8: refused live deploy must NOT prematurely seed shared:user_agents in SQLite.
+        assert!(store.get_deployment_target(shared_id).unwrap().is_none());
         assert!(fs::read_to_string(orca_dir.join("SKILL.md"))
             .unwrap()
             .contains("orca-owned"));
@@ -2343,5 +3594,1170 @@ mod tests {
         assert!(fs::read_to_string(hindsight_dir.join("SKILL.md"))
             .unwrap()
             .contains("hindsight-owned"));
+    }
+
+    fn create_test_dir_link(src: &Path, dst: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(src, dst).is_ok() {
+                true
+            } else {
+                junction::create(src, dst).is_ok()
+            }
+        }
+    }
+
+    fn register_custom_global(
+        store: &SkillStore,
+        key: &str,
+        display_name: &str,
+        skills_dir: &str,
+    ) -> DeploymentTargetRecord {
+        let mut custom_tools: Vec<tool_adapters::CustomToolDef> = store
+            .get_setting("custom_tools")
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        custom_tools.retain(|t| t.key != key);
+        custom_tools.push(tool_adapters::CustomToolDef {
+            key: key.to_string(),
+            display_name: display_name.to_string(),
+            skills_dir: skills_dir.to_string(),
+            project_relative_skills_dir: None,
+            category: Default::default(),
+            icon: None,
+        });
+        store
+            .set_setting(
+                "custom_tools",
+                &serde_json::to_string(&custom_tools).unwrap(),
+            )
+            .unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: target_registry::global_target_id(key),
+                kind: TargetKind::GlobalAgent,
+                agent_key: key.to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: display_name.to_string(),
+                skills_dir: skills_dir.to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "custom_tool".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn codex_w8_w1_1_refuses_deploy_inside_sibling_library_skill_and_allows_external_link_to_source()
+    {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        let skill_a = create_skill(&store, "sk-a", "skill-a", "skill-a", "v1");
+        let sibling_lib = create_skill(&store, "sk-b", "other-skill", "other-skill", "v1");
+
+        // Target registered inside a sibling managed library skill (`central_repo::skills_dir()/other-skill/sub`).
+        let inside_sibling_root = PathBuf::from(&sibling_lib.central_path).join("sub");
+        let bad_target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:inside-lib",
+            &inside_sibling_root,
+            None,
+        );
+
+        let dry_err = deploy_skill_to_target(
+            &store,
+            &skill_a.id,
+            &bad_target.id,
+            TargetDeployOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(dry_err.kind, ErrorKind::TargetConflict);
+        assert!(!inside_sibling_root.exists());
+
+        let live_err = deploy_skill_to_target(
+            &store,
+            &skill_a.id,
+            &bad_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(live_err.kind, ErrorKind::TargetConflict);
+        assert!(!inside_sibling_root.exists());
+
+        // Normal external target containing a valid symlink pointing back to `skill_a.central_path`
+        // must still be recognized cleanly as `LinkToSource` (`changed: false` when already recorded).
+        let ext_root = scratch.path().join("external-target");
+        fs::create_dir_all(&ext_root).unwrap();
+        let ext_link = ext_root.join("skill-a");
+        if create_test_dir_link(Path::new(&skill_a.central_path), &ext_link) {
+            let ext_target = register_hermes_profile(
+                &store,
+                "instance:hermes:profile:ext-link",
+                &ext_root,
+                Some("symlink"),
+            );
+            let adopted = deploy_skill_to_target(
+                &store,
+                &skill_a.id,
+                &ext_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            assert!(adopted.ok);
+            assert!(adopted.changed);
+            assert_eq!(adopted.mode, "symlink");
+
+            let repeat = deploy_skill_to_target(
+                &store,
+                &skill_a.id,
+                &ext_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            assert!(repeat.ok);
+            assert!(!repeat.changed);
+        }
+    }
+
+    #[test]
+    fn codex_w8_w1_2_copy_refresh_preserves_gitignored_files_and_protects_mode_conversion_and_nested_git(
+    ) {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let profile_skills = scratch.path().join("hermes-gitignore");
+        fs::create_dir_all(&profile_skills).unwrap();
+
+        let target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:gitignored",
+            &profile_skills,
+            None,
+        );
+        let skill = create_skill(&store, "sk-gi", "gi-skill", "gi-skill", "v1");
+        fs::write(Path::new(&skill.central_path).join(".gitignore"), "notes.local\n").unwrap();
+
+        let deployed = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let target_dir = PathBuf::from(&deployed.target_path);
+        fs::write(target_dir.join("notes.local"), "my secret local notes").unwrap();
+
+        // Advance library (`LibraryAhead`).
+        fs::write(Path::new(&skill.central_path).join("NEW.md"), "fresh docs\n").unwrap();
+
+        // 1. Copy-to-copy refresh delivers `NEW.md` while preserving gitignored `notes.local`.
+        let refreshed = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(refreshed.changed);
+        assert_eq!(
+            fs::read_to_string(target_dir.join("NEW.md")).unwrap(),
+            "fresh docs\n"
+        );
+        assert_eq!(
+            fs::read_to_string(target_dir.join("notes.local")).unwrap(),
+            "my secret local notes"
+        );
+
+        // 2. Mode conversion `copy -> symlink` must refuse while `notes.local` exists.
+        let conv_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions {
+                mode_override: Some("symlink".to_string()),
+                force_overwrite_diverged: false,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(conv_err.kind, ErrorKind::TargetConflict);
+        assert!(target_dir.join("notes.local").exists());
+
+        // 3. Nested `.git` inside target copy must be refused unconditionally (even with force).
+        let nested_git = target_dir.join(".git");
+        fs::create_dir_all(&nested_git).unwrap();
+        fs::write(nested_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let git_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions {
+                force_overwrite_diverged: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(git_err.kind, ErrorKind::TargetConflict);
+        assert!(nested_git.join("HEAD").exists());
+    }
+
+    fn seed_project_row(store: &SkillStore, id: &str, path: &Path, workspace_type: &str) {
+        store
+            .insert_project(&crate::core::skill_store::ProjectRecord {
+                id: id.to_string(),
+                name: id.to_string(),
+                path: path.to_string_lossy().to_string(),
+                workspace_type: workspace_type.to_string(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                disabled_path: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn agy_w8_w1_1_and_codex_w8_w1_3_shared_physical_readers_survivor_and_sibling_pin_sync() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let shared_dir = scratch.path().join("home").join(".agents").join("skills");
+        fs::create_dir_all(&shared_dir).unwrap();
+        let mut overrides = HashMap::new();
+        overrides.insert("cline".to_string(), shared_dir.to_string_lossy().to_string());
+        store
+            .set_setting(
+                "custom_tool_paths",
+                &serde_json::to_string(&overrides).unwrap(),
+            )
+            .unwrap();
+        let cline_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: target_registry::global_target_id("cline"),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "cline".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Cline".to_string(),
+                skills_dir: shared_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        let shared_id = target_registry::SHARED_USER_AGENTS_TARGET_ID;
+
+        let skill = create_skill(&store, "sk-shared-sync", "shared-sync", "shared-sync", "v1");
+
+        // 1. Deploy via `global:cline`, then adopt via `shared:user_agents` at the same directory.
+        let d_cline = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &cline_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(d_cline.changed);
+        let cline_dep_id = d_cline.deployment_id.clone().unwrap();
+
+        let d_shared = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            shared_id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(d_shared.changed);
+        let shared_dep_id = d_shared.deployment_id.clone().unwrap();
+        assert_eq!(d_shared.deployed_tree_oid, d_cline.deployed_tree_oid);
+
+        // 2. Advance library and refresh via `shared:user_agents` -> BOTH pins & OIDs update.
+        fs::write(
+            Path::new(&skill.central_path).join("SKILL.md"),
+            "---\nname: shared-sync\ndescription: test\n---\nv2-updated\n",
+        )
+        .unwrap();
+        let refreshed = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            shared_id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(refreshed.changed);
+        let new_oid = refreshed.deployed_tree_oid.clone().unwrap();
+        let cline_after = store.get_deployment(&cline_dep_id).unwrap().unwrap();
+        assert_eq!(cline_after.deployed_tree_oid.as_deref(), Some(new_oid.as_str()));
+        assert_eq!(
+            target_sync::classify_deployment_sync(&store, &cline_dep_id)
+                .unwrap()
+                .state,
+            TargetSyncState::InSync
+        );
+        assert_eq!(
+            target_sync::classify_deployment_sync(&store, &shared_dep_id)
+                .unwrap()
+                .state,
+            TargetSyncState::InSync
+        );
+
+        // 3. Undeploy `shared:user_agents` while `global:cline` survives -> disk preserved!
+        let un_shared = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            shared_id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(un_shared.removed_db_record);
+        assert!(!un_shared.removed_from_disk);
+        assert!(shared_dir.join("shared-sync").join("SKILL.md").exists());
+
+        // 4. Re-deploy `shared:user_agents`, then undeploy `global:cline` FIRST -> disk preserved!
+        deploy_skill_to_target(&store, &skill.id, shared_id, TargetDeployOptions::default())
+            .unwrap();
+        let un_cline = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &cline_target.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(un_cline.removed_db_record);
+        assert!(!un_cline.removed_from_disk);
+        assert!(shared_dir.join("shared-sync").join("SKILL.md").exists());
+
+        // 5. Undeploy the final survivor (`shared:user_agents`) -> disk removed!
+        let un_last = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            shared_id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(un_last.removed_db_record);
+        assert!(un_last.removed_from_disk);
+        assert!(!shared_dir.join("shared-sync").exists());
+
+        // 6. ProjectDir + LinkedWorkspace sharing a physical root preserve disk for survivor.
+        let shared_proj_root = scratch.path().join("shared-proj-root");
+        fs::create_dir_all(&shared_proj_root).unwrap();
+        seed_project_row(&store, "p1", &scratch.path().join("proj-p1"), "project");
+        seed_project_row(&store, "p2", &shared_proj_root, "linked");
+        let proj_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "project:p1:claude_code".to_string(),
+                kind: TargetKind::ProjectDir,
+                agent_key: "claude_code".to_string(),
+                instance_key: Some(".claude/skills".to_string()),
+                project_id: Some("p1".to_string()),
+                display_name: "Project P1".to_string(),
+                skills_dir: shared_proj_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "project".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        let linked_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "linked:p2".to_string(),
+                kind: TargetKind::LinkedWorkspace,
+                agent_key: "custom".to_string(),
+                instance_key: None,
+                project_id: Some("p2".to_string()),
+                display_name: "Linked P2".to_string(),
+                skills_dir: shared_proj_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "linked".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &proj_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &linked_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+
+        let un_proj = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &proj_target.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(!un_proj.removed_from_disk);
+        assert!(shared_proj_root.join("shared-sync").exists());
+
+        let un_linked = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &linked_target.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(un_linked.removed_from_disk);
+        assert!(!shared_proj_root.join("shared-sync").exists());
+    }
+
+    #[test]
+    fn codex_w8_w1_4_and_18_global_agent_target_binding_noop_disabled_edited_and_wsl_copy() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let primary_dir = scratch.path().join("review-primary");
+        let legacy_dir = scratch.path().join("review-legacy");
+        fs::create_dir_all(&primary_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let primary =
+            register_custom_global(&store, "review", "Review", &primary_dir.to_string_lossy());
+        let secondary = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:review:legacy:2".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "review".to_string(),
+                instance_key: Some("legacy:2".to_string()),
+                project_id: None,
+                display_name: "Review (legacy)".to_string(),
+                skills_dir: legacy_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "legacy_migration".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let skill = create_skill(&store, "sk-rev", "rev-skill", "rev-skill", "v1");
+
+        // 1. Deploy onto primary `global:review`.
+        let d1 = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &primary.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(d1.changed);
+        let primary_dep_id = d1.deployment_id.clone().unwrap();
+
+        // 2. Unchanged repeat deploy on primary returns `changed: false` and `Some(dep_id)`.
+        let d_repeat = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &primary.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(!d_repeat.changed);
+        assert_eq!(d_repeat.deployment_id.as_deref(), Some(primary_dep_id.as_str()));
+
+        // 3. Secondary legacy target deploy MUST refuse without touching primary.
+        let sec_deploy_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &secondary.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(sec_deploy_err.kind, ErrorKind::InvalidInput);
+        assert!(primary_dir.join("rev-skill").join("SKILL.md").exists());
+        assert!(!legacy_dir.join("rev-skill").exists());
+
+        // 4. Secondary legacy target undeploy (unoccupied) MUST be a no-op leaving primary intact.
+        let sec_un = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &secondary.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(!sec_un.changed);
+        assert!(!sec_un.removed_from_disk);
+        assert!(!sec_un.removed_db_record);
+        assert!(primary_dir.join("rev-skill").join("SKILL.md").exists());
+        assert!(store.get_deployment(&primary_dep_id).unwrap().is_some());
+
+        // 5. Local target edit (`TargetEdited`) on primary copy refused when `!force_overwrite_diverged`.
+        fs::write(
+            primary_dir.join("rev-skill").join("SKILL.md"),
+            "---\nname: rev-skill\ndescription: test\n---\nlocal-global-edit\n",
+        )
+        .unwrap();
+        let edit_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &primary.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(edit_err.kind, ErrorKind::TargetConflict);
+        assert!(fs::read_to_string(primary_dir.join("rev-skill").join("SKILL.md"))
+            .unwrap()
+            .contains("local-global-edit"));
+
+        // 6. Disabling `target.enabled = false` on `GlobalAgent` refuses deploy.
+        store
+            .set_deployment_target_enabled(&primary.id, false)
+            .unwrap();
+        let disabled_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &primary.id,
+            TargetDeployOptions {
+                force_overwrite_diverged: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(disabled_err.kind, ErrorKind::InvalidInput);
+
+        // 7. Running-WSL custom `GlobalAgent` enforces `"copy"` mode even when global `sync_mode = "symlink"`.
+        let _wsl = WslDistrosGuard::set(vec!["openclaw".to_string()]);
+        store.set_setting("sync_mode", "symlink").unwrap();
+        let wsl_global = register_custom_global(
+            &store,
+            "freehand_wsl",
+            "Freehand WSL",
+            r"\\wsl.localhost\openclaw\home\alice\.freehand\skills",
+        );
+        let wsl_sym_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &wsl_global.id,
+            TargetDeployOptions {
+                mode_override: Some("symlink".to_string()),
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(wsl_sym_err.kind, ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn codex_w8_w1_6_reloads_disabled_target_under_mutation_lock() {
+        let scratch = central_repo::Scratch::new();
+        let db_path = scratch.path().join("db.sqlite");
+        let store = SkillStore::new(&db_path).unwrap();
+        let profile_skills = scratch.path().join("hermes-lock-reload");
+        fs::create_dir_all(&profile_skills).unwrap();
+
+        let target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:lock-reload",
+            &profile_skills,
+            None,
+        );
+        let skill = create_skill(&store, "sk-lock", "lock-skill", "lock-skill", "v1");
+
+        // Hold `TargetMutationLock` while spawning a concurrent writer, then disable the target
+        // before releasing the lock so the queued writer must reload and refuse.
+        let held_lock = TargetMutationLock::acquire(&target.id, "test hold").unwrap();
+        let target_id = target.id.clone();
+        let skill_id = skill.id.clone();
+        let db_path_clone = db_path.clone();
+
+        let handle = std::thread::spawn(move || {
+            let worker_store = SkillStore::new(&db_path_clone).unwrap();
+            deploy_skill_to_target(
+                &worker_store,
+                &skill_id,
+                &target_id,
+                TargetDeployOptions::default(),
+            )
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        store
+            .set_deployment_target_enabled(&target.id, false)
+            .unwrap();
+        drop(held_lock);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.kind, ErrorKind::InvalidInput);
+        assert!(!profile_skills.join("lock-skill").exists());
+    }
+
+    #[test]
+    fn codex_w8_w1_5_two_phase_rollback_on_sqlite_insert_and_delete_failure() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let profile_skills = scratch.path().join("hermes-rollback");
+        fs::create_dir_all(&profile_skills).unwrap();
+
+        let target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:rollback",
+            &profile_skills,
+            None,
+        );
+        let skill = create_skill(&store, "sk-rb", "rb-skill", "rb-skill", "v1");
+
+        // 1. Inject SQLite INSERT failure -> disk must roll back cleanly so retry succeeds!
+        store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_dep_insert BEFORE INSERT ON deployments
+                     BEGIN SELECT RAISE(ABORT, 'injected insert fail'); END;",
+                )
+            })
+            .unwrap();
+
+        let insert_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(insert_err.kind, ErrorKind::Database);
+        assert!(
+            !profile_skills.join("rb-skill").exists(),
+            "failed deploy must roll back newly written directory"
+        );
+
+        store
+            .in_write_transaction(|conn| conn.execute_batch("DROP TRIGGER fail_dep_insert;"))
+            .unwrap();
+
+        let retry = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(retry.ok);
+        assert!(retry.changed);
+        assert!(profile_skills.join("rb-skill").join("SKILL.md").exists());
+
+        // 2. Inject SQLite DELETE failure -> undeploy must restore the on-disk directory!
+        store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_dep_delete BEFORE DELETE ON deployments
+                     BEGIN SELECT RAISE(ABORT, 'injected delete fail'); END;",
+                )
+            })
+            .unwrap();
+
+        let delete_err = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(delete_err.kind, ErrorKind::Database);
+        assert!(
+            profile_skills.join("rb-skill").join("SKILL.md").exists(),
+            "failed undeploy must restore on-disk directory"
+        );
+
+        store
+            .in_write_transaction(|conn| conn.execute_batch("DROP TRIGGER fail_dep_delete;"))
+            .unwrap();
+
+        let retry_un = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(retry_un.removed_from_disk);
+        assert!(retry_un.removed_db_record);
+        assert!(!profile_skills.join("rb-skill").exists());
+    }
+
+    #[test]
+    fn agy_w8_w1_2_and_codex_w8_w1_7_project_and_linked_disabled_dir_and_reconcile_epoch() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        let proj_skills = scratch.path().join("proj").join(".claude").join("skills");
+        let proj_disabled = scratch
+            .path()
+            .join("proj")
+            .join(".claude")
+            .join("skills-disabled");
+        fs::create_dir_all(&proj_skills).unwrap();
+        fs::create_dir_all(&proj_disabled).unwrap();
+        seed_project_row(&store, "proj-1", &scratch.path().join("proj"), "project");
+
+        let proj_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "project:proj-1:claude_code".to_string(),
+                kind: TargetKind::ProjectDir,
+                agent_key: "claude_code".to_string(),
+                instance_key: Some(".claude/skills".to_string()),
+                project_id: Some("proj-1".to_string()),
+                display_name: "Project 1".to_string(),
+                skills_dir: proj_skills.to_string_lossy().to_string(),
+                disabled_dir: Some(proj_disabled.to_string_lossy().to_string()),
+                recursive_scan: false,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "project".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let skill = create_skill(&store, "sk-proj", "proj-skill", "proj-skill", "v1");
+
+        // 1. Live deploy and undeploy both advance `project_reconcile_epoch:proj-1`.
+        let epoch_key = "project_reconcile_epoch:proj-1";
+        assert!(store.get_setting(epoch_key).unwrap().is_none());
+
+        deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &proj_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(store.get_setting(epoch_key).unwrap().as_deref(), Some("1"));
+
+        undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &proj_target.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(store.get_setting(epoch_key).unwrap().as_deref(), Some("2"));
+
+        // 2. Disabled copy deployment in `disabled_dir`: deploy refuses conflict, undeploy cleans up!
+        let disabled_copy_path = proj_disabled.join("proj-skill");
+        fs::create_dir_all(&disabled_copy_path).unwrap();
+        fs::write(
+            disabled_copy_path.join("SKILL.md"),
+            "---\nname: proj-skill\ndescription: test\n---\nv1\n",
+        )
+        .unwrap();
+        let tree_oid = baseline::write_managed_deployment_tree(&disabled_copy_path).unwrap();
+        baseline::pin_deployment_tree("dep-disabled-copy", &tree_oid).unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-disabled-copy".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: proj_target.id.clone(),
+                relative_path: "proj-skill".to_string(),
+                target_path: disabled_copy_path.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: Some(tree_oid),
+            })
+            .unwrap();
+
+        let dup_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &proj_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.kind, ErrorKind::TargetConflict);
+
+        let un_disabled = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &proj_target.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(un_disabled.removed_from_disk);
+        assert!(un_disabled.removed_db_record);
+        assert!(!disabled_copy_path.exists());
+        assert_eq!(store.get_setting(epoch_key).unwrap().as_deref(), Some("3"));
+
+        // 3. LinkedWorkspace disabled symlink + foreign occupant in `disabled_dir`.
+        let linked_skills = scratch.path().join("linked").join("skills");
+        let linked_disabled = scratch.path().join("linked").join("skills-disabled");
+        fs::create_dir_all(&linked_skills).unwrap();
+        fs::create_dir_all(&linked_disabled).unwrap();
+        seed_project_row(&store, "ws-1", &linked_skills, "linked");
+        let linked_target = store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "linked:ws-1".to_string(),
+                kind: TargetKind::LinkedWorkspace,
+                agent_key: "custom".to_string(),
+                instance_key: None,
+                project_id: Some("ws-1".to_string()),
+                display_name: "Linked WS".to_string(),
+                skills_dir: linked_skills.to_string_lossy().to_string(),
+                disabled_dir: Some(linked_disabled.to_string_lossy().to_string()),
+                recursive_scan: true,
+                sync_mode_override: Some("symlink".to_string()),
+                auto_link_identical: false,
+                discovery_source: "linked".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let disabled_link = linked_disabled.join("cat").join("proj-skill");
+        fs::create_dir_all(disabled_link.parent().unwrap()).unwrap();
+        if create_test_dir_link(Path::new(&skill.central_path), &disabled_link) {
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: "dep-disabled-link".to_string(),
+                    skill_id: skill.id.clone(),
+                    target_id: linked_target.id.clone(),
+                    relative_path: "cat/proj-skill".to_string(),
+                    target_path: disabled_link.to_string_lossy().to_string(),
+                    mode: "symlink".to_string(),
+                    enabled: false,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+
+            let un_link = undeploy_skill_from_target(
+                &store,
+                &skill.id,
+                &linked_target.id,
+                TargetUndeployOptions::default(),
+            )
+            .unwrap();
+            assert!(un_link.removed_from_disk);
+            assert!(!disabled_link.exists());
+            assert!(!linked_disabled.join("cat").exists());
+        }
+
+        // Foreign unmanaged occupant in `disabled_dir` blocks fresh deploy.
+        let foreign_disabled = linked_disabled.join("proj-skill");
+        fs::create_dir_all(&foreign_disabled).unwrap();
+        fs::write(foreign_disabled.join("SKILL.md"), "---\nname: foreign\n---\n").unwrap();
+        let foreign_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &linked_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(foreign_err.kind, ErrorKind::TargetConflict);
+    }
+
+    #[test]
+    fn codex_w8_w1_8_protects_post_deploy_manifest_hub_and_external_owned_entries() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let profile_skills = scratch.path().join("hermes-post-protect");
+        fs::create_dir_all(&profile_skills).unwrap();
+
+        let target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:post-protect",
+            &profile_skills,
+            None,
+        );
+        let s_bundled = create_skill(&store, "sk-bun", "bun-skill", "bun-skill", "v1");
+        let s_hub = create_skill(&store, "sk-hub2", "hub2-skill", "hub2-skill", "v1");
+
+        deploy_skill_to_target(
+            &store,
+            &s_bundled.id,
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        deploy_skill_to_target(&store, &s_hub.id, &target.id, TargetDeployOptions::default())
+            .unwrap();
+
+        // Post-deploy vendor manifest and Hub lock claims must block undeploy even with discard=true.
+        fs::write(
+            profile_skills.join(".bundled_manifest"),
+            "bun-skill:deadbeef\n",
+        )
+        .unwrap();
+        fs::create_dir_all(profile_skills.join(".hub")).unwrap();
+        fs::write(
+            profile_skills.join(".hub").join("lock.json"),
+            r#"{"skills":{"hub2-skill":{"install_path":"hub2-skill"}}}"#,
+        )
+        .unwrap();
+
+        let un_bun_err = undeploy_skill_from_target(
+            &store,
+            &s_bundled.id,
+            &target.id,
+            TargetUndeployOptions {
+                dry_run: false,
+                allow_discard_unpushed_copy_edits: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(un_bun_err.kind, ErrorKind::TargetConflict);
+        assert!(profile_skills.join("bun-skill").join("SKILL.md").exists());
+
+        let un_hub_err = undeploy_skill_from_target(
+            &store,
+            &s_hub.id,
+            &target.id,
+            TargetUndeployOptions {
+                dry_run: false,
+                allow_discard_unpushed_copy_edits: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(un_hub_err.kind, ErrorKind::TargetConflict);
+        assert!(profile_skills.join("hub2-skill").join("SKILL.md").exists());
+
+        // Symlink explicitly forgotten as `UserDisposition::ExternalOwned` must NOT be reclaimed!
+        let shared_target = target_registry::ensure_shared_user_agents_target(&store).unwrap();
+        let shared_dir = PathBuf::from(&shared_target.skills_dir);
+        fs::create_dir_all(&shared_dir).unwrap();
+        let s_ext = create_skill(&store, "sk-ext", "ext-link-skill", "ext-link-skill", "v1");
+        let ext_slot = shared_dir.join("ext-link-skill");
+        if create_test_dir_link(Path::new(&s_ext.central_path), &ext_slot) {
+            store
+                .upsert_target_entry_observation(&target_registry::TargetEntryRecord {
+                    id: "entry-ext-owned".to_string(),
+                    target_id: shared_target.id.clone(),
+                    relative_path: "ext-link-skill".to_string(),
+                    found_path: ext_slot.to_string_lossy().to_string(),
+                    frontmatter_name: Some("ext-link-skill".to_string()),
+                    fingerprint: None,
+                    ownership_class: OwnershipClass::ThirdParty,
+                    matched_skill_id: Some(s_ext.id.clone()),
+                    user_disposition: UserDisposition::ExternalOwned,
+                    owner_hint: Some("dev_override".to_string()),
+                    link_target: Some(s_ext.central_path.clone()),
+                    first_seen_at: 1,
+                    last_seen_at: 1,
+                })
+                .unwrap();
+
+            let ext_err = deploy_skill_to_target(
+                &store,
+                &s_ext.id,
+                &shared_target.id,
+                TargetDeployOptions {
+                    force_overwrite_diverged: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(ext_err.kind, ErrorKind::TargetConflict);
+            assert!(store
+                .list_deployments_for_target(&shared_target.id)
+                .unwrap()
+                .is_empty());
+            let entries = store.list_target_entries(Some(&shared_target.id)).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].user_disposition, UserDisposition::ExternalOwned);
+        }
+    }
+
+    #[test]
+    fn codex_w8_w1_21_single_placement_across_categories_and_multi_row_undeploy() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let profile_skills = scratch.path().join("hermes-cats");
+        fs::create_dir_all(&profile_skills).unwrap();
+
+        let target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:cats",
+            &profile_skills,
+            None,
+        );
+        let skill = create_skill(&store, "sk-multi-cat", "demo", "demo", "v1");
+
+        // 1. Deploy into `zebra`, then attempting to deploy into `alpha` must refuse.
+        let z = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions {
+                category_rel_dir: Some("zebra".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(z.relative_path, "zebra/demo");
+
+        let cat_err = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions {
+                category_rel_dir: Some("alpha".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cat_err.kind, ErrorKind::TargetConflict);
+        assert!(profile_skills.join("zebra").join("demo").exists());
+        assert!(!profile_skills.join("alpha").join("demo").exists());
+
+        // 2. Seed a second pre-existing row (`alpha/demo`) and verify target-level undeploy
+        //    removes BOTH placements deterministically regardless of lexical order.
+        let alpha_dir = profile_skills.join("alpha").join("demo");
+        fs::create_dir_all(&alpha_dir).unwrap();
+        fs::write(
+            alpha_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: test\n---\nv1\n",
+        )
+        .unwrap();
+        let oid = baseline::write_managed_deployment_tree(&alpha_dir).unwrap();
+        baseline::pin_deployment_tree("dep-alpha-pre", &oid).unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-alpha-pre".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: target.id.clone(),
+                relative_path: "alpha/demo".to_string(),
+                target_path: alpha_dir.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: Some(oid),
+            })
+            .unwrap();
+
+        let un = undeploy_skill_from_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(un.removed_from_disk);
+        assert!(un.removed_db_record);
+        assert!(!profile_skills.join("alpha").join("demo").exists());
+        assert!(!profile_skills.join("zebra").join("demo").exists());
+        assert!(store
+            .list_deployments_for_target(&target.id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn codex_w8_w1_13_batch_dry_run_matches_live_intra_batch_identity_warnings() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let profile_skills = scratch.path().join("hermes-batch-dup");
+        fs::create_dir_all(&profile_skills).unwrap();
+
+        let target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:batch-dup",
+            &profile_skills,
+            None,
+        );
+        let h1 = create_skill(&store, "sk-b1", "handoff", "handoff", "v1");
+        let h2 = create_skill(&store, "sk-b2", "handoff-2", "handoff", "v2");
+
+        let dry = batch_deploy_to_target(
+            &store,
+            &[h1.id.clone(), h2.id.clone()],
+            &target.id,
+            TargetDeployOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry.ok);
+        assert_eq!(dry.deployed.len(), 2);
+        assert!(dry.deployed[0].identity_warnings.is_empty());
+        assert_eq!(dry.deployed[1].identity_warnings.len(), 1);
+        assert_eq!(
+            dry.deployed[1].identity_warnings[0]
+                .colliding_skill_id
+                .as_deref(),
+            Some("sk-b1")
+        );
+
+        let live = batch_deploy_to_target(
+            &store,
+            &[h1.id.clone(), h2.id.clone()],
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(live.ok);
+        assert_eq!(live.deployed.len(), 2);
+        assert!(live.deployed[0].identity_warnings.is_empty());
+        assert_eq!(live.deployed[1].identity_warnings.len(), 1);
+        assert_eq!(
+            live.deployed[1].identity_warnings[0].colliding_skill_id,
+            dry.deployed[1].identity_warnings[0].colliding_skill_id
+        );
+        assert_eq!(
+            live.deployed[1].identity_warnings[0].colliding_relative_path,
+            dry.deployed[1].identity_warnings[0].colliding_relative_path
+        );
     }
 }
