@@ -19,6 +19,7 @@ import {
   Link2,
   ChevronDown,
   ChevronRight,
+  Sparkles,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -26,11 +27,19 @@ import { cn } from "../utils";
 import { useApp } from "../context/AppContext";
 import { CreatePresetDialog } from "./CreatePresetDialog";
 import { RenamePresetDialog } from "./RenamePresetDialog";
+import { DeletePresetImpactDialog } from "./presets/DeletePresetImpactDialog";
+import { ExtractCoreDialog } from "./presets/ExtractCoreDialog";
 import { AddProjectDialog } from "./AddProjectDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { AgentIcon } from "./AgentIcon";
 import * as api from "../lib/tauri";
 import type { SyncHealth, ToolCategory, ToolInfo } from "../lib/tauri";
+import {
+  getPresetDirectSkillCount,
+  getPresetEffectiveSkillCount,
+  getPresetInheritedSkillCount,
+  type ExtractCorePresetResult,
+} from "../lib/presetBindingsApi";
 import { getPresetIconOption } from "../lib/presetIcons";
 import { IS_MACOS } from "../lib/platform";
 import { listInboxItems } from "../lib/targetSyncApi";
@@ -56,6 +65,7 @@ export function Sidebar() {
   const navigate = useNavigate();
   const { presets, viewedPreset, setViewedPresetId, closeSkillDetail, refreshPresets, refreshManagedSkills, projects, refreshProjects, tools, managedSkills, appUpdate } = useApp();
   const [showCreate, setShowCreate] = useState(false);
+  const [showExtractCore, setShowExtractCore] = useState(false);
   const [showAddProject, setShowAddProject] = useState(false);
   const [renameTarget, setRenameTarget] = useState<{ id: string; name: string; icon?: string | null; description?: string | null } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
@@ -242,14 +252,29 @@ export function Sidebar() {
     toast.success(t("preset.updated"));
   };
 
-  const handleDeletePreset = async () => {
-    if (!deleteTarget) return;
-    await api.deletePreset(deleteTarget.id);
+  const handlePresetDeleted = async () => {
     await Promise.all([refreshPresets(), refreshManagedSkills()]);
     if (location.pathname === "/settings") {
       navigate("/my-skills");
     }
     toast.success(t("preset.deleted"));
+  };
+
+  const handleCoreExtracted = async (result: ExtractCorePresetResult) => {
+    await Promise.all([refreshPresets(), refreshManagedSkills()]);
+    if (result.created_preset_id) {
+      setViewedPresetId(result.created_preset_id);
+      if (location.pathname !== "/my-skills") {
+        navigate("/my-skills");
+      }
+    }
+    toast.success(
+      t("extractCore.successToast", {
+        name: result.name,
+        count: result.extracted_skill_ids.length,
+        defaultValue: "Extracted {{count}} shared skill(s) into \"{{name}}\".",
+      }),
+    );
   };
 
   const handleRenameClick = (
@@ -493,6 +518,16 @@ export function Sidebar() {
                 {t("sidebar.presets")}
               </span>
             </button>
+            <button
+              type="button"
+              data-testid="sidebar-extract-core-btn"
+              onClick={() => setShowExtractCore(true)}
+              title={t("extractCore.button", { defaultValue: "Extract Core…" })}
+              aria-label={t("extractCore.button", { defaultValue: "Extract Core…" })}
+              className="rounded-md p-1 text-faint transition-colors hover:bg-surface-hover hover:text-secondary outline-none"
+            >
+              <Sparkles className="h-3 w-3" />
+            </button>
           </div>
           {presetsOpen && (
             <>
@@ -508,6 +543,19 @@ export function Sidebar() {
                         const isActive = viewedPreset?.id === preset.id;
                         const presetIcon = getPresetIconOption(preset);
                         const PresetIcon = presetIcon.icon;
+                        const directCount = getPresetDirectSkillCount(preset);
+                        const effectiveCount = getPresetEffectiveSkillCount(preset);
+                        const inheritedCount = getPresetInheritedSkillCount(preset);
+                        const boundTargetCount = preset.bound_target_count ?? 0;
+                        const countTooltip = inheritedCount > 0
+                          ? t("presetComposition.sidebarCountTooltip", {
+                              effective: effectiveCount,
+                              direct: directCount,
+                              inherited: inheritedCount,
+                              defaultValue:
+                                "{{effective}} effective ({{direct}} direct + {{inherited}} inherited)",
+                            })
+                          : undefined;
                         return (
                           <Draggable key={preset.id} draggableId={preset.id} index={index}>
                             {(provided) => (
@@ -521,7 +569,7 @@ export function Sidebar() {
                               >
                                 <button
                                   onClick={() => handleSwitchPreset(preset.id)}
-                                  title={preset.description || undefined}
+                                  title={preset.description || countTooltip || undefined}
                                   className={cn(
                                     "flex min-w-0 flex-1 items-center gap-2 px-2.5 py-[7px] text-left text-[14px] leading-5 outline-none",
                                     isActive ? "font-medium text-primary" : "text-tertiary group-hover:text-secondary"
@@ -538,17 +586,46 @@ export function Sidebar() {
                                     <PresetIcon className="h-3 w-3" />
                                   </span>
                                   <span className="flex-1 truncate">{preset.name}</span>
-                                  <span className="ml-auto flex h-[18px] w-[32px] shrink-0 items-center justify-end group-hover:hidden">
-                                    {preset.skill_count > 0 && (
+                                  <span className="ml-auto flex h-[18px] shrink-0 items-center justify-end gap-1 group-hover:hidden">
+                                    {boundTargetCount > 0 && (
                                       <span
+                                        data-testid={`preset-bound-targets-badge-${preset.id}`}
+                                        title={t("presetComposition.boundTargetsTooltip", {
+                                          count: boundTargetCount,
+                                          defaultValue: "Bound to {{count}} target(s)",
+                                        })}
+                                        aria-label={t("presetComposition.boundTargetsTooltip", {
+                                          count: boundTargetCount,
+                                          defaultValue: "Bound to {{count}} target(s)",
+                                        })}
+                                        className="inline-flex h-[18px] items-center gap-0.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-1.5 text-[11px] font-medium text-sky-700 dark:text-sky-300 tabular-nums"
+                                      >
+                                        <Link2 className="h-2.5 w-2.5 shrink-0" />
+                                        {boundTargetCount}
+                                      </span>
+                                    )}
+                                    {effectiveCount > 0 && (
+                                      <span
+                                        data-testid={`preset-effective-count-badge-${preset.id}`}
+                                        title={countTooltip}
+                                        aria-label={countTooltip}
                                         className={cn(
-                                          "min-w-[18px] rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
-                                          isActive
-                                            ? "bg-accent-bg text-accent-light"
-                                            : "bg-surface-hover text-muted"
+                                          "inline-flex min-w-[18px] items-center justify-center gap-0.5 rounded-full px-1.5 text-center text-[12px] font-medium leading-[18px] tabular-nums",
+                                          inheritedCount > 0
+                                            ? isActive
+                                              ? "border border-accent/40 bg-accent-bg text-accent-light"
+                                              : "border border-border-subtle bg-surface-hover text-secondary"
+                                            : isActive
+                                              ? "bg-accent-bg text-accent-light"
+                                              : "bg-surface-hover text-muted"
                                         )}
                                       >
-                                        {preset.skill_count}
+                                        <span>{effectiveCount}</span>
+                                        {inheritedCount > 0 && (
+                                          <span className="text-[11px] text-sky-700 dark:text-sky-300">
+                                            +{inheritedCount}
+                                          </span>
+                                        )}
                                       </span>
                                     )}
                                   </span>
@@ -809,11 +886,19 @@ export function Sidebar() {
         onRename={handleRenamePreset}
       />
 
-      <ConfirmDialog
-        open={deleteTarget !== null}
-        message={t("preset.deleteConfirm", { name: deleteTarget?.name || "" })}
+      <DeletePresetImpactDialog
+        preset={deleteTarget}
         onClose={() => setDeleteTarget(null)}
-        onConfirm={handleDeletePreset}
+        onDeleted={handlePresetDeleted}
+      />
+
+      <ExtractCoreDialog
+        open={showExtractCore}
+        initialPresetId={viewedPreset?.id ?? null}
+        presets={presets}
+        managedSkills={managedSkills}
+        onClose={() => setShowExtractCore(false)}
+        onExtracted={handleCoreExtracted}
       />
 
       <AddProjectDialog

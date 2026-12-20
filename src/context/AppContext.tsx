@@ -81,7 +81,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       const [s, active] = await Promise.all([
         api.getPresets(),
-        api.getActivePreset(),
+        api.getActivePreset().catch(() => null),
       ]);
       setPresets(s);
       setActivePreset(active);
@@ -180,7 +180,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   })();
 
   useEffect(() => {
-    if (!viewedPreset) return;
+    if (!viewedPreset) {
+      if (viewedPresetId !== null && presets.length === 0) {
+        setViewedPresetIdState(null);
+        try {
+          localStorage.removeItem(VIEWED_PRESET_LS_KEY);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
     if (viewedPreset.id !== viewedPresetId) {
       // Persist the resolved fallback so subsequent reads are stable.
       setViewedPresetIdState(viewedPreset.id);
@@ -190,7 +200,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // ignore
       }
     }
-  }, [viewedPreset, viewedPresetId]);
+  }, [presets.length, viewedPreset, viewedPresetId]);
+
+  useEffect(() => {
+    const onPresetBindingsChanged = () => {
+      void refreshPresets();
+    };
+    window.addEventListener("skills-manager:preset-bindings-changed", onPresetBindingsChanged);
+    return () => {
+      window.removeEventListener("skills-manager:preset-bindings-changed", onPresetBindingsChanged);
+    };
+  }, [refreshPresets]);
 
   useEffect(() => {
     async function init() {
