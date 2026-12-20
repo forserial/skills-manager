@@ -534,3 +534,71 @@ fn deactivate_while_another_applies_probe() {
     assert!(current_preset(&cli).unwrap().is_none());
     assert_eq!(deployed_skills(&library, &agent_dir), ["applied-skill"]);
 }
+
+/// CODEX-W9-W1-12: `skills sync --preset P --tool T` never populates retired
+/// `active_scenario` on either success or refusal, and only deploys to `T`.
+#[test]
+fn skills_sync_with_preset_and_tool_never_sets_active_preset_sm_w1_12() {
+    run_probe("skills_sync_preset_tool_probe");
+}
+
+#[test]
+#[ignore = "run by skills_sync_with_preset_and_tool_never_sets_active_preset_sm_w1_12 in a child process"]
+fn skills_sync_preset_tool_probe() {
+    let Some(root) = probe_root() else { return };
+    let agent_a = root.join("agent-a");
+    let agent_b = root.join("agent-b");
+    central_repo::set_runtime_base_dir_override(Some(root.join("base")));
+    central_repo::set_runtime_skills_dir_override(Some(root.join("skills")));
+    for dir in [&root.join("base/skills"), &root.join("skills"), &agent_a, &agent_b] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let store = SkillStore::new(&central_repo::db_path()).unwrap();
+    let custom_tools = [
+        tool_adapters::CustomToolDef {
+            key: "agent_a".to_string(),
+            display_name: "Agent A".to_string(),
+            skills_dir: agent_a.to_string_lossy().to_string(),
+            project_relative_skills_dir: None,
+            category: Default::default(),
+            icon: None,
+        },
+        tool_adapters::CustomToolDef {
+            key: "agent_b".to_string(),
+            display_name: "Agent B".to_string(),
+            skills_dir: agent_b.to_string_lossy().to_string(),
+            project_relative_skills_dir: None,
+            category: Default::default(),
+            icon: None,
+        },
+    ];
+    let builtin_tools: Vec<String> = tool_adapters::default_tool_adapters()
+        .into_iter()
+        .map(|adapter| adapter.key)
+        .collect();
+    store
+        .set_setting("custom_tools", &serde_json::to_string(&custom_tools).unwrap())
+        .unwrap();
+    store
+        .set_setting(
+            "disabled_tools",
+            &serde_json::to_string(&builtin_tools).unwrap(),
+        )
+        .unwrap();
+
+    add_preset(&store, "work", 0);
+
+    // 1. Successful tool-filtered sync deploys ONLY to agent_a and keeps active_scenario empty.
+    let report = run_sync(&store, Some("work"), Some("agent_a"), false).unwrap();
+    assert!(report.ok);
+    assert!(current_preset(&store).unwrap().is_none());
+    assert!(agent_a.join("work-skill").exists());
+    assert!(!agent_b.join("work-skill").exists());
+
+    // 2. Refused tool-filtered sync (unmanaged occupant in agent_b) ALSO leaves active_scenario empty.
+    fs::create_dir_all(agent_b.join("work-skill")).unwrap();
+    fs::write(agent_b.join("work-skill").join("SKILL.md"), "unmanaged").unwrap();
+    let err = run_sync(&store, Some("work"), Some("agent_b"), false);
+    assert!(err.is_err(), "unmanaged occupant must refuse sync");
+    assert!(current_preset(&store).unwrap().is_none());
+}

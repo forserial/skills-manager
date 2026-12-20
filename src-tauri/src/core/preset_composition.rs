@@ -20,12 +20,11 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::error::AppError;
 use super::skill_store::{ScenarioRecord, SkillStore};
-use super::sync_metadata;
+use super::sync_metadata::{self, PresetIncludeEditOp};
 
 /// Settings key holding non-fatal cycle / dangling diagnostics observed during
 /// the last reindex of `fork-preset-includes.*.json`. Device-local only.
@@ -90,9 +89,13 @@ pub struct ResolvedPresetGraph {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresetUnionProvenance {
     pub effective_skill_ids: Vec<String>,
-    /// `skill_id ->` acyclic provenance chains starting at the bound preset
-    /// (e.g. `[[experiencedesigner, cipher, persona-core]]`).
+    /// `skill_id ->` bounded acyclic provenance chain examples starting at a bound
+    /// preset (e.g. `[[experiencedesigner, cipher, persona-core]]`).
     pub skill_sources: BTreeMap<String, Vec<Vec<PresetSummaryRef>>>,
+    /// `skill_id ->` complete, uncapped ordered list of bound/root preset IDs that
+    /// supply this skill (directly or transitively) (`CODEX-W9-W1-13`).
+    #[serde(default)]
+    pub supplying_root_preset_ids_by_skill: BTreeMap<String, Vec<String>>,
 }
 
 /// Impact preview returned before deleting a preset.
@@ -126,6 +129,12 @@ pub struct ExtractCorePresetOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractCorePresetResult {
     pub dry_run: bool,
+    /// `true` when `dry_run: false` can execute cleanly (non-empty overlap and at
+    /// least 2 eligible source presets); `false` on dry-run previews that apply
+    /// would reject (`CODEX-W9-W1-14`).
+    pub applicable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inapplicable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_preset_id: Option<String>,
     pub name: String,
@@ -488,28 +497,20 @@ impl PresetGraphSnapshot {
             }
         }
 
-        // Deterministic DFS over included children collecting effective skills and
-        // bounded minimal acyclic provenance chains.
+        // Iterative deterministic DFS over included children collecting effective
+        // skills and bounded minimal acyclic provenance chains without risking
+        // stack overflow or O(N^2) path allocations on deep sparse chains
+        // (`CODEX-W9-W1-19`).
         let mut effective_order: Vec<String> = direct_skill_ids.clone();
         let mut effective_seen: HashSet<String> = direct_skill_ids.iter().cloned().collect();
         let mut via_chains_by_skill: BTreeMap<String, Vec<Vec<PresetSummaryRef>>> = BTreeMap::new();
 
-        let mut active_path: Vec<String> = vec![preset_id.to_string()];
-        let mut active_set: HashSet<String> = HashSet::from([preset_id.to_string()]);
-
-        // Memoize which descendant presets are reachable so dense diamond graphs
-        // cannot explode exponentially while still enumerating up to
-        // `MAX_PROVENANCE_PATHS_PER_SKILL` distinct paths per skill.
-        let mut expanded_visits: HashMap<String, usize> = HashMap::new();
-
-        self.walk_descendants_for_provenance(
+        self.walk_descendants_iterative(
             preset_id,
-            &mut active_path,
-            &mut active_set,
-            &mut expanded_visits,
             &mut effective_order,
             &mut effective_seen,
             &mut via_chains_by_skill,
+            None,
             false,
         );
 
@@ -539,65 +540,101 @@ impl PresetGraphSnapshot {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_descendants_for_provenance(
+    /// Explicit-stack iterative DFS over `root_id`'s descendants.
+    ///
+    /// - Avoids recursion so deep valid chains cannot overflow worker stacks.
+    /// - Materializes `Vec<PresetSummaryRef>` lazily ONLY when a skill on the
+    ///   current node actually needs another provenance chain example
+    ///   (`CODEX-W9-W1-19`).
+    /// - Tracks every reachable skill against `root_suppliers` completely
+    ///   separately from the `MAX_PROVENANCE_PATHS_PER_SKILL` chain cap
+    ///   (`CODEX-W9-W1-13`).
+    fn walk_descendants_iterative(
         &self,
-        current_id: &str,
-        active_path: &mut Vec<String>,
-        active_set: &mut HashSet<String>,
-        expanded_visits: &mut HashMap<String, usize>,
+        root_id: &str,
         effective_order: &mut Vec<String>,
         effective_seen: &mut HashSet<String>,
         via_chains_by_skill: &mut BTreeMap<String, Vec<Vec<PresetSummaryRef>>>,
+        mut root_suppliers: Option<(&str, &mut BTreeMap<String, Vec<String>>)>,
         include_root_in_chain: bool,
     ) {
-        let Some(children) = self.includes.get(current_id) else {
-            return;
-        };
-        for child_id in children {
-            if !active_set.insert(child_id.clone()) {
-                // Defensive cycle guard in case raw SQL ever introduced a loop.
-                continue;
-            }
-            let visits = expanded_visits.entry(child_id.clone()).or_insert(0);
-            if *visits >= MAX_PROVENANCE_PATHS_PER_SKILL {
-                active_set.remove(child_id);
-                continue;
-            }
-            *visits += 1;
-            active_path.push(child_id.clone());
+        struct DfsFrame {
+            preset_id: String,
+            next_child_idx: usize,
+        }
 
-            let chain: Vec<PresetSummaryRef> = if include_root_in_chain {
-                active_path.iter().map(|id| self.summary(id)).collect()
-            } else {
-                active_path[1..].iter().map(|id| self.summary(id)).collect()
-            };
+        let mut stack: Vec<DfsFrame> = vec![DfsFrame {
+            preset_id: root_id.to_string(),
+            next_child_idx: 0,
+        }];
+        let mut active_path: Vec<String> = vec![root_id.to_string()];
+        let mut active_set: HashSet<String> = HashSet::from([root_id.to_string()]);
+        let mut expanded_visits: HashMap<String, usize> = HashMap::new();
+        let mut supplied_for_this_root: HashSet<String> = HashSet::new();
 
-            if let Some(child_skills) = self.direct_skills.get(child_id) {
-                for skill_id in child_skills {
-                    if effective_seen.insert(skill_id.clone()) {
-                        effective_order.push(skill_id.clone());
-                    }
-                    let chains = via_chains_by_skill.entry(skill_id.clone()).or_default();
-                    if chains.len() < MAX_PROVENANCE_PATHS_PER_SKILL && !chains.contains(&chain) {
-                        chains.push(chain.clone());
+        while let Some(top) = stack.last_mut() {
+            let next_child = self
+                .includes
+                .get(&top.preset_id)
+                .and_then(|children| children.get(top.next_child_idx))
+                .cloned();
+            if let Some(child_id) = next_child {
+                top.next_child_idx += 1;
+                if !active_set.insert(child_id.clone()) {
+                    // Defensive cycle guard in case raw SQL ever introduced a loop.
+                    continue;
+                }
+                let visits = expanded_visits.entry(child_id.clone()).or_insert(0);
+                if *visits >= MAX_PROVENANCE_PATHS_PER_SKILL {
+                    active_set.remove(&child_id);
+                    continue;
+                }
+                *visits += 1;
+                active_path.push(child_id.clone());
+
+                if let Some(child_skills) = self.direct_skills.get(&child_id) {
+                    let mut materialized_chain: Option<Vec<PresetSummaryRef>> = None;
+                    for skill_id in child_skills {
+                        if effective_seen.insert(skill_id.clone()) {
+                            effective_order.push(skill_id.clone());
+                        }
+                        if let Some((root_ref, ref mut suppliers_map)) = root_suppliers {
+                            if supplied_for_this_root.insert(skill_id.clone()) {
+                                let entry = suppliers_map.entry(skill_id.clone()).or_default();
+                                if !entry.iter().any(|id| id == root_ref) {
+                                    entry.push(root_ref.to_string());
+                                }
+                            }
+                        }
+                        let chains = via_chains_by_skill.entry(skill_id.clone()).or_default();
+                        if chains.len() < MAX_PROVENANCE_PATHS_PER_SKILL {
+                            let chain = materialized_chain.get_or_insert_with(|| {
+                                let slice = if include_root_in_chain {
+                                    &active_path[..]
+                                } else {
+                                    &active_path[1..]
+                                };
+                                slice.iter().map(|id| self.summary(id)).collect()
+                            });
+                            if !chains.contains(chain) {
+                                chains.push(chain.clone());
+                            }
+                        }
                     }
                 }
+
+                stack.push(DfsFrame {
+                    preset_id: child_id,
+                    next_child_idx: 0,
+                });
+            } else {
+                let finished = stack.pop().expect("non-empty DFS stack");
+                if stack.is_empty() {
+                    break;
+                }
+                active_path.pop();
+                active_set.remove(&finished.preset_id);
             }
-
-            self.walk_descendants_for_provenance(
-                child_id,
-                active_path,
-                active_set,
-                expanded_visits,
-                effective_order,
-                effective_seen,
-                via_chains_by_skill,
-                include_root_in_chain,
-            );
-
-            active_path.pop();
-            active_set.remove(child_id);
         }
     }
 
@@ -605,6 +642,8 @@ impl PresetGraphSnapshot {
         let mut effective_order: Vec<String> = Vec::new();
         let mut effective_seen: HashSet<String> = HashSet::new();
         let mut skill_sources: BTreeMap<String, Vec<Vec<PresetSummaryRef>>> = BTreeMap::new();
+        let mut supplying_root_preset_ids_by_skill: BTreeMap<String, Vec<String>> =
+            BTreeMap::new();
 
         let mut seen_roots: HashSet<&str> = HashSet::new();
         for root_id in preset_ids {
@@ -614,31 +653,35 @@ impl PresetGraphSnapshot {
             if !self.presets_by_id.contains_key(root_id) {
                 continue;
             }
-            let root_chain = vec![self.summary(root_id)];
+            let mut root_chain_cache: Option<Vec<PresetSummaryRef>> = None;
             if let Some(direct) = self.direct_skills.get(root_id) {
                 for skill_id in direct {
                     if effective_seen.insert(skill_id.clone()) {
                         effective_order.push(skill_id.clone());
                     }
+                    let suppliers = supplying_root_preset_ids_by_skill
+                        .entry(skill_id.clone())
+                        .or_default();
+                    if !suppliers.iter().any(|id| id == root_id) {
+                        suppliers.push(root_id.clone());
+                    }
                     let chains = skill_sources.entry(skill_id.clone()).or_default();
-                    if chains.len() < MAX_PROVENANCE_PATHS_PER_SKILL && !chains.contains(&root_chain)
-                    {
-                        chains.push(root_chain.clone());
+                    if chains.len() < MAX_PROVENANCE_PATHS_PER_SKILL {
+                        let root_chain =
+                            root_chain_cache.get_or_insert_with(|| vec![self.summary(root_id)]);
+                        if !chains.contains(root_chain) {
+                            chains.push(root_chain.clone());
+                        }
                     }
                 }
             }
 
-            let mut active_path = vec![root_id.clone()];
-            let mut active_set = HashSet::from([root_id.clone()]);
-            let mut expanded_visits = HashMap::new();
-            self.walk_descendants_for_provenance(
+            self.walk_descendants_iterative(
                 root_id,
-                &mut active_path,
-                &mut active_set,
-                &mut expanded_visits,
                 &mut effective_order,
                 &mut effective_seen,
                 &mut skill_sources,
+                Some((root_id.as_str(), &mut supplying_root_preset_ids_by_skill)),
                 true,
             );
         }
@@ -646,6 +689,7 @@ impl PresetGraphSnapshot {
         PresetUnionProvenance {
             effective_skill_ids: effective_order,
             skill_sources,
+            supplying_root_preset_ids_by_skill,
         }
     }
 }
@@ -806,48 +850,138 @@ fn validate_candidate_includes(
     Ok(deduped)
 }
 
-pub fn add_preset_include(
-    store: &SkillStore,
-    preset_id: &str,
-    included_preset_id: &str,
-) -> Result<(), AppError> {
-    let mut current: Vec<String> = list_preset_includes(store, preset_id)?
-        .into_iter()
-        .map(|edge| edge.included_preset_id)
-        .collect();
-    if !current.iter().any(|id| id == included_preset_id) {
-        current.push(included_preset_id.to_string());
+#[cfg(test)]
+std::thread_local! {
+    /// Deterministic publication fault-injection counter for testing rollback
+    /// recovery (`CODEX-W9-W1-1`): when set to `Some(n)`, the `n`-th (1-based)
+    /// publication checkpoint returns a simulated I/O error.
+    static TEST_FAIL_PUBLISH_AT_STEP: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_PUBLISH_STEP_COUNTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn check_test_publish_fault(step_label: &str) -> Result<()> {
+    let fail_at = TEST_FAIL_PUBLISH_AT_STEP.with(std::cell::Cell::get);
+    if let Some(target_step) = fail_at {
+        let current = TEST_PUBLISH_STEP_COUNTER.with(|c| {
+            let next = c.get() + 1;
+            c.set(next);
+            next
+        });
+        if current == target_step {
+            bail!("simulated metadata publication failure at step {current} ({step_label})");
+        }
     }
-    set_preset_includes(store, preset_id, &current)
+    Ok(())
 }
 
-pub fn remove_preset_include(
-    store: &SkillStore,
-    preset_id: &str,
-    included_preset_id: &str,
-) -> Result<(), AppError> {
-    let current: Vec<String> = list_preset_includes(store, preset_id)?
-        .into_iter()
-        .map(|edge| edge.included_preset_id)
-        .filter(|id| id != included_preset_id)
-        .collect();
-    set_preset_includes(store, preset_id, &current)
+#[cfg(not(test))]
+#[inline]
+fn check_test_publish_fault(_step_label: &str) -> Result<()> {
+    Ok(())
 }
 
-pub fn set_preset_includes(
+enum IncludeMutationOp<'a> {
+    Set(&'a [String]),
+    Add(&'a str),
+    Remove(&'a str),
+}
+
+/// Snapshot raw file bytes for rollback if a multi-step metadata write fails
+/// (`CODEX-W9-W1-1`). Missing files are recorded as `None` (removed on rollback).
+fn snapshot_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(fs::read(path)?)),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn restore_snapshot_file(path: &Path, prior: Option<&[u8]>) -> Result<()> {
+    match prior {
+        Some(bytes) => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = path.with_extension(format!("rollback.tmp.{}", uuid::Uuid::now_v7()));
+            fs::write(&tmp, bytes)?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        }
+        None => remove_if_present(path),
+    }
+}
+
+fn mutate_preset_includes(
     store: &SkillStore,
     preset_id: &str,
-    included_preset_ids: &[String],
+    op: IncludeMutationOp<'_>,
 ) -> Result<(), AppError> {
     let pid = preset_id.to_string();
-    let requested = included_preset_ids.to_vec();
 
-    sync_metadata::with_repo_lock("set preset includes", || {
+    sync_metadata::with_repo_lock("mutate preset includes", || {
         let snapshot = PresetGraphSnapshot::load(store).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let prior_edges = store.in_read_transaction(|conn| list_preset_includes_in_conn(conn, &pid))?;
+        let current_ids: Vec<String> = prior_edges
+            .iter()
+            .map(|e| e.included_preset_id.clone())
+            .collect();
+
+        let (requested, deferred_op): (Vec<String>, PresetIncludeEditOp) = match op {
+            IncludeMutationOp::Set(ids) => (
+                ids.to_vec(),
+                PresetIncludeEditOp::Set {
+                    included_ids: ids.to_vec(),
+                },
+            ),
+            IncludeMutationOp::Add(child) => {
+                let trimmed = child.trim().to_string();
+                let mut next = current_ids.clone();
+                if !next.iter().any(|id| id == &trimmed) {
+                    next.push(trimmed.clone());
+                }
+                (
+                    next,
+                    PresetIncludeEditOp::Add {
+                        included_preset_id: trimmed,
+                    },
+                )
+            }
+            IncludeMutationOp::Remove(child) => {
+                let trimmed = child.trim().to_string();
+                let next: Vec<String> = current_ids
+                    .iter()
+                    .filter(|id| id.as_str() != trimmed.as_str())
+                    .cloned()
+                    .collect();
+                (
+                    next,
+                    PresetIncludeEditOp::Remove {
+                        included_preset_id: trimmed,
+                    },
+                )
+            }
+        };
+
         let validated = validate_candidate_includes(&snapshot, &pid, &requested)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let now = chrono::Utc::now().timestamp_millis();
+        let deferred_op = match deferred_op {
+            PresetIncludeEditOp::Set { .. } => PresetIncludeEditOp::Set {
+                included_ids: validated.clone(),
+            },
+            other => other,
+        };
 
+        // Snapshot prior disk state so a publication error leaves SQLite,
+        // `.skills-manager/`, and `DeferredEdits` in the exact pre-edit state.
+        let deferred_path = sync_metadata::deferred_edits_path();
+        let prior_deferred = snapshot_regular_file(&deferred_path)?;
+        let includes_path = includes_file_path(&pid)?;
+        let prior_includes_file = snapshot_regular_file(&includes_path)?;
+
+        let now = chrono::Utc::now().timestamp_millis();
         store.in_write_transaction(|conn| {
             conn.execute(
                 "DELETE FROM preset_includes WHERE preset_id = ?1",
@@ -863,14 +997,72 @@ pub fn set_preset_includes(
             Ok(())
         })?;
 
-        sync_metadata::write_preset_includes_edit_unlocked(store, &pid, &validated)
+        let publish_res = check_test_publish_fault("preset_includes").and_then(|()| {
+            sync_metadata::write_preset_includes_edit_unlocked(store, &pid, deferred_op)
+        });
+        if let Err(pub_err) = publish_res {
+            // Roll back SQLite and disk artifacts to exact pre-mutation state.
+            let _ = store.in_write_transaction(|conn| {
+                conn.execute(
+                    "DELETE FROM preset_includes WHERE preset_id = ?1",
+                    params![pid],
+                )?;
+                for edge in &prior_edges {
+                    conn.execute(
+                        "INSERT INTO preset_includes (preset_id, included_preset_id, sort_order, created_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![
+                            edge.preset_id,
+                            edge.included_preset_id,
+                            edge.sort_order,
+                            edge.created_at
+                        ],
+                    )?;
+                }
+                Ok(())
+            });
+            let _ = restore_snapshot_file(&includes_path, prior_includes_file.as_deref());
+            let _ = restore_snapshot_file(&deferred_path, prior_deferred.as_deref());
+            return Err(pub_err);
+        }
+        Ok(())
     })
     .map_err(map_composition_err)
 }
 
+pub fn add_preset_include(
+    store: &SkillStore,
+    preset_id: &str,
+    included_preset_id: &str,
+) -> Result<(), AppError> {
+    mutate_preset_includes(store, preset_id, IncludeMutationOp::Add(included_preset_id))
+}
+
+pub fn remove_preset_include(
+    store: &SkillStore,
+    preset_id: &str,
+    included_preset_id: &str,
+) -> Result<(), AppError> {
+    mutate_preset_includes(
+        store,
+        preset_id,
+        IncludeMutationOp::Remove(included_preset_id),
+    )
+}
+
+pub fn set_preset_includes(
+    store: &SkillStore,
+    preset_id: &str,
+    included_preset_ids: &[String],
+) -> Result<(), AppError> {
+    mutate_preset_includes(store, preset_id, IncludeMutationOp::Set(included_preset_ids))
+}
+
 /// Atomically extract shared direct skills from `source_preset_ids` into a new
 /// core preset and replace those direct memberships with `preset_includes`
-/// edges while guaranteeing `Effective_before(source_i) == Effective_after(source_i)`.
+/// edges while guaranteeing `Effective_before(source_i) == Effective_after(source_i)`
+/// and full SQLite + `.skills-manager/` rollback on any publication failure
+/// (`CODEX-W9-W1-1`, `CODEX-W9-W1-14`).
 pub fn extract_shared_core_preset(
     store: &SkillStore,
     opts: &ExtractCorePresetOptions,
@@ -948,6 +1140,9 @@ pub fn extract_shared_core_preset(
                 eligible_source_ids: Vec::new(),
                 skipped_source_ids: source_ids.clone(),
                 removed_direct_membership_count: 0,
+                inapplicable_reason: Some(format!(
+                    "No direct skills appear in at least {min_overlap} of the selected source presets"
+                )),
             });
         }
 
@@ -982,11 +1177,21 @@ pub fn extract_shared_core_preset(
             }
         }
 
+        let inapplicable_reason = if eligible_source_ids.len() < 2 {
+            Some(format!(
+                "Fewer than 2 selected source presets contain all {} shared skill(s) without altering effective membership; narrow the source presets or raise min_overlap",
+                extracted_skill_ids.len()
+            ))
+        } else {
+            None
+        };
+
         Ok(ExtractCorePlan {
             extracted_skill_ids,
             eligible_source_ids,
             skipped_source_ids,
             removed_direct_membership_count,
+            inapplicable_reason,
         })
     };
 
@@ -995,6 +1200,8 @@ pub fn extract_shared_core_preset(
         let planned = plan(&snapshot)?;
         return Ok(ExtractCorePresetResult {
             dry_run: true,
+            applicable: planned.inapplicable_reason.is_none(),
+            inapplicable_reason: planned.inapplicable_reason,
             created_preset_id: None,
             name: trimmed_name.to_string(),
             min_overlap,
@@ -1019,19 +1226,12 @@ pub fn extract_shared_core_preset(
         .map(str::to_string);
 
     sync_metadata::with_repo_lock("extract shared core preset", || {
-        let before_snapshot = PresetGraphSnapshot::load(store).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let before_snapshot =
+            PresetGraphSnapshot::load(store).map_err(|e| anyhow::anyhow!("{e}"))?;
         let planned = plan(&before_snapshot).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        if planned.extracted_skill_ids.is_empty() {
-            bail!(
-                "No direct skills appear in at least {min_overlap} of the selected source presets"
-            );
-        }
-        if planned.eligible_source_ids.len() < 2 {
-            bail!(
-                "Fewer than 2 selected source presets contain all {} shared skill(s) without altering effective membership; narrow the source presets or raise min_overlap",
-                planned.extracted_skill_ids.len()
-            );
+        if let Some(reason) = planned.inapplicable_reason.as_deref() {
+            bail!("{reason}");
         }
 
         let mut effective_before: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -1047,6 +1247,94 @@ pub fn extract_shared_core_preset(
 
         let new_core_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp_millis();
+
+        // Capture full pre-extraction SQLite rows & metadata files for touched
+        // source presets so any publication failure rolls back SQLite, disk, and
+        // DeferredEdits cleanly (`CODEX-W9-W1-1`).
+        let extracted_set: HashSet<&str> = planned
+            .extracted_skill_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let (prior_memberships, prior_toggles, prior_includes) = store.in_read_transaction(|conn| {
+            let mut memberships: Vec<(String, String, i64, i32)> = Vec::new();
+            let mut toggles: Vec<(String, String, String, i32)> = Vec::new();
+            let mut includes: BTreeMap<String, Vec<PresetIncludeRecord>> = BTreeMap::new();
+            for sid in &planned.eligible_source_ids {
+                let mut m_stmt = conn.prepare(
+                    "SELECT scenario_id, skill_id, added_at, sort_order
+                     FROM scenario_skills WHERE scenario_id = ?1",
+                )?;
+                let m_rows = m_stmt.query_map(params![sid], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i32>(3)?,
+                    ))
+                })?;
+                for row in m_rows {
+                    let item = row?;
+                    if extracted_set.contains(item.1.as_str()) {
+                        memberships.push(item);
+                    }
+                }
+                if sqlite_table_exists(conn, "scenario_skill_tools")? {
+                    let mut t_stmt = conn.prepare(
+                        "SELECT scenario_id, skill_id, tool, enabled
+                         FROM scenario_skill_tools WHERE scenario_id = ?1",
+                    )?;
+                    let t_rows = t_stmt.query_map(params![sid], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i32>(3)?,
+                        ))
+                    })?;
+                    for row in t_rows {
+                        let item = row?;
+                        if extracted_set.contains(item.1.as_str()) {
+                            toggles.push(item);
+                        }
+                    }
+                }
+                includes.insert(sid.clone(), list_preset_includes_in_conn(conn, sid)?);
+            }
+            Ok((memberships, toggles, includes))
+        })?;
+
+        let meta_dir = sync_metadata::metadata_dir();
+        let deferred_path = sync_metadata::deferred_edits_path();
+        let prior_deferred = snapshot_regular_file(&deferred_path)?;
+        let mut prior_files: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+        let mut record_path = |p: PathBuf| -> Result<()> {
+            if !prior_files.iter().any(|(existing, _)| existing == &p) {
+                let snap = snapshot_regular_file(&p)?;
+                prior_files.push((p, snap));
+            }
+            Ok(())
+        };
+        record_path(meta_dir.join("scenarios").join(format!("{new_core_id}.json")))?;
+        for skid in &planned.extracted_skill_ids {
+            record_path(
+                meta_dir
+                    .join("scenario-skills")
+                    .join(&new_core_id)
+                    .join(format!("{skid}.json")),
+            )?;
+        }
+        for sid in &planned.eligible_source_ids {
+            for skid in &planned.extracted_skill_ids {
+                record_path(
+                    meta_dir
+                        .join("scenario-skills")
+                        .join(sid)
+                        .join(format!("{skid}.json")),
+                )?;
+            }
+            record_path(includes_file_path(sid)?)?;
+        }
 
         store.in_write_transaction(|conn| {
             let next_preset_sort: i32 = conn.query_row(
@@ -1099,7 +1387,11 @@ pub fn extract_shared_core_preset(
             for sid in &source_ids {
                 let after_eff: BTreeSet<String> = after_snapshot
                     .resolve_single(sid)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e.to_string()))))?
+                    .map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                            e.to_string(),
+                        )))
+                    })?
                     .effective_skill_ids
                     .into_iter()
                     .collect();
@@ -1115,29 +1407,86 @@ pub fn extract_shared_core_preset(
         })?;
 
         // Persist portable metadata (new preset, moved memberships, new include files).
-        sync_metadata::write_preset_edit_unlocked(
-            store,
-            sync_metadata::PresetEdit::Preset(&new_core_id),
-        )?;
-        sync_metadata::write_preset_edit_unlocked(
-            store,
-            sync_metadata::PresetEdit::Members(&new_core_id, &planned.extracted_skill_ids),
-        )?;
-        for sid in &planned.eligible_source_ids {
+        let publish_res = (|| -> Result<()> {
+            check_test_publish_fault("extract:new_preset")?;
             sync_metadata::write_preset_edit_unlocked(
                 store,
-                sync_metadata::PresetEdit::Members(sid, &planned.extracted_skill_ids),
+                sync_metadata::PresetEdit::Preset(&new_core_id),
             )?;
-            let updated_children: Vec<String> = list_preset_includes(store, sid)
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .into_iter()
-                .map(|r| r.included_preset_id)
-                .collect();
-            sync_metadata::write_preset_includes_edit_unlocked(store, sid, &updated_children)?;
+            check_test_publish_fault("extract:new_members")?;
+            sync_metadata::write_preset_edit_unlocked(
+                store,
+                sync_metadata::PresetEdit::Members(&new_core_id, &planned.extracted_skill_ids),
+            )?;
+            for sid in &planned.eligible_source_ids {
+                check_test_publish_fault("extract:source_members")?;
+                sync_metadata::write_preset_edit_unlocked(
+                    store,
+                    sync_metadata::PresetEdit::Members(sid, &planned.extracted_skill_ids),
+                )?;
+                check_test_publish_fault("extract:source_includes")?;
+                sync_metadata::write_preset_includes_edit_unlocked(
+                    store,
+                    sid,
+                    PresetIncludeEditOp::Add {
+                        included_preset_id: new_core_id.clone(),
+                    },
+                )?;
+            }
+            Ok(())
+        })();
+
+        if let Err(pub_err) = publish_res {
+            let _ = store.in_write_transaction(|conn| {
+                conn.execute("DELETE FROM scenarios WHERE id = ?1", params![new_core_id])?;
+                for (sid, skid, added_at, sort_order) in &prior_memberships {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO scenario_skills (scenario_id, skill_id, added_at, sort_order)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![sid, skid, added_at, sort_order],
+                    )?;
+                }
+                if sqlite_table_exists(conn, "scenario_skill_tools")? {
+                    for (sid, skid, tool, enabled) in &prior_toggles {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO scenario_skill_tools (scenario_id, skill_id, tool, enabled)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![sid, skid, tool, enabled],
+                        )?;
+                    }
+                }
+                for (sid, edges) in &prior_includes {
+                    conn.execute(
+                        "DELETE FROM preset_includes WHERE preset_id = ?1",
+                        params![sid],
+                    )?;
+                    for edge in edges {
+                        conn.execute(
+                            "INSERT INTO preset_includes (preset_id, included_preset_id, sort_order, created_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                edge.preset_id,
+                                edge.included_preset_id,
+                                edge.sort_order,
+                                edge.created_at
+                            ],
+                        )?;
+                    }
+                }
+                Ok(())
+            });
+            for (path, prior) in &prior_files {
+                let _ = restore_snapshot_file(path, prior.as_deref());
+            }
+            let _ = fs::remove_dir(meta_dir.join("scenario-skills").join(&new_core_id));
+            let _ = restore_snapshot_file(&deferred_path, prior_deferred.as_deref());
+            return Err(pub_err);
         }
 
         Ok(ExtractCorePresetResult {
             dry_run: false,
+            applicable: true,
+            inapplicable_reason: None,
             created_preset_id: Some(new_core_id),
             name: trimmed_name.to_string(),
             min_overlap,
@@ -1155,6 +1504,7 @@ struct ExtractCorePlan {
     eligible_source_ids: Vec<String>,
     skipped_source_ids: Vec<String>,
     removed_direct_membership_count: usize,
+    inapplicable_reason: Option<String>,
 }
 
 fn map_composition_err(err: anyhow::Error) -> AppError {
@@ -1202,45 +1552,6 @@ pub(crate) fn parse_includes_file_name(file_name: &str) -> Option<&str> {
     Some(preset_id)
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let bytes = sync_metadata::canonical_json_bytes(value)?;
-    let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::now_v7()));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp, path)?;
-    sync_parent_dir(path)?;
-    Ok(())
-}
-
-fn sync_parent_dir(path: &Path) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
-        let dir = fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(parent)?;
-        dir.sync_all()?;
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let dir = fs::File::open(parent)?;
-        dir.sync_all()?;
-        Ok(())
-    }
-}
-
 fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1256,16 +1567,20 @@ pub(crate) fn write_preset_includes_file_unlocked(
     preset_id: &str,
 ) -> Result<()> {
     let edges = store.in_read_transaction(|conn| list_preset_includes_in_conn(conn, preset_id))?;
-    write_preset_includes_entries_unlocked(preset_id, &edges)
+    write_preset_includes_entries_unlocked(preset_id, &edges, true)
 }
 
 pub(crate) fn write_preset_includes_entries_unlocked(
     preset_id: &str,
     edges: &[PresetIncludeRecord],
+    deletions_allowed: bool,
 ) -> Result<()> {
     let path = includes_file_path(preset_id)?;
     if edges.is_empty() {
-        return remove_if_present(&path);
+        if deletions_allowed {
+            return remove_if_present(&path);
+        }
+        return Ok(());
     }
     let meta = PresetIncludesMetaFile {
         schema_version: INCLUDES_SCHEMA_VERSION,
@@ -1278,12 +1593,19 @@ pub(crate) fn write_preset_includes_entries_unlocked(
             })
             .collect(),
     };
-    atomic_write_json(&path, &meta)
+    // Reuses `sync_metadata::atomic_write_json`, skipping byte-identical regular
+    // files so auto-backup watchers are never re-armed on full flush (`CODEX-W9-W1-11`).
+    sync_metadata::atomic_write_json(&path, &meta)
 }
 
-/// Write all current `preset_includes` files from SQLite and remove files for
-/// presets that now have zero includes. Caller holds `RepoLock`.
-pub(crate) fn write_all_preset_includes_files_unlocked(store: &SkillStore) -> Result<()> {
+/// Write all current `preset_includes` files from SQLite and (when
+/// `deletions_allowed` is true) remove files for presets with zero includes.
+/// Preserves existing files when `!deletions_allowed` after a failed reindex
+/// (`AGY-W9-W1-3`). Caller holds `RepoLock`.
+pub(crate) fn write_all_preset_includes_files_unlocked(
+    store: &SkillStore,
+    deletions_allowed: bool,
+) -> Result<()> {
     let all_presets = store.get_all_scenarios()?;
     let all_edges = store.in_read_transaction(list_all_preset_includes_in_conn)?;
     let mut by_parent: HashMap<String, Vec<PresetIncludeRecord>> = HashMap::new();
@@ -1295,7 +1617,7 @@ pub(crate) fn write_all_preset_includes_files_unlocked(store: &SkillStore) -> Re
     }
     for preset in &all_presets {
         let edges = by_parent.get(&preset.id).map(Vec::as_slice).unwrap_or(&[]);
-        write_preset_includes_entries_unlocked(&preset.id, edges)?;
+        write_preset_includes_entries_unlocked(&preset.id, edges, deletions_allowed)?;
     }
     Ok(())
 }
@@ -1328,65 +1650,73 @@ pub(crate) fn sweep_orphan_preset_includes_unlocked(store: &SkillStore) -> Resul
 }
 
 /// Clean up `.skills-manager/fork-preset-includes.*.json` after preset
-/// `deleted_preset_id` has been deleted from SQLite (removing its own file and
-/// stripping the deleted ID from any parent preset's file). Caller holds `RepoLock`.
-pub(crate) fn on_preset_deleted_files_unlocked(
-    store: &SkillStore,
-    deleted_preset_id: &str,
-) -> Result<()> {
+/// `deleted_preset_id` has been deleted: removes its own file and scrubs
+/// `deleted_preset_id` ONLY from parent files on disk that actually reference
+/// it, preserving every unrelated incoming file (`CODEX-W9-W1-10`).
+/// Caller holds `RepoLock`.
+pub(crate) fn on_preset_deleted_files_unlocked(deleted_preset_id: &str) -> Result<()> {
     if let Ok(path) = includes_file_path(deleted_preset_id) {
         remove_if_present(&path)?;
     }
-    // Rewrite any existing `fork-preset-includes.*.json` file on disk that still
-    // references `deleted_preset_id`, even if reindex is currently deferred.
     let dir = sync_metadata::metadata_dir();
-    if dir.is_dir() {
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Some(parent_id) = parse_includes_file_name(&name) else {
-                continue;
-            };
-            let Ok(raw) = fs::read(entry.path()) else {
-                continue;
-            };
-            let Ok(mut meta) = serde_json::from_slice::<PresetIncludesMetaFile>(&raw) else {
-                continue;
-            };
-            let before_len = meta.includes.len();
-            meta.includes.retain(|item| item.preset_id != deleted_preset_id);
-            if meta.includes.len() != before_len {
-                if meta.includes.is_empty() {
-                    remove_if_present(&entry.path())?;
-                } else {
-                    atomic_write_json(&entry.path(), &meta)?;
-                }
-            }
-            let _ = parent_id;
-        }
+    if !dir.is_dir() {
+        return Ok(());
     }
-    if !super::reindex_guard::is_reindex_deferred() {
-        write_all_preset_includes_files_unlocked(store)?;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(meta_fs) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta_fs.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(_parent_id) = parse_includes_file_name(&name) else {
+            continue;
+        };
+        let Ok(raw) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(mut meta) = serde_json::from_slice::<PresetIncludesMetaFile>(&raw) else {
+            continue;
+        };
+        let before_len = meta.includes.len();
+        meta.includes.retain(|item| item.preset_id != deleted_preset_id);
+        if meta.includes.len() != before_len {
+            if meta.includes.is_empty() {
+                remove_if_present(&path)?;
+            } else {
+                sync_metadata::atomic_write_json(&path, &meta)?;
+            }
+        }
     }
     Ok(())
 }
 
+/// Disk cleanup/rewrite plan produced by `reindex_preset_includes_into_db_unlocked`
+/// and executed strictly AFTER `ReindexTransaction::commit()` succeeds and BEFORE
+/// `DeferredEdits::settle()` clears tombstones (`AGY-W9-W1-4`, `CODEX-W9-W1-10`).
+pub(crate) struct PresetIncludesReindexPlan {
+    pub parents_to_rewrite: Vec<(String, Vec<PresetIncludeRecord>)>,
+    pub deleted_presets_to_scrub: Vec<String>,
+}
+
 /// Reindex `preset_includes` from `.skills-manager/fork-preset-includes.*.json`
-/// inside the active reindex transaction, overlaying deferred local edits and
-/// breaking any cross-device merged cycles deterministically without failing
-/// startup.
-pub(crate) fn reindex_preset_includes_from_metadata_unlocked(
+/// inside the active `ReindexTransaction` (pure DB writes only — zero disk
+/// mutations before commit!), overlaying ordered deferred `PresetIncludeEditOp`s
+/// and breaking any cross-device merged cycles deterministically without failing
+/// startup (`AGY-W9-W1-4`, `AGY-W9-W1-6`, `CODEX-W9-W1-10`, `CODEX-W9-W1-17`).
+pub(crate) fn reindex_preset_includes_into_db_unlocked(
     store: &SkillStore,
     valid_scenario_ids: &HashSet<String>,
-    deferred_includes: &BTreeMap<String, Vec<String>>,
+    deferred_ops: &BTreeMap<String, Vec<PresetIncludeEditOp>>,
     deleted_presets: &BTreeSet<String>,
-) -> Result<Vec<PresetCompositionDiagnostic>> {
+) -> Result<PresetIncludesReindexPlan> {
     let dir = sync_metadata::metadata_dir();
     let mut diagnostics: Vec<PresetCompositionDiagnostic> = Vec::new();
     let mut raw_by_parent: BTreeMap<String, Vec<(i32, String)>> = BTreeMap::new();
+    let mut parents_affected_by_deleted: BTreeSet<String> = BTreeSet::new();
 
     if dir.is_dir() {
         let mut entries: Vec<(String, PathBuf)> = fs::read_dir(&dir)?
@@ -1424,35 +1754,55 @@ pub(crate) fn reindex_preset_includes_from_metadata_unlocked(
                     continue;
                 }
             };
-            let parent_id = if meta.preset_id.trim().is_empty() {
-                file_preset_id
-            } else {
-                meta.preset_id
-            };
-            if deleted_presets.contains(&parent_id) {
+            // Reject mismatched `meta.preset_id != file_preset_id` instead of
+            // clobbering another parent's entry (`AGY-W9-W1-6`).
+            if !meta.preset_id.trim().is_empty() && meta.preset_id != file_preset_id {
+                diagnostics.push(PresetCompositionDiagnostic {
+                    preset_id: file_preset_id.clone(),
+                    included_preset_id: None,
+                    kind: "unreadable_file".to_string(),
+                    message: format!(
+                        "Skipped preset composition file {}: inner preset_id '{}' does not match filename '{}'",
+                        path.display(),
+                        meta.preset_id,
+                        file_preset_id
+                    ),
+                });
                 continue;
             }
+            let parent_id = file_preset_id;
+            let original_len = meta.includes.len();
             let mut children: Vec<(i32, String)> = meta
                 .includes
                 .into_iter()
                 .filter(|item| !deleted_presets.contains(&item.preset_id))
                 .map(|item| (item.sort_order, item.preset_id))
                 .collect();
+            if children.len() != original_len {
+                parents_affected_by_deleted.insert(parent_id.clone());
+            }
             children.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             raw_by_parent.insert(parent_id, children);
         }
     }
 
-    // Overlay deferred local edits made while reindex was deferred.
-    for (parent_id, children) in deferred_includes {
+    // Replay ordered deferred `PresetIncludeEditOp`s on top of incoming disk
+    // state so incremental `Add`/`Remove` edits preserve incoming siblings
+    // (`CODEX-W9-W1-17`).
+    for (parent_id, ops) in deferred_ops {
         if deleted_presets.contains(parent_id) {
             continue;
         }
-        let overlaid: Vec<(i32, String)> = children
-            .iter()
-            .filter(|cid| !deleted_presets.contains(*cid))
+        let incoming: Vec<String> = raw_by_parent
+            .get(parent_id)
+            .map(|list| list.iter().map(|(_, cid)| cid.clone()).collect())
+            .unwrap_or_default();
+        let replayed = sync_metadata::apply_preset_include_ops(&incoming, ops);
+        let overlaid: Vec<(i32, String)> = replayed
+            .into_iter()
+            .filter(|cid| !deleted_presets.contains(cid))
             .enumerate()
-            .map(|(idx, cid)| (idx as i32, cid.clone()))
+            .map(|(idx, cid)| (idx as i32, cid))
             .collect();
         if overlaid.is_empty() {
             raw_by_parent.remove(parent_id);
@@ -1545,14 +1895,24 @@ pub(crate) fn reindex_preset_includes_from_metadata_unlocked(
         Ok(())
     })?;
 
-    // Rewrite any deferred parent files so disk matches the overlaid deferred edits.
-    for (parent_id, children) in deferred_includes {
-        if deleted_presets.contains(parent_id) || !valid_scenario_ids.contains(parent_id) {
+    if !diagnostics.is_empty() {
+        for diag in &diagnostics {
+            log::warn!("preset composition reindex: {}", diag.message);
+        }
+    }
+
+    // Build post-commit disk rewrite plan (deferred-edited parents + parents
+    // whose on-disk files still referenced a deleted tombstone).
+    let mut rewrite_ids: BTreeSet<String> = deferred_ops.keys().cloned().collect();
+    rewrite_ids.extend(parents_affected_by_deleted);
+    let mut parents_to_rewrite = Vec::new();
+    for parent_id in rewrite_ids {
+        if deleted_presets.contains(&parent_id) || !valid_scenario_ids.contains(&parent_id) {
             continue;
         }
         let valid_edges: Vec<PresetIncludeRecord> = accepted_rows
             .iter()
-            .filter(|(p, _, _)| p == parent_id)
+            .filter(|(p, _, _)| p == &parent_id)
             .map(|(p, c, order)| PresetIncludeRecord {
                 preset_id: p.clone(),
                 included_preset_id: c.clone(),
@@ -1560,40 +1920,70 @@ pub(crate) fn reindex_preset_includes_from_metadata_unlocked(
                 created_at: now,
             })
             .collect();
-        let _ = children;
-        write_preset_includes_entries_unlocked(parent_id, &valid_edges)?;
+        parents_to_rewrite.push((parent_id, valid_edges));
     }
 
-    if !diagnostics.is_empty() {
-        for diag in &diagnostics {
-            log::warn!("preset composition reindex: {}", diag.message);
-        }
-    }
+    Ok(PresetIncludesReindexPlan {
+        parents_to_rewrite,
+        deleted_presets_to_scrub: deleted_presets.iter().cloned().collect(),
+    })
+}
 
-    Ok(diagnostics)
+/// Apply post-commit disk rewrites and deletion tombstone cleanup strictly
+/// AFTER `ReindexTransaction::commit()` succeeds (`AGY-W9-W1-4`, `CODEX-W9-W1-10`).
+pub(crate) fn flush_preset_includes_after_reindex_unlocked(
+    plan: &PresetIncludesReindexPlan,
+) -> Result<()> {
+    for deleted_id in &plan.deleted_presets_to_scrub {
+        on_preset_deleted_files_unlocked(deleted_id)?;
+    }
+    for (parent_id, edges) in &plan.parents_to_rewrite {
+        write_preset_includes_entries_unlocked(parent_id, edges, true)?;
+    }
+    Ok(())
 }
 
 /// First-connect clone carry helper called by `core/clone_metadata_carry.rs`:
 /// carries local-only `fork-preset-includes.<id>.json` files into `theirs`,
 /// remapping local preset IDs through `preset_id_map` (handling same-name merges)
-/// and merging into an existing clone file without introducing self-includes or
-/// overwriting clone entries.
+/// while enforcing no-link protection (`AGY-W9-W1-6`) and surfacing unreadable
+/// destination errors so clone rollback preserves original inputs cleanly
+/// (`CODEX-W9-W1-18`).
 pub(crate) fn carry_local_preset_includes(
     local_meta_dir: &Path,
     theirs_meta_dir: &Path,
     preset_id_map: &HashMap<String, (String, bool)>,
 ) -> Result<()> {
-    if !local_meta_dir.is_dir() {
-        return Ok(());
+    match fs::symlink_metadata(local_meta_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => bail!("{} is not a folder", local_meta_dir.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
     }
-    let mut local_files: Vec<(String, PathBuf)> = fs::read_dir(local_meta_dir)?
-        .filter_map(|res| res.ok())
-        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            parse_includes_file_name(&name).map(|pid| (pid.to_string(), e.path()))
-        })
-        .collect();
+
+    let mut local_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(local_meta_dir)
+        .with_context(|| format!("Failed to read {}", local_meta_dir.display()))?
+    {
+        let entry = entry.with_context(|| {
+            format!(
+                "Failed to read directory entry in {}",
+                local_meta_dir.display()
+            )
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("Failed to inspect {}", path.display()))?;
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(pid) = parse_includes_file_name(&name) {
+            local_files.push((pid.to_string(), path));
+        }
+    }
     local_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (file_preset_id, src_path) in local_files {
@@ -1601,11 +1991,15 @@ pub(crate) fn carry_local_preset_includes(
             .with_context(|| format!("Failed to read {}", src_path.display()))?;
         let meta: PresetIncludesMetaFile = serde_json::from_slice(&bytes)
             .with_context(|| format!("Invalid preset composition file {}", src_path.display()))?;
-        let local_parent = if meta.preset_id.trim().is_empty() {
-            file_preset_id
-        } else {
-            meta.preset_id
-        };
+        if !meta.preset_id.trim().is_empty() && meta.preset_id != file_preset_id {
+            bail!(
+                "Preset composition file {} has mismatched preset_id '{}' (expected '{}')",
+                src_path.display(),
+                meta.preset_id,
+                file_preset_id
+            );
+        }
+        let local_parent = file_preset_id;
         let Some((mapped_parent, parent_from_local)) = preset_id_map.get(&local_parent) else {
             continue;
         };
@@ -1633,15 +2027,42 @@ pub(crate) fn carry_local_preset_includes(
             "{INCLUDES_FILE_PREFIX}{mapped_parent}{INCLUDES_FILE_SUFFIX}"
         ));
 
-        let mut merged_entries: Vec<PresetIncludeMetaEntry> = if dst_path.is_file() {
-            let existing_raw = fs::read(&dst_path)
-                .with_context(|| format!("Failed to read {}", dst_path.display()))?;
-            match serde_json::from_slice::<PresetIncludesMetaFile>(&existing_raw) {
-                Ok(existing) => existing.includes,
-                Err(_) => continue,
+        // Enforce no-link protection and strict destination parsing (`AGY-W9-W1-6`,
+        // `CODEX-W9-W1-18`): never read or write through a symlink, and never
+        // silently drop local children when the destination JSON is unreadable.
+        let mut merged_entries: Vec<PresetIncludeMetaEntry> = match fs::symlink_metadata(&dst_path)
+        {
+            Ok(meta_fs) => {
+                if !meta_fs.is_file() {
+                    bail!(
+                        "Refusing to merge preset composition into non-regular file {}",
+                        dst_path.display()
+                    );
+                }
+                let existing_raw = fs::read(&dst_path)
+                    .with_context(|| format!("Failed to read {}", dst_path.display()))?;
+                let existing: PresetIncludesMetaFile = serde_json::from_slice(&existing_raw)
+                    .with_context(|| {
+                        format!(
+                            "Cannot merge local preset composition into unreadable clone file {}",
+                            dst_path.display()
+                        )
+                    })?;
+                if !existing.preset_id.trim().is_empty() && existing.preset_id != *mapped_parent {
+                    bail!(
+                        "Cannot merge local preset composition into {}: inner preset_id '{}' does not match '{}'",
+                        dst_path.display(),
+                        existing.preset_id,
+                        mapped_parent
+                    );
+                }
+                existing.includes
             }
-        } else {
-            Vec::new()
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to inspect {}", dst_path.display()));
+            }
         };
 
         let mut existing_ids: HashSet<String> = merged_entries
@@ -1672,7 +2093,7 @@ pub(crate) fn carry_local_preset_includes(
                 preset_id: mapped_parent.clone(),
                 includes: merged_entries,
             };
-            atomic_write_json(&dst_path, &out)?;
+            sync_metadata::atomic_write_json(&dst_path, &out)?;
         }
     }
 
@@ -1688,9 +2109,11 @@ mod tests {
     use tempfile::TempDir;
 
     struct CompositionFixture {
-        _lock: MutexGuard<'static, ()>,
+        // Drop store and temp directory BEFORE releasing the global test lock
+        // (`AGY-W9-W1-7`, `CODEX-W9-W1-15`).
         store: SkillStore,
         _tmp: TempDir,
+        _lock: MutexGuard<'static, ()>,
     }
 
     impl Drop for CompositionFixture {
@@ -1711,9 +2134,9 @@ mod tests {
             fs::create_dir_all(central_repo::skills_dir()).unwrap();
             let store = SkillStore::new(&central_repo::db_path()).unwrap();
             Self {
-                _lock: lock,
                 store,
                 _tmp: tmp,
+                _lock: lock,
             }
         }
 
@@ -1918,7 +2341,7 @@ mod tests {
         // Simulate cross-device Git merge: device 1 wrote p-a -> p-b, device 2 wrote p-b -> p-a.
         let file_a = includes_file_path("p-a").unwrap();
         let file_b = includes_file_path("p-b").unwrap();
-        atomic_write_json(
+        sync_metadata::atomic_write_json(
             &file_a,
             &PresetIncludesMetaFile {
                 schema_version: 1,
@@ -1930,7 +2353,7 @@ mod tests {
             },
         )
         .unwrap();
-        atomic_write_json(
+        sync_metadata::atomic_write_json(
             &file_b,
             &PresetIncludesMetaFile {
                 schema_version: 1,
@@ -1981,5 +2404,426 @@ mod tests {
             "parent's fork-preset-includes file must be removed once empty"
         );
         assert!(!includes_file_path("p-core").unwrap().exists());
+    }
+
+    #[test]
+    fn r1_codex1_extract_and_set_includes_roll_back_cleanly_on_first_and_later_publish_failures() {
+        struct FaultGuard;
+        impl Drop for FaultGuard {
+            fn drop(&mut self) {
+                TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(None));
+                TEST_PUBLISH_STEP_COUNTER.with(|c| c.set(0));
+            }
+        }
+        let _fault_guard = FaultGuard;
+
+        let fx = CompositionFixture::new();
+        for s in ["shared-1", "shared-2", "only-a", "only-b"] {
+            fx.add_skill(s);
+        }
+        fx.add_preset("p-a", "Persona A", 0, &["shared-1", "shared-2", "only-a"]);
+        fx.add_preset("p-b", "Persona B", 1, &["shared-1", "shared-2", "only-b"]);
+        sync_metadata::write_all_from_db(&fx.store).unwrap();
+
+        // 1. Fail set_preset_includes at publication step 1 -> SQLite & disk stay empty.
+        TEST_PUBLISH_STEP_COUNTER.with(|c| c.set(0));
+        TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(Some(1)));
+        assert!(set_preset_includes(&fx.store, "p-a", &["p-b".into()]).is_err());
+        assert!(list_preset_includes(&fx.store, "p-a").unwrap().is_empty());
+        assert!(!includes_file_path("p-a").unwrap().exists());
+
+        // 2. Fail extract_shared_core_preset at step 1 (first file) AND step 4 (source includes,
+        //    after new preset & memberships files were written) -> complete rollback!
+        for fail_step in [1usize, 4usize] {
+            TEST_PUBLISH_STEP_COUNTER.with(|c| c.set(0));
+            TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(Some(fail_step)));
+            let err = extract_shared_core_preset(
+                &fx.store,
+                &ExtractCorePresetOptions {
+                    name: "shared-core".to_string(),
+                    description: None,
+                    icon: None,
+                    source_preset_ids: vec!["p-a".into(), "p-b".into()],
+                    min_overlap: None,
+                    dry_run: false,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.message.contains("simulated metadata publication failure"),
+                "step {fail_step}: {err}"
+            );
+
+            // Reopen/reindex must see exact original state with zero leftover core preset.
+            TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(None));
+            sync_metadata::reindex_from_metadata(&fx.store).unwrap();
+            assert_eq!(fx.store.get_all_scenarios().unwrap().len(), 2);
+            let mem_a: BTreeSet<String> = fx
+                .store
+                .get_skill_ids_for_scenario("p-a")
+                .unwrap()
+                .into_iter()
+                .collect();
+            let mem_b: BTreeSet<String> = fx
+                .store
+                .get_skill_ids_for_scenario("p-b")
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(
+                mem_a,
+                BTreeSet::from(["shared-1".into(), "shared-2".into(), "only-a".into()])
+            );
+            assert_eq!(
+                mem_b,
+                BTreeSet::from(["shared-1".into(), "shared-2".into(), "only-b".into()])
+            );
+            assert!(list_all_preset_includes(&fx.store).unwrap().is_empty());
+        }
+
+        // 3. Same-name retry now converges cleanly without duplicate-name rejection.
+        let ok = extract_shared_core_preset(
+            &fx.store,
+            &ExtractCorePresetOptions {
+                name: "shared-core".to_string(),
+                description: None,
+                icon: None,
+                source_preset_ids: vec!["p-a".into(), "p-b".into()],
+                min_overlap: None,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        assert!(ok.applicable);
+        assert!(ok.created_preset_id.is_some());
+        sync_metadata::reindex_from_metadata(&fx.store).unwrap();
+        assert_eq!(fx.store.get_all_scenarios().unwrap().len(), 3);
+        assert_eq!(
+            resolve_preset_effective_skills(&fx.store, "p-a")
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["shared-1".into(), "shared-2".into(), "only-a".into()])
+        );
+    }
+
+    #[test]
+    fn r1_agy4_codex9_concurrent_incremental_add_and_remove_serialize_under_repo_lock() {
+        let fx = CompositionFixture::new();
+        for p in ["p-a", "p-b", "p-c", "p-d"] {
+            fx.add_preset(p, p, 0, &[]);
+        }
+        sync_metadata::write_all_from_db(&fx.store).unwrap();
+        let db_path = central_repo::db_path();
+
+        // Interleave concurrent add(p-a, p-b) and add(p-a, p-c) on two separate connections.
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let db1 = db_path.clone();
+            let db2 = db_path.clone();
+            let b = &barrier;
+            let h1 = scope.spawn(move || {
+                let s = SkillStore::new(&db1).unwrap();
+                b.wait();
+                add_preset_include(&s, "p-a", "p-b").unwrap();
+            });
+            let h2 = scope.spawn(move || {
+                let s = SkillStore::new(&db2).unwrap();
+                b.wait();
+                add_preset_include(&s, "p-a", "p-c").unwrap();
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+
+        let after_adds: BTreeSet<String> = list_preset_includes(&fx.store, "p-a")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.included_preset_id)
+            .collect();
+        assert_eq!(after_adds, BTreeSet::from(["p-b".into(), "p-c".into()]));
+
+        // Interleave concurrent add(p-a, p-d) and remove(p-a, p-b).
+        let barrier2 = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let db1 = db_path.clone();
+            let db2 = db_path.clone();
+            let b = &barrier2;
+            let h1 = scope.spawn(move || {
+                let s = SkillStore::new(&db1).unwrap();
+                b.wait();
+                add_preset_include(&s, "p-a", "p-d").unwrap();
+            });
+            let h2 = scope.spawn(move || {
+                let s = SkillStore::new(&db2).unwrap();
+                b.wait();
+                remove_preset_include(&s, "p-a", "p-b").unwrap();
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+
+        let after_mix: BTreeSet<String> = list_preset_includes(&fx.store, "p-a")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.included_preset_id)
+            .collect();
+        assert_eq!(after_mix, BTreeSet::from(["p-c".into(), "p-d".into()]));
+        let raw_file: PresetIncludesMetaFile =
+            serde_json::from_slice(&fs::read(includes_file_path("p-a").unwrap()).unwrap()).unwrap();
+        let file_ids: BTreeSet<String> = raw_file.includes.into_iter().map(|i| i.preset_id).collect();
+        assert_eq!(file_ids, after_mix);
+    }
+
+    #[test]
+    fn r1_agy4_codex17_deferred_incremental_edits_replay_over_incoming_siblings_across_restart() {
+        let fx = CompositionFixture::new();
+        for p in ["p-a", "p-b", "p-c", "p-d"] {
+            fx.add_preset(p, p, 0, &[]);
+        }
+        add_preset_include(&fx.store, "p-a", "p-b").unwrap();
+        sync_metadata::write_all_from_db(&fx.store).unwrap();
+
+        // Simulate deferred reindex window with an incoming remote file holding [p-b, p-d].
+        crate::core::reindex_guard::record_reindex_deferred("test deferred");
+        let path_a = includes_file_path("p-a").unwrap();
+        sync_metadata::atomic_write_json(
+            &path_a,
+            &PresetIncludesMetaFile {
+                schema_version: 1,
+                preset_id: "p-a".into(),
+                includes: vec![
+                    PresetIncludeMetaEntry {
+                        preset_id: "p-b".into(),
+                        sort_order: 0,
+                    },
+                    PresetIncludeMetaEntry {
+                        preset_id: "p-d".into(),
+                        sort_order: 1,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        // Owner issues incremental Add(p-c) while deferred: must NOT overwrite incoming disk file!
+        add_preset_include(&fx.store, "p-a", "p-c").unwrap();
+        let disk_while_deferred: PresetIncludesMetaFile =
+            serde_json::from_slice(&fs::read(&path_a).unwrap()).unwrap();
+        let disk_ids: Vec<String> = disk_while_deferred
+            .includes
+            .into_iter()
+            .map(|e| e.preset_id)
+            .collect();
+        assert_eq!(disk_ids, ["p-b", "p-d"], "incoming disk file must stay intact while deferred");
+
+        // Reopen DB (simulating restart) and run reindex -> must produce union [p-b, p-d, p-c]!
+        let reopened = SkillStore::new(&central_repo::db_path()).unwrap();
+        sync_metadata::reindex_from_metadata(&reopened).unwrap();
+        let merged: Vec<String> = list_preset_includes(&reopened, "p-a")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.included_preset_id)
+            .collect();
+        assert_eq!(merged, ["p-b", "p-d", "p-c"]);
+
+        // Now test incremental Remove(p-b) during another deferred window -> leaves [p-d, p-c].
+        crate::core::reindex_guard::record_reindex_deferred("test deferred");
+        remove_preset_include(&reopened, "p-a", "p-b").unwrap();
+        sync_metadata::reindex_from_metadata(&reopened).unwrap();
+        let after_remove: Vec<String> = list_preset_includes(&reopened, "p-a")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.included_preset_id)
+            .collect();
+        assert_eq!(after_remove, ["p-d", "p-c"]);
+    }
+
+    #[test]
+    fn r1_agy3_codex10_codex11_agy6_reindex_guard_tombstone_byte_skip_and_mismatch() {
+        let fx = CompositionFixture::new();
+        for p in ["p-parent", "p-child", "p-other"] {
+            fx.add_preset(p, p, 0, &[]);
+        }
+        add_preset_include(&fx.store, "p-parent", "p-child").unwrap();
+        sync_metadata::write_all_from_db(&fx.store).unwrap();
+
+        // CODEX-W9-W1-11: repeat full flush keeps unchanged file mtime stable.
+        let parent_path = includes_file_path("p-parent").unwrap();
+        let mtime_before = fs::metadata(&parent_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        sync_metadata::write_all_from_db(&fx.store).unwrap();
+        let mtime_after = fs::metadata(&parent_path).unwrap().modified().unwrap();
+        assert_eq!(
+            mtime_before, mtime_after,
+            "byte-identical include file must not be rewritten on full flush"
+        );
+
+        // AGY-W9-W1-3: when !deletions_allowed() (reindex-failed marker present),
+        // write_all_from_db must NOT delete an existing fork-preset-includes file whose DB rows are empty.
+        let other_path = includes_file_path("p-other").unwrap();
+        sync_metadata::atomic_write_json(
+            &other_path,
+            &PresetIncludesMetaFile {
+                schema_version: 1,
+                preset_id: "p-other".into(),
+                includes: vec![PresetIncludeMetaEntry {
+                    preset_id: "p-child".into(),
+                    sort_order: 0,
+                }],
+            },
+        )
+        .unwrap();
+        let failed: Result<()> = Err(anyhow::anyhow!("failed reindex"));
+        crate::core::reindex_guard::record_reindex_outcome(&failed);
+        sync_metadata::write_all_from_db(&fx.store).unwrap();
+        assert!(
+            other_path.is_file(),
+            "fork-preset-includes file must survive full write while !deletions_allowed()"
+        );
+
+        // AGY-W9-W1-6: mismatched inner preset_id is recorded as unreadable_file without clobbering.
+        let bad_path = includes_file_path("p-bogus").unwrap();
+        sync_metadata::atomic_write_json(
+            &bad_path,
+            &PresetIncludesMetaFile {
+                schema_version: 1,
+                preset_id: "p-parent".into(),
+                includes: vec![],
+            },
+        )
+        .unwrap();
+        sync_metadata::reindex_from_metadata(&fx.store).unwrap();
+        let diags = list_composition_diagnostics(&fx.store).unwrap();
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.kind == "unreadable_file" && d.preset_id == "p-bogus"),
+            "mismatched inner preset_id must emit unreadable_file: {diags:?}"
+        );
+        assert_eq!(
+            list_preset_includes(&fx.store, "p-parent").unwrap().len(),
+            1,
+            "p-parent must not be clobbered by mismatched p-bogus file"
+        );
+        let _ = fs::remove_file(&bad_path);
+
+        // CODEX-W9-W1-10: deleting p-child during an incomplete scenario snapshot settles its
+        // tombstone on reindex, removing p-child's file and scrubbing p-child from parents cleanly.
+        fx.add_preset("p-leaf", "p-leaf", 3, &[]);
+        add_preset_include(&fx.store, "p-child", "p-leaf").unwrap();
+        sync_metadata::write_all_from_db(&fx.store).unwrap();
+        let child_path = includes_file_path("p-child").unwrap();
+        assert!(child_path.is_file());
+        crate::core::reindex_guard::record_reindex_deferred("test deferred");
+        // Simulate incomplete snapshot by temporarily removing scenario-skills folder.
+        let ss_dir = sync_metadata::metadata_dir().join("scenario-skills");
+        let ss_backup = sync_metadata::metadata_dir().join("scenario-skills-bak");
+        fs::rename(&ss_dir, &ss_backup).unwrap();
+        crate::commands::presets::delete_preset_internal(&fx.store, "p-child").unwrap();
+        // Restore scenario-skills snapshot and run reindex (settling tombstone).
+        fs::rename(&ss_backup, &ss_dir).unwrap();
+        sync_metadata::reindex_from_metadata(&fx.store).unwrap();
+        assert!(!child_path.exists(), "deleted preset file must be removed before tombstone settles");
+        assert!(!parent_path.exists(), "parent file referencing only deleted child must be removed");
+        // Repeat reindex after tombstone is gone: stays clean!
+        sync_metadata::reindex_from_metadata(&fx.store).unwrap();
+        assert!(list_preset_includes(&fx.store, "p-parent").unwrap().is_empty());
+    }
+
+    #[test]
+    fn r1_codex13_codex14_codex19_deep_chain_complete_suppliers_and_extract_preview_parity() {
+        let fx = CompositionFixture::new();
+        fx.add_skill("leaf-skill");
+
+        // CODEX-W9-W1-19: 400-node deep sparse chain resolves iteratively without stack overflow.
+        let depth = 400usize;
+        for i in 0..depth {
+            let pid = format!("chain-{i:03}");
+            let skills: &[&str] = if i == depth - 1 { &["leaf-skill"] } else { &[] };
+            fx.add_preset(&pid, &pid, i as i32, skills);
+        }
+        fx.store
+            .in_write_transaction(|conn| {
+                for i in 0..(depth - 1) {
+                    conn.execute(
+                        "INSERT INTO preset_includes (preset_id, included_preset_id, sort_order, created_at)
+                         VALUES (?1, ?2, 0, 1)",
+                        params![format!("chain-{i:03}"), format!("chain-{:03}", i + 1)],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let deep = resolve_preset_graph(&fx.store, "chain-000").unwrap();
+        assert_eq!(deep.effective_skill_ids, ["leaf-skill"]);
+        assert_eq!(deep.inherited_skills.len(), 1);
+        assert_eq!(deep.inherited_skills[0].via_chains[0].len(), depth - 1);
+
+        // CODEX-W9-W1-13: 9 direct presets supplying one shared skill all appear in
+        // `supplying_root_preset_ids_by_skill` even though example chains cap at 8.
+        fx.add_skill("shared-9");
+        let mut nine_ids = Vec::new();
+        for i in 0..9 {
+            let pid = format!("direct-{i}");
+            fx.add_preset(&pid, &format!("Direct {i}"), i, &["shared-9"]);
+            nine_ids.push(pid);
+        }
+        let union = resolve_presets_union_with_provenance(&fx.store, &nine_ids).unwrap();
+        assert_eq!(
+            union.supplying_root_preset_ids_by_skill.get("shared-9"),
+            Some(&nine_ids)
+        );
+        assert_eq!(
+            union.skill_sources.get("shared-9").map(Vec::len),
+            Some(MAX_PROVENANCE_PATHS_PER_SKILL)
+        );
+
+        // CODEX-W9-W1-14: preview & apply agree on non-applicable extraction cases.
+        fx.add_skill("sx");
+        fx.add_skill("sy");
+        fx.add_preset("ex-a", "Ex A", 0, &["sx", "sy"]);
+        fx.add_preset("ex-b", "Ex B", 1, &["sx"]);
+        fx.add_preset("ex-c", "Ex C", 2, &["sy"]);
+        let partial_opts = ExtractCorePresetOptions {
+            name: "inapplicable-core".into(),
+            description: None,
+            icon: None,
+            source_preset_ids: vec!["ex-a".into(), "ex-b".into(), "ex-c".into()],
+            min_overlap: Some(2),
+            dry_run: true,
+        };
+        let preview = extract_shared_core_preset(&fx.store, &partial_opts).unwrap();
+        assert!(!preview.applicable);
+        assert!(preview.inapplicable_reason.is_some());
+        let apply_err = extract_shared_core_preset(
+            &fx.store,
+            &ExtractCorePresetOptions {
+                dry_run: false,
+                ..partial_opts
+            },
+        )
+        .unwrap_err();
+        assert!(apply_err.message.contains("Fewer than 2"));
+
+        let disjoint_opts = ExtractCorePresetOptions {
+            name: "empty-core".into(),
+            description: None,
+            icon: None,
+            source_preset_ids: vec!["ex-b".into(), "ex-c".into()],
+            min_overlap: Some(2),
+            dry_run: true,
+        };
+        let empty_preview = extract_shared_core_preset(&fx.store, &disjoint_opts).unwrap();
+        assert!(!empty_preview.applicable);
+        assert!(empty_preview.inapplicable_reason.is_some());
+        assert!(extract_shared_core_preset(
+            &fx.store,
+            &ExtractCorePresetOptions {
+                dry_run: false,
+                ..disjoint_opts
+            }
+        )
+        .is_err());
     }
 }

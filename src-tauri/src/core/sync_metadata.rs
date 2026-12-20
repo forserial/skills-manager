@@ -16,8 +16,9 @@ use super::skill_store::{ScenarioRecord, SkillRecord, SkillStore};
 mod deferred_edits;
 
 use deferred_edits::{DeferredEdits, FetchedUpdate, TagEdit};
-#[cfg(test)]
-pub(crate) use deferred_edits::path as deferred_edits_path;
+pub(crate) use deferred_edits::{
+    apply_preset_include_ops, path as deferred_edits_path, PresetIncludeEditOp,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 const APP_MIN_VERSION: &str = "2.0.0";
@@ -243,13 +244,17 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
     fs::create_dir_all(metadata_dir().join("skills"))?;
     write_schema()?;
     let skill_files = write_skill_records_from_db(store, skills_rewrite, &kept)?;
+    let deletions_allowed = super::reindex_guard::deletions_allowed();
     let preset_files = match presets_rewrite {
         Some(rewrite) => {
             fs::create_dir_all(metadata_dir().join("scenarios"))?;
             fs::create_dir_all(metadata_dir().join("scenario-skills"))?;
             let written = write_scenario_records_from_db(store, rewrite, &kept)?;
             if rewrite == Rewrite::Allowed {
-                super::preset_composition::write_all_preset_includes_files_unlocked(store)?;
+                super::preset_composition::write_all_preset_includes_files_unlocked(
+                    store,
+                    deletions_allowed,
+                )?;
             }
             // Only a whole write leaves records of the presets to go.
             (rewrite == Rewrite::Allowed).then_some(written)
@@ -258,7 +263,7 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
     };
     // sm-69q.18: after a failed reindex the database is behind the disk, and
     // what it does not know is not stale (see reindex_guard).
-    if super::reindex_guard::deletions_allowed() {
+    if deletions_allowed {
         let skill_files = (skills_rewrite == Rewrite::Allowed).then_some(&skill_files);
         remove_stale_records(skill_files, preset_files.as_ref())?;
         super::fork_files::sweep_orphans_unlocked(store)?;
@@ -442,7 +447,7 @@ pub(crate) fn write_preset_edit_unlocked(store: &SkillStore, edit: PresetEdit<'_
         }
         PresetEdit::Deleted(id) => {
             remove_records_of_preset(id)?;
-            super::preset_composition::on_preset_deleted_files_unlocked(store, id)
+            super::preset_composition::on_preset_deleted_files_unlocked(id)
         }
         // A skill added has its record from the write above, unless one is
         // there already.
@@ -518,24 +523,25 @@ fn keep_preset_edit(store: &SkillStore, edit: &PresetEdit<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Persist one preset's outgoing `preset_includes` edges to
-/// `.skills-manager/fork-preset-includes.<preset_id>.json` and buffer the edit
-/// in `DeferredEdits` when reindex is deferred. Caller holds `RepoLock`.
+/// Persist one preset's outgoing `preset_includes` edit to
+/// `.skills-manager/fork-preset-includes.<preset_id>.json`, or buffer the
+/// ordered operation in `DeferredEdits` while reindex is deferred (or retained
+/// edits exist) so incoming sibling includes on disk are never overwritten
+/// before reindex replays over them (`AGY-W9-W1-4`, `CODEX-W9-W1-17`).
+/// Caller holds `RepoLock`.
 pub(crate) fn write_preset_includes_edit_unlocked(
     store: &SkillStore,
     preset_id: &str,
-    included_ids: &[String],
+    edit_op: PresetIncludeEditOp,
 ) -> Result<()> {
     let keeps_edits = super::reindex_guard::is_reindex_deferred() || DeferredEdits::are_kept();
     if keeps_edits {
         DeferredEdits::keep(|edits| {
-            edits.note_preset_includes(preset_id, included_ids.to_vec());
+            edits.note_preset_include_op(preset_id, edit_op);
         })?;
+        return Ok(());
     }
-    if metadata_dir().exists() || !keeps_edits {
-        super::preset_composition::write_preset_includes_file_unlocked(store, preset_id)?;
-    }
-    Ok(())
+    super::preset_composition::write_preset_includes_file_unlocked(store, preset_id)
 }
 
 /// Remove each record of preset `id` and of its members, in whatever file
@@ -950,6 +956,37 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
         .filter(|(_, row)| row.is_none())
         .map(|(skill_id, _)| skill_id.as_str())
         .collect();
+    // Preserve device-local `target_preset_exclusions` across first-connect clone
+    // or pull ID remapping when a surviving metadata skill takes over the same
+    // library folder (`CODEX-W9-W1-20`), before deleting the superseded skill ID
+    // cascades its exclusion rows away.
+    let mut remapped_exclusions: Vec<(String, String, Option<String>, i64)> = Vec::new();
+    let mut skill_id_remaps: HashMap<String, String> = HashMap::new();
+    for existing in store.get_all_skills()? {
+        let kept = outside.contains(&existing.id)
+            || awaiting.contains(&existing.id)
+            || edits_awaiting_records.contains(&existing.id);
+        let unlisted = !metadata_ids.contains(&existing.id) && !kept;
+        if unlisted || gone.contains(existing.id.as_str()) {
+            if let Some((new_id, _)) = rows.iter().find(|(new_id, row)| {
+                new_id != &existing.id
+                    && row.as_ref().is_some_and(|(rec, _, _)| {
+                        is_same_skill_folder(
+                            Path::new(&existing.central_path),
+                            Path::new(&rec.central_path),
+                        )
+                    })
+            }) {
+                skill_id_remaps.insert(existing.id.clone(), new_id.clone());
+            }
+        }
+    }
+    if !skill_id_remaps.is_empty() {
+        remapped_exclusions = super::preset_bindings::capture_remapped_target_exclusions_in_tx(
+            store,
+            &skill_id_remaps,
+        )?;
+    }
     for existing in store.get_all_skills()? {
         let kept = outside.contains(&existing.id)
             || awaiting.contains(&existing.id)
@@ -990,22 +1027,69 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
             }
         }
     }
+    if !remapped_exclusions.is_empty() {
+        super::preset_bindings::restore_remapped_target_exclusions_in_tx(
+            store,
+            &remapped_exclusions,
+        )?;
+    }
 
+    let mut includes_post_commit_plan = None;
     if has_complete_scenario_snapshot {
+        // Preserve device-local `target_preset_bindings` when a local preset
+        // merges by name into a surviving clone/remote preset ID (`CODEX-W9-W1-20`).
+        let surviving_by_name: HashMap<&str, &str> = scenarios
+            .iter()
+            .map(|s| (s.name.as_str(), s.scenario_id.as_str()))
+            .collect();
+        let surviving_ids: HashSet<&str> = scenarios
+            .iter()
+            .map(|s| s.scenario_id.as_str())
+            .collect();
+        let mut preset_id_remaps: HashMap<String, String> = HashMap::new();
+        for existing in store.get_all_scenarios()? {
+            if !surviving_ids.contains(existing.id.as_str()) {
+                if let Some(&new_id) = surviving_by_name.get(existing.name.as_str()) {
+                    preset_id_remaps.insert(existing.id, new_id.to_string());
+                }
+            }
+        }
+        let remapped_bindings = if preset_id_remaps.is_empty() {
+            Vec::new()
+        } else {
+            super::preset_bindings::capture_remapped_target_bindings_in_tx(
+                store,
+                &preset_id_remaps,
+            )?
+        };
+
         store.replace_scenarios_from_metadata(&scenarios)?;
         store.replace_scenario_memberships_from_metadata(&memberships)?;
+        if !remapped_bindings.is_empty() {
+            super::preset_bindings::restore_remapped_target_bindings_in_tx(
+                store,
+                &remapped_bindings,
+            )?;
+        }
         let valid_scenario_ids: HashSet<String> = scenarios
             .iter()
             .map(|scenario| scenario.scenario_id.clone())
             .collect();
-        super::preset_composition::reindex_preset_includes_from_metadata_unlocked(
+        let plan = super::preset_composition::reindex_preset_includes_into_db_unlocked(
             store,
             &valid_scenario_ids,
-            &edits.preset_includes,
+            &edits.preset_include_ops,
             &edits.deleted_presets,
         )?;
+        includes_post_commit_plan = Some(plan);
     }
     transaction.commit()?;
+    // Post-commit disk synchronization for deferred `preset_includes` replays
+    // and preset deletion tombstones runs strictly AFTER SQLite commits and
+    // BEFORE `DeferredEdits::settle` removes the tombstones (`AGY-W9-W1-4`, `CODEX-W9-W1-10`).
+    if let Some(plan) = includes_post_commit_plan.as_ref() {
+        super::preset_composition::flush_preset_includes_after_reindex_unlocked(plan)?;
+    }
     // sm-2eo.7 R11: only the edits it read go, and before the markers do;
     // an edit it could not settle stays, and so do the markers. Settled as
     // they are kept now, with what the records written above hold of the
@@ -2460,7 +2544,7 @@ pub(crate) fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

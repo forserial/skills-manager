@@ -2416,34 +2416,6 @@ pub fn set_active_preset_tool_toggles(
     .map_err(AppError::db)
 }
 
-/// Lock-aware variant of [`set_active_preset_tool_toggles`] for callers that
-/// already hold `RepoLock` (e.g., via `TargetMutationLock`), preventing
-/// recursive `RepoLock` re-acquisition.
-#[allow(dead_code)]
-pub(crate) fn set_active_preset_tool_toggles_unlocked(
-    store: &SkillStore,
-    skill_ids: &[String],
-    tool_keys: &[String],
-    enabled: bool,
-) -> Result<(), AppError> {
-    let Ok(Some(active_id)) = store.get_active_scenario_id() else {
-        return Ok(());
-    };
-    let members = store
-        .get_skill_ids_for_scenario(&active_id)
-        .map_err(AppError::db)?;
-    let filtered: Vec<String> = skill_ids
-        .iter()
-        .filter(|id| members.contains(*id))
-        .cloned()
-        .collect();
-    if filtered.is_empty() || tool_keys.is_empty() {
-        return Ok(());
-    }
-    set_active_preset_tool_toggles_unlocked_inner(store, &active_id, &filtered, tool_keys, enabled)
-        .map_err(AppError::db)
-}
-
 fn set_active_preset_tool_toggles_unlocked_inner(
     store: &SkillStore,
     active_id: &str,
@@ -3650,107 +3622,119 @@ mod skip_check_mode_tests {
 
     #[test]
     fn apply_scenario_to_default_deploys_composed_skills_and_leaves_active_empty() {
-        let _lock = crate::core::central_repo::test_base_dir_lock();
+        // RAII guard ensures overrides clear on panic unwind and the mutex
+        // releases ONLY after `store` and `tmp` have dropped (`AGY-W9-W1-7`, `CODEX-W9-W1-15`).
+        struct ScopedGuard {
+            tmp: tempfile::TempDir,
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for ScopedGuard {
+            fn drop(&mut self) {
+                crate::core::central_repo::set_test_base_dir_override(None);
+                crate::core::central_repo::set_test_home_dir_override(None);
+                crate::core::central_repo::set_test_config_path_override(None);
+            }
+        }
+
+        let lock = crate::core::central_repo::test_base_dir_lock();
         let tmp = tempfile::tempdir().unwrap();
-        crate::core::central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+        let guard = ScopedGuard { tmp, _lock: lock };
+        crate::core::central_repo::set_test_home_dir_override(Some(guard.tmp.path().join("home")));
         crate::core::central_repo::set_test_config_path_override(Some(
-            tmp.path().join("config/repo.json"),
+            guard.tmp.path().join("config/repo.json"),
         ));
-        crate::core::central_repo::set_test_base_dir_override(Some(tmp.path().join("library")));
+        crate::core::central_repo::set_test_base_dir_override(Some(
+            guard.tmp.path().join("library"),
+        ));
         std::fs::create_dir_all(crate::core::central_repo::skills_dir()).unwrap();
 
-        let result = (|| {
-            let store =
-                crate::core::skill_store::SkillStore::new(&crate::core::central_repo::db_path())
-                    .unwrap();
-            let agent_dir = tmp.path().join("agent-skills");
-            std::fs::create_dir_all(&agent_dir).unwrap();
-            let custom_tools = vec![crate::core::tool_adapters::CustomToolDef {
-                key: "test_composed_agent".to_string(),
-                display_name: "Test Composed Agent".to_string(),
-                skills_dir: agent_dir.to_string_lossy().to_string(),
-                project_relative_skills_dir: None,
-                category: Default::default(),
-                icon: None,
-            }];
-            let disabled_tools: Vec<String> =
-                crate::core::tool_adapters::default_tool_adapters()
-                    .into_iter()
-                    .map(|a| a.key)
-                    .collect();
-            store
-                .set_setting("custom_tools", &serde_json::to_string(&custom_tools).unwrap())
+        let store =
+            crate::core::skill_store::SkillStore::new(&crate::core::central_repo::db_path())
                 .unwrap();
+        let agent_dir = guard.tmp.path().join("agent-skills");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let custom_tools = vec![crate::core::tool_adapters::CustomToolDef {
+            key: "test_composed_agent".to_string(),
+            display_name: "Test Composed Agent".to_string(),
+            skills_dir: agent_dir.to_string_lossy().to_string(),
+            project_relative_skills_dir: None,
+            category: Default::default(),
+            icon: None,
+        }];
+        let disabled_tools: Vec<String> = crate::core::tool_adapters::default_tool_adapters()
+            .into_iter()
+            .map(|a| a.key)
+            .collect();
+        store
+            .set_setting(
+                "custom_tools",
+                &serde_json::to_string(&custom_tools).unwrap(),
+            )
+            .unwrap();
+        store
+            .set_setting(
+                "disabled_tools",
+                &serde_json::to_string(&disabled_tools).unwrap(),
+            )
+            .unwrap();
+
+        for skill in ["core-skill", "leaf-skill"] {
+            let dir = crate::core::central_repo::skills_dir().join(skill);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {skill}\n---\n")).unwrap();
             store
-                .set_setting(
-                    "disabled_tools",
-                    &serde_json::to_string(&disabled_tools).unwrap(),
-                )
+                .insert_skill(&crate::core::skill_store::SkillRecord {
+                    id: skill.to_string(),
+                    name: skill.to_string(),
+                    description: None,
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: None,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
                 .unwrap();
+        }
 
-            for skill in ["core-skill", "leaf-skill"] {
-                let dir = crate::core::central_repo::skills_dir().join(skill);
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join("SKILL.md"), format!("---\nname: {skill}\n---\n"))
-                    .unwrap();
-                store
-                    .insert_skill(&crate::core::skill_store::SkillRecord {
-                        id: skill.to_string(),
-                        name: skill.to_string(),
-                        description: None,
-                        source_type: "local".to_string(),
-                        source_ref: None,
-                        source_ref_resolved: None,
-                        source_subpath: None,
-                        source_branch: None,
-                        source_revision: None,
-                        remote_revision: None,
-                        central_path: dir.to_string_lossy().to_string(),
-                        content_hash: None,
-                        enabled: true,
-                        created_at: 1,
-                        updated_at: 1,
-                        status: "ok".to_string(),
-                        update_status: "local_only".to_string(),
-                        last_checked_at: None,
-                        last_check_error: None,
-                    })
-                    .unwrap();
-            }
+        for (id, name, skill) in [
+            ("core", "Core", "core-skill"),
+            ("leaf", "Leaf", "leaf-skill"),
+        ] {
+            store
+                .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: None,
+                    icon: None,
+                    sort_order: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            store.add_skill_to_scenario(id, skill).unwrap();
+        }
+        crate::core::preset_composition::add_preset_include(&store, "leaf", "core").unwrap();
 
-            for (id, name, skill) in [
-                ("core", "Core", "core-skill"),
-                ("leaf", "Leaf", "leaf-skill"),
-            ] {
-                store
-                    .insert_scenario(&crate::core::skill_store::ScenarioRecord {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        description: None,
-                        icon: None,
-                        sort_order: 0,
-                        created_at: 1,
-                        updated_at: 1,
-                    })
-                    .unwrap();
-                store.add_skill_to_scenario(id, skill).unwrap();
-            }
-            crate::core::preset_composition::add_preset_include(&store, "leaf", "core").unwrap();
-
-            let refusals = super::apply_scenario_to_default(&store, "leaf").unwrap();
-            assert!(refusals.is_empty(), "{refusals:?}");
-            assert_eq!(
-                store.get_active_scenario_id().unwrap(),
-                None,
-                "v12 apply_scenario_to_default must keep active_scenario empty"
-            );
-            assert!(agent_dir.join("core-skill").exists());
-            assert!(agent_dir.join("leaf-skill").exists());
-        })();
-
-        crate::core::central_repo::set_test_base_dir_override(None);
-        crate::core::central_repo::set_test_home_dir_override(None);
-        crate::core::central_repo::set_test_config_path_override(None);
-        result
+        let refusals = super::apply_scenario_to_default(&store, "leaf").unwrap();
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(
+            store.get_active_scenario_id().unwrap(),
+            None,
+            "v12 apply_scenario_to_default must keep active_scenario empty"
+        );
+        assert!(agent_dir.join("core-skill").exists());
+        assert!(agent_dir.join("leaf-skill").exists());
+        drop(store);
     }
 }

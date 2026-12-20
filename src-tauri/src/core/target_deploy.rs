@@ -900,6 +900,29 @@ pub fn undeploy_skill_from_target(
     target_id: &str,
     opts: TargetUndeployOptions,
 ) -> Result<TargetUndeployOutcome, AppError> {
+    undeploy_skill_from_target_filtered(store, skill_id, target_id, None, opts)
+}
+
+/// Undeploy ONLY the specified `deployment_ids` for `(skill_id, target_id)`
+/// without touching disabled siblings (`enabled == 0`), foreign slots, or
+/// unrequested placements (`CODEX-W9-W1-4`).
+pub fn undeploy_deployments_from_target(
+    store: &SkillStore,
+    skill_id: &str,
+    target_id: &str,
+    deployment_ids: &[String],
+    opts: TargetUndeployOptions,
+) -> Result<TargetUndeployOutcome, AppError> {
+    undeploy_skill_from_target_filtered(store, skill_id, target_id, Some(deployment_ids), opts)
+}
+
+fn undeploy_skill_from_target_filtered(
+    store: &SkillStore,
+    skill_id: &str,
+    target_id: &str,
+    only_deployment_ids: Option<&[String]>,
+    opts: TargetUndeployOptions,
+) -> Result<TargetUndeployOutcome, AppError> {
     if opts.dry_run {
         let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
         let skill = store
@@ -911,13 +934,17 @@ pub fn undeploy_skill_from_target(
             &snapshot.target,
             true,
         )?;
-        if let Some(ref disabled_dir) = snapshot.target.disabled_dir {
-            if !disabled_dir.trim().is_empty() {
-                ensure_target_root_preflight(disabled_dir)?;
+        if only_deployment_ids.is_none() {
+            if let Some(ref disabled_dir) = snapshot.target.disabled_dir {
+                if !disabled_dir.trim().is_empty() {
+                    ensure_target_root_preflight(disabled_dir)?;
+                }
             }
         }
 
-        let Some(plan) = plan_target_undeploy(store, &skill, &snapshot, &opts)? else {
+        let Some(plan) =
+            plan_target_undeploy_filtered(store, &skill, &snapshot, only_deployment_ids, &opts)?
+        else {
             return Ok(noop_undeploy_outcome(&skill, &snapshot.target, true));
         };
         let first = &plan.items[0];
@@ -945,7 +972,9 @@ pub fn undeploy_skill_from_target(
     let (_lock, snapshot, skill) =
         acquire_target_lock_and_reload(store, target_id, skill_id, "undeploy skill from target")?;
 
-    let Some(plan) = plan_target_undeploy(store, &skill, &snapshot, &opts)? else {
+    let Some(plan) =
+        plan_target_undeploy_filtered(store, &skill, &snapshot, only_deployment_ids, &opts)?
+    else {
         return Ok(noop_undeploy_outcome(&skill, &snapshot.target, false));
     };
 
@@ -3871,20 +3900,38 @@ fn resolve_undeploy_root<'a>(
     ("skills_dir", effective_skills_dir)
 }
 
+#[cfg(test)]
 fn plan_target_undeploy(
     store: &SkillStore,
     skill: &SkillRecord,
     snapshot: &TargetPlanningSnapshot,
     opts: &TargetUndeployOptions,
 ) -> Result<Option<UnifiedUndeployPlan>, AppError> {
+    plan_target_undeploy_filtered(store, skill, snapshot, None, opts)
+}
+
+fn plan_target_undeploy_filtered(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    snapshot: &TargetPlanningSnapshot,
+    only_deployment_ids: Option<&[String]>,
+    opts: &TargetUndeployOptions,
+) -> Result<Option<UnifiedUndeployPlan>, AppError> {
     let target = &snapshot.target;
     let effective_skills_dir =
         preflight_and_resolve_target_skills_dir(&snapshot.tool_settings, target, true)?;
+    let filter_set: Option<HashSet<&str>> =
+        only_deployment_ids.map(|ids| ids.iter().map(String::as_str).collect());
     let mut matched_deps: Vec<DeploymentRecord> = store
         .list_deployments_for_target(&target.id)
         .map_err(AppError::db)?
         .into_iter()
-        .filter(|d| d.skill_id == skill.id)
+        .filter(|d| {
+            d.skill_id == skill.id
+                && filter_set
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(d.id.as_str()))
+        })
         .collect();
     matched_deps.sort_by(|a, b| a.relative_path.cmp(&b.relative_path).then_with(|| a.id.cmp(&b.id)));
 
@@ -3897,11 +3944,15 @@ fn plan_target_undeploy(
         None
     };
 
-    // Secondary legacy global targets (`target.instance_key.is_some()`) NEVER fall back
-    // to another root's legacy `skill_targets` row (`CODEX-W8-W1-4`).
+    // Secondary legacy global targets (`target.instance_key.is_some()`) and
+    // slot-filtered undeploys (`only_deployment_ids.is_some()`) NEVER fall back
+    // to another root's legacy `skill_targets` row (`CODEX-W8-W1-4`, `CODEX-W9-W1-4`).
     let mut synthetic_legacy_dep: Option<DeploymentRecord> = None;
     if matched_deps.is_empty() {
-        if target.kind == TargetKind::GlobalAgent && target.instance_key.is_none() {
+        if only_deployment_ids.is_none()
+            && target.kind == TargetKind::GlobalAgent
+            && target.instance_key.is_none()
+        {
             if let Some(leg) = legacy_for_tool {
                 if target_registry::strip_lexical_prefix(&leg.target_path, &effective_skills_dir)
                     .is_some()
@@ -3951,7 +4002,7 @@ fn plan_target_undeploy(
         all_deployments.iter().any(|other| {
             !removing_ids.contains(&other.id)
                 && other.skill_id == skill.id
-                && other.target_id != target.id
+                && (other.target_id != target.id || (only_deployment_ids.is_some() && other.enabled))
                 && target_by_id.get(other.target_id.as_str()).is_some_and(|t| {
                     t.kind == TargetKind::GlobalAgent && t.agent_key == target.agent_key
                 })

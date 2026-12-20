@@ -12,13 +12,15 @@
 //! Reconcile is additive by default: deploys `Missing`, undeploys
 //! `ExcludedPresent`, preserves `AdHocExtra`, `BlockedDisabled`, and
 //! `BlockedForeign` untouched unless `prune_extras: true` is explicitly passed.
-//! Every disk write delegates to `core/target_deploy` (never holding `RepoLock`
-//! across calls into `target_deploy`, avoiding recursive lock deadlocks).
+//! Desired-state writers, reconcile, and unbind serialize under `RepoLock`
+//! before delegating disk writes to `core/target_deploy` (preserving the
+//! canonical `RepoLock -> sorted TargetLockLease` lock order via `RepoLock`'s
+//! same-thread foreground re-entry, `CODEX-W9-W1-2`).
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::agent_surfaces;
 use super::audit_log::AuditDraft;
@@ -28,12 +30,11 @@ use super::effective_load::{
 };
 use super::error::AppError;
 use super::preset_composition::{self, sqlite_table_exists, PresetSummaryRef};
+use super::repo_lock::RepoLock;
 use super::skill_identity::{self, IdentityCollisionWarningDto};
 use super::skill_metadata;
 use super::skill_store::{SkillRecord, SkillStore};
-use super::target_deploy::{
-    self, TargetDeployOptions, TargetUndeployOptions,
-};
+use super::target_deploy::{self, TargetDeployOptions, TargetUndeployOptions};
 use super::target_registry::{
     self, DeploymentRecord, DeploymentTargetRecord, TargetKind, SHARED_USER_AGENTS_TARGET_ID,
 };
@@ -83,15 +84,27 @@ pub struct TargetPresetDriftSkill {
     pub skill_id: String,
     pub skill_name: String,
     pub status: PresetSkillDriftStatus,
-    /// Acyclic provenance chains starting at the bound preset(s) supplying this skill.
+    /// Bounded acyclic provenance chain examples starting at bound preset(s).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supplied_by: Vec<Vec<PresetSummaryRef>>,
+    /// Complete, uncapped list of bound preset IDs supplying this skill (`CODEX-W9-W1-13`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supplying_preset_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusion_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_path: Option<String>,
+    /// All active (`enabled = 1, status = 'ok'`) placement IDs on this target (`CODEX-W9-W1-4`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_deployment_ids: Vec<String>,
+    /// All active relative paths corresponding 1:1 with `active_deployment_ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_relative_paths: Vec<String>,
+    /// All active target paths corresponding 1:1 with `active_deployment_ids`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_target_paths: Vec<String>,
 }
 
 /// Read-only live drift report for one `deployment_targets.id`.
@@ -146,8 +159,12 @@ pub struct TargetReconcileActionItem {
     pub skill_id: String,
     pub skill_name: String,
     /// `"deploy"` | `"undeploy_excluded"` | `"prune_extra"` | `"blocked_disabled"` |
-    /// `"blocked_foreign"` | `"blocked_conflict"` | `"failed"`.
+    /// `"blocked_foreign"` | `"blocked_conflict"` | `"blocked_source_offline"` | `"failed"`.
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,14 +199,35 @@ pub struct SurfaceImpactPreviewItem {
     pub delta: EffectiveLoadDeltaDto,
 }
 
+/// Surface evaluation or simulation failure recorded explicitly instead of being
+/// silently omitted from preview results (`CODEX-W9-W1-7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceImpactErrorItem {
+    pub surface_id: String,
+    pub display_name: String,
+    pub reason: String,
+}
+
 /// Full pre-reconcile impact preview for one target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetReconcileImpactPreview {
     pub target_id: String,
+    /// `"ready"` | `"target_disabled"` | `"target_offline"`.
+    pub target_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_status_reason: Option<String>,
     pub drift: TargetPresetDriftReport,
     pub planned_additions: Vec<String>,
     pub planned_removals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_removal_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_additions: Vec<TargetReconcileActionItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_removals: Vec<TargetReconcileActionItem>,
     pub surface_impacts: Vec<SurfaceImpactPreviewItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_errors: Vec<SurfaceImpactErrorItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub identity_warnings: Vec<IdentityCollisionWarningDto>,
 }
@@ -203,7 +241,17 @@ pub struct UnbindPresetResult {
     pub preset_id: String,
     pub keep_deployed: bool,
     pub was_bound: bool,
+    /// `"ok"` | `"not_bound"` | `"partial"` | `"target_disabled"` | `"target_offline"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_reason: Option<String>,
+    /// True when the `target_preset_bindings` row was intentionally kept intact
+    /// (on disabled/offline refusal or partial cleanup failure) so retry converges
+    /// cleanly (`AGY-W9-W1-2`, `CODEX-W9-W1-5`).
+    pub binding_retained: bool,
     pub undeployed_skill_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undeployed_paths: Vec<String>,
     pub preserved_shared_skill_ids: Vec<String>,
     pub blocked: Vec<TargetReconcileActionItem>,
     pub failed: Vec<TargetReconcileActionItem>,
@@ -372,11 +420,14 @@ fn ensure_preset_exists(store: &SkillStore, preset_id: &str) -> Result<(), AppEr
 }
 
 /// Bind `preset_id` to `target_id` (device-local SQLite only; idempotent).
+/// Serialized under `RepoLock` with reconcile/unbind (`CODEX-W9-W1-2`).
 pub fn bind_preset_to_target(
     store: &SkillStore,
     target_id: &str,
     preset_id: &str,
 ) -> Result<TargetPresetBindingRecord, AppError> {
+    let _repo_lock = RepoLock::acquire_foreground("bind preset to target")
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
     let target = ensure_target_exists_for_binding(store, target_id)?;
     ensure_preset_exists(store, preset_id)?;
 
@@ -408,6 +459,7 @@ pub fn bind_preset_to_target(
 }
 
 /// Add or remove a per-target skill exclusion (`"Default minus writing-for-agents"`).
+/// Serialized under `RepoLock` with reconcile/unbind (`CODEX-W9-W1-2`).
 pub fn set_target_skill_exclusion(
     store: &SkillStore,
     target_id: &str,
@@ -415,6 +467,8 @@ pub fn set_target_skill_exclusion(
     excluded: bool,
     reason: Option<&str>,
 ) -> Result<Option<TargetPresetExclusionRecord>, AppError> {
+    let _repo_lock = RepoLock::acquire_foreground("set target skill exclusion")
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
     let target = ensure_target_exists_for_binding(store, target_id)?;
     if store
         .get_skill_by_id(skill_id)
@@ -469,6 +523,114 @@ pub fn set_target_skill_exclusion(
     Ok(Some(rec))
 }
 
+/// Capture device-local `target_preset_exclusions` whose `skill_id` is being
+/// remapped (`old_skill_id -> new_skill_id`) before `delete_skill` cascades them
+/// away during first-connect clone / pull reindex (`CODEX-W9-W1-20`).
+pub(crate) fn capture_remapped_target_exclusions_in_tx(
+    store: &SkillStore,
+    skill_id_remaps: &HashMap<String, String>,
+) -> anyhow::Result<Vec<(String, String, Option<String>, i64)>> {
+    store.in_write_transaction(|conn| {
+        if !sqlite_table_exists(conn, "target_preset_exclusions")? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = conn.prepare(
+            "SELECT target_id, skill_id, reason, created_at FROM target_preset_exclusions",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (target_id, old_skill_id, reason, created_at) = row?;
+            if let Some(new_skill_id) = skill_id_remaps.get(&old_skill_id) {
+                out.push((target_id, new_skill_id.clone(), reason, created_at));
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Restore captured device-local `target_preset_exclusions` against surviving
+/// skill IDs inside the active reindex transaction (`CODEX-W9-W1-20`).
+pub(crate) fn restore_remapped_target_exclusions_in_tx(
+    store: &SkillStore,
+    rows: &[(String, String, Option<String>, i64)],
+) -> anyhow::Result<()> {
+    store.in_write_transaction(|conn| {
+        if !sqlite_table_exists(conn, "target_preset_exclusions")? {
+            return Ok(());
+        }
+        for (target_id, new_skill_id, reason, created_at) in rows {
+            conn.execute(
+                "INSERT OR IGNORE INTO target_preset_exclusions (target_id, skill_id, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![target_id, new_skill_id, reason, created_at],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+/// Capture device-local `target_preset_bindings` whose `preset_id` is being
+/// remapped by name (`old_preset_id -> new_preset_id`) before
+/// `replace_scenarios_from_metadata` cascades them away (`CODEX-W9-W1-20`).
+pub(crate) fn capture_remapped_target_bindings_in_tx(
+    store: &SkillStore,
+    preset_id_remaps: &HashMap<String, String>,
+) -> anyhow::Result<Vec<(String, String, i64, i64)>> {
+    store.in_write_transaction(|conn| {
+        if !sqlite_table_exists(conn, "target_preset_bindings")? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = conn.prepare(
+            "SELECT target_id, preset_id, created_at, updated_at FROM target_preset_bindings",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (target_id, old_preset_id, created_at, updated_at) = row?;
+            if let Some(new_preset_id) = preset_id_remaps.get(&old_preset_id) {
+                out.push((target_id, new_preset_id.clone(), created_at, updated_at));
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Restore captured device-local `target_preset_bindings` against surviving
+/// preset IDs inside the active reindex transaction (`CODEX-W9-W1-20`).
+pub(crate) fn restore_remapped_target_bindings_in_tx(
+    store: &SkillStore,
+    rows: &[(String, String, i64, i64)],
+) -> anyhow::Result<()> {
+    store.in_write_transaction(|conn| {
+        if !sqlite_table_exists(conn, "target_preset_bindings")? {
+            return Ok(());
+        }
+        for (target_id, new_preset_id, created_at, updated_at) in rows {
+            conn.execute(
+                "INSERT OR IGNORE INTO target_preset_bindings (target_id, preset_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![target_id, new_preset_id, created_at, updated_at],
+            )?;
+        }
+        Ok(())
+    })
+}
+
 // ── Read-Only Drift & Provenance Evaluation ──
 
 /// Classify lexical non-waking reachability for a deployment target without
@@ -495,13 +657,27 @@ enum SkillDeploymentBucket<'a> {
     Absent,
 }
 
+/// Collect all active (`enabled = 1, status = 'ok'`) deployment rows for one
+/// `(target_id, skill_id)` in deterministic `(relative_path, id)` order
+/// (`CODEX-W9-W1-4`).
+fn collect_active_deployments<'a>(rows: &[&'a DeploymentRecord]) -> Vec<&'a DeploymentRecord> {
+    let mut active: Vec<&'a DeploymentRecord> = rows
+        .iter()
+        .copied()
+        .filter(|d| d.enabled && d.status == "ok")
+        .collect();
+    active.sort_by(|a, b| a.relative_path.cmp(&b.relative_path).then_with(|| a.id.cmp(&b.id)));
+    active
+}
+
 /// Collapse potentially multi-slot / nested-category deployment rows for one
 /// `(target_id, skill_id)` into its authoritative deployment bucket.
 fn classify_skill_deployments_on_target<'a>(
     rows: &[&'a DeploymentRecord],
 ) -> SkillDeploymentBucket<'a> {
-    if let Some(active) = rows.iter().copied().find(|d| d.enabled && d.status == "ok") {
-        return SkillDeploymentBucket::Active(active);
+    let active = collect_active_deployments(rows);
+    if let Some(first_active) = active.first().copied() {
+        return SkillDeploymentBucket::Active(first_active);
     }
     if let Some(foreign) = rows
         .iter()
@@ -510,7 +686,12 @@ fn classify_skill_deployments_on_target<'a>(
     {
         return SkillDeploymentBucket::ForeignReplaced(foreign);
     }
-    if let Some(disabled) = rows.iter().copied().find(|d| !d.enabled) {
+    // Restrict `Disabled` to non-missing rows (`AGY-W9-W1-7`).
+    if let Some(disabled) = rows
+        .iter()
+        .copied()
+        .find(|d| !d.enabled && d.status != "missing")
+    {
         return SkillDeploymentBucket::Disabled(disabled);
     }
     SkillDeploymentBucket::Absent
@@ -530,18 +711,15 @@ pub fn evaluate_target_preset_drift(
 }
 
 /// Pure SQLite read-only drift evaluation across every target that has at least
-/// one bound preset or exclusion (ordered deterministically by `target_id`).
+/// one bound preset (ordered deterministically by `target_id`). Targets holding
+/// only dormant exclusions with zero bound presets are omitted (`CODEX-W9-W1-3`).
 pub fn evaluate_all_target_preset_drifts(
     store: &SkillStore,
 ) -> Result<Vec<TargetPresetDriftReport>, AppError> {
     let all_bindings = list_target_preset_bindings(store, None, None)?;
-    let all_exclusions = list_target_preset_exclusions(store, None)?;
     let mut target_ids: BTreeSet<String> = BTreeSet::new();
     for b in all_bindings {
         target_ids.insert(b.target_id);
-    }
-    for e in all_exclusions {
-        target_ids.insert(e.target_id);
     }
 
     let mut reports = Vec::with_capacity(target_ids.len());
@@ -555,6 +733,7 @@ pub fn evaluate_all_target_preset_drifts(
 
 /// Fast SQLite-only lookup returning preset provenance for every skill deployed
 /// on `target_id` (consumed by Effective Load in Wave 2 with zero disk I/O).
+/// Uses complete uncapped supplying root IDs (`CODEX-W9-W1-13`).
 pub fn preset_provenance_for_target_skills(
     store: &SkillStore,
     target_id: &str,
@@ -563,6 +742,12 @@ pub fn preset_provenance_for_target_skills(
     if bindings.is_empty() {
         return Ok(HashMap::new());
     }
+    let preset_name_by_id: HashMap<String, String> = store
+        .get_all_scenarios()
+        .map_err(AppError::db)?
+        .into_iter()
+        .map(|s| (s.id, s.name))
+        .collect();
     let preset_ids: Vec<String> = bindings.iter().map(|b| b.preset_id.clone()).collect();
     let union = preset_composition::resolve_presets_union_with_provenance(store, &preset_ids)?;
     let exclusions: HashSet<String> = list_target_preset_exclusions(store, Some(target_id))?
@@ -581,10 +766,15 @@ pub fn preset_provenance_for_target_skills(
         if exclusions.contains(&dep.skill_id) {
             continue;
         }
-        if let Some(chains) = union.skill_sources.get(&dep.skill_id) {
-            let mut names: Vec<String> = chains
+        if let Some(root_ids) = union.supplying_root_preset_ids_by_skill.get(&dep.skill_id) {
+            let mut names: Vec<String> = root_ids
                 .iter()
-                .filter_map(|chain| chain.first().map(|root| root.name.clone()))
+                .map(|id| {
+                    preset_name_by_id
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| id.clone())
+                })
                 .collect();
             names.sort();
             names.dedup();
@@ -669,11 +859,6 @@ fn evaluate_drift_for_target_record(
             relevant_skills.push(sid.clone());
         }
     }
-    for e in &exclusions {
-        if seen_relevant.insert(e.skill_id.clone()) {
-            relevant_skills.push(e.skill_id.clone());
-        }
-    }
     let mut extra_skill_ids: Vec<String> = deps_by_skill
         .keys()
         .filter(|sid| !seen_relevant.contains(**sid))
@@ -701,78 +886,107 @@ fn evaluate_drift_for_target_record(
             .get(&skill_id)
             .cloned()
             .unwrap_or_default();
-        let is_in_union = !supplied_by.is_empty();
-        let is_excluded = exclusion_map.contains_key(&skill_id);
-        let exclusion_reason = exclusion_map.get(&skill_id).cloned().flatten();
+        let supplying_preset_ids = union
+            .supplying_root_preset_ids_by_skill
+            .get(&skill_id)
+            .cloned()
+            .unwrap_or_default();
+        let is_in_union = !supplying_preset_ids.is_empty();
+        // Exclusions apply ONLY while at least one bound preset supplies the
+        // skill; otherwise they remain dormant (`CODEX-W9-W1-3`).
+        let is_active_exclusion = is_in_union && exclusion_map.contains_key(&skill_id);
+        let exclusion_reason = if is_active_exclusion {
+            exclusion_map.get(&skill_id).cloned().flatten()
+        } else {
+            None
+        };
         let rows = deps_by_skill
             .get(skill_id.as_str())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let active_rows = collect_active_deployments(rows);
         let bucket = classify_skill_deployments_on_target(rows);
 
-        let (status, dep_opt): (PresetSkillDriftStatus, Option<&DeploymentRecord>) = if is_excluded
-        {
-            match bucket {
-                SkillDeploymentBucket::Active(dep) => {
-                    excluded_present_count += 1;
-                    (PresetSkillDriftStatus::ExcludedPresent, Some(dep))
+        let (status, dep_opt): (PresetSkillDriftStatus, Option<&DeploymentRecord>) =
+            if is_active_exclusion {
+                // Only active placements are removed for excluded skills; disabled
+                // copies in `disabled_dir` and foreign slots stay protected (`CODEX-W9-W1-4`).
+                match bucket {
+                    SkillDeploymentBucket::Active(dep) => {
+                        excluded_present_count += 1;
+                        (PresetSkillDriftStatus::ExcludedPresent, Some(dep))
+                    }
+                    SkillDeploymentBucket::Disabled(dep) => {
+                        excluded_absent_count += 1;
+                        (PresetSkillDriftStatus::ExcludedAbsent, Some(dep))
+                    }
+                    SkillDeploymentBucket::ForeignReplaced(dep) => {
+                        excluded_absent_count += 1;
+                        (PresetSkillDriftStatus::ExcludedAbsent, Some(dep))
+                    }
+                    SkillDeploymentBucket::Absent => {
+                        excluded_absent_count += 1;
+                        (PresetSkillDriftStatus::ExcludedAbsent, None)
+                    }
                 }
-                SkillDeploymentBucket::Disabled(dep) => {
-                    excluded_present_count += 1;
-                    (PresetSkillDriftStatus::ExcludedPresent, Some(dep))
+            } else if is_in_union {
+                desired_count += 1;
+                match bucket {
+                    SkillDeploymentBucket::Active(dep) => {
+                        in_sync_count += 1;
+                        (PresetSkillDriftStatus::InSync, Some(dep))
+                    }
+                    SkillDeploymentBucket::ForeignReplaced(dep) => {
+                        blocked_foreign_count += 1;
+                        (PresetSkillDriftStatus::BlockedForeign, Some(dep))
+                    }
+                    SkillDeploymentBucket::Disabled(dep) => {
+                        blocked_disabled_count += 1;
+                        (PresetSkillDriftStatus::BlockedDisabled, Some(dep))
+                    }
+                    SkillDeploymentBucket::Absent => {
+                        missing_count += 1;
+                        (PresetSkillDriftStatus::Missing, None)
+                    }
                 }
-                SkillDeploymentBucket::ForeignReplaced(dep) => {
-                    excluded_absent_count += 1;
-                    (PresetSkillDriftStatus::ExcludedAbsent, Some(dep))
+            } else {
+                // Outside the bound union (including dormant exclusions): only
+                // active deployed rows count as ad-hoc extras.
+                match bucket {
+                    SkillDeploymentBucket::Active(dep) => {
+                        ad_hoc_extra_count += 1;
+                        (PresetSkillDriftStatus::AdHocExtra, Some(dep))
+                    }
+                    _ => continue,
                 }
-                SkillDeploymentBucket::Absent => {
-                    excluded_absent_count += 1;
-                    (PresetSkillDriftStatus::ExcludedAbsent, None)
-                }
-            }
-        } else if is_in_union {
-            desired_count += 1;
-            match bucket {
-                SkillDeploymentBucket::Active(dep) => {
-                    in_sync_count += 1;
-                    (PresetSkillDriftStatus::InSync, Some(dep))
-                }
-                SkillDeploymentBucket::ForeignReplaced(dep) => {
-                    blocked_foreign_count += 1;
-                    (PresetSkillDriftStatus::BlockedForeign, Some(dep))
-                }
-                SkillDeploymentBucket::Disabled(dep) => {
-                    blocked_disabled_count += 1;
-                    (PresetSkillDriftStatus::BlockedDisabled, Some(dep))
-                }
-                SkillDeploymentBucket::Absent => {
-                    missing_count += 1;
-                    (PresetSkillDriftStatus::Missing, None)
-                }
-            }
-        } else {
-            // Outside `Desired(T) ∪ Excluded(T)`: only active deployed rows count as ad-hoc extras.
-            match bucket {
-                SkillDeploymentBucket::Active(dep) => {
-                    ad_hoc_extra_count += 1;
-                    (PresetSkillDriftStatus::AdHocExtra, Some(dep))
-                }
-                _ => continue,
-            }
-        };
+            };
 
         let skill_name = skill_names
             .get(&skill_id)
             .cloned()
             .unwrap_or_else(|| skill_id.clone());
+        let active_deployment_ids: Vec<String> = active_rows.iter().map(|d| d.id.clone()).collect();
+        let active_relative_paths: Vec<String> = active_rows
+            .iter()
+            .map(|d| d.relative_path.clone())
+            .collect();
+        let active_target_paths: Vec<String> = active_rows
+            .iter()
+            .map(|d| d.target_path.clone())
+            .collect();
+
         items.push(TargetPresetDriftSkill {
             skill_id,
             skill_name,
             status,
             supplied_by,
+            supplying_preset_ids,
             exclusion_reason,
             deployment_id: dep_opt.map(|d| d.id.clone()),
             target_path: dep_opt.map(|d| d.target_path.clone()),
+            active_deployment_ids,
+            active_relative_paths,
+            active_target_paths,
         });
     }
 
@@ -804,9 +1018,45 @@ fn evaluate_drift_for_target_record(
 
 // ── Pre-Reconcile Effective Load Surface Impact Preview ──
 
+/// Resolve whether `surface` reads `target` in the target's project context
+/// (`AGY-W9-W1-1`, `CODEX-W9-W1-6`).
+fn surface_reads_target_in_context(
+    store: &SkillStore,
+    surface: &agent_surfaces::AgentSurfaceSpec,
+    target: &DeploymentTargetRecord,
+    norm_target_dir: &str,
+    project_root: Option<&Path>,
+) -> bool {
+    surface.read_roots.iter().any(|root| {
+        if root.target_id.as_deref() == Some(target.id.as_str()) {
+            return true;
+        }
+        if norm_target_dir.is_empty() {
+            return false;
+        }
+        let resolved: Option<String> = root
+            .resolved_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.starts_with("global://"))
+            .map(str::to_string)
+            .or_else(|| {
+                agent_surfaces::resolve_surface_root_path(store, &root.root, project_root)
+                    .map(|p| p.to_string_lossy().to_string())
+            });
+        resolved.is_some_and(|p| target_registry::normalize_platform_dir_key(&p) == norm_target_dir)
+    })
+}
+
 /// Preview the Effective Load impact (token delta, new shadows, duplicates,
 /// name collisions) and projected target identity warnings before reconciling
 /// `target_id`.
+///
+/// Preflights both removals (slot-exact, copy-edit safe) and additions
+/// (non-waking source validation + shared `batch_deploy_to_target` dry-run),
+/// resolves project-relative surface roots in project context, and reports
+/// blocked/offline/surface-error states explicitly (`AGY-W9-W1-1`,
+/// `CODEX-W9-W1-6`, `CODEX-W9-W1-7`, `CODEX-W9-W1-8`, `CODEX-W9-W1-16`).
 pub fn preview_target_reconcile_impact(
     store: &SkillStore,
     target_id: &str,
@@ -818,21 +1068,42 @@ pub fn preview_target_reconcile_impact(
         .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))?;
     let drift = evaluate_drift_for_target_record(store, &target)?;
 
-    let planned_additions: Vec<String> = drift
-        .items
-        .iter()
-        .filter(|i| i.status == PresetSkillDriftStatus::Missing)
-        .map(|i| i.skill_id.clone())
-        .collect();
-    let planned_removals: Vec<String> = drift
-        .items
-        .iter()
-        .filter(|i| {
-            i.status == PresetSkillDriftStatus::ExcludedPresent
-                || (prune_extras && i.status == PresetSkillDriftStatus::AdHocExtra)
-        })
-        .map(|i| i.skill_id.clone())
-        .collect();
+    if !target.enabled {
+        return Ok(TargetReconcileImpactPreview {
+            target_id: target.id,
+            target_status: "target_disabled".to_string(),
+            target_status_reason: Some("Deployment target is disabled".to_string()),
+            drift,
+            planned_additions: Vec::new(),
+            planned_removals: Vec::new(),
+            planned_removal_paths: Vec::new(),
+            blocked_additions: Vec::new(),
+            blocked_removals: Vec::new(),
+            surface_impacts: Vec::new(),
+            surface_errors: Vec::new(),
+            identity_warnings: Vec::new(),
+        });
+    }
+
+    if drift.reachability == "offline" {
+        return Ok(TargetReconcileImpactPreview {
+            target_id: target.id,
+            target_status: "target_offline".to_string(),
+            target_status_reason: drift
+                .reachability_reason
+                .clone()
+                .or_else(|| Some("Target is offline or stopped WSL distro".to_string())),
+            drift,
+            planned_additions: Vec::new(),
+            planned_removals: Vec::new(),
+            planned_removal_paths: Vec::new(),
+            blocked_additions: Vec::new(),
+            blocked_removals: Vec::new(),
+            surface_impacts: Vec::new(),
+            surface_errors: Vec::new(),
+            identity_warnings: Vec::new(),
+        });
+    }
 
     let skills_by_id: HashMap<String, SkillRecord> = store
         .get_all_skills()
@@ -841,17 +1112,224 @@ pub fn preview_target_reconcile_impact(
         .map(|s| (s.id.clone(), s))
         .collect();
 
-    let effective_dir = skill_identity::effective_target_skills_dir(store, &target);
-    let norm_target_dir = target_registry::normalize_platform_dir_key(&effective_dir);
+    // 1. Preflight slot-exact active removals FIRST (`CODEX-W9-W1-4`, `CODEX-W9-W1-7`).
+    let mut planned_removals: Vec<String> = Vec::new();
+    let mut planned_removal_seen: HashSet<String> = HashSet::new();
+    let mut planned_removal_paths: Vec<String> = Vec::new();
+    let mut removal_slots_for_sim: Vec<(String, String)> = Vec::new(); // (skill_id, relative_path)
+    let mut blocked_removals: Vec<TargetReconcileActionItem> = Vec::new();
 
-    let mut additions_sim = Vec::with_capacity(planned_additions.len());
+    for item in drift.items.iter().filter(|i| {
+        i.status == PresetSkillDriftStatus::ExcludedPresent
+            || (prune_extras && i.status == PresetSkillDriftStatus::AdHocExtra)
+    }) {
+        for idx in 0..item.active_deployment_ids.len() {
+            let dep_id = &item.active_deployment_ids[idx];
+            let rel_path = item
+                .active_relative_paths
+                .get(idx)
+                .cloned()
+                .unwrap_or_default();
+            let tgt_path = item.active_target_paths.get(idx).cloned();
+            match target_deploy::undeploy_deployments_from_target(
+                store,
+                &item.skill_id,
+                &target.id,
+                std::slice::from_ref(dep_id),
+                TargetUndeployOptions {
+                    dry_run: true,
+                    allow_discard_unpushed_copy_edits: false,
+                },
+            ) {
+                Ok(outcome) => {
+                    if outcome.changed {
+                        if planned_removal_seen.insert(item.skill_id.clone()) {
+                            planned_removals.push(item.skill_id.clone());
+                        }
+                        if let Some(p) = outcome.target_path.or(tgt_path) {
+                            planned_removal_paths.push(p);
+                        }
+                        let sim_rel = outcome
+                            .relative_path
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(rel_path);
+                        removal_slots_for_sim.push((item.skill_id.clone(), sim_rel));
+                    }
+                }
+                Err(err) => {
+                    let action = if matches!(err.kind, super::error::ErrorKind::TargetConflict) {
+                        "blocked_conflict"
+                    } else {
+                        "failed"
+                    };
+                    blocked_removals.push(TargetReconcileActionItem {
+                        skill_id: item.skill_id.clone(),
+                        skill_name: item.skill_name.clone(),
+                        action: action.to_string(),
+                        deployment_id: Some(dep_id.clone()),
+                        relative_path: (!rel_path.is_empty()).then_some(rel_path),
+                        target_path: tgt_path,
+                        message: Some(err.message),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Non-waking source validation BEFORE any metadata I/O (`CODEX-W9-W1-16`),
+    //    followed by shared batch dry-run preflight (`CODEX-W9-W1-7`, `CODEX-W9-W1-8`).
+    let missing_items: Vec<&TargetPresetDriftSkill> = drift
+        .items
+        .iter()
+        .filter(|i| i.status == PresetSkillDriftStatus::Missing)
+        .collect();
+    let mut blocked_additions: Vec<TargetReconcileActionItem> = Vec::new();
+    let mut reachable_missing_ids: Vec<String> = Vec::new();
+    let mut validated_source_paths: HashMap<String, PathBuf> = HashMap::new();
+
+    for item in &missing_items {
+        let Some(skill) = skills_by_id.get(&item.skill_id) else {
+            blocked_additions.push(TargetReconcileActionItem {
+                skill_id: item.skill_id.clone(),
+                skill_name: item.skill_name.clone(),
+                action: "failed".to_string(),
+                deployment_id: None,
+                relative_path: None,
+                target_path: None,
+                message: Some(format!("Skill record not found: {}", item.skill_id)),
+            });
+            continue;
+        };
+        match skill_identity::resolve_path_non_waking(Path::new(&skill.central_path), true, false) {
+            skill_identity::NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => {
+                validated_source_paths.insert(item.skill_id.clone(), resolved_path);
+                reachable_missing_ids.push(item.skill_id.clone());
+            }
+            skill_identity::NonWakingPathStatus::UnavailableOffline { reason } => {
+                blocked_additions.push(TargetReconcileActionItem {
+                    skill_id: item.skill_id.clone(),
+                    skill_name: item.skill_name.clone(),
+                    action: "blocked_source_offline".to_string(),
+                    deployment_id: None,
+                    relative_path: None,
+                    target_path: None,
+                    message: Some(reason),
+                });
+            }
+            skill_identity::NonWakingPathStatus::IoError(reason) => {
+                blocked_additions.push(TargetReconcileActionItem {
+                    skill_id: item.skill_id.clone(),
+                    skill_name: item.skill_name.clone(),
+                    action: "blocked_source_offline".to_string(),
+                    deployment_id: None,
+                    relative_path: None,
+                    target_path: None,
+                    message: Some(reason),
+                });
+            }
+            skill_identity::NonWakingPathStatus::Resolved { is_dir: false, .. }
+            | skill_identity::NonWakingPathStatus::MissingTail { .. }
+            | skill_identity::NonWakingPathStatus::Broken { .. }
+            | skill_identity::NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                blocked_additions.push(TargetReconcileActionItem {
+                    skill_id: item.skill_id.clone(),
+                    skill_name: item.skill_name.clone(),
+                    action: "blocked_source_offline".to_string(),
+                    deployment_id: None,
+                    relative_path: None,
+                    target_path: None,
+                    message: Some(format!(
+                        "Skill source directory is missing or invalid: {}",
+                        skill.central_path
+                    )),
+                });
+            }
+        }
+    }
+
+    let mut planned_additions: Vec<String> = Vec::new();
+    let mut identity_warnings: Vec<IdentityCollisionWarningDto> = Vec::new();
+    let mut deploy_rel_by_skill: HashMap<String, String> = HashMap::new();
+
+    if !reachable_missing_ids.is_empty() {
+        match target_deploy::batch_deploy_to_target(
+            store,
+            &reachable_missing_ids,
+            &target.id,
+            TargetDeployOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        ) {
+            Ok(batch) => {
+                for dep in batch.deployed {
+                    identity_warnings.extend(dep.identity_warnings);
+                    deploy_rel_by_skill.insert(dep.skill_id.clone(), dep.relative_path);
+                    planned_additions.push(dep.skill_id);
+                }
+                for fail in batch.failed {
+                    let skill_name = skills_by_id
+                        .get(&fail.skill_id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| fail.skill_id.clone());
+                    let action = if fail.error_kind == "target_conflict" {
+                        "blocked_conflict"
+                    } else {
+                        "failed"
+                    };
+                    blocked_additions.push(TargetReconcileActionItem {
+                        skill_id: fail.skill_id,
+                        skill_name,
+                        action: action.to_string(),
+                        deployment_id: None,
+                        relative_path: None,
+                        target_path: None,
+                        message: Some(fail.message),
+                    });
+                }
+            }
+            Err(err) => {
+                for sid in reachable_missing_ids {
+                    let skill_name = skills_by_id
+                        .get(&sid)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| sid.clone());
+                    blocked_additions.push(TargetReconcileActionItem {
+                        skill_id: sid,
+                        skill_name,
+                        action: "failed".to_string(),
+                        deployment_id: None,
+                        relative_path: None,
+                        target_path: None,
+                        message: Some(err.message.clone()),
+                    });
+                }
+            }
+        }
+    }
+
+    // Parse metadata ONLY for validated, preflight-passing additions (`CODEX-W9-W1-16`).
+    let mut parsed_additions: Vec<(&SkillRecord, String, Option<String>, usize, bool)> =
+        Vec::with_capacity(planned_additions.len());
     for sid in &planned_additions {
         let Some(skill) = skills_by_id.get(sid) else {
             continue;
         };
-        let central = Path::new(&skill.central_path);
-        let slug = skill_identity::folder_slug_from_path(&skill.central_path, &skill.name);
-        let parsed = skill_metadata::parse_skill_md(central);
+        let Some(resolved_central) = validated_source_paths.get(sid) else {
+            continue;
+        };
+        let slug = deploy_rel_by_skill
+            .get(sid)
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                skill_identity::folder_slug_from_path(&skill.central_path, &skill.name)
+            });
+        let parsed = skill_metadata::parse_skill_md(resolved_central);
         let frontmatter_name = parsed
             .name
             .filter(|n| !n.trim().is_empty())
@@ -862,29 +1340,24 @@ pub fn preview_target_reconcile_impact(
             .or(skill.description.as_deref())
             .map(|d| d.trim().chars().count())
             .unwrap_or(0);
-        additions_sim.push(SimulatedSkillAddition {
-            target_id: Some(target.id.clone()),
-            root_path: (!effective_dir.is_empty()).then(|| effective_dir.clone()),
-            skill_id: Some(skill.id.clone()),
+        parsed_additions.push((
+            skill,
             slug,
             frontmatter_name,
             description_len,
-            disable_model_invocation: parsed.disable_model_invocation,
-        });
+            parsed.disable_model_invocation,
+        ));
     }
 
-    let removals_sim: Vec<SimulatedSkillRemoval> = planned_removals
-        .iter()
-        .map(|sid| SimulatedSkillRemoval {
-            target_id: Some(target.id.clone()),
-            slug_or_skill_id: sid.clone(),
-        })
-        .collect();
-
-    let sim_input = EffectiveLoadSimulationInput {
-        additions: additions_sim,
-        removals: removals_sim,
-    };
+    let effective_dir = skill_identity::effective_target_skills_dir(store, &target);
+    let norm_target_dir = target_registry::normalize_platform_dir_key(&effective_dir);
+    let project_root: Option<PathBuf> = target.project_id.as_deref().and_then(|pid| {
+        store
+            .get_all_projects()
+            .ok()
+            .and_then(|projects| projects.into_iter().find(|p| p.id == pid))
+            .map(|p| PathBuf::from(p.path))
+    });
 
     let eval_opts = EffectiveLoadOptions {
         project_id: target.project_id.clone(),
@@ -894,53 +1367,129 @@ pub fn preview_target_reconcile_impact(
         .map_err(|err| AppError::internal(format!("{err:#}")))?;
 
     let mut surface_impacts = Vec::new();
+    let mut surface_errors = Vec::new();
+
     for surface in all_surfaces {
-        let matches_target = surface.read_roots.iter().any(|root| {
-            root.target_id.as_deref() == Some(target.id.as_str())
+        if !surface_reads_target_in_context(
+            store,
+            &surface,
+            &target,
+            &norm_target_dir,
+            project_root.as_deref(),
+        ) {
+            continue;
+        }
+        let base = match effective_load::evaluate_surface(store, &surface.surface_id, &eval_opts) {
+            Ok(report) => report,
+            Err(err) => {
+                surface_errors.push(SurfaceImpactErrorItem {
+                    surface_id: surface.surface_id,
+                    display_name: surface.display_name,
+                    reason: err.message,
+                });
+                continue;
+            }
+        };
+
+        let matched_root = base.roots.iter().find(|r| {
+            r.target_id.as_deref() == Some(target.id.as_str())
                 || (!norm_target_dir.is_empty()
-                    && root.resolved_path.as_deref().is_some_and(|p| {
+                    && r.path.as_deref().is_some_and(|p| {
                         target_registry::normalize_platform_dir_key(p) == norm_target_dir
                     }))
         });
-        if !matches_target {
-            continue;
+
+        if let Some(root) = matched_root {
+            if let Some(ref skip) = root.skip_reason {
+                surface_errors.push(SurfaceImpactErrorItem {
+                    surface_id: surface.surface_id,
+                    display_name: surface.display_name,
+                    reason: format!("Root '{}' unavailable ({}): {}", root.label, skip.kind, skip.message),
+                });
+                continue;
+            }
         }
-        let Ok(base) = effective_load::evaluate_surface(store, &surface.surface_id, &eval_opts)
-        else {
-            continue;
+
+        let sim_target_id = matched_root
+            .and_then(|r| r.target_id.clone())
+            .or_else(|| Some(target.id.clone()));
+        let sim_root_path = matched_root
+            .and_then(|r| r.path.clone())
+            .or_else(|| (!effective_dir.is_empty()).then(|| effective_dir.clone()));
+
+        let additions_sim: Vec<SimulatedSkillAddition> = parsed_additions
+            .iter()
+            .map(
+                |(skill, slug, fm_name, desc_len, dmi)| SimulatedSkillAddition {
+                    target_id: sim_target_id.clone(),
+                    root_path: sim_root_path.clone(),
+                    skill_id: Some(skill.id.clone()),
+                    slug: slug.clone(),
+                    frontmatter_name: fm_name.clone(),
+                    description_len: *desc_len,
+                    disable_model_invocation: *dmi,
+                },
+            )
+            .collect();
+
+        let removals_sim: Vec<SimulatedSkillRemoval> = removal_slots_for_sim
+            .iter()
+            .map(|(sid, rel)| {
+                // Match the exact entry's `target_id` in `base.entries` if present
+                // so project roots with `target_id = None` or `project:*` match cleanly.
+                let entry_tid = base
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.skill_id.as_deref() == Some(sid.as_str())
+                            && (rel.is_empty()
+                                || target_registry::normalize_relative_path(&e.relative_path)
+                                    == target_registry::normalize_relative_path(rel))
+                    })
+                    .and_then(|e| e.target_id.clone())
+                    .or_else(|| sim_target_id.clone());
+                let slug_or_id = if !rel.is_empty() {
+                    rel.clone()
+                } else {
+                    sid.clone()
+                };
+                SimulatedSkillRemoval {
+                    target_id: entry_tid,
+                    slug_or_skill_id: slug_or_id,
+                }
+            })
+            .collect();
+
+        let sim_input = EffectiveLoadSimulationInput {
+            additions: additions_sim,
+            removals: removals_sim,
         };
-        if let Ok(delta) = effective_load::preview_surface_with_delta(&base, &sim_input) {
-            surface_impacts.push(SurfaceImpactPreviewItem {
+        match effective_load::preview_surface_with_delta(&base, &sim_input) {
+            Ok(delta) => surface_impacts.push(SurfaceImpactPreviewItem {
                 surface_id: surface.surface_id,
                 display_name: surface.display_name,
                 delta,
-            });
-        }
-    }
-
-    let mut identity_warnings = Vec::new();
-    if target.enabled && drift.reachability == "online" && !planned_additions.is_empty() {
-        if let Ok(batch) = target_deploy::batch_deploy_to_target(
-            store,
-            &planned_additions,
-            &target.id,
-            TargetDeployOptions {
-                dry_run: true,
-                ..Default::default()
-            },
-        ) {
-            for dep in batch.deployed {
-                identity_warnings.extend(dep.identity_warnings);
-            }
+            }),
+            Err(err) => surface_errors.push(SurfaceImpactErrorItem {
+                surface_id: surface.surface_id,
+                display_name: surface.display_name,
+                reason: err.message,
+            }),
         }
     }
 
     Ok(TargetReconcileImpactPreview {
         target_id: target.id,
+        target_status: "ready".to_string(),
+        target_status_reason: None,
         drift,
         planned_additions,
         planned_removals,
+        planned_removal_paths,
+        blocked_additions,
+        blocked_removals,
         surface_impacts,
+        surface_errors,
         identity_warnings,
     })
 }
@@ -949,11 +1498,22 @@ pub fn preview_target_reconcile_impact(
 
 /// Reconcile bound presets and per-target exclusions on one `deployment_targets.id`.
 ///
-/// Additive by default: deploys `missing`, undeploys `excluded_present`, leaves
-/// `ad_hoc_extra`, `blocked_disabled`, and `blocked_foreign` untouched unless
-/// `opts.prune_extras` is explicitly enabled. Never holds `RepoLock` around
-/// `target_deploy` calls.
+/// Serialized under `RepoLock` with desired-state writers (`CODEX-W9-W1-2`).
+/// Additive by default: runs slot-exact active-only `ExcludedPresent` (and
+/// opt-in `AdHocExtra` when `prune_extras`) removals BEFORE running `Missing`
+/// additions through `target_deploy::batch_deploy_to_target` (`AGY-W9-W1-5`,
+/// `CODEX-W9-W1-4`, `CODEX-W9-W1-8`).
 pub fn reconcile_target_presets(
+    store: &SkillStore,
+    target_id: &str,
+    opts: TargetReconcileOptions,
+) -> Result<TargetReconcileResult, AppError> {
+    let _repo_lock = RepoLock::acquire_foreground("reconcile target presets")
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    reconcile_target_presets_locked(store, target_id, opts)
+}
+
+fn reconcile_target_presets_locked(
     store: &SkillStore,
     target_id: &str,
     opts: TargetReconcileOptions,
@@ -1014,6 +1574,8 @@ pub fn reconcile_target_presets(
                     skill_id: item.skill_id.clone(),
                     skill_name: item.skill_name.clone(),
                     action: "blocked_disabled".to_string(),
+                    deployment_id: item.deployment_id.clone(),
+                    relative_path: None,
                     target_path: item.target_path.clone(),
                     message: Some(
                         "Skill is currently disabled in target disabled_dir; re-enable or exclude it"
@@ -1026,6 +1588,8 @@ pub fn reconcile_target_presets(
                     skill_id: item.skill_id.clone(),
                     skill_name: item.skill_name.clone(),
                     action: "blocked_foreign".to_string(),
+                    deployment_id: item.deployment_id.clone(),
+                    relative_path: None,
                     target_path: item.target_path.clone(),
                     message: Some(
                         "Slot is occupied by a foreign-replaced entry; reconcile will not clobber it"
@@ -1033,127 +1597,163 @@ pub fn reconcile_target_presets(
                     ),
                 });
             }
-            PresetSkillDriftStatus::Missing => {
-                match target_deploy::deploy_skill_to_target(
-                    store,
-                    &item.skill_id,
-                    &target.id,
-                    TargetDeployOptions {
-                        dry_run: opts.dry_run,
-                        ..Default::default()
-                    },
-                ) {
-                    Ok(outcome) => {
-                        identity_warnings.extend(outcome.identity_warnings);
-                        deployed.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
-                            action: "deploy".to_string(),
-                            target_path: Some(outcome.target_path),
-                            message: None,
-                        });
+            _ => {}
+        }
+    }
+
+    // Phase 1: Slot-exact active-only removals FIRST (`ExcludedPresent`, then
+    // opt-in `AdHocExtra`), preserving `disabled_dir` and foreign slots
+    // (`AGY-W9-W1-5`, `CODEX-W9-W1-4`).
+    for item in &drift.items {
+        let is_excluded_removal = item.status == PresetSkillDriftStatus::ExcludedPresent;
+        let is_prune_removal = opts.prune_extras && item.status == PresetSkillDriftStatus::AdHocExtra;
+        if !is_excluded_removal && !is_prune_removal {
+            continue;
+        }
+        let action_label = if is_excluded_removal {
+            "undeploy_excluded"
+        } else {
+            "prune_extra"
+        };
+        for idx in 0..item.active_deployment_ids.len() {
+            let dep_id = &item.active_deployment_ids[idx];
+            let rel_path = item.active_relative_paths.get(idx).cloned();
+            let tgt_path = item.active_target_paths.get(idx).cloned();
+            match target_deploy::undeploy_deployments_from_target(
+                store,
+                &item.skill_id,
+                &target.id,
+                std::slice::from_ref(dep_id),
+                TargetUndeployOptions {
+                    dry_run: opts.dry_run,
+                    allow_discard_unpushed_copy_edits: opts.allow_discard_copy_edits,
+                },
+            ) {
+                Ok(outcome) => {
+                    let rec = TargetReconcileActionItem {
+                        skill_id: item.skill_id.clone(),
+                        skill_name: item.skill_name.clone(),
+                        action: action_label.to_string(),
+                        deployment_id: outcome.deployment_id.or_else(|| Some(dep_id.clone())),
+                        relative_path: outcome.relative_path.or(rel_path),
+                        target_path: outcome.target_path.or(tgt_path),
+                        message: None,
+                    };
+                    if is_excluded_removal {
+                        undeployed.push(rec);
+                    } else {
+                        pruned.push(rec);
                     }
-                    Err(err) if matches!(err.kind, super::error::ErrorKind::TargetConflict) => {
+                }
+                Err(err) if matches!(err.kind, super::error::ErrorKind::TargetConflict) => {
+                    blocked.push(TargetReconcileActionItem {
+                        skill_id: item.skill_id.clone(),
+                        skill_name: item.skill_name.clone(),
+                        action: "blocked_conflict".to_string(),
+                        deployment_id: Some(dep_id.clone()),
+                        relative_path: rel_path,
+                        target_path: tgt_path,
+                        message: Some(err.message),
+                    });
+                }
+                Err(err) => {
+                    failed.push(TargetReconcileActionItem {
+                        skill_id: item.skill_id.clone(),
+                        skill_name: item.skill_name.clone(),
+                        action: "failed".to_string(),
+                        deployment_id: Some(dep_id.clone()),
+                        relative_path: rel_path,
+                        target_path: tgt_path,
+                        message: Some(err.message),
+                    });
+                }
+            }
+        }
+    }
+
+    // Phase 2: Deploy `Missing` skills SECOND through `batch_deploy_to_target`
+    // so dry-run and live execution share identical intra-batch projected
+    // collision and slot detection (`AGY-W9-W1-5`, `CODEX-W9-W1-8`).
+    let missing_items: Vec<&TargetPresetDriftSkill> = drift
+        .items
+        .iter()
+        .filter(|i| i.status == PresetSkillDriftStatus::Missing)
+        .collect();
+    if !missing_items.is_empty() {
+        let missing_ids: Vec<String> = missing_items.iter().map(|i| i.skill_id.clone()).collect();
+        let name_by_id: HashMap<&str, &str> = missing_items
+            .iter()
+            .map(|i| (i.skill_id.as_str(), i.skill_name.as_str()))
+            .collect();
+        match target_deploy::batch_deploy_to_target(
+            store,
+            &missing_ids,
+            &target.id,
+            TargetDeployOptions {
+                dry_run: opts.dry_run,
+                ..Default::default()
+            },
+        ) {
+            Ok(batch) => {
+                for outcome in batch.deployed {
+                    identity_warnings.extend(outcome.identity_warnings);
+                    let skill_name = name_by_id
+                        .get(outcome.skill_id.as_str())
+                        .copied()
+                        .unwrap_or(outcome.skill_name.as_str())
+                        .to_string();
+                    deployed.push(TargetReconcileActionItem {
+                        skill_id: outcome.skill_id,
+                        skill_name,
+                        action: "deploy".to_string(),
+                        deployment_id: outcome.deployment_id,
+                        relative_path: Some(outcome.relative_path),
+                        target_path: Some(outcome.target_path),
+                        message: None,
+                    });
+                }
+                for fail in batch.failed {
+                    let skill_name = name_by_id
+                        .get(fail.skill_id.as_str())
+                        .copied()
+                        .unwrap_or(fail.skill_id.as_str())
+                        .to_string();
+                    if fail.error_kind == "target_conflict" {
                         blocked.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
+                            skill_id: fail.skill_id,
+                            skill_name,
                             action: "blocked_conflict".to_string(),
-                            target_path: item.target_path.clone(),
-                            message: Some(err.message),
+                            deployment_id: None,
+                            relative_path: None,
+                            target_path: None,
+                            message: Some(fail.message),
                         });
-                    }
-                    Err(err) => {
+                    } else {
                         failed.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
+                            skill_id: fail.skill_id,
+                            skill_name,
                             action: "failed".to_string(),
-                            target_path: item.target_path.clone(),
-                            message: Some(err.message),
+                            deployment_id: None,
+                            relative_path: None,
+                            target_path: None,
+                            message: Some(fail.message),
                         });
                     }
                 }
             }
-            PresetSkillDriftStatus::ExcludedPresent => {
-                match target_deploy::undeploy_skill_from_target(
-                    store,
-                    &item.skill_id,
-                    &target.id,
-                    TargetUndeployOptions {
-                        dry_run: opts.dry_run,
-                        allow_discard_unpushed_copy_edits: opts.allow_discard_copy_edits,
-                    },
-                ) {
-                    Ok(outcome) => {
-                        undeployed.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
-                            action: "undeploy_excluded".to_string(),
-                            target_path: outcome.target_path,
-                            message: None,
-                        });
-                    }
-                    Err(err) if matches!(err.kind, super::error::ErrorKind::TargetConflict) => {
-                        blocked.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
-                            action: "blocked_conflict".to_string(),
-                            target_path: item.target_path.clone(),
-                            message: Some(err.message),
-                        });
-                    }
-                    Err(err) => {
-                        failed.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
-                            action: "failed".to_string(),
-                            target_path: item.target_path.clone(),
-                            message: Some(err.message),
-                        });
-                    }
+            Err(err) => {
+                for item in missing_items {
+                    failed.push(TargetReconcileActionItem {
+                        skill_id: item.skill_id.clone(),
+                        skill_name: item.skill_name.clone(),
+                        action: "failed".to_string(),
+                        deployment_id: None,
+                        relative_path: None,
+                        target_path: None,
+                        message: Some(err.message.clone()),
+                    });
                 }
             }
-            PresetSkillDriftStatus::AdHocExtra if opts.prune_extras => {
-                match target_deploy::undeploy_skill_from_target(
-                    store,
-                    &item.skill_id,
-                    &target.id,
-                    TargetUndeployOptions {
-                        dry_run: opts.dry_run,
-                        allow_discard_unpushed_copy_edits: opts.allow_discard_copy_edits,
-                    },
-                ) {
-                    Ok(outcome) => {
-                        pruned.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
-                            action: "prune_extra".to_string(),
-                            target_path: outcome.target_path,
-                            message: None,
-                        });
-                    }
-                    Err(err) if matches!(err.kind, super::error::ErrorKind::TargetConflict) => {
-                        blocked.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
-                            action: "blocked_conflict".to_string(),
-                            target_path: item.target_path.clone(),
-                            message: Some(err.message),
-                        });
-                    }
-                    Err(err) => {
-                        failed.push(TargetReconcileActionItem {
-                            skill_id: item.skill_id.clone(),
-                            skill_name: item.skill_name.clone(),
-                            action: "failed".to_string(),
-                            target_path: item.target_path.clone(),
-                            message: Some(err.message),
-                        });
-                    }
-                }
-            }
-            PresetSkillDriftStatus::InSync
-            | PresetSkillDriftStatus::ExcludedAbsent
-            | PresetSkillDriftStatus::AdHocExtra => {}
         }
     }
 
@@ -1205,31 +1805,41 @@ pub fn reconcile_target_presets(
 }
 
 /// Reconcile all bound targets (optionally narrowed to targets bound to
-/// `preset_id`). Offline or disabled targets fail closed individually without
-/// aborting online targets.
+/// `preset_id`). Targets with zero bound presets (only dormant exclusions) are
+/// never scheduled (`CODEX-W9-W1-3`). Offline or disabled targets fail closed
+/// individually without aborting online targets.
 pub fn reconcile_all_bound_targets(
     store: &SkillStore,
     preset_id: Option<&str>,
     opts: TargetReconcileOptions,
 ) -> Result<Vec<TargetReconcileResult>, AppError> {
+    let _repo_lock = RepoLock::acquire_foreground("reconcile all bound targets")
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
     let bindings = list_target_preset_bindings(store, None, preset_id)?;
-    let mut target_ids: BTreeSet<String> = bindings.into_iter().map(|b| b.target_id).collect();
-    if preset_id.is_none() {
-        for excl in list_target_preset_exclusions(store, None)? {
-            target_ids.insert(excl.target_id);
-        }
-    }
+    let target_ids: BTreeSet<String> = bindings.into_iter().map(|b| b.target_id).collect();
 
     let mut results = Vec::with_capacity(target_ids.len());
     for tid in target_ids {
-        results.push(reconcile_target_presets(store, &tid, opts.clone())?);
+        results.push(reconcile_target_presets_locked(store, &tid, opts.clone())?);
     }
     Ok(results)
 }
 
-/// Unbind `preset_id` from `target_id`. When `!keep_deployed`, undeploys ONLY
-/// skills in `Effective(preset_id)` that are NOT required by any remaining
-/// bound preset on `target_id`.
+/// Unbind `preset_id` from `target_id`.
+///
+/// Serialized under `RepoLock` (`CODEX-W9-W1-2`). When `keep_deployed == true`,
+/// removes only the binding row with zero disk touches. When
+/// `keep_deployed == false`:
+/// - Fails closed without mutating DB or disk if the target is disabled or
+///   offline/stopped WSL (`AGY-W9-W1-2`, `CODEX-W9-W1-5`).
+/// - Subtracts `target_preset_exclusions(T)` from `Desired_after_unbind(T)`
+///   (`AGY-W9-W1-2`).
+/// - Removes ONLY active (`enabled == 1, status == 'ok'`) slots via
+///   `undeploy_deployments_from_target`, preserving `disabled_dir` and foreign
+///   slots (`CODEX-W9-W1-4`).
+/// - Retains the `target_preset_bindings` row if any removal is blocked or
+///   fails so retrying after authorizing discard or restoring reachability
+///   cleans up the remaining exclusive skills (`CODEX-W9-W1-5`).
 pub fn unbind_preset_from_target(
     store: &SkillStore,
     target_id: &str,
@@ -1238,6 +1848,8 @@ pub fn unbind_preset_from_target(
     allow_discard_copy_edits: bool,
     dry_run: bool,
 ) -> Result<UnbindPresetResult, AppError> {
+    let _repo_lock = RepoLock::acquire_foreground("unbind preset from target")
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
     let target = store
         .get_deployment_target(target_id)
         .map_err(AppError::db)?
@@ -1253,7 +1865,11 @@ pub fn unbind_preset_from_target(
             preset_id: preset_id.to_string(),
             keep_deployed,
             was_bound: false,
+            status: "not_bound".to_string(),
+            status_reason: None,
+            binding_retained: false,
             undeployed_skill_ids: Vec::new(),
+            undeployed_paths: Vec::new(),
             preserved_shared_skill_ids: Vec::new(),
             blocked: Vec::new(),
             failed: Vec::new(),
@@ -1268,40 +1884,87 @@ pub fn unbind_preset_from_target(
         .collect();
     let remaining_union =
         preset_composition::resolve_presets_union_with_provenance(store, &remaining_preset_ids)?;
-    let remaining_set: HashSet<String> = remaining_union.effective_skill_ids.into_iter().collect();
+    let exclusions: HashSet<String> = list_target_preset_exclusions(store, Some(&target.id))?
+        .into_iter()
+        .map(|e| e.skill_id)
+        .collect();
+    // `Desired_after_unbind(T) = (⋃ remaining bound presets) \ Exclusions(T)` (`AGY-W9-W1-2`).
+    let remaining_desired: HashSet<String> = remaining_union
+        .effective_skill_ids
+        .into_iter()
+        .filter(|sid| !exclusions.contains(sid))
+        .collect();
 
     let deployments = store
         .list_deployments_for_target(&target.id)
         .map_err(AppError::db)?;
-    let deployed_set: HashSet<String> = deployments
-        .into_iter()
-        .filter(|d| d.enabled && d.status == "ok")
-        .map(|d| d.skill_id)
-        .collect();
+    let mut active_slots_by_skill: HashMap<String, Vec<DeploymentRecord>> = HashMap::new();
+    for dep in deployments {
+        if dep.enabled && dep.status == "ok" {
+            active_slots_by_skill
+                .entry(dep.skill_id.clone())
+                .or_default()
+                .push(dep);
+        }
+    }
+    for slots in active_slots_by_skill.values_mut() {
+        slots.sort_by(|a, b| a.relative_path.cmp(&b.relative_path).then_with(|| a.id.cmp(&b.id)));
+    }
 
-    let mut exclusive_to_remove = Vec::new();
+    let mut exclusive_slots: Vec<DeploymentRecord> = Vec::new();
     let mut preserved_shared = Vec::new();
     for sid in removed_skills {
-        if remaining_set.contains(&sid) {
+        if remaining_desired.contains(&sid) {
             preserved_shared.push(sid);
-        } else if deployed_set.contains(&sid) {
-            exclusive_to_remove.push(sid);
+        } else if let Some(slots) = active_slots_by_skill.remove(&sid) {
+            exclusive_slots.extend(slots);
         }
     }
 
-    if !dry_run {
-        store
-            .in_write_transaction(|conn| {
-                conn.execute(
-                    "DELETE FROM target_preset_bindings WHERE target_id = ?1 AND preset_id = ?2",
-                    params![target.id, preset_id],
-                )?;
-                Ok(())
-            })
-            .map_err(AppError::db)?;
+    if !keep_deployed {
+        if !target.enabled {
+            return Ok(UnbindPresetResult {
+                ok: false,
+                dry_run,
+                target_id: target.id,
+                preset_id: preset_id.to_string(),
+                keep_deployed,
+                was_bound: true,
+                status: "target_disabled".to_string(),
+                status_reason: Some("Deployment target is disabled".to_string()),
+                binding_retained: true,
+                undeployed_skill_ids: Vec::new(),
+                undeployed_paths: Vec::new(),
+                preserved_shared_skill_ids: preserved_shared,
+                blocked: Vec::new(),
+                failed: Vec::new(),
+            });
+        }
+        let (reachability, reachability_reason) = target_non_waking_reachability(store, &target);
+        if reachability == "offline" {
+            return Ok(UnbindPresetResult {
+                ok: false,
+                dry_run,
+                target_id: target.id,
+                preset_id: preset_id.to_string(),
+                keep_deployed,
+                was_bound: true,
+                status: "target_offline".to_string(),
+                status_reason: reachability_reason
+                    .or_else(|| Some("Target is offline or stopped WSL distro".to_string())),
+                binding_retained: true,
+                undeployed_skill_ids: Vec::new(),
+                undeployed_paths: Vec::new(),
+                preserved_shared_skill_ids: preserved_shared,
+                blocked: Vec::new(),
+                failed: Vec::new(),
+            });
+        }
     }
 
     let mut undeployed_skill_ids = Vec::new();
+    let mut undeployed_skill_seen: HashSet<String> = HashSet::new();
+    let mut undeployed_paths = Vec::new();
     let mut blocked = Vec::new();
     let mut failed = Vec::new();
 
@@ -1312,36 +1975,46 @@ pub fn unbind_preset_from_target(
             .into_iter()
             .map(|s| (s.id, s.name))
             .collect();
-        for sid in exclusive_to_remove {
+        for slot in exclusive_slots {
             let name = skill_names
-                .get(&sid)
+                .get(&slot.skill_id)
                 .cloned()
-                .unwrap_or_else(|| sid.clone());
-            match target_deploy::undeploy_skill_from_target(
+                .unwrap_or_else(|| slot.skill_id.clone());
+            match target_deploy::undeploy_deployments_from_target(
                 store,
-                &sid,
+                &slot.skill_id,
                 &target.id,
+                std::slice::from_ref(&slot.id),
                 TargetUndeployOptions {
                     dry_run,
                     allow_discard_unpushed_copy_edits: allow_discard_copy_edits,
                 },
             ) {
-                Ok(_) => undeployed_skill_ids.push(sid),
+                Ok(outcome) => {
+                    if undeployed_skill_seen.insert(slot.skill_id.clone()) {
+                        undeployed_skill_ids.push(slot.skill_id);
+                    }
+                    undeployed_paths.push(outcome.target_path.unwrap_or(slot.target_path));
+                }
                 Err(err) if matches!(err.kind, super::error::ErrorKind::TargetConflict) => {
                     blocked.push(TargetReconcileActionItem {
-                        skill_id: sid,
+                        skill_id: slot.skill_id,
                         skill_name: name,
                         action: "blocked_conflict".to_string(),
-                        target_path: None,
+                        deployment_id: Some(slot.id),
+                        relative_path: Some(slot.relative_path),
+                        target_path: Some(slot.target_path),
                         message: Some(err.message),
                     });
                 }
                 Err(err) => {
                     failed.push(TargetReconcileActionItem {
-                        skill_id: sid,
+                        skill_id: slot.skill_id,
                         skill_name: name,
                         action: "failed".to_string(),
-                        target_path: None,
+                        deployment_id: Some(slot.id),
+                        relative_path: Some(slot.relative_path),
+                        target_path: Some(slot.target_path),
                         message: Some(err.message),
                     });
                 }
@@ -1349,14 +2022,43 @@ pub fn unbind_preset_from_target(
         }
     }
 
+    let ok = blocked.is_empty() && failed.is_empty();
+    let binding_retained = if dry_run {
+        true
+    } else if ok {
+        store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "DELETE FROM target_preset_bindings WHERE target_id = ?1 AND preset_id = ?2",
+                    params![target.id, preset_id],
+                )?;
+                Ok(())
+            })
+            .map_err(AppError::db)?;
+        false
+    } else {
+        true
+    };
+
     Ok(UnbindPresetResult {
-        ok: blocked.is_empty() && failed.is_empty(),
+        ok,
         dry_run,
         target_id: target.id,
         preset_id: preset_id.to_string(),
         keep_deployed,
         was_bound: true,
+        status: if ok {
+            "ok".to_string()
+        } else {
+            "partial".to_string()
+        },
+        status_reason: (!ok).then(|| {
+            "Binding retained because one or more exclusive placements could not be removed"
+                .to_string()
+        }),
+        binding_retained,
         undeployed_skill_ids,
+        undeployed_paths,
         preserved_shared_skill_ids: preserved_shared,
         blocked,
         failed,
@@ -1527,9 +2229,11 @@ mod tests {
     use tempfile::TempDir;
 
     struct BindingsFixture {
-        _lock: MutexGuard<'static, ()>,
+        // Drop store and temp directory BEFORE releasing the global test lock
+        // (`AGY-W9-W1-7`, `CODEX-W9-W1-15`).
         store: SkillStore,
         tmp: TempDir,
+        _lock: MutexGuard<'static, ()>,
     }
 
     impl Drop for BindingsFixture {
@@ -1551,9 +2255,9 @@ mod tests {
             let store = SkillStore::new(&central_repo::db_path()).unwrap();
             store.set_setting("sync_mode", "copy").unwrap();
             Self {
-                _lock: lock,
                 store,
                 tmp,
+                _lock: lock,
             }
         }
 
@@ -1953,5 +2657,714 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, 11);
+    }
+
+    #[test]
+    fn r1_codex2_concurrent_bind_and_reconcile_serialize_under_repo_lock() {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s-base");
+        fx.add_skill("s-extra");
+        fx.add_preset("p-base", "Base", &["s-base"]);
+        fx.add_preset("p-extra", "Extra", &["s-extra"]);
+        let (target, dir) = fx.register_global_target("lock_agent", "Lock Agent");
+        bind_preset_to_target(&fx.store, &target.id, "p-base").unwrap();
+        for s in ["s-base", "s-extra"] {
+            target_deploy::deploy_skill_to_target(
+                &fx.store,
+                s,
+                &target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+        }
+
+        // Thread 1 holds RepoLock and binds p-extra (which requires s-extra);
+        // Thread 2 runs reconcile_target_presets(prune_extras: true) and MUST wait
+        // for RepoLock, then observe the new binding and preserve s-extra.
+        let db_path = central_repo::db_path();
+        let holder = RepoLock::acquire_foreground("concurrent bind client").unwrap();
+        let rec = std::thread::scope(|scope| {
+            let db2 = db_path.clone();
+            let tid = target.id.clone();
+            let worker = scope.spawn(move || {
+                let s2 = SkillStore::new(&db2).unwrap();
+                reconcile_target_presets(
+                    &s2,
+                    &tid,
+                    TargetReconcileOptions {
+                        dry_run: false,
+                        prune_extras: true,
+                        allow_discard_copy_edits: false,
+                    },
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                !worker.is_finished(),
+                "reconcile must wait for RepoLock before classifying drift"
+            );
+            bind_preset_to_target(&fx.store, &target.id, "p-extra").unwrap();
+            drop(holder);
+            worker.join().unwrap().unwrap()
+        });
+        assert!(rec.ok);
+        assert!(rec.pruned.is_empty(), "newly bound s-extra must survive prune");
+        assert!(dir.join("s-extra").is_dir());
+
+        // Second interleaving: Thread 1 holds RepoLock and binds a sibling preset
+        // sharing s-extra while Thread 2 calls unbind(p-extra, keep_deployed: false).
+        fx.add_preset("p-sibling", "Sibling", &["s-extra"]);
+        let holder2 = RepoLock::acquire_foreground("concurrent sibling bind").unwrap();
+        let unbind_res = std::thread::scope(|scope| {
+            let db2 = db_path.clone();
+            let tid = target.id.clone();
+            let worker = scope.spawn(move || {
+                let s2 = SkillStore::new(&db2).unwrap();
+                unbind_preset_from_target(&s2, &tid, "p-extra", false, false, false)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                !worker.is_finished(),
+                "unbind must wait for RepoLock before computing sibling union"
+            );
+            bind_preset_to_target(&fx.store, &target.id, "p-sibling").unwrap();
+            drop(holder2);
+            worker.join().unwrap().unwrap()
+        });
+        assert!(unbind_res.ok);
+        assert!(unbind_res.preserved_shared_skill_ids.contains(&"s-extra".into()));
+        assert!(dir.join("s-extra").is_dir(), "s-extra shared with newly bound sibling must survive");
+    }
+
+    #[test]
+    fn r1_codex3_exclusions_stay_dormant_outside_bound_union_and_reawaken_on_rebind() {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s1");
+        fx.add_preset("p1", "P1", &["s1"]);
+        let (target, dir) = fx.register_global_target("dormant_agent", "Dormant Agent");
+
+        bind_preset_to_target(&fx.store, &target.id, "p1").unwrap();
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s1",
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        set_target_skill_exclusion(&fx.store, &target.id, "s1", true, Some("skip")).unwrap();
+
+        // Unbind the last supplier with keep_deployed: true -> exclusion becomes dormant.
+        let unbind =
+            unbind_preset_from_target(&fx.store, &target.id, "p1", true, false, false).unwrap();
+        assert!(unbind.ok);
+        assert!(!unbind.binding_retained);
+        assert!(dir.join("s1").is_dir());
+
+        let drift = evaluate_target_preset_drift(&fx.store, &target.id).unwrap();
+        assert!(!drift.is_drifted);
+        assert_eq!(drift.excluded_present_count, 0);
+        assert_eq!(drift.ad_hoc_extra_count, 1);
+
+        // reconcile_all_bound_targets must not schedule removals for a target with 0 bindings.
+        let all_rec =
+            reconcile_all_bound_targets(&fx.store, None, TargetReconcileOptions::default())
+                .unwrap();
+        assert!(all_rec.is_empty());
+        assert!(dir.join("s1").is_dir(), "kept deployment must survive dormant exclusion");
+
+        // Re-binding p1 re-awakens the retained exclusion and removes s1 cleanly.
+        bind_preset_to_target(&fx.store, &target.id, "p1").unwrap();
+        let drift2 = evaluate_target_preset_drift(&fx.store, &target.id).unwrap();
+        assert_eq!(drift2.excluded_present_count, 1);
+        let rec2 =
+            reconcile_target_presets(&fx.store, &target.id, TargetReconcileOptions::default())
+                .unwrap();
+        assert_eq!(rec2.undeployed.len(), 1);
+        assert!(!dir.join("s1").exists());
+    }
+
+    #[test]
+    fn r1_codex4_agy7_slot_exact_removals_preserve_disabled_and_foreign_and_report_multi_slot() {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s-multi");
+        fx.add_skill("s-miss-dis");
+        fx.add_preset("p-core", "Core", &["s-miss-dis"]);
+
+        let dir = fx.tmp.path().join("multi-agent");
+        let disabled_dir = fx.tmp.path().join("multi-agent-disabled");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&disabled_dir).unwrap();
+        let target = DeploymentTargetRecord {
+            id: target_registry::agent_instance_target_id("hermes", "multi-slot-test"),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".into(),
+            instance_key: Some("multi-slot-test".into()),
+            project_id: None,
+            display_name: "Hermes Multi Slot".into(),
+            skills_dir: dir.to_string_lossy().to_string(),
+            disabled_dir: Some(disabled_dir.to_string_lossy().to_string()),
+            recursive_scan: true,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&target).unwrap();
+        bind_preset_to_target(&fx.store, &target.id, "p-core").unwrap();
+
+        // AGY-W9-W1-7: disabled row with status="missing" must classify as Absent/Missing, NOT BlockedDisabled.
+        fx.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-miss-dis".into(),
+                skill_id: "s-miss-dis".into(),
+                target_id: target.id.clone(),
+                relative_path: "s-miss-dis".into(),
+                target_path: disabled_dir.join("s-miss-dis").to_string_lossy().to_string(),
+                mode: "copy".into(),
+                enabled: false,
+                status: "missing".into(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Deploy s-multi to team-a/s-multi, and seed a second discovered active slot
+        // at team-b/s-multi with the same baseline OID + a local user edit.
+        let dep_a = target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-multi",
+            &target.id,
+            TargetDeployOptions {
+                category_rel_dir: Some("team-a".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dep_a_row = fx
+            .store
+            .list_deployments_for_target(&target.id)
+            .unwrap()
+            .into_iter()
+            .find(|d| Some(d.id.as_str()) == dep_a.deployment_id.as_deref())
+            .unwrap();
+        let slot_b_path = dir.join("team-b").join("s-multi");
+        fs::create_dir_all(&slot_b_path).unwrap();
+        fs::copy(
+            Path::new(&dep_a.target_path).join("SKILL.md"),
+            slot_b_path.join("SKILL.md"),
+        )
+        .unwrap();
+        fs::write(slot_b_path.join("LOCAL_EDIT.md"), "user edit").unwrap();
+        let dep_b_id = "dep-active-team-b".to_string();
+        fx.store
+            .upsert_deployment(&DeploymentRecord {
+                id: dep_b_id.clone(),
+                skill_id: "s-multi".into(),
+                target_id: target.id.clone(),
+                relative_path: "team-b/s-multi".into(),
+                target_path: slot_b_path.to_string_lossy().to_string(),
+                mode: "copy".into(),
+                enabled: true,
+                status: "ok".into(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: dep_a_row.source_hash.clone(),
+                deployed_tree_oid: dep_a_row.deployed_tree_oid.clone(),
+            })
+            .unwrap();
+
+        // Also place a disabled copy in disabled_dir AND a foreign slot for the same skill_id.
+        let disabled_slot = disabled_dir.join("s-multi");
+        fs::create_dir_all(&disabled_slot).unwrap();
+        fs::write(disabled_slot.join("SKILL.md"), "disabled user copy").unwrap();
+        fx.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-disabled-slot".into(),
+                skill_id: "s-multi".into(),
+                target_id: target.id.clone(),
+                relative_path: "s-multi".into(),
+                target_path: disabled_slot.to_string_lossy().to_string(),
+                mode: "copy".into(),
+                enabled: false,
+                status: "ok".into(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        let foreign_slot = dir.join("foreign-s-multi");
+        fs::create_dir_all(&foreign_slot).unwrap();
+        fs::write(foreign_slot.join("SKILL.md"), "foreign content").unwrap();
+        fx.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-foreign-slot".into(),
+                skill_id: "s-multi".into(),
+                target_id: target.id.clone(),
+                relative_path: "foreign-s-multi".into(),
+                target_path: foreign_slot.to_string_lossy().to_string(),
+                mode: "copy".into(),
+                enabled: true,
+                status: "foreign_replaced".into(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let drift = evaluate_target_preset_drift(&fx.store, &target.id).unwrap();
+        assert_eq!(drift.missing_count, 1, "enabled=0 & status=missing must be Missing");
+        assert_eq!(drift.blocked_disabled_count, 0);
+        let multi_item = drift.items.iter().find(|i| i.skill_id == "s-multi").unwrap();
+        assert_eq!(multi_item.active_deployment_ids.len(), 2);
+        assert_eq!(multi_item.active_target_paths.len(), 2);
+
+        // Remove the synthetic missing-disabled row so reconcile deploys s-miss-dis cleanly
+        // and isolates blocked assertions strictly to edited slot team-b/s-multi.
+        fx.store.delete_deployment("dep-miss-dis").unwrap();
+
+        // Prune without discard override: removes unedited team-a, blocks edited team-b,
+        // preserves disabled_dir copy and foreign slot!
+        let rec1 = reconcile_target_presets(
+            &fx.store,
+            &target.id,
+            TargetReconcileOptions {
+                dry_run: false,
+                prune_extras: true,
+                allow_discard_copy_edits: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rec1.pruned.len(), 1);
+        assert_eq!(rec1.pruned[0].deployment_id, dep_a.deployment_id);
+        assert!(!Path::new(&dep_a.target_path).exists());
+        assert_eq!(rec1.blocked.len(), 1);
+        assert_eq!(rec1.blocked[0].deployment_id.as_deref(), Some(dep_b_id.as_str()));
+        assert!(slot_b_path.exists());
+        assert!(disabled_slot.is_dir(), "disabled_dir copy must be preserved");
+        assert!(foreign_slot.is_dir(), "foreign_replaced slot must be preserved");
+
+        // Retry prune with allow_discard_copy_edits: true -> removes team-b, STILL preserves disabled & foreign!
+        let rec2 = reconcile_target_presets(
+            &fx.store,
+            &target.id,
+            TargetReconcileOptions {
+                dry_run: false,
+                prune_extras: true,
+                allow_discard_copy_edits: true,
+            },
+        )
+        .unwrap();
+        assert!(rec2.ok);
+        assert_eq!(rec2.pruned.len(), 1);
+        assert_eq!(rec2.pruned[0].deployment_id.as_deref(), Some(dep_b_id.as_str()));
+        assert!(!slot_b_path.exists());
+        assert!(disabled_slot.is_dir(), "disabled_dir copy must still survive");
+        assert!(foreign_slot.is_dir(), "foreign_replaced slot must still survive");
+    }
+
+    #[test]
+    fn r1_agy2_codex5_unbind_fails_closed_on_disabled_offline_and_retains_binding_on_partial_retry() {
+        let fx = BindingsFixture::new();
+        for s in ["s-clean", "s-edited", "s-shared", "s-shared-excl"] {
+            fx.add_skill(s);
+        }
+        fx.add_preset("p-rem", "Remove Me", &["s-clean", "s-edited", "s-shared", "s-shared-excl"]);
+        fx.add_preset("p-keep", "Keep Me", &["s-shared", "s-shared-excl"]);
+
+        let (mut target, dir) = fx.register_global_target("unbind_agent", "Unbind Agent");
+        bind_preset_to_target(&fx.store, &target.id, "p-rem").unwrap();
+        bind_preset_to_target(&fx.store, &target.id, "p-keep").unwrap();
+        set_target_skill_exclusion(&fx.store, &target.id, "s-shared-excl", true, Some("excluded"))
+            .unwrap();
+        for s in ["s-clean", "s-edited", "s-shared", "s-shared-excl"] {
+            target_deploy::deploy_skill_to_target(
+                &fx.store,
+                s,
+                &target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("s-edited").join("LOCAL.md"), "unsaved edit").unwrap();
+
+        // 1. Disabled target fails closed on keep_deployed: false without mutating DB or disk.
+        target.enabled = false;
+        fx.store.upsert_deployment_target(&target).unwrap();
+        let dis = unbind_preset_from_target(&fx.store, &target.id, "p-rem", false, false, false)
+            .unwrap();
+        assert!(!dis.ok);
+        assert_eq!(dis.status, "target_disabled");
+        assert!(dis.binding_retained);
+        assert!(dir.join("s-clean").is_dir());
+        assert_eq!(
+            list_target_preset_bindings(&fx.store, Some(&target.id), Some("p-rem"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Re-enable target; first unbind attempt blocks on s-edited and retains binding for retry!
+        // Also verify AGY-W9-W1-2: excluded sibling skill s-shared-excl is NOT in preserved_shared_skill_ids.
+        target.enabled = true;
+        fx.store.upsert_deployment_target(&target).unwrap();
+        let part = unbind_preset_from_target(&fx.store, &target.id, "p-rem", false, false, false)
+            .unwrap();
+        assert!(!part.ok);
+        assert_eq!(part.status, "partial");
+        assert!(part.binding_retained);
+        assert!(part.undeployed_skill_ids.contains(&"s-clean".into()));
+        assert!(part.undeployed_skill_ids.contains(&"s-shared-excl".into()));
+        assert_eq!(part.preserved_shared_skill_ids, ["s-shared"]);
+        assert_eq!(part.blocked.len(), 1);
+        assert_eq!(part.blocked[0].skill_id, "s-edited");
+        assert!(!dir.join("s-clean").exists());
+        assert!(dir.join("s-edited").is_dir());
+        assert!(dir.join("s-shared").is_dir());
+
+        // Retry with allow_discard_copy_edits: true -> removes s-edited and finally removes binding!
+        let retry = unbind_preset_from_target(&fx.store, &target.id, "p-rem", false, true, false)
+            .unwrap();
+        assert!(retry.ok);
+        assert_eq!(retry.status, "ok");
+        assert!(!retry.binding_retained);
+        assert_eq!(retry.undeployed_skill_ids, ["s-edited"]);
+        assert!(!dir.join("s-edited").exists());
+        assert!(dir.join("s-shared").is_dir());
+        assert!(
+            list_target_preset_bindings(&fx.store, Some(&target.id), Some("p-rem"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Offline WSL target: keep_deployed: false fails closed; keep_deployed: true removes binding only.
+        let wsl_target = DeploymentTargetRecord {
+            id: target_registry::agent_instance_target_id("freehand", "wsl:stopped_unbind"),
+            kind: TargetKind::AgentInstance,
+            agent_key: "freehand".into(),
+            instance_key: Some("wsl:stopped_unbind".into()),
+            project_id: None,
+            display_name: "WSL Stopped".into(),
+            skills_dir: r"\\wsl.localhost\stopped_unbind\home\u\.freehand\skills".into(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&wsl_target).unwrap();
+        bind_preset_to_target(&fx.store, &wsl_target.id, "p-keep").unwrap();
+        let wsl_fail =
+            unbind_preset_from_target(&fx.store, &wsl_target.id, "p-keep", false, false, false)
+                .unwrap();
+        assert!(!wsl_fail.ok);
+        assert_eq!(wsl_fail.status, "target_offline");
+        assert!(wsl_fail.binding_retained);
+        let wsl_keep =
+            unbind_preset_from_target(&fx.store, &wsl_target.id, "p-keep", true, false, false)
+                .unwrap();
+        assert!(wsl_keep.ok);
+        assert!(!wsl_keep.binding_retained);
+    }
+
+    #[test]
+    fn r1_agy5_codex8_reconcile_undeploys_before_deploy_and_detects_dry_run_intra_batch_collisions() {
+        let fx = BindingsFixture::new();
+        // Two missing skills with distinct folders but identical frontmatter name "collide-name".
+        for (id, folder) in [("s-dup-a", "dup-a"), ("s-dup-b", "dup-b")] {
+            let dir = central_repo::skills_dir().join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: collide-name\ndescription: colliding skill\n---\n",
+            )
+            .unwrap();
+            let hash = crate::core::content_hash::hash_directory(&dir).ok();
+            fx.store
+                .insert_skill(&SkillRecord {
+                    id: id.into(),
+                    name: "collide-name".into(),
+                    description: Some("colliding skill".into()),
+                    source_type: "local".into(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: hash,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".into(),
+                    update_status: "local_only".into(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+        fx.add_preset("p-dup", "Dup Preset", &["s-dup-a", "s-dup-b"]);
+        let (target, dir) = fx.register_global_target("batch_agent", "Batch Agent");
+        bind_preset_to_target(&fx.store, &target.id, "p-dup").unwrap();
+
+        // Dry-run reconcile, impact preview, and live reconcile ALL report the intra-batch collision!
+        let dry = reconcile_target_presets(
+            &fx.store,
+            &target.id,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry.ok);
+        assert!(
+            !dry.identity_warnings.is_empty(),
+            "dry-run reconcile must report intra-batch frontmatter name collision"
+        );
+        assert!(!dir.join("dup-a").exists() && !dir.join("dup-b").exists());
+
+        let preview = preview_target_reconcile_impact(&fx.store, &target.id, false).unwrap();
+        assert_eq!(preview.identity_warnings.len(), dry.identity_warnings.len());
+
+        let live =
+            reconcile_target_presets(&fx.store, &target.id, TargetReconcileOptions::default())
+                .unwrap();
+        assert!(live.ok);
+        assert!(!live.identity_warnings.is_empty());
+
+        // Undeploy-before-deploy: exclude s-old occupying slot `same-slot` while adding s-new
+        // whose folder slug is also `same-slot` -> succeeds in one live reconcile!
+        let old_dir = central_repo::skills_dir().join("old-parent").join("same-slot");
+        let new_dir = central_repo::skills_dir().join("new-parent").join("same-slot");
+        for (id, d) in [("s-old-slot", &old_dir), ("s-new-slot", &new_dir)] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("SKILL.md"), format!("---\nname: {id}\n---\n")).unwrap();
+            let hash = crate::core::content_hash::hash_directory(d).ok();
+            fx.store
+                .insert_skill(&SkillRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    description: None,
+                    source_type: "local".into(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: d.to_string_lossy().to_string(),
+                    content_hash: hash,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".into(),
+                    update_status: "local_only".into(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+        let (target2, dir2) = fx.register_global_target("order_agent", "Order Agent");
+        fx.add_preset("p-swap", "Swap", &["s-old-slot", "s-new-slot"]);
+        bind_preset_to_target(&fx.store, &target2.id, "p-swap").unwrap();
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-old-slot",
+            &target2.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        set_target_skill_exclusion(&fx.store, &target2.id, "s-old-slot", true, Some("replaced"))
+            .unwrap();
+        let swap_rec =
+            reconcile_target_presets(&fx.store, &target2.id, TargetReconcileOptions::default())
+                .unwrap();
+        assert!(swap_rec.ok, "undeploy-before-deploy must avoid TargetConflict: {swap_rec:?}");
+        assert_eq!(swap_rec.undeployed.len(), 1);
+        assert_eq!(swap_rec.deployed.len(), 1);
+        assert!(fs::read_to_string(dir2.join("same-slot/SKILL.md"))
+            .unwrap()
+            .contains("s-new-slot"));
+    }
+
+    #[test]
+    fn r1_agy1_codex6_codex7_codex16_project_surface_preview_preflight_parity_and_non_waking_source()
+    {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s-proj-ok");
+        fx.add_skill("s-proj-conflict");
+        fx.add_skill("s-proj-edited");
+
+        // Offline WSL source skill (`CODEX-W9-W1-16`): must fail preflight cleanly without waking/reading disk.
+        fx.store
+            .insert_skill(&SkillRecord {
+                id: "s-offline-src".into(),
+                name: "s-offline-src".into(),
+                description: None,
+                source_type: "local".into(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: r"\\wsl.localhost\stopped_src_distro\home\u\skills\s-offline-src"
+                    .into(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".into(),
+                update_status: "local_only".into(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+
+        // Register a project with `.claude/skills` AND shared `.agents/skills` ProjectDir targets.
+        let project_root = fx.tmp.path().join("my-project");
+        let claude_proj_dir = project_root.join(".claude").join("skills");
+        let shared_proj_dir = project_root.join(".agents").join("skills");
+        fs::create_dir_all(&claude_proj_dir).unwrap();
+        fs::create_dir_all(&shared_proj_dir).unwrap();
+        fx.store
+            .insert_project(&crate::core::skill_store::ProjectRecord {
+                id: "proj-1".into(),
+                name: "My Project".into(),
+                path: project_root.to_string_lossy().to_string(),
+                workspace_type: "project".into(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                disabled_path: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // Enable built-in claude_code + codex adapters so their surfaces inspect project roots.
+        fx.store.set_setting("disabled_tools", "[]").unwrap();
+
+        let claude_target = DeploymentTargetRecord {
+            id: target_registry::project_dir_target_id("proj-1", ".claude/skills"),
+            kind: TargetKind::ProjectDir,
+            agent_key: "claude_code".into(),
+            instance_key: None,
+            project_id: Some("proj-1".into()),
+            display_name: "My Project (.claude/skills)".into(),
+            skills_dir: claude_proj_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let shared_target = DeploymentTargetRecord {
+            id: target_registry::project_dir_target_id("proj-1", ".agents/skills"),
+            kind: TargetKind::ProjectDir,
+            agent_key: "shared_agents".into(),
+            instance_key: None,
+            project_id: Some("proj-1".into()),
+            display_name: "My Project (.agents/skills)".into(),
+            skills_dir: shared_proj_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&claude_target).unwrap();
+        fx.store.upsert_deployment_target(&shared_target).unwrap();
+
+        // Occupy s-proj-conflict with an unmanaged dir so deploy preflight refuses it (`CODEX-W9-W1-7`).
+        let conflict_slot = claude_proj_dir.join("s-proj-conflict");
+        fs::create_dir_all(&conflict_slot).unwrap();
+        fs::write(conflict_slot.join("SKILL.md"), "unmanaged user skill").unwrap();
+
+        // Deploy s-proj-edited as an extra and edit it so removal preflight refuses it (`CODEX-W9-W1-7`).
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-proj-edited",
+            &claude_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        fs::write(claude_proj_dir.join("s-proj-edited").join("EDIT.md"), "dirty").unwrap();
+
+        fx.add_preset(
+            "p-proj",
+            "Project Preset",
+            &["s-proj-ok", "s-proj-conflict", "s-offline-src"],
+        );
+        bind_preset_to_target(&fx.store, &claude_target.id, "p-proj").unwrap();
+        bind_preset_to_target(&fx.store, &shared_target.id, "p-proj").unwrap();
+
+        let claude_preview =
+            preview_target_reconcile_impact(&fx.store, &claude_target.id, true).unwrap();
+        assert_eq!(claude_preview.target_status, "ready");
+        // Only s-proj-ok passed preflight; s-proj-conflict and s-offline-src are blocked!
+        assert_eq!(claude_preview.planned_additions, ["s-proj-ok"]);
+        assert!(claude_preview.planned_removals.is_empty());
+        assert_eq!(claude_preview.blocked_removals.len(), 1);
+        assert_eq!(claude_preview.blocked_removals[0].skill_id, "s-proj-edited");
+        assert!(claude_preview
+            .blocked_additions
+            .iter()
+            .any(|b| b.skill_id == "s-offline-src" && b.action == "blocked_source_offline"));
+        assert!(claude_preview
+            .blocked_additions
+            .iter()
+            .any(|b| b.skill_id == "s-proj-conflict" && b.action == "blocked_conflict"));
+        // AGY-W9-W1-1 + CODEX-W9-W1-6: Claude Code surface sees project-relative root delta!
+        let claude_surface = claude_preview
+            .surface_impacts
+            .iter()
+            .find(|s| s.surface_id == "claude_code")
+            .expect("claude_code surface must resolve project .claude/skills root");
+        assert!(claude_surface.delta.token_delta > 0);
+        assert_eq!(claude_surface.delta.newly_active.len(), 1);
+
+        // Shared project root `.agents/skills` impacts multiple reader surfaces (e.g. codex, gemini, etc.).
+        let shared_preview =
+            preview_target_reconcile_impact(&fx.store, &shared_target.id, false).unwrap();
+        assert!(
+            shared_preview.surface_impacts.len() >= 2,
+            "shared .agents/skills root must match multiple reader surfaces: {:?}",
+            shared_preview
+                .surface_impacts
+                .iter()
+                .map(|s| &s.surface_id)
+                .collect::<Vec<_>>()
+        );
+
+        // Disabled target returns explicit target_disabled with empty plans (`CODEX-W9-W1-7`).
+        let mut dis_target = claude_target.clone();
+        dis_target.enabled = false;
+        fx.store.upsert_deployment_target(&dis_target).unwrap();
+        let dis_preview =
+            preview_target_reconcile_impact(&fx.store, &dis_target.id, true).unwrap();
+        assert_eq!(dis_preview.target_status, "target_disabled");
+        assert!(dis_preview.planned_additions.is_empty());
+        assert!(dis_preview.surface_impacts.is_empty());
     }
 }

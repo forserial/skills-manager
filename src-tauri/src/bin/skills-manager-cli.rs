@@ -5613,17 +5613,12 @@ fn run_sync(
         });
     }
 
-    // Make preset active if it isn't, then sync.
-    let active = store.get_active_scenario_id()?;
-    if active.as_deref() != Some(preset.id.as_str()) {
-        store.set_active_scenario(&preset.id)?;
-    }
-
     if let Some(t) = tool_key {
-        // Build targets locally and filter to the requested tool so we don't
-        // fan out to every enabled adapter (which is what
-        // sync_active_scenario_to_tool ends up doing via
-        // sync_skill_to_active_scenario).
+        // Explicit tool-filtered sync without populating retired `active_scenario`
+        // (`CODEX-W9-W1-12`): serialize under RepoLock, resolve composed preset
+        // skills, and sync ONLY the requested tool.
+        let _lock = RepoLock::acquire_foreground("cli skills sync --tool")?;
+        store.clear_active_scenario()?;
         let all_targets = scenario_service::collect_scenario_sync_targets(store, &preset.id)
             .map_err(map_app_err)?;
         let desired: Vec<_> = all_targets.into_iter().filter(|tg| tg.tool == t).collect();

@@ -78,9 +78,56 @@ pub(super) struct DeferredEdits {
     /// The agent toggles changed of a preset's member: by preset id, then
     /// skill id, then agent.
     pub membership_toggles: BTreeMap<String, BTreeMap<String, BTreeMap<String, bool>>>,
-    /// Outgoing `preset_includes` edges edited while a reindex is deferred:
-    /// `preset_id -> ordered included_preset_ids` (empty vec clears includes).
-    pub preset_includes: BTreeMap<String, Vec<String>>,
+    /// Ordered `preset_includes` edit operations made while a reindex is deferred:
+    /// `preset_id -> ordered edit ops` (distinguishing whole-list `Set` from
+    /// incremental `Add`/`Remove` so incoming siblings survive replay).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preset_include_ops: BTreeMap<String, Vec<PresetIncludeEditOp>>,
+}
+
+/// One ordered edit to a preset's outgoing `preset_includes` edges kept while
+/// reindex is deferred (`CODEX-W9-W1-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum PresetIncludeEditOp {
+    Set { included_ids: Vec<String> },
+    Add { included_preset_id: String },
+    Remove { included_preset_id: String },
+}
+
+/// Replay ordered deferred `preset_includes` operations on top of an incoming
+/// child list (preserving order and deduplicating).
+pub(crate) fn apply_preset_include_ops(
+    base: &[String],
+    ops: &[PresetIncludeEditOp],
+) -> Vec<String> {
+    let mut current: Vec<String> = Vec::new();
+    for id in base {
+        if !current.contains(id) {
+            current.push(id.clone());
+        }
+    }
+    for op in ops {
+        match op {
+            PresetIncludeEditOp::Set { included_ids } => {
+                current.clear();
+                for id in included_ids {
+                    if !current.contains(id) {
+                        current.push(id.clone());
+                    }
+                }
+            }
+            PresetIncludeEditOp::Add { included_preset_id } => {
+                if !current.contains(included_preset_id) {
+                    current.push(included_preset_id.clone());
+                }
+            }
+            PresetIncludeEditOp::Remove { included_preset_id } => {
+                current.retain(|id| id != included_preset_id);
+            }
+        }
+    }
+    current
 }
 
 /// A tag edit, with its number: those after the one a record holds are
@@ -343,18 +390,42 @@ impl DeferredEdits {
         self.members_removed.remove(preset_id);
         self.member_order.remove(preset_id);
         self.membership_toggles.remove(preset_id);
-        self.preset_includes.remove(preset_id);
-        for children in self.preset_includes.values_mut() {
-            children.retain(|child| child != preset_id);
+        self.preset_include_ops.remove(preset_id);
+        for ops in self.preset_include_ops.values_mut() {
+            for op in ops.iter_mut() {
+                if let PresetIncludeEditOp::Set { included_ids } = op {
+                    included_ids.retain(|child| child != preset_id);
+                }
+            }
+            ops.retain(|op| match op {
+                PresetIncludeEditOp::Add { included_preset_id }
+                | PresetIncludeEditOp::Remove { included_preset_id } => {
+                    included_preset_id != preset_id
+                }
+                PresetIncludeEditOp::Set { .. } => true,
+            });
         }
+        self.preset_include_ops.retain(|_, ops| !ops.is_empty());
         self.deleted_presets.insert(preset_id.to_string());
     }
 
-    /// Note preset `preset_id`'s outgoing includes changed while reindex is deferred.
-    pub(super) fn note_preset_includes(&mut self, preset_id: &str, included_ids: Vec<String>) {
+    /// Note one ordered `preset_includes` edit operation for `preset_id` while
+    /// reindex is deferred. An explicit `Set` supersedes earlier ops on the same
+    /// parent; `Add` and `Remove` append in chronological order.
+    pub(super) fn note_preset_include_op(
+        &mut self,
+        preset_id: &str,
+        op: PresetIncludeEditOp,
+    ) {
         self.deleted_presets.remove(preset_id);
-        self.preset_includes
-            .insert(preset_id.to_string(), included_ids);
+        let ops = self
+            .preset_include_ops
+            .entry(preset_id.to_string())
+            .or_default();
+        if matches!(op, PresetIncludeEditOp::Set { .. }) {
+            ops.clear();
+        }
+        ops.push(op);
     }
 
     /// Note `member` added to its preset, as the database holds it.
@@ -422,7 +493,7 @@ impl DeferredEdits {
             && self.members_removed.is_empty()
             && self.member_order.is_empty()
             && self.membership_toggles.is_empty()
-            && self.preset_includes.is_empty())
+            && self.preset_include_ops.is_empty())
     }
 
     fn clear_preset_edits(&mut self) {
@@ -433,7 +504,7 @@ impl DeferredEdits {
         self.members_removed.clear();
         self.member_order.clear();
         self.membership_toggles.clear();
-        self.preset_includes.clear();
+        self.preset_include_ops.clear();
     }
 
     /// The agent toggles kept of a member of one of `presets` that is not
@@ -515,26 +586,49 @@ impl DeferredEdits {
 
 #[cfg(test)]
 mod tests {
-    use super::DeferredEdits;
+    use super::{apply_preset_include_ops, DeferredEdits, PresetIncludeEditOp};
 
     #[test]
-    fn preset_includes_edits_buffer_and_prune_when_child_preset_deleted() {
+    fn preset_includes_edits_buffer_in_order_and_preserve_incoming_siblings() {
         let mut deferred = DeferredEdits::default();
         assert!(!deferred.has_preset_edits());
-        deferred.note_preset_includes("p-leaf", vec!["p-core".to_string(), "p-extra".to_string()]);
+        deferred.note_preset_include_op(
+            "p-a",
+            PresetIncludeEditOp::Add {
+                included_preset_id: "p-c".to_string(),
+            },
+        );
         assert!(deferred.has_preset_edits());
-        assert_eq!(
-            deferred.preset_includes.get("p-leaf"),
-            Some(&vec!["p-core".to_string(), "p-extra".to_string()])
-        );
 
-        deferred.note_preset_deleted("p-core");
-        assert_eq!(
-            deferred.preset_includes.get("p-leaf"),
-            Some(&vec!["p-extra".to_string()])
+        // Incoming file has [p-b, p-d]; replaying incremental Add(p-c) yields [p-b, p-d, p-c].
+        let replayed = apply_preset_include_ops(
+            &["p-b".to_string(), "p-d".to_string()],
+            deferred.preset_include_ops.get("p-a").unwrap(),
         );
+        assert_eq!(replayed, ["p-b", "p-d", "p-c"]);
 
-        deferred.note_preset_deleted("p-leaf");
-        assert!(!deferred.preset_includes.contains_key("p-leaf"));
+        // Removing p-b after adding p-c yields [p-d, p-c].
+        deferred.note_preset_include_op(
+            "p-a",
+            PresetIncludeEditOp::Remove {
+                included_preset_id: "p-b".to_string(),
+            },
+        );
+        let replayed2 = apply_preset_include_ops(
+            &["p-b".to_string(), "p-d".to_string()],
+            deferred.preset_include_ops.get("p-a").unwrap(),
+        );
+        assert_eq!(replayed2, ["p-d", "p-c"]);
+
+        // Deleting p-c scrubs its Add op cleanly; deleting p-a clears the entry.
+        deferred.note_preset_deleted("p-c");
+        let replayed3 = apply_preset_include_ops(
+            &["p-b".to_string(), "p-d".to_string()],
+            deferred.preset_include_ops.get("p-a").unwrap(),
+        );
+        assert_eq!(replayed3, ["p-d"]);
+
+        deferred.note_preset_deleted("p-a");
+        assert!(!deferred.preset_include_ops.contains_key("p-a"));
     }
 }
