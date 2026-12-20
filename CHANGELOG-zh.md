@@ -5,6 +5,23 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.51.0] - 2026-12-20
+
+### 发布概览
+- 新增按需评估的**有效加载**视图（`/effective-load`）与 `targets effective-load` CLI，用于检查各 Agent 表面的真实读取集、优先级栈、遮蔽关系、调用策略与上下文 Token 预算；新增多目标统一部署选择器（`SkillProjectsSection`、`BatchTargetDeployDialog`）、可选的共享 `~/.agents/skills` 目标（`shared:user_agents`）与不唤醒已停止发行版的 WSL 发现（`targets discover --wsl`）；并在 `/health` 中新增「部署完整性」卡片，结合设备本地 SQLite `v11` 归属元数据、不跟随符号链接的物理条目身份（`PhysicalEntryId`）、Windows 8.3 短路径规范化、仅清理数据库记录（`forget-deployment`）与槽位校验重链（`relink`），同时补齐完整的中英文 i18n（`+292` 个词条）。
+
+### 用户可见更新
+
+- **Agent 读取集与有效加载（`/effective-load` 与 `targets effective-load`）** — 在 `< 10 ms` 的热评估内精确查看 Antigravity CLI 与 IDE、Claude Code、Codex（`config.toml` + `plugins/cache`）、Gemini CLI、Cursor、Windsurf、Hermes 配置档案及 WSL 目标实际加载的技能。支持按 Agent 真实优先级栈查看加载顺序、通过 `ShadowDiffModal` 对比被遮蔽或重复的技能、诊断符合 YAML 1.2 规范的 `disable-model-invocation` 调用策略、使用 `EffectiveLoadBudgetStrip` 监控提示词 Token 预算，并通过 `SurfaceOverridesModal` 自定义各表面的读取集或预算覆盖项。
+- **多目标部署、共享 `~/.agents/skills` 与非唤醒 WSL 发现** — 通过统一的部署选择器（`SkillProjectsSection`、`BatchTargetDeployDialog`）或 `skills deploy --target` / `skills undeploy --target`（支持递归目标的 `--category <rel_dir>`），一次跨全局 Agent、共享 `~/.agents/skills`（`shared:user_agents` / `shared`）、Hermes 命名配置、WSL 实例和项目目录部署或卸载技能。通过非阻塞的 frontmatter `name:` 冲突横幅（`IdentityCollisionBanner`、`skills identity`）提前预警同名遮蔽；在 `WorkspaceView` 与 `targets discover --wsl` 中支持可选的 WSL 发现（基于 `wsl.exe --list --running`），仅扫描运行中的发行版，绝不唤醒已停止的发行版。
+- **部署完整性、物理条目身份与同步收件箱升级（`/health` 与 CLI）** — `/health` 页面新增「部署完整性」卡片（配套 `targets reconcile` 与 `health` CLI），借助不唤醒且不跟随链接的 `PhysicalEntryId` 校验与 Windows 8.3 短路径规范化，集中呈现 `foreign_replaced`、`missing_deployments`、`broken_links` 与技能库身份冲突。支持仅清理数据库记录而不触碰外部 NTFS 目录联接或文件夹（`forget-deployment`）、基于槽位校验安全修复失效符号链接（`relink`）、清理经确认的未纳管悬空链接（`targets clean-broken`），并在同步收件箱中新增 `owner_hint` 归属徽标与失效链接清理。
+- **界面打磨、双语一致与技能文档更新** — 包含 Stage 2 Track 1 界面体验优化（`sm-3lz`）、完整的中英文双语词条一致（`en.json` 与 `zh.json` 各新增 `292` 个键），以及同步更新的 `manage-skills` 技能文档，涵盖统一目标、有效加载、身份审计、发现、指针核对与失效链接清理。
+
+### 开发者与治理更新
+- Agent 读取集与有效加载（`sm-7h8.3`、`sm-7h8.4`、`sm-7h8.6`、`sm-7h8.7`）：新增声明式 `core::agent_surfaces` 目录与设备本地 `surface_readset_overrides` 设置、`< 10 ms` 热评估的 `core::effective_load` 引擎（含 YAML 1.2 调用策略与 Codex `config.toml` 解析、优先级遮蔽及 Token 预算估算）、`/effective-load` React 页面（`EffectiveLoadView`、`EffectiveLoadSurfaceBar`、`EffectiveLoadBudgetStrip`、`EffectiveLoadPrecedenceStack`、`EffectiveLoadEntriesTable`、`ShadowDiffModal`、`SurfaceOverridesModal`），以及只读的 `targets effective-load` CLI 子命令。
+- 多目标部署、共享 `~/.agents/skills` 与非唤醒 WSL 发现（`sm-7h8.1`、`sm-7h8.2`、`sm-7h8.8`）：新增可选的 `shared:user_agents`（`SharedDir`）目标注册、统一多目标 `skills deploy` / `skills undeploy`（`SkillProjectsSection`、`BatchTargetDeployDialog`）、跨表面 `core::skill_identity` 审计（`skills identity`、`IdentityCollisionBanner`），以及基于 `wsl.exe --list --running` 的可选非唤醒 WSL 发现（`targets discover --wsl`、`WorkspaceView` / `AgentInstancesSection`）。
+- SQLite `v11` 归属元数据、物理身份与部署完整性（`sm-7h8.1`、`sm-7h8.5`、`sm-7h8.8`、`sm-7h8.9`、`sm-3lz`）：将设备本地 SQLite 架构迁移至 `v11`（`LATEST_VERSION = 11`，为 `target_entries` 新增 `owner_hint` 与 `link_target` 列并清理旧版 `discovered_skills` 陈旧记录）；实现不唤醒且不跟随链接的 `PhysicalEntryId` 校验与跨别名主目录的 Windows 8.3 短路径规范化；新增快速指针核对（`targets reconcile`）、`/health`「部署完整性」卡片（`foreign_replaced`、`missing_deployments`、`broken_links`、`identity_report`）、仅清库的 `forget-deployment`、槽位校验重链 `relink`、`targets clean-broken`、同步收件箱 `owner_hint` 徽标与失效链接移除，并完成中英文 i18n 一致（`+292` 个键）、`skills/manage-skills/SKILL.md` 更新及 Windows/macOS/Linux 三平台 CI 验证。
+
 ## [1.50.0] - 2026-12-18
 
 ### 发布概览
