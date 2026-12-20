@@ -3,6 +3,7 @@ import {
   adoptTargetEntry,
   auditLibrarySkillIdentity,
   batchDeployToTarget,
+  batchUndeployFromTarget,
   bindDivergedInboxEntryAsCopy,
   canLinkInboxEntry,
   checkTargetDeployIdentity,
@@ -22,11 +23,13 @@ import {
   linkIdenticalForTarget,
   listDeploymentTargets,
   listInboxItems,
+  listTargetDeployDescriptors,
   mergeWithTarget,
   pullFromTarget,
   pushToTarget,
   reconcileGlobalDeploymentPointers,
   registerAgentInstanceTarget,
+  relinkTrackedDeployment,
   removeBrokenLinkEntry,
   removeRedundantProjectSkill,
   scanAllDeploymentTargets,
@@ -269,7 +272,36 @@ describe("targetSyncApi IPC wrappers", () => {
     expect(invoke).toHaveBeenLastCalledWith("forget_deployment_db_only", {
       deploymentId: "dep-foreign-1",
       markExternalOwned: true,
+      requireMissingOnDisk: false,
     });
+
+    await forgetDeploymentDbOnly("dep-missing-1", false, { requireMissingOnDisk: true });
+    expect(invoke).toHaveBeenLastCalledWith("forget_deployment_db_only", {
+      deploymentId: "dep-missing-1",
+      markExternalOwned: false,
+      requireMissingOnDisk: true,
+    });
+
+    await relinkTrackedDeployment({
+      deploymentId: "dep-foreign-2",
+      expectedLinkTarget: "/home/.agents/skills/orca-cli",
+      expectBrokenLink: false,
+    });
+    expect(invoke).toHaveBeenLastCalledWith("relink_tracked_deployment", {
+      deploymentId: "dep-foreign-2",
+      expectedLinkTarget: "/home/.agents/skills/orca-cli",
+      expectBrokenLink: false,
+    });
+
+    await relinkTrackedDeployment({ deploymentId: "dep-broken-1" });
+    expect(invoke).toHaveBeenLastCalledWith("relink_tracked_deployment", {
+      deploymentId: "dep-broken-1",
+      expectedLinkTarget: null,
+      expectBrokenLink: null,
+    });
+
+    await listTargetDeployDescriptors();
+    expect(invoke).toHaveBeenLastCalledWith("list_target_deploy_descriptors");
 
     await auditLibrarySkillIdentity();
     expect(invoke).toHaveBeenLastCalledWith("audit_library_skill_identity");
@@ -279,6 +311,70 @@ describe("targetSyncApi IPC wrappers", () => {
       skillId: "skill-2",
       targetId: "shared:user_agents",
       destRelPath: "handoff-2",
+    });
+  });
+
+  it("batchUndeployFromTarget reports mixed undeployed, not_deployed, and protected failures without discarding edits", async () => {
+    invoke.mockImplementation(async (cmd: string, args?: { skillId?: string }) => {
+      if (cmd !== "undeploy_skill_from_target") return {};
+      if (args?.skillId === "s-ok") {
+        return {
+          ok: true,
+          dry_run: false,
+          changed: true,
+          removed_from_disk: true,
+          removed_db_record: true,
+          skill_id: "s-ok",
+          skill_name: "ok-skill",
+          target_id: "instance:hermes:profile:alpha",
+          target_display_name: "Hermes (alpha)",
+          target_kind: "agent_instance",
+          deployment_id: "dep-1",
+        };
+      }
+      if (args?.skillId === "s-missing") {
+        return {
+          ok: true,
+          dry_run: false,
+          changed: false,
+          removed_from_disk: false,
+          removed_db_record: false,
+          skill_id: "s-missing",
+          skill_name: "missing-skill",
+          target_id: "instance:hermes:profile:alpha",
+          target_display_name: "Hermes (alpha)",
+          target_kind: "agent_instance",
+        };
+      }
+      throw {
+        kind: "target_conflict",
+        message: "Target copy has unpushed local edits",
+      };
+    });
+
+    const outcome = await batchUndeployFromTarget(
+      ["s-ok", "s-not-deployed", "s-missing", "s-protected"],
+      "instance:hermes:profile:alpha",
+      { deployedSkillIds: new Set(["s-ok", "s-missing", "s-protected"]) }
+    );
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.undeployed.map((u) => u.skill_id)).toEqual(["s-ok"]);
+    expect(outcome.skipped.map((s) => s.skill_id)).toEqual(["s-not-deployed", "s-missing"]);
+    expect(outcome.failed).toEqual([
+      {
+        skill_id: "s-protected",
+        error_kind: "target_conflict",
+        message: "Target copy has unpushed local edits",
+      },
+    ]);
+    // Preserves discardUnpushedCopyEdits: false and skips s-not-deployed cleanly.
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenCalledWith("undeploy_skill_from_target", {
+      skillId: "s-ok",
+      targetId: "instance:hermes:profile:alpha",
+      discardUnpushedCopyEdits: false,
+      dryRun: false,
     });
   });
 });

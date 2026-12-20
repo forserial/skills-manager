@@ -203,6 +203,8 @@ export interface DeploymentIntegrityItem {
   target_path: string;
   actual_link_target?: string | null;
   owner_hint?: string | null;
+  can_relink?: boolean;
+  relink_blocked_reason?: string | null;
 }
 
 /** One dangling symlink/junction on a reachable target root (`A-6`). */
@@ -217,6 +219,9 @@ export interface BrokenLinkIntegrityItem {
   relative_path: string;
   path: string;
   link_target?: string | null;
+  can_remove?: boolean;
+  can_relink?: boolean;
+  blocked_reason?: string | null;
 }
 
 /** Strictly read-only deployment integrity and skill-identity summary attached

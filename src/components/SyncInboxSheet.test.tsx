@@ -4,6 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, mount } from "../test-utils/mount";
 import type { DeploymentTargetRecord, InboxItemDto, InboxListDto } from "../lib/targetSyncApi";
+import { onSyncInboxChanged } from "./sync-inbox/inboxEvents";
 import { SyncInboxSheet } from "./SyncInboxSheet";
 
 const { invoke, toast, refreshManagedSkills, openSkillDetailById } = vi.hoisted(() => ({
@@ -1051,5 +1052,120 @@ describe("SyncInboxSheet", () => {
       entryId: "entry-broken-1",
       dryRun: false,
     });
+  });
+
+  it("enables Remove Broken Link for eligible links, disables Remove with explanation for protected links, and notifies shared inbox listeners even if unmounted before cleanup resolves (CODEX-W8-W3-19, 20)", async () => {
+    const ELIGIBLE_BROKEN: InboxItemDto = {
+      id: "entry-broken-eligible",
+      target_id: "global:hermes",
+      target_kind: "global_agent",
+      target_display_name: "Hermes Agent",
+      agent_key: "hermes",
+      instance_key: null,
+      relative_path: "dangling-user",
+      found_path: "C:\\Users\\me\\AppData\\Local\\hermes\\skills\\dangling-user",
+      frontmatter_name: null,
+      fingerprint: null,
+      ownership_class: "broken_link",
+      matched_skill_id: null,
+      matched_skill_name: null,
+      user_disposition: "inbox",
+      owner_hint: "broken_link",
+      link_target: "C:\\deleted\\user-skill",
+      can_remove_broken_link: true,
+      first_seen_at: 1,
+      last_seen_at: 2,
+      provenance: null,
+    };
+    const PROTECTED_BROKEN: InboxItemDto = {
+      ...ELIGIBLE_BROKEN,
+      id: "entry-broken-protected",
+      relative_path: "bundled-dangling",
+      found_path: "C:\\Users\\me\\AppData\\Local\\hermes\\skills\\bundled-dangling",
+      link_target: "C:\\deleted\\bundled-skill",
+      can_remove_broken_link: false,
+      broken_link_blocked_reason: "Protected by Hermes .bundled_manifest",
+    };
+
+    let resolveCleanup!: (value: unknown) => void;
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_inbox_items") {
+        return Promise.resolve(makeInbox([ELIGIBLE_BROKEN, PROTECTED_BROKEN]));
+      }
+      if (cmd === "list_deployment_targets") return Promise.resolve([HERMES_GLOBAL_TARGET]);
+      if (cmd === "classify_target_deployments") return Promise.resolve([]);
+      if (cmd === "remove_broken_link_entry") {
+        return new Promise((resolve) => {
+          resolveCleanup = resolve;
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const onInboxChanged = vi.fn();
+    const unsubscribe = onSyncInboxChanged(onInboxChanged);
+
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet open={true} onClose={vi.fn()} />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // Protected broken link disables Remove and displays its protection reason
+    const protectedCard = document.body.querySelector<HTMLElement>(
+      '[data-inbox-item="entry-broken-protected"]'
+    )!;
+    const protectedBtn = protectedCard.querySelector<HTMLButtonElement>(
+      '[data-testid="remove-broken-link-entry-broken-protected"]'
+    )!;
+    expect(protectedBtn.disabled).toBe(true);
+    expect(
+      protectedCard.querySelector('[data-testid="inbox-broken-link-blocked-reason"]')?.textContent
+    ).toContain("Protected by Hermes .bundled_manifest");
+    await act(async () => {
+      protectedBtn.click();
+    });
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "remove_broken_link_entry")
+    ).toHaveLength(0);
+
+    // Eligible broken link starts cleanup, then the sheet closes/unmounts BEFORE it resolves
+    const eligibleBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="remove-broken-link-entry-broken-eligible"]'
+    )!;
+    expect(eligibleBtn.disabled).toBe(false);
+    await act(async () => {
+      eligibleBtn.click();
+    });
+
+    // Unmount SyncInboxSheet while removeBrokenLinkEntry is still pending
+    mount(
+      <MemoryRouter>
+        <SyncInboxSheet open={false} onClose={vi.fn()} />
+      </MemoryRouter>
+    );
+    expect(onInboxChanged).not.toHaveBeenCalled();
+
+    // Cleanup resolves after unmount -> shared inbox listener MUST still fire without local toast
+    toast.success.mockClear();
+    await act(async () => {
+      resolveCleanup({
+        ok: true,
+        dry_run: false,
+        entry_id: "entry-broken-eligible",
+        target_id: "global:hermes",
+        target_display_name: "Hermes Agent",
+        relative_path: "dangling-user",
+        path: ELIGIBLE_BROKEN.found_path,
+        removed_from_disk: true,
+        db_entry_removed: true,
+      });
+    });
+
+    expect(onInboxChanged).toHaveBeenCalledTimes(1);
+    expect(toast.success).not.toHaveBeenCalled();
+
+    unsubscribe();
   });
 });

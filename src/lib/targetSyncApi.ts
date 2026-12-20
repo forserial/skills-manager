@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getErrorKind, getErrorMessage } from "./error";
 import type { Project, ProjectAgentTarget, ProjectSkill } from "./tauri";
 
 // ── Shared Target & Sync Enums ──
@@ -132,6 +133,8 @@ export interface InboxItemDto {
   can_link?: boolean;
   cannot_link_reason?: string | null;
   default_binding_mode?: "copy" | "symlink" | (string & {});
+  can_remove_broken_link?: boolean;
+  broken_link_blocked_reason?: string | null;
 }
 
 export interface InboxTargetSummaryDto {
@@ -482,6 +485,36 @@ export interface BatchTargetDeployOutcome {
   target_id: string;
   deployed: TargetDeployOutcome[];
   failed: BatchTargetDeployFailure[];
+}
+
+export interface BatchTargetUndeploySkipped {
+  skill_id: string;
+  status: "not_deployed";
+  message: string;
+}
+
+export interface BatchTargetUndeployFailure {
+  skill_id: string;
+  error_kind: string;
+  message: string;
+}
+
+export interface BatchTargetUndeployOutcome {
+  ok: boolean;
+  dry_run: boolean;
+  target_id: string;
+  undeployed: TargetUndeployOutcome[];
+  skipped: BatchTargetUndeploySkipped[];
+  failed: BatchTargetUndeployFailure[];
+}
+
+export interface TargetDeployDescriptorDto {
+  target_id: string;
+  effective_sync_mode: "symlink" | "copy";
+  mode_source: "override" | "wsl_copy_only" | "hermes_default_copy" | "global_setting";
+  is_wsl: boolean;
+  reachability: "online" | "offline" | "unknown";
+  reachability_reason?: string | null;
 }
 
 export interface WslDiscoveredTargetDto {
@@ -932,6 +965,86 @@ export const batchDeployToTarget = (
     opts: opts ?? null,
   });
 
+/** Undeploy multiple selected skills from a single Shared or Agent Instance target,
+ *  preserving copy-edit and foreign-replaced `NoClobber` protections per skill. */
+export async function batchUndeployFromTarget(
+  skillIds: string[],
+  targetId: string,
+  options?: {
+    discardUnpushedCopyEdits?: boolean;
+    dryRun?: boolean;
+    /** When provided, skills outside this set are skipped as `not_deployed`
+     *  without issuing redundant undeploy IPCs. */
+    deployedSkillIds?: ReadonlySet<string> | null;
+  }
+): Promise<BatchTargetUndeployOutcome> {
+  const dryRun = options?.dryRun ?? false;
+  const discardUnpushedCopyEdits = options?.discardUnpushedCopyEdits ?? false;
+  const deployedSkillIds = options?.deployedSkillIds ?? null;
+
+  const undeployed: TargetUndeployOutcome[] = [];
+  const skipped: BatchTargetUndeploySkipped[] = [];
+  const failed: BatchTargetUndeployFailure[] = [];
+
+  for (const skillId of skillIds) {
+    if (deployedSkillIds && !deployedSkillIds.has(skillId)) {
+      skipped.push({
+        skill_id: skillId,
+        status: "not_deployed",
+        message: "Not deployed to this target",
+      });
+      continue;
+    }
+
+    try {
+      const outcome = await undeploySkillFromTarget(skillId, targetId, {
+        discardUnpushedCopyEdits,
+        dryRun,
+      });
+      if (!outcome.changed && !outcome.removed_from_disk && !outcome.removed_db_record) {
+        skipped.push({
+          skill_id: skillId,
+          status: "not_deployed",
+          message: "Not deployed to this target",
+        });
+      } else {
+        undeployed.push(outcome);
+      }
+    } catch (error) {
+      failed.push({
+        skill_id: skillId,
+        error_kind: getErrorKind(error) ?? "undeploy_failed",
+        message: getErrorMessage(error, "Failed to undeploy skill from target"),
+      });
+    }
+  }
+
+  return {
+    ok: failed.length === 0,
+    dry_run: dryRun,
+    target_id: targetId,
+    undeployed,
+    skipped,
+    failed,
+  };
+}
+
+export async function listTargetDeployDescriptors(): Promise<TargetDeployDescriptorDto[]> {
+  return invoke<TargetDeployDescriptorDto[]>("list_target_deploy_descriptors");
+}
+
+export async function relinkTrackedDeployment(params: {
+  deploymentId: string;
+  expectedLinkTarget?: string | null;
+  expectBrokenLink?: boolean;
+}): Promise<TargetDeployOutcome> {
+  return invoke<TargetDeployOutcome>("relink_tracked_deployment", {
+    deploymentId: params.deploymentId,
+    expectedLinkTarget: params.expectedLinkTarget ?? null,
+    expectBrokenLink: params.expectBrokenLink ?? null,
+  });
+}
+
 export const ensureSharedUserAgentsTarget = () =>
   invoke<DeploymentTargetRecord>("ensure_shared_user_agents_target");
 
@@ -958,15 +1071,17 @@ export const removeBrokenLinkEntry = (
     dryRun: options?.dryRun ?? false,
   });
 
-/** Remove a stale/foreign-replaced deployment record from SQLite without
- *  touching disk. Contract aligned across W3-A, W3-B, and W3-C command wiring. */
+/** Remove a stale/foreign-replaced or verified-missing deployment record from
+ *  SQLite without touching disk. Contract aligned across Lane 3A and Lane 3B. */
 export async function forgetDeploymentDbOnly(
   deploymentId: string,
-  markExternalOwned = true
+  markExternalOwned = true,
+  options?: { requireMissingOnDisk?: boolean }
 ): Promise<void> {
   await invoke("forget_deployment_db_only", {
     deploymentId,
     markExternalOwned,
+    requireMissingOnDisk: options?.requireMissingOnDisk ?? false,
   });
 }
 

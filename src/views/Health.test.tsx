@@ -1176,7 +1176,7 @@ it("renders Deployment Integrity & Identity card with foreign_replaced, broken_l
     )!
   );
   expect(calls("forget_deployment_db_only")).toEqual([
-    { deploymentId: "dep-orca-1", markExternalOwned: true },
+    { deploymentId: "dep-orca-1", markExternalOwned: true, requireMissingOnDisk: false },
   ]);
 
   // Broken links: unmanaged entry calls remove_broken_link_entry; tracked deployment calls forget_deployment_db_only
@@ -1201,9 +1201,10 @@ it("renders Deployment Integrity & Identity card with foreign_replaced, broken_l
   expect(calls("forget_deployment_db_only")).toContainEqual({
     deploymentId: "dep-broken-tracked",
     markExternalOwned: true,
+    requireMissingOnDisk: false,
   });
 
-  // Missing deployment: Re-deploy & Remove Record
+  // Missing deployment: Re-deploy & Remove Record (must use exact-ID DB-only forget, never undeploy)
   const missingRow = card.querySelector<HTMLElement>('[data-testid="integrity-missing-dep-missing-1"]')!;
   await click(
     [...missingRow.querySelectorAll("button")].find((b) =>
@@ -1226,14 +1227,12 @@ it("renders Deployment Integrity & Identity card with foreign_replaced, broken_l
       b.textContent?.includes("health.deploymentIntegrity.removeRecord")
     )!
   );
-  expect(calls("undeploy_skill_from_target")).toEqual([
-    {
-      skillId: "skill-missing",
-      targetId: "shared:user_agents",
-      discardUnpushedCopyEdits: false,
-      dryRun: false,
-    },
-  ]);
+  expect(calls("undeploy_skill_from_target")).toHaveLength(0);
+  expect(calls("forget_deployment_db_only")).toContainEqual({
+    deploymentId: "dep-missing-1",
+    markExternalOwned: false,
+    requireMissingOnDisk: true,
+  });
 
   // Reconcile Pointers button
   await click(card.querySelector<HTMLButtonElement>('[data-testid="health-reconcile-pointers-btn"]')!);
@@ -1246,4 +1245,248 @@ it("renders Deployment Integrity & Identity card with foreign_replaced, broken_l
   expect(collisionGroup.textContent).toContain("handoff-2");
   await click(card.querySelector<HTMLButtonElement>('[data-testid="identity-slug-mismatch-sk-handoff-2"]')!);
   expect(openSkillDetailById).toHaveBeenCalledWith("sk-handoff-2");
+});
+
+it("refreshes Health and ManagedSkills without touching disk when missing-record removal conflicts with a restored placement (CODEX-W8-W3-1)", async () => {
+  const missingReport: HealthReport = {
+    ...healthy,
+    deployment_integrity: {
+      foreign_replaced_count: 0,
+      foreign_replaced: [],
+      missing_deployment_count: 1,
+      missing_deployments: [
+        {
+          deployment_id: "dep-restored-1",
+          skill_id: "skill-restored",
+          skill_name: "restored-skill",
+          target_id: "shared:user_agents",
+          target_label: "Shared (~/.agents/skills)",
+          target_path: "/home/.agents/skills/restored-skill",
+        },
+      ],
+      broken_link_count: 0,
+      broken_links: [],
+      identity_collision_count: 0,
+      slug_mismatch_count: 0,
+      identity_report: {
+        total_skills_scanned: 1,
+        duplicate_frontmatter_groups: [],
+        slug_name_mismatches: [],
+      },
+      hindsight_diverged_count: 0,
+    },
+  };
+
+  const restoredReport: HealthReport = {
+    ...healthy,
+    deployment_integrity: {
+      ...missingReport.deployment_integrity!,
+      missing_deployment_count: 0,
+      missing_deployments: [],
+    },
+  };
+
+  await render(missingReport, {
+    get_health_report: reportsInTurn(missingReport, restoredReport),
+    forget_deployment_db_only: new Error("Placement returned on disk since inspection"),
+  });
+
+  const missingRow = node.querySelector<HTMLElement>('[data-testid="integrity-missing-dep-restored-1"]')!;
+  await click(
+    [...missingRow.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("health.deploymentIntegrity.removeRecord")
+    )!
+  );
+
+  expect(calls("undeploy_skill_from_target")).toHaveLength(0);
+  expect(calls("forget_deployment_db_only")).toEqual([
+    {
+      deploymentId: "dep-restored-1",
+      markExternalOwned: false,
+      requireMissingOnDisk: true,
+    },
+  ]);
+  expect(toast.warning).toHaveBeenCalledWith("Placement returned on disk since inspection");
+  expect(calls("get_health_report")).toHaveLength(2);
+  expect(refreshManagedSkills).toHaveBeenCalledTimes(1);
+  expect(node.querySelector('[data-testid="integrity-missing-dep-restored-1"]')).toBeNull();
+});
+
+it("enforces relink eligibility on foreign_replaced and broken_links, blocks protected broken-link cleanup, and warns on partial pointer reconciliation (CODEX-W8-W3-7, 14, 19)", async () => {
+  const report: HealthReport = {
+    ...healthy,
+    deployment_integrity: {
+      foreign_replaced_count: 2,
+      foreign_replaced: [
+        {
+          deployment_id: "dep-foreign-link",
+          skill_id: "skill-link",
+          skill_name: "foreign-link-skill",
+          target_id: "global:claude_code",
+          target_label: "Claude Code",
+          target_path: "/home/.claude/skills/foreign-link-skill",
+          actual_link_target: "/other/place/foreign-link-skill",
+          owner_hint: "dev_override",
+          can_relink: true,
+        },
+        {
+          deployment_id: "dep-foreign-dir",
+          skill_id: "skill-dir",
+          skill_name: "foreign-dir-skill",
+          target_id: "global:claude_code",
+          target_label: "Claude Code",
+          target_path: "/home/.claude/skills/foreign-dir-skill",
+          actual_link_target: null,
+          owner_hint: "third_party",
+          can_relink: false,
+          relink_blocked_reason: "Slot is occupied by a real directory; move it aside manually.",
+        },
+      ],
+      missing_deployment_count: 0,
+      missing_deployments: [],
+      broken_link_count: 3,
+      broken_links: [
+        {
+          entry_id: "entry-eligible",
+          deployment_id: null,
+          skill_id: null,
+          skill_name: null,
+          source_kind: "unmanaged_entry",
+          target_id: "global:hermes",
+          target_label: "Hermes",
+          relative_path: "dangling-unmanaged",
+          path: "/home/.hermes/skills/dangling-unmanaged",
+          link_target: "/missing/unmanaged",
+          can_remove: true,
+        },
+        {
+          entry_id: "entry-protected",
+          deployment_id: null,
+          skill_id: null,
+          skill_name: null,
+          source_kind: "unmanaged_entry",
+          target_id: "global:hermes",
+          target_label: "Hermes",
+          relative_path: "bundled-dangling",
+          path: "/home/.hermes/skills/bundled-dangling",
+          link_target: "/missing/bundled",
+          can_remove: false,
+          blocked_reason: "Protected by Hermes .bundled_manifest",
+        },
+        {
+          entry_id: null,
+          deployment_id: "dep-tracked-broken",
+          skill_id: "skill-tracked-broken",
+          skill_name: "tracked-broken",
+          source_kind: "tracked_deployment",
+          target_id: "global:codex",
+          target_label: "Codex",
+          relative_path: "tracked-broken",
+          path: "/home/.codex/skills/tracked-broken",
+          link_target: "/missing/tracked",
+          can_relink: true,
+          can_remove: false,
+        },
+      ],
+      identity_collision_count: 0,
+      slug_mismatch_count: 0,
+      identity_report: {
+        total_skills_scanned: 3,
+        duplicate_frontmatter_groups: [],
+        slug_name_mismatches: [],
+      },
+      hindsight_diverged_count: 0,
+    },
+  };
+
+  await render(report, {
+    relink_tracked_deployment: {
+      ok: true,
+      dry_run: false,
+      changed: true,
+      skill_id: "skill-link",
+      skill_name: "foreign-link-skill",
+      target_id: "global:claude_code",
+      target_display_name: "Claude Code",
+      target_kind: "global_agent",
+      relative_path: "foreign-link-skill",
+      target_path: "/home/.claude/skills/foreign-link-skill",
+      mode: "symlink",
+      identity_warnings: [],
+    },
+    reconcile_global_deployment_pointers: {
+      dry_run: false,
+      targets_checked: 2,
+      deployments_checked: 5,
+      updated_count: 0,
+      ok_count: 4,
+      foreign_replaced_count: 1,
+      missing_count: 0,
+      broken_link_count: 0,
+      skipped_targets: [
+        {
+          target_id: "instance:hermes:wsl:ubuntu",
+          display_name: "Hermes (ubuntu)",
+          reason: "wsl_distro_stopped",
+        },
+      ],
+      unverified_warnings: ["Could not verify root permissions on /mnt/offline"],
+      items: [],
+    },
+  });
+
+  // Eligible foreign link offers Re-link to Library with exact witness payload
+  const relinkForeignBtn = node.querySelector<HTMLButtonElement>(
+    '[data-testid="relink-foreign-dep-foreign-link"]'
+  )!;
+  expect(relinkForeignBtn).not.toBeNull();
+  await click(relinkForeignBtn);
+  expect(calls("relink_tracked_deployment")).toContainEqual({
+    deploymentId: "dep-foreign-link",
+    expectedLinkTarget: "/other/place/foreign-link-skill",
+    expectBrokenLink: false,
+  });
+
+  // Foreign real directory suppresses Re-link and renders blocked reason
+  const foreignDirRow = node.querySelector<HTMLElement>(
+    '[data-testid="integrity-foreign-dep-foreign-dir"]'
+  )!;
+  expect(foreignDirRow.querySelector('[data-testid="relink-foreign-dep-foreign-dir"]')).toBeNull();
+  expect(
+    foreignDirRow.querySelector('[data-testid="integrity-relink-blocked-reason"]')?.textContent
+  ).toContain("Slot is occupied by a real directory");
+
+  // Eligible unmanaged broken link offers Remove; protected unmanaged broken link suppresses Remove and shows reason
+  const eligibleBroken = node.querySelector<HTMLElement>(
+    '[data-testid="integrity-broken-entry-eligible"]'
+  )!;
+  expect(eligibleBroken.querySelector('[data-testid="remove-broken-entry-eligible"]')).not.toBeNull();
+
+  const protectedBroken = node.querySelector<HTMLElement>(
+    '[data-testid="integrity-broken-entry-protected"]'
+  )!;
+  expect(protectedBroken.querySelector('[data-testid="remove-broken-entry-protected"]')).toBeNull();
+  expect(
+    protectedBroken.querySelector('[data-testid="broken-link-blocked-reason"]')?.textContent
+  ).toContain("Protected by Hermes .bundled_manifest");
+
+  // Tracked broken link with can_relink=true invokes relink_tracked_deployment with expectBrokenLink=true
+  const relinkBrokenBtn = node.querySelector<HTMLButtonElement>(
+    '[data-testid="relink-broken-dep-tracked-broken"]'
+  )!;
+  expect(relinkBrokenBtn).not.toBeNull();
+  await click(relinkBrokenBtn);
+  expect(calls("relink_tracked_deployment")).toContainEqual({
+    deploymentId: "dep-tracked-broken",
+    expectedLinkTarget: "/missing/tracked",
+    expectBrokenLink: true,
+  });
+
+  // Pointer reconciliation with skipped_targets / unverified_warnings emits warning toast instead of success
+  toast.success.mockClear();
+  toast.warning.mockClear();
+  await click(node.querySelector<HTMLButtonElement>('[data-testid="health-reconcile-pointers-btn"]')!);
+  expect(toast.success).not.toHaveBeenCalled();
+  expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining("Hermes (ubuntu)"));
+  expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining("wsl_distro_stopped"));
 });
