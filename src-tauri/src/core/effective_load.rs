@@ -326,6 +326,8 @@ pub struct SimulatedSkillAddition {
 pub struct SimulatedSkillRemoval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_path: Option<String>,
     pub slug_or_skill_id: String,
 }
 
@@ -3358,6 +3360,28 @@ pub fn preview_surface_with_delta(
         if needle.is_empty() {
             continue;
         }
+        // Scope removals to the exact selected root (`CODEX-W9-W1-6`) so a
+        // multi-root surface carrying the same skill on both project and global
+        // roots never removes the wrong root's entry.
+        let matched_root_rank = find_root_by_target_or_path(
+            &base.roots,
+            removal.target_id.as_deref(),
+            removal.root_path.as_deref(),
+        )
+        .map(|r| r.rank);
+        if removal.root_path.is_some() && matched_root_rank.is_none() {
+            continue;
+        }
+        let matches_root = |entry: &SimulatedEntry| -> bool {
+            if let Some(rank) = matched_root_rank {
+                entry.source_root_rank == rank
+            } else if let Some(tid) = removal.target_id.as_deref() {
+                entry.target_id.as_deref() == Some(tid)
+            } else {
+                true
+            }
+        };
+
         let norm_needle = target_registry::normalize_relative_path(needle);
         let needle_has_sep = norm_needle.contains('/');
 
@@ -3366,11 +3390,7 @@ pub fn preview_surface_with_delta(
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    removal
-                        .target_id
-                        .as_deref()
-                        .is_none_or(|tid| entry.target_id.as_deref() == Some(tid))
-                        && entry.skill_id.as_deref() == Some(needle)
+                    matches_root(entry) && entry.skill_id.as_deref() == Some(needle)
                 })
                 .map(|(idx, _)| idx)
                 .collect();
@@ -3381,10 +3401,7 @@ pub fn preview_surface_with_delta(
                     .iter()
                     .enumerate()
                     .filter(|(_, entry)| {
-                        removal
-                            .target_id
-                            .as_deref()
-                            .is_none_or(|tid| entry.target_id.as_deref() == Some(tid))
+                        matches_root(entry)
                             && target_registry::normalize_relative_path(&entry.relative_path)
                                 == norm_needle
                     })
@@ -3396,13 +3413,7 @@ pub fn preview_surface_with_delta(
                     let tier3: Vec<usize> = working
                         .iter()
                         .enumerate()
-                        .filter(|(_, entry)| {
-                            removal
-                                .target_id
-                                .as_deref()
-                                .is_none_or(|tid| entry.target_id.as_deref() == Some(tid))
-                                && entry.slug == needle
-                        })
+                        .filter(|(_, entry)| matches_root(entry) && entry.slug == needle)
                         .map(|(idx, _)| idx)
                         .collect();
                     if tier3.len() == 1 {
@@ -3631,16 +3642,17 @@ fn infer_project_root_from_roots(roots: &[EvaluatedSurfaceRootDto]) -> Option<Pa
     None
 }
 
-fn find_root_for_simulation<'a>(
+fn find_root_by_target_or_path<'a>(
     roots: &'a [EvaluatedSurfaceRootDto],
-    addition: &SimulatedSkillAddition,
+    target_id: Option<&str>,
+    root_path: Option<&str>,
 ) -> Option<&'a EvaluatedSurfaceRootDto> {
-    if let Some(tid) = addition.target_id.as_deref() {
+    if let Some(tid) = target_id {
         if let Some(found) = roots.iter().find(|r| r.target_id.as_deref() == Some(tid)) {
             return Some(found);
         }
     }
-    if let Some(root_path) = addition.root_path.as_deref() {
+    if let Some(root_path) = root_path {
         if let Some(found) = roots.iter().find(|r| {
             r.path
                 .as_deref()
@@ -3650,6 +3662,17 @@ fn find_root_for_simulation<'a>(
         }
     }
     None
+}
+
+fn find_root_for_simulation<'a>(
+    roots: &'a [EvaluatedSurfaceRootDto],
+    addition: &SimulatedSkillAddition,
+) -> Option<&'a EvaluatedSurfaceRootDto> {
+    find_root_by_target_or_path(
+        roots,
+        addition.target_id.as_deref(),
+        addition.root_path.as_deref(),
+    )
 }
 
 fn format_resolved_target_identity(
@@ -10404,6 +10427,7 @@ enabled = false
                 additions: Vec::new(),
                 removals: vec![SimulatedSkillRemoval {
                     target_id: Some(SHARED_USER_AGENTS_TARGET_ID.to_string()),
+                    root_path: None,
                     slug_or_skill_id: "alpha".to_string(),
                 }],
             },
@@ -11118,6 +11142,7 @@ enabled = false
                 additions: Vec::new(),
                 removals: vec![SimulatedSkillRemoval {
                     target_id: Some(codex_tid.clone()),
+                    root_path: None,
                     slug_or_skill_id: "a-category/zulu".to_string(),
                 }],
             },
@@ -11166,6 +11191,7 @@ enabled = false
                 additions: Vec::new(),
                 removals: vec![SimulatedSkillRemoval {
                     target_id: Some(gemini_tid),
+                    root_path: None,
                     slug_or_skill_id: "alpha".to_string(),
                 }],
             },
@@ -11539,6 +11565,7 @@ enabled = false
                 additions: Vec::new(),
                 removals: vec![SimulatedSkillRemoval {
                     target_id: Some(tid.clone()),
+                    root_path: None,
                     slug_or_skill_id: "handoff".to_string(),
                 }],
             },
@@ -11552,6 +11579,7 @@ enabled = false
                 additions: Vec::new(),
                 removals: vec![SimulatedSkillRemoval {
                     target_id: Some(tid.clone()),
+                    root_path: None,
                     slug_or_skill_id: "team/handoff".to_string(),
                 }],
             },
@@ -11565,6 +11593,7 @@ enabled = false
                 additions: Vec::new(),
                 removals: vec![SimulatedSkillRemoval {
                     target_id: Some(tid.clone()),
+                    root_path: None,
                     slug_or_skill_id: "unique-nested".to_string(),
                 }],
             },

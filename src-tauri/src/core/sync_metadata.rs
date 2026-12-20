@@ -948,6 +948,7 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
         rows.push((meta.skill_id, Some((record, meta.tags, stamp))));
     }
 
+    let pending_clone_remaps = super::clone_metadata_carry::read_pending_clone_id_remaps()?;
     let transaction = super::reindex_guard::ReindexTransaction::begin(store)?;
     // Every row that goes, goes first: a folder it named is free for a row
     // rewritten below (sm-2eo.7 R14).
@@ -956,37 +957,28 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
         .filter(|(_, row)| row.is_none())
         .map(|(skill_id, _)| skill_id.as_str())
         .collect();
-    // Preserve device-local `target_preset_exclusions` across first-connect clone
-    // or pull ID remapping when a surviving metadata skill takes over the same
-    // library folder (`CODEX-W9-W1-20`), before deleting the superseded skill ID
-    // cascades its exclusion rows away.
-    let mut remapped_exclusions: Vec<(String, String, Option<String>, i64)> = Vec::new();
-    let mut skill_id_remaps: HashMap<String, String> = HashMap::new();
-    for existing in store.get_all_skills()? {
-        let kept = outside.contains(&existing.id)
-            || awaiting.contains(&existing.id)
-            || edits_awaiting_records.contains(&existing.id);
-        let unlisted = !metadata_ids.contains(&existing.id) && !kept;
-        if unlisted || gone.contains(existing.id.as_str()) {
-            if let Some((new_id, _)) = rows.iter().find(|(new_id, row)| {
-                new_id != &existing.id
-                    && row.as_ref().is_some_and(|(rec, _, _)| {
-                        is_same_skill_folder(
-                            Path::new(&existing.central_path),
-                            Path::new(&rec.central_path),
-                        )
-                    })
-            }) {
-                skill_id_remaps.insert(existing.id.clone(), new_id.clone());
-            }
-        }
-    }
-    if !skill_id_remaps.is_empty() {
-        remapped_exclusions = super::preset_bindings::capture_remapped_target_exclusions_in_tx(
-            store,
-            &skill_id_remaps,
-        )?;
-    }
+    // Preserve device-local `target_preset_exclusions` strictly for confirmed
+    // first-connect clone skill ID remaps recorded by `clone_metadata_carry`
+    // (`CODEX-W9-W1-20` + Repair-Delta #2), never inferring remaps during
+    // ordinary remote pulls.
+    let surviving_skill_ids: HashSet<&str> = rows
+        .iter()
+        .filter(|(_, row)| row.is_some())
+        .map(|(skill_id, _)| skill_id.as_str())
+        .collect();
+    let skill_id_remaps: HashMap<String, String> = pending_clone_remaps
+        .skill_id_remaps
+        .iter()
+        .filter(|(old_id, new_id)| {
+            old_id != new_id && surviving_skill_ids.contains(new_id.as_str())
+        })
+        .map(|(old_id, new_id)| (old_id.clone(), new_id.clone()))
+        .collect();
+    let remapped_exclusions = if skill_id_remaps.is_empty() {
+        Vec::new()
+    } else {
+        super::preset_bindings::capture_remapped_target_exclusions_in_tx(store, &skill_id_remaps)?
+    };
     for existing in store.get_all_skills()? {
         let kept = outside.contains(&existing.id)
             || awaiting.contains(&existing.id)
@@ -1036,24 +1028,23 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
 
     let mut includes_post_commit_plan = None;
     if has_complete_scenario_snapshot {
-        // Preserve device-local `target_preset_bindings` when a local preset
-        // merges by name into a surviving clone/remote preset ID (`CODEX-W9-W1-20`).
-        let surviving_by_name: HashMap<&str, &str> = scenarios
-            .iter()
-            .map(|s| (s.name.as_str(), s.scenario_id.as_str()))
-            .collect();
+        // Preserve device-local `target_preset_bindings` strictly for confirmed
+        // first-connect clone preset ID remaps recorded by `clone_metadata_carry`
+        // (`CODEX-W9-W1-20` + Repair-Delta #2), never transferring bindings by
+        // display name on ordinary remote pulls where a preset was deleted and
+        // recreated under the same name.
         let surviving_ids: HashSet<&str> = scenarios
             .iter()
             .map(|s| s.scenario_id.as_str())
             .collect();
-        let mut preset_id_remaps: HashMap<String, String> = HashMap::new();
-        for existing in store.get_all_scenarios()? {
-            if !surviving_ids.contains(existing.id.as_str()) {
-                if let Some(&new_id) = surviving_by_name.get(existing.name.as_str()) {
-                    preset_id_remaps.insert(existing.id, new_id.to_string());
-                }
-            }
-        }
+        let preset_id_remaps: HashMap<String, String> = pending_clone_remaps
+            .preset_id_remaps
+            .iter()
+            .filter(|(old_id, new_id)| {
+                old_id != new_id && surviving_ids.contains(new_id.as_str())
+            })
+            .map(|(old_id, new_id)| (old_id.clone(), new_id.clone()))
+            .collect();
         let remapped_bindings = if preset_id_remaps.is_empty() {
             Vec::new()
         } else {
@@ -1084,6 +1075,11 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
         includes_post_commit_plan = Some(plan);
     }
     transaction.commit()?;
+    if !pending_clone_remaps.is_empty() {
+        super::clone_metadata_carry::consume_pending_clone_id_remaps(
+            has_complete_scenario_snapshot,
+        )?;
+    }
     // Post-commit disk synchronization for deferred `preset_includes` replays
     // and preset deletion tombstones runs strictly AFTER SQLite commits and
     // BEFORE `DeferredEdits::settle` removes the tombstones (`AGY-W9-W1-4`, `CODEX-W9-W1-10`).

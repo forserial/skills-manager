@@ -43,28 +43,121 @@
 //! cannot be reindexed either, and skipping a record would orphan its skill.
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
+use super::central_repo;
 use super::sync_metadata::{self, ScenarioMetaFile, ScenarioSkillMetaFile, SkillMetaFile};
 
 const METADATA_DIR: &str = ".skills-manager";
+const PENDING_CLONE_REMAPS_FILE: &str = ".skills-manager.clone-id-remaps.json";
+const PENDING_CLONE_REMAPS_SCHEMA_VERSION: u32 = 1;
+
+/// Device-local confirmed first-connect clone ID mappings written beside the DB
+/// (never inside `.skills-manager/` Git backup) so the immediate post-clone
+/// reindex preserves device-local `target_preset_bindings` and
+/// `target_preset_exclusions` without ever transferring bindings by display
+/// name on ordinary remote pulls (`CODEX-W9-W1-20` + Repair-Delta #2).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct PendingCloneIdRemaps {
+    pub schema_version: u32,
+    pub skill_id_remaps: BTreeMap<String, String>,
+    pub preset_id_remaps: BTreeMap<String, String>,
+}
+
+impl PendingCloneIdRemaps {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.skill_id_remaps.is_empty() && self.preset_id_remaps.is_empty()
+    }
+}
+
+fn pending_remaps_path_for_skills_dir(skills_dir: &Path) -> PathBuf {
+    skills_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(central_repo::base_dir)
+        .join(PENDING_CLONE_REMAPS_FILE)
+}
+
+pub(crate) fn pending_clone_id_remaps_path() -> PathBuf {
+    central_repo::base_dir().join(PENDING_CLONE_REMAPS_FILE)
+}
+
+pub(crate) fn write_pending_clone_id_remaps(
+    skills_dir: &Path,
+    remaps: &PendingCloneIdRemaps,
+) -> Result<()> {
+    let path = pending_remaps_path_for_skills_dir(skills_dir);
+    if remaps.is_empty() {
+        return Ok(());
+    }
+    let out = PendingCloneIdRemaps {
+        schema_version: PENDING_CLONE_REMAPS_SCHEMA_VERSION,
+        skill_id_remaps: remaps.skill_id_remaps.clone(),
+        preset_id_remaps: remaps.preset_id_remaps.clone(),
+    };
+    sync_metadata::atomic_write_json(&path, &out)
+}
+
+pub(crate) fn read_pending_clone_id_remaps() -> Result<PendingCloneIdRemaps> {
+    let path = pending_clone_id_remaps_path();
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {
+            let raw = fs::read(&path)
+                .with_context(|| format!("Failed to read {}", path.display()))?;
+            let parsed: PendingCloneIdRemaps = serde_json::from_slice(&raw)
+                .with_context(|| format!("Invalid clone ID remap file {}", path.display()))?;
+            Ok(parsed)
+        }
+        Ok(_) => bail!("{} is not a regular file", path.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PendingCloneIdRemaps::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) fn consume_pending_clone_id_remaps(consumed_presets: bool) -> Result<()> {
+    let path = pending_clone_id_remaps_path();
+    let current = read_pending_clone_id_remaps()?;
+    if current.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if consumed_presets || current.preset_id_remaps.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
+    } else {
+        let remaining = PendingCloneIdRemaps {
+            schema_version: PENDING_CLONE_REMAPS_SCHEMA_VERSION,
+            skill_id_remaps: BTreeMap::new(),
+            preset_id_remaps: current.preset_id_remaps,
+        };
+        sync_metadata::atomic_write_json(&path, &remaining)
+    }
+}
 
 /// Carry what only `backup` (the library moved aside before the clone) has
 /// in its `.skills-manager/` into `clone`, after `merge_backup` has copied
-/// in the local-only folders. See the module docs for the rules.
-pub(crate) fn carry_local_metadata(backup: &Path, clone: &Path) -> Result<()> {
+/// in the local-only folders. Returns the confirmed first-connect ID remaps
+/// for local skills/presets merged into remote IDs.
+pub(crate) fn carry_local_metadata(backup: &Path, clone: &Path) -> Result<PendingCloneIdRemaps> {
     carry(&backup.join(METADATA_DIR), clone, &clone.join(METADATA_DIR))
         .context("Failed to carry the local library's records into the clone")
 }
 
-fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<()> {
+fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<PendingCloneIdRemaps> {
     if !is_real_dir(local)? {
-        return Ok(());
+        return Ok(PendingCloneIdRemaps::default());
     }
     // `merge_backup` copied the whole folder in when the clone had none.
     if !is_real_dir(theirs)? {
@@ -78,16 +171,31 @@ fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<()> {
                 carry_fork_files(local, theirs, &parsed.skill_id)?;
             }
         }
-        return Ok(());
+        return Ok(PendingCloneIdRemaps::default());
     }
     let skills = carry_skill_records(local, clone, theirs, &local_records)?;
     let presets = carry_presets(local, theirs)?;
     carry_memberships(local, theirs, &skills, &presets)?;
+    let skill_id_remaps: BTreeMap<String, String> = skills
+        .iter()
+        .filter(|(local_id, placed)| *local_id != &placed.id)
+        .map(|(local_id, placed)| (local_id.clone(), placed.id.clone()))
+        .collect();
+    let preset_id_remaps: BTreeMap<String, String> = presets
+        .iter()
+        .filter(|(local_id, placed)| *local_id != &placed.id)
+        .map(|(local_id, placed)| (local_id.clone(), placed.id.clone()))
+        .collect();
     let preset_id_map: HashMap<String, (String, bool)> = presets
         .into_iter()
         .map(|(local_id, placed)| (local_id, (placed.id, placed.from_local)))
         .collect();
-    super::preset_composition::carry_local_preset_includes(local, theirs, &preset_id_map)
+    super::preset_composition::carry_local_preset_includes(local, theirs, &preset_id_map)?;
+    Ok(PendingCloneIdRemaps {
+        schema_version: PENDING_CLONE_REMAPS_SCHEMA_VERSION,
+        skill_id_remaps,
+        preset_id_remaps,
+    })
 }
 
 /// Where a local skill or preset ended up after the merge: its id in the

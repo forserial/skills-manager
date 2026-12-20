@@ -823,6 +823,16 @@ fn acquire_target_lock_and_reload(
     )))
 }
 
+/// A slot whose removal passed dry-run preflight with physical disk removal
+/// (`removed_from_disk == true`), passed into batch dry-run deploy planning so
+/// simultaneous exclude-and-replace plans match live execution (`AGY-W9-W1-5`,
+/// `CODEX-W9-W1-7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedSlotRelease {
+    pub deployment_id: String,
+    pub target_path: String,
+}
+
 /// Deploy a managed library skill to any registered `deployment_targets.id`.
 pub fn deploy_skill_to_target(
     store: &SkillStore,
@@ -830,7 +840,7 @@ pub fn deploy_skill_to_target(
     target_id: &str,
     opts: TargetDeployOptions,
 ) -> Result<TargetDeployOutcome, AppError> {
-    deploy_skill_to_target_with_projected(store, skill_id, target_id, opts, &[])
+    deploy_skill_to_target_with_projected(store, skill_id, target_id, opts, &[], &[])
 }
 
 fn deploy_skill_to_target_with_projected(
@@ -839,6 +849,7 @@ fn deploy_skill_to_target_with_projected(
     target_id: &str,
     opts: TargetDeployOptions,
     projected_additions: &[ProjectedBatchEntry],
+    projected_releases: &[ProjectedSlotRelease],
 ) -> Result<TargetDeployOutcome, AppError> {
     if opts.dry_run {
         let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
@@ -846,7 +857,14 @@ fn deploy_skill_to_target_with_projected(
             .get_skill_by_id(skill_id)
             .map_err(AppError::db)?
             .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
-        let plan = plan_target_deploy(store, &skill, &snapshot, &opts, projected_additions)?;
+        let plan = plan_target_deploy_with_releases(
+            store,
+            &skill,
+            &snapshot,
+            &opts,
+            projected_additions,
+            projected_releases,
+        )?;
         return Ok(TargetDeployOutcome {
             ok: true,
             dry_run: true,
@@ -993,6 +1011,20 @@ pub fn batch_deploy_to_target(
     target_id: &str,
     opts: TargetDeployOptions,
 ) -> Result<BatchTargetDeployOutcome, AppError> {
+    batch_deploy_to_target_with_projected_releases(store, skill_ids, target_id, opts, &[])
+}
+
+/// Variant of [`batch_deploy_to_target`] accepting `projected_releases` (slots
+/// whose Phase 1 dry-run removal confirmed `removed_from_disk == true`) so
+/// dry-run reconcile and impact preview match live undeploy-before-deploy
+/// execution (`AGY-W9-W1-5`, `CODEX-W9-W1-7`).
+pub fn batch_deploy_to_target_with_projected_releases(
+    store: &SkillStore,
+    skill_ids: &[String],
+    target_id: &str,
+    opts: TargetDeployOptions,
+    projected_releases: &[ProjectedSlotRelease],
+) -> Result<BatchTargetDeployOutcome, AppError> {
     let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
     if snapshot.target.enabled {
         preflight_mode_override_lexically(&snapshot.tool_settings, &snapshot.target, &opts)?;
@@ -1018,12 +1050,18 @@ pub fn batch_deploy_to_target(
         } else {
             &[]
         };
+        let release_slice = if opts.dry_run {
+            projected_releases
+        } else {
+            &[]
+        };
         match deploy_skill_to_target_with_projected(
             store,
             skill_id,
             target_id,
             opts.clone(),
             batch_slice,
+            release_slice,
         ) {
             Ok(outcome) => {
                 if opts.dry_run {
@@ -2213,6 +2251,17 @@ fn plan_target_deploy(
     opts: &TargetDeployOptions,
     projected_additions: &[ProjectedBatchEntry],
 ) -> Result<UnifiedDeployPlan, AppError> {
+    plan_target_deploy_with_releases(store, skill, snapshot, opts, projected_additions, &[])
+}
+
+fn plan_target_deploy_with_releases(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    snapshot: &TargetPlanningSnapshot,
+    opts: &TargetDeployOptions,
+    projected_additions: &[ProjectedBatchEntry],
+    projected_releases: &[ProjectedSlotRelease],
+) -> Result<UnifiedDeployPlan, AppError> {
     let target = &snapshot.target;
     if !target.enabled {
         return Err(AppError::invalid_input(format!(
@@ -2407,9 +2456,21 @@ fn plan_target_deploy(
         "deploy",
     )?;
 
+    let released_dep_ids: HashSet<&str> = if opts.dry_run {
+        projected_releases
+            .iter()
+            .map(|r| r.deployment_id.as_str())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     // Check same-target slot collision + intra-batch dry-run slot collision (`CODEX-W8-W1-13`).
     let mut owned_dep: Option<DeploymentRecord> = None;
     for dep in &target_deployments {
+        if released_dep_ids.contains(dep.id.as_str()) {
+            continue;
+        }
         let same_slot = target_registry::same_target_relative_path(
             Some(skills_root),
             &dep.relative_path,
@@ -2505,7 +2566,7 @@ fn plan_target_deploy(
     let mut sibling_deps: Vec<DeploymentRecord> = Vec::new();
     let mut sibling_modes: HashSet<String> = HashSet::new();
     for dep in &all_deployments {
-        if dep.target_id == target.id {
+        if dep.target_id == target.id || released_dep_ids.contains(dep.id.as_str()) {
             continue;
         }
         if !skill_identity::same_physical_entry_non_waking(Path::new(&dep.target_path), &dest_path)
@@ -2640,15 +2701,33 @@ fn plan_target_deploy(
     // Resolve `global://<tool>` placeholder before collision checking (`R2-13`).
     let mut effective_target = target.clone();
     effective_target.skills_dir = effective_skills_dir.clone();
-    let identity_warnings = skill_identity::check_target_deploy_collisions_with_projected(
+    let dest_path_str = dest_path.to_string_lossy().to_string();
+    let path_is_projected_released = |candidate: &str| -> bool {
+        opts.dry_run
+            && projected_releases.iter().any(|r| {
+                target_registry::same_platform_path(&r.target_path, candidate)
+                    || skill_identity::same_physical_entry_non_waking(
+                        Path::new(&r.target_path),
+                        Path::new(candidate),
+                    )
+            })
+    };
+    let mut identity_warnings = skill_identity::check_target_deploy_collisions_with_projected(
         store,
         skill,
         &effective_target,
         &relative_path,
         projected_additions,
     )?;
+    if opts.dry_run && !projected_releases.is_empty() {
+        identity_warnings.retain(|w| !path_is_projected_released(&w.colliding_path));
+    }
 
-    let disk_state = classify_target_non_waking(&dest_path, Some(&central_dir))?;
+    let disk_state = if path_is_projected_released(&dest_path_str) {
+        sync_engine::TargetState::Absent
+    } else {
+        classify_target_non_waking(&dest_path, Some(&central_dir))?
+    };
 
     let effective_owner: Option<&DeploymentRecord> =
         owned_dep.as_ref().or_else(|| sibling_deps.first());
@@ -4032,11 +4111,15 @@ fn plan_target_undeploy_filtered(
                                 Path::new(&effective_skills_dir),
                             )
                         });
-                if matches_removed_path
-                    || (target.instance_key.is_none()
-                        && leg_under_this_root
-                        && !other_global_remains)
-                {
+                // In ID-filtered slot-exact mode (`only_deployment_ids.is_some()`),
+                // restrict legacy `skill_targets` cleanup strictly to physical path
+                // matches so an unrelated legacy slot at a different path survives
+                // (`CODEX-W9-W1-4`).
+                let allow_legacy_fallback = only_deployment_ids.is_none()
+                    && target.instance_key.is_none()
+                    && leg_under_this_root
+                    && !other_global_remains;
+                if matches_removed_path || allow_legacy_fallback {
                     Some(target.agent_key.clone())
                 } else {
                     None
@@ -9169,5 +9252,91 @@ mod tests {
         let empty: TargetDeployOptions =
             serde_json::from_str("{}").expect("empty object must deserialize to defaults");
         assert_eq!(empty, TargetDeployOptions::default());
+    }
+
+    #[test]
+    fn r2_item_e_id_filtered_undeploy_preserves_unrelated_legacy_skill_target_at_different_path() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let codex_skills = scratch.path().join("home").join(".codex").join("skills");
+        fs::create_dir_all(&codex_skills).unwrap();
+
+        let target = DeploymentTargetRecord {
+            id: target_registry::global_target_id("codex"),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "codex".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Codex".to_string(),
+            skills_dir: codex_skills.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "builtin".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&target).unwrap();
+
+        let skill = create_skill(&store, "sk-legacy-guard", "x-skill", "x-skill", "body");
+        let deployed = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let active_dep_id = deployed.deployment_id.expect("deployment_id");
+        let active_slot = codex_skills.join("x-skill");
+        assert!(active_slot.is_dir());
+
+        // Overwrite the legacy `skill_targets` row to point at an unrelated
+        // legacy slot `T/legacy/x-skill` (with a real directory on disk) while
+        // `T/x-skill` is the ONLY unified global deployment for this skill.
+        let legacy_slot = codex_skills.join("legacy").join("x-skill");
+        fs::create_dir_all(&legacy_slot).unwrap();
+        fs::write(legacy_slot.join("SKILL.md"), "---\nname: x-skill\n---\nlegacy copy\n").unwrap();
+        let legacy_slot_str = legacy_slot.to_string_lossy().to_string();
+        store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = 'codex'",
+                    rusqlite::params![&skill.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
+                     VALUES ('legacy-row-1', ?1, 'codex', ?2, 'copy', 'ok', 1, NULL, NULL)",
+                    rusqlite::params![&skill.id, &legacy_slot_str],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // Run ID-filtered slot-exact undeploy on `T/x-skill`: MUST remove
+        // `T/x-skill` and MUST preserve BOTH the legacy `skill_targets`
+        // row and the disk folder at `T/legacy/x-skill` (`CODEX-W9-W1-4`).
+        let outcome = undeploy_deployments_from_target(
+            &store,
+            &skill.id,
+            &target.id,
+            std::slice::from_ref(&active_dep_id),
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        assert!(outcome.ok && outcome.changed && outcome.removed_from_disk);
+        assert!(!active_slot.exists(), "requested slot T/x-skill must be removed");
+        assert!(
+            legacy_slot.join("SKILL.md").is_file(),
+            "unrelated legacy directory T/legacy/x-skill must survive ID-filtered undeploy"
+        );
+        let surviving_targets = store.get_targets_for_skill(&skill.id).unwrap();
+        let surviving_legacy = surviving_targets
+            .iter()
+            .find(|r| r.tool == "codex")
+            .expect("unrelated legacy skill_targets row must survive ID-filtered undeploy");
+        assert_eq!(surviving_legacy.target_path, legacy_slot_str);
     }
 }

@@ -1116,6 +1116,7 @@ pub fn preview_target_reconcile_impact(
     let mut planned_removals: Vec<String> = Vec::new();
     let mut planned_removal_seen: HashSet<String> = HashSet::new();
     let mut planned_removal_paths: Vec<String> = Vec::new();
+    let mut projected_releases: Vec<target_deploy::ProjectedSlotRelease> = Vec::new();
     let mut removal_slots_for_sim: Vec<(String, String)> = Vec::new(); // (skill_id, relative_path)
     let mut blocked_removals: Vec<TargetReconcileActionItem> = Vec::new();
 
@@ -1146,14 +1147,25 @@ pub fn preview_target_reconcile_impact(
                         if planned_removal_seen.insert(item.skill_id.clone()) {
                             planned_removals.push(item.skill_id.clone());
                         }
-                        if let Some(p) = outcome.target_path.or(tgt_path) {
-                            planned_removal_paths.push(p);
+                        // Only project physical slot release and Effective Load removal
+                        // when dry-run undeploy will actually remove the on-disk entry
+                        // (`removed_from_disk == true`). A DB-only ownership release where
+                        // a surviving reader keeps the directory on disk leaves physical
+                        // Effective Load unchanged (`CODEX-W9-W1-7`, `AGY-W9-W1-5`).
+                        if outcome.removed_from_disk {
+                            if let Some(p) = outcome.target_path.or(tgt_path) {
+                                projected_releases.push(target_deploy::ProjectedSlotRelease {
+                                    deployment_id: dep_id.clone(),
+                                    target_path: p.clone(),
+                                });
+                                planned_removal_paths.push(p);
+                            }
+                            let sim_rel = outcome
+                                .relative_path
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(rel_path);
+                            removal_slots_for_sim.push((item.skill_id.clone(), sim_rel));
                         }
-                        let sim_rel = outcome
-                            .relative_path
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(rel_path);
-                        removal_slots_for_sim.push((item.skill_id.clone(), sim_rel));
                     }
                 }
                 Err(err) => {
@@ -1256,7 +1268,7 @@ pub fn preview_target_reconcile_impact(
     let mut deploy_rel_by_skill: HashMap<String, String> = HashMap::new();
 
     if !reachable_missing_ids.is_empty() {
-        match target_deploy::batch_deploy_to_target(
+        match target_deploy::batch_deploy_to_target_with_projected_releases(
             store,
             &reachable_missing_ids,
             &target.id,
@@ -1264,6 +1276,7 @@ pub fn preview_target_reconcile_impact(
                 dry_run: true,
                 ..Default::default()
             },
+            &projected_releases,
         ) {
             Ok(batch) => {
                 for dep in batch.deployed {
@@ -1410,9 +1423,10 @@ pub fn preview_target_reconcile_impact(
             }
         }
 
-        let sim_target_id = matched_root
-            .and_then(|r| r.target_id.clone())
-            .or_else(|| Some(target.id.clone()));
+        let sim_target_id = match matched_root {
+            Some(r) => r.target_id.clone(),
+            None => Some(target.id.clone()),
+        };
         let sim_root_path = matched_root
             .and_then(|r| r.path.clone())
             .or_else(|| (!effective_dir.is_empty()).then(|| effective_dir.clone()));
@@ -1432,29 +1446,21 @@ pub fn preview_target_reconcile_impact(
             )
             .collect();
 
+        // Scope each simulated removal strictly to the selected target root
+        // (`sim_target_id` + `sim_root_path`) so multi-root surfaces carrying
+        // the same skill on multiple roots never pick an entry from another root
+        // (`CODEX-W9-W1-6`).
         let removals_sim: Vec<SimulatedSkillRemoval> = removal_slots_for_sim
             .iter()
             .map(|(sid, rel)| {
-                // Match the exact entry's `target_id` in `base.entries` if present
-                // so project roots with `target_id = None` or `project:*` match cleanly.
-                let entry_tid = base
-                    .entries
-                    .iter()
-                    .find(|e| {
-                        e.skill_id.as_deref() == Some(sid.as_str())
-                            && (rel.is_empty()
-                                || target_registry::normalize_relative_path(&e.relative_path)
-                                    == target_registry::normalize_relative_path(rel))
-                    })
-                    .and_then(|e| e.target_id.clone())
-                    .or_else(|| sim_target_id.clone());
                 let slug_or_id = if !rel.is_empty() {
                     rel.clone()
                 } else {
                     sid.clone()
                 };
                 SimulatedSkillRemoval {
-                    target_id: entry_tid,
+                    target_id: sim_target_id.clone(),
+                    root_path: sim_root_path.clone(),
                     slug_or_skill_id: slug_or_id,
                 }
             })
@@ -1508,8 +1514,16 @@ pub fn reconcile_target_presets(
     target_id: &str,
     opts: TargetReconcileOptions,
 ) -> Result<TargetReconcileResult, AppError> {
-    let _repo_lock = RepoLock::acquire_foreground("reconcile target presets")
-        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    // Dry-run planning must stay completely lock-free and write-free so it works
+    // against read-only stores without touching `.skills-manager.lock`.
+    let _repo_lock = if !opts.dry_run {
+        Some(
+            RepoLock::acquire_foreground("reconcile target presets")
+                .map_err(|err| AppError::io(format!("{err:#}")))?,
+        )
+    } else {
+        None
+    };
     reconcile_target_presets_locked(store, target_id, opts)
 }
 
@@ -1604,6 +1618,7 @@ fn reconcile_target_presets_locked(
     // Phase 1: Slot-exact active-only removals FIRST (`ExcludedPresent`, then
     // opt-in `AdHocExtra`), preserving `disabled_dir` and foreign slots
     // (`AGY-W9-W1-5`, `CODEX-W9-W1-4`).
+    let mut projected_releases: Vec<target_deploy::ProjectedSlotRelease> = Vec::new();
     for item in &drift.items {
         let is_excluded_removal = item.status == PresetSkillDriftStatus::ExcludedPresent;
         let is_prune_removal = opts.prune_extras && item.status == PresetSkillDriftStatus::AdHocExtra;
@@ -1630,13 +1645,22 @@ fn reconcile_target_presets_locked(
                 },
             ) {
                 Ok(outcome) => {
+                    let resolved_path = outcome.target_path.or(tgt_path);
+                    if opts.dry_run && outcome.removed_from_disk {
+                        if let Some(ref p) = resolved_path {
+                            projected_releases.push(target_deploy::ProjectedSlotRelease {
+                                deployment_id: dep_id.clone(),
+                                target_path: p.clone(),
+                            });
+                        }
+                    }
                     let rec = TargetReconcileActionItem {
                         skill_id: item.skill_id.clone(),
                         skill_name: item.skill_name.clone(),
                         action: action_label.to_string(),
                         deployment_id: outcome.deployment_id.or_else(|| Some(dep_id.clone())),
                         relative_path: outcome.relative_path.or(rel_path),
-                        target_path: outcome.target_path.or(tgt_path),
+                        target_path: resolved_path,
                         message: None,
                     };
                     if is_excluded_removal {
@@ -1685,7 +1709,7 @@ fn reconcile_target_presets_locked(
             .iter()
             .map(|i| (i.skill_id.as_str(), i.skill_name.as_str()))
             .collect();
-        match target_deploy::batch_deploy_to_target(
+        match target_deploy::batch_deploy_to_target_with_projected_releases(
             store,
             &missing_ids,
             &target.id,
@@ -1693,6 +1717,7 @@ fn reconcile_target_presets_locked(
                 dry_run: opts.dry_run,
                 ..Default::default()
             },
+            &projected_releases,
         ) {
             Ok(batch) => {
                 for outcome in batch.deployed {
@@ -1813,8 +1838,14 @@ pub fn reconcile_all_bound_targets(
     preset_id: Option<&str>,
     opts: TargetReconcileOptions,
 ) -> Result<Vec<TargetReconcileResult>, AppError> {
-    let _repo_lock = RepoLock::acquire_foreground("reconcile all bound targets")
-        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    let _repo_lock = if !opts.dry_run {
+        Some(
+            RepoLock::acquire_foreground("reconcile all bound targets")
+                .map_err(|err| AppError::io(format!("{err:#}")))?,
+        )
+    } else {
+        None
+    };
     let bindings = list_target_preset_bindings(store, None, preset_id)?;
     let target_ids: BTreeSet<String> = bindings.into_iter().map(|b| b.target_id).collect();
 
@@ -1848,8 +1879,14 @@ pub fn unbind_preset_from_target(
     allow_discard_copy_edits: bool,
     dry_run: bool,
 ) -> Result<UnbindPresetResult, AppError> {
-    let _repo_lock = RepoLock::acquire_foreground("unbind preset from target")
-        .map_err(|err| AppError::io(format!("{err:#}")))?;
+    let _repo_lock = if !dry_run {
+        Some(
+            RepoLock::acquire_foreground("unbind preset from target")
+                .map_err(|err| AppError::io(format!("{err:#}")))?,
+        )
+    } else {
+        None
+    };
     let target = store
         .get_deployment_target(target_id)
         .map_err(AppError::db)?
@@ -2228,15 +2265,22 @@ mod tests {
     use std::sync::MutexGuard;
     use tempfile::TempDir;
 
-    struct BindingsFixture {
-        // Drop store and temp directory BEFORE releasing the global test lock
-        // (`AGY-W9-W1-7`, `CODEX-W9-W1-15`).
-        store: SkillStore,
-        tmp: TempDir,
+    /// Constructed BEFORE any `set_test_*_override` or fallible setup step so a
+    /// panic mid-constructor still resets all 3 overrides before dropping the
+    /// global test lock (`AGY-W9-W1-7`, `CODEX-W9-W1-15`).
+    struct TestOverridesGuard {
         _lock: MutexGuard<'static, ()>,
     }
 
-    impl Drop for BindingsFixture {
+    impl TestOverridesGuard {
+        fn acquire() -> Self {
+            Self {
+                _lock: central_repo::test_base_dir_lock(),
+            }
+        }
+    }
+
+    impl Drop for TestOverridesGuard {
         fn drop(&mut self) {
             central_repo::set_test_base_dir_override(None);
             central_repo::set_test_home_dir_override(None);
@@ -2244,9 +2288,17 @@ mod tests {
         }
     }
 
+    struct BindingsFixture {
+        // Drop store and temp directory BEFORE clearing overrides and releasing
+        // the global test lock (`AGY-W9-W1-7`, `CODEX-W9-W1-15`).
+        store: SkillStore,
+        tmp: TempDir,
+        _guard: TestOverridesGuard,
+    }
+
     impl BindingsFixture {
         fn new() -> Self {
-            let lock = central_repo::test_base_dir_lock();
+            let guard = TestOverridesGuard::acquire();
             let tmp = tempfile::tempdir().unwrap();
             central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
             central_repo::set_test_config_path_override(Some(tmp.path().join("config/repo.json")));
@@ -2257,7 +2309,7 @@ mod tests {
             Self {
                 store,
                 tmp,
-                _lock: lock,
+                _guard: guard,
             }
         }
 
@@ -3188,10 +3240,44 @@ mod tests {
         .unwrap();
         set_target_skill_exclusion(&fx.store, &target2.id, "s-old-slot", true, Some("replaced"))
             .unwrap();
+        // AGY-W9-W1-5 + CODEX-W9-W1-7: impact preview, dry-run reconcile, and
+        // live reconcile must ALL agree on same-slot exclude-and-replace
+        // (`0` blocked conflicts, `1` deployed, `1` removed).
+        let swap_preview = preview_target_reconcile_impact(&fx.store, &target2.id, false).unwrap();
+        assert_eq!(swap_preview.target_status, "ready");
+        assert!(
+            swap_preview.blocked_additions.is_empty() && swap_preview.blocked_removals.is_empty(),
+            "impact preview must treat projected released slot as vacated: {swap_preview:?}"
+        );
+        assert_eq!(swap_preview.planned_removals, ["s-old-slot"]);
+        assert_eq!(swap_preview.planned_removal_paths.len(), 1);
+        assert_eq!(swap_preview.planned_additions, ["s-new-slot"]);
+
+        let swap_dry = reconcile_target_presets(
+            &fx.store,
+            &target2.id,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            swap_dry.ok && swap_dry.blocked.is_empty(),
+            "dry-run reconcile must treat projected released slot as vacated: {swap_dry:?}"
+        );
+        assert_eq!(swap_dry.undeployed.len(), 1);
+        assert_eq!(swap_dry.deployed.len(), 1);
+        // Dry-run must not mutate disk.
+        assert!(fs::read_to_string(dir2.join("same-slot/SKILL.md"))
+            .unwrap()
+            .contains("s-old-slot"));
+
         let swap_rec =
             reconcile_target_presets(&fx.store, &target2.id, TargetReconcileOptions::default())
                 .unwrap();
         assert!(swap_rec.ok, "undeploy-before-deploy must avoid TargetConflict: {swap_rec:?}");
+        assert!(swap_rec.blocked.is_empty());
         assert_eq!(swap_rec.undeployed.len(), 1);
         assert_eq!(swap_rec.deployed.len(), 1);
         assert!(fs::read_to_string(dir2.join("same-slot/SKILL.md"))
@@ -3366,5 +3452,483 @@ mod tests {
         assert_eq!(dis_preview.target_status, "target_disabled");
         assert!(dis_preview.planned_additions.is_empty());
         assert!(dis_preview.surface_impacts.is_empty());
+    }
+
+    #[test]
+    fn r2_item_b_dry_run_reconcile_and_unbind_never_create_repo_lock_and_work_read_only() {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s-dry-1");
+        fx.add_skill("s-dry-2");
+        fx.add_preset("p-dry", "Dry Preset", &["s-dry-1", "s-dry-2"]);
+        let (target, _dir) = fx.register_global_target("dry_agent", "Dry Agent");
+        bind_preset_to_target(&fx.store, &target.id, "p-dry").unwrap();
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-dry-1",
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+
+        // Remove any lock file created during fixture setup.
+        let lock_path = central_repo::base_dir().join(".skills-manager.lock");
+        if lock_path.exists() {
+            fs::remove_file(&lock_path).unwrap();
+        }
+        assert!(!lock_path.exists());
+
+        // 1. All 3 dry-run calls on regular store leave zero `.skills-manager.lock` file.
+        let rec_one = reconcile_target_presets(
+            &fx.store,
+            &target.id,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rec_one.dry_run && rec_one.deployed.len() == 1);
+        let rec_all = reconcile_all_bound_targets(
+            &fx.store,
+            None,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rec_all.len(), 1);
+        let unbind_dry =
+            unbind_preset_from_target(&fx.store, &target.id, "p-dry", false, false, true).unwrap();
+        assert!(unbind_dry.dry_run && unbind_dry.undeployed_skill_ids == ["s-dry-1"]);
+        assert!(
+            !lock_path.exists(),
+            "dry-run reconcile/unbind must NEVER create .skills-manager.lock"
+        );
+
+        // 2. All 3 dry-run calls also succeed on `SkillStore::open_read_only` with zero disk/DB writes.
+        let db_path = central_repo::db_path();
+        let db_bytes_before = fs::read(&db_path).unwrap();
+        let ro_store = SkillStore::open_read_only(&db_path).unwrap();
+
+        let ro_one = reconcile_target_presets(
+            &ro_store,
+            &target.id,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(ro_one.dry_run && ro_one.deployed.len() == 1);
+        let ro_all = reconcile_all_bound_targets(
+            &ro_store,
+            None,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ro_all.len(), 1);
+        let ro_unbind =
+            unbind_preset_from_target(&ro_store, &target.id, "p-dry", false, false, true).unwrap();
+        assert!(ro_unbind.dry_run && ro_unbind.undeployed_skill_ids == ["s-dry-1"]);
+        assert!(
+            !lock_path.exists(),
+            "read-only dry-run must NEVER create .skills-manager.lock"
+        );
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            db_bytes_before,
+            "read-only dry-run must leave SQLite file byte-identical"
+        );
+    }
+
+    #[test]
+    fn r2_item_d_surviving_reader_db_only_release_projects_zero_physical_effective_load_delta() {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s-shared-slot");
+        fx.add_preset("p-shared-slot", "Shared Slot", &["s-shared-slot"]);
+        fx.store.set_setting("disabled_tools", "[]").unwrap();
+
+        // Two targets pointing at the exact same physical `~/.claude/skills` dir.
+        let claude_dir = fx.tmp.path().join("home").join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let primary = DeploymentTargetRecord {
+            id: target_registry::global_target_id("claude_code"),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "claude_code".into(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Claude Code".into(),
+            skills_dir: claude_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "builtin".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let mirror = DeploymentTargetRecord {
+            id: "instance:claude_code:mirror".into(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "claude_code".into(),
+            instance_key: Some("mirror".into()),
+            project_id: None,
+            display_name: "Claude Code Mirror".into(),
+            skills_dir: claude_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&primary).unwrap();
+        fx.store.upsert_deployment_target(&mirror).unwrap();
+
+        // Deploy to both targets so `mirror` acts as a surviving reader on disk.
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-shared-slot",
+            &primary.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-shared-slot",
+            &mirror.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+
+        bind_preset_to_target(&fx.store, &primary.id, "p-shared-slot").unwrap();
+        set_target_skill_exclusion(&fx.store, &primary.id, "s-shared-slot", true, Some("db release"))
+            .unwrap();
+
+        let before_surface = effective_load::evaluate_surface(
+            &fx.store,
+            "claude_code",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: true,
+            },
+        )
+        .unwrap();
+        let preview = preview_target_reconcile_impact(&fx.store, &primary.id, false).unwrap();
+        assert_eq!(preview.planned_removals, ["s-shared-slot"]);
+        assert!(
+            preview.planned_removal_paths.is_empty(),
+            "DB-only release with surviving reader must not claim physical path removal: {:?}",
+            preview.planned_removal_paths
+        );
+        let impact = preview
+            .surface_impacts
+            .iter()
+            .find(|s| s.surface_id == "claude_code")
+            .expect("claude_code surface impact");
+        assert_eq!(
+            impact.delta.token_delta, 0,
+            "surviving reader keeps disk entry intact so physical token delta must be 0"
+        );
+        assert_eq!(impact.delta.before_tokens, before_surface.budget.total_tokens);
+        assert_eq!(impact.delta.after_tokens, before_surface.budget.total_tokens);
+
+        // Execute live reconcile and confirm actual post-reconcile surface matches preview verbatim.
+        let live =
+            reconcile_target_presets(&fx.store, &primary.id, TargetReconcileOptions::default())
+                .unwrap();
+        assert!(live.ok);
+        assert!(claude_dir.join("s-shared-slot/SKILL.md").is_file());
+        let after_surface = effective_load::evaluate_surface(
+            &fx.store,
+            "claude_code",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(after_surface.budget.total_tokens, impact.delta.after_tokens);
+    }
+
+    #[test]
+    fn r2_item_f_multi_root_surface_removal_preview_matches_actual_before_after_in_both_directions()
+    {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s-multi-root");
+        fx.add_preset("p-multi-root", "Multi Root", &["s-multi-root"]);
+        fx.store.set_setting("disabled_tools", "[]").unwrap();
+
+        let home = fx.tmp.path().join("home");
+        let shared_dir = home.join(".agents").join("skills");
+        let gemini_dir = home.join(".gemini").join("skills");
+        let claude_global_dir = home.join(".claude").join("skills");
+        let project_root = fx.tmp.path().join("multi-root-proj");
+        let claude_proj_dir = project_root.join(".claude").join("skills");
+        for d in [&shared_dir, &gemini_dir, &claude_global_dir, &claude_proj_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        fx.store
+            .insert_project(&crate::core::skill_store::ProjectRecord {
+                id: "proj-multi".into(),
+                name: "Multi Root Proj".into(),
+                path: project_root.to_string_lossy().to_string(),
+                workspace_type: "project".into(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                disabled_path: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let shared_target = DeploymentTargetRecord {
+            id: target_registry::SHARED_USER_AGENTS_TARGET_ID.into(),
+            kind: TargetKind::SharedDir,
+            agent_key: "shared_agents".into(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Shared Agents".into(),
+            skills_dir: shared_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "builtin".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let gemini_target = DeploymentTargetRecord {
+            id: target_registry::global_target_id("gemini_cli"),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "gemini_cli".into(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Gemini CLI".into(),
+            skills_dir: gemini_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "builtin".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let claude_global_target = DeploymentTargetRecord {
+            id: target_registry::global_target_id("claude_code"),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "claude_code".into(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Claude Code".into(),
+            skills_dir: claude_global_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "builtin".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let claude_proj_target = DeploymentTargetRecord {
+            id: target_registry::project_dir_target_id("proj-multi", ".claude/skills"),
+            kind: TargetKind::ProjectDir,
+            agent_key: "claude_code".into(),
+            instance_key: None,
+            project_id: Some("proj-multi".into()),
+            display_name: "Multi Root Proj (.claude/skills)".into(),
+            skills_dir: claude_proj_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        for t in [
+            &shared_target,
+            &gemini_target,
+            &claude_global_target,
+            &claude_proj_target,
+        ] {
+            fx.store.upsert_deployment_target(t).unwrap();
+        }
+
+        // Direction 1 (project -> global unshadow on `claude_code`):
+        // Deploy same skill to BOTH project `.claude/skills` (rank 0 winner)
+        // and global `~/.claude/skills` (rank 1 shadowed).
+        for tid in [&claude_proj_target.id, &claude_global_target.id] {
+            target_deploy::deploy_skill_to_target(
+                &fx.store,
+                "s-multi-root",
+                tid,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+        }
+        bind_preset_to_target(&fx.store, &claude_proj_target.id, "p-multi-root").unwrap();
+        set_target_skill_exclusion(
+            &fx.store,
+            &claude_proj_target.id,
+            "s-multi-root",
+            true,
+            Some("remove project override"),
+        )
+        .unwrap();
+
+        let proj_opts = EffectiveLoadOptions {
+            project_id: Some("proj-multi".into()),
+            include_vendor_tiers: true,
+        };
+        let claude_before =
+            effective_load::evaluate_surface(&fx.store, "claude_code", &proj_opts).unwrap();
+        assert_eq!(claude_before.counts.shadowed, 1);
+
+        let proj_preview =
+            preview_target_reconcile_impact(&fx.store, &claude_proj_target.id, false).unwrap();
+        let proj_delta = proj_preview
+            .surface_impacts
+            .iter()
+            .find(|s| s.surface_id == "claude_code")
+            .expect("claude_code surface impact")
+            .delta
+            .clone();
+        assert_eq!(
+            proj_delta.newly_unshadowed.len(),
+            1,
+            "removing higher-precedence project placement must unshadow global placement: {proj_delta:?}"
+        );
+        assert_eq!(
+            proj_delta.newly_unshadowed[0].target_id.as_deref(),
+            Some(claude_global_target.id.as_str())
+        );
+
+        reconcile_target_presets(
+            &fx.store,
+            &claude_proj_target.id,
+            TargetReconcileOptions::default(),
+        )
+        .unwrap();
+        let claude_after =
+            effective_load::evaluate_surface(&fx.store, "claude_code", &proj_opts).unwrap();
+        assert_eq!(claude_after.counts.shadowed, 0);
+        assert_eq!(claude_after.budget.total_tokens, proj_delta.after_tokens);
+
+        // Direction 2 (lower-precedence shadowed root vs higher-precedence winner on `gemini_cli`):
+        // Deploy same skill to BOTH `shared:user_agents` (`~/.agents/skills`, rank 0 winner)
+        // and `global:gemini_cli` (`~/.gemini/skills`, rank 1 shadowed).
+        for tid in [&shared_target.id, &gemini_target.id] {
+            target_deploy::deploy_skill_to_target(
+                &fx.store,
+                "s-multi-root",
+                tid,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            bind_preset_to_target(&fx.store, tid, "p-multi-root").unwrap();
+        }
+        let gem_opts = EffectiveLoadOptions {
+            project_id: None,
+            include_vendor_tiers: true,
+        };
+        let gem_before =
+            effective_load::evaluate_surface(&fx.store, "gemini_cli", &gem_opts).unwrap();
+        assert_eq!(gem_before.counts.shadowed, 1);
+
+        // 2a: Removing the SHADOWED lower-precedence `global:gemini_cli` copy must NOT
+        // remove the higher-precedence `shared:user_agents` winner (`newly_unshadowed` empty, `token_delta == 0`).
+        set_target_skill_exclusion(
+            &fx.store,
+            &gemini_target.id,
+            "s-multi-root",
+            true,
+            Some("drop shadowed copy"),
+        )
+        .unwrap();
+        let gem_shadowed_preview =
+            preview_target_reconcile_impact(&fx.store, &gemini_target.id, false).unwrap();
+        let gem_shadowed_delta = gem_shadowed_preview
+            .surface_impacts
+            .iter()
+            .find(|s| s.surface_id == "gemini_cli")
+            .expect("gemini_cli surface impact")
+            .delta
+            .clone();
+        assert!(
+            gem_shadowed_delta.newly_unshadowed.is_empty(),
+            "removing shadowed lower-precedence copy must NOT unshadow anything: {gem_shadowed_delta:?}"
+        );
+        assert_eq!(gem_shadowed_delta.token_delta, 0);
+        reconcile_target_presets(&fx.store, &gemini_target.id, TargetReconcileOptions::default())
+            .unwrap();
+        let gem_after_shadowed =
+            effective_load::evaluate_surface(&fx.store, "gemini_cli", &gem_opts).unwrap();
+        assert_eq!(gem_after_shadowed.counts.shadowed, 0);
+        assert_eq!(
+            gem_after_shadowed.budget.total_tokens,
+            gem_shadowed_delta.after_tokens
+        );
+
+        // 2b: Re-deploy to `global:gemini_cli`, then remove the higher-precedence
+        // `shared:user_agents` winner -> unshadows `global:gemini_cli`!
+        set_target_skill_exclusion(&fx.store, &gemini_target.id, "s-multi-root", false, None)
+            .unwrap();
+        reconcile_target_presets(&fx.store, &gemini_target.id, TargetReconcileOptions::default())
+            .unwrap();
+        set_target_skill_exclusion(
+            &fx.store,
+            &shared_target.id,
+            "s-multi-root",
+            true,
+            Some("drop shared winner"),
+        )
+        .unwrap();
+        let shared_winner_preview =
+            preview_target_reconcile_impact(&fx.store, &shared_target.id, false).unwrap();
+        let shared_winner_delta = shared_winner_preview
+            .surface_impacts
+            .iter()
+            .find(|s| s.surface_id == "gemini_cli")
+            .expect("gemini_cli surface impact")
+            .delta
+            .clone();
+        assert_eq!(
+            shared_winner_delta.newly_unshadowed.len(),
+            1,
+            "removing higher-precedence shared winner must unshadow global:gemini_cli: {shared_winner_delta:?}"
+        );
+        assert_eq!(
+            shared_winner_delta.newly_unshadowed[0].target_id.as_deref(),
+            Some(gemini_target.id.as_str())
+        );
+        reconcile_target_presets(&fx.store, &shared_target.id, TargetReconcileOptions::default())
+            .unwrap();
+        let gem_after_winner =
+            effective_load::evaluate_surface(&fx.store, "gemini_cli", &gem_opts).unwrap();
+        assert_eq!(gem_after_winner.counts.shadowed, 0);
+        assert_eq!(
+            gem_after_winner.budget.total_tokens,
+            shared_winner_delta.after_tokens
+        );
     }
 }

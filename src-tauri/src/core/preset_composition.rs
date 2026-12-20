@@ -1001,8 +1001,10 @@ fn mutate_preset_includes(
             sync_metadata::write_preset_includes_edit_unlocked(store, &pid, deferred_op)
         });
         if let Err(pub_err) = publish_res {
-            // Roll back SQLite and disk artifacts to exact pre-mutation state.
-            let _ = store.in_write_transaction(|conn| {
+            // Roll back SQLite and disk artifacts to exact pre-mutation state;
+            // surface any rollback failure explicitly so compensation never fails silently (`CODEX-W9-W1-1`).
+            let mut rollback_errs: Vec<String> = Vec::new();
+            if let Err(err) = store.in_write_transaction(|conn| {
                 conn.execute(
                     "DELETE FROM preset_includes WHERE preset_id = ?1",
                     params![pid],
@@ -1020,9 +1022,21 @@ fn mutate_preset_includes(
                     )?;
                 }
                 Ok(())
-            });
-            let _ = restore_snapshot_file(&includes_path, prior_includes_file.as_deref());
-            let _ = restore_snapshot_file(&deferred_path, prior_deferred.as_deref());
+            }) {
+                rollback_errs.push(format!("sqlite rollback failed: {err:#}"));
+            }
+            if let Err(err) = restore_snapshot_file(&includes_path, prior_includes_file.as_deref()) {
+                rollback_errs.push(format!("includes file restore failed: {err:#}"));
+            }
+            if let Err(err) = restore_snapshot_file(&deferred_path, prior_deferred.as_deref()) {
+                rollback_errs.push(format!("deferred edits restore failed: {err:#}"));
+            }
+            if !rollback_errs.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "{pub_err:#}; rollback errors: {}",
+                    rollback_errs.join("; ")
+                ));
+            }
             return Err(pub_err);
         }
         Ok(())
@@ -1258,7 +1272,7 @@ pub fn extract_shared_core_preset(
             .collect();
         let (prior_memberships, prior_toggles, prior_includes) = store.in_read_transaction(|conn| {
             let mut memberships: Vec<(String, String, i64, i32)> = Vec::new();
-            let mut toggles: Vec<(String, String, String, i32)> = Vec::new();
+            let mut toggles: Vec<(String, String, String, i32, i64)> = Vec::new();
             let mut includes: BTreeMap<String, Vec<PresetIncludeRecord>> = BTreeMap::new();
             for sid in &planned.eligible_source_ids {
                 let mut m_stmt = conn.prepare(
@@ -1281,7 +1295,7 @@ pub fn extract_shared_core_preset(
                 }
                 if sqlite_table_exists(conn, "scenario_skill_tools")? {
                     let mut t_stmt = conn.prepare(
-                        "SELECT scenario_id, skill_id, tool, enabled
+                        "SELECT scenario_id, skill_id, tool, enabled, updated_at
                          FROM scenario_skill_tools WHERE scenario_id = ?1",
                     )?;
                     let t_rows = t_stmt.query_map(params![sid], |row| {
@@ -1290,6 +1304,7 @@ pub fn extract_shared_core_preset(
                             row.get::<_, String>(1)?,
                             row.get::<_, String>(2)?,
                             row.get::<_, i32>(3)?,
+                            row.get::<_, i64>(4)?,
                         ))
                     })?;
                     for row in t_rows {
@@ -1325,13 +1340,17 @@ pub fn extract_shared_core_preset(
             )?;
         }
         for sid in &planned.eligible_source_ids {
+            let ss_dir = meta_dir.join("scenario-skills").join(sid);
+            if ss_dir.is_dir() {
+                for entry in fs::read_dir(&ss_dir)? {
+                    let entry = entry?;
+                    if entry.file_type()?.is_file() {
+                        record_path(entry.path())?;
+                    }
+                }
+            }
             for skid in &planned.extracted_skill_ids {
-                record_path(
-                    meta_dir
-                        .join("scenario-skills")
-                        .join(sid)
-                        .join(format!("{skid}.json")),
-                )?;
+                record_path(ss_dir.join(format!("{skid}.json")))?;
             }
             record_path(includes_file_path(sid)?)?;
         }
@@ -1437,7 +1456,8 @@ pub fn extract_shared_core_preset(
         })();
 
         if let Err(pub_err) = publish_res {
-            let _ = store.in_write_transaction(|conn| {
+            let mut rollback_errs: Vec<String> = Vec::new();
+            if let Err(err) = store.in_write_transaction(|conn| {
                 conn.execute("DELETE FROM scenarios WHERE id = ?1", params![new_core_id])?;
                 for (sid, skid, added_at, sort_order) in &prior_memberships {
                     conn.execute(
@@ -1447,11 +1467,11 @@ pub fn extract_shared_core_preset(
                     )?;
                 }
                 if sqlite_table_exists(conn, "scenario_skill_tools")? {
-                    for (sid, skid, tool, enabled) in &prior_toggles {
+                    for (sid, skid, tool, enabled, updated_at) in &prior_toggles {
                         conn.execute(
-                            "INSERT OR REPLACE INTO scenario_skill_tools (scenario_id, skill_id, tool, enabled)
-                             VALUES (?1, ?2, ?3, ?4)",
-                            params![sid, skid, tool, enabled],
+                            "INSERT OR REPLACE INTO scenario_skill_tools (scenario_id, skill_id, tool, enabled, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![sid, skid, tool, enabled, updated_at],
                         )?;
                     }
                 }
@@ -1474,12 +1494,24 @@ pub fn extract_shared_core_preset(
                     }
                 }
                 Ok(())
-            });
+            }) {
+                rollback_errs.push(format!("sqlite rollback failed: {err:#}"));
+            }
             for (path, prior) in &prior_files {
-                let _ = restore_snapshot_file(path, prior.as_deref());
+                if let Err(err) = restore_snapshot_file(path, prior.as_deref()) {
+                    rollback_errs.push(format!("restore {} failed: {err:#}", path.display()));
+                }
             }
             let _ = fs::remove_dir(meta_dir.join("scenario-skills").join(&new_core_id));
-            let _ = restore_snapshot_file(&deferred_path, prior_deferred.as_deref());
+            if let Err(err) = restore_snapshot_file(&deferred_path, prior_deferred.as_deref()) {
+                rollback_errs.push(format!("deferred edits restore failed: {err:#}"));
+            }
+            if !rollback_errs.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "{pub_err:#}; rollback errors: {}",
+                    rollback_errs.join("; ")
+                ));
+            }
             return Err(pub_err);
         }
 
@@ -2108,15 +2140,23 @@ mod tests {
     use std::sync::MutexGuard;
     use tempfile::TempDir;
 
-    struct CompositionFixture {
-        // Drop store and temp directory BEFORE releasing the global test lock
-        // (`AGY-W9-W1-7`, `CODEX-W9-W1-15`).
-        store: SkillStore,
-        _tmp: TempDir,
+    /// Constructed BEFORE any `set_test_*_override` call or fallible setup step
+    /// and stored LAST on the fixture struct so `store` and `tmp` drop first,
+    /// overrides reset even on constructor panic unwind, and `_lock` drops last
+    /// (`CODEX-W9-W1-15`).
+    struct TestOverridesGuard {
         _lock: MutexGuard<'static, ()>,
     }
 
-    impl Drop for CompositionFixture {
+    impl TestOverridesGuard {
+        fn acquire() -> Self {
+            Self {
+                _lock: central_repo::test_base_dir_lock(),
+            }
+        }
+    }
+
+    impl Drop for TestOverridesGuard {
         fn drop(&mut self) {
             central_repo::set_test_base_dir_override(None);
             central_repo::set_test_home_dir_override(None);
@@ -2124,9 +2164,15 @@ mod tests {
         }
     }
 
+    struct CompositionFixture {
+        store: SkillStore,
+        _tmp: TempDir,
+        _guard: TestOverridesGuard,
+    }
+
     impl CompositionFixture {
         fn new() -> Self {
-            let lock = central_repo::test_base_dir_lock();
+            let guard = TestOverridesGuard::acquire();
             let tmp = tempfile::tempdir().unwrap();
             central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
             central_repo::set_test_config_path_override(Some(tmp.path().join("config/repo.json")));
@@ -2136,7 +2182,7 @@ mod tests {
             Self {
                 store,
                 _tmp: tmp,
-                _lock: lock,
+                _guard: guard,
             }
         }
 
@@ -2423,7 +2469,41 @@ mod tests {
         }
         fx.add_preset("p-a", "Persona A", 0, &["shared-1", "shared-2", "only-a"]);
         fx.add_preset("p-b", "Persona B", 1, &["shared-1", "shared-2", "only-b"]);
+        // Seed a real `scenario_skill_tools` row (`updated_at = 17`) so SQLite
+        // rollback proves all 5 columns (including NOT NULL `updated_at`) restore
+        // cleanly without silently failing (`CODEX-W9-W1-1`).
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO scenario_skill_tools (scenario_id, skill_id, tool, enabled, updated_at)
+                     VALUES ('p-a', 'shared-1', 'claude_code', 1, 17)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         sync_metadata::write_all_from_db(&fx.store).unwrap();
+
+        let snapshot_meta = || -> BTreeMap<String, Vec<u8>> {
+            let root = sync_metadata::metadata_dir();
+            let mut out = BTreeMap::new();
+            if root.exists() {
+                for entry in walkdir::WalkDir::new(&root) {
+                    let entry = entry.unwrap();
+                    if entry.file_type().is_file() {
+                        let rel = entry
+                            .path()
+                            .strip_prefix(&root)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        out.insert(rel, fs::read(entry.path()).unwrap());
+                    }
+                }
+            }
+            out
+        };
+        let baseline_meta = snapshot_meta();
 
         // 1. Fail set_preset_includes at publication step 1 -> SQLite & disk stay empty.
         TEST_PUBLISH_STEP_COUNTER.with(|c| c.set(0));
@@ -2453,10 +2533,15 @@ mod tests {
                 err.message.contains("simulated metadata publication failure"),
                 "step {fail_step}: {err}"
             );
+            assert!(
+                !err.message.contains("rollback error"),
+                "step {fail_step} rollback itself must succeed without error: {err}"
+            );
 
-            // Reopen/reindex must see exact original state with zero leftover core preset.
+            // Assert IMMEDIATELY BEFORE any reindex that SQLite scenarios,
+            // direct memberships, `scenario_skill_tools` (including `updated_at = 17`),
+            // `preset_includes`, and portable `.skills-manager/` files are all intact!
             TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(None));
-            sync_metadata::reindex_from_metadata(&fx.store).unwrap();
             assert_eq!(fx.store.get_all_scenarios().unwrap().len(), 2);
             let mem_a: BTreeSet<String> = fx
                 .store
@@ -2479,9 +2564,30 @@ mod tests {
                 BTreeSet::from(["shared-1".into(), "shared-2".into(), "only-b".into()])
             );
             assert!(list_all_preset_includes(&fx.store).unwrap().is_empty());
+            let restored_toggle: (i64, i64) = fx
+                .store
+                .in_read_transaction(|conn| {
+                    conn.query_row(
+                        "SELECT enabled, updated_at FROM scenario_skill_tools
+                         WHERE scenario_id = 'p-a' AND skill_id = 'shared-1' AND tool = 'claude_code'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                })
+                .unwrap();
+            assert_eq!(
+                restored_toggle,
+                (1, 17),
+                "step {fail_step}: scenario_skill_tools row and updated_at must survive rollback"
+            );
+            assert_eq!(
+                snapshot_meta(),
+                baseline_meta,
+                "step {fail_step}: portable .skills-manager/ files must roll back byte-for-byte"
+            );
         }
 
-        // 3. Same-name retry now converges cleanly without duplicate-name rejection.
+        // 3. Immediate same-name retry (WITHOUT running reindex in between!) converges cleanly.
         let ok = extract_shared_core_preset(
             &fx.store,
             &ExtractCorePresetOptions {
@@ -2825,5 +2931,38 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn r2_item_g_test_overrides_guard_resets_all_overrides_on_setup_panic_unwind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = TestOverridesGuard::acquire();
+            central_repo::set_test_home_dir_override(Some(tmp.path().join("home")));
+            central_repo::set_test_config_path_override(Some(tmp.path().join("config/repo.json")));
+            central_repo::set_test_base_dir_override(Some(tmp.path().join("library")));
+            assert!(central_repo::base_dir_override_active());
+            assert!(central_repo::runtime_home_dir_override().is_some());
+            panic!("simulated setup panic after installing test overrides");
+        }));
+        assert!(panic_res.is_err());
+
+        // Re-acquire lock and verify ALL 3 overrides were reset cleanly by Drop.
+        let _lock = central_repo::test_base_dir_lock();
+        assert!(
+            !central_repo::base_dir_override_active(),
+            "base_dir override must be reset after setup panic unwind"
+        );
+        assert!(
+            central_repo::runtime_home_dir_override().is_none(),
+            "home_dir override must be reset after setup panic unwind"
+        );
+        // With base_dir + config_path overrides cleared, `base_dir()` hits the
+        // `sm-bcw` live-profile guard on `config folder`.
+        let config_panic = std::panic::catch_unwind(central_repo::base_dir);
+        assert!(
+            config_panic.is_err(),
+            "config_path override must be reset after setup panic unwind"
+        );
     }
 }

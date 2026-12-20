@@ -1914,7 +1914,11 @@ pub(crate) fn clone_into_unlocked(
     if let Err(e) = merge_backup(&backup, skills_dir) {
         return give_up(e.context("Failed to copy local skills into the clone"));
     }
-    if let Err(e) = super::clone_metadata_carry::carry_local_metadata(&backup, skills_dir) { return give_up(e); }
+    let pending_clone_remaps =
+        match super::clone_metadata_carry::carry_local_metadata(&backup, skills_dir) {
+            Ok(remaps) => remaps,
+            Err(e) => return give_up(e),
+        };
     // Last, so nothing that can fail comes after it.
     let local_copies = if diverging.is_empty() {
         None
@@ -1924,6 +1928,16 @@ pub(crate) fn clone_into_unlocked(
             Err(e) => return give_up(e),
         }
     };
+    // Persist confirmed first-connect ID remaps beside the DB only after the
+    // clone is committed on disk so rollback never leaves stale remap state.
+    if !pending_clone_remaps.is_empty() {
+        if let Err(e) = super::clone_metadata_carry::write_pending_clone_id_remaps(
+            skills_dir,
+            &pending_clone_remaps,
+        ) {
+            log::warn!("git clone: could not record pending clone ID remaps: {e:#}");
+        }
+    }
     // Every local entry is now in the clone, identical to the clone's copy,
     // or set aside, so the backup holds nothing else.
     if let Err(e) = std::fs::remove_dir_all(&backup) {

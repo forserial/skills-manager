@@ -19,19 +19,31 @@ use crate::core::{central_repo, git_backup};
 const SCHEMA: &[u8] =
     b"{\n  \"schema_version\": 1,\n  \"app_min_version\": \"2.0.0\",\n  \"created_by\": \"skills-manager\"\n}\n";
 
-struct Env {
-    tmp: tempfile::TempDir,
-    remote: PathBuf,
-    seed: PathBuf,
-    _guard: std::sync::MutexGuard<'static, ()>,
+struct TestOverridesGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
-impl Drop for Env {
+impl TestOverridesGuard {
+    fn acquire() -> Self {
+        Self {
+            _lock: central_repo::test_base_dir_lock(),
+        }
+    }
+}
+
+impl Drop for TestOverridesGuard {
     fn drop(&mut self) {
         central_repo::set_test_base_dir_override(None);
         central_repo::set_test_home_dir_override(None);
         central_repo::set_test_config_path_override(None);
     }
+}
+
+struct Env {
+    tmp: tempfile::TempDir,
+    remote: PathBuf,
+    seed: PathBuf,
+    _guard: TestOverridesGuard,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -51,7 +63,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn setup() -> Env {
-    let guard = central_repo::test_base_dir_lock();
+    let guard = TestOverridesGuard::acquire();
     let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("remote.git");
     let seed = tmp.path().join("seed");
@@ -734,4 +746,76 @@ fn r1_codex20_first_connect_clone_preserves_local_bindings_and_exclusions_across
         let name = entry.unwrap().file_name().to_string_lossy().to_string();
         assert!(!name.contains("binding") && !name.contains("exclusion"), "leaked {name}");
     }
+}
+
+/// Repair-Delta #2 (Item C): an ordinary `reindex_from_metadata` pull where a
+/// bound preset `id-old` ("Ops") was deleted and an unrelated preset `id-new`
+/// ("Ops") was created MUST NOT transfer `id-old`'s local target binding to
+/// `id-new`.
+#[test]
+fn r2_item_c_ordinary_reindex_same_name_delete_recreate_does_not_transfer_binding() {
+    let env = setup();
+    let local = env.local();
+    local.add_skill("s-ops", "s-ops", None);
+    local.add_preset("id-old", "Ops", &["s-ops"]);
+
+    let agent_dir = env.tmp.path().join("ops-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let target = crate::core::target_registry::DeploymentTargetRecord {
+        id: crate::core::target_registry::global_target_id("ops_agent"),
+        kind: crate::core::target_registry::TargetKind::GlobalAgent,
+        agent_key: "ops_agent".into(),
+        instance_key: None,
+        project_id: None,
+        display_name: "Ops Agent".into(),
+        skills_dir: agent_dir.to_string_lossy().to_string(),
+        disabled_dir: None,
+        recursive_scan: false,
+        sync_mode_override: None,
+        auto_link_identical: false,
+        discovery_source: "manual".into(),
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    local.store.upsert_deployment_target(&target).unwrap();
+    crate::core::preset_bindings::bind_preset_to_target(&local.store, &target.id, "id-old")
+        .unwrap();
+    local.write_metadata();
+
+    // Simulate an ordinary remote pull that deleted `id-old` ("Ops") and added
+    // a brand-new unrelated preset `id-new` ("Ops") without any first-connect clone.
+    let meta = local.skills.join(".skills-manager");
+    std::fs::remove_file(meta.join("scenarios").join("id-old.json")).unwrap();
+    let old_ss_dir = meta.join("scenario-skills").join("id-old");
+    if old_ss_dir.exists() {
+        std::fs::remove_dir_all(&old_ss_dir).unwrap();
+    }
+    std::fs::write(
+        meta.join("scenarios").join("id-new.json"),
+        preset_meta("id-new", "Ops"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(meta.join("scenario-skills").join("id-new")).unwrap();
+    std::fs::write(
+        meta.join("scenario-skills")
+            .join("id-new")
+            .join("s-ops.json"),
+        member_meta("id-new", "s-ops", 0),
+    )
+    .unwrap();
+
+    crate::core::sync_metadata::reindex_from_metadata(&local.store).unwrap();
+
+    let scenarios = local.store.get_all_scenarios().unwrap();
+    assert!(scenarios.iter().any(|s| s.id == "id-new"));
+    assert!(!scenarios.iter().any(|s| s.id == "id-old"));
+    let bindings =
+        crate::core::preset_bindings::list_target_preset_bindings(&local.store, Some(&target.id), None)
+            .unwrap();
+    assert!(
+        bindings.is_empty(),
+        "ordinary reindex must NEVER transfer binding from deleted id-old to unrelated same-name id-new: {bindings:?}"
+    );
 }
