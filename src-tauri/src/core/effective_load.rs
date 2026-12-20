@@ -15286,4 +15286,44 @@ stamp = 2026-12-19T08:30Z
             evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
         assert!(after_edit.budget.total_tokens > warm.budget.total_tokens);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_compare_effective_skill_paths_rejects_interior_nul_without_probes() {
+        let scratch = Scratch::new();
+        let long_skill = scratch.path().join("runneradmin_compare_skill");
+        let tilde_skill = scratch.path().join("my~compare-skill");
+        fs::create_dir_all(&long_skill).unwrap();
+        fs::create_dir_all(&tilde_skill).unwrap();
+        write_skill(&long_skill, "runneradmin-skill", "Valid skill", "");
+        write_skill(&tilde_skill, "tilde-skill", "Valid tilde skill", "");
+
+        let short_skill =
+            skill_identity::windows_short_path_for_test(&long_skill).unwrap_or_else(|| long_skill.clone());
+        let bad_short = format!("{}\0suffix", short_skill.display());
+        let bad_tilde = format!("{}\0suffix", tilde_skill.display());
+
+        let fs_log = skill_identity::FsAccessLogGuard::start();
+        let compared = compare_effective_skill_paths(&bad_short, &bad_tilde).unwrap();
+        let probed = fs_log.snapshot();
+
+        assert!(
+            !compared.left_exists && !compared.right_exists,
+            "interior NUL paths must not resolve to existing skill directories: {compared:?}"
+        );
+        assert!(!compared.identical_content);
+        assert_eq!(compared.comparison_status, "incomplete");
+        assert!(
+            compared
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.to_ascii_lowercase().contains("nul")),
+            "expected NUL invalid-input warning, got {:?}",
+            compared.warning
+        );
+        assert!(
+            probed.is_empty(),
+            "compare_effective_skill_paths must issue 0 FS probes on interior NUL paths: {probed:?}"
+        );
+    }
 }
