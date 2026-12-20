@@ -819,3 +819,221 @@ fn r2_item_c_ordinary_reindex_same_name_delete_recreate_does_not_transfer_bindin
         "ordinary reindex must NEVER transfer binding from deleted id-old to unrelated same-name id-new: {bindings:?}"
     );
 }
+
+/// Item C: a failed sidecar write for confirmed clone ID remaps rolls back
+/// `clone_into_unlocked` cleanly (preserving the local library and local policy),
+/// and retrying once writable carries bindings and exclusions cleanly.
+#[test]
+fn r2_item_c_sidecar_write_failure_rolls_back_clone_and_retry_carries_policy() {
+    let env = setup();
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (".skills-manager/skills/shared-a.json", skill_meta("shared-a", "shared")),
+        (".skills-manager/scenarios/work-a.json", preset_meta("work-a", "Work")),
+        (
+            ".skills-manager/scenario-skills/work-a/shared-a.json",
+            member_meta("work-a", "shared-a", 0),
+        ),
+    ]);
+
+    let local = env.local();
+    local.add_skill("shared-d", "shared", None);
+    local.add_preset("work-d", "Work", &["shared-d"]);
+
+    let agent_dir = env.tmp.path().join("sidecar-fail-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let target = crate::core::target_registry::DeploymentTargetRecord {
+        id: crate::core::target_registry::global_target_id("sidecar_fail_agent"),
+        kind: crate::core::target_registry::TargetKind::GlobalAgent,
+        agent_key: "sidecar_fail_agent".into(),
+        instance_key: None,
+        project_id: None,
+        display_name: "Sidecar Fail Agent".into(),
+        skills_dir: agent_dir.to_string_lossy().to_string(),
+        disabled_dir: None,
+        recursive_scan: false,
+        sync_mode_override: None,
+        auto_link_identical: false,
+        discovery_source: "manual".into(),
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    local.store.upsert_deployment_target(&target).unwrap();
+    crate::core::preset_bindings::bind_preset_to_target(&local.store, &target.id, "work-d")
+        .unwrap();
+    crate::core::preset_bindings::set_target_skill_exclusion(
+        &local.store,
+        &target.id,
+        "shared-d",
+        true,
+        Some("local rule"),
+    )
+    .unwrap();
+    local.write_metadata();
+
+    // Inject sidecar write failure by placing a directory at the unified sidecar path.
+    let sidecar_path = super::pending_clone_id_remaps_path();
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+
+    let err = local.connect_by_clone(env.remote_url()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Failed to persist confirmed clone ID remaps"),
+        "expected sidecar write failure, got: {err:#}"
+    );
+    // Rollback kept the local library intact (not converted to a git clone) and
+    // preserved local target bindings and exclusions untouched!
+    assert!(!local.skills.join(".git").exists());
+    assert!(local.skills.join("shared/SKILL.md").is_file());
+    assert_eq!(
+        crate::core::preset_bindings::list_target_preset_bindings(
+            &local.store,
+            Some(&target.id),
+            None
+        )
+        .unwrap()[0]
+            .preset_id,
+        "work-d"
+    );
+    assert_eq!(
+        crate::core::preset_bindings::list_target_preset_exclusions(
+            &local.store,
+            Some(&target.id)
+        )
+        .unwrap()[0]
+            .skill_id,
+        "shared-d"
+    );
+
+    // Clear the injected obstacle and retry: clone succeeds and carries local policy once.
+    std::fs::remove_dir_all(&sidecar_path).unwrap();
+    local.connect_by_clone(env.remote_url()).unwrap();
+    let bindings = crate::core::preset_bindings::list_target_preset_bindings(
+        &local.store,
+        Some(&target.id),
+        None,
+    )
+    .unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].preset_id, "work-a");
+    let exclusions = crate::core::preset_bindings::list_target_preset_exclusions(
+        &local.store,
+        Some(&target.id),
+    )
+    .unwrap();
+    assert_eq!(exclusions.len(), 1);
+    assert_eq!(exclusions[0].skill_id, "shared-a");
+    assert_eq!(exclusions[0].reason.as_deref(), Some("local rule"));
+    assert!(!sidecar_path.exists());
+}
+
+/// Item C: in external-store layouts (`skills_dir.parent() != central_repo::base_dir()`),
+/// producer and consumer share `central_repo::base_dir()/.skills-manager.clone-id-remaps.json`
+/// so local bindings and exclusions survive first-connect clone ID remapping.
+#[test]
+fn r2_item_c_external_store_layout_uses_unified_base_dir_sidecar() {
+    struct ExternalSkillsOverrideGuard;
+    impl Drop for ExternalSkillsOverrideGuard {
+        fn drop(&mut self) {
+            central_repo::set_runtime_skills_dir_override(None);
+        }
+    }
+
+    let env = setup();
+    let ext_base = env.tmp.path().join("external-base");
+    let ext_parent = env.tmp.path().join("external-workspace");
+    let ext_skills = ext_parent.join("my-skills-root");
+    std::fs::create_dir_all(&ext_base).unwrap();
+    std::fs::create_dir_all(&ext_skills).unwrap();
+    central_repo::set_test_home_dir_override(Some(env.tmp.path().join("home")));
+    central_repo::set_test_config_path_override(Some(env.tmp.path().join("config/repo.json")));
+    central_repo::set_test_base_dir_override(Some(ext_base.clone()));
+    let _ext_guard = ExternalSkillsOverrideGuard;
+    central_repo::set_runtime_skills_dir_override(Some(ext_skills.clone()));
+
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (".skills-manager/skills/shared-a.json", skill_meta("shared-a", "shared")),
+        (".skills-manager/scenarios/work-a.json", preset_meta("work-a", "Work")),
+        (
+            ".skills-manager/scenario-skills/work-a/shared-a.json",
+            member_meta("work-a", "shared-a", 0),
+        ),
+    ]);
+
+    let store = SkillStore::new(&central_repo::db_path()).unwrap();
+    let local = Local {
+        skills: ext_skills.clone(),
+        store,
+    };
+    assert_ne!(
+        ext_skills.parent().unwrap(),
+        central_repo::base_dir().as_path(),
+        "external-store layout must place skills_dir outside central_repo::base_dir()"
+    );
+    local.add_skill("shared-d", "shared", None);
+    local.add_preset("work-d", "Work", &["shared-d"]);
+
+    let agent_dir = env.tmp.path().join("ext-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let target = crate::core::target_registry::DeploymentTargetRecord {
+        id: crate::core::target_registry::global_target_id("ext_agent"),
+        kind: crate::core::target_registry::TargetKind::GlobalAgent,
+        agent_key: "ext_agent".into(),
+        instance_key: None,
+        project_id: None,
+        display_name: "External Store Agent".into(),
+        skills_dir: agent_dir.to_string_lossy().to_string(),
+        disabled_dir: None,
+        recursive_scan: false,
+        sync_mode_override: None,
+        auto_link_identical: false,
+        discovery_source: "manual".into(),
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    local.store.upsert_deployment_target(&target).unwrap();
+    crate::core::preset_bindings::bind_preset_to_target(&local.store, &target.id, "work-d")
+        .unwrap();
+    crate::core::preset_bindings::set_target_skill_exclusion(
+        &local.store,
+        &target.id,
+        "shared-d",
+        true,
+        Some("ext keep off"),
+    )
+    .unwrap();
+    local.write_metadata();
+
+    local.connect_by_clone(env.remote_url()).unwrap();
+
+    assert!(
+        !ext_parent.join(".skills-manager.clone-id-remaps.json").exists(),
+        "sidecar must NEVER be written beside external skills_dir.parent()"
+    );
+    assert!(
+        !super::pending_clone_id_remaps_path().exists(),
+        "unified base_dir sidecar must be consumed cleanly after reindex"
+    );
+    let bindings = crate::core::preset_bindings::list_target_preset_bindings(
+        &local.store,
+        Some(&target.id),
+        None,
+    )
+    .unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].preset_id, "work-a");
+    let exclusions = crate::core::preset_bindings::list_target_preset_exclusions(
+        &local.store,
+        Some(&target.id),
+    )
+    .unwrap();
+    assert_eq!(exclusions.len(), 1);
+    assert_eq!(exclusions[0].skill_id, "shared-a");
+    assert_eq!(exclusions[0].reason.as_deref(), Some("ext keep off"));
+}

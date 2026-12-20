@@ -76,25 +76,27 @@ impl PendingCloneIdRemaps {
     }
 }
 
-fn pending_remaps_path_for_skills_dir(skills_dir: &Path) -> PathBuf {
-    skills_dir
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(central_repo::base_dir)
-        .join(PENDING_CLONE_REMAPS_FILE)
-}
-
+/// Unified DB-scoped path for confirmed first-connect clone ID remaps.
+/// Both producer (`git_backup::clone_into_unlocked`) and consumer
+/// (`sync_metadata::reindex_from_metadata_once`) derive this from
+/// `central_repo::base_dir()` so external-store layouts where
+/// `skills_dir.parent() != base_dir()` never diverge.
 pub(crate) fn pending_clone_id_remaps_path() -> PathBuf {
     central_repo::base_dir().join(PENDING_CLONE_REMAPS_FILE)
 }
 
-pub(crate) fn write_pending_clone_id_remaps(
-    skills_dir: &Path,
-    remaps: &PendingCloneIdRemaps,
-) -> Result<()> {
-    let path = pending_remaps_path_for_skills_dir(skills_dir);
+pub(crate) fn write_pending_clone_id_remaps(remaps: &PendingCloneIdRemaps) -> Result<()> {
     if remaps.is_empty() {
         return Ok(());
+    }
+    let path = pending_clone_id_remaps_path();
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if !meta.is_file() {
+            bail!(
+                "Cannot write clone ID remaps to {}: target exists and is not a regular file",
+                path.display()
+            );
+        }
     }
     let out = PendingCloneIdRemaps {
         schema_version: PENDING_CLONE_REMAPS_SCHEMA_VERSION,
@@ -102,6 +104,15 @@ pub(crate) fn write_pending_clone_id_remaps(
         preset_id_remaps: remaps.preset_id_remaps.clone(),
     };
     sync_metadata::atomic_write_json(&path, &out)
+}
+
+pub(crate) fn clear_pending_clone_id_remaps() -> Result<()> {
+    let path = pending_clone_id_remaps_path();
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub(crate) fn read_pending_clone_id_remaps() -> Result<PendingCloneIdRemaps> {

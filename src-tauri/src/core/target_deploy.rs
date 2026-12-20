@@ -823,14 +823,23 @@ fn acquire_target_lock_and_reload(
     )))
 }
 
-/// A slot whose removal passed dry-run preflight with physical disk removal
-/// (`removed_from_disk == true`), passed into batch dry-run deploy planning so
-/// simultaneous exclude-and-replace plans match live execution (`AGY-W9-W1-5`,
-/// `CODEX-W9-W1-7`).
+/// A slot whose removal passed dry-run preflight, passed into batch dry-run
+/// deploy planning so simultaneous exclude-and-replace plans match live
+/// execution (`AGY-W9-W1-5`, `CODEX-W9-W1-7`).
+///
+/// Separates DB-row release (`deployment_id`) from physical disk removal
+/// (`physical_removed`):
+/// - Always skips `deployment_id` in DB slot/ownership checks (so an excluded
+///   stale row whose directory is already absent on disk does not block a
+///   replacement).
+/// - Treats on-disk occupancy and frontmatter collisions at `target_path` as
+///   vacated ONLY when `physical_removed == true` (so a genuine surviving
+///   sibling reader keeping the directory on disk is still respected).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectedSlotRelease {
     pub deployment_id: String,
     pub target_path: String,
+    pub physical_removed: bool,
 }
 
 /// Deploy a managed library skill to any registered `deployment_targets.id`.
@@ -2705,11 +2714,12 @@ fn plan_target_deploy_with_releases(
     let path_is_projected_released = |candidate: &str| -> bool {
         opts.dry_run
             && projected_releases.iter().any(|r| {
-                target_registry::same_platform_path(&r.target_path, candidate)
-                    || skill_identity::same_physical_entry_non_waking(
-                        Path::new(&r.target_path),
-                        Path::new(candidate),
-                    )
+                r.physical_removed
+                    && (target_registry::same_platform_path(&r.target_path, candidate)
+                        || skill_identity::same_physical_entry_non_waking(
+                            Path::new(&r.target_path),
+                            Path::new(candidate),
+                        ))
             })
     };
     let mut identity_warnings = skill_identity::check_target_deploy_collisions_with_projected(

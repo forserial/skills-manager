@@ -1147,17 +1147,24 @@ pub fn preview_target_reconcile_impact(
                         if planned_removal_seen.insert(item.skill_id.clone()) {
                             planned_removals.push(item.skill_id.clone());
                         }
-                        // Only project physical slot release and Effective Load removal
-                        // when dry-run undeploy will actually remove the on-disk entry
-                        // (`removed_from_disk == true`). A DB-only ownership release where
-                        // a surviving reader keeps the directory on disk leaves physical
-                        // Effective Load unchanged (`CODEX-W9-W1-7`, `AGY-W9-W1-5`).
+                        let resolved_path = outcome.target_path.or(tgt_path);
+                        // Separate DB-row release from physical disk removal so
+                        // stale active rows whose disk slot is already absent
+                        // release their DB slot in Phase 2 dry-run planning
+                        // while genuine surviving readers on disk are never
+                        // misclassified as `TargetState::Absent` (`CODEX-W9-W1-7`).
+                        if outcome.removed_db_record || outcome.removed_from_disk {
+                            projected_releases.push(target_deploy::ProjectedSlotRelease {
+                                deployment_id: dep_id.clone(),
+                                target_path: resolved_path.clone().unwrap_or_default(),
+                                physical_removed: outcome.removed_from_disk,
+                            });
+                        }
+                        // Only project physical path removal and Effective Load
+                        // delta when dry-run undeploy will actually remove the
+                        // on-disk entry (`removed_from_disk == true`).
                         if outcome.removed_from_disk {
-                            if let Some(p) = outcome.target_path.or(tgt_path) {
-                                projected_releases.push(target_deploy::ProjectedSlotRelease {
-                                    deployment_id: dep_id.clone(),
-                                    target_path: p.clone(),
-                                });
+                            if let Some(p) = resolved_path {
                                 planned_removal_paths.push(p);
                             }
                             let sim_rel = outcome
@@ -1646,13 +1653,12 @@ fn reconcile_target_presets_locked(
             ) {
                 Ok(outcome) => {
                     let resolved_path = outcome.target_path.or(tgt_path);
-                    if opts.dry_run && outcome.removed_from_disk {
-                        if let Some(ref p) = resolved_path {
-                            projected_releases.push(target_deploy::ProjectedSlotRelease {
-                                deployment_id: dep_id.clone(),
-                                target_path: p.clone(),
-                            });
-                        }
+                    if opts.dry_run && (outcome.removed_db_record || outcome.removed_from_disk) {
+                        projected_releases.push(target_deploy::ProjectedSlotRelease {
+                            deployment_id: dep_id.clone(),
+                            target_path: resolved_path.clone().unwrap_or_default(),
+                            physical_removed: outcome.removed_from_disk,
+                        });
                     }
                     let rec = TargetReconcileActionItem {
                         skill_id: item.skill_id.clone(),
@@ -3658,6 +3664,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(after_surface.budget.total_tokens, impact.delta.after_tokens);
+
+        // Now verify that with `mirror` still owning `s-shared-slot` on disk,
+        // adding a DIFFERENT skill occupying the same folder slug `s-shared-slot`
+        // is STILL blocked across preview, dry-run, and live reconcile (because
+        // `physical_removed == false` must never treat a surviving reader's slot
+        // as `TargetState::Absent`).
+        let alt_dir = central_repo::skills_dir()
+            .join("alt-parent")
+            .join("s-shared-slot");
+        fs::create_dir_all(&alt_dir).unwrap();
+        fs::write(alt_dir.join("SKILL.md"), "---\nname: s-shared-slot-alt\n---\n").unwrap();
+        let alt_hash = crate::core::content_hash::hash_directory(&alt_dir).ok();
+        fx.store
+            .insert_skill(&SkillRecord {
+                id: "s-shared-slot-alt".into(),
+                name: "s-shared-slot-alt".into(),
+                description: None,
+                source_type: "local".into(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: alt_dir.to_string_lossy().to_string(),
+                content_hash: alt_hash,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".into(),
+                update_status: "local_only".into(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-shared-slot",
+            &primary.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        fx.store
+            .add_skill_to_scenario("p-shared-slot", "s-shared-slot-alt")
+            .unwrap();
+
+        let alt_preview = preview_target_reconcile_impact(&fx.store, &primary.id, false).unwrap();
+        assert!(
+            alt_preview.planned_additions.is_empty(),
+            "surviving reader must block same-slot replacement in preview: {alt_preview:?}"
+        );
+        assert!(
+            alt_preview
+                .blocked_additions
+                .iter()
+                .any(|b| b.skill_id == "s-shared-slot-alt" && b.action == "blocked_conflict"),
+            "expected blocked_conflict for s-shared-slot-alt in preview: {alt_preview:?}"
+        );
+        let alt_dry = reconcile_target_presets(
+            &fx.store,
+            &primary.id,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!alt_dry.ok && alt_dry.deployed.is_empty());
+        assert!(alt_dry
+            .blocked
+            .iter()
+            .any(|b| b.skill_id == "s-shared-slot-alt" && b.action == "blocked_conflict"));
+        assert!(fs::read_to_string(claude_dir.join("s-shared-slot/SKILL.md"))
+            .unwrap()
+            .contains("s-shared-slot"));
     }
 
     #[test]
@@ -3930,5 +4011,104 @@ mod tests {
             gem_after_winner.budget.total_tokens,
             shared_winner_delta.after_tokens
         );
+    }
+
+    #[test]
+    fn r2_item_d_stale_active_row_with_already_absent_slot_allows_replacement_in_all_paths() {
+        let fx = BindingsFixture::new();
+        let old_dir = central_repo::skills_dir().join("old-stale").join("same-slot");
+        let new_dir = central_repo::skills_dir().join("new-stale").join("same-slot");
+        for (id, d) in [("s-stale-old", &old_dir), ("s-stale-new", &new_dir)] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("SKILL.md"), format!("---\nname: {id}\n---\n")).unwrap();
+            let hash = crate::core::content_hash::hash_directory(d).ok();
+            fx.store
+                .insert_skill(&SkillRecord {
+                    id: id.into(),
+                    name: id.into(),
+                    description: None,
+                    source_type: "local".into(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: d.to_string_lossy().to_string(),
+                    content_hash: hash,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".into(),
+                    update_status: "local_only".into(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+
+        let (target, dir) = fx.register_global_target("stale_slot_agent", "Stale Slot Agent");
+        fx.add_preset("p-stale-swap", "Stale Swap", &["s-stale-old", "s-stale-new"]);
+        bind_preset_to_target(&fx.store, &target.id, "p-stale-swap").unwrap();
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-stale-old",
+            &target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(dir.join("same-slot/SKILL.md").is_file());
+
+        // Externally remove the deployed directory while leaving the active SQLite
+        // deployment row intact, then exclude `s-stale-old` so `s-stale-new`
+        // should replace the slot in one pass.
+        fs::remove_dir_all(dir.join("same-slot")).unwrap();
+        set_target_skill_exclusion(&fx.store, &target.id, "s-stale-old", true, Some("replaced"))
+            .unwrap();
+
+        // 1. Impact preview: 0 blocked conflicts, replacement planned, and 0 physical
+        //    removal paths reported for the already-absent slot.
+        let preview = preview_target_reconcile_impact(&fx.store, &target.id, false).unwrap();
+        assert_eq!(preview.target_status, "ready");
+        assert!(
+            preview.blocked_additions.is_empty() && preview.blocked_removals.is_empty(),
+            "stale absent slot must not block replacement in impact preview: {preview:?}"
+        );
+        assert_eq!(preview.planned_removals, ["s-stale-old"]);
+        assert!(
+            preview.planned_removal_paths.is_empty(),
+            "already-absent slot must report 0 physical removal paths: {:?}",
+            preview.planned_removal_paths
+        );
+        assert_eq!(preview.planned_additions, ["s-stale-new"]);
+
+        // 2. Dry-run reconcile agrees verbatim (0 blocked, 1 undeployed DB row, 1 deployed).
+        let dry = reconcile_target_presets(
+            &fx.store,
+            &target.id,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            dry.ok && dry.blocked.is_empty(),
+            "stale absent slot must not block replacement in dry-run reconcile: {dry:?}"
+        );
+        assert_eq!(dry.undeployed.len(), 1);
+        assert_eq!(dry.deployed.len(), 1);
+        assert!(!dir.join("same-slot").exists());
+
+        // 3. Live reconcile agrees verbatim and writes `s-stale-new` to disk.
+        let live =
+            reconcile_target_presets(&fx.store, &target.id, TargetReconcileOptions::default())
+                .unwrap();
+        assert!(live.ok && live.blocked.is_empty(), "{live:?}");
+        assert_eq!(live.undeployed.len(), 1);
+        assert_eq!(live.deployed.len(), 1);
+        assert!(fs::read_to_string(dir.join("same-slot/SKILL.md"))
+            .unwrap()
+            .contains("s-stale-new"));
     }
 }

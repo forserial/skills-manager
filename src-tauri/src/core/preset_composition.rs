@@ -1322,37 +1322,62 @@ pub fn extract_shared_core_preset(
         let meta_dir = sync_metadata::metadata_dir();
         let deferred_path = sync_metadata::deferred_edits_path();
         let prior_deferred = snapshot_regular_file(&deferred_path)?;
-        let mut prior_files: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-        let mut record_path = |p: PathBuf| -> Result<()> {
-            if !prior_files.iter().any(|(existing, _)| existing == &p) {
-                let snap = snapshot_regular_file(&p)?;
-                prior_files.push((p, snap));
-            }
-            Ok(())
-        };
-        record_path(meta_dir.join("scenarios").join(format!("{new_core_id}.json")))?;
-        for skid in &planned.extracted_skill_ids {
-            record_path(
-                meta_dir
-                    .join("scenario-skills")
-                    .join(&new_core_id)
-                    .join(format!("{skid}.json")),
-            )?;
-        }
-        for sid in &planned.eligible_source_ids {
-            let ss_dir = meta_dir.join("scenario-skills").join(sid);
-            if ss_dir.is_dir() {
-                for entry in fs::read_dir(&ss_dir)? {
-                    let entry = entry?;
-                    if entry.file_type()?.is_file() {
-                        record_path(entry.path())?;
+
+        // Recursively snapshot every existing regular file and directory under
+        // `.skills-manager/scenarios/` and `.skills-manager/scenario-skills/`
+        // (including non-canonical 2-level membership paths such as
+        // `scenario-skills/imported/member.json`) plus all affected
+        // `fork-preset-includes.*.json` files so rollback restores exact pre-op
+        // state byte-for-byte without losing any portable record (`CODEX-W9-W1-1`).
+        let mut prior_tree_files: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+        let mut prior_tree_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        let snapshot_roots = [
+            meta_dir.join("scenarios"),
+            meta_dir.join("scenario-skills"),
+        ];
+        for root in &snapshot_roots {
+            if let Ok(meta) = fs::symlink_metadata(root) {
+                if meta.is_dir() {
+                    prior_tree_dirs.insert(root.clone());
+                    for entry in walkdir::WalkDir::new(root) {
+                        let entry = entry?;
+                        let path = entry.path().to_path_buf();
+                        let ft = entry.file_type();
+                        if ft.is_dir() {
+                            prior_tree_dirs.insert(path);
+                        } else if ft.is_file() {
+                            prior_tree_files.insert(path.clone(), fs::read(&path)?);
+                        }
                     }
                 }
             }
-            for skid in &planned.extracted_skill_ids {
-                record_path(ss_dir.join(format!("{skid}.json")))?;
+        }
+
+        let mut prior_include_files: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+        let mut record_include_path = |p: PathBuf| -> Result<()> {
+            if !prior_include_files.iter().any(|(existing, _)| existing == &p) {
+                let snap = snapshot_regular_file(&p)?;
+                prior_include_files.push((p, snap));
             }
-            record_path(includes_file_path(sid)?)?;
+            Ok(())
+        };
+        if let Ok(meta) = fs::symlink_metadata(&meta_dir) {
+            if meta.is_dir() {
+                for entry in fs::read_dir(&meta_dir)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.starts_with(INCLUDES_FILE_PREFIX)
+                        && name_str.ends_with(INCLUDES_FILE_SUFFIX)
+                    {
+                        record_include_path(entry.path())?;
+                    }
+                }
+            }
+        }
+        record_include_path(includes_file_path(&new_core_id)?)?;
+        for sid in &planned.eligible_source_ids {
+            record_include_path(includes_file_path(sid)?)?;
         }
 
         store.in_write_transaction(|conn| {
@@ -1497,12 +1522,42 @@ pub fn extract_shared_core_preset(
             }) {
                 rollback_errs.push(format!("sqlite rollback failed: {err:#}"));
             }
-            for (path, prior) in &prior_files {
+            for (path, bytes) in &prior_tree_files {
+                if let Err(err) = restore_snapshot_file(path, Some(bytes.as_slice())) {
+                    rollback_errs.push(format!("restore {} failed: {err:#}", path.display()));
+                }
+            }
+            // Remove any files and newly-created empty directories introduced
+            // under `scenarios/` and `scenario-skills/` during the failed publish.
+            for root in &snapshot_roots {
+                if !root.is_dir() {
+                    continue;
+                }
+                let mut extra_dirs: Vec<PathBuf> = Vec::new();
+                for entry in walkdir::WalkDir::new(root).contents_first(true) {
+                    let Ok(entry) = entry else {
+                        continue;
+                    };
+                    let path = entry.path().to_path_buf();
+                    let ft = entry.file_type();
+                    if ft.is_file() && !prior_tree_files.contains_key(&path) {
+                        if let Err(err) = remove_if_present(&path) {
+                            rollback_errs
+                                .push(format!("remove extra {} failed: {err:#}", path.display()));
+                        }
+                    } else if ft.is_dir() && !prior_tree_dirs.contains(&path) {
+                        extra_dirs.push(path);
+                    }
+                }
+                for dir in extra_dirs {
+                    let _ = fs::remove_dir(&dir);
+                }
+            }
+            for (path, prior) in &prior_include_files {
                 if let Err(err) = restore_snapshot_file(path, prior.as_deref()) {
                     rollback_errs.push(format!("restore {} failed: {err:#}", path.display()));
                 }
             }
-            let _ = fs::remove_dir(meta_dir.join("scenario-skills").join(&new_core_id));
             if let Err(err) = restore_snapshot_file(&deferred_path, prior_deferred.as_deref()) {
                 rollback_errs.push(format!("deferred edits restore failed: {err:#}"));
             }
@@ -2484,6 +2539,22 @@ mod tests {
             .unwrap();
         sync_metadata::write_all_from_db(&fx.store).unwrap();
 
+        // Relocate `p-a/shared-1`'s membership JSON to a supported non-canonical
+        // 2-level path (`scenario-skills/imported/member.json`) to prove rollback
+        // restores payload-identified non-canonical files byte-for-byte
+        // (`CODEX-W9-W1-1`).
+        let meta_root = sync_metadata::metadata_dir();
+        let canonical_member = meta_root
+            .join("scenario-skills")
+            .join("p-a")
+            .join("shared-1.json");
+        let imported_dir = meta_root.join("scenario-skills").join("imported");
+        let imported_member = imported_dir.join("member.json");
+        fs::create_dir_all(&imported_dir).unwrap();
+        let imported_bytes = fs::read(&canonical_member).unwrap();
+        fs::write(&imported_member, &imported_bytes).unwrap();
+        fs::remove_file(&canonical_member).unwrap();
+
         let snapshot_meta = || -> BTreeMap<String, Vec<u8>> {
             let root = sync_metadata::metadata_dir();
             let mut out = BTreeMap::new();
@@ -2540,7 +2611,8 @@ mod tests {
 
             // Assert IMMEDIATELY BEFORE any reindex that SQLite scenarios,
             // direct memberships, `scenario_skill_tools` (including `updated_at = 17`),
-            // `preset_includes`, and portable `.skills-manager/` files are all intact!
+            // `preset_includes`, and portable `.skills-manager/` files (including
+            // non-canonical `scenario-skills/imported/member.json`) are all intact!
             TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(None));
             assert_eq!(fx.store.get_all_scenarios().unwrap().len(), 2);
             let mem_a: BTreeSet<String> = fx
@@ -2581,11 +2653,48 @@ mod tests {
                 "step {fail_step}: scenario_skill_tools row and updated_at must survive rollback"
             );
             assert_eq!(
+                fs::read(&imported_member).unwrap(),
+                imported_bytes,
+                "step {fail_step}: non-canonical scenario-skills/imported/member.json must restore byte-for-byte"
+            );
+            assert_eq!(
                 snapshot_meta(),
                 baseline_meta,
                 "step {fail_step}: portable .skills-manager/ files must roll back byte-for-byte"
             );
         }
+
+        // 2b. Verify a reindex on the rolled-back state still retains `p-a/shared-1`
+        //     from the restored non-canonical `scenario-skills/imported/member.json`.
+        sync_metadata::reindex_from_metadata(&fx.store).unwrap();
+        let mem_a_after_reindex: BTreeSet<String> = fx
+            .store
+            .get_skill_ids_for_scenario("p-a")
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert!(
+            mem_a_after_reindex.contains("shared-1"),
+            "p-a must retain shared-1 after reindex following rollback: {mem_a_after_reindex:?}"
+        );
+
+        // 2c. Trigger one more step-4 failure and IMMEDIATELY retry with the same
+        //     name WITHOUT running reindex in between!
+        TEST_PUBLISH_STEP_COUNTER.with(|c| c.set(0));
+        TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(Some(4)));
+        assert!(extract_shared_core_preset(
+            &fx.store,
+            &ExtractCorePresetOptions {
+                name: "shared-core".to_string(),
+                description: None,
+                icon: None,
+                source_preset_ids: vec!["p-a".into(), "p-b".into()],
+                min_overlap: None,
+                dry_run: false,
+            },
+        )
+        .is_err());
+        TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(None));
 
         // 3. Immediate same-name retry (WITHOUT running reindex in between!) converges cleanly.
         let ok = extract_shared_core_preset(
