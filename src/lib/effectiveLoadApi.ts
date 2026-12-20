@@ -206,6 +206,9 @@ export interface EffectiveSkillEntryDto {
   is_foreign_replaced: boolean;
   has_name_collision: boolean;
   resolved_target_identity?: string | null;
+  preset_provenance?: string[];
+  bound_preset_ids?: string[];
+  is_ad_hoc_on_bound_target?: boolean;
   remediations?: EffectiveLoadActionHint[];
 }
 

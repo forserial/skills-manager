@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { GitCredentialSource } from "./tauri";
 import type { LibraryIdentityReportDto } from "./targetSyncApi";
+import type { PresetCompositionDiagnostic, PresetReachability, TargetKind } from "./presetBindingsApi";
+
+export type { PresetCompositionDiagnostic };
 
 // Mirrors src-tauri/src/core/health_report.rs (sm-2eo.7): the report the
 // Health page and `skills-manager-cli health` both render. Field names are
@@ -241,6 +244,33 @@ export interface DeploymentIntegrityReport {
   inspection_warnings?: string[];
 }
 
+/** Summary of one bound target with outstanding preset drift in `PresetDriftHealthSummary`. */
+export interface TargetPresetDriftSummaryItem {
+  target_id: string;
+  target_display_name: string;
+  target_kind: TargetKind | (string & {});
+  reachability: PresetReachability;
+  bound_preset_count: number;
+  in_sync_count: number;
+  missing_count: number;
+  excluded_present_count: number;
+  blocked_count: number;
+  ad_hoc_extra_count: number;
+}
+
+/** Strictly read-only preset-binding drift and composition diagnostics summary
+ *  attached to `HealthReport` (`B-4`, `B-5`). */
+export interface PresetDriftHealthSummary {
+  bound_targets_count: number;
+  drifted_targets_count: number;
+  missing_count: number;
+  excluded_present_count: number;
+  blocked_count: number;
+  drifted_targets?: TargetPresetDriftSummaryItem[];
+  composition_diagnostics?: PresetCompositionDiagnostic[];
+  inspection_error?: string | null;
+}
+
 export interface HealthReport {
   generated_at: string;
   /** Whether the sources and the backup remote were checked first. */
@@ -256,6 +286,8 @@ export interface HealthReport {
   local_edits?: LocalEditsHealthSummary;
   /** Read-only deployment pointer integrity, broken links, and library identity summary. */
   deployment_integrity?: DeploymentIntegrityReport;
+  /** Read-only preset-to-target drift and composition diagnostic summary (`B-4`, `B-5`). */
+  preset_drift?: PresetDriftHealthSummary;
 }
 
 export interface RepointResult {
