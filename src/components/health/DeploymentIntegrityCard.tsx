@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ExternalLink,
   Fingerprint,
+  Link2,
   Link2Off,
   Loader2,
   RefreshCw,
@@ -24,9 +25,10 @@ import {
   forgetDeploymentDbOnly,
   formatOwnerHintLabel,
   reconcileGlobalDeploymentPointers,
+  relinkTrackedDeployment,
   removeBrokenLinkEntry,
-  undeploySkillFromTarget,
 } from "../../lib/targetSyncApi";
+import { notifySyncInboxChanged } from "../sync-inbox/inboxEvents";
 import { compactHomePath } from "../../utils";
 import { BUTTON_CLASS } from "./format";
 
@@ -66,14 +68,30 @@ export function DeploymentIntegrityCard({
     slugMismatches.length +
     (integrity.hindsight_diverged_count ?? 0);
 
-  const runAction = async (key: string, fn: () => Promise<void>) => {
+  const runAction = async (
+    key: string,
+    fn: () => Promise<void>,
+    options?: { refreshOnError?: boolean; errorToastKind?: "error" | "warning" }
+  ) => {
     setBusyKey(key);
     onActing(true);
     try {
       await fn();
       await onChanged();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      const message = getErrorMessage(error, t("common.error"));
+      if (options?.errorToastKind === "warning") {
+        toast.warning(message);
+      } else {
+        toast.error(message);
+      }
+      if (options?.refreshOnError) {
+        try {
+          await onChanged();
+        } catch {
+          // Keep the primary action error visible if refresh also fails.
+        }
+      }
     } finally {
       setBusyKey(null);
       onActing(false);
@@ -83,6 +101,38 @@ export function DeploymentIntegrityCard({
   const handleReconcilePointers = () =>
     runAction("reconcile", async () => {
       const report = await reconcileGlobalDeploymentPointers({ dryRun: false });
+      const skipped = report.skipped_targets ?? [];
+      const warnings = report.unverified_warnings ?? [];
+
+      if (skipped.length > 0 || warnings.length > 0) {
+        const skippedSummary = skipped
+          .map((entry) => `${entry.display_name} (${entry.reason})`)
+          .join(", ");
+        const detailParts = [
+          skipped.length > 0
+            ? t("health.deploymentIntegrity.reconciledSkippedDetail", {
+                defaultValue: "Skipped {{count}} target(s): {{targets}}",
+                count: skipped.length,
+                targets: skippedSummary,
+              })
+            : null,
+          warnings.length > 0 ? warnings.join("; ") : null,
+        ].filter(Boolean);
+
+        toast.warning(
+          t("health.deploymentIntegrity.reconciledPartialToast", {
+            defaultValue:
+              "Reconciled {{checked}} deployment(s) with warnings ({{updated}} updated, {{foreign}} replaced externally, {{missing}} missing): {{details}}",
+            checked: report.deployments_checked,
+            updated: report.updated_count,
+            foreign: report.foreign_replaced_count,
+            missing: report.missing_count,
+            details: detailParts.join(" · "),
+          })
+        );
+        return;
+      }
+
       toast.success(
         t("health.deploymentIntegrity.reconciledToast", {
           defaultValue:
@@ -107,31 +157,99 @@ export function DeploymentIntegrityCard({
       );
     });
 
-  const handleRemoveBrokenLink = (item: BrokenLinkIntegrityItem) => {
-    if (item.entry_id) {
-      return runAction(`broken:${item.entry_id}`, async () => {
-        await removeBrokenLinkEntry(item.entry_id!, { dryRun: false });
+  const handleRelinkForeign = (item: DeploymentIntegrityItem) => {
+    if (item.can_relink !== true) return Promise.resolve();
+    return runAction(
+      `relink:${item.deployment_id}`,
+      async () => {
+        const outcome = await relinkTrackedDeployment({
+          deploymentId: item.deployment_id,
+          expectedLinkTarget: item.actual_link_target ?? null,
+          expectBrokenLink: false,
+        });
+        toast.success(
+          t("health.deploymentIntegrity.relinkedToast", {
+            defaultValue: "Re-linked {{skill}} on {{target}} to library",
+            skill: item.skill_name,
+            target: item.target_label,
+          })
+        );
+        if ((outcome.identity_warnings?.length ?? 0) > 0) {
+          toast.warning(
+            t("deployments.picker.collisionHeading", {
+              defaultValue: "Frontmatter name collision warning ({{count}})",
+              count: outcome.identity_warnings!.length,
+            })
+          );
+        }
+      },
+      { refreshOnError: true, errorToastKind: "warning" }
+    );
+  };
+
+  const handleRelinkBroken = (item: BrokenLinkIntegrityItem) => {
+    if (item.can_relink !== true || !item.deployment_id) return Promise.resolve();
+    const deploymentId = item.deployment_id;
+    return runAction(
+      `relink-broken:${deploymentId}`,
+      async () => {
+        const outcome = await relinkTrackedDeployment({
+          deploymentId,
+          expectedLinkTarget: item.link_target ?? null,
+          expectBrokenLink: true,
+        });
+        toast.success(
+          t("health.deploymentIntegrity.relinkedToast", {
+            defaultValue: "Re-linked {{skill}} on {{target}} to library",
+            skill: item.skill_name || item.relative_path,
+            target: item.target_label,
+          })
+        );
+        if ((outcome.identity_warnings?.length ?? 0) > 0) {
+          toast.warning(
+            t("deployments.picker.collisionHeading", {
+              defaultValue: "Frontmatter name collision warning ({{count}})",
+              count: outcome.identity_warnings!.length,
+            })
+          );
+        }
+      },
+      { refreshOnError: true, errorToastKind: "warning" }
+    );
+  };
+
+  const handleRemoveBrokenEntry = (item: BrokenLinkIntegrityItem) => {
+    if (!item.entry_id || item.can_remove === false) return Promise.resolve();
+    const entryId = item.entry_id;
+    return runAction(
+      `broken:${entryId}`,
+      async () => {
+        await removeBrokenLinkEntry(entryId, { dryRun: false });
+        notifySyncInboxChanged();
         toast.success(
           t("health.deploymentIntegrity.removedBrokenToast", {
             defaultValue: "Removed broken link {{path}}",
             path: item.relative_path,
           })
         );
-      });
-    }
-    if (item.deployment_id) {
-      return runAction(`broken-dep:${item.deployment_id}`, async () => {
-        await forgetDeploymentDbOnly(item.deployment_id!, true);
-        toast.success(
-          t("health.deploymentIntegrity.forgottenToast", {
-            defaultValue: "Forgot DB record for {{skill}} on {{target}} (disk untouched)",
-            skill: item.skill_name || item.relative_path,
-            target: item.target_label,
-          })
-        );
-      });
-    }
-    return Promise.resolve();
+      },
+      { refreshOnError: true }
+    );
+  };
+
+  const handleForgetBrokenDeployment = (item: BrokenLinkIntegrityItem) => {
+    if (!item.deployment_id) return Promise.resolve();
+    const deploymentId = item.deployment_id;
+    return runAction(`broken-dep:${deploymentId}`, async () => {
+      await forgetDeploymentDbOnly(deploymentId, true);
+      toast.success(
+        t("health.deploymentIntegrity.forgottenToast", {
+          defaultValue: "Forgot DB record for {{skill}} on {{target}} (disk untouched)",
+          skill: item.skill_name || item.relative_path,
+          target: item.target_label,
+        })
+      );
+    });
   };
 
   const handleRedeployMissing = (item: DeploymentIntegrityItem) =>
@@ -155,16 +273,22 @@ export function DeploymentIntegrityCard({
     });
 
   const handleRemoveMissingRecord = (item: DeploymentIntegrityItem) =>
-    runAction(`remove-missing:${item.deployment_id}`, async () => {
-      await undeploySkillFromTarget(item.skill_id, item.target_id);
-      toast.success(
-        t("health.deploymentIntegrity.removedMissingToast", {
-          defaultValue: "Removed missing deployment record for {{skill}} on {{target}}",
-          skill: item.skill_name,
-          target: item.target_label,
-        })
-      );
-    });
+    runAction(
+      `remove-missing:${item.deployment_id}`,
+      async () => {
+        await forgetDeploymentDbOnly(item.deployment_id, false, {
+          requireMissingOnDisk: true,
+        });
+        toast.success(
+          t("health.deploymentIntegrity.removedMissingToast", {
+            defaultValue: "Removed missing deployment record for {{skill}} on {{target}}",
+            skill: item.skill_name,
+            target: item.target_label,
+          })
+        );
+      },
+      { refreshOnError: true, errorToastKind: "warning" }
+    );
 
   const isDisabled = locked || busyKey !== null;
 
@@ -267,7 +391,18 @@ export function DeploymentIntegrityCard({
           <div className="space-y-2">
             {foreignReplaced.map((item) => {
               const ownerLabel = formatOwnerHintLabel(item.owner_hint, t);
-              const isBusy = busyKey === `forget:${item.deployment_id}`;
+              const busyForget = busyKey === `forget:${item.deployment_id}`;
+              const busyRelink = busyKey === `relink:${item.deployment_id}`;
+              const canRelink = item.can_relink === true;
+              const showRelinkBlocked =
+                !canRelink &&
+                (item.can_relink === false || Boolean(item.relink_blocked_reason?.trim()));
+              const relinkBlockedText =
+                item.relink_blocked_reason?.trim() ||
+                t("health.deploymentIntegrity.relinkBlockedFallback", {
+                  defaultValue:
+                    "Re-link is unavailable because this slot is occupied by a real folder or protected entry. Move it aside manually on disk, or use Forget Record (DB-only).",
+                });
               return (
                 <div
                   key={item.deployment_id}
@@ -305,16 +440,42 @@ export function DeploymentIntegrityCard({
                         })}
                       </p>
                     )}
+                    {showRelinkBlocked && (
+                      <p
+                        data-testid="integrity-relink-blocked-reason"
+                        className="text-[11px] text-amber-700 dark:text-amber-300"
+                      >
+                        {relinkBlockedText}
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {canRelink && (
+                      <button
+                        type="button"
+                        data-testid={`relink-foreign-${item.deployment_id}`}
+                        disabled={isDisabled}
+                        onClick={() => void handleRelinkForeign(item)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-accent-border bg-accent-dark px-2.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-accent disabled:opacity-50"
+                      >
+                        {busyRelink ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5" />
+                        )}
+                        {t("health.deploymentIntegrity.relinkToLibrary", {
+                          defaultValue: "Re-link to Library",
+                        })}
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={isDisabled}
                       onClick={() => void handleForgetForeign(item)}
                       className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
                     >
-                      {isBusy ? (
+                      {busyForget ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <Trash2 className="h-3.5 w-3.5" />
@@ -353,9 +514,29 @@ export function DeploymentIntegrityCard({
             {brokenLinks.map((item, idx) => {
               const rowKey = item.entry_id || item.deployment_id || `${item.target_id}:${idx}`;
               const isTracked = item.source_kind === "tracked_deployment";
-              const isBusy =
-                busyKey === `broken:${item.entry_id}` ||
-                busyKey === `broken-dep:${item.deployment_id}`;
+              const busyRemove = Boolean(item.entry_id) && busyKey === `broken:${item.entry_id}`;
+              const busyForget =
+                Boolean(item.deployment_id) && busyKey === `broken-dep:${item.deployment_id}`;
+              const busyRelink =
+                Boolean(item.deployment_id) && busyKey === `relink-broken:${item.deployment_id}`;
+
+              const canRelinkTracked =
+                isTracked && item.can_relink === true && Boolean(item.deployment_id);
+              const canRemoveEntry = isTracked
+                ? item.can_remove === true && Boolean(item.entry_id)
+                : Boolean(item.entry_id) && item.can_remove !== false;
+              const showBlockedReason = isTracked
+                ? !canRelinkTracked &&
+                  !canRemoveEntry &&
+                  (item.can_relink === false ||
+                    item.can_remove === false ||
+                    Boolean(item.blocked_reason?.trim()))
+                : item.can_remove === false || Boolean(item.blocked_reason?.trim());
+              const blockedText =
+                item.blocked_reason?.trim() ||
+                t("health.deploymentIntegrity.brokenLinkBlockedFallback", {
+                  defaultValue: "Protected broken link cannot be removed or re-linked automatically.",
+                });
 
               return (
                 <div
@@ -398,17 +579,44 @@ export function DeploymentIntegrityCard({
                         })}
                       </p>
                     )}
+                    {showBlockedReason && (
+                      <p
+                        data-testid="broken-link-blocked-reason"
+                        className="text-[11px] text-amber-700 dark:text-amber-300"
+                      >
+                        {blockedText}
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {item.entry_id ? (
+                    {canRelinkTracked && (
                       <button
                         type="button"
+                        data-testid={`relink-broken-${item.deployment_id}`}
                         disabled={isDisabled}
-                        onClick={() => void handleRemoveBrokenLink(item)}
+                        onClick={() => void handleRelinkBroken(item)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-accent-border bg-accent-dark px-2.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-accent disabled:opacity-50"
+                      >
+                        {busyRelink ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Link2 className="h-3.5 w-3.5" />
+                        )}
+                        {t("health.deploymentIntegrity.relinkToLibrary", {
+                          defaultValue: "Re-link to Library",
+                        })}
+                      </button>
+                    )}
+                    {canRemoveEntry && (
+                      <button
+                        type="button"
+                        data-testid={`remove-broken-${item.entry_id}`}
+                        disabled={isDisabled}
+                        onClick={() => void handleRemoveBrokenEntry(item)}
                         className="inline-flex items-center gap-1 rounded-lg border border-red-500/35 bg-red-500/10 px-2.5 py-1.5 text-[12px] font-medium text-red-700 transition-colors hover:bg-red-500/20 disabled:opacity-50 dark:text-red-300"
                       >
-                        {isBusy ? (
+                        {busyRemove ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <Trash2 className="h-3.5 w-3.5" />
@@ -417,14 +625,15 @@ export function DeploymentIntegrityCard({
                           defaultValue: "Remove Broken Link",
                         })}
                       </button>
-                    ) : item.deployment_id ? (
+                    )}
+                    {isTracked && item.deployment_id && (
                       <button
                         type="button"
                         disabled={isDisabled}
-                        onClick={() => void handleRemoveBrokenLink(item)}
+                        onClick={() => void handleForgetBrokenDeployment(item)}
                         className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
                       >
-                        {isBusy ? (
+                        {busyForget ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <Trash2 className="h-3.5 w-3.5" />
@@ -433,7 +642,7 @@ export function DeploymentIntegrityCard({
                           defaultValue: "Forget Record (DB-only)",
                         })}
                       </button>
-                    ) : null}
+                    )}
                   </div>
                 </div>
               );

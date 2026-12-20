@@ -132,6 +132,13 @@ export function InboxItemCard({
     !(item.ownership_class === "broken_link" && item.owner_hint === "broken_link");
   const isDismissed = item.user_disposition !== "inbox";
   const isBrokenLink = item.ownership_class === "broken_link";
+  const canRemoveBrokenLink = item.can_remove_broken_link !== false;
+  const brokenLinkBlockedReason =
+    item.broken_link_blocked_reason?.trim() ||
+    t("syncInbox.brokenLinkProtectedFallback", {
+      defaultValue: "Protected broken link cannot be removed automatically.",
+    });
+  const brokenBlockedDescId = `inbox-broken-blocked-${item.id}`;
   const isEditedBundled = item.ownership_class === "vendor_bundled_edited";
   const isUntouchedBundled = item.ownership_class === "vendor_bundled";
   const isDiverged = item.ownership_class === "library_diverged";
@@ -234,14 +241,36 @@ export function InboxItemCard({
       )}
 
       {isBrokenLink && (
-        <div className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] leading-5 text-secondary">
-          <Link2Off className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-500" />
-          <p>
-            {t("syncInbox.brokenLinkHint", {
-              defaultValue:
-                "This symlink or junction points to a missing destination and cannot be adopted. Remove the dangling link to clean up the target folder.",
-            })}
-          </p>
+        <div
+          className={cn(
+            "flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px] leading-5 text-secondary",
+            canRemoveBrokenLink
+              ? "border-red-500/30 bg-red-500/10"
+              : "border-amber-500/35 bg-amber-500/10"
+          )}
+        >
+          <Link2Off
+            className={cn(
+              "mt-0.5 h-3.5 w-3.5 shrink-0",
+              canRemoveBrokenLink ? "text-red-500" : "text-amber-600 dark:text-amber-400"
+            )}
+          />
+          {canRemoveBrokenLink ? (
+            <p>
+              {t("syncInbox.brokenLinkHint", {
+                defaultValue:
+                  "This symlink or junction points to a missing destination and cannot be adopted. Remove the dangling link to clean up the target folder.",
+              })}
+            </p>
+          ) : (
+            <p
+              id={brokenBlockedDescId}
+              data-testid="inbox-broken-link-blocked-reason"
+              className="text-amber-700 dark:text-amber-300"
+            >
+              {brokenLinkBlockedReason}
+            </p>
+          )}
         </div>
       )}
 
@@ -323,9 +352,14 @@ export function InboxItemCard({
             <button
               type="button"
               data-testid={`remove-broken-link-${item.id}`}
-              disabled={busy}
-              onClick={() => void onRemoveBrokenLink(item)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-[12px] font-medium text-red-700 transition-colors hover:bg-red-500/20 disabled:opacity-50 dark:text-red-300"
+              disabled={busy || !canRemoveBrokenLink}
+              aria-describedby={!canRemoveBrokenLink ? brokenBlockedDescId : undefined}
+              title={!canRemoveBrokenLink ? brokenLinkBlockedReason : undefined}
+              onClick={() => {
+                if (!canRemoveBrokenLink) return;
+                void onRemoveBrokenLink(item);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-1.5 text-[12px] font-medium text-red-700 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50 dark:text-red-300"
             >
               {busy ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />

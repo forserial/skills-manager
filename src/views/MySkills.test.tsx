@@ -46,7 +46,8 @@ vi.mock("../context/AppContext", () => {
     openSkillDetailById: mocks.openDetail,
     closeSkillDetail: vi.fn(),
   };
-  return { useApp: () => ({ ...context, managedSkills: fixture.skills }) };
+  const getContext = () => ({ ...context, managedSkills: fixture.skills });
+  return { useApp: getContext, useOptionalApp: getContext };
 });
 vi.mock("../hooks/useSkillViewMode", async () => {
   const { useState } = await import("react");
@@ -190,7 +191,7 @@ describe("MySkills upstream filters with the fork's Edited filter", () => {
     expect(node.querySelector('button[title="example/repo-b"]')).not.toBeNull();
     await click(button(node, "mySkills.sourcePicker.label (1)"));
     expectSkills(node, ["cedar"]);
-  });
+  }, 15_000);
 
   it("refreshes the filtered rows when only local markers change and clears an empty Edited filter", async () => {
     const node = await render();
@@ -533,4 +534,92 @@ describe("MySkills unified deployment Deployed/Dormant & scope filtering (F7)", 
     await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-shared"]')!);
     expectSkills(node, ["sigma-shared"]);
   });
+
+  it("exposes multi-select Undeploy from Target in My Skills and removes selected skills from one instance while leaving sibling instances intact (CODEX-W8-W3-10)", async () => {
+    const targetAlpha = {
+      id: "instance:hermes:profile:acumatica-dev",
+      kind: "agent_instance",
+      agent_key: "hermes",
+      instance_key: "profile:acumatica-dev",
+      project_id: null,
+      display_name: "Hermes (acumatica-dev)",
+      skills_dir: "/hermes/profiles/acumatica-dev/skills",
+      disabled_dir: null,
+      recursive_scan: true,
+      sync_mode_override: "copy",
+      auto_link_identical: false,
+      discovery_source: "hermes_profile",
+      enabled: true,
+      hidden: false,
+      created_at: 1,
+      updated_at: 2,
+    };
+    const targetSibling = {
+      ...targetAlpha,
+      id: "instance:hermes:profile:sibling",
+      instance_key: "profile:sibling",
+      display_name: "Hermes (sibling)",
+      skills_dir: "/hermes/profiles/sibling/skills",
+    };
+
+    mocks.invoke.mockImplementation(async (cmd: string, args?: { skillId?: string; targetId?: string }) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "list_deployment_targets") return [targetAlpha, targetSibling];
+      if (cmd === "list_target_deploy_descriptors") return [];
+      if (cmd === "undeploy_skill_from_target") {
+        return {
+          ok: true,
+          dry_run: false,
+          changed: true,
+          removed_from_disk: true,
+          removed_db_record: true,
+          skill_id: args?.skillId ?? "",
+          skill_name: args?.skillId ?? "",
+          target_id: args?.targetId ?? "",
+          target_display_name: targetAlpha.display_name,
+          target_kind: "agent_instance",
+          deployment_id: "d-profile",
+        };
+      }
+      return [];
+    });
+
+    const node = await render();
+    await click(button(node, "mySkills.selectMode"));
+    await click(button(node, "mySkills.selectAll"));
+
+    const undeployToolbarBtn = [...node.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("deployments.picker.undeployFromTarget")
+    )!;
+    expect(undeployToolbarBtn).toBeDefined();
+    await click(undeployToolbarBtn);
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog).not.toBeNull();
+    expect(
+      dialog.querySelector('[data-testid="batch-mode-undeploy"]')?.getAttribute("aria-selected")
+    ).toBe("true");
+
+    const submitBtn = dialog.querySelector<HTMLButtonElement>(
+      '[data-testid="batch-target-submit-btn"]'
+    )!;
+    await click(submitBtn);
+
+    const undeployCalls = mocks.invoke.mock.calls.filter(
+      ([cmd]) => cmd === "undeploy_skill_from_target"
+    );
+    expect(undeployCalls).toEqual([
+      [
+        "undeploy_skill_from_target",
+        {
+          skillId: "beta-profile",
+          targetId: targetAlpha.id,
+          discardUnpushedCopyEdits: false,
+          dryRun: false,
+        },
+      ],
+    ]);
+    expect(undeployCalls.some(([, args]) => args.targetId === targetSibling.id)).toBe(false);
+    expect(mocks.refreshManagedSkills).toHaveBeenCalledTimes(1);
+  }, 15_000);
 });

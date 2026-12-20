@@ -48,7 +48,10 @@ import { SkillDetailPanel } from "../components/SkillDetailPanel";
 import { MultiSelectToolbar } from "../components/MultiSelectToolbar";
 import { BatchTagDialog } from "../components/BatchTagDialog";
 import { BatchSyncAgentDialog } from "../components/BatchSyncAgentDialog";
-import { BatchTargetDeployDialog } from "../components/skill-targets/BatchTargetDeployDialog";
+import {
+  BatchTargetDeployDialog,
+  type BatchTargetMode,
+} from "../components/skill-targets/BatchTargetDeployDialog";
 import { SyncDots } from "../components/SyncDots";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import { CardActionMenu } from "../components/CardActionMenu";
@@ -228,7 +231,7 @@ export function MySkills() {
   const [batchDeleteConfirm, setBatchDeleteConfirm] = useState(false);
   const [batchTagDialogOpen, setBatchTagDialogOpen] = useState(false);
   const [batchSyncDialogOpen, setBatchSyncDialogOpen] = useState(false);
-  const [batchTargetDialogOpen, setBatchTargetDialogOpen] = useState(false);
+  const [batchTargetDialogMode, setBatchTargetDialogMode] = useState<BatchTargetMode | null>(null);
   const [batchToggling, setBatchToggling] = useState(false);
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingSkillId, setCheckingSkillId] = useState<string | null>(null);
@@ -487,7 +490,11 @@ export function MySkills() {
       filterMode,
       viewedPreset?.id ?? null,
     ]),
-    escapeEnabled: !batchTagDialogOpen && !batchSyncDialogOpen && !batchTargetDialogOpen && !batchDeleteConfirm,
+    escapeEnabled:
+      !batchTagDialogOpen &&
+      !batchSyncDialogOpen &&
+      batchTargetDialogMode === null &&
+      !batchDeleteConfirm,
   });
 
   // Selected skills with no row on screen: the skills of a Source collapsed
@@ -1733,7 +1740,16 @@ export function MySkills() {
                 count: selectedIds.size,
               }),
               icon: <Layers className="h-3.5 w-3.5" />,
-              onSelect: () => setBatchTargetDialogOpen(true),
+              onSelect: () => setBatchTargetDialogMode("deploy"),
+            },
+            {
+              key: "undeploy-target",
+              label: t("deployments.picker.undeployFromTarget", {
+                defaultValue: "Undeploy from Target ({{count}})",
+                count: selectedIds.size,
+              }),
+              icon: <FolderSync className="h-3.5 w-3.5" />,
+              onSelect: () => setBatchTargetDialogMode("undeploy"),
             },
             {
               key: "tags",
@@ -2498,9 +2514,10 @@ export function MySkills() {
       />
 
       <BatchTargetDeployDialog
-        open={batchTargetDialogOpen}
+        open={batchTargetDialogMode !== null}
+        initialMode={batchTargetDialogMode ?? "deploy"}
         skills={skills.filter((s) => selectedIds.has(s.id))}
-        onClose={() => setBatchTargetDialogOpen(false)}
+        onClose={() => setBatchTargetDialogMode(null)}
         onDeployed={() => {
           void refreshManagedSkills();
         }}
