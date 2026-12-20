@@ -2628,6 +2628,18 @@ pub(crate) fn list_deployments_for_target_in_conn(
     Ok(rows)
 }
 
+pub(crate) fn list_all_deployments_in_conn(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<DeploymentRecord>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {DEPLOYMENT_COLUMNS} FROM deployments ORDER BY target_id, relative_path, id"
+    ))?;
+    let rows = stmt
+        .query_map([], map_deployment_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub(crate) fn list_all_target_deployments_in_conn(
     conn: &Connection,
 ) -> rusqlite::Result<Vec<DeploymentRecord>> {

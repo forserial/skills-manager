@@ -3053,7 +3053,9 @@ mod tests {
         }
     }
 
-    static R1_CLI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Share the binary-wide runtime override mutex so all in-process CLI tests
+    // serialize safely under single-process `cargo test --bin` (`AGY-W9-W2-8`).
+    use crate::CLI_RUNTIME_OVERRIDE_LOCK as R1_CLI_TEST_LOCK;
 
     #[test]
     fn r1_codex7_targets_discover_local_only_skips_configured_wsl_and_over_budget_hermes_roots() {

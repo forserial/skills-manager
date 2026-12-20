@@ -170,31 +170,37 @@ fn collect_tray_menu_data(store: &core::skill_store::SkillStore) -> TrayMenuData
         .map(|target| (target.skill_id, target.tool))
         .collect();
 
-    let scenarios = store.get_all_scenarios().unwrap_or_default();
-    let mut presets = Vec::with_capacity(scenarios.len());
-    for scenario in scenarios {
-        let skill_ids = store
-            .get_skill_ids_for_scenario(&scenario.id)
-            .unwrap_or_default();
-        let skill_count = skill_ids.len();
-        let total_pairs = skill_count * coding_agent_count;
-        let mut synced_pairs = 0usize;
-        if total_pairs > 0 {
-            for sid in &skill_ids {
-                for tk in &coding_keys {
-                    if synced_pairs_set.contains(&(sid.clone(), tk.clone())) {
-                        synced_pairs += 1;
+    let mut presets = Vec::new();
+    if let Ok(graph) = core::preset_composition::PresetGraphSnapshot::load(store) {
+        presets.reserve(graph.scenario_order.len());
+        for pid in &graph.scenario_order {
+            let Some(scenario) = graph.presets_by_id.get(pid) else {
+                continue;
+            };
+            let skill_ids = graph
+                .resolve_single(pid)
+                .map(|r| r.effective_skill_ids)
+                .unwrap_or_default();
+            let skill_count = skill_ids.len();
+            let total_pairs = skill_count * coding_agent_count;
+            let mut synced_pairs = 0usize;
+            if total_pairs > 0 {
+                for sid in &skill_ids {
+                    for tk in &coding_keys {
+                        if synced_pairs_set.contains(&(sid.clone(), tk.clone())) {
+                            synced_pairs += 1;
+                        }
                     }
                 }
             }
+            presets.push(TrayPresetEntry {
+                id: scenario.id.clone(),
+                name: scenario.name.clone(),
+                skill_count,
+                synced_pairs,
+                total_pairs,
+            });
         }
-        presets.push(TrayPresetEntry {
-            id: scenario.id,
-            name: scenario.name,
-            skill_count,
-            synced_pairs,
-            total_pairs,
-        });
     }
 
     TrayMenuData {
@@ -471,9 +477,11 @@ fn apply_preset_from_tray<R: tauri::Runtime>(
             };
             core::scenario_service::ensure_scenario_exists(&store_for_task, &preset_id_for_task)
                 .map_err(|e| e.to_string())?;
-            let skill_ids = store_for_task
-                .get_skill_ids_for_scenario(&preset_id_for_task)
-                .map_err(|e| e.to_string())?;
+            let skill_ids = core::preset_composition::resolve_preset_effective_skills(
+                &store_for_task,
+                &preset_id_for_task,
+            )
+            .map_err(|e| e.to_string())?;
             if skill_ids.is_empty() {
                 return Ok(false);
             }
@@ -1156,7 +1164,7 @@ pub fn run() {
             commands::agent_workspace::import_global_local_skill_to_center,
             commands::agent_workspace::update_global_local_skill_from_center,
             commands::agent_workspace::delete_global_local_skill,
-            // Presets
+            // Presets & Composable Preset DAG / Target Bindings (Stage 2 Track 2)
             commands::presets::get_presets,
             commands::presets::get_active_preset,
             commands::presets::create_preset,
@@ -1171,6 +1179,24 @@ pub fn run() {
             commands::projects::reorder_projects,
             commands::presets::get_preset_skill_order,
             commands::presets::reorder_preset_skills,
+            commands::presets::get_preset_composition,
+            commands::presets::set_preset_includes,
+            commands::presets::add_preset_include,
+            commands::presets::remove_preset_include,
+            commands::presets::preview_extract_core_preset,
+            commands::presets::extract_core_preset,
+            commands::presets::preview_delete_preset,
+            commands::preset_bindings::list_target_preset_bindings,
+            commands::preset_bindings::list_target_skill_exclusions,
+            commands::preset_bindings::bind_preset_to_target,
+            commands::preset_bindings::unbind_preset_from_target,
+            commands::preset_bindings::set_target_skill_exclusion,
+            commands::preset_bindings::get_target_preset_drift,
+            commands::preset_bindings::get_all_target_preset_drifts,
+            commands::preset_bindings::preview_target_preset_reconcile,
+            commands::preset_bindings::reconcile_target_presets,
+            commands::preset_bindings::reconcile_all_target_presets,
+            commands::preset_bindings::suggest_target_preset_bindings,
             // Evaluation (fork)
             commands::evaluation::start_skill_evaluation,
             commands::evaluation::cancel_skill_evaluation,

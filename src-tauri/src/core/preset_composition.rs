@@ -313,23 +313,41 @@ fn save_composition_diagnostics_in_conn(
 
 // ── Cycle Validation & DAG Graph Snapshot ──
 
-struct PresetGraphSnapshot {
-    presets_by_id: HashMap<String, ScenarioRecord>,
-    direct_skills: HashMap<String, Vec<String>>,
+pub(crate) struct PresetGraphSnapshot {
+    pub(crate) scenario_order: Vec<String>,
+    pub(crate) presets_by_id: HashMap<String, ScenarioRecord>,
+    pub(crate) direct_skills: HashMap<String, Vec<String>>,
     /// `preset_id -> ordered list of direct included child preset_ids`.
-    includes: HashMap<String, Vec<String>>,
+    pub(crate) includes: HashMap<String, Vec<String>>,
     /// `included_preset_id -> parent preset_ids`.
-    parents: HashMap<String, Vec<String>>,
+    pub(crate) parents: HashMap<String, Vec<String>>,
+}
+
+#[cfg(test)]
+static TEST_GRAPH_LOAD_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_test_graph_load_count() {
+    TEST_GRAPH_LOAD_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(test)]
+pub(crate) fn test_graph_load_count() -> usize {
+    TEST_GRAPH_LOAD_COUNT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 impl PresetGraphSnapshot {
-    fn load(store: &SkillStore) -> Result<Self, AppError> {
+    pub(crate) fn load(store: &SkillStore) -> Result<Self, AppError> {
         store
             .in_read_transaction(Self::load_in_conn)
             .map_err(AppError::db)
     }
 
-    fn load_in_conn(conn: &Connection) -> rusqlite::Result<Self> {
+    pub(crate) fn load_in_conn(conn: &Connection) -> rusqlite::Result<Self> {
+        #[cfg(test)]
+        TEST_GRAPH_LOAD_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut scenario_order = Vec::new();
         let mut presets_by_id = HashMap::new();
         {
             let mut stmt = conn.prepare(
@@ -350,6 +368,7 @@ impl PresetGraphSnapshot {
             })?;
             for row in rows {
                 let rec = row?;
+                scenario_order.push(rec.id.clone());
                 presets_by_id.insert(rec.id.clone(), rec);
             }
         }
@@ -399,6 +418,7 @@ impl PresetGraphSnapshot {
         }
 
         Ok(Self {
+            scenario_order,
             presets_by_id,
             direct_skills,
             includes,
@@ -406,7 +426,7 @@ impl PresetGraphSnapshot {
         })
     }
 
-    fn summary(&self, id: &str) -> PresetSummaryRef {
+    pub(crate) fn summary(&self, id: &str) -> PresetSummaryRef {
         match self.presets_by_id.get(id) {
             Some(p) => PresetSummaryRef {
                 id: p.id.clone(),
@@ -421,7 +441,7 @@ impl PresetGraphSnapshot {
         }
     }
 
-    fn display_name<'a>(&'a self, id: &'a str) -> &'a str {
+    pub(crate) fn display_name<'a>(&'a self, id: &'a str) -> &'a str {
         self.presets_by_id
             .get(id)
             .map(|p| p.name.as_str())
@@ -462,7 +482,7 @@ impl PresetGraphSnapshot {
         None
     }
 
-    fn resolve_single(&self, preset_id: &str) -> Result<ResolvedPresetGraph, AppError> {
+    pub(crate) fn resolve_single(&self, preset_id: &str) -> Result<ResolvedPresetGraph, AppError> {
         if !self.presets_by_id.contains_key(preset_id) {
             return Err(AppError::not_found(format!(
                 "Preset not found: {preset_id}"
@@ -638,7 +658,7 @@ impl PresetGraphSnapshot {
         }
     }
 
-    fn resolve_union(&self, preset_ids: &[String]) -> PresetUnionProvenance {
+    pub(crate) fn resolve_union(&self, preset_ids: &[String]) -> PresetUnionProvenance {
         let mut effective_order: Vec<String> = Vec::new();
         let mut effective_seen: HashSet<String> = HashSet::new();
         let mut skill_sources: BTreeMap<String, Vec<Vec<PresetSummaryRef>>> = BTreeMap::new();
@@ -692,6 +712,308 @@ impl PresetGraphSnapshot {
             supplying_root_preset_ids_by_skill,
         }
     }
+
+    /// Exhaustively map every effective skill of `preset_id` (both direct-only
+    /// skills and transitively inherited skills) to EVERY owning preset ID
+    /// reachable in `preset_id`'s composition DAG, visiting each reachable
+    /// preset once with no 8-chain cap (`AGY-W9-W2-3`, `CODEX-W9-W2-5`).
+    pub(crate) fn supplying_preset_ids_by_skill(
+        &self,
+        preset_id: &str,
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut owners_by_skill: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = vec![preset_id];
+
+        while let Some(curr) = stack.pop() {
+            if !visited.insert(curr) {
+                continue;
+            }
+            if let Some(skills) = self.direct_skills.get(curr) {
+                for skill_id in skills {
+                    let entry = owners_by_skill.entry(skill_id.clone()).or_default();
+                    if !entry.iter().any(|id| id == curr) {
+                        entry.push(curr.to_string());
+                    }
+                }
+            }
+            if let Some(children) = self.includes.get(curr) {
+                for child in children.iter().rev() {
+                    if !visited.contains(child.as_str()) {
+                        stack.push(child.as_str());
+                    }
+                }
+            }
+        }
+
+        owners_by_skill
+    }
+
+    /// Compute every preset's effective skill count iteratively over condensed
+    /// SCCs with reference-counted child-set release and zero-copy ownership
+    /// transfer (`CODEX-W9-W2-4`).
+    ///
+    /// On an `n`-preset chain with 1 distinct direct skill per preset, each
+    /// child's `HashSet<u32>` is moved in `O(1)` into its sole parent and
+    /// immediately released from `memo`, bounding peak retained elements to
+    /// `O(n)` instead of `n(n + 1) / 2` and total runtime to `O(n)`.
+    pub(crate) fn effective_skill_counts(&self) -> HashMap<String, usize> {
+        self.effective_skill_counts_with_peak_memo().0
+    }
+
+    pub(crate) fn effective_skill_counts_with_peak_memo(&self) -> (HashMap<String, usize>, usize) {
+        let n = self.scenario_order.len();
+        if n == 0 {
+            return (HashMap::new(), 0);
+        }
+
+        let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+        for (idx, pid) in self.scenario_order.iter().enumerate() {
+            id_to_idx.insert(pid.as_str(), idx);
+        }
+
+        let mut skill_intern: HashMap<&str, u32> = HashMap::new();
+        let mut next_skill_idx = 0u32;
+        let mut direct_interned: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (pid, skills) in &self.direct_skills {
+            let Some(&node_idx) = id_to_idx.get(pid.as_str()) else {
+                continue;
+            };
+            let mut ids: Vec<u32> = Vec::with_capacity(skills.len());
+            for s in skills {
+                let idx = if let Some(&existing) = skill_intern.get(s.as_str()) {
+                    existing
+                } else {
+                    let idx = next_skill_idx;
+                    next_skill_idx += 1;
+                    skill_intern.insert(s.as_str(), idx);
+                    idx
+                };
+                ids.push(idx);
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            direct_interned[node_idx] = ids;
+        }
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (pid, children) in &self.includes {
+            let Some(&u) = id_to_idx.get(pid.as_str()) else {
+                continue;
+            };
+            for child in children {
+                if let Some(&v) = id_to_idx.get(child.as_str()) {
+                    adj[u].push(v);
+                }
+            }
+        }
+
+        // Iterative Tarjan SCC emits strongly connected components in reverse
+        // topological order (children SCCs before parent SCCs), handling both
+        // valid DAGs and any defensive raw-SQL cycle without recursion.
+        let mut disc: Vec<usize> = vec![usize::MAX; n];
+        let mut low: Vec<usize> = vec![0; n];
+        let mut on_stack: Vec<bool> = vec![false; n];
+        let mut tarjan_stack: Vec<usize> = Vec::new();
+        let mut scc_of: Vec<usize> = vec![usize::MAX; n];
+        let mut sccs: Vec<Vec<usize>> = Vec::new();
+        let mut timer = 0usize;
+
+        for start in 0..n {
+            if disc[start] != usize::MAX {
+                continue;
+            }
+            let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+            disc[start] = timer;
+            low[start] = timer;
+            timer += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+
+            while let Some((u, next_edge)) = call_stack.last_mut() {
+                let u = *u;
+                if *next_edge < adj[u].len() {
+                    let v = adj[u][*next_edge];
+                    *next_edge += 1;
+                    if disc[v] == usize::MAX {
+                        disc[v] = timer;
+                        low[v] = timer;
+                        timer += 1;
+                        tarjan_stack.push(v);
+                        on_stack[v] = true;
+                        call_stack.push((v, 0));
+                    } else if on_stack[v] {
+                        low[u] = low[u].min(disc[v]);
+                    }
+                } else {
+                    if low[u] == disc[u] {
+                        let scc_id = sccs.len();
+                        let mut members = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            scc_of[w] = scc_id;
+                            members.push(w);
+                            if w == u {
+                                break;
+                            }
+                        }
+                        sccs.push(members);
+                    }
+                    call_stack.pop();
+                    if let Some(&(parent, _)) = call_stack.last() {
+                        low[parent] = low[parent].min(low[u]);
+                    }
+                }
+            }
+        }
+
+        // Build deduplicated condensed DAG edges (`scc_children`) and exact
+        // parent-consumer reference counts (`remaining_consumers`).
+        let scc_count = sccs.len();
+        let mut scc_children: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
+        let mut remaining_consumers: Vec<usize> = vec![0; scc_count];
+        for (scc_id, members) in sccs.iter().enumerate() {
+            let mut children = Vec::new();
+            for &u in members {
+                for &v in &adj[u] {
+                    let child_scc = scc_of[v];
+                    if child_scc != scc_id {
+                        children.push(child_scc);
+                    }
+                }
+            }
+            children.sort_unstable();
+            children.dedup();
+            for &c in &children {
+                remaining_consumers[c] += 1;
+            }
+            scc_children[scc_id] = children;
+        }
+
+        // Consume SCCs in bottom-up topological order (`0..scc_count`), moving
+        // the largest last-referenced child set in O(1) and freeing every child
+        // set as soon as its last parent consumer reads it.
+        let mut memo: HashMap<usize, HashSet<u32>> = HashMap::new();
+        let mut current_memo_elements = 0usize;
+        let mut peak_memo_elements = 0usize;
+        let mut counts: HashMap<String, usize> = HashMap::with_capacity(n);
+
+        for (scc_id, members) in sccs.iter().enumerate() {
+            let mut merged: HashSet<u32> = HashSet::new();
+            for &child_scc in &scc_children[scc_id] {
+                remaining_consumers[child_scc] -= 1;
+                if remaining_consumers[child_scc] == 0 {
+                    if let Some(mut child_set) = memo.remove(&child_scc) {
+                        current_memo_elements = current_memo_elements.saturating_sub(child_set.len());
+                        if child_set.len() > merged.len() {
+                            std::mem::swap(&mut merged, &mut child_set);
+                        }
+                        merged.extend(child_set);
+                    }
+                } else if let Some(child_set) = memo.get(&child_scc) {
+                    merged.reserve(child_set.len());
+                    merged.extend(child_set.iter().copied());
+                }
+            }
+            for &u in members {
+                merged.extend(direct_interned[u].iter().copied());
+            }
+
+            let eff_count = merged.len();
+            for &u in members {
+                counts.insert(self.scenario_order[u].clone(), eff_count);
+            }
+
+            if remaining_consumers[scc_id] > 0 {
+                current_memo_elements += merged.len();
+                peak_memo_elements = peak_memo_elements.max(current_memo_elements);
+                memo.insert(scc_id, merged);
+            }
+        }
+
+        (counts, peak_memo_elements)
+    }
+}
+
+/// Consistent single-transaction row describing one preset for list, tray, and
+/// tree views (`CODEX-W9-W2-4`, `CODEX-W9-W2-8`).
+#[derive(Debug, Clone)]
+pub struct PresetListSnapshotItem {
+    pub scenario: ScenarioRecord,
+    pub active: bool,
+    pub direct_skill_count: usize,
+    pub effective_skill_count: usize,
+    pub included_preset_ids: Vec<String>,
+    pub included_by_preset_ids: Vec<String>,
+    pub bound_target_count: usize,
+}
+
+/// Read scenarios, direct memberships, composition edges, active marker, and
+/// target binding counts inside ONE SQLite read transaction (`BEGIN DEFERRED`)
+/// so concurrent preset deletions can never produce phantom zero-skill entries
+/// (`CODEX-W9-W2-8`), and without retaining `O(|V|^2)` transitive ancestor
+/// vectors (`CODEX-W9-W2-4`).
+pub fn load_preset_list_snapshot(
+    store: &SkillStore,
+) -> Result<Vec<PresetListSnapshotItem>, AppError> {
+    let (active_id, graph, bound_counts) = store
+        .in_read_transaction(|conn| {
+            let active_id: Option<String> = if sqlite_table_exists(conn, "active_scenario")? {
+                use rusqlite::OptionalExtension;
+                conn.query_row(
+                    "SELECT scenario_id FROM active_scenario WHERE key = 'current'",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+            } else {
+                None
+            };
+
+            let graph = PresetGraphSnapshot::load_in_conn(conn)?;
+
+            let mut bound_counts: HashMap<String, usize> = HashMap::new();
+            if sqlite_table_exists(conn, "target_preset_bindings")? {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT preset_id, COUNT(*) FROM target_preset_bindings GROUP BY preset_id",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                for row in rows {
+                    let (pid, cnt) = row?;
+                    bound_counts.insert(pid, cnt.max(0) as usize);
+                }
+            }
+
+            Ok((active_id, graph, bound_counts))
+        })
+        .map_err(AppError::db)?;
+
+    let effective_counts = graph.effective_skill_counts();
+    let mut items = Vec::with_capacity(graph.scenario_order.len());
+    for pid in &graph.scenario_order {
+        let Some(scenario) = graph.presets_by_id.get(pid) else {
+            continue;
+        };
+        let direct_skill_count = graph.direct_skills.get(pid).map(Vec::len).unwrap_or(0);
+        let effective_skill_count = effective_counts
+            .get(pid)
+            .copied()
+            .unwrap_or(direct_skill_count);
+        items.push(PresetListSnapshotItem {
+            active: active_id.as_deref() == Some(pid.as_str()),
+            direct_skill_count,
+            effective_skill_count,
+            included_preset_ids: graph.includes.get(pid).cloned().unwrap_or_default(),
+            included_by_preset_ids: graph.parents.get(pid).cloned().unwrap_or_default(),
+            bound_target_count: bound_counts.get(pid).copied().unwrap_or(0),
+            scenario: scenario.clone(),
+        });
+    }
+
+    Ok(items)
 }
 
 // ── Public Resolution & Impact Helpers ──
@@ -702,6 +1024,20 @@ pub fn resolve_preset_graph(
 ) -> Result<ResolvedPresetGraph, AppError> {
     let snapshot = PresetGraphSnapshot::load(store)?;
     snapshot.resolve_single(preset_id)
+}
+
+/// Resolve every preset's composed graph from a single SQLite snapshot,
+/// avoiding N+1 graph reloads in batch list/tree views (`AGY-W9-W2-7`,
+/// `CODEX-W9-W2-8`).
+pub fn resolve_all_preset_graphs(
+    store: &SkillStore,
+) -> Result<HashMap<String, ResolvedPresetGraph>, AppError> {
+    let snapshot = PresetGraphSnapshot::load(store)?;
+    let mut out = HashMap::with_capacity(snapshot.presets_by_id.len());
+    for preset_id in snapshot.presets_by_id.keys() {
+        out.insert(preset_id.clone(), snapshot.resolve_single(preset_id)?);
+    }
+    Ok(out)
 }
 
 pub fn resolve_preset_effective_skills(
@@ -882,10 +1218,18 @@ fn check_test_publish_fault(_step_label: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchIncludeMutationResult {
+    pub changed_preset_ids: Vec<String>,
+    pub included_preset_ids: Vec<String>,
+    pub effective_skill_count_before: usize,
+    pub effective_skill_count_after: usize,
+}
+
 enum IncludeMutationOp<'a> {
     Set(&'a [String]),
-    Add(&'a str),
-    Remove(&'a str),
+    AddMany(&'a [String]),
+    RemoveMany(&'a [String]),
 }
 
 /// Returns true when `meta` (obtained via `fs::symlink_metadata`) represents
@@ -1017,65 +1361,151 @@ fn restore_snapshot_file(path: &Path, prior: Option<&[u8]>) -> Result<()> {
     }
 }
 
-fn mutate_preset_includes(
+fn compute_include_mutation_plan(
+    snapshot: &PresetGraphSnapshot,
+    pid: &str,
+    current_ids: &[String],
+    op: &IncludeMutationOp<'_>,
+) -> Result<(Vec<String>, Vec<String>, Vec<PresetIncludeEditOp>), AppError> {
+    let mut changed_ids: Vec<String> = Vec::new();
+    let (requested, deferred_ops): (Vec<String>, Vec<PresetIncludeEditOp>) = match *op {
+        IncludeMutationOp::Set(ids) => {
+            let mut seen = HashSet::new();
+            let mut deduped = Vec::new();
+            for raw in ids {
+                let t = raw.trim();
+                if !t.is_empty() && seen.insert(t.to_string()) {
+                    deduped.push(t.to_string());
+                }
+            }
+            for id in &deduped {
+                if !current_ids.contains(id) {
+                    changed_ids.push(id.clone());
+                }
+            }
+            for id in current_ids {
+                if !deduped.contains(id) {
+                    changed_ids.push(id.clone());
+                }
+            }
+            (
+                deduped.clone(),
+                vec![PresetIncludeEditOp::Set {
+                    included_ids: deduped,
+                }],
+            )
+        }
+        IncludeMutationOp::AddMany(children) => {
+            let mut next = current_ids.to_vec();
+            let mut ops = Vec::new();
+            let mut seen_req = HashSet::new();
+            for child in children {
+                let trimmed = child.trim().to_string();
+                if trimmed.is_empty() || !seen_req.insert(trimmed.clone()) {
+                    continue;
+                }
+                if !next.iter().any(|id| id == &trimmed) {
+                    next.push(trimmed.clone());
+                    changed_ids.push(trimmed.clone());
+                }
+                ops.push(PresetIncludeEditOp::Add {
+                    included_preset_id: trimmed,
+                });
+            }
+            (next, ops)
+        }
+        IncludeMutationOp::RemoveMany(children) => {
+            let mut remove_set = HashSet::new();
+            let mut ops = Vec::new();
+            for child in children {
+                let trimmed = child.trim().to_string();
+                if trimmed.is_empty() || !remove_set.insert(trimmed.clone()) {
+                    continue;
+                }
+                if current_ids.iter().any(|id| id == &trimmed) {
+                    changed_ids.push(trimmed.clone());
+                }
+                ops.push(PresetIncludeEditOp::Remove {
+                    included_preset_id: trimmed,
+                });
+            }
+            let next: Vec<String> = current_ids
+                .iter()
+                .filter(|id| !remove_set.contains(id.as_str()))
+                .cloned()
+                .collect();
+            (next, ops)
+        }
+    };
+
+    let validated = validate_candidate_includes(snapshot, pid, &requested)?;
+    let deferred_ops = match *op {
+        IncludeMutationOp::Set(_) => vec![PresetIncludeEditOp::Set {
+            included_ids: validated.clone(),
+        }],
+        _ => deferred_ops,
+    };
+
+    Ok((validated, changed_ids, deferred_ops))
+}
+
+fn projected_effective_skill_count(
+    snapshot: &PresetGraphSnapshot,
+    pid: &str,
+    included_ids: &[String],
+) -> usize {
+    let mut eff: HashSet<String> = snapshot
+        .direct_skills
+        .get(pid)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if !included_ids.is_empty() {
+        let union = snapshot.resolve_union(included_ids);
+        eff.extend(union.effective_skill_ids);
+    }
+    eff.len()
+}
+
+fn mutate_preset_includes_with_result(
     store: &SkillStore,
     preset_id: &str,
     op: IncludeMutationOp<'_>,
-) -> Result<(), AppError> {
+    dry_run: bool,
+) -> Result<BatchIncludeMutationResult, AppError> {
     let pid = preset_id.to_string();
+
+    if dry_run {
+        let snapshot = PresetGraphSnapshot::load(store)?;
+        let before_resolved = snapshot.resolve_single(&pid)?;
+        let current_ids = before_resolved.included_preset_ids.clone();
+        let (validated, changed_preset_ids, _) =
+            compute_include_mutation_plan(&snapshot, &pid, &current_ids, &op)?;
+        let effective_after = projected_effective_skill_count(&snapshot, &pid, &validated);
+        return Ok(BatchIncludeMutationResult {
+            changed_preset_ids,
+            included_preset_ids: validated,
+            effective_skill_count_before: before_resolved.effective_skill_ids.len(),
+            effective_skill_count_after: effective_after,
+        });
+    }
 
     sync_metadata::with_repo_lock("mutate preset includes", || {
         let snapshot = PresetGraphSnapshot::load(store).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let prior_edges = store.in_read_transaction(|conn| list_preset_includes_in_conn(conn, &pid))?;
+        let before_resolved = snapshot
+            .resolve_single(&pid)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let prior_edges =
+            store.in_read_transaction(|conn| list_preset_includes_in_conn(conn, &pid))?;
         let current_ids: Vec<String> = prior_edges
             .iter()
             .map(|e| e.included_preset_id.clone())
             .collect();
 
-        let (requested, deferred_op): (Vec<String>, PresetIncludeEditOp) = match op {
-            IncludeMutationOp::Set(ids) => (
-                ids.to_vec(),
-                PresetIncludeEditOp::Set {
-                    included_ids: ids.to_vec(),
-                },
-            ),
-            IncludeMutationOp::Add(child) => {
-                let trimmed = child.trim().to_string();
-                let mut next = current_ids.clone();
-                if !next.iter().any(|id| id == &trimmed) {
-                    next.push(trimmed.clone());
-                }
-                (
-                    next,
-                    PresetIncludeEditOp::Add {
-                        included_preset_id: trimmed,
-                    },
-                )
-            }
-            IncludeMutationOp::Remove(child) => {
-                let trimmed = child.trim().to_string();
-                let next: Vec<String> = current_ids
-                    .iter()
-                    .filter(|id| id.as_str() != trimmed.as_str())
-                    .cloned()
-                    .collect();
-                (
-                    next,
-                    PresetIncludeEditOp::Remove {
-                        included_preset_id: trimmed,
-                    },
-                )
-            }
-        };
-
-        let validated = validate_candidate_includes(&snapshot, &pid, &requested)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let deferred_op = match deferred_op {
-            PresetIncludeEditOp::Set { .. } => PresetIncludeEditOp::Set {
-                included_ids: validated.clone(),
-            },
-            other => other,
-        };
+        let (validated, changed_preset_ids, deferred_ops) =
+            compute_include_mutation_plan(&snapshot, &pid, &current_ids, &op)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         // Snapshot prior disk state so a publication error leaves SQLite,
         // `.skills-manager/`, and `DeferredEdits` in the exact pre-edit state.
@@ -1101,7 +1531,7 @@ fn mutate_preset_includes(
         })?;
 
         let publish_res = check_test_publish_fault("preset_includes").and_then(|()| {
-            sync_metadata::write_preset_includes_edit_unlocked(store, &pid, deferred_op)
+            sync_metadata::write_preset_includes_edits_unlocked(store, &pid, deferred_ops)
         });
         if let Err(pub_err) = publish_res {
             // Roll back SQLite and disk artifacts to exact pre-mutation state;
@@ -1142,9 +1572,44 @@ fn mutate_preset_includes(
             }
             return Err(pub_err);
         }
-        Ok(())
+
+        let effective_after = projected_effective_skill_count(&snapshot, &pid, &validated);
+        Ok(BatchIncludeMutationResult {
+            changed_preset_ids,
+            included_preset_ids: validated,
+            effective_skill_count_before: before_resolved.effective_skill_ids.len(),
+            effective_skill_count_after: effective_after,
+        })
     })
     .map_err(map_composition_err)
+}
+
+pub fn add_preset_includes(
+    store: &SkillStore,
+    preset_id: &str,
+    included_preset_ids: &[String],
+    dry_run: bool,
+) -> Result<BatchIncludeMutationResult, AppError> {
+    mutate_preset_includes_with_result(
+        store,
+        preset_id,
+        IncludeMutationOp::AddMany(included_preset_ids),
+        dry_run,
+    )
+}
+
+pub fn remove_preset_includes(
+    store: &SkillStore,
+    preset_id: &str,
+    included_preset_ids: &[String],
+    dry_run: bool,
+) -> Result<BatchIncludeMutationResult, AppError> {
+    mutate_preset_includes_with_result(
+        store,
+        preset_id,
+        IncludeMutationOp::RemoveMany(included_preset_ids),
+        dry_run,
+    )
 }
 
 pub fn add_preset_include(
@@ -1152,7 +1617,8 @@ pub fn add_preset_include(
     preset_id: &str,
     included_preset_id: &str,
 ) -> Result<(), AppError> {
-    mutate_preset_includes(store, preset_id, IncludeMutationOp::Add(included_preset_id))
+    let single = [included_preset_id.to_string()];
+    add_preset_includes(store, preset_id, &single, false).map(|_| ())
 }
 
 pub fn remove_preset_include(
@@ -1160,11 +1626,8 @@ pub fn remove_preset_include(
     preset_id: &str,
     included_preset_id: &str,
 ) -> Result<(), AppError> {
-    mutate_preset_includes(
-        store,
-        preset_id,
-        IncludeMutationOp::Remove(included_preset_id),
-    )
+    let single = [included_preset_id.to_string()];
+    remove_preset_includes(store, preset_id, &single, false).map(|_| ())
 }
 
 pub fn set_preset_includes(
@@ -1172,7 +1635,13 @@ pub fn set_preset_includes(
     preset_id: &str,
     included_preset_ids: &[String],
 ) -> Result<(), AppError> {
-    mutate_preset_includes(store, preset_id, IncludeMutationOp::Set(included_preset_ids))
+    mutate_preset_includes_with_result(
+        store,
+        preset_id,
+        IncludeMutationOp::Set(included_preset_ids),
+        false,
+    )
+    .map(|_| ())
 }
 
 /// Atomically extract shared direct skills from `source_preset_ids` into a new
@@ -3380,5 +3849,206 @@ mod tests {
                 BTreeSet::from(["shared-1".into(), "shared-2".into(), "only-b".into()])
             );
         }
+    }
+
+    #[test]
+    fn w2_r1_codex1_batch_incremental_includes_preserve_concurrent_and_incoming_siblings() {
+        let fx = CompositionFixture::new();
+        fx.add_skill("s-root");
+        fx.add_skill("s-inc");
+        fx.add_skill("s-c1");
+        fx.add_skill("s-c2");
+        fx.add_preset("parent", "Parent", 0, &["s-root"]);
+        fx.add_preset("incoming", "Incoming", 1, &["s-inc"]);
+        fx.add_preset("child-1", "Child 1", 2, &["s-c1"]);
+        fx.add_preset("child-2", "Child 2", 3, &["s-c2"]);
+        sync_metadata::write_all_from_db(&fx.store).unwrap();
+
+        // Dry-run validates and projects counts with zero DB/lock writes.
+        let lock_path = central_repo::base_dir().join(".skills-manager.lock");
+        let _ = fs::remove_file(&lock_path);
+        let dry = add_preset_includes(
+            &fx.store,
+            "parent",
+            &["child-1".to_string(), "child-2".to_string()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(dry.effective_skill_count_before, 1);
+        assert_eq!(dry.effective_skill_count_after, 3);
+        assert!(list_preset_includes(&fx.store, "parent").unwrap().is_empty());
+        assert!(!lock_path.exists());
+
+        // Simulate deferred reindex with an incoming sibling `incoming` on disk,
+        // then run batch `add_preset_includes` + `remove_preset_includes`.
+        crate::core::reindex_guard::record_reindex_deferred("test deferred");
+        let parent_file = includes_file_path("parent").unwrap();
+        sync_metadata::atomic_write_json(
+            &parent_file,
+            &serde_json::json!({
+                "schema_version": 1,
+                "preset_id": "parent",
+                "includes": [{ "preset_id": "incoming", "sort_order": 0 }]
+            }),
+        )
+        .unwrap();
+
+        add_preset_includes(
+            &fx.store,
+            "parent",
+            &["child-1".to_string(), "child-2".to_string()],
+            false,
+        )
+        .unwrap();
+        remove_preset_includes(&fx.store, "parent", &["child-1".to_string()], false).unwrap();
+
+        sync_metadata::reindex_from_metadata(&fx.store).unwrap();
+
+        // Reindex replayed ordered Add(child-1), Add(child-2), Remove(child-1)
+        // over incoming `[incoming]` -> `[incoming, child-2]` (preserving incoming!).
+        let ids: Vec<String> = list_preset_includes(&fx.store, "parent")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.included_preset_id)
+            .collect();
+        assert_eq!(ids, vec!["incoming", "child-2"]);
+
+        // Concurrent independent writers adding disjoint children under RepoLock
+        // preserve both additions without lost updates.
+        fx.add_preset("conc-a", "Conc A", 4, &[]);
+        fx.add_preset("conc-b", "Conc B", 5, &[]);
+        let db = central_repo::db_path();
+        let db_a = db.clone();
+        let db_b = db.clone();
+        let t1 = std::thread::spawn(move || {
+            let s = SkillStore::new(&db_a).unwrap();
+            add_preset_includes(&s, "parent", &["conc-a".to_string()], false).unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            let s = SkillStore::new(&db_b).unwrap();
+            add_preset_includes(&s, "parent", &["conc-b".to_string()], false).unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let after_conc: HashSet<String> = list_preset_includes(&fx.store, "parent")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.included_preset_id)
+            .collect();
+        assert!(after_conc.contains("incoming"));
+        assert!(after_conc.contains("child-2"));
+        assert!(after_conc.contains("conc-a"));
+        assert!(after_conc.contains("conc-b"));
+    }
+
+    #[test]
+    fn w2_r2_codex8_load_preset_list_snapshot_is_atomic_across_concurrent_deletions() {
+        let fx = CompositionFixture::new();
+        fx.add_skill("s-snap");
+        for i in 0..20 {
+            fx.add_preset(&format!("p-snap-{i:02}"), &format!("Snap {i:02}"), i, &["s-snap"]);
+        }
+
+        // Verify single graph load for all 20 presets.
+        reset_test_graph_load_count();
+        let initial = load_preset_list_snapshot(&fx.store).unwrap();
+        assert_eq!(initial.len(), 20);
+        assert_eq!(test_graph_load_count(), 1);
+        assert!(initial.iter().all(|it| it.direct_skill_count == 1 && it.effective_skill_count == 1));
+
+        // Concurrently delete presets from a second SQLite connection while
+        // repeatedly calling `load_preset_list_snapshot`: EVERY observed row
+        // must belong wholly before (direct_skill_count == 1) or wholly after
+        // (absent) — NEVER a phantom row with `direct_skill_count == 0`!
+        let db = central_repo::db_path();
+        let db_writer = db.clone();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_writer = done.clone();
+        let writer = std::thread::spawn(move || {
+            let w_store = SkillStore::new(&db_writer).unwrap();
+            for i in 0..20 {
+                let _ = w_store.delete_scenario(&format!("p-snap-{i:02}"));
+                std::thread::yield_now();
+            }
+            done_writer.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let mut snapshots_checked = 0usize;
+        while !done.load(std::sync::atomic::Ordering::Acquire) || snapshots_checked < 10 {
+            let snap = load_preset_list_snapshot(&fx.store).unwrap();
+            for item in &snap {
+                assert_eq!(
+                    item.direct_skill_count, 1,
+                    "phantom zero-skill row observed for {} during concurrent delete",
+                    item.scenario.id
+                );
+                assert_eq!(item.effective_skill_count, 1);
+            }
+            snapshots_checked += 1;
+            if snapshots_checked > 500 {
+                break;
+            }
+        }
+        writer.join().unwrap();
+
+        let after = load_preset_list_snapshot(&fx.store).unwrap();
+        assert!(after.is_empty());
+    }
+
+    #[test]
+    fn w2_r3_codex4_effective_skill_counts_keeps_linear_peak_memory_on_2048_distinct_skill_chain() {
+        let n = 2048usize;
+        let mut scenario_order = Vec::with_capacity(n);
+        let mut presets_by_id = HashMap::with_capacity(n);
+        let mut direct_skills = HashMap::with_capacity(n);
+        let mut includes = HashMap::with_capacity(n);
+        let mut parents = HashMap::with_capacity(n);
+
+        for i in 0..n {
+            let pid = format!("chain-{i:04}");
+            let sid = format!("skill-{i:04}");
+            scenario_order.push(pid.clone());
+            presets_by_id.insert(
+                pid.clone(),
+                ScenarioRecord {
+                    id: pid.clone(),
+                    name: format!("Chain {i:04}"),
+                    description: None,
+                    icon: None,
+                    sort_order: i as i32,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            );
+            direct_skills.insert(pid.clone(), vec![sid]);
+            if i + 1 < n {
+                let child = format!("chain-{:04}", i + 1);
+                includes.insert(pid.clone(), vec![child.clone()]);
+                parents.insert(child, vec![pid]);
+            }
+        }
+
+        let snapshot = PresetGraphSnapshot {
+            scenario_order,
+            presets_by_id,
+            direct_skills,
+            includes,
+            parents,
+        };
+        let (counts, peak_memo_elements) = snapshot.effective_skill_counts_with_peak_memo();
+        assert_eq!(counts.len(), n);
+        for i in 0..n {
+            let pid = format!("chain-{i:04}");
+            assert_eq!(
+                counts.get(&pid).copied(),
+                Some(n - i),
+                "wrong effective count at {pid}"
+            );
+        }
+        assert!(
+            peak_memo_elements <= n,
+            "peak retained memo elements on {n}-node distinct-skill chain must stay O(n) <= {n}, got {peak_memo_elements}"
+        );
     }
 }

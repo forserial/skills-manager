@@ -226,6 +226,18 @@ pub struct EffectiveSkillEntryDto {
     /// evaluation without touching disk (`CODEX-W8-W2-8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_target_identity: Option<String>,
+    /// Display names of bound presets supplying this skill on the entry's root
+    /// target (`target_id`), empty when unbound, unmanaged, or ad-hoc (`Wave 2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preset_provenance: Vec<String>,
+    /// IDs of bound presets supplying this skill on the entry's root target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_preset_ids: Vec<String>,
+    /// True when the entry's root target has `>= 1` bound preset, the entry is
+    /// a managed deployment on that target, and no bound preset supplies it
+    /// (nor is it explicitly excluded).
+    #[serde(default)]
+    pub is_ad_hoc_on_bound_target: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remediations: Vec<EffectiveLoadActionHint>,
 }
@@ -3696,6 +3708,7 @@ struct EvalStoreSnapshot {
     entries_by_target: HashMap<String, Vec<TargetEntryRecord>>,
     broken_link_identities: BTreeMap<String, StoredBrokenLinkIdentity>,
     surface_overrides: agent_surfaces::SurfaceOverridesMap,
+    preset_provenance: super::preset_bindings::TargetPresetProvenanceSnapshot,
     effective_home: Option<PathBuf>,
     central_skills_dir: PathBuf,
 }
@@ -3770,6 +3783,7 @@ impl EvalStoreSnapshot {
             broken_link_identities,
             skill_central_paths,
             surface_overrides_raw,
+            preset_provenance,
             post_data_version,
             post_total_changes,
             post_schema_version,
@@ -3846,6 +3860,8 @@ impl EvalStoreSnapshot {
                         |row| row.get(0),
                     )
                     .optional()?;
+                let preset_provenance =
+                    super::preset_bindings::load_all_target_preset_provenance_in_conn(conn)?;
                 let dv: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
                 let sv: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
                 let tc: i64 = conn
@@ -3860,6 +3876,7 @@ impl EvalStoreSnapshot {
                     broken_ids,
                     skill_paths,
                     overrides_raw,
+                    preset_provenance,
                     dv,
                     tc,
                     sv,
@@ -3890,6 +3907,7 @@ impl EvalStoreSnapshot {
             entries_by_target,
             broken_link_identities,
             surface_overrides,
+            preset_provenance,
             effective_home,
             central_skills_dir,
         });
@@ -4159,6 +4177,38 @@ fn evaluate_surface_with_snapshot(
             }
         }
 
+        let (bound_preset_ids, preset_provenance, is_ad_hoc_on_bound_target) =
+            if snapshot.preset_provenance.bound_target_ids.is_empty() {
+                (Vec::new(), Vec::new(), false)
+            } else {
+                match (raw.target_id.as_deref(), raw.skill_id.as_deref()) {
+                    (Some(tid), Some(sid))
+                        if snapshot.preset_provenance.bound_target_ids.contains(tid) =>
+                    {
+                        if let Some((ids, names)) = snapshot
+                            .preset_provenance
+                            .supplied_by_target
+                            .get(tid)
+                            .and_then(|m| m.get(sid))
+                        {
+                            (ids.clone(), names.clone(), false)
+                        } else {
+                            let is_excluded = snapshot
+                                .preset_provenance
+                                .excluded_by_target
+                                .get(tid)
+                                .is_some_and(|set| set.contains(sid));
+                            let is_ad_hoc = raw.deployment_id.is_some()
+                                && !raw.is_foreign_replaced
+                                && !raw.is_broken
+                                && !is_excluded;
+                            (Vec::new(), Vec::new(), is_ad_hoc)
+                        }
+                    }
+                    _ => (Vec::new(), Vec::new(), false),
+                }
+            };
+
         entries.push(EffectiveSkillEntryDto {
             frontmatter_name: raw.frontmatter_name,
             normalized_key: raw.normalized_key,
@@ -4184,6 +4234,9 @@ fn evaluate_surface_with_snapshot(
             is_foreign_replaced: raw.is_foreign_replaced,
             has_name_collision: res.has_name_collision,
             resolved_target_identity: raw.resolved_target_identity,
+            preset_provenance,
+            bound_preset_ids,
+            is_ad_hoc_on_bound_target,
             remediations,
         });
     }
@@ -15353,6 +15406,394 @@ stamp = 2026-12-19T08:30Z
         assert!(
             probed.is_empty(),
             "compare_effective_skill_paths must issue 0 FS probes on interior NUL paths: {probed:?}"
+        );
+    }
+
+    #[test]
+    fn w2_effective_load_populates_preset_provenance_and_ad_hoc_on_active_and_shadowed_entries() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let shared_dir = home.join(".agents").join("skills");
+        let gemini_dir = home.join(".gemini").join("skills");
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::create_dir_all(central_repo::skills_dir()).unwrap();
+
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+        store.set_setting("disabled_tools", "[]").unwrap();
+
+        // Register shared:user_agents (rank 0) and global:gemini_cli (rank 1).
+        insert_target(
+            &store,
+            SHARED_USER_AGENTS_TARGET_ID,
+            TargetKind::SharedDir,
+            "shared_agents",
+            None,
+            None,
+            &shared_dir,
+            false,
+        );
+        let gemini_tid = global_target_id("gemini_cli");
+        insert_target(
+            &store,
+            &gemini_tid,
+            TargetKind::GlobalAgent,
+            "gemini_cli",
+            None,
+            None,
+            &gemini_dir,
+            false,
+        );
+
+        // Create 3 skills: s-bound (in preset), s-shadow (in both roots), s-adhoc (deployed outside preset).
+        for sid in ["s-bound", "s-shadow", "s-adhoc"] {
+            let dir = central_repo::skills_dir().join(sid);
+            fs::create_dir_all(&dir).unwrap();
+            write_skill(&dir, sid, &format!("Skill {sid}"), "");
+            store
+                .insert_skill(&crate::core::skill_store::SkillRecord {
+                    id: sid.into(),
+                    name: sid.into(),
+                    description: Some(format!("Skill {sid}")),
+                    source_type: "local".into(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: crate::core::content_hash::hash_directory(&dir).ok(),
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".into(),
+                    update_status: "local_only".into(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+        store
+            .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                id: "p-core".into(),
+                name: "Core Pack".into(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                id: "p-eng".into(),
+                name: "Eng Stack".into(),
+                description: None,
+                icon: None,
+                sort_order: 1,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store.add_skill_to_scenario("p-core", "s-bound").unwrap();
+        store.add_skill_to_scenario("p-eng", "s-shadow").unwrap();
+        crate::core::preset_composition::add_preset_include(&store, "p-eng", "p-core").unwrap();
+
+        // Bind p-eng to global:gemini_cli (so s-bound is inherited via p-core and s-shadow is direct).
+        crate::core::preset_bindings::bind_preset_to_target(&store, &gemini_tid, "p-eng").unwrap();
+        // Deploy s-bound, s-shadow, and s-adhoc to global:gemini_cli; also deploy s-shadow to shared:user_agents
+        // so global:gemini_cli's s-shadow is SHADOWED!
+        for sid in ["s-bound", "s-shadow", "s-adhoc"] {
+            crate::core::target_deploy::deploy_skill_to_target(
+                &store,
+                sid,
+                &gemini_tid,
+                crate::core::target_deploy::TargetDeployOptions::default(),
+            )
+            .unwrap();
+        }
+        crate::core::target_deploy::deploy_skill_to_target(
+            &store,
+            "s-shadow",
+            SHARED_USER_AGENTS_TARGET_ID,
+            crate::core::target_deploy::TargetDeployOptions::default(),
+        )
+        .unwrap();
+
+        let report = evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+
+        // Active entry `s-bound` on bound `global:gemini_cli` carries provenance `["Eng Stack"]`.
+        let bound_entry = report
+            .entries
+            .iter()
+            .find(|e| e.skill_id.as_deref() == Some("s-bound") && e.target_id.as_deref() == Some(&gemini_tid))
+            .expect("s-bound entry");
+        assert_eq!(bound_entry.status, EffectiveEntryStatus::Active);
+        assert_eq!(bound_entry.bound_preset_ids, vec!["p-eng"]);
+        assert_eq!(bound_entry.preset_provenance, vec!["Eng Stack"]);
+        assert!(!bound_entry.is_ad_hoc_on_bound_target);
+
+        // Shadowed entry `s-shadow` on bound `global:gemini_cli` ALSO carries provenance `["Eng Stack"]`!
+        let shadowed_entry = report
+            .entries
+            .iter()
+            .find(|e| e.skill_id.as_deref() == Some("s-shadow") && e.target_id.as_deref() == Some(&gemini_tid))
+            .expect("shadowed s-shadow entry");
+        assert_eq!(shadowed_entry.status, EffectiveEntryStatus::Shadowed);
+        assert_eq!(shadowed_entry.bound_preset_ids, vec!["p-eng"]);
+        assert_eq!(shadowed_entry.preset_provenance, vec!["Eng Stack"]);
+        assert!(!shadowed_entry.is_ad_hoc_on_bound_target);
+
+        // Ad-hoc entry `s-adhoc` on bound `global:gemini_cli` is flagged `is_ad_hoc_on_bound_target == true`!
+        let adhoc_entry = report
+            .entries
+            .iter()
+            .find(|e| e.skill_id.as_deref() == Some("s-adhoc") && e.target_id.as_deref() == Some(&gemini_tid))
+            .expect("s-adhoc entry");
+        assert!(adhoc_entry.preset_provenance.is_empty());
+        assert!(adhoc_entry.bound_preset_ids.is_empty());
+        assert!(adhoc_entry.is_ad_hoc_on_bound_target);
+
+        // Active entry `s-shadow` on UNBOUND `shared:user_agents` has empty provenance & `is_ad_hoc == false`.
+        let unbound_entry = report
+            .entries
+            .iter()
+            .find(|e| {
+                e.skill_id.as_deref() == Some("s-shadow")
+                    && e.target_id.as_deref() == Some(SHARED_USER_AGENTS_TARGET_ID)
+            })
+            .expect("unbound shared s-shadow entry");
+        assert!(unbound_entry.preset_provenance.is_empty());
+        assert!(!unbound_entry.is_ad_hoc_on_bound_target);
+    }
+
+    #[test]
+    fn w2_r1_effective_load_ad_hoc_parity_on_dormant_exclusion_and_broken_foreign() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let shared_dir = home.join(".agents").join("skills");
+        let gemini_dir = home.join(".gemini").join("skills");
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::create_dir_all(central_repo::skills_dir()).unwrap();
+
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+        store.set_setting("disabled_tools", "[]").unwrap();
+
+        insert_target(
+            &store,
+            SHARED_USER_AGENTS_TARGET_ID,
+            TargetKind::SharedDir,
+            "shared_agents",
+            None,
+            None,
+            &shared_dir,
+            false,
+        );
+        let gemini_tid = global_target_id("gemini_cli");
+        insert_target(
+            &store,
+            &gemini_tid,
+            TargetKind::GlobalAgent,
+            "gemini_cli",
+            None,
+            None,
+            &gemini_dir,
+            false,
+        );
+
+        for sid in ["s-keep", "s-excl", "s-foreign", "s-broken"] {
+            let dir = central_repo::skills_dir().join(sid);
+            fs::create_dir_all(&dir).unwrap();
+            write_skill(&dir, sid, &format!("Skill {sid}"), "");
+            store
+                .insert_skill(&crate::core::skill_store::SkillRecord {
+                    id: sid.into(),
+                    name: sid.into(),
+                    description: Some(format!("Skill {sid}")),
+                    source_type: "local".into(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: crate::core::content_hash::hash_directory(&dir).ok(),
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".into(),
+                    update_status: "local_only".into(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+
+        // Preset `p-main` initially owns `s-keep` + `s-excl`.
+        store
+            .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                id: "p-main".into(),
+                name: "Main".into(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store.add_skill_to_scenario("p-main", "s-keep").unwrap();
+        store.add_skill_to_scenario("p-main", "s-excl").unwrap();
+
+        // Bind `p-main` to BOTH `shared:user_agents` (rank 0, active) and
+        // `global:gemini_cli` (rank 1, shadowed), and exclude `s-excl` on BOTH.
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, gemini_tid.as_str()] {
+            crate::core::preset_bindings::bind_preset_to_target(&store, tid, "p-main").unwrap();
+            crate::core::preset_bindings::set_target_skill_exclusion(
+                &store,
+                tid,
+                "s-excl",
+                true,
+                Some("excluded while in preset"),
+            )
+            .unwrap();
+        }
+
+        // Deploy `s-keep` + `s-excl` to BOTH roots so `s-excl` has an Active
+        // entry on `shared` and a Shadowed entry on `gemini_cli`.
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, gemini_tid.as_str()] {
+            for sid in ["s-keep", "s-excl"] {
+                crate::core::target_deploy::deploy_skill_to_target(
+                    &store,
+                    sid,
+                    tid,
+                    crate::core::target_deploy::TargetDeployOptions::default(),
+                )
+                .unwrap();
+            }
+        }
+
+        // Deploy `s-foreign` to `gemini_cli` and replace its directory with a
+        // foreign symlink/junction pointing outside central skills_dir!
+        let foreign_outside = scratch.path().join("outside-foreign-skill");
+        fs::create_dir_all(&foreign_outside).unwrap();
+        write_skill(&foreign_outside, "s-foreign", "Outside foreign", "");
+        crate::core::target_deploy::deploy_skill_to_target(
+            &store,
+            "s-foreign",
+            &gemini_tid,
+            crate::core::target_deploy::TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let foreign_slot = gemini_dir.join("s-foreign");
+        fs::remove_dir_all(&foreign_slot).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&foreign_outside, &foreign_slot).is_err() {
+                junction::create(&foreign_outside, &foreign_slot).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&foreign_outside, &foreign_slot).unwrap();
+        }
+
+        // Deploy `s-broken` to `gemini_cli` and replace it with a dangling symlink!
+        let dangling_target = scratch.path().join("nonexistent-broken-target");
+        crate::core::target_deploy::deploy_skill_to_target(
+            &store,
+            "s-broken",
+            &gemini_tid,
+            crate::core::target_deploy::TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let broken_slot = gemini_dir.join("s-broken");
+        fs::remove_dir_all(&broken_slot).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&dangling_target, &broken_slot).is_err() {
+                junction::create(&dangling_target, &broken_slot).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dangling_target, &broken_slot).unwrap();
+        }
+
+        // 1. Warm evaluation while `s-excl` is an ACTIVE exclusion: `is_ad_hoc == false`
+        //    on both active & shadowed `s-excl`, AND `false` on foreign/broken slots.
+        let before = evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, gemini_tid.as_str()] {
+            let entry = before
+                .entries
+                .iter()
+                .find(|e| e.skill_id.as_deref() == Some("s-excl") && e.target_id.as_deref() == Some(tid))
+                .expect("s-excl entry before");
+            assert!(
+                !entry.is_ad_hoc_on_bound_target,
+                "active exclusion on {tid} must not be marked ad-hoc"
+            );
+        }
+        let foreign_entry = before
+            .entries
+            .iter()
+            .find(|e| e.target_id.as_deref() == Some(&gemini_tid) && e.slug == "s-foreign")
+            .expect("s-foreign entry");
+        assert!(foreign_entry.is_foreign_replaced);
+        assert!(
+            !foreign_entry.is_ad_hoc_on_bound_target,
+            "foreign_replaced entry must not be marked ad-hoc"
+        );
+        if let Some(broken_entry) = before
+            .entries
+            .iter()
+            .find(|e| e.target_id.as_deref() == Some(&gemini_tid) && e.slug == "s-broken")
+        {
+            assert_eq!(broken_entry.status, EffectiveEntryStatus::BrokenLink);
+            assert!(
+                !broken_entry.is_ad_hoc_on_bound_target,
+                "broken link entry must not be marked ad-hoc"
+            );
+        }
+
+        // 2. Remove `s-excl` from `p-main` -> exclusion becomes DORMANT while
+        //    targets stay bound via `s-keep`. Warm cache must invalidate and
+        //    classify BOTH active (`shared`) and shadowed (`gemini_cli`) `s-excl`
+        //    as `is_ad_hoc_on_bound_target == true` (matching drift!).
+        store.remove_skill_from_scenario("p-main", "s-excl").unwrap();
+        let after = evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        let active_excl = after
+            .entries
+            .iter()
+            .find(|e| {
+                e.skill_id.as_deref() == Some("s-excl")
+                    && e.target_id.as_deref() == Some(SHARED_USER_AGENTS_TARGET_ID)
+            })
+            .expect("active s-excl after");
+        assert_eq!(active_excl.status, EffectiveEntryStatus::Active);
+        assert!(
+            active_excl.is_ad_hoc_on_bound_target,
+            "dormant exclusion on active entry must be marked ad-hoc"
+        );
+
+        let shadowed_excl = after
+            .entries
+            .iter()
+            .find(|e| {
+                e.skill_id.as_deref() == Some("s-excl")
+                    && e.target_id.as_deref() == Some(&gemini_tid)
+            })
+            .expect("shadowed s-excl after");
+        assert_eq!(shadowed_excl.status, EffectiveEntryStatus::Shadowed);
+        assert!(
+            shadowed_excl.is_ad_hoc_on_bound_target,
+            "dormant exclusion on shadowed entry must be marked ad-hoc"
         );
     }
 }
