@@ -2,27 +2,67 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import type { ManagedSkill, SkillToolToggle } from "../lib/tauri";
+import type { ManagedSkill, Preset, SkillToolToggle } from "../lib/tauri";
+import type { TargetPresetDriftReport } from "../lib/presetBindingsApi";
 import { SkillDetailPanel } from "./SkillDetailPanel";
 
+const { invoke, toast, refreshPresets, refreshManagedSkills } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
+  refreshPresets: vi.fn(async () => {}),
+  refreshManagedSkills: vi.fn(async () => {}),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("sonner", () => ({ toast }));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) =>
-      opts ? `${key}${JSON.stringify(opts)}` : key,
+      typeof opts?.defaultValue === "string"
+        ? opts.defaultValue.replace(/\{\{(\w+)\}\}/g, (_, k: string) => String(opts[k] ?? ""))
+        : opts
+          ? `${key}${JSON.stringify(opts)}`
+          : key,
   }),
 }));
-// The sheet loads SKILL.md on mount; none of that matters here.
 vi.mock("../lib/tauri", () => ({
   getSkillDocument: vi.fn(() => new Promise(() => {})),
   getSourceSkillDocument: vi.fn(() => new Promise(() => {})),
   getSkillSourceDiff: vi.fn(() => new Promise(() => {})),
 }));
-// AgentIcon reads custom-agent icons from the app context; loading the real
-// module would also start i18n, which reads settings through the tauri mock.
-vi.mock("../context/AppContext", () => ({ useOptionalApp: () => null }));
+
+const MOCK_PRESETS: Preset[] = [
+  {
+    id: "p1",
+    name: "Core",
+    description: null,
+    icon: null,
+    sort_order: 0,
+    skill_count: 1,
+    created_at: 0,
+    updated_at: 0,
+  },
+  {
+    id: "p-parent",
+    name: "Full Stack",
+    description: null,
+    icon: null,
+    sort_order: 1,
+    skill_count: 0,
+    included_preset_ids: ["p1"],
+    created_at: 0,
+    updated_at: 0,
+  },
+];
+
+vi.mock("../context/AppContext", () => ({
+  useOptionalApp: () => ({
+    presets: MOCK_PRESETS,
+    refreshPresets,
+    refreshManagedSkills,
+  }),
+}));
 vi.mock("./SkillMarkdown", () => ({ SkillMarkdown: () => null }));
-// These sections make their own backend requests. Keep their placement covered
-// without involving evaluation, baseline or watch services in the toggle tests.
 vi.mock("./SkillEvaluationSection", () => ({
   SkillEvaluationSection: () => <div data-testid="evaluation-section" />,
 }));
@@ -40,24 +80,89 @@ vi.mock("./SkillSourceStateNotice", () => ({
 }));
 
 const skill: ManagedSkill = {
-  id: "demo", name: "demo", description: null, source_type: "local", source_ref: null,
-  source_ref_resolved: null, source_subpath: null, source_branch: null,
-  source_revision: null, remote_revision: null, update_status: "local_only",
-  last_checked_at: null, last_check_error: null, central_path: "/fixture/demo",
-  enabled: true, created_at: 0, updated_at: 0, status: "ok", targets: [],
-  preset_ids: ["p1"], tags: [],
+  id: "demo",
+  name: "demo",
+  description: null,
+  source_type: "local",
+  source_ref: null,
+  source_ref_resolved: null,
+  source_subpath: null,
+  source_branch: null,
+  source_revision: null,
+  remote_revision: null,
+  update_status: "local_only",
+  last_checked_at: null,
+  last_check_error: null,
+  central_path: "/fixture/demo",
+  enabled: true,
+  created_at: 0,
+  updated_at: 0,
+  status: "ok",
+  targets: [],
+  preset_ids: ["p1"],
+  tags: [],
 };
+
+const DRIFT_FIXTURES: TargetPresetDriftReport[] = [
+  {
+    target_id: "global:codex",
+    target_display_name: "Codex Global",
+    target_kind: "global_agent",
+    target_enabled: true,
+    reachability: "online",
+    bound_presets: [{ id: "p-parent", name: "Full Stack" }],
+    desired_count: 1,
+    in_sync_count: 1,
+    missing_count: 0,
+    blocked_disabled_count: 0,
+    blocked_foreign_count: 0,
+    excluded_present_count: 0,
+    excluded_absent_count: 0,
+    ad_hoc_extra_count: 0,
+    is_drifted: false,
+    items: [
+      {
+        skill_id: "demo",
+        skill_name: "demo",
+        status: "in_sync",
+        supplied_by: [[{ id: "p-parent", name: "Full Stack" }, { id: "p1", name: "Core" }]],
+      },
+    ],
+  },
+  {
+    target_id: "global:claude_code",
+    target_display_name: "Claude Code",
+    target_kind: "global_agent",
+    target_enabled: true,
+    reachability: "online",
+    bound_presets: [{ id: "p1", name: "Core" }],
+    desired_count: 1,
+    in_sync_count: 0,
+    missing_count: 0,
+    blocked_disabled_count: 0,
+    blocked_foreign_count: 0,
+    excluded_present_count: 0,
+    excluded_absent_count: 1,
+    ad_hoc_extra_count: 0,
+    is_drifted: false,
+    items: [
+      {
+        skill_id: "demo",
+        skill_name: "demo",
+        status: "excluded_absent",
+        exclusion_reason: "skip on claude",
+      },
+    ],
+  },
+];
 
 function toggle(tool: string, enabled: boolean, deployed: boolean): SkillToolToggle {
   return { tool, display_name: tool, installed: true, globally_enabled: true, enabled, deployed };
 }
 
-// The #384 case: intent and fact disagree in both directions.
 const toggles = [
   toggle("codex", true, true),
   toggle("claude_code", true, false),
-  toggle("gemini_cli", false, true),
-  toggle("opencode", true, false),
 ];
 
 let container: HTMLDivElement;
@@ -65,11 +170,18 @@ let root: Root;
 let onToggleTool: Mock<(tool: string, enabled: boolean) => void>;
 
 beforeEach(() => {
+  vi.clearAllMocks();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
   onToggleTool = vi.fn<(tool: string, enabled: boolean) => void>();
+  invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "get_all_target_preset_drifts") return DRIFT_FIXTURES;
+    if (cmd === "list_target_skill_exclusions") return [];
+    if (cmd === "set_target_skill_exclusion") return { target_id: "global:codex", skill_id: "demo", excluded: true };
+    return null;
+  });
 });
 
 afterEach(async () => {
@@ -78,52 +190,61 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render(isActivePreset: boolean) {
-  await act(async () =>
-    root.render(
-      <SkillDetailPanel
-        skill={skill}
-        onClose={() => {}}
-        toolToggles={toggles}
-        onToggleTool={onToggleTool}
-        isActivePreset={isActivePreset}
-      />
-    )
-  );
+async function flush() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
 }
 
-function row(name: string): HTMLButtonElement {
-  const button = [...document.body.querySelectorAll<HTMLButtonElement>("button[data-state]")]
-    .find((b) => b.textContent?.includes(name));
-  expect(button, name).toBeDefined();
-  return button!;
-}
+describe("SkillDetailPanel preset provenance and retired agent toggles", () => {
+  it("retires legacy AgentToggleSection while preserving caller props and rendering preset provenance & target exclusions", async () => {
+    await act(async () =>
+      root.render(
+        <SkillDetailPanel
+          skill={skill}
+          onClose={() => {}}
+          toolToggles={toggles}
+          onToggleTool={onToggleTool}
+          isActivePreset={true}
+        />
+      )
+    );
+    await flush();
 
-describe("SkillDetailPanel agent toggles (#384)", () => {
-  it("passes the deployed fact through to the rows and the synced count", async () => {
-    await render(true);
-    expect(row("codex").dataset.state).toBe("deployed");
-    expect(row("claude_code").dataset.state).toBe("pending");
-    expect(row("gemini_cli").dataset.state).toBe("off");
-    // Counts the green rows: only codex is both enabled and deployed. A count
-    // from intent would read 3 (three agents are enabled), and a count from
-    // deployment alone would read 2 (gemini_cli has files but is turned off).
-    expect(document.body.textContent).toContain('mySkills.syncSummary{"synced":1,"total":4}');
+    // Legacy toggle buttons (`button[data-state]`) are retired.
+    expect(document.body.querySelectorAll("button[data-state]").length).toBe(0);
+
+    // Core detail sections still render.
     for (const section of ["source-state", "evaluation", "local-changes", "borrowed-from", "pin"]) {
       expect(document.body.querySelector('[data-testid="' + section + '-section"]')).not.toBeNull();
     }
-  });
 
-  it("deploys a pending row when clicked", async () => {
-    await render(true);
-    await act(async () => row("claude_code").click());
-    expect(onToggleTool).toHaveBeenCalledWith("claude_code", true);
-  });
+    // Direct preset + inherited parent preset + bound target provenance render.
+    expect(document.body.querySelector('[data-testid="skill-preset-bindings-section"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="skill-direct-preset-p1"]')?.textContent).toBe("Core");
+    expect(document.body.querySelector('[data-testid="skill-inherited-preset-p-parent"]')?.textContent).toBe("Full Stack");
+    expect(document.body.querySelector('[data-testid="skill-target-binding-row-global:codex"]')?.textContent).toContain(
+      "Full Stack → Core"
+    );
+    expect(document.body.querySelector('[data-testid="skill-target-binding-row-global:claude_code"]')?.textContent).toContain(
+      "Excluded on Target"
+    );
 
-  it("does not show pending on a preset that is not active", async () => {
-    await render(false);
-    expect(row("claude_code").dataset.state).toBe("enabled");
-    expect(document.body.textContent).not.toContain("mySkills.agentTogglePendingSync");
+    // 1-click Exclude on Target calls set_target_skill_exclusion.
+    const exclBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="skill-target-exclusion-btn-global:codex"]'
+    )!;
+    await act(async () => exclBtn.click());
+    await flush();
+
+    expect(invoke).toHaveBeenCalledWith("set_target_skill_exclusion", {
+      targetId: "global:codex",
+      skillId: "demo",
+      excluded: true,
+      reason: null,
+      reconcileNow: false,
+    });
   });
 
   it("renders Global and Hermes Profile deployments even when projects is empty", async () => {
@@ -177,11 +298,100 @@ describe("SkillDetailPanel agent toggles (#384)", () => {
         />
       )
     );
+    await flush();
 
     expect(document.body.querySelector('[data-testid="skill-deployments-section"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="deployments-scope-global"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="deployments-scope-instance"]')).not.toBeNull();
     expect(document.body.textContent).toContain("Codex");
     expect(document.body.textContent).toContain("Hermes · work");
+  });
+
+  it("shows Unexclude on dormant exclusions over ad_hoc_extra rows and preserves library provenance with Retry banner on target drift load error", async () => {
+    let failDrifts = true;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_all_target_preset_drifts") {
+        if (failDrifts) {
+          failDrifts = false;
+          throw new Error("drift query failed");
+        }
+        return [
+          {
+            target_id: "global:codex",
+            target_display_name: "Codex Global",
+            target_kind: "global_agent",
+            target_enabled: true,
+            reachability: "online",
+            bound_presets: [{ id: "p-other", name: "Other" }],
+            desired_count: 1,
+            in_sync_count: 1,
+            missing_count: 0,
+            blocked_disabled_count: 0,
+            blocked_foreign_count: 0,
+            excluded_present_count: 0,
+            excluded_absent_count: 0,
+            ad_hoc_extra_count: 1,
+            is_drifted: false,
+            items: [{ skill_id: "demo", skill_name: "demo", status: "ad_hoc_extra" }],
+          },
+        ];
+      }
+      if (cmd === "list_target_skill_exclusions") {
+        return [
+          {
+            target_id: "global:codex",
+            skill_id: "demo",
+            reason: "dormant policy",
+            created_at: 1,
+          },
+        ];
+      }
+      if (cmd === "set_target_skill_exclusion") {
+        return { target_id: "global:codex", skill_id: "demo", excluded: false };
+      }
+      return null;
+    });
+
+    await act(async () =>
+      root.render(
+        <SkillDetailPanel
+          skill={skill}
+          onClose={() => {}}
+        />
+      )
+    );
+    await flush();
+
+    // Library preset provenance survives target-drift failure, and Retry banner is rendered (CODEX-W9-W3-13)
+    expect(document.body.querySelector('[data-testid="skill-direct-preset-p1"]')?.textContent).toBe("Core");
+    expect(document.body.querySelector('[data-testid="skill-preset-bindings-error"]')?.textContent).toContain(
+      "drift query failed"
+    );
+
+    // Retry recovers target rows; dormant exclusion on ad_hoc_extra row offers Unexclude (CODEX-W9-W3-14)
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="skill-preset-bindings-retry"]')!
+        .click();
+    });
+    await flush();
+
+    expect(
+      document.body.querySelector('[data-testid="skill-target-dormant-exclusion-global:codex"]')
+    ).not.toBeNull();
+    const unexclBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="skill-target-exclusion-btn-global:codex"]'
+    )!;
+    expect(unexclBtn.textContent).toContain("Unexclude on Target");
+
+    await act(async () => unexclBtn.click());
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("set_target_skill_exclusion", {
+      targetId: "global:codex",
+      skillId: "demo",
+      excluded: false,
+      reason: null,
+      reconcileNow: false,
+    });
   });
 });

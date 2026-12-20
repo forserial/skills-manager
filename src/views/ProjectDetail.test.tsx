@@ -1087,4 +1087,130 @@ describe("ProjectDetail overlaps, collisions, and exact two-way sync / 3-way mer
       expect.objectContaining({ deploymentId: "dep-null-proj-newer" })
     );
   });
+
+  it("renders project target selector pills and TargetPresetBindingsBar for multi-target projects", async () => {
+    const projectTargets = [
+      {
+        id: "project:proj-1:.claude/skills",
+        kind: "project_dir",
+        agent_key: "claude_code",
+        instance_key: ".claude/skills",
+        project_id: "proj-1",
+        display_name: "C557711 (.claude/skills)",
+        skills_dir: "C:\\Users\\me\\acumatica\\C557711DataService\\.claude\\skills",
+        disabled_dir: null,
+        recursive_scan: false,
+        sync_mode_override: null,
+        auto_link_identical: false,
+        discovery_source: "project",
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 2,
+      },
+      {
+        id: "project:proj-1:.freehand/skills",
+        kind: "project_dir",
+        agent_key: "freehand",
+        instance_key: ".freehand/skills",
+        project_id: "proj-1",
+        display_name: "C557711 (.freehand/skills)",
+        skills_dir: "C:\\Users\\me\\acumatica\\C557711DataService\\.freehand\\skills",
+        disabled_dir: null,
+        recursive_scan: false,
+        sync_mode_override: null,
+        auto_link_identical: false,
+        discovery_source: "project",
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 2,
+      },
+    ];
+
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_project_detail") return DETAIL_FIXTURE;
+      if (cmd === "list_deployment_targets") return projectTargets;
+      if (cmd === "get_target_preset_drift") {
+        return {
+          target_id: String(args?.targetId ?? ""),
+          target_display_name: String(args?.targetId ?? ""),
+          target_kind: "project_dir",
+          target_enabled: true,
+          reachability: "online",
+          bound_presets: [],
+          desired_count: 0,
+          in_sync_count: 0,
+          missing_count: 0,
+          blocked_disabled_count: 0,
+          blocked_foreign_count: 0,
+          excluded_present_count: 0,
+          excluded_absent_count: 0,
+          ad_hoc_extra_count: 0,
+          is_drifted: false,
+          items: [],
+        };
+      }
+      return null;
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/project/proj-1"]}>
+        <Routes>
+          <Route path="/project/:id" element={<ProjectDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(node.querySelector('[data-testid="project-target-selector"]')).not.toBeNull();
+    expect(
+      node.querySelector('[data-testid="target-preset-bindings-bar-project:proj-1:.claude/skills"]')
+    ).not.toBeNull();
+
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="project-target-pill-project:proj-1:.freehand/skills"]'
+        )!
+        .click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      node.querySelector('[data-testid="target-preset-bindings-bar-project:proj-1:.freehand/skills"]')
+    ).not.toBeNull();
+
+    // Legacy PresetBar is omitted when registered project targets exist (CODEX-W9-W3-9)
+    expect(node.textContent).not.toContain("sidebar.presets");
+    cleanup();
+
+    // Deep-link ?target= selects the requested project target directory automatically (CODEX-W9-W3-15)
+    const deepLinked = mount(
+      <MemoryRouter
+        initialEntries={[
+          "/project/proj-1?target=project%3Aproj-1%3A.freehand%2Fskills",
+        ]}
+      >
+        <Routes>
+          <Route path="/project/:id" element={<ProjectDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      deepLinked.querySelector(
+        '[data-testid="target-preset-bindings-bar-project:proj-1:.freehand/skills"]'
+      )
+    ).not.toBeNull();
+  });
 });

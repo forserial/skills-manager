@@ -3,7 +3,7 @@ import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mount, cleanup } from "../test-utils/mount";
 import type { ManagedSkill } from "../lib/tauri";
-import { AppProvider } from "./AppContext";
+import { AppProvider, useApp } from "./AppContext";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -73,4 +73,50 @@ it("runs the startup skill update round once, not again after each file change",
   }
   expect(calls("get_projects")).toBeGreaterThan(3); // the refreshes did happen
   expect(calls("check_all_skill_updates")).toBe(1);
+});
+
+it("preserves a persisted non-first viewedPresetId while initial get_presets is in flight and clears it only if deleted after load", async () => {
+  localStorage.setItem("skills-manager.viewedPresetId", "preset-two");
+  let resolvePresets!: (list: Array<Record<string, unknown>>) => void;
+  mocks.invoke.mockImplementation((cmd: string) => {
+    if (cmd === "get_presets") {
+      return new Promise((resolve) => {
+        resolvePresets = resolve;
+      });
+    }
+    if (cmd === "check_app_update") return Promise.resolve({ has_update: false });
+    if (cmd === "get_settings") return Promise.resolve(null);
+    return Promise.resolve([]);
+  });
+
+  function Probe() {
+    const { viewedPreset } = useApp();
+    return (
+      <div data-testid="viewed-probe">
+        {`${viewedPreset?.id ?? "none"}:${viewedPreset?.name ?? "loading"}`}
+      </div>
+    );
+  }
+
+  const node = mount(
+    <AppProvider>
+      <Probe />
+    </AppProvider>
+  );
+  await act(async () => {});
+
+  // Before get_presets resolves, persisted viewedPresetId in localStorage must NOT be wiped
+  expect(node.querySelector('[data-testid="viewed-probe"]')?.textContent).toBe("none:loading");
+  expect(localStorage.getItem("skills-manager.viewedPresetId")).toBe("preset-two");
+
+  // Once get_presets resolves containing preset-two, viewedPreset resolves to preset-two
+  await act(async () => {
+    resolvePresets([
+      { id: "preset-one", name: "One", description: null, icon: null, sort_order: 0, skill_count: 0, created_at: 0, updated_at: 0 },
+      { id: "preset-two", name: "Two", description: null, icon: null, sort_order: 1, skill_count: 0, created_at: 0, updated_at: 0 },
+    ]);
+  });
+  expect(node.querySelector('[data-testid="viewed-probe"]')?.textContent).toBe("preset-two:Two");
+  expect(localStorage.getItem("skills-manager.viewedPresetId")).toBe("preset-two");
+  localStorage.removeItem("skills-manager.viewedPresetId");
 });

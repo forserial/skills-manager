@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Compass,
@@ -34,6 +34,15 @@ import {
   type WslDiscoveryReportDto,
 } from "../../lib/targetSyncApi";
 import { notifySyncInboxChanged, openSyncInbox } from "../../components/sync-inbox/inboxEvents";
+import {
+  getAllTargetPresetDrifts,
+  type TargetPresetDriftReport,
+} from "../../lib/presetBindingsApi";
+import {
+  notifyPresetBindingsChanged,
+  onPresetBindingsChanged,
+} from "../../lib/presetStatus";
+import { TargetPresetBindingsBar } from "../../components/presets/TargetPresetBindingsBar";
 import { AddInstanceDialog } from "./AddInstanceDialog";
 
 interface AgentInstancesSectionProps {
@@ -53,8 +62,15 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
   const [wslReport, setWslReport] = useState<WslDiscoveryReportDto | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [driftByTargetId, setDriftByTargetId] = useState<
+    Map<string, TargetPresetDriftReport>
+  >(() => new Map());
+  const [driftsLoading, setDriftsLoading] = useState(true);
+  const [driftsError, setDriftsError] = useState<string | null>(null);
 
   const aliveRef = useRef(true);
+  const tRef = useRef(t);
+  tRef.current = t;
   useEffect(() => {
     aliveRef.current = true;
     return () => {
@@ -63,11 +79,64 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
   }, []);
 
   const loadReqSeqRef = useRef(0);
+  const driftReqSeqRef = useRef(0);
   const hasLoadedRef = useRef(false);
   const showHiddenRef = useRef(showHidden);
   showHiddenRef.current = showHidden;
   const agentKeyFilterRef = useRef(agentKeyFilter);
   agentKeyFilterRef.current = agentKeyFilter;
+
+  const displayedTargetIds = useMemo(() => targets.map((item) => item.id), [targets]);
+  const displayedTargetIdsKey = useMemo(
+    () => displayedTargetIds.join("\0"),
+    [displayedTargetIds]
+  );
+  const displayedTargetIdsRef = useRef<string[]>(displayedTargetIds);
+  displayedTargetIdsRef.current = displayedTargetIds;
+
+  // Fetch authoritative batched drift for ALL displayed instance targets (bound
+  // AND unbound) in one shared backend snapshot so offline WSL reachability and
+  // ad-hoc inventory are never fabricated (`CODEX-W9-W3-18`).
+  const loadAllDrifts = useCallback(async (ids: string[] = displayedTargetIdsRef.current) => {
+    const seq = ++driftReqSeqRef.current;
+    if (ids.length === 0) {
+      setDriftByTargetId(new Map());
+      setDriftsError(null);
+      setDriftsLoading(false);
+      return;
+    }
+    setDriftsLoading(true);
+    setDriftsError(null);
+    try {
+      const list = await getAllTargetPresetDrifts(ids);
+      if (!aliveRef.current || driftReqSeqRef.current !== seq) return;
+      const next = new Map<string, TargetPresetDriftReport>();
+      if (Array.isArray(list)) {
+        for (const report of list) {
+          if (report && typeof report.target_id === "string") {
+            next.set(report.target_id, report);
+          }
+        }
+      }
+      setDriftByTargetId(next);
+      setDriftsError(null);
+    } catch (err) {
+      if (!aliveRef.current || driftReqSeqRef.current !== seq) return;
+      setDriftByTargetId(new Map());
+      setDriftsError(
+        getErrorMessage(
+          err,
+          tRef.current("presetBindings.bar.loadFailed", {
+            defaultValue: "Could not load preset bindings for this target.",
+          })
+        )
+      );
+    } finally {
+      if (aliveRef.current && driftReqSeqRef.current === seq) {
+        setDriftsLoading(false);
+      }
+    }
+  }, []);
 
   const loadTargets = useCallback(async () => {
     const reqIncludeHidden = showHiddenRef.current;
@@ -117,6 +186,24 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
   useEffect(() => {
     void loadTargets();
   }, [agentKeyFilter, showHidden, loadTargets]);
+
+  useEffect(() => {
+    if (!displayedTargetIdsKey) {
+      setDriftByTargetId(new Map());
+      setDriftsError(null);
+      setDriftsLoading(false);
+      return;
+    }
+    void loadAllDrifts(displayedTargetIdsRef.current);
+  }, [displayedTargetIdsKey, loadAllDrifts]);
+
+  useEffect(() => {
+    return onPresetBindingsChanged(() => {
+      if (aliveRef.current && displayedTargetIdsRef.current.length > 0) {
+        void loadAllDrifts(displayedTargetIdsRef.current);
+      }
+    });
+  }, [loadAllDrifts]);
 
   const handleDiscoverAndScan = async () => {
     setDiscovering(true);
@@ -190,6 +277,7 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
       }
       await loadTargets();
       notifySyncInboxChanged();
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -206,6 +294,7 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
       if (report.discovered.length > 0) {
         void app?.refreshManagedSkills?.();
         notifySyncInboxChanged();
+        notifyPresetBindingsChanged();
       }
       if (!aliveRef.current) return;
       setWslReport(report);
@@ -253,6 +342,7 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
       void app?.refreshManagedSkills?.();
       if (!aliveRef.current) return;
       setTargets((prev) => prev.map((item) => (item.id === target.id ? updated : item)));
+      notifyPresetBindingsChanged();
       toast.success(
         updated.enabled
           ? t("workspaceInstances.enabledToast", {
@@ -278,6 +368,7 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
     try {
       const updated = await setTargetAutoLinkIdentical(target.id, !target.auto_link_identical);
       setTargets((prev) => prev.map((item) => (item.id === target.id ? updated : item)));
+      notifyPresetBindingsChanged();
       toast.success(
         updated.auto_link_identical
           ? t("workspaceInstances.autoLinkOnToast", {
@@ -337,6 +428,7 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
         void app?.refreshManagedSkills?.();
       }
       notifySyncInboxChanged();
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -388,6 +480,7 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
         );
       }
       notifySyncInboxChanged();
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -685,6 +778,24 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
                   </div>
                 </div>
 
+                {(() => {
+                  const batchedReport = driftByTargetId.get(target.id);
+                  const resolvedReport = batchedReport
+                    ? { ...batchedReport, target_enabled: target.enabled }
+                    : null;
+                  return (
+                    <TargetPresetBindingsBar
+                      targetId={target.id}
+                      targetDisplayName={target.display_name}
+                      externalReport={resolvedReport}
+                      externalLoading={driftsLoading || (!resolvedReport && !driftsError)}
+                      externalError={driftsError}
+                      onRequestRefresh={() => loadAllDrifts(displayedTargetIdsRef.current)}
+                      compact
+                    />
+                  );
+                })()}
+
                 <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border-faint pt-2.5 text-[12px]">
                   <div className="flex items-center gap-2 text-secondary">
                     <ToggleSwitch
@@ -734,6 +845,7 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
         onRegistered={async () => {
           await loadTargets();
           notifySyncInboxChanged();
+          notifyPresetBindingsChanged();
         }}
       />
     </section>

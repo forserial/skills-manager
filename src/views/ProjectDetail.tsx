@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { useParams, useNavigate } from "react-router-dom";
+import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import {
   FolderOpen,
   Search,
@@ -56,11 +56,14 @@ import {
   removeRedundantProjectSkill,
   scanDeploymentTarget,
   type DeploymentOverlapDto,
+  type DeploymentTargetRecord,
   type NameCollisionDto,
   type ProjectSkillWithSync,
   type TargetFileResolution,
   type TargetSyncState,
 } from "../lib/targetSyncApi";
+import { TargetPresetBindingsBar } from "../components/presets/TargetPresetBindingsBar";
+import { notifyPresetBindingsChanged } from "../lib/presetStatus";
 import {
   notifySyncInboxChanged,
   onSyncInboxChanged,
@@ -175,6 +178,8 @@ export function ProjectDetail() {
 function ProjectDetailInner({ projectId }: { projectId: string }) {
   const id = projectId;
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const requestedTargetId = searchParams.get("target");
   const { t } = useTranslation();
   const { label: revealLabel, reveal: revealProjectFolder } = useRevealProjectFolder();
   const { projects, presets, managedSkills, refreshManagedSkills, refreshPresets, refreshProjects } = useApp();
@@ -208,6 +213,8 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
     targetLabel?: string | null;
   } | null>(null);
   const [projectAgentTargets, setProjectAgentTargets] = useState<ProjectAgentTarget[]>([]);
+  const [projectDeploymentTargets, setProjectDeploymentTargets] = useState<DeploymentTargetRecord[]>([]);
+  const [selectedProjectTargetId, setSelectedProjectTargetId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useSkillViewMode();
   const [filterMode, setFilterMode] = useState<"all" | "enabled" | "disabled">("all");
@@ -309,6 +316,41 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
   useEffect(() => {
     void loadSkills();
   }, [loadSkills]);
+
+  useEffect(() => {
+    let active = true;
+    listDeploymentTargets()
+      .then((targets) => {
+        if (!active || !Array.isArray(targets)) return;
+        const matching = targets.filter((target) => target.project_id === id);
+        setProjectDeploymentTargets(matching);
+        setSelectedProjectTargetId((prev) => {
+          if (requestedTargetId && matching.some((target) => target.id === requestedTargetId)) {
+            return requestedTargetId;
+          }
+          if (prev && matching.some((target) => target.id === prev)) {
+            return prev;
+          }
+          return matching[0]?.id ?? null;
+        });
+      })
+      .catch(() => {
+        if (active) {
+          setProjectDeploymentTargets([]);
+          setSelectedProjectTargetId(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [id, requestedTargetId]);
+
+  useEffect(() => {
+    if (!requestedTargetId || projectDeploymentTargets.length === 0) return;
+    if (projectDeploymentTargets.some((target) => target.id === requestedTargetId)) {
+      setSelectedProjectTargetId(requestedTargetId);
+    }
+  }, [requestedTargetId, projectDeploymentTargets]);
 
   useEffect(() => {
     return onSyncInboxChanged(() => {
@@ -763,6 +805,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         toast.success(t("project.skillEnabled", { name: skill.name }));
       }
       await loadSkills();
+      notifyPresetBindingsChanged();
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
     } finally {
@@ -839,6 +882,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         toast.success(t("project.agentRemoved", { agent: displayName, name: skill.name }));
       }
       await Promise.all([loadSkills(), refreshProjects()]);
+      notifyPresetBindingsChanged();
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
     } finally {
@@ -856,6 +900,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
       );
       toast.success(t("project.skillDeleted", { name: deleteTarget.name }));
       await Promise.all([loadSkills(), refreshProjects()]);
+      notifyPresetBindingsChanged();
     } catch (error: unknown) {
       toast.error(getErrorMessage(error, t("common.error")));
     }
@@ -887,6 +932,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
     exitMultiSelect();
     setBatchDeleteConfirm(false);
     await Promise.all([loadSkills(), refreshProjects()]);
+    notifyPresetBindingsChanged();
   };
 
   const handleBatchToggleProject = async () => {
@@ -927,6 +973,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         toast.error(t("project.batchToggleFailed", { count: failed }));
       }
       await loadSkills();
+      notifyPresetBindingsChanged();
     } finally {
       setBatchToggling(false);
     }
@@ -1171,6 +1218,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
 
   const handlePresetActionComplete = useCallback(async () => {
     await Promise.all([loadSkills(), refreshProjects()]);
+    notifyPresetBindingsChanged();
   }, [loadSkills, refreshProjects]);
 
   const handleRequestRemoveOverlap = (
@@ -1212,6 +1260,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
             })
       );
       await Promise.all([loadSkills(), sharedRefresh]);
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (!aliveRef.current) return;
       if (!discardEdits && isAppError(error) && error.kind === "target_conflict") {
@@ -1249,6 +1298,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         })
       );
       await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -1274,6 +1324,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         })
       );
       await Promise.all([loadSkills(), refreshProjects()]);
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -1312,6 +1363,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         })
       );
       await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -1367,6 +1419,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         })
       );
       await Promise.all([refreshManagedSkills(), refreshPresets(), loadSkills(), refreshProjects()]);
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -1393,6 +1446,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
         })
       );
       await Promise.all([loadSkills(), sharedRefresh]);
+      notifyPresetBindingsChanged();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -1952,20 +2006,68 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
           </div>
         )}
 
-        {/* Preset bar */}
-        {presets.length > 0 && presetBarAgentKeys.length > 0 && (
-          <PresetBar
-            presets={presets}
-            managedSkills={managedSkills}
-            agentKeys={presetBarAgentKeys}
-            statusMode="logical-skill"
-            existsInWorkspace={presetSkillExistsInProject}
-            onAddSkill={handleAddPresetSkillToProject}
-            onRemoveSkill={handleRemovePresetSkillFromProject}
-            onComplete={handlePresetActionComplete}
-            confirmRemove={confirmPresetRemoval}
-          />
-        )}
+        {/* Preset controls: registered project targets use TargetPresetBindingsBar
+            as sole preset authority; fall back to legacy PresetBar only when no
+            deployment targets exist for the project. */}
+        {projectDeploymentTargets.length === 0 &&
+          presets.length > 0 &&
+          presetBarAgentKeys.length > 0 && (
+            <PresetBar
+              presets={presets}
+              managedSkills={managedSkills}
+              agentKeys={presetBarAgentKeys}
+              statusMode="logical-skill"
+              existsInWorkspace={presetSkillExistsInProject}
+              onAddSkill={handleAddPresetSkillToProject}
+              onRemoveSkill={handleRemovePresetSkillFromProject}
+              onComplete={handlePresetActionComplete}
+              confirmRemove={confirmPresetRemoval}
+            />
+          )}
+
+        {projectDeploymentTargets.length > 0 && (() => {
+          const activeTarget =
+            projectDeploymentTargets.find((target) => target.id === selectedProjectTargetId) ??
+            projectDeploymentTargets[0];
+          return (
+            <div className="space-y-1.5">
+              {projectDeploymentTargets.length > 1 && (
+                <div
+                  data-testid="project-target-selector"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="text-[12px] text-muted">
+                    {t("presetBindings.bar.targetDirectory", {
+                      defaultValue: "Target:",
+                    })}
+                  </span>
+                  {projectDeploymentTargets.map((target) => (
+                    <button
+                      key={target.id}
+                      type="button"
+                      data-testid={`project-target-pill-${target.id}`}
+                      onClick={() => setSelectedProjectTargetId(target.id)}
+                      className={cn(
+                        "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                        target.id === activeTarget.id
+                          ? "border-accent bg-accent text-white"
+                          : "border-border-subtle bg-surface text-secondary hover:bg-surface-hover"
+                      )}
+                    >
+                      {target.display_name}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <TargetPresetBindingsBar
+                key={activeTarget.id}
+                targetId={activeTarget.id}
+                targetDisplayName={activeTarget.display_name}
+                onChanged={handlePresetActionComplete}
+              />
+            </div>
+          );
+        })()}
       </div>
 
       {isProjectReady && (
@@ -2549,6 +2651,7 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
           managedSkills={managedSkills}
           onInstalled={async () => {
             await Promise.all([loadSkills(), refreshProjects()]);
+            notifyPresetBindingsChanged();
           }}
         />
       )}

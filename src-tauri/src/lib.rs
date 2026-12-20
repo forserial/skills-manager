@@ -1197,6 +1197,7 @@ pub fn run() {
             commands::preset_bindings::reconcile_target_presets,
             commands::preset_bindings::reconcile_all_target_presets,
             commands::preset_bindings::suggest_target_preset_bindings,
+            commands::preset_bindings::apply_selected_target_binding_suggestions,
             // Evaluation (fork)
             commands::evaluation::start_skill_evaluation,
             commands::evaluation::cancel_skill_evaluation,

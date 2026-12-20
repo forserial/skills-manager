@@ -9,7 +9,8 @@ use tauri::State;
 use crate::core::{
     error::AppError,
     preset_bindings::{
-        self, SuggestedTargetPresetBinding, TargetPresetBindingRecord, TargetPresetDriftReport,
+        self, ApplyTargetBindingSuggestionsResponse, SelectedTargetBindingSuggestionInput,
+        SuggestedTargetPresetBinding, TargetPresetBindingRecord, TargetPresetDriftReport,
         TargetPresetExclusionRecord, TargetReconcileImpactPreview, TargetReconcileOptions,
         TargetReconcileResult, UnbindPresetResult,
     },
@@ -168,6 +169,23 @@ pub(crate) fn suggest_target_preset_bindings_blocking(
     })
 }
 
+pub(crate) fn apply_selected_target_binding_suggestions_blocking(
+    store: &SkillStore,
+    selections: &[SelectedTargetBindingSuggestionInput],
+) -> Result<ApplyTargetBindingSuggestionsResponse, AppError> {
+    preset_bindings::apply_selected_target_binding_suggestions(store, selections)
+}
+
+pub(crate) fn get_all_target_preset_drifts_blocking(
+    store: &SkillStore,
+    target_ids: Option<&[String]>,
+) -> Result<Vec<TargetPresetDriftReport>, AppError> {
+    match target_ids {
+        Some(ids) => preset_bindings::evaluate_target_preset_drifts_for_targets(store, ids),
+        None => preset_bindings::evaluate_all_target_preset_drifts(store),
+    }
+}
+
 // ── Tauri IPC Commands ──
 
 #[tauri::command]
@@ -291,11 +309,12 @@ pub async fn get_target_preset_drift(
 
 #[tauri::command]
 pub async fn get_all_target_preset_drifts(
+    target_ids: Option<Vec<String>>,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<Vec<TargetPresetDriftReport>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        preset_bindings::evaluate_all_target_preset_drifts(&store)
+        get_all_target_preset_drifts_blocking(&store, target_ids.as_deref())
     })
     .await?
 }
@@ -392,6 +411,25 @@ pub async fn suggest_target_preset_bindings(
     .await?;
     if result.is_ok() && do_apply {
         refresh_tray_menu_best_effort(&app);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn apply_selected_target_binding_suggestions(
+    app: tauri::AppHandle,
+    selections: Vec<SelectedTargetBindingSuggestionInput>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<ApplyTargetBindingSuggestionsResponse, AppError> {
+    let store = store.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        apply_selected_target_binding_suggestions_blocking(&store, &selections)
+    })
+    .await?;
+    if let Ok(ref summary) = result {
+        if summary.applied_bindings > 0 || summary.applied_exclusions > 0 {
+            refresh_tray_menu_best_effort(&app);
+        }
     }
     result
 }
@@ -826,5 +864,157 @@ mod tests {
         .unwrap();
         assert!(kept.ok && kept.keep_deployed);
         assert!(dir.join("s-only-p1/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn w3_r1_codex4_apply_selected_suggestions_is_atomic_per_target_and_continues_remaining_targets() {
+        let fx = IpcBindingsFixture::new();
+        for sid in ["s-1", "s-2", "s-3"] {
+            fx.add_skill(sid);
+        }
+        fx.add_preset("p-base", "Base", &["s-1", "s-2", "s-3"]);
+        let (target_a, _) = fx.register_target("sel_atomic_a");
+        let (target_b, _) = fx.register_target("sel_atomic_b");
+        let (target_c, _) = fx.register_target("sel_atomic_c");
+
+        // Trigger fails exclusion insert specifically on target_c after binding insert succeeds.
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER fail_excl_target_c
+                     BEFORE INSERT ON target_preset_exclusions
+                     WHEN NEW.target_id = '{}'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated target_c exclusion abort');
+                     END;",
+                    target_c.id
+                ))
+            })
+            .unwrap();
+
+        let res = apply_selected_target_binding_suggestions_blocking(
+            &fx.store,
+            &[
+                // Target A fails validation because `s-missing` does not exist: binding must roll back!
+                SelectedTargetBindingSuggestionInput {
+                    target_id: target_a.id.clone(),
+                    preset_id: "p-base".into(),
+                    excluded_skill_ids: vec!["s-missing".into()],
+                },
+                // Target B is completely valid: commits cleanly even though A and C fail!
+                SelectedTargetBindingSuggestionInput {
+                    target_id: target_b.id.clone(),
+                    preset_id: "p-base".into(),
+                    excluded_skill_ids: vec!["s-3".into()],
+                },
+                // Target C fails on SQLite exclusion trigger: binding must roll back!
+                SelectedTargetBindingSuggestionInput {
+                    target_id: target_c.id.clone(),
+                    preset_id: "p-base".into(),
+                    excluded_skill_ids: vec!["s-2".into()],
+                },
+            ],
+        )
+        .unwrap();
+
+        assert!(!res.ok);
+        assert_eq!(res.applied_targets, 1);
+        assert_eq!(res.failed_targets, 2);
+        assert_eq!(res.applied_bindings, 1);
+        assert_eq!(res.applied_exclusions, 1);
+        assert_eq!(res.results.len(), 3);
+
+        assert_eq!(res.results[0].target_id, target_a.id);
+        assert!(!res.results[0].ok);
+        assert!(res.results[0].applied_preset_ids.is_empty());
+        assert!(res.results[0].error.as_deref().unwrap_or("").contains("s-missing"));
+
+        assert_eq!(res.results[1].target_id, target_b.id);
+        assert!(res.results[1].ok);
+        assert_eq!(res.results[1].applied_preset_ids, vec!["p-base"]);
+        assert_eq!(res.results[1].applied_excluded_skill_ids, vec!["s-3"]);
+
+        assert_eq!(res.results[2].target_id, target_c.id);
+        assert!(!res.results[2].ok);
+        assert!(res.results[2].applied_preset_ids.is_empty());
+        assert!(res.results[2]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("simulated target_c exclusion abort"));
+
+        // Verify SQLite state: ZERO bindings or exclusions persisted on A or C; B has both.
+        assert!(list_target_preset_bindings_blocking(&fx.store, Some(&target_a.id), None)
+            .unwrap()
+            .is_empty());
+        assert!(list_target_skill_exclusions_blocking(&fx.store, Some(&target_a.id), None)
+            .unwrap()
+            .is_empty());
+        assert!(list_target_preset_bindings_blocking(&fx.store, Some(&target_c.id), None)
+            .unwrap()
+            .is_empty());
+        assert!(list_target_skill_exclusions_blocking(&fx.store, Some(&target_c.id), None)
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(
+            list_target_preset_bindings_blocking(&fx.store, Some(&target_b.id), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_target_skill_exclusions_blocking(&fx.store, Some(&target_b.id), Some("s-3"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn w3_post_r2_item_f_get_all_drifts_with_target_ids_evaluates_bound_and_unbound_targets_in_one_batch(
+    ) {
+        let fx = IpcBindingsFixture::new();
+        fx.add_skill("s-1");
+        fx.add_skill("s-extra");
+        fx.add_preset("p-base", "Base", &["s-1"]);
+
+        let (bound_target, _) = fx.register_target("batch_bound");
+        let (unbound_target, _) = fx.register_target("batch_unbound");
+
+        bind_preset_to_target_blocking(&fx.store, &bound_target.id, "p-base", false).unwrap();
+
+        // Deploy an ad-hoc skill on the unbound target so drift inspection has
+        // real inventory to report even with zero bound presets.
+        crate::core::target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-extra",
+            &unbound_target.id,
+            crate::core::target_deploy::TargetDeployOptions::default(),
+        )
+        .unwrap();
+
+        // Default `None` returns only bound targets.
+        let default_reports = get_all_target_preset_drifts_blocking(&fx.store, None).unwrap();
+        assert_eq!(default_reports.len(), 1);
+        assert_eq!(default_reports[0].target_id, bound_target.id);
+
+        // Explicit `Some(&[...])` evaluates BOTH bound and unbound targets in one
+        // shared graph snapshot and preserves real ad-hoc inventory.
+        crate::core::preset_composition::reset_test_graph_load_count();
+        let requested = vec![bound_target.id.clone(), unbound_target.id.clone()];
+        let batched =
+            get_all_target_preset_drifts_blocking(&fx.store, Some(&requested)).unwrap();
+        assert_eq!(batched.len(), 2);
+        assert_eq!(batched[0].target_id, bound_target.id);
+        assert_eq!(batched[0].bound_presets.len(), 1);
+        assert_eq!(batched[1].target_id, unbound_target.id);
+        assert!(batched[1].bound_presets.is_empty());
+        assert_eq!(batched[1].ad_hoc_extra_count, 1);
+        assert_eq!(
+            crate::core::preset_composition::test_graph_load_count(),
+            1,
+            "batched drift query must load PresetGraphSnapshot once across bound and unbound targets"
+        );
     }
 }

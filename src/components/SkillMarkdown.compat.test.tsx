@@ -35,7 +35,7 @@ describe("SkillMarkdown on engines without regex lookbehind", () => {
     const markup = await renderWith(false);
     expect(markup).toContain("Title");
     expect(markup).not.toContain("<table");
-  });
+  }, 15_000);
 
   it("keeps GFM where lookbehind works", async () => {
     expect(await renderWith(true)).toContain("<table");

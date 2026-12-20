@@ -601,6 +601,20 @@ fn conflict_single(path: &Path, reason: impl Into<String>, message: impl Into<St
     )
 }
 
+fn conflict_single_discardable_copy_edits(
+    path: &Path,
+    reason: impl Into<String>,
+    message: impl Into<String>,
+) -> AppError {
+    AppError::discardable_copy_edit_conflict(
+        message,
+        vec![TargetConflictDetail {
+            path: path.to_string_lossy().to_string(),
+            reason: reason.into(),
+        }],
+    )
+}
+
 fn parse_explicit_mode(raw: &str) -> Result<sync_engine::SyncMode, AppError> {
     match raw.trim() {
         "copy" => Ok(sync_engine::SyncMode::Copy),
@@ -4403,7 +4417,7 @@ fn verify_undeploy_disk_ownership(
             ));
         }
         let reason_text = reasons.join("; ");
-        return Err(conflict_single(
+        return Err(conflict_single_discardable_copy_edits(
             dest_path,
             reason_text.clone(),
             format!(

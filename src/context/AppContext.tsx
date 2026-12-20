@@ -7,6 +7,7 @@ import i18n from "../i18n";
 import { applyTextSize } from "../lib/textScale";
 import { toast } from "sonner";
 import { useEvaluationRuns, type EvaluationContextState } from "./useEvaluationRuns";
+import { onPresetBindingsChanged } from "../lib/presetStatus";
 
 interface AppState extends EvaluationContextState {
   presets: Preset[];
@@ -51,6 +52,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const AUTO_UPDATE_HELD_BACK_TOAST_ID = "skill-auto-update-held-back";
   const AUTO_UPDATE_FAILED_TOAST_ID = "skill-auto-update-failed";
   const [presets, setPresets] = useState<Preset[]>([]);
+  const [presetsLoaded, setPresetsLoaded] = useState(false);
   const [activePreset, setActivePreset] = useState<Preset | null>(null);
   const [viewedPresetId, setViewedPresetIdState] = useState<string | null>(() => {
     try {
@@ -81,9 +83,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       const [s, active] = await Promise.all([
         api.getPresets(),
-        api.getActivePreset(),
+        api.getActivePreset().catch(() => null),
       ]);
       setPresets(s);
+      setPresetsLoaded(true);
       setActivePreset(active);
       const previousActiveId = lastActivePresetIdRef.current;
       const nextActiveId = active?.id ?? null;
@@ -180,7 +183,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
   })();
 
   useEffect(() => {
-    if (!viewedPreset) return;
+    // Wait for a successful preset load before pruning a persisted ID so
+    // startup's initial empty `presets` state never erases the user's saved selection (`CODEX-W9-W3-7`).
+    if (!presetsLoaded) return;
+    if (!viewedPreset) {
+      if (viewedPresetId !== null && presets.length === 0) {
+        setViewedPresetIdState(null);
+        try {
+          localStorage.removeItem(VIEWED_PRESET_LS_KEY);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
     if (viewedPreset.id !== viewedPresetId) {
       // Persist the resolved fallback so subsequent reads are stable.
       setViewedPresetIdState(viewedPreset.id);
@@ -190,7 +206,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // ignore
       }
     }
-  }, [viewedPreset, viewedPresetId]);
+  }, [presetsLoaded, presets.length, viewedPreset, viewedPresetId]);
+
+  useEffect(() => {
+    return onPresetBindingsChanged(() => {
+      void refreshPresets();
+    });
+  }, [refreshPresets]);
 
   useEffect(() => {
     async function init() {

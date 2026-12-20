@@ -49,6 +49,13 @@ beforeEach(() => {
         backend.presets = backend.presets.filter((p) => p.id !== args?.id);
         if (backend.activeId === args?.id) backend.activeId = null;
         return null;
+      case "preview_delete_preset":
+        return {
+          preset_id: args?.id ?? "",
+          preset_name: backend.presets.find((p) => p.id === args?.id)?.name ?? "",
+          parent_presets: [],
+          bound_targets: [],
+        };
       case "get_settings":
         return null;
       case "check_app_update":
@@ -249,4 +256,63 @@ it("renders an Effective Load navigation link targeting /effective-load", async 
   expect(link).not.toBeNull();
   expect(link?.textContent).toContain("sidebar.effectiveLoad");
   expect(link?.className).toContain("bg-surface-active");
+});
+
+it("displays effective skill count with inherited indicator, bound target badge, Extract Core trigger, and delete impact warning", async () => {
+  backend.presets = [
+    {
+      ...preset("composed", "Composed"),
+      skill_count: 2,
+      direct_skill_count: 2,
+      effective_skill_count: 5,
+      included_preset_ids: ["core"],
+      bound_target_count: 2,
+    },
+    {
+      ...preset("core", "Core"),
+      skill_count: 3,
+      direct_skill_count: 3,
+      effective_skill_count: 3,
+      included_by_preset_ids: ["composed"],
+      bound_target_count: 0,
+    },
+  ];
+  backend.activeId = null;
+
+  const baseImpl = mocks.invoke.getMockImplementation()!;
+  mocks.invoke.mockImplementation(async (cmd: string, args?: { id?: string; name?: string }) => {
+    if (cmd === "preview_delete_preset" && args?.id === "core") {
+      return {
+        preset_id: "core",
+        preset_name: "Core",
+        parent_presets: [{ id: "composed", name: "Composed" }],
+        bound_targets: [{ target_id: "global:codex", display_name: "Codex", kind: "global_agent" }],
+      };
+    }
+    return baseImpl(cmd, args);
+  });
+
+  const node = await renderSidebar();
+
+  const effectiveBadge = node.querySelector('[data-testid="preset-effective-count-badge-composed"]');
+  expect(effectiveBadge?.textContent).toContain("5");
+  expect(effectiveBadge?.textContent).toContain("+3");
+
+  const boundBadge = node.querySelector('[data-testid="preset-bound-targets-badge-composed"]');
+  expect(boundBadge?.textContent).toBe("2");
+
+  // Extract Core button opens the ExtractCoreDialog.
+  await click(node.querySelector<HTMLButtonElement>('[data-testid="sidebar-extract-core-btn"]')!);
+  expect(node.querySelector('[data-testid="extract-core-dialog"]')).not.toBeNull();
+  await click(button(node, "common.cancel"));
+
+  // Deleting Core opens DeletePresetImpactDialog with parent + bound target impact.
+  const deleteCore = node.querySelector<HTMLButtonElement>(
+    '[data-rfd-draggable-id="core"] button[title="common.delete"]'
+  )!;
+  await click(deleteCore);
+  expect(node.querySelector('[data-testid="delete-preset-impact-parents"]')?.textContent).toContain("Composed");
+  expect(node.querySelector('[data-testid="delete-preset-impact-targets"]')?.textContent).toContain("Codex");
+  await click(button(node, "common.delete"));
+  expect(mocks.invoke).toHaveBeenCalledWith("delete_preset", { id: "core" });
 });

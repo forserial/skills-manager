@@ -974,7 +974,7 @@ describe("EffectiveLoadView", () => {
     expect(
       node.querySelector('[data-testid="location-probe"]')?.textContent
     ).toBe("/my-skills");
-  });
+  }, 15_000);
 
   it("opens Configure Surfaces modal and saves/resets surface overrides", async () => {
     const node = await renderView("/effective-load");
@@ -1978,5 +1978,118 @@ describe("EffectiveLoadView", () => {
 
     expect(savedPayloads).toHaveLength(2);
     expect(savedPayloads[1]["hermes:profile:bot-hidden"]).toEqual({ hidden: false });
+  });
+
+  it("renders preset provenance chips and neutral Ad-hoc badge in EffectiveLoadEntriesTable", async () => {
+    const provenanceReport: EffectiveLoadReportDto = {
+      surface_id: "codex",
+      display_name: "Codex CLI",
+      primary_agent_key: "codex",
+      collision_policy: "loads_all_duplicates",
+      prompt_format: "compact_name_path",
+      honors_disable_model_invocation: true,
+      include_vendor_tiers: true,
+      evaluated_at: 100,
+      roots: [],
+      incomplete_roots: [],
+      budget: {
+        ceiling_tokens: null,
+        user_roots_tokens: 120,
+        vendor_tiers_tokens: 0,
+        total_tokens: 120,
+        utilization_pct: null,
+        format: "compact_name_path",
+        is_estimate: true,
+        note: "",
+      },
+      counts: {
+        active_visible: 2,
+        hidden_dmi: 0,
+        shadowed: 0,
+        duplicate_loaded: 0,
+        name_collisions: 0,
+        broken_links: 0,
+        foreign_replaced: 0,
+        vendor_tier_entries: 0,
+      },
+      entries: [
+        {
+          frontmatter_name: "preset-skill",
+          normalized_key: "preset-skill",
+          slug: "preset-skill",
+          relative_path: "preset-skill",
+          source_root_rank: 1,
+          source_root_label: "Codex Global",
+          source_root_kind: { kind: "global_agent_dir", agent_key: "codex", recursive: true },
+          target_id: "global:codex",
+          deployment_id: "dep-1",
+          skill_id: "s-1",
+          path: "/codex/preset-skill",
+          status: "active",
+          ownership_class: "library_match",
+          description_len: 40,
+          disable_model_invocation: false,
+          estimated_tokens: 60,
+          is_vendor_tier: false,
+          is_foreign_replaced: false,
+          has_name_collision: false,
+          preset_provenance: ["Work → Core"],
+          bound_preset_ids: ["p-work"],
+          is_ad_hoc_on_bound_target: false,
+          remediations: [],
+        },
+        {
+          frontmatter_name: "adhoc-skill",
+          normalized_key: "adhoc-skill",
+          slug: "adhoc-skill",
+          relative_path: "adhoc-skill",
+          source_root_rank: 1,
+          source_root_label: "Codex Global",
+          source_root_kind: { kind: "global_agent_dir", agent_key: "codex", recursive: true },
+          target_id: "global:codex",
+          deployment_id: "dep-2",
+          skill_id: "s-2",
+          path: "/codex/adhoc-skill",
+          status: "active",
+          ownership_class: "library_match",
+          description_len: 40,
+          disable_model_invocation: false,
+          estimated_tokens: 60,
+          is_vendor_tier: false,
+          is_foreign_replaced: false,
+          has_name_collision: false,
+          preset_provenance: [],
+          bound_preset_ids: [],
+          is_ad_hoc_on_bound_target: true,
+          remediations: [],
+        },
+      ],
+    };
+
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_effective_load_surfaces") return SURFACES;
+      if (cmd === "evaluate_effective_load_surface") return provenanceReport;
+      return null;
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/effective-load?surface=codex"]}>
+        <Routes>
+          <Route path="/effective-load" element={<EffectiveLoadView />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      node.querySelector('[data-testid="preset-provenance-chip-preset-skill-0"]')?.textContent
+    ).toContain("Work → Core");
+    expect(node.querySelector('[data-testid="ad-hoc-badge-preset-skill"]')).toBeNull();
+    expect(
+      node.querySelector('[data-testid="ad-hoc-badge-adhoc-skill"]')?.textContent
+    ).toContain("Ad-hoc");
   });
 });

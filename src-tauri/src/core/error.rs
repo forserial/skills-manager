@@ -25,6 +25,11 @@ pub struct AppError {
 #[derive(Debug, Serialize)]
 pub struct ErrorDetails {
     pub conflicts: Vec<TargetConflictDetail>,
+    /// True ONLY when this conflict represents unpushed copy-mode edits or
+    /// local-only files on a managed copy deployment that
+    /// `allow_discard_unpushed_copy_edits = true` explicitly permits discarding.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discardable_copy_edits: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -164,8 +169,35 @@ impl AppError {
         Self {
             kind: ErrorKind::TargetConflict,
             message: message.into(),
-            details: Some(ErrorDetails { conflicts }),
+            details: Some(ErrorDetails {
+                conflicts,
+                discardable_copy_edits: false,
+            }),
         }
+    }
+
+    /// A copy-mode undeploy refusal that `allow_discard_unpushed_copy_edits = true`
+    /// is explicitly permitted to override (unpushed copy edits / local-only files).
+    pub fn discardable_copy_edit_conflict(
+        message: impl Into<String>,
+        conflicts: Vec<TargetConflictDetail>,
+    ) -> Self {
+        Self {
+            kind: ErrorKind::TargetConflict,
+            message: message.into(),
+            details: Some(ErrorDetails {
+                conflicts,
+                discardable_copy_edits: true,
+            }),
+        }
+    }
+
+    pub fn is_discardable_copy_edit_conflict(&self) -> bool {
+        matches!(self.kind, ErrorKind::TargetConflict)
+            && self
+                .details
+                .as_ref()
+                .is_some_and(|details| details.discardable_copy_edits)
     }
 
     /// An agent CLI run failed (missing binary, non-zero exit, timeout, or

@@ -52,6 +52,17 @@ import {
   BatchTargetDeployDialog,
   type BatchTargetMode,
 } from "../components/skill-targets/BatchTargetDeployDialog";
+import {
+  PresetCompositionHeader,
+  type PresetMembershipFilter,
+} from "../components/presets/PresetCompositionHeader";
+import { ExtractCoreDialog } from "../components/presets/ExtractCoreDialog";
+import type {
+  ExtractCorePresetResult,
+  PresetCompositionDetailDto,
+  PresetProvenanceSkill,
+  PresetSummaryRef,
+} from "../lib/presetBindingsApi";
 import { SyncDots } from "../components/SyncDots";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import { CardActionMenu } from "../components/CardActionMenu";
@@ -81,9 +92,9 @@ import * as api from "../lib/tauri";
 import { getTagColor, pruneStaleTagFilters, UNTAGGED_FILTER } from "../lib/skillTags";
 import type {
   ManagedSkill,
+  Preset,
   ToolInfo,
   GitBackupStatus,
-  SkillToolToggle,
 } from "../lib/tauri";
 import { getErrorMessage } from "../lib/error";
 import { normalizeSkillSearch, skillSearchMatches } from "../lib/skillSearch";
@@ -181,12 +192,102 @@ function centralDirName(skill: ManagedSkill) {
   return skill.central_path.split(/[\\/]/).filter(Boolean).pop() || skill.name;
 }
 
+const MAX_FALLBACK_CHAIN_HOPS = 32;
+
+/**
+ * Fallback cycle-safe transitive inheritance lookup used while
+ * `get_preset_composition` is in flight or unavailable in minimal test harnesses.
+ *
+ * Uses a linear O(V + E) BFS predecessor map and reconstructs bounded display
+ * chains lazily only for presets that actually own a skill.
+ */
+function buildFallbackInheritedMap(
+  viewedPreset: Preset,
+  presets: readonly Preset[],
+  skills: readonly ManagedSkill[],
+): Map<string, PresetProvenanceSkill> {
+  const map = new Map<string, PresetProvenanceSkill>();
+  const directIncludes = viewedPreset.included_preset_ids ?? [];
+  if (directIncludes.length === 0 || presets.length === 0) return map;
+
+  const presetById = new Map<string, Preset>();
+  for (const preset of presets) {
+    presetById.set(preset.id, preset);
+  }
+
+  // parentByDescendant maps each reachable descendant preset ID to its BFS
+  // predecessor (`null` for direct includes of `viewedPreset`).
+  const parentByDescendant = new Map<string, string | null>();
+  const visited = new Set<string>([viewedPreset.id]);
+  const queue: string[] = [];
+
+  for (const childId of directIncludes) {
+    if (visited.has(childId)) continue;
+    visited.add(childId);
+    parentByDescendant.set(childId, null);
+    queue.push(childId);
+  }
+
+  for (let head = 0; head < queue.length; head += 1) {
+    const currentId = queue[head];
+    const currentPreset = presetById.get(currentId);
+    for (const nextId of currentPreset?.included_preset_ids ?? []) {
+      if (visited.has(nextId)) continue;
+      visited.add(nextId);
+      parentByDescendant.set(nextId, currentId);
+      queue.push(nextId);
+    }
+  }
+
+  if (parentByDescendant.size === 0) return map;
+
+  const chainCache = new Map<string, PresetSummaryRef[]>();
+  const buildChain = (descendantId: string): PresetSummaryRef[] => {
+    const cached = chainCache.get(descendantId);
+    if (cached) return cached;
+
+    const reversed: PresetSummaryRef[] = [];
+    let cursor: string | null | undefined = descendantId;
+    while (cursor && reversed.length < MAX_FALLBACK_CHAIN_HOPS) {
+      const p = presetById.get(cursor);
+      reversed.push({
+        id: cursor,
+        name: p?.name ?? cursor,
+        icon: p?.icon ?? null,
+      });
+      cursor = parentByDescendant.get(cursor);
+    }
+    reversed.reverse();
+    chainCache.set(descendantId, reversed);
+    return reversed;
+  };
+
+  for (const skill of skills) {
+    const chains: PresetSummaryRef[][] = [];
+    for (const presetId of skill.preset_ids) {
+      if (parentByDescendant.has(presetId)) {
+        chains.push(buildChain(presetId));
+      }
+    }
+    if (chains.length > 0) {
+      map.set(skill.id, {
+        skill_id: skill.id,
+        direct: skill.preset_ids.includes(viewedPreset.id),
+        via_chains: chains,
+      });
+    }
+  }
+
+  return map;
+}
+
 export function MySkills() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const {
+    presets = [],
     viewedPreset,
-    activePreset,
+    setViewedPresetId,
     tools,
     managedSkills: skills,
     refreshPresets,
@@ -237,8 +338,6 @@ export function MySkills() {
   const [checkingSkillId, setCheckingSkillId] = useState<string | null>(null);
   const [updatingSkillId, setUpdatingSkillId] = useState<string | null>(null);
   const [batchUpdating, setBatchUpdating] = useState(false);
-  const [toolToggles, setToolToggles] = useState<SkillToolToggle[] | null>(null);
-  const [togglingToolKey, setTogglingToolKey] = useState<string | null>(null);
   const [togglingTarget, setTogglingTarget] = useState<{ skillId: string; tool: string } | null>(null);
   const [gitStatus, setGitStatus] = useState<GitBackupStatus | null>(null);
   const [gitRemoteConfig, setGitRemoteConfig] = useState("");
@@ -249,8 +348,75 @@ export function MySkills() {
   const tagInputRef = useRef<HTMLInputElement>(null);
 
   const [presetSkillOrder, setPresetSkillOrder] = useState<string[]>([]);
+  const [compositionDetail, setCompositionDetail] = useState<PresetCompositionDetailDto | null>(null);
+  const [membershipFilter, setMembershipFilter] = useState<PresetMembershipFilter>("all");
+  const [extractCoreOpen, setExtractCoreOpen] = useState(false);
 
   const viewedPresetName = viewedPreset?.name || t("mySkills.currentPresetFallback");
+
+  useEffect(() => {
+    setMembershipFilter("all");
+  }, [viewedPreset?.id]);
+
+  const { directSkillIds, inheritedSkillMap } = useMemo(() => {
+    const direct = new Set<string>();
+    if (!viewedPreset) {
+      return { directSkillIds: direct, inheritedSkillMap: new Map<string, PresetProvenanceSkill>() };
+    }
+
+    for (const skill of skills) {
+      if (skill.preset_ids.includes(viewedPreset.id)) {
+        direct.add(skill.id);
+      }
+    }
+
+    if (compositionDetail && compositionDetail.preset_id === viewedPreset.id) {
+      const inherited = new Map<string, PresetProvenanceSkill>();
+      for (const entry of compositionDetail.inherited_skills) {
+        inherited.set(entry.skill_id, entry);
+      }
+      return { directSkillIds: direct, inheritedSkillMap: inherited };
+    }
+
+    return {
+      directSkillIds: direct,
+      inheritedSkillMap: buildFallbackInheritedMap(viewedPreset, presets, skills),
+    };
+  }, [viewedPreset, skills, presets, compositionDetail]);
+
+  const handleSelectMembershipFilter = useCallback(
+    (nextFilter: PresetMembershipFilter) => {
+      if (filterMode === "enabled" && membershipFilter === nextFilter) {
+        setFilterMode("all");
+        setMembershipFilter("all");
+        return;
+      }
+      setFilterMode("enabled");
+      setMembershipFilter(nextFilter);
+    },
+    [filterMode, membershipFilter],
+  );
+
+  const handleCompositionMutated = useCallback(async () => {
+    await Promise.all([refreshPresets(), refreshManagedSkills()]);
+  }, [refreshManagedSkills, refreshPresets]);
+
+  const handleExtractCoreComplete = useCallback(
+    async (result: ExtractCorePresetResult) => {
+      await Promise.all([refreshPresets(), refreshManagedSkills()]);
+      if (result.created_preset_id) {
+        setViewedPresetId?.(result.created_preset_id);
+      }
+      toast.success(
+        t("extractCore.successToast", {
+          name: result.name,
+          count: result.extracted_skill_ids.length,
+          defaultValue: "Extracted {{count}} shared skill(s) into \"{{name}}\".",
+        }),
+      );
+    },
+    [refreshManagedSkills, refreshPresets, setViewedPresetId, t],
+  );
 
   // Fetch sort order whenever active preset changes
   useEffect(() => {
@@ -337,7 +503,8 @@ export function MySkills() {
     sourceSelection.size > 0 ||
     editedOnly ||
     deploymentFilter !== "all" ||
-    filterMode !== "all";
+    filterMode !== "all" ||
+    membershipFilter !== "all";
   const clearFilters = () => {
     setSearch("");
     setChannelFilters(new Set());
@@ -346,6 +513,7 @@ export function MySkills() {
     setDeploymentFilter("all");
     setSourceSelection(new Set());
     setFilterMode("all");
+    setMembershipFilter("all");
   };
 
   const skillDisplayNames = useMemo(() => {
@@ -393,24 +561,40 @@ export function MySkills() {
 
       if (!viewedPreset) return true;
 
-      const enabledInPreset = skill.preset_ids.includes(viewedPreset.id);
-      if (filterMode === "enabled") return enabledInPreset;
-      if (filterMode === "available") return !enabledInPreset;
+      const isDirect = directSkillIds.has(skill.id);
+      const isInherited = inheritedSkillMap.has(skill.id);
+      const isEffective = isDirect || isInherited;
+
+      if (filterMode === "enabled") {
+        if (membershipFilter === "direct") return isDirect;
+        if (membershipFilter === "inherited") return isInherited;
+        return isEffective;
+      }
+      if (filterMode === "available") return !isEffective;
       return true;
     });
 
-    // Always sort enabled skills first; within enabled group, use custom sort order
+    // Sort direct skills first (preserving custom order), then inherited-only, then available.
     if (viewedPreset) {
       result.sort((a, b) => {
-        const aEnabled = a.preset_ids.includes(viewedPreset.id) ? 0 : 1;
-        const bEnabled = b.preset_ids.includes(viewedPreset.id) ? 0 : 1;
-        if (aEnabled !== bEnabled) return aEnabled - bEnabled;
-        // Within same group, use preset sort order
-        const aOrder = presetSkillOrder.indexOf(a.id);
-        const bOrder = presetSkillOrder.indexOf(b.id);
-        if (aOrder !== -1 && bOrder !== -1) return aOrder - bOrder;
-        if (aOrder !== -1) return -1;
-        if (bOrder !== -1) return 1;
+        const aTier = directSkillIds.has(a.id)
+          ? 0
+          : inheritedSkillMap.has(a.id)
+            ? 1
+            : 2;
+        const bTier = directSkillIds.has(b.id)
+          ? 0
+          : inheritedSkillMap.has(b.id)
+            ? 1
+            : 2;
+        if (aTier !== bTier) return aTier - bTier;
+        if (aTier === 0) {
+          const aOrder = presetSkillOrder.indexOf(a.id);
+          const bOrder = presetSkillOrder.indexOf(b.id);
+          if (aOrder !== -1 && bOrder !== -1) return aOrder - bOrder;
+          if (aOrder !== -1) return -1;
+          if (bOrder !== -1) return 1;
+        }
         return a.name.localeCompare(b.name);
       });
     }
@@ -431,7 +615,7 @@ export function MySkills() {
       sourceOptions: candidates,
       preSelectionSourceGroups: groups,
     };
-  }, [skills, skillDisplayNames, normalizedQuery, channelFilters, tagFilters, editedOnly, deploymentFilter, localMarkers, sourceSelection, filterMode, viewedPreset, presetSkillOrder]);
+  }, [skills, skillDisplayNames, normalizedQuery, channelFilters, tagFilters, editedOnly, deploymentFilter, localMarkers, sourceSelection, filterMode, membershipFilter, viewedPreset, directSkillIds, inheritedSkillMap, presetSkillOrder]);
   const editedCount = useMemo(() => countEdited(skills, localMarkers), [skills, localMarkers]);
   const deploymentCounts = useMemo(() => countSkillsByDeployment(skills), [skills]);
 
@@ -479,7 +663,8 @@ export function MySkills() {
     // which groups happen to be open.
     filtered,
     getKey: (s) => s.id,
-    isItemActive: (s) => viewedPreset ? s.preset_ids.includes(viewedPreset.id) : true,
+    isItemActive: (s) =>
+      viewedPreset ? directSkillIds.has(s.id) || inheritedSkillMap.has(s.id) : true,
     filterSignal: JSON.stringify([
       search,
       [...channelFilters].sort(),
@@ -488,6 +673,7 @@ export function MySkills() {
       editedOnly,
       deploymentFilter,
       filterMode,
+      membershipFilter,
       viewedPreset?.id ?? null,
     ]),
     escapeEnabled:
@@ -611,54 +797,6 @@ export function MySkills() {
     }, 400);
     return () => window.clearTimeout(timer);
   }, [skills, refreshGitStatusLocal]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const loadToggles = async () => {
-      if (!selectedSkill || !viewedPreset) {
-        setToolToggles(null);
-        return;
-      }
-      if (!selectedSkill.preset_ids.includes(viewedPreset.id)) {
-        setToolToggles(null);
-        return;
-      }
-      try {
-        const toggles = await api.getSkillToolToggles(selectedSkill.id, viewedPreset.id);
-        if (!cancelled) setToolToggles(toggles);
-      } catch {
-        if (!cancelled) setToolToggles(null);
-      }
-    };
-    loadToggles();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedSkill, viewedPreset]);
-
-  const handleToggleSkillTool = async (toolKey: string, enabled: boolean) => {
-    if (!selectedSkill || !viewedPreset) return;
-    setTogglingToolKey(toolKey);
-    try {
-      await api.setSkillToolToggle(selectedSkill.id, viewedPreset.id, toolKey, enabled);
-      const displayName = getToolDisplayName(toolKey, tools);
-      toast.success(
-        enabled
-          ? t("mySkills.agentToggleEnabled", { agent: displayName })
-          : t("mySkills.agentToggleDisabled", { agent: displayName })
-      );
-      const [, toggles] = await Promise.all([
-        refreshManagedSkills(),
-        api.getSkillToolToggles(selectedSkill.id, viewedPreset.id),
-      ]);
-      setToolToggles(toggles);
-    } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
-      await refreshManagedSkills();
-    } finally {
-      setTogglingToolKey(null);
-    }
-  };
 
   const handleToggleSkillTarget = useCallback(
     async (skill: ManagedSkill, toolKey: string, enabled: boolean) => {
@@ -944,8 +1082,10 @@ export function MySkills() {
 
   const handleTogglePreset = async (skill: ManagedSkill) => {
     if (!viewedPreset) return;
-    const enabledInPreset = skill.preset_ids.includes(viewedPreset.id);
-    if (enabledInPreset) {
+    const isDirect = directSkillIds.has(skill.id);
+    const isInheritedOnly = inheritedSkillMap.has(skill.id) && !isDirect;
+    if (isInheritedOnly) return;
+    if (isDirect) {
       await api.removeSkillFromPreset(skill.id, viewedPreset.id);
       toast.success(`${skill.name} ${t("mySkills.disabledInPreset")}`);
     } else {
@@ -1283,9 +1423,12 @@ export function MySkills() {
     const enabling = anyDisabled;
     return skills.filter((skill) => {
       if (!selectedIds.has(skill.id)) return false;
-      return skill.preset_ids.includes(viewedPreset.id) !== enabling;
+      const isDirect = directSkillIds.has(skill.id);
+      const isInheritedOnly = inheritedSkillMap.has(skill.id) && !isDirect;
+      if (isInheritedOnly) return false;
+      return isDirect !== enabling;
     });
-  }, [skills, selectedIds, viewedPreset, anyDisabled]);
+  }, [skills, selectedIds, viewedPreset, anyDisabled, directSkillIds, inheritedSkillMap]);
 
   const sourceTypeLabel = (skill: ManagedSkill) =>
     skill.source_type === "skillssh" ? "skills.sh" : skill.source_type;
@@ -1461,6 +1604,45 @@ export function MySkills() {
     );
   };
 
+  const renderInheritedViaBadge = (
+    skill: ManagedSkill,
+    isDirect: boolean,
+    inheritedInfo: PresetProvenanceSkill | undefined,
+  ) => {
+    if (!inheritedInfo) return null;
+    const chains = inheritedInfo.via_chains ?? [];
+    const primaryChain = chains[0] ?? [];
+    const ownerRef = primaryChain[primaryChain.length - 1] ?? primaryChain[0] ?? null;
+    if (!ownerRef) return null;
+    const tooltip = chains
+      .map((chain) => chain.map((node) => node.name).join(" → "))
+      .join("; ");
+    const label = isDirect
+      ? t("presetComposition.alsoViaPreset", {
+          preset: ownerRef.name,
+          defaultValue: "+ via {{preset}}",
+        })
+      : t("presetComposition.viaPreset", {
+          preset: ownerRef.name,
+          defaultValue: "via {{preset}}",
+        });
+
+    return (
+      <button
+        type="button"
+        data-testid={`skill-inherited-via-${skill.id}`}
+        title={tooltip || ownerRef.name}
+        onClick={(event) => {
+          event.stopPropagation();
+          setViewedPresetId?.(ownerRef.id);
+        }}
+        className="inline-flex max-w-[160px] shrink-0 items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300"
+      >
+        <span className="truncate">{label}</span>
+      </button>
+    );
+  };
+
   return (
     <div className="app-page">
       <div className="app-page-header pr-2 pb-1 flex items-center justify-between gap-3">
@@ -1474,6 +1656,21 @@ export function MySkills() {
       </div>
 
       <OrphanedFoldersNotice skills={skills} onAdopted={refreshManagedSkills} />
+
+      {viewedPreset && (
+        <PresetCompositionHeader
+          preset={viewedPreset}
+          presets={presets}
+          membershipFilter={membershipFilter}
+          presetScopeActive={filterMode === "enabled"}
+          inheritedFilterCount={inheritedSkillMap.size}
+          onSelectMembershipFilter={handleSelectMembershipFilter}
+          onCompositionLoaded={setCompositionDetail}
+          onSelectPreset={(presetId) => setViewedPresetId?.(presetId)}
+          onOpenExtractCore={() => setExtractCoreOpen(true)}
+          onCompositionMutated={handleCompositionMutated}
+        />
+      )}
 
       <div className="app-toolbar">
         <div className="flex flex-1 items-center gap-3">
@@ -1495,7 +1692,10 @@ export function MySkills() {
             {(["all", "enabled", "available"] as const).map((mode) => (
               <button
                 key={mode}
-                onClick={() => setFilterMode(mode)}
+                onClick={() => {
+                  setFilterMode(mode);
+                  if (mode !== "enabled") setMembershipFilter("all");
+                }}
                 className={cn(
                   "app-segmented-button",
                   filterMode === mode && "app-segmented-button-active"
@@ -1864,9 +2064,15 @@ export function MySkills() {
             }
 
             const skill = row.skill;
-            const enabledInPreset = viewedPreset
-              ? skill.preset_ids.includes(viewedPreset.id)
-              : false;
+            const isDirectInPreset = viewedPreset ? directSkillIds.has(skill.id) : false;
+            const inheritedInfo = viewedPreset ? inheritedSkillMap.get(skill.id) : undefined;
+            const isInheritedInPreset = Boolean(inheritedInfo);
+            const isInheritedOnly = isInheritedInPreset && !isDirectInPreset;
+            const enabledInPreset = isDirectInPreset || isInheritedInPreset;
+            const primaryInheritedOwnerName =
+              inheritedInfo?.via_chains?.[0]?.[inheritedInfo.via_chains[0].length - 1]?.name ??
+              inheritedInfo?.via_chains?.[0]?.[0]?.name ??
+              "";
             const badges = statusBadges(skill);
             const hasUpdate =
               skill.update_status === "update_available" && canRefresh(skill);
@@ -1883,7 +2089,7 @@ export function MySkills() {
                 <SortableSkillItem
                   key={skill.id}
                   id={skill.id}
-                  disabled={!canDrag}
+                  disabled={!canDrag || !isDirectInPreset}
                   className={
                     tagEditSkillId === skill.id || menuSkillId === skill.id
                       ? "relative z-30"
@@ -1920,14 +2126,26 @@ export function MySkills() {
                           <span
                             className={cn(
                               "h-2 w-2 rounded-full transition-opacity",
-                              canDrag && "group-hover:opacity-0",
-                              enabledInPreset
+                              canDrag && isDirectInPreset && "group-hover:opacity-0",
+                              isDirectInPreset
                                 ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
-                                : "bg-surface-active"
+                                : isInheritedOnly
+                                  ? "bg-sky-500"
+                                  : "bg-surface-active"
                             )}
-                            title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.notInPreset")}
+                            title={
+                              isInheritedOnly
+                                ? t("presetComposition.inheritedToggleHint", {
+                                    preset: primaryInheritedOwnerName,
+                                    defaultValue:
+                                      "Inherited via {{preset}} — edit membership in that preset",
+                                  })
+                                : enabledInPreset
+                                  ? t("mySkills.enabledButton")
+                                  : t("mySkills.notInPreset")
+                            }
                           />
-                          {dragHandle}
+                          {isDirectInPreset && dragHandle}
                         </>
                       )}
                     </div>
@@ -1989,9 +2207,19 @@ export function MySkills() {
                         />
                         <ToggleSwitch
                           checked={enabledInPreset}
-                          disabled={!viewedPreset}
+                          disabled={!viewedPreset || isInheritedOnly}
                           onChange={() => handleTogglePreset(skill)}
-                          title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.enable")}
+                          title={
+                            isInheritedOnly
+                              ? t("presetComposition.inheritedToggleHint", {
+                                  preset: primaryInheritedOwnerName,
+                                  defaultValue:
+                                    "Inherited via {{preset}} — edit membership in that preset",
+                                })
+                              : isDirectInPreset
+                                ? t("mySkills.enabledButton")
+                                : t("mySkills.enable")
+                          }
                         />
                       </>
                     )}
@@ -2122,7 +2350,7 @@ export function MySkills() {
                         {sourceIcon(skill.source_type)}
                         {sourceTypeLabel(skill)}
                       </span>
-                      {enabledInPreset && (
+                      {isDirectInPreset && (
                         <>
                           <span className="text-faint">·</span>
                           <span className="truncate text-[12px] font-medium text-amber-600 dark:text-amber-400/80">
@@ -2130,6 +2358,7 @@ export function MySkills() {
                           </span>
                         </>
                       )}
+                      {renderInheritedViaBadge(skill, isDirectInPreset, inheritedInfo)}
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
                       {renderNonGlobalScopeBadges(skill)}
@@ -2157,7 +2386,7 @@ export function MySkills() {
               <SortableSkillItem
                 key={skill.id}
                 id={skill.id}
-                disabled={!canDrag}
+                disabled={!canDrag || !isDirectInPreset}
                 className={menuSkillId === skill.id ? "relative z-30" : undefined}
                 handleTitle={t("mySkills.dragToReorder")}
                 handleClassName="absolute inset-0 flex cursor-grab items-center justify-center rounded-md text-faint opacity-0 transition-opacity hover:text-muted group-hover:opacity-100 focus:opacity-100 active:cursor-grabbing"
@@ -2188,14 +2417,26 @@ export function MySkills() {
                       <span
                         className={cn(
                           "h-2 w-2 rounded-full transition-opacity",
-                          canDrag && "group-hover:opacity-0",
-                          enabledInPreset
+                          canDrag && isDirectInPreset && "group-hover:opacity-0",
+                          isDirectInPreset
                             ? "bg-accent-light shadow-[0_0_0_3px_var(--color-accent-bg)]"
-                            : "bg-surface-active"
+                            : isInheritedOnly
+                              ? "bg-sky-500"
+                              : "bg-surface-active"
                         )}
-                        title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.notInPreset")}
+                        title={
+                          isInheritedOnly
+                            ? t("presetComposition.inheritedToggleHint", {
+                                preset: primaryInheritedOwnerName,
+                                defaultValue:
+                                  "Inherited via {{preset}} — edit membership in that preset",
+                              })
+                            : enabledInPreset
+                              ? t("mySkills.enabledButton")
+                              : t("mySkills.notInPreset")
+                        }
                       />
-                      {dragHandle}
+                      {isDirectInPreset && dragHandle}
                     </>
                   )}
                 </div>
@@ -2276,11 +2517,12 @@ export function MySkills() {
                     {sourceIcon(skill.source_type)}
                     {sourceTypeLabel(skill)}
                   </span>
-                  {enabledInPreset && (
+                  {isDirectInPreset && (
                     <span className="text-[13px] font-medium text-amber-600 dark:text-amber-400/80">
                       {viewedPresetName}
                     </span>
                   )}
+                  {renderInheritedViaBadge(skill, isDirectInPreset, inheritedInfo)}
                 </div>
 
                 {isMissingLocalSource && !isMultiSelect && (
@@ -2343,9 +2585,19 @@ export function MySkills() {
                     />
                     <ToggleSwitch
                       checked={enabledInPreset}
-                      disabled={!viewedPreset}
+                      disabled={!viewedPreset || isInheritedOnly}
                       onChange={() => handleTogglePreset(skill)}
-                      title={enabledInPreset ? t("mySkills.enabledButton") : t("mySkills.enable")}
+                      title={
+                        isInheritedOnly
+                          ? t("presetComposition.inheritedToggleHint", {
+                              preset: primaryInheritedOwnerName,
+                              defaultValue:
+                                "Inherited via {{preset}} — edit membership in that preset",
+                            })
+                          : isDirectInPreset
+                            ? t("mySkills.enabledButton")
+                            : t("mySkills.enable")
+                      }
                     />
                   </div>
                 )}
@@ -2364,10 +2616,6 @@ export function MySkills() {
         skill={selectedSkill}
         onClose={closeSkillDetail}
         tools={tools}
-        toolToggles={toolToggles}
-        togglingTool={togglingToolKey}
-        onToggleTool={handleToggleSkillTool}
-        isActivePreset={Boolean(viewedPreset && viewedPreset.id === activePreset?.id)}
         projects={projects}
         onProjectsChanged={refreshProjects}
       />
@@ -2521,6 +2769,15 @@ export function MySkills() {
         onDeployed={() => {
           void refreshManagedSkills();
         }}
+      />
+
+      <ExtractCoreDialog
+        open={extractCoreOpen}
+        initialPresetId={viewedPreset?.id ?? null}
+        presets={presets}
+        managedSkills={skills}
+        onClose={() => setExtractCoreOpen(false)}
+        onExtracted={handleExtractCoreComplete}
       />
     </div>
   );

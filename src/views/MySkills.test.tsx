@@ -11,6 +11,20 @@ const fixture = vi.hoisted(() => ({
   skills: [] as ManagedSkill[],
   markers: {} as Record<string, LocalChangeMarker>,
   viewMode: "list" as SkillViewMode,
+  presets: [
+    {
+      id: "preset",
+      name: "Fixture",
+      description: null,
+      icon: null,
+      sort_order: 0,
+      skill_count: 0,
+      created_at: 0,
+      updated_at: 0,
+    },
+  ] as import("../lib/tauri").Preset[],
+  viewedPresetId: "preset" as string | null,
+  detailSkillId: null as string | null,
 }));
 // Commands the view sends through the api wrappers that are not mocked below,
 // and the detail sheet a card opens.
@@ -19,6 +33,7 @@ const mocks = vi.hoisted(() => ({
   openDetail: vi.fn(),
   refreshProjects: vi.fn(),
   refreshManagedSkills: vi.fn(),
+  setViewedPresetId: vi.fn(),
   lastDetailPanelProps: null as Record<string, unknown> | null,
 }));
 
@@ -31,10 +46,7 @@ vi.mock("react-i18next", () => ({
 }));
 vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("../context/AppContext", () => {
-  const preset = { id: "preset", name: "Fixture" };
   const context = {
-    viewedPreset: preset,
-    activePreset: preset,
     tools: [],
     projects: [],
     detailSkillId: null,
@@ -43,10 +55,22 @@ vi.mock("../context/AppContext", () => {
     refreshManagedSkills: mocks.refreshManagedSkills,
     refreshTools: vi.fn(),
     refreshProjects: mocks.refreshProjects,
+    setViewedPresetId: mocks.setViewedPresetId,
     openSkillDetailById: mocks.openDetail,
     closeSkillDetail: vi.fn(),
   };
-  const getContext = () => ({ ...context, managedSkills: fixture.skills });
+  const getContext = () => {
+    const viewedPreset =
+      fixture.presets.find((p) => p.id === fixture.viewedPresetId) ?? null;
+    return {
+      ...context,
+      presets: fixture.presets,
+      viewedPreset,
+      activePreset: null,
+      detailSkillId: fixture.detailSkillId,
+      managedSkills: fixture.skills,
+    };
+  };
   return { useApp: getContext, useOptionalApp: getContext };
 });
 vi.mock("../hooks/useSkillViewMode", async () => {
@@ -137,6 +161,19 @@ beforeEach(() => {
     return [];
   });
   fixture.viewMode = "list";
+  fixture.presets = [
+    {
+      id: "preset",
+      name: "Fixture",
+      description: null,
+      icon: null,
+      sort_order: 0,
+      skill_count: 0,
+      created_at: 0,
+      updated_at: 0,
+    },
+  ];
+  fixture.viewedPresetId = "preset";
 });
 
 afterEach(() => {
@@ -622,4 +659,238 @@ describe("MySkills unified deployment Deployed/Dormant & scope filtering (F7)", 
     expect(undeployCalls.some(([, args]) => args.targetId === targetSibling.id)).toBe(false);
     expect(mocks.refreshManagedSkills).toHaveBeenCalledTimes(1);
   }, 15_000);
+});
+
+describe("MySkills preset composition direct vs inherited membership (W3-A)", () => {
+  beforeEach(() => {
+    fixture.markers = {};
+    fixture.viewMode = "grid";
+    fixture.presets = [
+      {
+        id: "preset-app",
+        name: "App Dev",
+        description: null,
+        icon: null,
+        sort_order: 0,
+        skill_count: 2,
+        direct_skill_count: 2,
+        effective_skill_count: 3,
+        included_preset_ids: ["preset-cipher"],
+        included_by_preset_ids: [],
+        bound_target_count: 0,
+        created_at: 0,
+        updated_at: 0,
+      },
+      {
+        id: "preset-cipher",
+        name: "Cipher",
+        description: null,
+        icon: null,
+        sort_order: 1,
+        skill_count: 0,
+        direct_skill_count: 0,
+        effective_skill_count: 2,
+        included_preset_ids: ["preset-core"],
+        included_by_preset_ids: ["preset-app"],
+        bound_target_count: 0,
+        created_at: 0,
+        updated_at: 0,
+      },
+      {
+        id: "preset-core",
+        name: "Persona Core",
+        description: null,
+        icon: null,
+        sort_order: 2,
+        skill_count: 2,
+        direct_skill_count: 2,
+        effective_skill_count: 2,
+        included_preset_ids: [],
+        included_by_preset_ids: ["preset-cipher"],
+        bound_target_count: 0,
+        created_at: 0,
+        updated_at: 0,
+      },
+    ];
+    fixture.viewedPresetId = "preset-app";
+    fixture.skills = [
+      { ...skill("direct-only", "repo-a", []), preset_ids: ["preset-app"] },
+      { ...skill("direct-and-inherited", "repo-a", []), preset_ids: ["preset-app", "preset-core"] },
+      { ...skill("inherited-only", "repo-a", []), preset_ids: ["preset-core"] },
+      { ...skill("not-in-preset", "repo-a", []), preset_ids: [] },
+    ];
+
+    mocks.invoke.mockImplementation(async (cmd: string, args?: { presetId?: string }) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "get_preset_composition" && args?.presetId === "preset-app") {
+        return {
+          preset_id: "preset-app",
+          preset_name: "App Dev",
+          direct_skill_ids: ["direct-only", "direct-and-inherited"],
+          effective_skill_ids: ["direct-only", "direct-and-inherited", "inherited-only"],
+          inherited_skills: [
+            {
+              skill_id: "direct-and-inherited",
+              direct: true,
+              via_chains: [[{ id: "preset-cipher", name: "Cipher" }, { id: "preset-core", name: "Persona Core" }]],
+            },
+            {
+              skill_id: "inherited-only",
+              direct: false,
+              via_chains: [[{ id: "preset-cipher", name: "Cipher" }, { id: "preset-core", name: "Persona Core" }]],
+            },
+          ],
+          supplying_preset_ids_by_skill: {
+            "direct-only": ["preset-app"],
+            "direct-and-inherited": ["preset-app", "preset-core"],
+            "inherited-only": ["preset-core"],
+          },
+          included_presets: [{ id: "preset-cipher", name: "Cipher" }],
+          included_by_presets: [],
+          bound_targets: [],
+        };
+      }
+      return [];
+    });
+  });
+
+  it("shows via <preset> and + via <preset> badges with multi-hop chain tooltips, jumps on click, filters All/Direct/Inherited, and protects inherited-only skills from direct toggle/batch removal", async () => {
+    const node = await render();
+
+    // Filter to All Effective (3 skills: direct-only, direct-and-inherited, inherited-only).
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="composition-filter-all"]')!);
+    expectSkills(node, ["direct-only", "direct-and-inherited", "inherited-only"]);
+
+    // Filter to Direct Only (2 skills).
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="composition-filter-direct"]')!);
+    expectSkills(node, ["direct-only", "direct-and-inherited"]);
+
+    // Filter to Inherited Only (2 skills: direct-and-inherited + inherited-only).
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="composition-filter-inherited"]')!);
+    expectSkills(node, ["direct-and-inherited", "inherited-only"]);
+
+    // Multi-hop chain tooltip and click navigation on inherited-only badge.
+    const inheritedBadge = node.querySelector<HTMLButtonElement>(
+      '[data-testid="skill-inherited-via-inherited-only"]',
+    )!;
+    expect(inheritedBadge.title).toBe("Cipher → Persona Core");
+    expect(inheritedBadge.textContent).toContain("presetComposition.viaPreset");
+    await click(inheritedBadge);
+    expect(mocks.setViewedPresetId).toHaveBeenCalledWith("preset-core");
+
+    // Both Direct & Inherited badge shows "+ via" distinction.
+    const bothBadge = node.querySelector<HTMLButtonElement>(
+      '[data-testid="skill-inherited-via-direct-and-inherited"]',
+    )!;
+    expect(bothBadge.textContent).toContain("presetComposition.alsoViaPreset");
+
+    // Inherited-only card toggle is disabled so users cannot directly remove it.
+    const inheritedCard = inheritedBadge.closest(".app-panel")!;
+    const inheritedSwitch = inheritedCard.querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    expect(inheritedSwitch.disabled).toBe(true);
+
+    // Direct+inherited card toggle stays enabled so direct membership can be removed.
+    const bothCard = bothBadge.closest(".app-panel")!;
+    const bothSwitch = bothCard.querySelector<HTMLButtonElement>('button[role="switch"]')!;
+    expect(bothSwitch.disabled).toBe(false);
+
+    // Multi-select batch remove excludes inherited-only skills and only targets direct members.
+    await click(button(node, "mySkills.selectMode"));
+    await click(button(node, "mySkills.selectAll"));
+    const disableBtn = [...node.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("mySkills.batchDisable")
+    )!;
+    expect(disableBtn.textContent).toContain('"count":1');
+  });
+
+  it("renders empty state cleanly for an empty preset (0 direct, 0 inherited) without showing library skills", async () => {
+    fixture.presets = [
+      {
+        id: "preset-empty",
+        name: "Empty",
+        description: null,
+        icon: null,
+        sort_order: 0,
+        skill_count: 0,
+        direct_skill_count: 0,
+        effective_skill_count: 0,
+        included_preset_ids: [],
+        included_by_preset_ids: [],
+        bound_target_count: 0,
+        created_at: 0,
+        updated_at: 0,
+      },
+    ];
+    fixture.viewedPresetId = "preset-empty";
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "get_preset_composition") {
+        return {
+          preset_id: "preset-empty",
+          preset_name: "Empty",
+          direct_skill_ids: [],
+          effective_skill_ids: [],
+          inherited_skills: [],
+          supplying_preset_ids_by_skill: {},
+          included_presets: [],
+          included_by_presets: [],
+          bound_targets: [],
+        };
+      }
+      return [];
+    });
+
+    const node = await render();
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="composition-filter-all"]')!);
+    expectSkills(node, []);
+    expect(node.textContent).toContain("mySkills.noSkills");
+  });
+
+  it("never calls retired get_skill_tool_toggles when opening SkillDetailPanel and resolves deep fallback inheritance chains linearly", async () => {
+    // Build a 120-preset linear chain ending in p-leaf with a skill on p-leaf
+    const chainLength = 120;
+    const chainPresets = Array.from({ length: chainLength }, (_, idx) => ({
+      id: `p-${idx}`,
+      name: `Preset ${idx}`,
+      description: null,
+      icon: null,
+      sort_order: idx,
+      skill_count: idx === chainLength - 1 ? 1 : 0,
+      direct_skill_count: idx === chainLength - 1 ? 1 : 0,
+      effective_skill_count: 1,
+      included_preset_ids: idx < chainLength - 1 ? [`p-${idx + 1}`] : [],
+      included_by_preset_ids: idx > 0 ? [`p-${idx - 1}`] : [],
+      bound_target_count: 0,
+      created_at: 0,
+      updated_at: 0,
+    }));
+    fixture.presets = chainPresets;
+    fixture.viewedPresetId = "p-0";
+    fixture.skills = [
+      { ...skill("deep-skill", "repo-a", []), preset_ids: [`p-${chainLength - 1}`] },
+    ];
+    fixture.detailSkillId = "deep-skill";
+
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      // Keep get_preset_composition pending so buildFallbackInheritedMap runs
+      if (cmd === "get_preset_composition") return new Promise(() => {});
+      return [];
+    });
+
+    const node = await render();
+    // Fallback inheritance detected deep-skill across 120 hops without blowing up
+    expect(
+      node.querySelector('[data-testid="skill-inherited-via-deep-skill"]')
+    ).not.toBeNull();
+    // Retired legacy get_skill_tool_toggles is never invoked (AGY-W9-W3-7, CODEX-W9-W3-10)
+    expect(
+      mocks.invoke.mock.calls.filter(([cmd]) => cmd === "get_skill_tool_toggles")
+    ).toHaveLength(0);
+    expect(mocks.lastDetailPanelProps?.skill).toMatchObject({ id: "deep-skill" });
+    expect(mocks.lastDetailPanelProps).not.toHaveProperty("toolToggles");
+    expect(mocks.lastDetailPanelProps).not.toHaveProperty("onToggleTool");
+    expect(mocks.lastDetailPanelProps).not.toHaveProperty("isActivePreset");
+    fixture.detailSkillId = null;
+  });
 });

@@ -121,7 +121,18 @@ export interface Preset {
   description: string | null;
   icon: string | null;
   sort_order: number;
+  /** Preserved for backwards compatibility (equals `direct_skill_count`). */
   skill_count: number;
+  /** Always populated by Rust `PresetDto`; optional here for minimal test fixtures. */
+  direct_skill_count?: number;
+  /** Always populated by Rust `PresetDto`; optional here for minimal test fixtures. */
+  effective_skill_count?: number;
+  /** Always populated by Rust `PresetDto`; optional here for minimal test fixtures. */
+  included_preset_ids?: string[];
+  /** Always populated by Rust `PresetDto`; optional here for minimal test fixtures. */
+  included_by_preset_ids?: string[];
+  /** Always populated by Rust `PresetDto`; optional here for minimal test fixtures. */
+  bound_target_count?: number;
   created_at: number;
   updated_at: number;
 }
