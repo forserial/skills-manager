@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -6,6 +7,11 @@ use tauri::State;
 
 use crate::core::{
     error::AppError,
+    preset_bindings,
+    preset_composition::{
+        self, ExtractCorePresetOptions, ExtractCorePresetResult, PresetDeleteImpact,
+        PresetGraphSnapshot, PresetProvenanceSkill, PresetSummaryRef,
+    },
     scenario_service::{self, BatchApplyMode},
     skill_store::{ScenarioRecord, SkillStore},
     sync_metadata::{self, PresetEdit},
@@ -29,21 +35,108 @@ pub(crate) fn sync_skill_to_active_preset(
     scenario_service::sync_skill_to_active_scenario(store, scenario_id, skill_id)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PresetDto {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
     pub icon: Option<String>,
     pub sort_order: i32,
+    /// Preserved for backwards compatibility (equals `direct_skill_count`).
     pub skill_count: i64,
+    pub direct_skill_count: usize,
+    pub effective_skill_count: usize,
+    pub included_preset_ids: Vec<String>,
+    pub included_by_preset_ids: Vec<String>,
+    pub bound_target_count: usize,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PresetBoundTargetDriftSummary {
+    pub target_id: String,
+    pub target_display_name: String,
+    pub target_kind: String,
+    pub reachability: String,
+    pub in_sync_count: usize,
+    pub missing_count: usize,
+    pub excluded_present_count: usize,
+    pub blocked_count: usize,
+    pub ad_hoc_extra_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PresetCompositionDetailDto {
+    pub preset_id: String,
+    pub preset_name: String,
+    pub direct_skill_ids: Vec<String>,
+    pub effective_skill_ids: Vec<String>,
+    pub inherited_skills: Vec<PresetProvenanceSkill>,
+    /// `skill_id ->` all owning preset IDs (direct + included descendant owners)
+    /// that supply the skill in this preset's composition graph.
+    pub supplying_preset_ids_by_skill: BTreeMap<String, Vec<String>>,
+    pub included_presets: Vec<PresetSummaryRef>,
+    pub included_by_presets: Vec<PresetSummaryRef>,
+    pub bound_targets: Vec<PresetBoundTargetDriftSummary>,
+}
+
 static GET_PRESETS_FIRST_CALL: AtomicBool = AtomicBool::new(true);
 
+fn preset_dto_from_snapshot(
+    scenario: ScenarioRecord,
+    graph: &PresetGraphSnapshot,
+    bound_target_counts: &HashMap<String, usize>,
+) -> PresetDto {
+    let direct_skill_count = graph
+        .direct_skills
+        .get(&scenario.id)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let resolved = graph.resolve_single(&scenario.id).ok();
+    let effective_skill_count = resolved
+        .as_ref()
+        .map(|r| r.effective_skill_ids.len())
+        .unwrap_or(direct_skill_count);
+    let included_preset_ids = resolved
+        .as_ref()
+        .map(|r| r.included_preset_ids.clone())
+        .unwrap_or_default();
+    let included_by_preset_ids = resolved
+        .as_ref()
+        .map(|r| r.included_by_preset_ids.clone())
+        .unwrap_or_default();
+    let bound_target_count = bound_target_counts.get(&scenario.id).copied().unwrap_or(0);
+    PresetDto {
+        id: scenario.id,
+        name: scenario.name,
+        description: scenario.description,
+        icon: scenario.icon,
+        sort_order: scenario.sort_order,
+        skill_count: direct_skill_count as i64,
+        direct_skill_count,
+        effective_skill_count,
+        included_preset_ids,
+        included_by_preset_ids,
+        bound_target_count,
+        created_at: scenario.created_at,
+        updated_at: scenario.updated_at,
+    }
+}
+
 fn preset_dto(store: &SkillStore, scenario: ScenarioRecord) -> PresetDto {
+    if let Ok(graph) = PresetGraphSnapshot::load(store) {
+        let bound_target_count = preset_bindings::list_target_preset_bindings(
+            store,
+            None,
+            Some(&scenario.id),
+        )
+        .map(|rows| rows.len())
+        .unwrap_or(0);
+        let mut counts = HashMap::new();
+        counts.insert(scenario.id.clone(), bound_target_count);
+        return preset_dto_from_snapshot(scenario, &graph, &counts);
+    }
     let skill_count = store.count_skills_for_scenario(&scenario.id).unwrap_or(0);
     PresetDto {
         id: scenario.id,
@@ -52,9 +145,28 @@ fn preset_dto(store: &SkillStore, scenario: ScenarioRecord) -> PresetDto {
         icon: scenario.icon,
         sort_order: scenario.sort_order,
         skill_count,
+        direct_skill_count: skill_count.max(0) as usize,
+        effective_skill_count: skill_count.max(0) as usize,
+        included_preset_ids: Vec::new(),
+        included_by_preset_ids: Vec::new(),
+        bound_target_count: 0,
         created_at: scenario.created_at,
         updated_at: scenario.updated_at,
     }
+}
+
+pub(crate) fn list_presets_blocking(store: &SkillStore) -> Result<Vec<PresetDto>, AppError> {
+    let scenarios = store.get_all_scenarios().map_err(AppError::db)?;
+    let graph = PresetGraphSnapshot::load(store)?;
+    let all_bindings = preset_bindings::list_target_preset_bindings(store, None, None)?;
+    let mut bound_target_counts: HashMap<String, usize> = HashMap::new();
+    for binding in all_bindings {
+        *bound_target_counts.entry(binding.preset_id).or_insert(0) += 1;
+    }
+    Ok(scenarios
+        .into_iter()
+        .map(|s| preset_dto_from_snapshot(s, &graph, &bound_target_counts))
+        .collect())
 }
 
 #[tauri::command]
@@ -62,12 +174,8 @@ pub async fn get_presets(store: State<'_, Arc<SkillStore>>) -> Result<Vec<Preset
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let start = Instant::now();
-        let scenarios = store.get_all_scenarios().map_err(AppError::db)?;
-        let count = scenarios.len();
-        let mut result = Vec::new();
-        for s in scenarios {
-            result.push(preset_dto(&store, s));
-        }
+        let result = list_presets_blocking(&store)?;
+        let count = result.len();
         let elapsed_ms = start.elapsed().as_millis();
         if should_log_first_or_slow(&GET_PRESETS_FIRST_CALL, elapsed_ms, 100) {
             log::info!("get_presets: {count} presets in {elapsed_ms} ms");
@@ -471,6 +579,209 @@ pub async fn apply_preset_to_coding_agents(
         refresh_tray_menu_best_effort(&app);
     }
     result
+}
+
+// ── Composable Preset DAG & Extract-Core IPC (`B-4`) ──
+
+pub(crate) fn get_preset_composition_blocking(
+    store: &SkillStore,
+    preset_id: &str,
+) -> Result<PresetCompositionDetailDto, AppError> {
+    let graph = PresetGraphSnapshot::load(store)?;
+    let resolved = graph.resolve_single(preset_id)?;
+    let preset_name = graph.display_name(preset_id).to_string();
+
+    let mut supplying_preset_ids_by_skill: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in &resolved.inherited_skills {
+        let entry = supplying_preset_ids_by_skill
+            .entry(item.skill_id.clone())
+            .or_default();
+        if item.direct && !entry.iter().any(|id| id == preset_id) {
+            entry.push(preset_id.to_string());
+        }
+        for chain in &item.via_chains {
+            if let Some(owner) = chain.last() {
+                if !entry.iter().any(|id| id == &owner.id) {
+                    entry.push(owner.id.clone());
+                }
+            }
+        }
+    }
+
+    let included_presets: Vec<PresetSummaryRef> = resolved
+        .included_preset_ids
+        .iter()
+        .map(|id| graph.summary(id))
+        .collect();
+    let included_by_presets: Vec<PresetSummaryRef> = resolved
+        .included_by_preset_ids
+        .iter()
+        .map(|id| graph.summary(id))
+        .collect();
+
+    let bindings = preset_bindings::list_target_preset_bindings(store, None, Some(preset_id))?;
+    let mut bound_targets = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        if let Ok(drift) = preset_bindings::evaluate_target_preset_drift(store, &binding.target_id)
+        {
+            bound_targets.push(PresetBoundTargetDriftSummary {
+                target_id: drift.target_id,
+                target_display_name: drift.target_display_name,
+                target_kind: drift.target_kind.as_str().to_string(),
+                reachability: drift.reachability,
+                in_sync_count: drift.in_sync_count,
+                missing_count: drift.missing_count,
+                excluded_present_count: drift.excluded_present_count,
+                blocked_count: drift.blocked_disabled_count + drift.blocked_foreign_count,
+                ad_hoc_extra_count: drift.ad_hoc_extra_count,
+            });
+        }
+    }
+
+    Ok(PresetCompositionDetailDto {
+        preset_id: resolved.preset_id,
+        preset_name,
+        direct_skill_ids: resolved.direct_skill_ids,
+        effective_skill_ids: resolved.effective_skill_ids,
+        inherited_skills: resolved.inherited_skills,
+        supplying_preset_ids_by_skill,
+        included_presets,
+        included_by_presets,
+        bound_targets,
+    })
+}
+
+#[tauri::command]
+pub async fn get_preset_composition(
+    preset_id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<PresetCompositionDetailDto, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || get_preset_composition_blocking(&store, &preset_id))
+        .await?
+}
+
+#[tauri::command]
+pub async fn set_preset_includes(
+    app: tauri::AppHandle,
+    preset_id: String,
+    included_preset_ids: Vec<String>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        preset_composition::set_preset_includes(&store, &preset_id, &included_preset_ids)
+    })
+    .await?;
+    if result.is_ok() {
+        refresh_tray_menu_best_effort(&app);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn add_preset_include(
+    app: tauri::AppHandle,
+    preset_id: String,
+    included_preset_id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        preset_composition::add_preset_include(&store, &preset_id, &included_preset_id)
+    })
+    .await?;
+    if result.is_ok() {
+        refresh_tray_menu_best_effort(&app);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn remove_preset_include(
+    app: tauri::AppHandle,
+    preset_id: String,
+    included_preset_id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        preset_composition::remove_preset_include(&store, &preset_id, &included_preset_id)
+    })
+    .await?;
+    if result.is_ok() {
+        refresh_tray_menu_best_effort(&app);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn preview_extract_core_preset(
+    new_name: String,
+    description: Option<String>,
+    icon: Option<String>,
+    source_preset_ids: Vec<String>,
+    min_overlap: Option<usize>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<ExtractCorePresetResult, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        preset_composition::extract_shared_core_preset(
+            &store,
+            &ExtractCorePresetOptions {
+                name: new_name,
+                description,
+                icon,
+                source_preset_ids,
+                min_overlap,
+                dry_run: true,
+            },
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn extract_core_preset(
+    app: tauri::AppHandle,
+    new_name: String,
+    description: Option<String>,
+    icon: Option<String>,
+    source_preset_ids: Vec<String>,
+    min_overlap: Option<usize>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<ExtractCorePresetResult, AppError> {
+    let store = store.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        preset_composition::extract_shared_core_preset(
+            &store,
+            &ExtractCorePresetOptions {
+                name: new_name,
+                description,
+                icon,
+                source_preset_ids,
+                min_overlap,
+                dry_run: false,
+            },
+        )
+    })
+    .await?;
+    if result.is_ok() {
+        refresh_tray_menu_best_effort(&app);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn preview_delete_preset(
+    id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<PresetDeleteImpact, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        preset_composition::preview_delete_preset_impact(&store, &id)
+    })
+    .await?
 }
 
 #[cfg(test)]
@@ -1031,5 +1342,105 @@ mod tests {
         assert!(targets.iter().any(|target| {
             target.skill_id == "second" && target.target_path.ends_with("skill123-2")
         }));
+    }
+
+    #[test]
+    fn w2_list_presets_and_composition_and_delete_preview_and_extract_core_ipc() {
+        let repo = metadata_test_repo();
+        let skills_root = crate::core::central_repo::skills_dir();
+        for s in ["s-shared", "s-a", "s-b"] {
+            let dir = write_skill_dir(&skills_root, s);
+            repo.store
+                .insert_skill(&sample_skill(s, s, &dir))
+                .unwrap();
+        }
+        repo.store
+            .insert_scenario(&sample_scenario("p-a", "Persona A"))
+            .unwrap();
+        repo.store
+            .insert_scenario(&sample_scenario("p-b", "Persona B"))
+            .unwrap();
+        repo.store.add_skill_to_scenario("p-a", "s-shared").unwrap();
+        repo.store.add_skill_to_scenario("p-a", "s-a").unwrap();
+        repo.store.add_skill_to_scenario("p-b", "s-shared").unwrap();
+        repo.store.add_skill_to_scenario("p-b", "s-b").unwrap();
+
+        let target_dir = repo._tmp.path().join("target-agent");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target = crate::core::target_registry::DeploymentTargetRecord {
+            id: crate::core::target_registry::global_target_id("ipc_preset_agent"),
+            kind: crate::core::target_registry::TargetKind::GlobalAgent,
+            agent_key: "ipc_preset_agent".into(),
+            instance_key: None,
+            project_id: None,
+            display_name: "IPC Preset Agent".into(),
+            skills_dir: target_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        repo.store.upsert_deployment_target(&target).unwrap();
+        preset_bindings::bind_preset_to_target(&repo.store, &target.id, "p-a").unwrap();
+
+        // Extract shared core via core helper (same as IPC `extract_core_preset`).
+        let extracted = preset_composition::extract_shared_core_preset(
+            &repo.store,
+            &ExtractCorePresetOptions {
+                name: "Core".into(),
+                description: Some("Shared core".into()),
+                icon: None,
+                source_preset_ids: vec!["p-a".into(), "p-b".into()],
+                min_overlap: None,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+        let core_id = extracted.created_preset_id.expect("created core preset id");
+
+        // Enriched batch `list_presets_blocking` exposes direct/effective counts,
+        // include edges, and bound_target_count in one batch snapshot.
+        let presets = list_presets_blocking(&repo.store).unwrap();
+        let pa = presets.iter().find(|p| p.id == "p-a").expect("p-a dto");
+        assert_eq!(pa.direct_skill_count, 1);
+        assert_eq!(pa.effective_skill_count, 2);
+        assert_eq!(pa.skill_count, 1);
+        assert_eq!(pa.included_preset_ids, vec![core_id.clone()]);
+        assert_eq!(pa.bound_target_count, 1);
+
+        let core_dto = presets.iter().find(|p| p.id == core_id).expect("core dto");
+        assert_eq!(core_dto.direct_skill_count, 1);
+        assert_eq!(core_dto.effective_skill_count, 1);
+        assert_eq!(core_dto.included_by_preset_ids.len(), 2);
+
+        // `get_preset_composition_blocking` returns inherited skills, suppliers,
+        // included presets, and bound target drift summary.
+        let detail = get_preset_composition_blocking(&repo.store, "p-a").unwrap();
+        assert_eq!(detail.direct_skill_ids, vec!["s-a"]);
+        assert_eq!(detail.effective_skill_ids.len(), 2);
+        assert_eq!(detail.included_presets.len(), 1);
+        assert_eq!(detail.included_presets[0].id, core_id);
+        assert_eq!(detail.bound_targets.len(), 1);
+        assert_eq!(detail.bound_targets[0].target_id, target.id);
+        assert_eq!(detail.bound_targets[0].missing_count, 2);
+        assert_eq!(
+            detail.supplying_preset_ids_by_skill.get("s-shared"),
+            Some(&vec![core_id.clone()])
+        );
+
+        // Delete preview reports impacted parents before deleting `core_id`.
+        let del_preview =
+            preset_composition::preview_delete_preset_impact(&repo.store, &core_id).unwrap();
+        assert_eq!(del_preview.parent_presets.len(), 2);
+
+        // Deleting `core_id` cleans up `fork-preset-includes` files cleanly.
+        delete_preset_blocking(&repo.store, &core_id).unwrap();
+        let after = get_preset_composition_blocking(&repo.store, "p-a").unwrap();
+        assert!(after.included_presets.is_empty());
     }
 }

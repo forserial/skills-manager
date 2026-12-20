@@ -313,23 +313,23 @@ fn save_composition_diagnostics_in_conn(
 
 // ── Cycle Validation & DAG Graph Snapshot ──
 
-struct PresetGraphSnapshot {
-    presets_by_id: HashMap<String, ScenarioRecord>,
-    direct_skills: HashMap<String, Vec<String>>,
+pub(crate) struct PresetGraphSnapshot {
+    pub(crate) presets_by_id: HashMap<String, ScenarioRecord>,
+    pub(crate) direct_skills: HashMap<String, Vec<String>>,
     /// `preset_id -> ordered list of direct included child preset_ids`.
-    includes: HashMap<String, Vec<String>>,
+    pub(crate) includes: HashMap<String, Vec<String>>,
     /// `included_preset_id -> parent preset_ids`.
-    parents: HashMap<String, Vec<String>>,
+    pub(crate) parents: HashMap<String, Vec<String>>,
 }
 
 impl PresetGraphSnapshot {
-    fn load(store: &SkillStore) -> Result<Self, AppError> {
+    pub(crate) fn load(store: &SkillStore) -> Result<Self, AppError> {
         store
             .in_read_transaction(Self::load_in_conn)
             .map_err(AppError::db)
     }
 
-    fn load_in_conn(conn: &Connection) -> rusqlite::Result<Self> {
+    pub(crate) fn load_in_conn(conn: &Connection) -> rusqlite::Result<Self> {
         let mut presets_by_id = HashMap::new();
         {
             let mut stmt = conn.prepare(
@@ -406,7 +406,7 @@ impl PresetGraphSnapshot {
         })
     }
 
-    fn summary(&self, id: &str) -> PresetSummaryRef {
+    pub(crate) fn summary(&self, id: &str) -> PresetSummaryRef {
         match self.presets_by_id.get(id) {
             Some(p) => PresetSummaryRef {
                 id: p.id.clone(),
@@ -421,7 +421,7 @@ impl PresetGraphSnapshot {
         }
     }
 
-    fn display_name<'a>(&'a self, id: &'a str) -> &'a str {
+    pub(crate) fn display_name<'a>(&'a self, id: &'a str) -> &'a str {
         self.presets_by_id
             .get(id)
             .map(|p| p.name.as_str())
@@ -462,7 +462,7 @@ impl PresetGraphSnapshot {
         None
     }
 
-    fn resolve_single(&self, preset_id: &str) -> Result<ResolvedPresetGraph, AppError> {
+    pub(crate) fn resolve_single(&self, preset_id: &str) -> Result<ResolvedPresetGraph, AppError> {
         if !self.presets_by_id.contains_key(preset_id) {
             return Err(AppError::not_found(format!(
                 "Preset not found: {preset_id}"
@@ -638,7 +638,7 @@ impl PresetGraphSnapshot {
         }
     }
 
-    fn resolve_union(&self, preset_ids: &[String]) -> PresetUnionProvenance {
+    pub(crate) fn resolve_union(&self, preset_ids: &[String]) -> PresetUnionProvenance {
         let mut effective_order: Vec<String> = Vec::new();
         let mut effective_seen: HashSet<String> = HashSet::new();
         let mut skill_sources: BTreeMap<String, Vec<Vec<PresetSummaryRef>>> = BTreeMap::new();

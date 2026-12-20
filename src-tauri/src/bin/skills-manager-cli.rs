@@ -48,6 +48,8 @@ use inbox_cli::{run_inbox, InboxArgs};
 #[path = "../cli/sync_targets.rs"]
 mod sync_targets_cli;
 use sync_targets_cli::{run_sync_targets, SyncTargetsArgs};
+#[path = "../cli/preset_bindings.rs"]
+mod preset_bindings_cli;
 use app_lib::core::pinning;
 use app_lib::core::source_state; // sm-2eo.4
 use app_lib::core::update_outcome::UpdateOutcome;
@@ -646,9 +648,121 @@ struct PresetArgs {
 #[derive(Subcommand, Debug)]
 enum PresetCommand {
     List,
+    /// Deprecated in v12: returns null active preset and points to `presets drift`.
     Current,
     Show {
         reference: String,
+    },
+    /// Show the preset composition DAG (`direct` + `effective` skill counts and bound targets).
+    Tree {
+        reference: Option<String>,
+    },
+    /// Include one or more child presets in `<preset>` (monotonic union, cycle-checked).
+    Include {
+        preset: String,
+        #[arg(required = true)]
+        children: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove one or more child presets from `<preset>`'s includes.
+    Uninclude {
+        preset: String,
+        #[arg(required = true)]
+        children: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Extract overlapping skills from `--from` presets into a new shared core preset.
+    ExtractCore {
+        name: String,
+        #[arg(long = "from", value_name = "PRESET", num_args = 1.., required = true)]
+        from: Vec<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        icon: Option<String>,
+        #[arg(long)]
+        min_overlap: Option<usize>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Bind `<preset>` declaratively to one or more deployment targets (device-local).
+    Bind {
+        preset: String,
+        #[arg(long = "target", value_name = "TARGET", num_args = 1.., required = true)]
+        targets: Vec<String>,
+        #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Unbind `<preset>` from one or more deployment targets.
+    Unbind {
+        preset: String,
+        #[arg(long = "target", value_name = "TARGET", num_args = 1.., required = true)]
+        targets: Vec<String>,
+        #[arg(long)]
+        keep_deployed: bool,
+        #[arg(long)]
+        allow_discard_copy_edits: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Exclude `<skill>` from bound-preset sync on one or more deployment targets.
+    Exclude {
+        skill: String,
+        #[arg(long = "target", value_name = "TARGET", num_args = 1.., required = true)]
+        targets: Vec<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Clear a per-target skill exclusion for `<skill>` on one or more deployment targets.
+    Unexclude {
+        skill: String,
+        #[arg(long = "target", value_name = "TARGET", num_args = 1.., required = true)]
+        targets: Vec<String>,
+        #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Reconcile bound presets and per-target exclusions (additive by default).
+    Sync {
+        #[arg(long = "target", value_name = "TARGET", num_args = 1..)]
+        targets: Vec<String>,
+        #[arg(long = "preset", value_name = "PRESET")]
+        preset: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        prune_extras: bool,
+        #[arg(long)]
+        allow_discard_copy_edits: bool,
+        #[arg(long)]
+        impact: bool,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show live drift between bound presets/exclusions and deployed skills on targets.
+    Drift {
+        #[arg(long = "target", value_name = "TARGET", num_args = 1..)]
+        targets: Vec<String>,
+        #[arg(long = "preset", value_name = "PRESET")]
+        preset: Option<String>,
+    },
+    /// Suggest preset bindings & exclusions matching current deployments on unbound targets.
+    SuggestBindings {
+        #[arg(long = "target", value_name = "TARGET", num_args = 1..)]
+        targets: Vec<String>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        dry_run: bool,
     },
     Create {
         name: String,
@@ -668,7 +782,7 @@ enum PresetCommand {
     },
     Delete {
         reference: String,
-        #[arg(long, short)]
+        #[arg(long, short, alias = "force")]
         yes: bool,
         #[arg(long)]
         dry_run: bool,
@@ -676,31 +790,33 @@ enum PresetCommand {
     Preview {
         reference: String,
     },
-    /// Legacy exclusive switch: replaces the current active preset.
+    /// Legacy exclusive switch (deprecated in v12; prefer `presets bind --sync`).
     Apply {
         reference: String,
     },
-    /// Legacy exclusive close: removes this preset's deployments, and closing
-    /// the active preset leaves no preset active. Prefer undeploy for additive
-    /// presets.
+    /// Legacy exclusive close (deprecated in v12; prefer `presets unbind`).
     Deactivate {
         reference: String,
     },
-    /// Additively deploy this preset without removing other deployed presets.
+    /// Additively deploy this preset's effective (composed) skills without removing other presets.
     #[command(alias = "activate", alias = "enable", alias = "start", alias = "open")]
     Deploy {
         reference: String,
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
+        #[arg(long = "target", value_name = "TARGET")]
+        targets: Vec<String>,
         #[arg(long)]
         dry_run: bool,
     },
-    /// Remove this preset's deployed pairs without changing its membership.
+    /// Remove this preset's effective (composed) deployed skills without changing its membership.
     #[command(alias = "disable", alias = "stop", alias = "close", alias = "off")]
     Undeploy {
         reference: String,
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
+        #[arg(long = "target", value_name = "TARGET")]
+        targets: Vec<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -708,6 +824,8 @@ enum PresetCommand {
         reference: String,
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
+        #[arg(long = "target", value_name = "TARGET")]
+        targets: Vec<String>,
     },
     AddSkill {
         preset: String,
@@ -1017,6 +1135,13 @@ struct PresetInfo {
     icon: Option<String>,
     sort_order: i32,
     skill_count: usize,
+    direct_skill_count: usize,
+    effective_skill_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    included_preset_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    included_by_preset_ids: Vec<String>,
+    bound_target_count: usize,
     active: bool,
 }
 
@@ -1033,6 +1158,8 @@ struct PresetAgentStatus {
 struct PresetStatusReport {
     preset: PresetInfo,
     agents: Vec<PresetAgentStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    targets: Vec<preset_bindings_cli::PresetTargetStatusItem>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1058,6 +1185,10 @@ struct PresetDeleteReport {
     preset_name: String,
     dry_run: bool,
     deleted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    parent_presets: Vec<app_lib::core::preset_composition::PresetSummaryRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bound_targets: Vec<app_lib::core::preset_composition::BoundTargetSummaryRef>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1384,6 +1515,28 @@ fn uses_read_only_cli_store(command: &Commands) -> bool {
                 command: sync_targets_cli::SyncTargetsCommand::Pull { dry_run: true, .. }
                     | sync_targets_cli::SyncTargetsCommand::Push { dry_run: true, .. }
                     | sync_targets_cli::SyncTargetsCommand::Merge { dry_run: true, .. }
+            })
+            | Commands::Presets(PresetArgs {
+                command: PresetCommand::List
+                    | PresetCommand::Current
+                    | PresetCommand::Show { .. }
+                    | PresetCommand::Tree { .. }
+                    | PresetCommand::Status { .. }
+                    | PresetCommand::Preview { .. }
+                    | PresetCommand::Drift { .. }
+                    | PresetCommand::SuggestBindings { apply: false, .. }
+                    | PresetCommand::SuggestBindings { dry_run: true, .. }
+                    | PresetCommand::Delete { dry_run: true, .. }
+                    | PresetCommand::Include { dry_run: true, .. }
+                    | PresetCommand::Uninclude { dry_run: true, .. }
+                    | PresetCommand::ExtractCore { dry_run: true, .. }
+                    | PresetCommand::Bind { dry_run: true, .. }
+                    | PresetCommand::Unbind { dry_run: true, .. }
+                    | PresetCommand::Exclude { dry_run: true, .. }
+                    | PresetCommand::Unexclude { dry_run: true, .. }
+                    | PresetCommand::Sync { dry_run: true, .. }
+                    | PresetCommand::Deploy { dry_run: true, .. }
+                    | PresetCommand::Undeploy { dry_run: true, .. }
             })
     )
 }
@@ -6046,12 +6199,118 @@ fn run_tag(args: TagArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> 
 
 fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
     match args.command {
-        PresetCommand::List => print_json(&list_presets(store)?, json),
-        PresetCommand::Current => print_json(&current_preset(store)?, json),
-        PresetCommand::Show { reference } => {
-            let preset = resolve_scenario(store, &reference)?;
-            print_json(&preset_info_for(store, preset)?, json);
+        PresetCommand::List => {
+            print_json(&list_presets(store)?, json);
+            Ok(())
         }
+        PresetCommand::Current => preset_bindings_cli::run_presets_current_compat(json),
+        PresetCommand::Show { reference } => {
+            preset_bindings_cli::run_presets_show(store, &reference, json)
+        }
+        PresetCommand::Tree { reference } => {
+            preset_bindings_cli::run_presets_tree(store, reference.as_deref(), json)
+        }
+        PresetCommand::Include {
+            preset,
+            children,
+            dry_run,
+        } => preset_bindings_cli::run_presets_include(store, &preset, &children, true, dry_run, json),
+        PresetCommand::Uninclude {
+            preset,
+            children,
+            dry_run,
+        } => {
+            preset_bindings_cli::run_presets_include(store, &preset, &children, false, dry_run, json)
+        }
+        PresetCommand::ExtractCore {
+            name,
+            from,
+            description,
+            icon,
+            min_overlap,
+            dry_run,
+        } => preset_bindings_cli::run_presets_extract_core(
+            store,
+            &name,
+            &from,
+            description.as_deref(),
+            icon.as_deref(),
+            min_overlap,
+            dry_run,
+            json,
+        ),
+        PresetCommand::Bind {
+            preset,
+            targets,
+            sync,
+            dry_run,
+        } => preset_bindings_cli::run_presets_bind(store, &preset, &targets, sync, dry_run, json),
+        PresetCommand::Unbind {
+            preset,
+            targets,
+            keep_deployed,
+            allow_discard_copy_edits,
+            dry_run,
+        } => preset_bindings_cli::run_presets_unbind(
+            store,
+            &preset,
+            &targets,
+            keep_deployed,
+            allow_discard_copy_edits,
+            dry_run,
+            json,
+        ),
+        PresetCommand::Exclude {
+            skill,
+            targets,
+            reason,
+            sync,
+            dry_run,
+        } => preset_bindings_cli::run_presets_exclude(
+            store,
+            &skill,
+            &targets,
+            true,
+            reason.as_deref(),
+            sync,
+            dry_run,
+            json,
+        ),
+        PresetCommand::Unexclude {
+            skill,
+            targets,
+            sync,
+            dry_run,
+        } => preset_bindings_cli::run_presets_exclude(
+            store, &skill, &targets, false, None, sync, dry_run, json,
+        ),
+        PresetCommand::Sync {
+            targets,
+            preset,
+            all,
+            prune_extras,
+            allow_discard_copy_edits,
+            impact,
+            dry_run,
+        } => preset_bindings_cli::run_presets_sync(
+            store,
+            &targets,
+            preset.as_deref(),
+            all,
+            prune_extras,
+            allow_discard_copy_edits,
+            impact,
+            dry_run,
+            json,
+        ),
+        PresetCommand::Drift { targets, preset } => {
+            preset_bindings_cli::run_presets_drift(store, &targets, preset.as_deref(), json)
+        }
+        PresetCommand::SuggestBindings {
+            targets,
+            apply,
+            dry_run,
+        } => preset_bindings_cli::run_presets_suggest_bindings(store, &targets, apply, dry_run, json),
         PresetCommand::Create {
             name,
             description,
@@ -6065,6 +6324,7 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
             )
             .map_err(map_app_err)?;
             print_json(&preset_info_for(store, preset)?, json);
+            Ok(())
         }
         PresetCommand::Update {
             reference,
@@ -6097,6 +6357,7 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
             .map_err(map_app_err)?;
             let updated = resolve_scenario(store, &preset.id)?;
             print_json(&preset_info_for(store, updated)?, json);
+            Ok(())
         }
         PresetCommand::Delete {
             reference,
@@ -6104,6 +6365,7 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
             dry_run,
         } => {
             let preset = resolve_scenario(store, &reference)?;
+            let impact = preset_bindings_cli::preview_delete_impact(store, &preset.id)?;
             if !dry_run && !yes {
                 bail!("refusing to delete preset without --yes");
             }
@@ -6117,44 +6379,93 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
                     preset_name: preset.name,
                     dry_run,
                     deleted: !dry_run,
+                    parent_presets: impact.parent_presets,
+                    bound_targets: impact.bound_targets,
                 },
                 json,
             );
+            Ok(())
         }
         PresetCommand::Preview { reference } => {
             let preset = resolve_scenario(store, &reference)?;
             let preview =
                 scenario_service::preview_scenario_sync(store, &preset.id).map_err(map_app_err)?;
             print_json(&preview, json);
+            Ok(())
         }
         PresetCommand::Apply { reference } => {
+            eprintln!(
+                "warning: `presets apply` is deprecated in v12; use `presets bind <preset> --target <target> --sync` instead."
+            );
             let preset = resolve_scenario(store, &reference)?;
             let refusals = scenario_service::apply_scenario_to_default(store, &preset.id)
                 .map_err(map_app_err)?;
             scenario_service::refusals_to_error(refusals).map_err(map_app_err)?;
             print_json(&current_preset(store)?, json);
+            Ok(())
         }
         PresetCommand::Deactivate { reference } => {
+            eprintln!(
+                "warning: `presets deactivate` is deprecated in v12; use `presets unbind <preset> --target <target>` instead."
+            );
             print_json(&deactivate_preset(store, &reference)?, json);
+            Ok(())
         }
         PresetCommand::Deploy {
             reference,
             agents,
+            targets,
             dry_run,
         } => {
+            if !targets.is_empty() && agents.is_empty() {
+                return preset_bindings_cli::run_preset_deploy_to_targets(
+                    store, &reference, &targets, true, dry_run, json,
+                );
+            }
+            if !targets.is_empty() {
+                let mut combined = targets;
+                for agent in agents {
+                    combined.push(format!("global:{agent}"));
+                }
+                return preset_bindings_cli::run_preset_deploy_to_targets(
+                    store, &reference, &combined, true, dry_run, json,
+                );
+            }
             let report = run_preset_deployment(store, &reference, &agents, true, dry_run)?;
             print_json(&report, json);
+            Ok(())
         }
         PresetCommand::Undeploy {
             reference,
             agents,
+            targets,
             dry_run,
         } => {
+            if !targets.is_empty() && agents.is_empty() {
+                return preset_bindings_cli::run_preset_deploy_to_targets(
+                    store, &reference, &targets, false, dry_run, json,
+                );
+            }
+            if !targets.is_empty() {
+                let mut combined = targets;
+                for agent in agents {
+                    combined.push(format!("global:{agent}"));
+                }
+                return preset_bindings_cli::run_preset_deploy_to_targets(
+                    store, &reference, &combined, false, dry_run, json,
+                );
+            }
             let report = run_preset_deployment(store, &reference, &agents, false, dry_run)?;
             print_json(&report, json);
+            Ok(())
         }
-        PresetCommand::Status { reference, agents } => {
-            print_json(&preset_status(store, &reference, &agents)?, json);
+        PresetCommand::Status {
+            reference,
+            agents,
+            targets,
+        } => {
+            print_json(&preset_status(store, &reference, &agents, &targets)?, json);
+            Ok(())
         }
         PresetCommand::AddSkill { preset, skills } => {
             let s = resolve_scenario(store, &preset)?;
@@ -6172,6 +6483,7 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
                 },
                 json,
             );
+            Ok(())
         }
         PresetCommand::RemoveSkill { preset, skills } => {
             let s = resolve_scenario(store, &preset)?;
@@ -6189,9 +6501,9 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
                 },
                 json,
             );
+            Ok(())
         }
     }
-    Ok(())
 }
 
 fn preset_info_for(
@@ -6199,8 +6511,31 @@ fn preset_info_for(
     preset: app_lib::core::skill_store::ScenarioRecord,
 ) -> anyhow::Result<PresetInfo> {
     let active = store.get_active_scenario_id()?;
+    let direct_count = store.get_skill_ids_for_scenario(&preset.id)?.len();
+    let graph = app_lib::core::preset_composition::resolve_preset_graph(store, &preset.id).ok();
+    let bound_target_count = app_lib::core::preset_bindings::list_target_preset_bindings(
+        store,
+        None,
+        Some(&preset.id),
+    )
+    .map(|rows| rows.len())
+    .unwrap_or(0);
     Ok(PresetInfo {
-        skill_count: store.get_skill_ids_for_scenario(&preset.id)?.len(),
+        skill_count: direct_count,
+        direct_skill_count: direct_count,
+        effective_skill_count: graph
+            .as_ref()
+            .map(|g| g.effective_skill_ids.len())
+            .unwrap_or(direct_count),
+        included_preset_ids: graph
+            .as_ref()
+            .map(|g| g.included_preset_ids.clone())
+            .unwrap_or_default(),
+        included_by_preset_ids: graph
+            .as_ref()
+            .map(|g| g.included_by_preset_ids.clone())
+            .unwrap_or_default(),
+        bound_target_count,
         active: active.as_deref() == Some(preset.id.as_str()),
         id: preset.id,
         name: preset.name,
@@ -6286,10 +6621,13 @@ fn preset_status(
     store: &SkillStore,
     reference: &str,
     requested_agents: &[String],
+    requested_targets: &[String],
 ) -> anyhow::Result<PresetStatusReport> {
     let preset = resolve_scenario(store, reference)?;
     let preset_info = preset_info_for(store, preset.clone())?;
-    let skill_ids = store.get_skill_ids_for_scenario(&preset.id)?;
+    let skill_ids =
+        app_lib::core::preset_composition::resolve_preset_effective_skills(store, &preset.id)
+            .map_err(map_app_err)?;
     let all_targets = store.get_all_targets()?;
     let targets: std::collections::HashSet<(String, String)> = all_targets
         .iter()
@@ -6297,7 +6635,9 @@ fn preset_status(
         .map(|target| (target.skill_id.clone(), target.tool.clone()))
         .collect();
     let infos = tool_service::list_tool_info(store);
-    let agent_keys = if requested_agents.is_empty() {
+    let agent_keys = if requested_agents.is_empty() && !requested_targets.is_empty() {
+        Vec::new()
+    } else if requested_agents.is_empty() {
         let mut keys: Vec<String> = infos
             .iter()
             .filter(|agent| {
@@ -6350,9 +6690,16 @@ fn preset_status(
             }
         })
         .collect();
+    let target_statuses = preset_bindings_cli::collect_preset_target_statuses(
+        store,
+        &preset.id,
+        &skill_ids,
+        requested_targets,
+    )?;
     Ok(PresetStatusReport {
         preset: preset_info,
         agents,
+        targets: target_statuses,
     })
 }
 
@@ -6364,7 +6711,9 @@ fn run_preset_deployment(
     dry_run: bool,
 ) -> anyhow::Result<PresetDeploymentReport> {
     let preset = resolve_scenario(store, reference)?;
-    let skill_ids = store.get_skill_ids_for_scenario(&preset.id)?;
+    let skill_ids =
+        app_lib::core::preset_composition::resolve_preset_effective_skills(store, &preset.id)
+            .map_err(map_app_err)?;
     let existing_targets = store.get_all_targets()?;
     let agent_keys = if deploy {
         select_preset_agents(store, requested_agents, true)?
@@ -6471,19 +6820,46 @@ fn run_preset_deployment(
 fn list_presets(store: &SkillStore) -> anyhow::Result<Vec<PresetInfo>> {
     let active = store.get_active_scenario_id()?;
     let scenarios = store.get_all_scenarios()?;
+    let all_bindings =
+        app_lib::core::preset_bindings::list_target_preset_bindings(store, None, None)
+            .unwrap_or_default();
+    let mut bound_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for b in all_bindings {
+        *bound_counts.entry(b.preset_id).or_insert(0) += 1;
+    }
     Ok(scenarios
         .into_iter()
-        .map(|scenario| PresetInfo {
-            skill_count: store
+        .map(|scenario| {
+            let direct_count = store
                 .get_skill_ids_for_scenario(&scenario.id)
                 .unwrap_or_default()
-                .len(),
-            active: active.as_deref() == Some(scenario.id.as_str()),
-            id: scenario.id,
-            name: scenario.name,
-            description: scenario.description,
-            icon: scenario.icon,
-            sort_order: scenario.sort_order,
+                .len();
+            let graph =
+                app_lib::core::preset_composition::resolve_preset_graph(store, &scenario.id).ok();
+            PresetInfo {
+                skill_count: direct_count,
+                direct_skill_count: direct_count,
+                effective_skill_count: graph
+                    .as_ref()
+                    .map(|g| g.effective_skill_ids.len())
+                    .unwrap_or(direct_count),
+                included_preset_ids: graph
+                    .as_ref()
+                    .map(|g| g.included_preset_ids.clone())
+                    .unwrap_or_default(),
+                included_by_preset_ids: graph
+                    .as_ref()
+                    .map(|g| g.included_by_preset_ids.clone())
+                    .unwrap_or_default(),
+                bound_target_count: bound_counts.get(&scenario.id).copied().unwrap_or(0),
+                active: active.as_deref() == Some(scenario.id.as_str()),
+                id: scenario.id,
+                name: scenario.name,
+                description: scenario.description,
+                icon: scenario.icon,
+                sort_order: scenario.sort_order,
+            }
         })
         .collect())
 }
@@ -7936,7 +8312,7 @@ mod tests {
             run_preset_deployment(&store, "Web Dev", &["test_agent".to_string()], true, false)
                 .unwrap();
         assert_eq!(deployed.changed_pairs, 1);
-        let status = preset_status(&store, "Web Dev", &["test_agent".to_string()]).unwrap();
+        let status = preset_status(&store, "Web Dev", &["test_agent".to_string()], &[]).unwrap();
         assert_eq!(status.agents[0].status, "active");
 
         store
@@ -7945,7 +8321,7 @@ mod tests {
                 &serde_json::to_string(&vec!["test_agent"]).unwrap(),
             )
             .unwrap();
-        let status = preset_status(&store, "Web Dev", &[]).unwrap();
+        let status = preset_status(&store, "Web Dev", &[], &[]).unwrap();
         assert!(status
             .agents
             .iter()
@@ -7960,7 +8336,7 @@ mod tests {
 
         run_preset_deployment(&store, "Web Dev", &[], false, false).unwrap();
         tool_service::set_custom_tools(&store, &[test_agent]).unwrap();
-        let status = preset_status(&store, "Web Dev", &["test_agent".to_string()]).unwrap();
+        let status = preset_status(&store, "Web Dev", &["test_agent".to_string()], &[]).unwrap();
         assert_eq!(status.agents[0].status, "inactive");
         assert!(!target_root.join("demo").exists());
 
@@ -8444,6 +8820,11 @@ mod health_tests;
 #[cfg(test)]
 #[path = "../cli/tests/cli_contracts.rs"]
 mod cli_contracts_tests;
+
+// Stage 2 Track 2 Wave 2: composable presets & preset-to-target bindings CLI.
+#[cfg(test)]
+#[path = "../cli/tests/preset_composition_and_bindings.rs"]
+mod preset_composition_and_bindings_tests;
 
 #[cfg(test)]
 mod project_tests {

@@ -99,6 +99,12 @@ fn owner_summary(report: &HealthReport) -> String {
     if report.legacy_adoption.is_some() {
         parts.push("the old library".to_string());
     }
+    if !report.preset_drift.composition_diagnostics.is_empty() {
+        parts.push(format!(
+            "{} preset composition issue(s)",
+            report.preset_drift.composition_diagnostics.len()
+        ));
+    }
     parts.join(" and ")
 }
 
@@ -123,6 +129,7 @@ pub fn render_plain(report: &HealthReport) -> String {
     render_rounds(&mut out, report);
     render_local_edits(&mut out, report);
     render_deployment_integrity(&mut out, report);
+    render_preset_drift(&mut out, report);
     out.trim_end().to_string()
 }
 
@@ -582,6 +589,54 @@ fn render_deployment_integrity(out: &mut String, report: &HealthReport) {
     }
 }
 
+fn render_preset_drift(out: &mut String, report: &HealthReport) {
+    let pd = &report.preset_drift;
+    if pd.bound_targets_count == 0 && pd.composition_diagnostics.is_empty() {
+        return;
+    }
+    out.push_str("\nPresets:\n");
+    if pd.bound_targets_count > 0 {
+        let _ = writeln!(
+            out,
+            "  Bound targets: {} ({} drifted; {} missing, {} excluded present, {} blocked)",
+            pd.bound_targets_count,
+            pd.drifted_targets_count,
+            pd.missing_count,
+            pd.excluded_present_count,
+            pd.blocked_count
+        );
+        for target in &pd.drifted_targets {
+            let _ = writeln!(
+                out,
+                "    - {} [{}]: {} missing, {} excluded present, {} blocked (+{} ad-hoc)",
+                target.target_display_name,
+                target.target_id,
+                target.missing_count,
+                target.excluded_present_count,
+                target.blocked_count,
+                target.ad_hoc_extra_count
+            );
+        }
+        if pd.drifted_targets_count > 0 {
+            out.push_str("    Hint: run `presets drift` or `presets sync --dry-run`\n");
+        }
+    }
+    if !pd.composition_diagnostics.is_empty() {
+        let _ = writeln!(
+            out,
+            "  ! Composition issues ({}):",
+            pd.composition_diagnostics.len()
+        );
+        for diag in &pd.composition_diagnostics {
+            let _ = writeln!(
+                out,
+                "    - [{}] {}: {}",
+                diag.kind, diag.preset_id, diag.message
+            );
+        }
+    }
+}
+
 fn preview_paths(paths: &[String]) -> String {
     const MAX_SHOWN: usize = 5;
     let shown: Vec<&str> = paths.iter().take(MAX_SHOWN).map(String::as_str).collect();
@@ -640,6 +695,7 @@ mod local_edits_render_tests {
             legacy_adoption: None,
             local_edits: health_report::LocalEditsHealthSummary::default(),
             deployment_integrity: health_report::DeploymentIntegrityReport::default(),
+            preset_drift: health_report::PresetDriftHealthSummary::default(),
         }
     }
 

@@ -798,6 +798,92 @@ pub fn preset_provenance_for_target_skills(
     Ok(result)
 }
 
+/// Batch in-memory preset provenance snapshot for all bound targets, loaded in
+/// a single read transaction by `effective_load::EvalStoreSnapshot::load` with
+/// zero extra disk I/O and pre-`v12` read-only compatibility.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TargetPresetProvenanceSnapshot {
+    pub bound_target_ids: HashSet<String>,
+    /// `target_id -> skill_id -> (bound_preset_ids, bound_preset_display_names)`
+    pub supplied_by_target: HashMap<String, HashMap<String, (Vec<String>, Vec<String>)>>,
+    /// `target_id -> excluded skill_ids`
+    pub excluded_by_target: HashMap<String, HashSet<String>>,
+}
+
+pub(crate) fn load_all_target_preset_provenance_in_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<TargetPresetProvenanceSnapshot> {
+    if !sqlite_table_exists(conn, "target_preset_bindings")? {
+        return Ok(TargetPresetProvenanceSnapshot::default());
+    }
+
+    let mut bindings_by_target: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT target_id, preset_id
+             FROM target_preset_bindings
+             ORDER BY target_id ASC, created_at ASC, preset_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (tid, pid) = row?;
+            bindings_by_target.entry(tid).or_default().push(pid);
+        }
+    }
+
+    if bindings_by_target.is_empty() {
+        return Ok(TargetPresetProvenanceSnapshot::default());
+    }
+
+    let mut excluded_by_target: HashMap<String, HashSet<String>> = HashMap::new();
+    if sqlite_table_exists(conn, "target_preset_exclusions")? {
+        let mut stmt = conn.prepare_cached(
+            "SELECT target_id, skill_id FROM target_preset_exclusions",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (tid, sid) = row?;
+            excluded_by_target.entry(tid).or_default().insert(sid);
+        }
+    }
+
+    let graph = preset_composition::PresetGraphSnapshot::load_in_conn(conn)?;
+    let mut bound_target_ids = HashSet::with_capacity(bindings_by_target.len());
+    let mut supplied_by_target: HashMap<String, HashMap<String, (Vec<String>, Vec<String>)>> =
+        HashMap::with_capacity(bindings_by_target.len());
+
+    for (tid, preset_ids) in bindings_by_target {
+        bound_target_ids.insert(tid.clone());
+        let union = graph.resolve_union(&preset_ids);
+        let excluded = excluded_by_target.get(&tid);
+        let mut per_skill: HashMap<String, (Vec<String>, Vec<String>)> =
+            HashMap::with_capacity(union.supplying_root_preset_ids_by_skill.len());
+        for (skill_id, root_ids) in union.supplying_root_preset_ids_by_skill {
+            if excluded.is_some_and(|set| set.contains(&skill_id)) {
+                continue;
+            }
+            let mut names: Vec<String> = root_ids
+                .iter()
+                .map(|id| graph.display_name(id).to_string())
+                .collect();
+            names.sort();
+            names.dedup();
+            per_skill.insert(skill_id, (root_ids, names));
+        }
+        supplied_by_target.insert(tid, per_skill);
+    }
+
+    Ok(TargetPresetProvenanceSnapshot {
+        bound_target_ids,
+        supplied_by_target,
+        excluded_by_target,
+    })
+}
+
 fn evaluate_drift_for_target_record(
     store: &SkillStore,
     target: &DeploymentTargetRecord,

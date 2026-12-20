@@ -12,6 +12,7 @@ pub mod pinning;
 pub mod scan;
 pub use scan::inbox;
 pub mod presets;
+pub mod preset_bindings;
 pub mod settings;
 pub mod skill_update_merge;
 pub mod skills;
