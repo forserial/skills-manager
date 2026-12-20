@@ -15,7 +15,8 @@
     "projects": "Project Workspaces",
     "addProject": "Link Project",
     "settings": "Settings",
-    "syncInbox": "Sync Inbox"
+    "syncInbox": "Sync Inbox",
+    "effectiveLoad": "Effective Load"
   },
   "help": {
     "eyebrow": "Guide",
@@ -405,6 +406,36 @@
       "unannotatedFiles": "{{count}} unannotated file(s)",
       "unannotatedGit": "Unannotated git skill edits ({{count}})",
       "uncheckpointedLocal": "Uncheckpointed local edits ({{count}})"
+    },
+    "deploymentIntegrity": {
+      "brokenLinksTitle": "Broken Links ({{count}})",
+      "cleanBadge": "Verified",
+      "danglingTarget": "Dangling target: {{target}}",
+      "foreignTitle": "Externally Replaced Deployments ({{count}})",
+      "forgetRecord": "Forget Record (DB-only)",
+      "forgottenToast": "Forgot DB record for {{skill}} on {{target}} (disk untouched)",
+      "hindsightDiverged": "{{count}} Hindsight skill copy(ies) differ from ~/.agents/skills. Inspect Effective Load or Sync Inbox to compare copies.",
+      "incompleteTitle": "Some targets could not be inspected",
+      "inspectSkill": "Inspect",
+      "missingTitle": "Missing Deployments ({{count}})",
+      "pointsTo": "Points to: {{target}}",
+      "reconcilePointers": "Reconcile Pointers",
+      "reconciledToast": "Reconciled {{checked}} deployment(s): {{updated}} updated, {{foreign}} replaced externally, {{missing}} missing",
+      "redeploy": "Re-deploy",
+      "redeployedToast": "Re-deployed {{skill}} to {{target}}",
+      "removeBrokenLink": "Remove Broken Link",
+      "removeRecord": "Remove Record",
+      "removedBrokenToast": "Removed broken link {{path}}",
+      "removedMissingToast": "Removed missing deployment record for {{skill}} on {{target}}",
+      "subtitle": "Pointer checks for external replacements, dangling links, missing target slots, and duplicate frontmatter names.",
+      "title": "Deployment Integrity & Identity",
+      "trackedDeploymentBadge": "Tracked Deployment",
+      "unmanagedEntryBadge": "Unmanaged Entry"
+    },
+    "identity": {
+      "duplicateFrontmatter": "Duplicate frontmatter name: {{name}} ({{count}} skills)",
+      "slugMismatchTitle": "Folder slug differs from frontmatter name ({{count}})",
+      "title": "Skill Identity Collisions & Slug Mismatches"
     }
   },
   "firstRun": {
@@ -1062,7 +1093,8 @@
     "expandAll": "Show all",
     "collapse": "Collapse",
     "close": "Close",
-    "refresh": "Refresh"
+    "refresh": "Refresh",
+    "add": "Add"
   },
   "addFromLibrary": {
     "title": "Add from Library",
@@ -1738,7 +1770,9 @@
     "scope": {
       "global": "Global",
       "instance": "Profiles",
-      "project": "Projects"
+      "project": "Projects",
+      "shared": "Shared (~/.agents/skills)",
+      "sharedShort": "Shared"
     },
     "card": {
       "instanceCount": "{{count}} profiles",
@@ -1753,6 +1787,29 @@
       "missing": "Missing",
       "foreignReplaced": "Replaced externally",
       "error": "Error"
+    },
+    "picker": {
+      "batchDeployPartial": "Deployed {{deployed}} skill(s) to {{target}}; {{failed}} failed",
+      "batchDeploySuccess": "Deployed {{count}} skill(s) to {{target}}",
+      "batchFailuresTitle": "{{count}} skill(s) could not be deployed",
+      "batchSubtitle": "Deploy selected library skills to Shared (~/.agents/skills) or a discovered agent instance.",
+      "batchTitle": "Deploy {{count}} Skill(s) to Target",
+      "collisionHeading": "Frontmatter name collision warning ({{count}})",
+      "collisionHeadingWithTarget": "Frontmatter name collision on {{target}} ({{count}})",
+      "deploy": "Deploy",
+      "deployAnyway": "Deploy Anyway",
+      "deploySelected": "Deploy ({{count}})",
+      "deployToTarget": "Deploy to Target ({{count}})",
+      "deployedToast": "Deployed {{skill}} to {{target}}",
+      "enableShared": "Enable Shared (~/.agents/skills) Target",
+      "forgetRecord": "Forget Record",
+      "forgottenToast": "Forgot stale record for {{skill}} on {{target}}",
+      "redeploy": "Re-deploy",
+      "removeRecord": "Remove Record",
+      "sharedEnabledToast": "Enabled Shared (~/.agents/skills) target",
+      "sharedOptInHint": "Opt in to deploy cross-agent skills once into ~/.agents/skills.",
+      "undeploy": "Undeploy",
+      "undeployedToast": "Removed {{skill}} from {{target}}"
     }
   },
   "syncInbox": {
@@ -1773,7 +1830,8 @@
       "restoreToInbox": "Restore to Inbox",
       "scanAll": "Scan All Targets",
       "scanTarget": "Scan Target",
-      "viewDiff": "View Diff"
+      "viewDiff": "View Diff",
+      "removeBrokenLink": "Remove Broken Link"
     },
     "adoptedToast": "Adopted {{name}} ({{mode}})",
     "allTargets": "All targets",
@@ -1782,7 +1840,8 @@
       "editedBundled": "Edited Bundled",
       "libraryDiverged": "Diverged Copy",
       "thirdParty": "Third-Party",
-      "vendorBundled": "Stock Bundled"
+      "vendorBundled": "Stock Bundled",
+      "brokenLink": "Broken Link"
     },
     "classificationIncompleteWarning": "Could not check tracked copies for {{count}} target(s). Inventory may be incomplete.",
     "customSlugLabel": "Library slug",
@@ -1832,7 +1891,8 @@
       "allActionable": "All Actionable",
       "divergedCopies": "Diverged Copies",
       "editedBundled": "Edited Bundled",
-      "newSkills": "New Skills"
+      "newSkills": "New Skills",
+      "brokenLinks": "Broken Links"
     },
     "targetFilterLabel": "Target",
     "title": "Sync Inbox",
@@ -1841,7 +1901,23 @@
       "includeIgnored": "Show ignored / external-owned ({{count}})"
     },
     "trackedCopyBadge": "Tracked Copy",
-    "untouchedBundledHint": "Matches Hermes's stock .bundled_manifest hash. Hidden from the default inbox unless you choose to fork it."
+    "untouchedBundledHint": "Matches Hermes's stock .bundled_manifest hash. Hidden from the default inbox unless you choose to fork it.",
+    "brokenLinkHint": "This symlink or junction points to a missing destination and cannot be adopted. Remove the dangling link to clean up the target folder.",
+    "hindsightDivergedHint": "This Hindsight skill copy differs from ~/.agents/skills.",
+    "ownerHint": {
+      "brokenLink": "Broken Link",
+      "claudeSynced": "Claude Synced",
+      "codexSystem": "Codex System",
+      "cuaDriver": "CUA Driver",
+      "devOverride": "Dev Override",
+      "hermesBundled": "Hermes Bundled",
+      "hermesHub": "Hermes Hub",
+      "hindsight": "Hindsight",
+      "orca": "Orca"
+    },
+    "removedBrokenLinkToast": "Removed broken link {{path}}",
+    "scanReasonPartialCount": "{{count}} partial walk",
+    "scanReasonStaleCount": "{{count}} superseded"
   },
   "workspaceInstances": {
     "addForm": {
@@ -1890,6 +1966,215 @@
     "targetEnabled": "Active",
     "targetPaused": "Paused",
     "title": "Hermes Profiles & Agent Instances",
-    "wslCannotSymlink": "WSL UNC targets stay in copy mode"
+    "wslCannotSymlink": "WSL UNC targets stay in copy mode",
+    "effectiveLoad": "Effective Load",
+    "inspectEffectiveLoad": "Inspect Effective Load",
+    "wslDiscoveredCount": "Discovered: {{count}}",
+    "wslDiscoveredToast": "Found {{count}} WSL target(s) across {{distros}} running distro(s)",
+    "wslExistingCount": "Already registered: {{count}}",
+    "wslFeedbackTitle": "Running WSL Discovery Complete",
+    "wslInfraSkipped": "Skipped infra distros: {{distros}}",
+    "wslNoNewToast": "Checked {{distros}} running WSL distro(s); {{existing}} target(s) already registered",
+    "wslNonWakingNote": "Only currently running WSL distributions were inspected; stopped distributions were never woken.",
+    "wslNoneRunningToast": "No running WSL distros detected. Stopped distros were not woken.",
+    "wslRunningCount": "Running distros: {{count}}",
+    "wslScanButton": "Scan Running WSL Distros"
+  },
+  "effectiveLoad": {
+    "title": "Effective Load",
+    "subtitle": "Inspect the exact skills, precedence shadows, vendor tiers, and estimated prompt listing budget each agent surface loads.",
+    "emptySurfaces": "No visible agent surfaces found. Open Configure Surfaces to unhide hidden runtimes.",
+    "surfaces": {
+      "tablistLabel": "Agent surfaces",
+      "instanceBadge": "Instance"
+    },
+    "actions": {
+      "configureSurfaces": "Configure Surfaces",
+      "reconcilePointers": "Reconcile Pointers",
+      "refresh": "Refresh"
+    },
+    "controls": {
+      "projectContext": "+ Project",
+      "projectContextLabel": "Project context",
+      "globalOnly": "Global only",
+      "includeVendorTiers": "Include vendor plugins / synced / system",
+      "projectOverlayBadge": "Project overlay: {{project}}"
+    },
+    "policy": {
+      "firstWins": "First Wins by Name",
+      "firstWinsDesc": "Higher-precedence roots shadow lower-precedence skills sharing the same frontmatter name.",
+      "loadsAllDuplicates": "Loads All Duplicates",
+      "loadsAllDuplicatesDesc": "Duplicate skills across roots are all loaded into the session prompt.",
+      "namespacedVendor": "Namespaced Vendor",
+      "namespacedVendorDesc": "Vendor and plugin skills are namespaced and coexist alongside user-root skills.",
+      "honorsDmi": "Honors DMI",
+      "honorsDmiDesc": "Excludes skills with disable-model-invocation: true from the model-visible listing."
+    },
+    "format": {
+      "nameDescPath": "Name + Desc + Path",
+      "compactNamePath": "Compact · Name + Path"
+    },
+    "budget": {
+      "title": "Context Listing Budget",
+      "estimatedCostTitle": "Estimated Listing Footprint",
+      "estFormat": "Est. · {{format}}",
+      "meterLabel": "Estimated skill listing token budget",
+      "tokensUnit": "tok",
+      "userRoots": "Managed & User Roots",
+      "vendorTiers": "Vendor Tiers",
+      "totalEstTokens": "Total Est. Tokens"
+    },
+    "filters": {
+      "groupLabel": "Filter skill entries",
+      "all": "All",
+      "activeVisible": "Active Visible",
+      "shadowed": "Shadowed",
+      "duplicates": "Duplicates",
+      "hiddenDmi": "Hidden (DMI)",
+      "nameCollisions": "Name Collisions",
+      "linkIssues": "Link Issues",
+      "vendorTiers": "Vendor Tiers",
+      "showingCount": "Showing {{shown}} of {{total}}",
+      "searchPlaceholder": "Filter by name, root, owner, path...",
+      "clearSearch": "Clear search",
+      "resetFilters": "Clear filters"
+    },
+    "incompleteRoots": {
+      "title": "{{count}} root(s) skipped or partially evaluated",
+      "subtitle": "Stopped WSL distros and unreadable configs are never woken or mutated automatically."
+    },
+    "precedence": {
+      "title": "Read-Set Precedence Stack",
+      "rootCount": "{{available}} / {{total}} roots active",
+      "orderHint": "Highest precedence (1) to lowest",
+      "empty": "No read roots configured for this surface.",
+      "notPresent": "Not present",
+      "activeStat": "{{count}} active",
+      "shadowedStat": "{{count}} shadowed",
+      "duplicateStat": "{{count}} duplicate",
+      "hiddenDmiStat": "{{count}} hidden",
+      "brokenStat": "{{count}} broken"
+    },
+    "rootKind": {
+      "project": "Project",
+      "shared": "Shared ~/.agents",
+      "globalAgent": "Global Agent",
+      "instance": "Instance",
+      "vendorSystem": "Vendor System",
+      "vendorSynced": "Vendor Synced",
+      "vendorPlugin": "Vendor Plugin",
+      "custom": "Custom"
+    },
+    "groups": {
+      "managedAndUser": "Managed & User Roots",
+      "managedAndUserDesc": "Project, shared ~/.agents/skills, global agent, and instance targets.",
+      "vendorTiers": "Read-Only Vendor Tiers",
+      "vendorTiersDesc": "Enabled vendor plugins, synced bundles, and built-in system skills."
+    },
+    "table": {
+      "colSkill": "Skill",
+      "colStatus": "Status",
+      "colSourceOwner": "Source & Owner",
+      "colCost": "Est. Cost",
+      "colActions": "Actions",
+      "nameCollisionBadge": "Collision",
+      "shadowedBy": "Shadowed by {{path}}",
+      "linkTarget": "Link -> {{target}}",
+      "emptyFiltered": "No skill entries match the current filter.",
+      "emptySurface": "No skills were found in this surface's read-set."
+    },
+    "status": {
+      "active": "Active",
+      "shadowed": "Shadowed",
+      "duplicate": "Duplicate",
+      "hiddenDmi": "Hidden · DMI",
+      "brokenLink": "Broken Link",
+      "foreignReplaced": "Foreign Replaced"
+    },
+    "owner": {
+      "managed": "Managed",
+      "orca": "Orca",
+      "hindsight": "Hindsight",
+      "cuaDriver": "cua-driver",
+      "hermesHub": "Hermes Hub",
+      "hermesBundled": "Hermes Stock",
+      "devOverride": "Dev Override",
+      "codexSystem": "Codex System",
+      "claudeSynced": "Claude Synced",
+      "antigravityPlugin": "Antigravity Plugin",
+      "codexPlugin": "Codex Plugin",
+      "claudePlugin": "Claude Plugin",
+      "brokenLink": "Broken Link",
+      "agentAuthored": "Agent Authored",
+      "vendorBundled": "Vendor Bundled",
+      "thirdParty": "Third-Party",
+      "libraryMatch": "Library Match",
+      "libraryDiverged": "Library Diverged",
+      "unmanaged": "Unmanaged"
+    },
+    "remediation": {
+      "undeploy": "Undeploy",
+      "forgetDb": "Forget DB",
+      "relink": "Re-link",
+      "removeBrokenLink": "Remove Link",
+      "scanTarget": "Scan Target",
+      "inspectDiff": "Compare",
+      "openSkill": "Open"
+    },
+    "shadowDiff": {
+      "title": "Shadowed Override · {{name}}",
+      "description": "A higher-precedence root resolved this frontmatter name first, shadowing the copy in {{root}}.",
+      "winnerLabel": "Winning Path (Loaded)",
+      "shadowedLabel": "Shadowed Path (Ignored)",
+      "copyPath": "Copy Path",
+      "copied": "Path copied to clipboard.",
+      "copyFailed": "Could not copy path."
+    },
+    "overrides": {
+      "title": "Configure Surfaces & Budget Overrides",
+      "surfacesList": "Surfaces",
+      "hiddenBadge": "Hidden",
+      "resetSurface": "Reset Surface",
+      "hideSurface": "Hide surface from tab bar",
+      "hideSurfaceHint": "Hide unused runtimes (such as Antigravity IDE) without changing deployments.",
+      "ceilingLabel": "Custom token ceiling override",
+      "ceilingPlaceholder": "No default ceiling",
+      "ceilingHint": "Leave blank to keep the surface's built-in ceiling.",
+      "extraRootsTitle": "Extra Custom Read Roots",
+      "recursive": "Recursive",
+      "removeExtraRoot": "Remove custom root",
+      "rootLabelPlaceholder": "Label",
+      "rootPathPlaceholder": "~/custom/skills",
+      "scanRecursive": "Scan nested subdirectories recursively",
+      "resetAllBtn": "Reset All to Defaults",
+      "extraRootRequired": "Provide both a label and a folder path.",
+      "invalidCeiling": "Token ceiling for {{surface}} must be a positive whole number.",
+      "loadFailed": "Failed to load surface configuration.",
+      "saved": "Surface read-set configuration saved.",
+      "saveFailed": "Failed to save surface overrides.",
+      "resetOne": "Surface overrides reset to defaults.",
+      "resetAll": "All surface overrides reset to defaults.",
+      "resetFailed": "Failed to reset surface overrides."
+    },
+    "toasts": {
+      "reconciled": "Reconciled {{checked}} deployment pointers ({{updated}} updated).",
+      "undeployed": "Undeployed {{skill}} from {{target}}.",
+      "forgotten": "Forgot deployment record for {{skill}} (disk untouched).",
+      "relinked": "Re-linked {{skill}} to target.",
+      "brokenLinkRemoved": "Removed broken link for {{skill}}.",
+      "targetScanned": "Scanned {{target}}."
+    },
+    "errors": {
+      "bannerTitle": "Could not load effective-load report",
+      "loadSurfacesFailed": "Failed to load agent surfaces.",
+      "evaluateFailed": "Failed to evaluate effective load.",
+      "reconcileFailed": "Failed to reconcile deployment pointers.",
+      "remediationFailed": "Remediation action failed."
+    }
+  },
+  "installSkills": {
+    "unifiedScan": {
+      "note": "Scans reachable registered targets only; bundled, ignored, external-owned, and stopped WSL entries are excluded."
+    }
   }
 }

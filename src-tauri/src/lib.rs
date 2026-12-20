@@ -1213,6 +1213,7 @@ pub fn run() {
             commands::target_deploy::discover_wsl_targets,
             commands::target_deploy::audit_library_skill_identity,
             commands::target_deploy::check_target_deploy_identity,
+            commands::target_deploy::forget_deployment_db_only,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

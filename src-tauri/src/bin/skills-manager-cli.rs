@@ -3740,8 +3740,18 @@ pub(crate) struct CliOfflineRootGuard {
 #[cfg(test)]
 impl CliOfflineRootGuard {
     pub(crate) fn new(roots: Vec<PathBuf>) -> Self {
-        let prev =
-            CLI_TEST_OFFLINE_ROOTS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), roots));
+        let mut expanded = Vec::with_capacity(roots.len() * 2);
+        for root in roots {
+            let canon = dunce::canonicalize(&root).ok();
+            expanded.push(root);
+            if let Some(canon_path) = canon {
+                if expanded.last().is_none_or(|prev| prev != &canon_path) {
+                    expanded.push(canon_path);
+                }
+            }
+        }
+        let prev = CLI_TEST_OFFLINE_ROOTS
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), expanded));
         Self { prev }
     }
 }

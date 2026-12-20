@@ -585,11 +585,24 @@ Remove deletes the central-library copy, all synced targets across agents, and t
 "$SM" skills deploy <skill-a> <skill-b> --agent codex --dry-run
 "$SM" skills deploy <skill> --agent claude_code --agent codex
 "$SM" --json skills status <skill>
+
+# Unified targets: shared:user_agents (~/.agents/skills), Hermes profiles, WSL targets, projects
+"$SM" skills deploy <skill>... --target shared:user_agents [--dry-run]
+"$SM" skills deploy <skill>... --target <target_ref>... [--category <rel_dir>] [--mode copy|symlink] [--force-overwrite-diverged] [--dry-run]
+"$SM" skills undeploy <skill>... --target <target_ref>... [--discard-unpushed-copy-edits] [--dry-run]
 ```
 
 These commands change real managed deployments without deleting the central-library copy or changing preset membership. `skills enable/disable` are deprecated compatibility commands and do not change deployment; never use them.
 
-`skills deploy` and `skills undeploy` always require at least one explicit `--agent`, whether the command names one skill or several. `skills status` also reports target rows left by a custom agent that is no longer registered, so stale deployments stay visible and can be cleaned with an explicit undeploy while the row exists.
+`skills deploy` and `skills undeploy` require at least one explicit `--agent` or `--target` (`global:*`, `shared:user_agents` / `shared`, `instance:*`, `project:*`, `<agent>:<instance>`, or unique display name). `--category <rel_dir>` places skills inside a POSIX subdirectory on recursive targets (e.g. Hermes `mlops/evaluation`). On `--target`, deploying returns non-blocking `identity_warnings` when another skill on that target shares the same frontmatter `name:`; never pass `--force-overwrite-diverged` or `--discard-unpushed-copy-edits` without asking the user first. `skills status` also reports target rows left by a custom agent that is no longer registered, so stale deployments stay visible and can be cleaned with an explicit undeploy while the row exists.
+
+### Audit skill identity collisions
+
+```bash
+"$SM" --json skills identity [--collisions-only]
+```
+
+Read-only audit of library-wide frontmatter `name:` collisions and folder-slug mismatches (`--collisions-only` omits non-colliding slug mismatches).
 
 ## Legacy exclusive sync
 
@@ -849,8 +862,12 @@ A project must be registered before any project command touches it. `<project>` 
 Unified deployment targets cover global agent folders, discovered Hermes named profiles, explicit custom/WSL instances, and registered project directories. All mutation subcommands support `--dry-run` with zero disk or SQLite side effects.
 
 ```bash
-# Unified targets & Hermes profile / WSL instance management
-"$SM" --json targets list [--kind global|instance|project|linked] [--include-hidden]
+# Unified targets, effective load, discovery, pointer reconciliation & broken-link cleanup
+"$SM" --json targets list [--kind global|shared|instance|project|linked] [--include-hidden]
+"$SM" --json targets effective-load [<surface_id>] [--project <ref>] [--no-vendor-tiers] [--only-issues] [--include-hidden]
+"$SM" --json targets discover [--hermes] [--wsl] [--dry-run]
+"$SM" --json targets reconcile [--target <ref>] [--dry-run]
+"$SM" --json targets clean-broken <entry_id> [--dry-run]
 "$SM" --json targets scan [--target <ref>] [--no-discover-hermes] [--dry-run]
 "$SM" --json targets add-instance --agent hermes --name profile:work --path <skills_dir> [--display-name <label>] [--sync-mode copy|symlink] [--dry-run]
 "$SM" --json targets auto-link <target> on|off [--dry-run]
@@ -871,6 +888,7 @@ Unified deployment targets cover global agent folders, discovered Hermes named p
 "$SM" --json sync merge <deployment_id> [--keep-library <rel>...] [--keep-target <rel>...] [--dry-run]
 ```
 
+- **Effective load, discovery & pointer hygiene:** `targets effective-load` is strictly read-only and reports exact loaded/shadowed/duplicate/DMI-hidden/broken entries, read-set precedence, token budget estimates, and remediation hints (`--no-vendor-tiers` hides plugins/synced/`.system`; `--only-issues` filters entries while keeping full counts and budget). `targets discover` defaults to local `--hermes` when neither flag is passed; `--wsl` is opt-in and strictly non-waking (inspects only running WSL distros, never wakes stopped distros). `targets reconcile` checks live pointers for `foreign_replaced`, `missing`, and `broken_link` drift without full scans; `targets clean-broken <entry_id>` removes only a verified unmanaged dangling link after `--dry-run` preview.
 - **Observe-first & WSL safety:** Hermes profiles and WSL UNC targets stay copy-safe by default; WSL UNC paths always stay in copy mode (`--link` and `convert-to-symlink` are refused) and stopped WSL distributions are skipped without waking them.
 - **Bundled skills:** Stock vendor-bundled skills stay hidden from `inbox list` unless `--include-bundled` is passed. Edited bundled skills appear in the inbox and adopt as copy-tracked forks only (never symlinked in place).
 - **Two-way sync safety:** `sync pull` and `sync push` only fast-forward without `--force`; ask the user before passing `--force` on `diverged`, `diverged_no_base`, or opposite-ahead states. `sync merge` stages atomically, writes zero conflict markers to disk, and exits non-zero listing unresolved conflicts until each is resolved with `--keep-library <rel>` or `--keep-target <rel>`.
