@@ -315,8 +315,9 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     status: "idle" | "pending" | "ready" | "error";
     promise: Promise<TargetPresetDriftReport[]> | null;
     reports: TargetPresetDriftReport[];
-    seq: number;
-  }>({ status: "idle", promise: null, reports: [], seq: 0 });
+    reqSeq: number;
+    installedSeq: number;
+  }>({ status: "idle", promise: null, reports: [], reqSeq: 0, installedSeq: 0 });
 
   const loadDeploymentTargets = useCallback(async () => {
     try {
@@ -348,26 +349,27 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
 
   // On overview, fetch authoritative bound-preset drift for `global:<agentKey>`
   // targets and fail closed on overview PresetBar deactivation whenever that
-  // policy snapshot is pending or unreadable (`CODEX-W9-W3-9`).
+  // policy snapshot is pending, superseded, or unreadable (`CODEX-W9-W3-9`).
   const fetchAuthoritativeBoundDrifts = useCallback((): Promise<TargetPresetDriftReport[]> => {
-    const seq = ++boundDriftsStateRef.current.seq;
+    const seq = ++boundDriftsStateRef.current.reqSeq;
     const req = getAllTargetPresetDrifts().then(
       (reports) => {
         if (!Array.isArray(reports)) {
           throw new Error("Invalid target preset drift response");
         }
-        if (boundDriftsStateRef.current.seq === seq) {
+        if (boundDriftsStateRef.current.reqSeq === seq) {
           boundDriftsStateRef.current = {
             status: "ready",
             promise: null,
             reports,
-            seq,
+            reqSeq: seq,
+            installedSeq: seq,
           };
         }
         return reports;
       },
       (err) => {
-        if (boundDriftsStateRef.current.seq === seq) {
+        if (boundDriftsStateRef.current.reqSeq === seq) {
           boundDriftsStateRef.current = {
             ...boundDriftsStateRef.current,
             status: "error",
@@ -381,7 +383,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
       ...boundDriftsStateRef.current,
       status: "pending",
       promise: req,
-      seq,
+      reqSeq: seq,
     };
     return req;
   }, []);
@@ -398,19 +400,41 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   const resolveProtectedOnGlobalBeforeDeactivate = useCallback(async (): Promise<
     ((skill: ManagedSkill, key: string) => boolean) | false
   > => {
-    const state = boundDriftsStateRef.current;
+    const MAX_DRIFT_GENERATION_AWAITS = 8;
     try {
-      let reports: TargetPresetDriftReport[];
-      if (state.status === "ready") {
-        reports = state.reports;
-      } else if (state.status === "pending" && state.promise) {
-        reports = await state.promise;
-      } else {
-        reports = await fetchAuthoritativeBoundDrifts();
+      for (let attempt = 0; attempt < MAX_DRIFT_GENERATION_AWAITS; attempt += 1) {
+        const state = boundDriftsStateRef.current;
+        if (state.status === "ready" && state.installedSeq === state.reqSeq) {
+          const verifiedSeq = state.installedSeq;
+          const protectedSet = buildBoundGlobalProtectedPairs(state.reports);
+          return (skill: ManagedSkill, key: string) => {
+            const live = boundDriftsStateRef.current;
+            if (
+              live.status !== "ready" ||
+              live.installedSeq !== verifiedSeq ||
+              live.reqSeq !== verifiedSeq
+            ) {
+              // Fail closed if another binding mutation supersedes this snapshot.
+              return true;
+            }
+            return protectedSet.has(`${skill.id}::${key}`);
+          };
+        }
+
+        const pendingPromise =
+          state.status === "pending" && state.promise
+            ? state.promise
+            : fetchAuthoritativeBoundDrifts();
+        const awaitedSeq = boundDriftsStateRef.current.reqSeq;
+        try {
+          await pendingPromise;
+        } catch (err) {
+          if (boundDriftsStateRef.current.reqSeq === awaitedSeq) {
+            throw err;
+          }
+        }
       }
-      const protectedSet = buildBoundGlobalProtectedPairs(reports);
-      return (skill: ManagedSkill, key: string) =>
-        protectedSet.has(`${skill.id}::${key}`);
+      throw new Error("Bound target preset policy was repeatedly superseded");
     } catch {
       toast.error(
         t("presetActions.verifyBindingsFailedToast", {

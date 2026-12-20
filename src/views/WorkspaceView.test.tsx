@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, mount } from "../test-utils/mount";
 import type { DeploymentTargetRecord } from "../lib/targetSyncApi";
 import { onOpenSyncInbox } from "../components/sync-inbox/inboxEvents";
+import { notifyPresetBindingsChanged } from "../lib/presetStatus";
 import { WorkspaceView } from "./WorkspaceView";
 import { CODING_WORKSPACE_CONFIG, LOBSTER_WORKSPACE_CONFIG } from "./workspaceConfigs";
 
@@ -1020,6 +1021,249 @@ describe("WorkspaceView Hermes profiles & agent instances", () => {
       await Promise.resolve();
     });
 
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringContaining("Could not verify bound target presets")
+    );
+  });
+
+  it("ignores superseded drift generations when preset-bindings-changed fires mid-preflight in both resolution orders (CODEX-W9-W3-9)", async () => {
+    mockAppState.presets = [
+      {
+        id: "p-a",
+        name: "Preset A",
+        description: null,
+        icon: null,
+        sort_order: 0,
+        skill_count: 1,
+        direct_skill_count: 1,
+        effective_skill_count: 1,
+        created_at: 0,
+        updated_at: 0,
+      },
+      {
+        id: "p-b",
+        name: "Preset B",
+        description: null,
+        icon: null,
+        sort_order: 1,
+        skill_count: 1,
+        direct_skill_count: 1,
+        effective_skill_count: 1,
+        created_at: 0,
+        updated_at: 0,
+      },
+    ];
+    mockAppState.managedSkills = [
+      {
+        id: "s-shared",
+        name: "shared-skill",
+        description: null,
+        source_type: "local",
+        source_ref: null,
+        source_ref_resolved: null,
+        source_subpath: null,
+        source_branch: null,
+        source_revision: null,
+        remote_revision: null,
+        update_status: "local_only",
+        last_checked_at: null,
+        last_check_error: null,
+        central_path: "/skills/shared-skill",
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+        status: "ok",
+        targets: [
+          { id: "t1", tool: "codex", target_path: "/p", mode: "symlink", status: "ok", synced_at: null },
+        ],
+        preset_ids: ["p-a", "p-b"],
+        tags: [],
+      },
+    ];
+
+    const boundPresetBReport = [
+      {
+        target_id: "global:codex",
+        target_display_name: "Codex",
+        target_kind: "global_agent",
+        target_enabled: true,
+        reachability: "online",
+        bound_presets: [{ id: "p-b", name: "Preset B" }],
+        desired_count: 1,
+        in_sync_count: 1,
+        missing_count: 0,
+        blocked_disabled_count: 0,
+        blocked_foreign_count: 0,
+        excluded_present_count: 0,
+        excluded_absent_count: 0,
+        ad_hoc_extra_count: 0,
+        is_drifted: false,
+        items: [{ skill_id: "s-shared", skill_name: "shared-skill", status: "in_sync" }],
+      },
+    ];
+
+    // Schedule 1: Call #1 (empty) pending -> click Deactivate -> notifyPresetBindingsChanged() starts Call #2 ->
+    // Call #2 resolves FIRST with Preset B bound -> Call #1 resolves SECOND with empty snapshot -> 0 removals.
+    const resolvers1: Array<{
+      resolve: (val: unknown[]) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_deployment_targets") return Promise.resolve([]);
+      if (cmd === "get_global_local_skills") return Promise.resolve([]);
+      if (cmd === "get_all_target_preset_drifts") {
+        return new Promise((resolve, reject) => {
+          resolvers1.push({ resolve, reject });
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const view1 = mount(
+      <MemoryRouter initialEntries={["/global-workspace"]}>
+        <Routes>
+          <Route
+            path="/global-workspace"
+            element={<WorkspaceView config={CODING_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+    expect(resolvers1).toHaveLength(1);
+
+    await act(async () => {
+      findButton(view1, "Preset A").click();
+    });
+    await act(async () => {
+      notifyPresetBindingsChanged();
+    });
+    expect(resolvers1).toHaveLength(2);
+
+    await act(async () => {
+      resolvers1[1].resolve(boundPresetBReport);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolvers1[0].resolve([]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+    expect(toast.info).toHaveBeenCalled();
+    cleanup();
+
+    // Schedule 2a: Call #1 (empty) resolves FIRST while Call #2 is STILL pending ->
+    // must NOT remove on stale Call #1; waits for Call #2 (Preset B bound) -> 0 removals.
+    invoke.mockReset();
+    toast.info.mockClear();
+    const resolvers2: Array<{
+      resolve: (val: unknown[]) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_deployment_targets") return Promise.resolve([]);
+      if (cmd === "get_global_local_skills") return Promise.resolve([]);
+      if (cmd === "get_all_target_preset_drifts") {
+        return new Promise((resolve, reject) => {
+          resolvers2.push({ resolve, reject });
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const view2 = mount(
+      <MemoryRouter initialEntries={["/global-workspace"]}>
+        <Routes>
+          <Route
+            path="/global-workspace"
+            element={<WorkspaceView config={CODING_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+    expect(resolvers2).toHaveLength(1);
+
+    await act(async () => {
+      findButton(view2, "Preset A").click();
+    });
+    await act(async () => {
+      notifyPresetBindingsChanged();
+    });
+    expect(resolvers2).toHaveLength(2);
+
+    // Resolve stale Call #1 (empty) FIRST while Call #2 is still pending
+    await act(async () => {
+      resolvers2[0].resolve([]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+
+    // Now resolve Call #2 with Preset B bound -> still 0 removals
+    await act(async () => {
+      resolvers2[1].resolve(boundPresetBReport);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+    expect(toast.info).toHaveBeenCalled();
+    cleanup();
+
+    // Schedule 2b: Call #1 (empty) resolves FIRST while Call #2 is pending -> Call #2 rejects ->
+    // fails closed with error toast and 0 removals.
+    invoke.mockReset();
+    toast.error.mockClear();
+    const resolvers3: Array<{
+      resolve: (val: unknown[]) => void;
+      reject: (err: Error) => void;
+    }> = [];
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_deployment_targets") return Promise.resolve([]);
+      if (cmd === "get_global_local_skills") return Promise.resolve([]);
+      if (cmd === "get_all_target_preset_drifts") {
+        return new Promise((resolve, reject) => {
+          resolvers3.push({ resolve, reject });
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const view3 = mount(
+      <MemoryRouter initialEntries={["/global-workspace"]}>
+        <Routes>
+          <Route
+            path="/global-workspace"
+            element={<WorkspaceView config={CODING_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+    await act(async () => {
+      findButton(view3, "Preset A").click();
+    });
+    await act(async () => {
+      notifyPresetBindingsChanged();
+    });
+    expect(resolvers3).toHaveLength(2);
+
+    await act(async () => {
+      resolvers3[0].resolve([]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+
+    await act(async () => {
+      resolvers3[1].reject(new Error("sqlite busy"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
     expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
     expect(toast.error).toHaveBeenCalledWith(
       expect.stringContaining("Could not verify bound target presets")
