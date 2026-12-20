@@ -163,7 +163,6 @@ export function ReconcileImpactModal({
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
   const reconcilingRef = useRef(false);
-  const wasOpenRef = useRef(false);
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -202,36 +201,36 @@ export function ReconcileImpactModal({
     [targetId]
   );
 
-  // Unify open + mode fetch so opening with `initialPruneExtras={true}` fires
-  // exactly ONE `preview_target_preset_reconcile` call (`AGY-W9-W3-5`).
+  // Fetch exactly ONE preview when opening (including closed -> Prune transitions
+  // where `open` and `initialPruneExtras` flip together, `AGY-W9-W3-5`). Mode switches
+  // after opening trigger `loadPreview` directly inside `handleSelectMode`.
   useEffect(() => {
     if (!open) {
-      wasOpenRef.current = false;
       reqSeqRef.current += 1;
       return;
     }
-    const justOpened = !wasOpenRef.current;
-    wasOpenRef.current = true;
-    const effectiveMode = justOpened ? initialPruneExtras : pruneExtras;
-    if (justOpened && pruneExtras !== initialPruneExtras) {
-      setPruneExtras(initialPruneExtras);
-    }
+    setPruneExtras(initialPruneExtras);
     setAllowDiscardCopyEdits(false);
     setLastBlockedResult([]);
     setLastStatusReason(null);
-    void loadPreview(effectiveMode);
-  }, [open, targetId, initialPruneExtras, pruneExtras, loadPreview]);
+    void loadPreview(initialPruneExtras);
+  }, [open, targetId, initialPruneExtras, loadPreview]);
 
   // Clear copy-edit discard consent whenever the previewed removal/conflict set
-  // changes so consent granted for one removal scope never carries over (`CODEX-W9-W3-17`).
+  // OR physical slot identity changes so consent granted for one slot never
+  // carries over to another (`CODEX-W9-W3-17`).
   const removalScopeSignature = useMemo(() => {
     if (!preview) return "";
     const removals = [...preview.planned_removals].sort().join(",");
+    const removalPaths = [...(preview.planned_removal_paths ?? [])].sort().join(",");
     const blockedRem = (preview.blocked_removals ?? [])
-      .map((item) => `${item.skill_id}:${item.action}`)
+      .map(
+        (item) =>
+          `${item.skill_id}:${item.deployment_id ?? ""}:${item.target_path ?? ""}:${item.action}:${item.discardable_copy_edits ? "1" : "0"}`
+      )
       .sort()
       .join(",");
-    return `${preview.target_id}|${removals}|${blockedRem}`;
+    return `${preview.target_id}|${removals}|${removalPaths}|${blockedRem}`;
   }, [preview]);
 
   useEffect(() => {
@@ -283,8 +282,12 @@ export function ReconcileImpactModal({
   );
   const hasRemovalsOrCopyEditBlock =
     (preview?.planned_removals.length ?? 0) > 0 ||
-    blockedRemovals.length > 0 ||
-    lastBlockedResult.some((b) => b.action === "blocked_conflict");
+    blockedRemovals.some(
+      (b) => b.action === "blocked_conflict" && b.discardable_copy_edits === true
+    ) ||
+    lastBlockedResult.some(
+      (b) => b.action === "blocked_conflict" && b.discardable_copy_edits === true
+    );
   const isReady = preview?.target_status === "ready";
   const hasPlannedChanges =
     (preview?.planned_additions.length ?? 0) > 0 ||
@@ -296,6 +299,7 @@ export function ReconcileImpactModal({
     setLastBlockedResult([]);
     setLastStatusReason(null);
     setPruneExtras(nextPrune);
+    void loadPreview(nextPrune);
   };
 
   const handleConfirm = async () => {
@@ -325,6 +329,9 @@ export function ReconcileImpactModal({
         result.ok && (result.status === "reconciled" || result.status === "in_sync");
 
       if (!isCleanSuccess) {
+        // Immediately revoke destructive copy-edit consent before refreshing
+        // preview so retry requires explicit re-confirmation (`CODEX-W9-W3-17`).
+        setAllowDiscardCopyEdits(false);
         setLastBlockedResult([...result.blocked, ...result.failed]);
         setLastStatusReason(result.status_reason ?? null);
         if (blockedCount > 0 || failedCount > 0) {
@@ -363,6 +370,7 @@ export function ReconcileImpactModal({
       onClose();
     } catch (err) {
       if (aliveRef.current) {
+        setAllowDiscardCopyEdits(false);
         toast.error(getErrorMessage(err, t("presetBindings.toasts.reconcileFailed")));
       }
     } finally {

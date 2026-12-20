@@ -464,14 +464,29 @@ export function TargetPresetBindingsBar({
         result.failed.length > 0;
       if (unbindIncomplete) {
         setPendingUnbind({ preset, blockedResult: result });
-        const hasCopyConflict = result.blocked.some(
-          (item) => item.action === "blocked_conflict"
+        const hasDiscardableCopyEdits = result.blocked.some(
+          (item) =>
+            item.action === "blocked_conflict" &&
+            item.discardable_copy_edits === true
         );
-        if (hasCopyConflict) {
+        const hasNonDiscardableConflict = result.blocked.some(
+          (item) =>
+            item.action === "blocked_conflict" &&
+            item.discardable_copy_edits !== true
+        );
+        if (hasDiscardableCopyEdits) {
           toast.warning(
             t("presetBindings.toasts.unbindBlocked", {
               defaultValue:
                 "Unbinding {{preset}} was blocked by unpushed copy edits or protected files.",
+              preset: preset.name,
+            })
+          );
+        } else if (hasNonDiscardableConflict) {
+          toast.warning(
+            t("presetBindings.toasts.unbindSlotConflict", {
+              defaultValue:
+                "Unbinding {{preset}} was blocked by a protected or externally owned target slot.",
               preset: preset.name,
             })
           );
@@ -1074,8 +1089,15 @@ export function TargetPresetBindingsBar({
             const blockedResult = pendingUnbind.blockedResult;
             const blockedList = Array.isArray(blockedResult.blocked) ? blockedResult.blocked : [];
             const failedList = Array.isArray(blockedResult.failed) ? blockedResult.failed : [];
-            const hasCopyConflict = blockedList.some(
-              (item) => item.action === "blocked_conflict"
+            const hasDiscardableCopyEdits = blockedList.some(
+              (item) =>
+                item.action === "blocked_conflict" &&
+                item.discardable_copy_edits === true
+            );
+            const hasNonDiscardableConflict = blockedList.some(
+              (item) =>
+                item.action === "blocked_conflict" &&
+                item.discardable_copy_edits !== true
             );
             const isTargetUnavailable =
               blockedResult.status === "target_offline" ||
@@ -1093,20 +1115,25 @@ export function TargetPresetBindingsBar({
                 className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 space-y-1 text-red-700 dark:text-red-300"
               >
                 <p className="font-semibold">
-                  {hasCopyConflict
+                  {hasDiscardableCopyEdits
                     ? t("presetBindings.unbind.copyEditsBlockedTitle", {
                         defaultValue:
                           "Removal blocked — binding was retained to protect local edits:",
                       })
-                    : isTargetUnavailable
-                      ? t("presetBindings.unbind.targetUnavailableTitle", {
+                    : hasNonDiscardableConflict
+                      ? t("presetBindings.unbind.slotConflictTitle", {
                           defaultValue:
-                            "Target unavailable — binding was retained:",
+                            "Removal blocked by a protected or externally owned slot — binding was retained:",
                         })
-                      : t("presetBindings.unbind.removalFailedTitle", {
-                          defaultValue:
-                            "Removal could not complete — binding was retained:",
-                        })}
+                      : isTargetUnavailable
+                        ? t("presetBindings.unbind.targetUnavailableTitle", {
+                            defaultValue:
+                              "Target unavailable — binding was retained:",
+                          })
+                        : t("presetBindings.unbind.removalFailedTitle", {
+                            defaultValue:
+                              "Removal could not complete — binding was retained:",
+                          })}
                 </p>
                 {blockedResult.status_reason && (
                   <p
@@ -1147,8 +1174,10 @@ export function TargetPresetBindingsBar({
 
           <div className="flex flex-wrap items-center gap-2">
             {pendingUnbind.blockedResult ? (
-              pendingUnbind.blockedResult.blocked.some(
-                (item) => item.action === "blocked_conflict"
+              (pendingUnbind.blockedResult.blocked ?? []).some(
+                (item) =>
+                  item.action === "blocked_conflict" &&
+                  item.discardable_copy_edits === true
               ) ? (
                 <button
                   type="button"

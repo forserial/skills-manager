@@ -257,6 +257,29 @@ function getLocalStatusMeta(t: (key: string) => string, status: ProjectSkill["sy
   }
 }
 
+function buildBoundGlobalProtectedPairs(
+  reports: readonly TargetPresetDriftReport[]
+): Set<string> {
+  const protectedSet = new Set<string>();
+  for (const report of reports) {
+    if (!report.target_id.startsWith("global:") || report.bound_presets.length === 0) {
+      continue;
+    }
+    const key = report.target_id.slice("global:".length);
+    for (const item of report.items) {
+      if (
+        item.status === "in_sync" ||
+        item.status === "missing" ||
+        item.status === "blocked_disabled" ||
+        item.status === "blocked_foreign"
+      ) {
+        protectedSet.add(`${item.skill_id}::${key}`);
+      }
+    }
+  }
+  return protectedSet;
+}
+
 export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   const { agentKey } = useParams<{ agentKey?: string }>();
   const navigate = useNavigate();
@@ -287,8 +310,13 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   const [deploymentTargets, setDeploymentTargets] = useState<DeploymentTargetRecord[]>([]);
   const [deploymentTargetsLoaded, setDeploymentTargetsLoaded] = useState(false);
   const [enablingSharedTarget, setEnablingSharedTarget] = useState(false);
-  const [boundDrifts, setBoundDrifts] = useState<TargetPresetDriftReport[]>([]);
   const localDetailRequestRef = useRef(0);
+  const boundDriftsStateRef = useRef<{
+    status: "idle" | "pending" | "ready" | "error";
+    promise: Promise<TargetPresetDriftReport[]> | null;
+    reports: TargetPresetDriftReport[];
+    seq: number;
+  }>({ status: "idle", promise: null, reports: [], seq: 0 });
 
   const loadDeploymentTargets = useCallback(async () => {
     try {
@@ -318,54 +346,81 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     };
   }, [agentKey]);
 
-  // On overview, track which `(skillId, agentKey)` copies are governed by
-  // bound presets on `global:<agentKey>` so legacy multi-agent PresetBar
-  // deactivation never strips bound preset skills behind the binding engine's back.
+  // On overview, fetch authoritative bound-preset drift for `global:<agentKey>`
+  // targets and fail closed on overview PresetBar deactivation whenever that
+  // policy snapshot is pending or unreadable (`CODEX-W9-W3-9`).
+  const fetchAuthoritativeBoundDrifts = useCallback((): Promise<TargetPresetDriftReport[]> => {
+    const seq = ++boundDriftsStateRef.current.seq;
+    const req = getAllTargetPresetDrifts().then(
+      (reports) => {
+        if (!Array.isArray(reports)) {
+          throw new Error("Invalid target preset drift response");
+        }
+        if (boundDriftsStateRef.current.seq === seq) {
+          boundDriftsStateRef.current = {
+            status: "ready",
+            promise: null,
+            reports,
+            seq,
+          };
+        }
+        return reports;
+      },
+      (err) => {
+        if (boundDriftsStateRef.current.seq === seq) {
+          boundDriftsStateRef.current = {
+            ...boundDriftsStateRef.current,
+            status: "error",
+            promise: null,
+          };
+        }
+        throw err;
+      }
+    );
+    boundDriftsStateRef.current = {
+      ...boundDriftsStateRef.current,
+      status: "pending",
+      promise: req,
+      seq,
+    };
+    return req;
+  }, []);
+
   useEffect(() => {
     if (agentKey) return;
-    let active = true;
-    const refreshBoundDrifts = () => {
-      getAllTargetPresetDrifts()
-        .then((reports) => {
-          if (active && Array.isArray(reports)) setBoundDrifts(reports);
+    const refresh = () => {
+      void fetchAuthoritativeBoundDrifts().catch(() => {});
+    };
+    refresh();
+    return onPresetBindingsChanged(refresh);
+  }, [agentKey, fetchAuthoritativeBoundDrifts]);
+
+  const resolveProtectedOnGlobalBeforeDeactivate = useCallback(async (): Promise<
+    ((skill: ManagedSkill, key: string) => boolean) | false
+  > => {
+    const state = boundDriftsStateRef.current;
+    try {
+      let reports: TargetPresetDriftReport[];
+      if (state.status === "ready") {
+        reports = state.reports;
+      } else if (state.status === "pending" && state.promise) {
+        reports = await state.promise;
+      } else {
+        reports = await fetchAuthoritativeBoundDrifts();
+      }
+      const protectedSet = buildBoundGlobalProtectedPairs(reports);
+      return (skill: ManagedSkill, key: string) =>
+        protectedSet.has(`${skill.id}::${key}`);
+    } catch {
+      toast.error(
+        t("presetActions.verifyBindingsFailedToast", {
+          defaultValue:
+            "Could not verify bound target presets; no skills were removed.",
         })
-        .catch(() => {
-          if (active) setBoundDrifts([]);
-        });
-    };
-    refreshBoundDrifts();
-    const unsub = onPresetBindingsChanged(refreshBoundDrifts);
-    return () => {
-      active = false;
-      unsub();
-    };
-  }, [agentKey]);
-
-  const boundProtectedPairs = useMemo(() => {
-    const protectedSet = new Set<string>();
-    for (const report of boundDrifts) {
-      if (!report.target_id.startsWith("global:") || report.bound_presets.length === 0) {
-        continue;
-      }
-      const key = report.target_id.slice("global:".length);
-      for (const item of report.items) {
-        if (
-          item.status === "in_sync" ||
-          item.status === "missing" ||
-          item.status === "blocked_disabled" ||
-          item.status === "blocked_foreign"
-        ) {
-          protectedSet.add(`${item.skill_id}::${key}`);
-        }
-      }
+      );
+      return false;
     }
-    return protectedSet;
-  }, [boundDrifts]);
-
-  const isSkillProtectedOnGlobalAgent = useCallback(
-    (skill: ManagedSkill, key: string) => boundProtectedPairs.has(`${skill.id}::${key}`),
-    [boundProtectedPairs]
-  );
+  }, [fetchAuthoritativeBoundDrifts, t]);
 
   const handleEnableSharedTarget = async () => {
     if (enablingSharedTarget) return;
@@ -1026,7 +1081,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
               onAddSkill={handlePresetAdd}
               onRemoveSkill={handlePresetRemove}
               onComplete={handlePresetComplete}
-              isSkillProtectedOnAgent={isSkillProtectedOnGlobalAgent}
+              resolveProtectedOnAgentBeforeDeactivate={resolveProtectedOnGlobalBeforeDeactivate}
             />
           )}
 

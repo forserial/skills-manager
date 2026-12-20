@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Compass,
@@ -45,30 +45,6 @@ import {
 import { TargetPresetBindingsBar } from "../../components/presets/TargetPresetBindingsBar";
 import { AddInstanceDialog } from "./AddInstanceDialog";
 
-function makeUnboundDriftReport(
-  target: DeploymentTargetRecord
-): TargetPresetDriftReport {
-  return {
-    target_id: target.id,
-    target_kind: target.kind,
-    target_display_name: target.display_name,
-    target_enabled: target.enabled,
-    reachability: "online",
-    reachability_reason: null,
-    bound_presets: [],
-    desired_count: 0,
-    in_sync_count: 0,
-    missing_count: 0,
-    excluded_present_count: 0,
-    excluded_absent_count: 0,
-    blocked_disabled_count: 0,
-    blocked_foreign_count: 0,
-    ad_hoc_extra_count: 0,
-    is_drifted: false,
-    items: [],
-  };
-}
-
 interface AgentInstancesSectionProps {
   /** Optional agent key filter (e.g. `"hermes"` on the Hermes detail view). */
   agentKeyFilter?: string | null;
@@ -110,12 +86,29 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
   const agentKeyFilterRef = useRef(agentKeyFilter);
   agentKeyFilterRef.current = agentKeyFilter;
 
-  const loadAllDrifts = useCallback(async () => {
+  const displayedTargetIds = useMemo(() => targets.map((item) => item.id), [targets]);
+  const displayedTargetIdsKey = useMemo(
+    () => displayedTargetIds.join("\0"),
+    [displayedTargetIds]
+  );
+  const displayedTargetIdsRef = useRef<string[]>(displayedTargetIds);
+  displayedTargetIdsRef.current = displayedTargetIds;
+
+  // Fetch authoritative batched drift for ALL displayed instance targets (bound
+  // AND unbound) in one shared backend snapshot so offline WSL reachability and
+  // ad-hoc inventory are never fabricated (`CODEX-W9-W3-18`).
+  const loadAllDrifts = useCallback(async (ids: string[] = displayedTargetIdsRef.current) => {
     const seq = ++driftReqSeqRef.current;
+    if (ids.length === 0) {
+      setDriftByTargetId(new Map());
+      setDriftsError(null);
+      setDriftsLoading(false);
+      return;
+    }
     setDriftsLoading(true);
     setDriftsError(null);
     try {
-      const list = await getAllTargetPresetDrifts();
+      const list = await getAllTargetPresetDrifts(ids);
       if (!aliveRef.current || driftReqSeqRef.current !== seq) return;
       const next = new Map<string, TargetPresetDriftReport>();
       if (Array.isArray(list)) {
@@ -195,10 +188,19 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
   }, [agentKeyFilter, showHidden, loadTargets]);
 
   useEffect(() => {
-    void loadAllDrifts();
+    if (!displayedTargetIdsKey) {
+      setDriftByTargetId(new Map());
+      setDriftsError(null);
+      setDriftsLoading(false);
+      return;
+    }
+    void loadAllDrifts(displayedTargetIdsRef.current);
+  }, [displayedTargetIdsKey, loadAllDrifts]);
+
+  useEffect(() => {
     return onPresetBindingsChanged(() => {
-      if (aliveRef.current) {
-        void loadAllDrifts();
+      if (aliveRef.current && displayedTargetIdsRef.current.length > 0) {
+        void loadAllDrifts(displayedTargetIdsRef.current);
       }
     });
   }, [loadAllDrifts]);
@@ -780,17 +782,15 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
                   const batchedReport = driftByTargetId.get(target.id);
                   const resolvedReport = batchedReport
                     ? { ...batchedReport, target_enabled: target.enabled }
-                    : driftsLoading || driftsError
-                      ? null
-                      : makeUnboundDriftReport(target);
+                    : null;
                   return (
                     <TargetPresetBindingsBar
                       targetId={target.id}
                       targetDisplayName={target.display_name}
                       externalReport={resolvedReport}
-                      externalLoading={driftsLoading}
+                      externalLoading={driftsLoading || (!resolvedReport && !driftsError)}
                       externalError={driftsError}
-                      onRequestRefresh={loadAllDrifts}
+                      onRequestRefresh={() => loadAllDrifts(displayedTargetIdsRef.current)}
                       compact
                     />
                   );

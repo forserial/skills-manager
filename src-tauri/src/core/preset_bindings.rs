@@ -169,6 +169,10 @@ pub struct TargetReconcileActionItem {
     pub target_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// True ONLY when `action == "blocked_conflict"` stems from unpushed copy-mode
+    /// edits / local-only files that `allow_discard_copy_edits = true` can discard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discardable_copy_edits: bool,
 }
 
 /// Outcome of reconciling bound presets on one `deployment_targets.id`.
@@ -1547,11 +1551,13 @@ pub fn preview_target_reconcile_impact_with_options(
                     }
                 }
                 Err(err) => {
-                    let action = if matches!(err.kind, super::error::ErrorKind::TargetConflict) {
+                    let is_conflict = matches!(err.kind, super::error::ErrorKind::TargetConflict);
+                    let action = if is_conflict {
                         "blocked_conflict"
                     } else {
                         "failed"
                     };
+                    let discardable_copy_edits = err.is_discardable_copy_edit_conflict();
                     blocked_removals.push(TargetReconcileActionItem {
                         skill_id: item.skill_id.clone(),
                         skill_name: item.skill_name.clone(),
@@ -1560,6 +1566,7 @@ pub fn preview_target_reconcile_impact_with_options(
                         relative_path: (!rel_path.is_empty()).then_some(rel_path),
                         target_path: tgt_path,
                         message: Some(err.message),
+                        discardable_copy_edits,
                     });
                 }
             }
@@ -1587,6 +1594,7 @@ pub fn preview_target_reconcile_impact_with_options(
                 relative_path: None,
                 target_path: None,
                 message: Some(format!("Skill record not found: {}", item.skill_id)),
+                discardable_copy_edits: false,
             });
             continue;
         };
@@ -1608,6 +1616,7 @@ pub fn preview_target_reconcile_impact_with_options(
                     relative_path: None,
                     target_path: None,
                     message: Some(reason),
+                    discardable_copy_edits: false,
                 });
             }
             skill_identity::NonWakingPathStatus::IoError(reason) => {
@@ -1619,6 +1628,7 @@ pub fn preview_target_reconcile_impact_with_options(
                     relative_path: None,
                     target_path: None,
                     message: Some(reason),
+                    discardable_copy_edits: false,
                 });
             }
             skill_identity::NonWakingPathStatus::Resolved { is_dir: false, .. }
@@ -1636,6 +1646,7 @@ pub fn preview_target_reconcile_impact_with_options(
                         "Skill source directory is missing or invalid: {}",
                         skill.central_path
                     )),
+                    discardable_copy_edits: false,
                 });
             }
         }
@@ -1680,6 +1691,7 @@ pub fn preview_target_reconcile_impact_with_options(
                         relative_path: None,
                         target_path: None,
                         message: Some(fail.message),
+                        discardable_copy_edits: false,
                     });
                 }
             }
@@ -1697,6 +1709,7 @@ pub fn preview_target_reconcile_impact_with_options(
                         relative_path: None,
                         target_path: None,
                         message: Some(err.message.clone()),
+                        discardable_copy_edits: false,
                     });
                 }
             }
@@ -2010,6 +2023,7 @@ fn reconcile_target_presets_locked(
                         "Skill is currently disabled in target disabled_dir; re-enable or exclude it"
                             .to_string(),
                     ),
+                    discardable_copy_edits: false,
                 });
             }
             PresetSkillDriftStatus::BlockedForeign => {
@@ -2024,6 +2038,7 @@ fn reconcile_target_presets_locked(
                         "Slot is occupied by a foreign-replaced entry; reconcile will not clobber it"
                             .to_string(),
                     ),
+                    discardable_copy_edits: false,
                 });
             }
             _ => {}
@@ -2076,6 +2091,7 @@ fn reconcile_target_presets_locked(
                         relative_path: outcome.relative_path.or(rel_path),
                         target_path: resolved_path,
                         message: None,
+                        discardable_copy_edits: false,
                     };
                     if is_excluded_removal {
                         undeployed.push(rec);
@@ -2084,6 +2100,7 @@ fn reconcile_target_presets_locked(
                     }
                 }
                 Err(err) if matches!(err.kind, super::error::ErrorKind::TargetConflict) => {
+                    let discardable_copy_edits = err.is_discardable_copy_edit_conflict();
                     blocked.push(TargetReconcileActionItem {
                         skill_id: item.skill_id.clone(),
                         skill_name: item.skill_name.clone(),
@@ -2092,6 +2109,7 @@ fn reconcile_target_presets_locked(
                         relative_path: rel_path,
                         target_path: tgt_path,
                         message: Some(err.message),
+                        discardable_copy_edits,
                     });
                 }
                 Err(err) => {
@@ -2103,6 +2121,7 @@ fn reconcile_target_presets_locked(
                         relative_path: rel_path,
                         target_path: tgt_path,
                         message: Some(err.message),
+                        discardable_copy_edits: false,
                     });
                 }
             }
@@ -2149,6 +2168,7 @@ fn reconcile_target_presets_locked(
                         relative_path: Some(outcome.relative_path),
                         target_path: Some(outcome.target_path),
                         message: None,
+                        discardable_copy_edits: false,
                     });
                 }
                 for fail in batch.failed {
@@ -2166,6 +2186,7 @@ fn reconcile_target_presets_locked(
                             relative_path: None,
                             target_path: None,
                             message: Some(fail.message),
+                            discardable_copy_edits: false,
                         });
                     } else {
                         failed.push(TargetReconcileActionItem {
@@ -2176,6 +2197,7 @@ fn reconcile_target_presets_locked(
                             relative_path: None,
                             target_path: None,
                             message: Some(fail.message),
+                            discardable_copy_edits: false,
                         });
                     }
                 }
@@ -2190,6 +2212,7 @@ fn reconcile_target_presets_locked(
                         relative_path: None,
                         target_path: None,
                         message: Some(err.message.clone()),
+                        discardable_copy_edits: false,
                     });
                 }
             }
@@ -2453,6 +2476,7 @@ pub fn unbind_preset_from_target(
                     undeployed_paths.push(outcome.target_path.unwrap_or(slot.target_path));
                 }
                 Err(err) if matches!(err.kind, super::error::ErrorKind::TargetConflict) => {
+                    let discardable_copy_edits = err.is_discardable_copy_edit_conflict();
                     blocked.push(TargetReconcileActionItem {
                         skill_id: slot.skill_id,
                         skill_name: name,
@@ -2461,6 +2485,7 @@ pub fn unbind_preset_from_target(
                         relative_path: Some(slot.relative_path),
                         target_path: Some(slot.target_path),
                         message: Some(err.message),
+                        discardable_copy_edits,
                     });
                 }
                 Err(err) => {
@@ -2472,6 +2497,7 @@ pub fn unbind_preset_from_target(
                         relative_path: Some(slot.relative_path),
                         target_path: Some(slot.target_path),
                         message: Some(err.message),
+                        discardable_copy_edits: false,
                     });
                 }
             }
@@ -4875,5 +4901,144 @@ mod tests {
             1,
             "resolve_all_preset_graphs must load PresetGraphSnapshot once across all presets"
         );
+    }
+
+    #[test]
+    fn w3_post_r2_item_b_unbind_distinguishes_external_owner_conflict_from_discardable_copy_edits() {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s-edited-copy");
+        fx.add_skill("s-external-owned");
+        fx.add_preset("p-conflict", "Conflict Preset", &["s-edited-copy", "s-external-owned"]);
+
+        let shared_root = fx.tmp.path().join("shared-conflict-dir");
+        fs::create_dir_all(&shared_root).unwrap();
+
+        let reader_a = DeploymentTargetRecord {
+            id: "instance:hermes:reader-a".into(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".into(),
+            instance_key: Some("reader-a".into()),
+            project_id: None,
+            display_name: "Hermes Reader A".into(),
+            skills_dir: shared_root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let reader_b = DeploymentTargetRecord {
+            id: "instance:hermes:reader-b".into(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".into(),
+            instance_key: Some("reader-b".into()),
+            project_id: None,
+            display_name: "Hermes Reader B".into(),
+            skills_dir: shared_root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&reader_a).unwrap();
+        fx.store.upsert_deployment_target(&reader_b).unwrap();
+
+        bind_preset_to_target(&fx.store, &reader_b.id, "p-conflict").unwrap();
+
+        // Deploy `s-edited-copy` as a copy on reader B and introduce unpushed local edits.
+        let _d_edited = target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-edited-copy",
+            &reader_b.id,
+            TargetDeployOptions {
+                mode_override: Some("copy".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::write(
+            shared_root.join("s-edited-copy/SKILL.md"),
+            "---\nname: s-edited-copy\n---\nlocal unpushed edit\n",
+        )
+        .unwrap();
+
+        // Deploy `s-external-owned` via reader A + reader B on the same physical root,
+        // then mark reader A's observation `ExternalOwned`.
+        let d_a = target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-external-owned",
+            &reader_a.id,
+            TargetDeployOptions {
+                mode_override: Some("copy".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _d_b = target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-external-owned",
+            &reader_b.id,
+            TargetDeployOptions {
+                mode_override: Some("copy".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let forgotten = crate::core::target_sync::forget_deployment_locked(
+            &fx.store,
+            d_a.deployment_id.as_deref().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(forgotten.is_some());
+
+        // Smart unbind on reader B without discard flag must block BOTH skills as
+        // `blocked_conflict`, but ONLY `s-edited-copy` carries `discardable_copy_edits == true`.
+        let res = unbind_preset_from_target(&fx.store, &reader_b.id, "p-conflict", false, false, false)
+            .unwrap();
+        assert!(!res.ok);
+        assert!(res.binding_retained);
+
+        let edited_item = res
+            .blocked
+            .iter()
+            .find(|b| b.skill_id == "s-edited-copy")
+            .expect("expected blocked_conflict for s-edited-copy");
+        assert_eq!(edited_item.action, "blocked_conflict");
+        assert!(
+            edited_item.discardable_copy_edits,
+            "unpushed copy edits must set discardable_copy_edits=true: {edited_item:?}"
+        );
+
+        let ext_item = res
+            .blocked
+            .iter()
+            .find(|b| b.skill_id == "s-external-owned")
+            .expect("expected blocked_conflict for s-external-owned");
+        assert_eq!(ext_item.action, "blocked_conflict");
+        assert!(
+            !ext_item.discardable_copy_edits,
+            "external-owner slot conflict must set discardable_copy_edits=false: {ext_item:?}"
+        );
+
+        // Retrying with `allow_discard_copy_edits = true` removes `s-edited-copy`
+        // while still blocking `s-external-owned` with `discardable_copy_edits == false`.
+        let retry = unbind_preset_from_target(&fx.store, &reader_b.id, "p-conflict", false, true, false)
+            .unwrap();
+        assert!(!retry.ok);
+        assert!(retry.binding_retained);
+        assert!(retry.undeployed_skill_ids.contains(&"s-edited-copy".to_string()));
+        assert_eq!(retry.blocked.len(), 1);
+        assert_eq!(retry.blocked[0].skill_id, "s-external-owned");
+        assert!(!retry.blocked[0].discardable_copy_edits);
     }
 }

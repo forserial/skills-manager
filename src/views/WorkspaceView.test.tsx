@@ -871,4 +871,158 @@ describe("WorkspaceView Hermes profiles & agent instances", () => {
     ).not.toBeNull();
     expect(detail.textContent).not.toContain("sidebar.presets");
   });
+
+  it("fails closed on overview PresetBar deactivation when bound preset drifts are pending or rejected (CODEX-W9-W3-9)", async () => {
+    mockAppState.presets = [
+      {
+        id: "p-a",
+        name: "Preset A",
+        description: null,
+        icon: null,
+        sort_order: 0,
+        skill_count: 1,
+        direct_skill_count: 1,
+        effective_skill_count: 1,
+        created_at: 0,
+        updated_at: 0,
+      },
+      {
+        id: "p-b",
+        name: "Preset B",
+        description: null,
+        icon: null,
+        sort_order: 1,
+        skill_count: 1,
+        direct_skill_count: 1,
+        effective_skill_count: 1,
+        created_at: 0,
+        updated_at: 0,
+      },
+    ];
+    mockAppState.managedSkills = [
+      {
+        id: "s-shared",
+        name: "shared-skill",
+        description: null,
+        source_type: "local",
+        source_ref: null,
+        source_ref_resolved: null,
+        source_subpath: null,
+        source_branch: null,
+        source_revision: null,
+        remote_revision: null,
+        update_status: "local_only",
+        last_checked_at: null,
+        last_check_error: null,
+        central_path: "/skills/shared-skill",
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+        status: "ok",
+        targets: [
+          { id: "t1", tool: "codex", target_path: "/p", mode: "symlink", status: "ok", synced_at: null },
+        ],
+        preset_ids: ["p-a", "p-b"],
+        tags: [],
+      },
+    ];
+
+    // Case (a): get_all_target_preset_drifts is still pending when user clicks Preset A deactivate
+    let resolveDrifts!: (reports: unknown[]) => void;
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_deployment_targets") return Promise.resolve([]);
+      if (cmd === "get_global_local_skills") return Promise.resolve([]);
+      if (cmd === "get_all_target_preset_drifts") {
+        return new Promise((resolve) => {
+          resolveDrifts = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const pendingView = mount(
+      <MemoryRouter initialEntries={["/global-workspace"]}>
+        <Routes>
+          <Route
+            path="/global-workspace"
+            element={<WorkspaceView config={CODING_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {});
+
+    // Click Preset A while drifts are still in flight -> must NOT remove before drifts resolve
+    await act(async () => {
+      findButton(pendingView, "Preset A").click();
+    });
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+
+    // Now resolve drifts showing Preset B is bound to global:codex supplying s-shared
+    await act(async () => {
+      resolveDrifts([
+        {
+          target_id: "global:codex",
+          target_display_name: "Codex",
+          target_kind: "global_agent",
+          target_enabled: true,
+          reachability: "online",
+          bound_presets: [{ id: "p-b", name: "Preset B" }],
+          desired_count: 1,
+          in_sync_count: 1,
+          missing_count: 0,
+          blocked_disabled_count: 0,
+          blocked_foreign_count: 0,
+          excluded_present_count: 0,
+          excluded_absent_count: 0,
+          ad_hoc_extra_count: 0,
+          is_drifted: false,
+          items: [{ skill_id: "s-shared", skill_name: "shared-skill", status: "in_sync" }],
+        },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+    expect(toast.info).toHaveBeenCalled();
+    cleanup();
+
+    // Case (b): get_all_target_preset_drifts rejects -> must fail closed with error toast & 0 removals
+    invoke.mockReset();
+    toast.error.mockClear();
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_deployment_targets") return [];
+      if (cmd === "get_global_local_skills") return [];
+      if (cmd === "get_all_target_preset_drifts") throw new Error("sqlite locked");
+      return null;
+    });
+
+    const rejectedView = mount(
+      <MemoryRouter initialEntries={["/global-workspace"]}>
+        <Routes>
+          <Route
+            path="/global-workspace"
+            element={<WorkspaceView config={CODING_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      findButton(rejectedView, "Preset A").click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringContaining("Could not verify bound target presets")
+    );
+  });
 });

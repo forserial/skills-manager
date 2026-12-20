@@ -5,7 +5,9 @@ import * as api from "../../lib/tauri";
 import type { Preset } from "../../lib/tauri";
 import {
   previewDeletePreset,
+  type BoundTargetSummaryRef,
   type PresetDeleteImpact,
+  type PresetSummaryRef,
 } from "../../lib/presetBindingsApi";
 import { getErrorMessage } from "../../lib/error";
 import { notifyPresetBindingsChanged } from "../../lib/presetStatus";
@@ -17,21 +19,43 @@ export interface DeletePresetImpactDialogProps {
   onDeleted?: (deletedPresetId: string) => Promise<void> | void;
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isValidParentPresetRef(value: unknown): value is PresetSummaryRef {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return isNonEmptyString(item.id) && isNonEmptyString(item.name);
+}
+
+function isValidBoundTargetRef(value: unknown): value is BoundTargetSummaryRef {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return (
+    isNonEmptyString(item.target_id) &&
+    isNonEmptyString(item.display_name) &&
+    isNonEmptyString(item.kind)
+  );
+}
+
 function parseDeleteImpact(
   raw: unknown,
   expectedPresetId: string,
 ): PresetDeleteImpact | null {
-  if (
-    raw &&
-    typeof raw === "object" &&
-    !Array.isArray(raw) &&
-    (raw as PresetDeleteImpact).preset_id === expectedPresetId &&
-    Array.isArray((raw as PresetDeleteImpact).parent_presets) &&
-    Array.isArray((raw as PresetDeleteImpact).bound_targets)
-  ) {
-    return raw as PresetDeleteImpact;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const candidate = raw as Record<string, unknown>;
+  if (candidate.preset_id !== expectedPresetId) return null;
+  if (!Array.isArray(candidate.parent_presets) || !Array.isArray(candidate.bound_targets)) {
+    return null;
   }
-  return null;
+  if (
+    !candidate.parent_presets.every(isValidParentPresetRef) ||
+    !candidate.bound_targets.every(isValidBoundTargetRef)
+  ) {
+    return null;
+  }
+  return raw as PresetDeleteImpact;
 }
 
 export function DeletePresetImpactDialog({

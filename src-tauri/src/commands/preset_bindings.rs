@@ -176,6 +176,16 @@ pub(crate) fn apply_selected_target_binding_suggestions_blocking(
     preset_bindings::apply_selected_target_binding_suggestions(store, selections)
 }
 
+pub(crate) fn get_all_target_preset_drifts_blocking(
+    store: &SkillStore,
+    target_ids: Option<&[String]>,
+) -> Result<Vec<TargetPresetDriftReport>, AppError> {
+    match target_ids {
+        Some(ids) => preset_bindings::evaluate_target_preset_drifts_for_targets(store, ids),
+        None => preset_bindings::evaluate_all_target_preset_drifts(store),
+    }
+}
+
 // ── Tauri IPC Commands ──
 
 #[tauri::command]
@@ -299,11 +309,12 @@ pub async fn get_target_preset_drift(
 
 #[tauri::command]
 pub async fn get_all_target_preset_drifts(
+    target_ids: Option<Vec<String>>,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<Vec<TargetPresetDriftReport>, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        preset_bindings::evaluate_all_target_preset_drifts(&store)
+        get_all_target_preset_drifts_blocking(&store, target_ids.as_deref())
     })
     .await?
 }
@@ -957,6 +968,53 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn w3_post_r2_item_f_get_all_drifts_with_target_ids_evaluates_bound_and_unbound_targets_in_one_batch(
+    ) {
+        let fx = IpcBindingsFixture::new();
+        fx.add_skill("s-1");
+        fx.add_skill("s-extra");
+        fx.add_preset("p-base", "Base", &["s-1"]);
+
+        let (bound_target, _) = fx.register_target("batch_bound");
+        let (unbound_target, _) = fx.register_target("batch_unbound");
+
+        bind_preset_to_target_blocking(&fx.store, &bound_target.id, "p-base", false).unwrap();
+
+        // Deploy an ad-hoc skill on the unbound target so drift inspection has
+        // real inventory to report even with zero bound presets.
+        crate::core::target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-extra",
+            &unbound_target.id,
+            crate::core::target_deploy::TargetDeployOptions::default(),
+        )
+        .unwrap();
+
+        // Default `None` returns only bound targets.
+        let default_reports = get_all_target_preset_drifts_blocking(&fx.store, None).unwrap();
+        assert_eq!(default_reports.len(), 1);
+        assert_eq!(default_reports[0].target_id, bound_target.id);
+
+        // Explicit `Some(&[...])` evaluates BOTH bound and unbound targets in one
+        // shared graph snapshot and preserves real ad-hoc inventory.
+        crate::core::preset_composition::reset_test_graph_load_count();
+        let requested = vec![bound_target.id.clone(), unbound_target.id.clone()];
+        let batched =
+            get_all_target_preset_drifts_blocking(&fx.store, Some(&requested)).unwrap();
+        assert_eq!(batched.len(), 2);
+        assert_eq!(batched[0].target_id, bound_target.id);
+        assert_eq!(batched[0].bound_presets.len(), 1);
+        assert_eq!(batched[1].target_id, unbound_target.id);
+        assert!(batched[1].bound_presets.is_empty());
+        assert_eq!(batched[1].ad_hoc_extra_count, 1);
+        assert_eq!(
+            crate::core::preset_composition::test_graph_load_count(),
+            1,
+            "batched drift query must load PresetGraphSnapshot once across bound and unbound targets"
         );
     }
 }

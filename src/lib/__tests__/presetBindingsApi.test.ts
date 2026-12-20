@@ -236,7 +236,14 @@ describe("presetBindingsApi IPC wrappers", () => {
     });
 
     await getAllTargetPresetDrifts();
-    expect(invoke).toHaveBeenLastCalledWith("get_all_target_preset_drifts");
+    expect(invoke).toHaveBeenLastCalledWith("get_all_target_preset_drifts", {
+      targetIds: null,
+    });
+
+    await getAllTargetPresetDrifts(["global:codex", "instance:hermes:wsl:ubuntu"]);
+    expect(invoke).toHaveBeenLastCalledWith("get_all_target_preset_drifts", {
+      targetIds: ["global:codex", "instance:hermes:wsl:ubuntu"],
+    });
 
     await previewTargetPresetReconcile({ targetId: "global:codex" });
     expect(invoke).toHaveBeenLastCalledWith("preview_target_preset_reconcile", {

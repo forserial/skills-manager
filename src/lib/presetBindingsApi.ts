@@ -194,6 +194,8 @@ export interface TargetReconcileActionItem {
   relative_path?: string | null;
   target_path?: string | null;
   message?: string | null;
+  /** True only when `blocked_conflict` is unpushed copy edits discardable via `allowDiscardCopyEdits`. */
+  discardable_copy_edits?: boolean;
 }
 
 export interface TargetReconcileResult {
@@ -453,8 +455,10 @@ export const setTargetSkillExclusion = (params: SetTargetSkillExclusionParams) =
 export const getTargetPresetDrift = (targetId: string) =>
   invoke<TargetPresetDriftReport>("get_target_preset_drift", { targetId });
 
-export const getAllTargetPresetDrifts = () =>
-  invoke<TargetPresetDriftReport[]>("get_all_target_preset_drifts");
+export const getAllTargetPresetDrifts = (targetIds?: string[] | null) =>
+  invoke<TargetPresetDriftReport[]>("get_all_target_preset_drifts", {
+    targetIds: targetIds ?? null,
+  });
 
 export const previewTargetPresetReconcile = (params: PreviewTargetPresetReconcileParams) =>
   invoke<TargetReconcileImpactPreview>("preview_target_preset_reconcile", {

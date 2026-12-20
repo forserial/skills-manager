@@ -247,4 +247,44 @@ describe("DeletePresetImpactDialog", () => {
       node.querySelector<HTMLButtonElement>('[data-testid="delete-preset-confirm-btn"]')!.disabled,
     ).toBe(true);
   });
+
+  it("rejects malformed parent_presets and bound_targets elements even when preset_id matches (CODEX-W9-W3-6)", async () => {
+    const malformedPayloads = [
+      { preset_id: "core", preset_name: "Core", parent_presets: [{}], bound_targets: [] },
+      { preset_id: "core", preset_name: "Core", parent_presets: [null], bound_targets: [] },
+      {
+        preset_id: "core",
+        preset_name: "Core",
+        parent_presets: [],
+        bound_targets: [{ target_id: "global:codex" }],
+      },
+    ];
+
+    for (const payload of malformedPayloads) {
+      mocks.invoke.mockReset();
+      mocks.invoke.mockResolvedValue(payload);
+
+      const node = mount(
+        <DeletePresetImpactDialog
+          preset={{ id: "core", name: "Core" }}
+          onClose={vi.fn()}
+        />,
+      );
+      await act(async () => {});
+
+      const errBox = node.querySelector('[data-testid="delete-preset-preview-error"]');
+      expect(errBox).not.toBeNull();
+      expect(errBox!.querySelector("button")).not.toBeNull();
+
+      const confirmBtn = node.querySelector<HTMLButtonElement>(
+        '[data-testid="delete-preset-confirm-btn"]',
+      )!;
+      expect(confirmBtn.disabled).toBe(true);
+      await act(async () => {
+        confirmBtn.click();
+      });
+      expect(mocks.invoke).not.toHaveBeenCalledWith("delete_preset", expect.anything());
+      cleanup();
+    }
+  });
 });

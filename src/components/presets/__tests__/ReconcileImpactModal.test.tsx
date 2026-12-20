@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, mount } from "../../../test-utils/mount";
 import type { TargetReconcileImpactPreview } from "../../../lib/presetBindingsApi";
@@ -208,6 +208,7 @@ describe("ReconcileImpactModal", () => {
           skill_name: "ad-hoc-skill",
           action: "blocked_conflict",
           message: "Unpushed copy edits",
+          discardable_copy_edits: true,
         },
       ],
     });
@@ -318,5 +319,147 @@ describe("ReconcileImpactModal", () => {
     expect(view.querySelector('[data-testid="impact-reconcile-status-reason"]')?.textContent).toContain(
       "Target went offline"
     );
+  });
+
+  it("fires exactly one preview request on the production closed->Prune transition (AGY-W9-W3-5)", async () => {
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "preview_target_preset_reconcile") {
+        return makePreview(Boolean(args?.pruneExtras));
+      }
+      return null;
+    });
+
+    function Harness() {
+      const [state, setState] = useState({ open: false, pruneExtras: false });
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="open-prune-modal"
+            onClick={() => setState({ open: true, pruneExtras: true })}
+          >
+            Open Prune
+          </button>
+          <ReconcileImpactModal
+            open={state.open}
+            targetId="shared:user_agents"
+            initialPruneExtras={state.pruneExtras}
+            onClose={() => setState((prev) => ({ ...prev, open: false }))}
+          />
+        </>
+      );
+    }
+
+    const view = mount(<Harness />);
+    await flush();
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "preview_target_preset_reconcile")
+    ).toHaveLength(0);
+
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="open-prune-modal"]')!.click();
+    });
+    await flush();
+
+    const previewCalls = invoke.mock.calls.filter(
+      ([cmd]) => cmd === "preview_target_preset_reconcile"
+    );
+    expect(previewCalls).toHaveLength(1);
+    expect(previewCalls[0][1]).toEqual({
+      targetId: "shared:user_agents",
+      pruneExtras: true,
+      includeSurfaceImpact: true,
+    });
+  });
+
+  it("resets allowDiscardCopyEdits when physical removal slot or deployment_id changes for the same skill_id and after partial apply (CODEX-W9-W3-17)", async () => {
+    let previewStep = 0;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "preview_target_preset_reconcile") {
+        previewStep += 1;
+        const slotSuffix = previewStep === 1 ? "cat-a" : "cat-b";
+        return {
+          ...makePreview(true),
+          planned_removals: ["s-extra"],
+          planned_removal_paths: [`C:\\Users\\me\\.agents\\skills\\${slotSuffix}\\ad-hoc-skill`],
+          blocked_removals: [
+            {
+              skill_id: "s-extra",
+              skill_name: "ad-hoc-skill",
+              action: "blocked_conflict",
+              deployment_id: `dep-${slotSuffix}`,
+              target_path: `C:\\Users\\me\\.agents\\skills\\${slotSuffix}\\ad-hoc-skill`,
+              message: "Unpushed copy edits",
+              discardable_copy_edits: true,
+            },
+          ],
+        } satisfies TargetReconcileImpactPreview;
+      }
+      if (cmd === "reconcile_target_presets") {
+        return {
+          ok: false,
+          dry_run: false,
+          target_id: "shared:user_agents",
+          target_display_name: "Shared (~/.agents/skills)",
+          status: "partial",
+          status_reason: "Slot changed on disk",
+          deployed: [],
+          undeployed: [],
+          pruned: [],
+          blocked: [
+            {
+              skill_id: "s-extra",
+              skill_name: "ad-hoc-skill",
+              action: "blocked_conflict",
+              deployment_id: "dep-cat-b",
+              target_path: "C:\\Users\\me\\.agents\\skills\\cat-b\\ad-hoc-skill",
+              message: "Unpushed copy edits",
+              discardable_copy_edits: true,
+            },
+          ],
+          failed: [],
+        };
+      }
+      return null;
+    });
+
+    const view = mount(
+      <ReconcileImpactModal
+        open={true}
+        targetId="shared:user_agents"
+        initialPruneExtras={true}
+        onClose={vi.fn()}
+      />
+    );
+    await flush();
+
+    // User consents to discard copy edits for slot `dep-cat-a`
+    const discardBox = view.querySelector<HTMLInputElement>(
+      '[data-testid="impact-discard-copy-edits"]'
+    )!;
+    await act(async () => discardBox.click());
+    expect(discardBox.checked).toBe(true);
+
+    // First confirm triggers partial apply and reloads preview with replacement slot `dep-cat-b`
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="impact-confirm-btn"]')!.click();
+    });
+    await flush();
+
+    // Consent MUST be revoked automatically for `dep-cat-b`
+    expect(
+      view.querySelector<HTMLInputElement>('[data-testid="impact-discard-copy-edits"]')!.checked
+    ).toBe(false);
+
+    // Clicking confirm again without re-checking MUST send allowDiscardCopyEdits: false
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="impact-confirm-btn"]')!.click();
+    });
+    await flush();
+
+    const reconcileCalls = invoke.mock.calls.filter(([cmd]) => cmd === "reconcile_target_presets");
+    expect(reconcileCalls).toHaveLength(2);
+    expect(reconcileCalls[0][1]).toMatchObject({ allowDiscardCopyEdits: true });
+    expect(reconcileCalls[1][1]).toMatchObject({ allowDiscardCopyEdits: false });
   });
 });

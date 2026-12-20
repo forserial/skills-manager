@@ -196,4 +196,88 @@ describe("AgentInstancesSection compact TargetPresetBindingsBar integration", ()
       )!.disabled
     ).toBe(true);
   });
+
+  it("queries displayed bound and unbound targets in one batch and keeps unbound offline WSL targets truthful with Bind & Sync disabled (CODEX-W9-W3-18)", async () => {
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_deployment_targets") {
+        return [PROFILE_TARGET, WSL_OFFLINE_TARGET];
+      }
+      if (cmd === "get_all_target_preset_drifts") {
+        // Only when explicit targetIds are passed does the backend include unbound WSL targets!
+        const ids = Array.isArray(args?.targetIds) ? (args.targetIds as string[]) : null;
+        if (!ids) {
+          return [makeDrift(PROFILE_TARGET, false)];
+        }
+        return [
+          makeDrift(PROFILE_TARGET, false),
+          {
+            target_id: WSL_OFFLINE_TARGET.id,
+            target_display_name: WSL_OFFLINE_TARGET.display_name,
+            target_kind: "agent_instance",
+            target_enabled: true,
+            reachability: "offline_wsl",
+            reachability_reason: "WSL distro ubuntu is stopped",
+            bound_presets: [],
+            desired_count: 0,
+            in_sync_count: 0,
+            missing_count: 0,
+            blocked_disabled_count: 0,
+            blocked_foreign_count: 0,
+            excluded_present_count: 0,
+            excluded_absent_count: 0,
+            ad_hoc_extra_count: 2,
+            is_drifted: false,
+            items: [
+              { skill_id: "s-a", skill_name: "skill-a", status: "ad_hoc_extra" },
+              { skill_id: "s-b", skill_name: "skill-b", status: "ad_hoc_extra" },
+            ],
+          } satisfies TargetPresetDriftReport,
+        ];
+      }
+      return null;
+    });
+
+    const node = mount(
+      <MemoryRouter>
+        <AgentInstancesSection agentKeyFilter="hermes" />
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Exactly 1 batched drift call carrying displayed targetIds; 0 per-card drift calls
+    const batchCalls = invoke.mock.calls.filter(([cmd]) => cmd === "get_all_target_preset_drifts");
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0][1]).toEqual({
+      targetIds: [PROFILE_TARGET.id, WSL_OFFLINE_TARGET.id],
+    });
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "get_target_preset_drift")
+    ).toHaveLength(0);
+
+    // Unbound offline WSL card shows Offline badge and +2 ad-hoc badge
+    const wslBar = node.querySelector(
+      `[data-testid="target-preset-bindings-bar-${WSL_OFFLINE_TARGET.id}"]`
+    )!;
+    expect(wslBar).not.toBeNull();
+    expect(wslBar.querySelector('[data-testid="drift-badge-offline"]')?.textContent).toContain("Offline");
+    expect(wslBar.querySelector('[data-testid="drift-badge-ad-hoc"]')?.textContent).toContain("+2 ad-hoc");
+
+    // Bind & Sync Now is disabled while policy-only Bind Only remains available
+    await act(async () => {
+      wslBar
+        .querySelector<HTMLButtonElement>(
+          `[data-testid="bind-preset-picker-btn-${WSL_OFFLINE_TARGET.id}"]`
+        )!
+        .click();
+    });
+    expect(
+      wslBar.querySelector<HTMLButtonElement>('[data-testid="bind-and-sync-p-core"]')!.disabled
+    ).toBe(true);
+    expect(
+      wslBar.querySelector<HTMLButtonElement>('[data-testid="bind-only-p-core"]')!.disabled
+    ).toBe(false);
+  });
 });

@@ -300,6 +300,7 @@ describe("TargetPresetBindingsBar", () => {
                 skill_name: "skill-ok",
                 action: "blocked_conflict",
                 message: "Unpushed copy edits detected",
+                discardable_copy_edits: true,
               },
             ],
             failed: [],
@@ -683,5 +684,60 @@ describe("TargetPresetBindingsBar", () => {
 
     expect(invoke).not.toHaveBeenCalledWith("get_target_preset_drift", expect.anything());
     expect(view.querySelector('[data-testid="bound-preset-pill-p-core"]')?.textContent).toContain("Core");
+  });
+
+  it("hides Retry & Discard Copy Edits when blocked_conflict is an external-owner slot conflict (CODEX-W9-W3-3)", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_target_preset_drift") return DRIFT_REPORT;
+      if (cmd === "unbind_preset_from_target") {
+        return {
+          ok: false,
+          dry_run: false,
+          target_id: "global:codex",
+          preset_id: "p-core",
+          keep_deployed: false,
+          was_bound: true,
+          status: "partial",
+          status_reason: "Binding retained because one or more exclusive placements could not be removed",
+          binding_retained: true,
+          undeployed_skill_ids: [],
+          undeployed_paths: [],
+          preserved_shared_skill_ids: [],
+          blocked: [
+            {
+              skill_id: "s-ext",
+              skill_name: "skill-ext",
+              action: "blocked_conflict",
+              message: "Slot is marked ExternalOwned on sibling target",
+              discardable_copy_edits: false,
+            },
+          ],
+          failed: [],
+        };
+      }
+      return null;
+    });
+
+    const view = mount(
+      <MemoryRouter>
+        <TargetPresetBindingsBar targetId="global:codex" />
+      </MemoryRouter>
+    );
+    await flush();
+
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="unbind-preset-trigger-p-core"]')!.click();
+    });
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="unbind-smart-btn"]')!.click();
+    });
+    await flush();
+
+    const warning = view.querySelector('[data-testid="unbind-blocked-warning"]');
+    expect(warning?.textContent).toContain("protected or externally owned slot");
+    expect(warning?.textContent).not.toContain("protect local edits");
+    expect(view.querySelector('[data-testid="unbind-retry-discard-btn"]')).toBeNull();
+    expect(view.querySelector('[data-testid="unbind-retry-safe-btn"]')).not.toBeNull();
+    expect(view.querySelector('[data-testid="unbind-policy-only-btn"]')).not.toBeNull();
   });
 });
