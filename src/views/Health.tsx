@@ -25,6 +25,7 @@ import {
 import { onSyncInboxChanged, openSyncInbox } from "../components/sync-inbox/inboxEvents";
 import { OwnerGroupCard } from "../components/health/OwnerGroupCard";
 import { BackupCard, RemotesCard, RoundsCard } from "../components/health/HealthCards";
+import { DeploymentIntegrityCard } from "../components/health/DeploymentIntegrityCard";
 import { BUTTON_CLASS, formatTime } from "../components/health/format";
 
 /** Whether anything needs the owner (sm-2eo.7): the report
@@ -184,6 +185,15 @@ function HealthPage({
               summary={report.local_edits}
               onOpenSkill={onOpenSkill}
               onOpenInbox={onOpenInbox}
+            />
+          )}
+          {report.deployment_integrity && (
+            <DeploymentIntegrityCard
+              integrity={report.deployment_integrity}
+              locked={locked}
+              onActing={onActing}
+              onChanged={onChanged}
+              onOpenSkill={onOpenSkill}
             />
           )}
           <section className="app-panel border border-border p-4">

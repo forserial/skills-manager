@@ -3,17 +3,19 @@ import type { ManagedSkill, Project, ProjectAgentTarget, ToolInfo } from "./taur
 // Mirrors `SkillDeploymentDto` in src-tauri/src/commands/skills.rs (F7).
 export type DeploymentTargetKind =
   | "global_agent"
+  | "shared_dir"
   | "agent_instance"
   | "project_dir"
   | "linked_workspace";
 
-export type DeploymentScope = "global" | "instance" | "project";
+export type DeploymentScope = "global" | "shared" | "instance" | "project";
 
 export type DeploymentFilterMode =
   | "all"
   | "deployed"
   | "dormant"
   | "global"
+  | "shared"
   | "instance"
   | "project";
 
@@ -45,6 +47,7 @@ declare module "./tauri" {
 
 export interface GroupedSkillDeployments {
   global: SkillDeployment[];
+  shared: SkillDeployment[];
   instance: SkillDeployment[];
   project: SkillDeployment[];
 }
@@ -53,12 +56,14 @@ export interface DeploymentFilterCounts {
   deployed: number;
   dormant: number;
   global: number;
+  shared: number;
   instance: number;
   project: number;
 }
 
 export function deploymentScopeOf(targetKind: string): DeploymentScope {
   if (targetKind === "global_agent") return "global";
+  if (targetKind === "shared_dir") return "shared";
   if (targetKind === "agent_instance") return "instance";
   return "project";
 }
@@ -151,6 +156,7 @@ export function matchesDeploymentFilter(
     case "dormant":
       return isSkillDormant(skill);
     case "global":
+    case "shared":
     case "instance":
     case "project":
       return skillHasActiveScope(skill, filter);
@@ -163,12 +169,14 @@ export function countSkillsByDeployment(
   let deployed = 0;
   let dormant = 0;
   let global = 0;
+  let shared = 0;
   let instance = 0;
   let project = 0;
 
   for (const skill of skills) {
     const deployments = getSkillDeployments(skill);
     let hasGlobal = false;
+    let hasShared = false;
     let hasInstance = false;
     let hasProject = false;
 
@@ -176,36 +184,45 @@ export function countSkillsByDeployment(
       if (!isDeploymentActive(deployment)) continue;
       const scope = deploymentScopeOf(deployment.target_kind);
       if (scope === "global") hasGlobal = true;
+      else if (scope === "shared") hasShared = true;
       else if (scope === "instance") hasInstance = true;
       else hasProject = true;
     }
 
-    if (hasGlobal || hasInstance || hasProject) deployed += 1;
+    if (hasGlobal || hasShared || hasInstance || hasProject) deployed += 1;
     else dormant += 1;
 
     if (hasGlobal) global += 1;
+    if (hasShared) shared += 1;
     if (hasInstance) instance += 1;
     if (hasProject) project += 1;
   }
 
-  return { deployed, dormant, global, instance, project };
+  return { deployed, dormant, global, shared, instance, project };
 }
 
 export function groupDeploymentsByScope(
   deployments: readonly SkillDeployment[],
 ): GroupedSkillDeployments {
   const global: SkillDeployment[] = [];
+  const shared: SkillDeployment[] = [];
   const instance: SkillDeployment[] = [];
   const project: SkillDeployment[] = [];
 
   for (const deployment of deployments) {
     const scope = deploymentScopeOf(deployment.target_kind);
     if (scope === "global") global.push(deployment);
+    else if (scope === "shared") shared.push(deployment);
     else if (scope === "instance") instance.push(deployment);
     else project.push(deployment);
   }
 
-  return { global, instance, project };
+  return { global, shared, instance, project };
+}
+
+/** Format a shared directory deployment label (e.g. `"Shared (~/.agents/skills)"`). */
+export function formatSharedLabel(deployment: SkillDeployment): string {
+  return deployment.display_name.trim() || "Shared (~/.agents/skills)";
 }
 
 /** Format an agent instance label like `"Hermes (acumatica-dev)"` as

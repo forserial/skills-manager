@@ -9,8 +9,8 @@ use tauri::State;
 
 use crate::core::agent_surfaces::{self, AgentSurfaceSpec, SurfaceOverridesMap};
 use crate::core::effective_load::{
-    self, EffectiveLoadDeltaDto, EffectiveLoadOptions, EffectiveLoadReportDto,
-    EffectiveLoadSimulationInput,
+    self, CompareEffectiveSkillPathsDto, EffectiveLoadDeltaDto, EffectiveLoadOptions,
+    EffectiveLoadReportDto, EffectiveLoadSimulationInput,
 };
 use crate::core::error::AppError;
 use crate::core::skill_store::SkillStore;
@@ -145,22 +145,44 @@ pub async fn preview_effective_load_delta(
     .await?
 }
 
+pub fn save_surface_readset_overrides_checked_internal(
+    store: &SkillStore,
+    overrides: &SurfaceOverridesMap,
+    check_expected_raw: bool,
+    expected_raw_json: Option<&str>,
+) -> Result<Vec<AgentSurfaceSpec>, AppError> {
+    agent_surfaces::save_surface_overrides_checked(
+        store,
+        overrides,
+        check_expected_raw,
+        expected_raw_json,
+    )?;
+    agent_surfaces::list_agent_surfaces(store, true).map_err(map_surface_error)
+}
+
 pub fn save_surface_readset_overrides_internal(
     store: &SkillStore,
     overrides: &SurfaceOverridesMap,
 ) -> Result<Vec<AgentSurfaceSpec>, AppError> {
-    agent_surfaces::save_surface_overrides(store, overrides).map_err(map_surface_error)?;
-    agent_surfaces::list_agent_surfaces(store, true).map_err(map_surface_error)
+    save_surface_readset_overrides_checked_internal(store, overrides, false, None)
 }
 
 #[tauri::command]
 pub async fn save_surface_readset_overrides(
     overrides: SurfaceOverridesMap,
+    check_expected_raw: Option<bool>,
+    expected_raw_json: Option<String>,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<Vec<AgentSurfaceSpec>, AppError> {
     let store = store.inner().clone();
+    let check_expected = check_expected_raw.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        save_surface_readset_overrides_internal(&store, &overrides)
+        save_surface_readset_overrides_checked_internal(
+            &store,
+            &overrides,
+            check_expected,
+            expected_raw_json.as_deref(),
+        )
     })
     .await?
 }
@@ -181,6 +203,24 @@ pub async fn reset_surface_readset_override(
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         reset_surface_readset_override_internal(&store, surface_id.as_deref())
+    })
+    .await?
+}
+
+pub fn compare_effective_skill_paths_internal(
+    left_path: &str,
+    right_path: &str,
+) -> Result<CompareEffectiveSkillPathsDto, AppError> {
+    effective_load::compare_effective_skill_paths(left_path, right_path)
+}
+
+#[tauri::command]
+pub async fn compare_effective_skill_paths(
+    left_path: String,
+    right_path: String,
+) -> Result<CompareEffectiveSkillPathsDto, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        compare_effective_skill_paths_internal(&left_path, &right_path)
     })
     .await?
 }
@@ -260,6 +300,156 @@ mod tests {
         assert_eq!(
             agy_ide.token_budget.as_ref().map(|b| b.ceiling_tokens),
             Some(20_000)
+        );
+    }
+
+    #[test]
+    fn w3_r2_save_surface_readset_overrides_enforces_atomic_cas() {
+        use crate::core::agent_surfaces::SURFACE_READSET_OVERRIDES_SETTING_KEY;
+        use crate::core::error::ErrorKind;
+
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        // 1. Initial save with expected_raw_json = None succeeds when setting is absent.
+        let mut initial = SurfaceOverridesMap::new();
+        initial.insert(
+            "codex".to_string(),
+            SurfaceOverrideConfig {
+                hidden: None,
+                ceiling_tokens_override: Some(1_000),
+                extra_read_roots: Vec::new(),
+            },
+        );
+        save_surface_readset_overrides_checked_internal(&store, &initial, true, None).unwrap();
+        let raw_1000 = store
+            .get_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY)
+            .unwrap()
+            .expect("initial raw json");
+
+        // 2. Another writer updates Codex ceiling to 9,000.
+        let mut concurrent = SurfaceOverridesMap::new();
+        concurrent.insert(
+            "codex".to_string(),
+            SurfaceOverrideConfig {
+                hidden: None,
+                ceiling_tokens_override: Some(9_000),
+                extra_read_roots: Vec::new(),
+            },
+        );
+        save_surface_readset_overrides_checked_internal(
+            &store,
+            &concurrent,
+            true,
+            Some(raw_1000.as_str()),
+        )
+        .unwrap();
+        let raw_9000 = store
+            .get_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY)
+            .unwrap()
+            .expect("concurrent raw json");
+
+        // 3. Stale writer holding `raw_1000` MUST be rejected without overwriting 9,000!
+        let conflict = save_surface_readset_overrides_checked_internal(
+            &store,
+            &initial,
+            true,
+            Some(raw_1000.as_str()),
+        )
+        .expect_err("stale CAS snapshot must refuse overwrite");
+        assert_eq!(conflict.kind, ErrorKind::TargetConflict);
+        assert!(conflict.message.contains("modified concurrently"));
+        assert_eq!(
+            store
+                .get_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY)
+                .unwrap()
+                .as_deref(),
+            Some(raw_9000.as_str()),
+            "rejected CAS save must preserve the concurrent writer's value"
+        );
+
+        // 4. Reloaded writer holding `raw_9000` succeeds cleanly.
+        let mut refreshed = concurrent.clone();
+        refreshed.insert(
+            "gemini_cli".to_string(),
+            SurfaceOverrideConfig {
+                hidden: Some(true),
+                ceiling_tokens_override: None,
+                extra_read_roots: Vec::new(),
+            },
+        );
+        save_surface_readset_overrides_checked_internal(
+            &store,
+            &refreshed,
+            true,
+            Some(raw_9000.as_str()),
+        )
+        .unwrap();
+        let loaded = agent_surfaces::load_surface_overrides(&store).unwrap();
+        assert_eq!(loaded["codex"].ceiling_tokens_override, Some(9_000));
+        assert_eq!(loaded["gemini_cli"].hidden, Some(true));
+    }
+
+    #[test]
+    fn w3_r3_reset_surface_override_is_atomic_and_preserves_concurrent_sibling_write() {
+        use crate::core::agent_surfaces::SURFACE_READSET_OVERRIDES_SETTING_KEY;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("skills.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let mut initial = SurfaceOverridesMap::new();
+        initial.insert(
+            "codex".to_string(),
+            SurfaceOverrideConfig {
+                hidden: Some(true),
+                ceiling_tokens_override: Some(1_000),
+                extra_read_roots: Vec::new(),
+            },
+        );
+        save_surface_readset_overrides_internal(&store, &initial).unwrap();
+
+        // Hold a BEGIN IMMEDIATE write transaction on a second connection that adds
+        // a sibling surface (`gemini_cli`) while `reset_surface_readset_override_internal`
+        // runs concurrently to reset `codex`. Because reset runs inside `update_setting`
+        // (`BEGIN IMMEDIATE`), it serializes behind the sibling write and preserves it.
+        let (tx_locked, rx_locked) = mpsc::channel();
+        let db_path_writer = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path_writer).unwrap();
+            conn.busy_timeout(Duration::from_secs(5)).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            let merged = serde_json::json!({
+                "codex": { "hidden": true, "ceiling_tokens_override": 1000 },
+                "gemini_cli": { "ceiling_tokens_override": 12000 }
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![SURFACE_READSET_OVERRIDES_SETTING_KEY, merged],
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+
+        rx_locked.recv().unwrap();
+        reset_surface_readset_override_internal(&store, Some("codex")).unwrap();
+        writer.join().unwrap();
+
+        let loaded = agent_surfaces::load_surface_overrides(&store).unwrap();
+        assert!(
+            !loaded.contains_key("codex"),
+            "reset surface must be removed: {loaded:?}"
+        );
+        assert_eq!(
+            loaded.get("gemini_cli").and_then(|c| c.ceiling_tokens_override),
+            Some(12_000),
+            "concurrent sibling override written under BEGIN IMMEDIATE must be preserved: {loaded:?}"
         );
     }
 }

@@ -100,6 +100,10 @@ pub struct DeploymentIntegrityItem {
     pub actual_link_target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_hint: Option<String>,
+    #[serde(default)]
+    pub can_relink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relink_blocked_reason: Option<String>,
 }
 
 /// One positively verified dangling symlink/junction on a reachable target root —
@@ -124,6 +128,12 @@ pub struct BrokenLinkIntegrityItem {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_target: Option<String>,
+    #[serde(default)]
+    pub can_remove: bool,
+    #[serde(default)]
+    pub can_relink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
 }
 
 /// Strictly read-only deployment integrity and skill-identity summary attached
@@ -606,6 +616,130 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
 /// Zero SQLite writes, zero disk writes, strictly non-waking for stopped WSL
 /// distributions, and fail-visible (`inspection_incomplete`) when any probe or
 /// query cannot be completed.
+fn cached_target_protection_guard<'a>(
+    store: &SkillStore,
+    target_by_id: &HashMap<&str, &DeploymentTargetRecord>,
+    guard_cache: &'a mut HashMap<String, Result<target_sync::TargetProtectionGuard, String>>,
+    target_id: &str,
+) -> Option<&'a Result<target_sync::TargetProtectionGuard, String>> {
+    if !guard_cache.contains_key(target_id) {
+        let target = target_by_id.get(target_id).copied()?;
+        let effective_root = skill_identity::effective_target_skills_dir(store, target);
+        if effective_root.trim().is_empty()
+            || skill_identity::is_offline_or_stopped_wsl_path(&effective_root).is_some()
+        {
+            return None;
+        }
+        let loaded = target_sync::TargetProtectionGuard::load(Path::new(&effective_root))
+            .map_err(|err| format!("{err:#}"));
+        guard_cache.insert(target_id.to_string(), loaded);
+    }
+    guard_cache.get(target_id)
+}
+
+fn evaluate_foreign_relink_eligibility(
+    store: &SkillStore,
+    target_by_id: &HashMap<&str, &DeploymentTargetRecord>,
+    guard_cache: &mut HashMap<String, Result<target_sync::TargetProtectionGuard, String>>,
+    target_id: &str,
+    relative_path: &str,
+    target_path: &str,
+    skill_name: &str,
+) -> (bool, Option<String>) {
+    let slot = Path::new(target_path);
+    match skill_identity::resolve_path_non_waking(slot, false, false) {
+        NonWakingPathStatus::Resolved {
+            entry_kind: EntryKind::Symlink | EntryKind::Junction,
+            ..
+        } => {}
+        NonWakingPathStatus::Resolved { is_dir: true, .. } => {
+            return (
+                false,
+                Some(
+                    "Occupied by a real directory on disk; move it aside manually or Forget Record to keep it external"
+                        .to_string(),
+                ),
+            );
+        }
+        NonWakingPathStatus::Resolved { is_dir: false, .. } => {
+            return (
+                false,
+                Some(
+                    "Occupied by a regular file on disk; move it aside manually or Forget Record to keep it external"
+                        .to_string(),
+                ),
+            );
+        }
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            return (false, Some(format!("Target is offline ({reason})")));
+        }
+        _ => {
+            return (
+                false,
+                Some(
+                    "Slot is not a symlink or junction on disk; refresh or Forget Record instead"
+                        .to_string(),
+                ),
+            );
+        }
+    }
+
+    match cached_target_protection_guard(store, target_by_id, guard_cache, target_id) {
+        Some(Ok(guard)) => {
+            if let Some(reason) = guard.protected_reason(relative_path, slot, Some(skill_name)) {
+                (false, Some(format!("Protected entry ({reason})")))
+            } else {
+                (true, None)
+            }
+        }
+        Some(Err(err)) => (
+            false,
+            Some(format!(
+                "Target protection metadata could not be verified ({err})"
+            )),
+        ),
+        None => (
+            false,
+            Some("Target root is unavailable or offline; cannot verify re-link safety".to_string()),
+        ),
+    }
+}
+
+fn evaluate_protection_for_broken_link(
+    store: &SkillStore,
+    target_by_id: &HashMap<&str, &DeploymentTargetRecord>,
+    guard_cache: &mut HashMap<String, Result<target_sync::TargetProtectionGuard, String>>,
+    target_id: &str,
+    relative_path: &str,
+    entry_path: &Path,
+    frontmatter_name: Option<&str>,
+) -> (bool, Option<String>) {
+    match cached_target_protection_guard(store, target_by_id, guard_cache, target_id) {
+        Some(Ok(guard)) => {
+            if let Some(reason) =
+                guard.protected_reason(relative_path, entry_path, frontmatter_name)
+            {
+                (
+                    false,
+                    Some(format!("Protected entry ({reason}); cannot modify automatically")),
+                )
+            } else {
+                (true, None)
+            }
+        }
+        Some(Err(err)) => (
+            false,
+            Some(format!(
+                "Target protection metadata could not be verified ({err})"
+            )),
+        ),
+        None => (
+            false,
+            Some("Target root is unavailable or offline; rescan when available".to_string()),
+        ),
+    }
+}
+
 fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport {
     let mut report = DeploymentIntegrityReport::default();
     let mut seen_warnings: HashSet<String> = HashSet::new();
@@ -615,6 +749,24 @@ fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport 
             report.inspection_warnings.push(msg);
         }
     };
+
+    let targets = match store.list_deployment_targets() {
+        Ok(targets) => targets,
+        Err(err) => {
+            log::warn!("health report: could not list deployment targets: {err}");
+            push_warning(
+                &mut report,
+                format!("Could not read deployment targets: {err}"),
+            );
+            Vec::new()
+        }
+    };
+    let target_by_id: HashMap<&str, &DeploymentTargetRecord> =
+        targets.iter().map(|t| (t.id.as_str(), t)).collect();
+    let mut protection_guard_cache: HashMap<
+        String,
+        Result<target_sync::TargetProtectionGuard, String>,
+    > = HashMap::new();
 
     // 1. Live read-only pointer check across enabled GlobalAgent & SharedDir targets.
     match crate::commands::inbox::inspect_deployment_pointers_readonly(store, None) {
@@ -639,6 +791,16 @@ fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport 
                             Path::new(&item.target_path),
                         )
                     });
+                    let (tracked_can_relink, tracked_blocked_reason) =
+                        evaluate_protection_for_broken_link(
+                            store,
+                            &target_by_id,
+                            &mut protection_guard_cache,
+                            &item.target_id,
+                            &item.relative_path,
+                            Path::new(&item.target_path),
+                            Some(&item.skill_name),
+                        );
                     if !already_tracked {
                         report.broken_links.push(BrokenLinkIntegrityItem {
                             entry_id: None,
@@ -651,6 +813,13 @@ fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport 
                             relative_path: item.relative_path.clone(),
                             path: item.target_path.clone(),
                             link_target: item.actual_link_target.clone(),
+                            can_remove: false,
+                            can_relink: tracked_can_relink,
+                            blocked_reason: if tracked_can_relink {
+                                None
+                            } else {
+                                tracked_blocked_reason.clone()
+                            },
                         });
                     }
                     if item.observed_status == "foreign_replaced" {
@@ -663,24 +832,55 @@ fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport 
                             target_path: item.target_path,
                             actual_link_target: item.actual_link_target,
                             owner_hint: item.owner_hint,
+                            can_relink: tracked_can_relink,
+                            relink_blocked_reason: if tracked_can_relink {
+                                None
+                            } else {
+                                tracked_blocked_reason
+                            },
                         });
                     }
                     continue;
                 }
 
-                let integrity_item = DeploymentIntegrityItem {
-                    deployment_id: item.deployment_id,
-                    skill_id: item.skill_id,
-                    skill_name: item.skill_name,
-                    target_id: item.target_id,
-                    target_label: item.target_display_name,
-                    target_path: item.target_path,
-                    actual_link_target: item.actual_link_target,
-                    owner_hint: item.owner_hint,
-                };
                 match item.observed_status.as_str() {
-                    "foreign_replaced" => report.foreign_replaced.push(integrity_item),
-                    "missing" => report.missing_deployments.push(integrity_item),
+                    "foreign_replaced" => {
+                        let (can_relink, relink_blocked_reason) = evaluate_foreign_relink_eligibility(
+                            store,
+                            &target_by_id,
+                            &mut protection_guard_cache,
+                            &item.target_id,
+                            &item.relative_path,
+                            &item.target_path,
+                            &item.skill_name,
+                        );
+                        report.foreign_replaced.push(DeploymentIntegrityItem {
+                            deployment_id: item.deployment_id,
+                            skill_id: item.skill_id,
+                            skill_name: item.skill_name,
+                            target_id: item.target_id,
+                            target_label: item.target_display_name,
+                            target_path: item.target_path,
+                            actual_link_target: item.actual_link_target,
+                            owner_hint: item.owner_hint,
+                            can_relink,
+                            relink_blocked_reason,
+                        });
+                    }
+                    "missing" => {
+                        report.missing_deployments.push(DeploymentIntegrityItem {
+                            deployment_id: item.deployment_id,
+                            skill_id: item.skill_id,
+                            skill_name: item.skill_name,
+                            target_id: item.target_id,
+                            target_label: item.target_display_name,
+                            target_path: item.target_path,
+                            actual_link_target: item.actual_link_target,
+                            owner_hint: item.owner_hint,
+                            can_relink: false,
+                            relink_blocked_reason: None,
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -707,19 +907,6 @@ fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport 
 
     // 2. Persisted BrokenLink entries still positively dangling on reachable
     //    non-offline roots, plus Hindsight divergence count.
-    let targets = match store.list_deployment_targets() {
-        Ok(targets) => targets,
-        Err(err) => {
-            log::warn!("health report: could not list deployment targets: {err}");
-            push_warning(
-                &mut report,
-                format!("Could not read deployment targets: {err}"),
-            );
-            Vec::new()
-        }
-    };
-    let target_by_id: HashMap<&str, &DeploymentTargetRecord> =
-        targets.iter().map(|t| (t.id.as_str(), t)).collect();
     let entries = match store.list_target_entries(None) {
         Ok(entries) => entries,
         Err(err) => {
@@ -844,6 +1031,24 @@ fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport 
                                 .as_deref()
                                 .map(ownership_classifier::clean_link_target_display)
                                 .or_else(|| entry.link_target.clone());
+                            let guard_ref = match cached_target_protection_guard(
+                                store,
+                                &target_by_id,
+                                &mut protection_guard_cache,
+                                &target.id,
+                            ) {
+                                Some(Ok(g)) => Some(Ok(g)),
+                                Some(Err(e)) => Some(Err(e.as_str())),
+                                None => None,
+                            };
+                            let (can_remove, blocked_reason) =
+                                crate::commands::inbox::evaluate_broken_link_removal_eligibility_readonly(
+                                    store,
+                                    &target.id,
+                                    &effective_root,
+                                    entry,
+                                    guard_ref,
+                                );
                             report.broken_links.push(BrokenLinkIntegrityItem {
                                 entry_id: Some(entry.id.clone()),
                                 deployment_id: None,
@@ -855,6 +1060,9 @@ fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport 
                                 relative_path: entry.relative_path.clone(),
                                 path: entry_path.to_string_lossy().to_string(),
                                 link_target,
+                                can_remove,
+                                can_relink: false,
+                                blocked_reason,
                             });
                         }
                     }
@@ -2518,6 +2726,278 @@ mod local_edits_tests {
             di.inspection_warnings.len() >= 2,
             "expected warnings for both 18-hop and offline target: {:?}",
             di.inspection_warnings
+        );
+    }
+
+    #[test]
+    fn w3_r1_health_deployment_integrity_surfaces_relink_and_broken_link_eligibility() {
+        use crate::core::target_registry::{DeploymentRecord, DeploymentTargetRecord, TargetKind};
+
+        let lib = test_lib();
+        let store = &lib.store;
+        let home = central_repo::home_base_dir().parent().unwrap().to_path_buf();
+        let claude_skills = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let (sk_link, _) = insert_skill(store, "foreign-link", "local");
+        let (sk_real, _) = insert_skill(store, "foreign-real", "local");
+
+        // 1. Foreign symlink -> can_relink = true
+        let ext_dir = lib._tmp.path().join("ext-target");
+        fs::create_dir_all(&ext_dir).unwrap();
+        fs::write(ext_dir.join("SKILL.md"), "---\nname: foreign-link\n---\n").unwrap();
+        let link_slot = claude_skills.join("foreign-link");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&ext_dir, &link_slot).is_err() {
+                junction::create(&ext_dir, &link_slot).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ext_dir, &link_slot).unwrap();
+        }
+
+        // 2. Real directory replacing tracked symlink -> can_relink = false with reason
+        let real_slot = claude_skills.join("foreign-real");
+        fs::create_dir_all(&real_slot).unwrap();
+        fs::write(real_slot.join("SKILL.md"), "---\nname: foreign-real\n---\n").unwrap();
+
+        // 3. One eligible unmanaged broken link + one `.bundled_manifest`-protected broken link
+        let gone_a = lib._tmp.path().join("gone-a");
+        let gone_b = lib._tmp.path().join("gone-b");
+        fs::create_dir_all(&gone_a).unwrap();
+        fs::create_dir_all(&gone_b).unwrap();
+        let broken_ok = claude_skills.join("broken-ok");
+        let broken_protected = claude_skills.join("bundled-broken");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&gone_a, &broken_ok).is_err() {
+                junction::create(&gone_a, &broken_ok).unwrap();
+            }
+            if std::os::windows::fs::symlink_dir(&gone_b, &broken_protected).is_err() {
+                junction::create(&gone_b, &broken_protected).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&gone_a, &broken_ok).unwrap();
+            std::os::unix::fs::symlink(&gone_b, &broken_protected).unwrap();
+        }
+        fs::remove_dir_all(&gone_a).unwrap();
+        fs::remove_dir_all(&gone_b).unwrap();
+        fs::write(
+            claude_skills.join(".bundled_manifest"),
+            "bundled-broken:abc123\n",
+        )
+        .unwrap();
+
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-flink".to_string(),
+                skill_id: sk_link.id.clone(),
+                target_id: "global:claude_code".to_string(),
+                relative_path: "foreign-link".to_string(),
+                target_path: link_slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: sk_link.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-freal".to_string(),
+                skill_id: sk_real.id.clone(),
+                target_id: "global:claude_code".to_string(),
+                relative_path: "foreign-real".to_string(),
+                target_path: real_slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: sk_real.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        crate::commands::inbox::scan_deployment_target_internal(store, "global:claude_code")
+            .unwrap();
+
+        let report = build(store).unwrap();
+        let di = &report.deployment_integrity;
+
+        let link_item = di
+            .foreign_replaced
+            .iter()
+            .find(|i| i.deployment_id == "dep-flink")
+            .expect("foreign symlink item");
+        assert!(link_item.can_relink);
+        assert!(link_item.relink_blocked_reason.is_none());
+
+        let real_item = di
+            .foreign_replaced
+            .iter()
+            .find(|i| i.deployment_id == "dep-freal")
+            .expect("foreign real dir item");
+        assert!(!real_item.can_relink);
+        assert!(
+            real_item
+                .relink_blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("real directory"),
+            "got: {:?}",
+            real_item.relink_blocked_reason
+        );
+
+        let ok_broken = di
+            .broken_links
+            .iter()
+            .find(|b| b.relative_path == "broken-ok")
+            .expect("eligible broken link");
+        assert!(ok_broken.can_remove);
+        assert!(!ok_broken.can_relink);
+        assert!(ok_broken.blocked_reason.is_none());
+
+        let prot_broken = di
+            .broken_links
+            .iter()
+            .find(|b| b.relative_path == "bundled-broken")
+            .expect("protected broken link");
+        assert!(!prot_broken.can_remove);
+        assert!(!prot_broken.can_relink);
+        assert!(
+            prot_broken
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains(".bundled_manifest"),
+            "got: {:?}",
+            prot_broken.blocked_reason
+        );
+    }
+
+    #[test]
+    fn w3_r2_health_report_broken_link_eligibility_detects_repointed_dangling_link() {
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let lib = test_lib();
+        let store = &lib.store;
+        let home = lib._tmp.path().join("home");
+        let claude_skills = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let make_link = |src: &Path, dst: &Path| {
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(src, dst).is_err() {
+                    junction::create(src, dst).unwrap();
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(src, dst).unwrap();
+            }
+        };
+
+        let gone_fresh = lib._tmp.path().join("gone-health-fresh");
+        let gone_old = lib._tmp.path().join("gone-health-old");
+        let gone_new = lib._tmp.path().join("gone-health-new");
+        for d in [&gone_fresh, &gone_old, &gone_new] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let link_fresh = claude_skills.join("fresh-dangling");
+        let link_repointed = claude_skills.join("repointed-dangling");
+        make_link(&gone_fresh, &link_fresh);
+        make_link(&gone_old, &link_repointed);
+        fs::remove_dir_all(&gone_fresh).unwrap();
+        fs::remove_dir_all(&gone_old).unwrap();
+
+        crate::commands::inbox::scan_deployment_target_internal(store, "global:claude_code")
+            .unwrap();
+
+        // Repoint `repointed-dangling` to a different missing destination after scan.
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_repointed);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&link_repointed);
+        make_link(&gone_new, &link_repointed);
+        fs::remove_dir_all(&gone_new).unwrap();
+
+        let report = build(store).unwrap();
+        let di = &report.deployment_integrity;
+
+        let fresh = di
+            .broken_links
+            .iter()
+            .find(|b| b.relative_path == "fresh-dangling")
+            .expect("fresh broken link");
+        assert!(fresh.can_remove);
+        assert!(fresh.blocked_reason.is_none());
+
+        let repointed = di
+            .broken_links
+            .iter()
+            .find(|b| b.relative_path == "repointed-dangling")
+            .expect("repointed broken link");
+        assert!(!repointed.can_remove);
+        assert!(
+            repointed
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("rescan"),
+            "repointed broken link in Health must require rescan, got: {:?}",
+            repointed.blocked_reason
         );
     }
 }

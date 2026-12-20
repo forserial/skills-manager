@@ -1,26 +1,44 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   CheckCircle2,
   FolderOpen,
+  FolderSync,
   Globe,
   Layers,
   Loader2,
   Plus,
+  RefreshCw,
+  Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import * as api from "../lib/tauri";
 import type { ManagedSkill, Project, ProjectAgentTarget } from "../lib/tauri";
 import { useOptionalApp } from "../context/AppContext";
-import { cn } from "../utils";
+import { cn, compactHomePath } from "../utils";
 import { getErrorMessage } from "../lib/error";
+import {
+  checkTargetDeployIdentity,
+  deploySkillToTarget,
+  ensureSharedUserAgentsTarget,
+  forgetDeploymentDbOnly,
+  isWslUncPath,
+  listDeploymentTargets,
+  listTargetDeployDescriptors,
+  SHARED_USER_AGENTS_TARGET_ID,
+  undeploySkillFromTarget,
+  type DeploymentTargetRecord,
+  type IdentityCollisionWarningDto,
+  type TargetDeployDescriptorDto,
+} from "../lib/targetSyncApi";
 import {
   deriveProjectAgentTargets,
   formatGlobalLabel,
   formatInstanceLabel,
   formatProjectName,
+  formatSharedLabel,
   getSkillDeployments,
   groupDeploymentsByScope,
   hasDeploymentWarning,
@@ -30,6 +48,7 @@ import {
 } from "../lib/skillDeployments";
 import { AgentIcon } from "./AgentIcon";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { IdentityCollisionBanner } from "./skill-targets/IdentityCollisionBanner";
 
 interface Props {
   skill: ManagedSkill;
@@ -45,9 +64,47 @@ function modeLabel(t: ReturnType<typeof useTranslation>["t"], mode: string): str
       return t("deployments.mode.junction", { defaultValue: "junction" });
     case "symlink":
       return t("deployments.mode.symlink", { defaultValue: "symlink" });
+    case "inherited":
+      return t("deployments.mode.inherited", { defaultValue: "inherited" });
     default:
       return mode;
   }
+}
+
+function ReachabilityBadge({
+  descriptor,
+  t,
+}: {
+  descriptor?: TargetDeployDescriptorDto;
+  t: ReturnType<typeof useTranslation>["t"];
+}) {
+  if (!descriptor || descriptor.reachability === "online") return null;
+  const isOffline = descriptor.reachability === "offline";
+  return (
+    <span
+      data-testid="target-reachability-badge"
+      data-reachability={descriptor.reachability}
+      title={descriptor.reachability_reason ?? undefined}
+      className={cn(
+        "rounded-full px-1.5 py-0.5 text-[11px] font-medium",
+        isOffline
+          ? "border border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300"
+          : "border border-border-subtle bg-surface text-muted",
+      )}
+    >
+      {isOffline
+        ? t("deployments.reachability.offline", { defaultValue: "Offline" })
+        : t("deployments.reachability.unknown", { defaultValue: "Unknown" })}
+    </span>
+  );
+}
+
+interface TargetActionSpec {
+  id: string;
+  display_name: string;
+  kind: DeploymentTargetRecord["kind"];
+  agent_key: string;
+  instance_key: string | null;
 }
 
 function statusWarningLabel(t: ReturnType<typeof useTranslation>["t"], status: string): string {
@@ -117,20 +174,37 @@ function DeploymentBadges({
   );
 }
 
-/** Unified Global, Profile/Instance, and Project deployment visibility for
- *  Skill Detail (F7, sm-w5y.7). Reads directly from `skill.deployments` so
- *  opening a skill never triggers O(projects) disk scans. */
+/** Unified Global, Shared, Profile/Instance, and Project deployment visibility &
+ *  multi-target deploy picker for Skill Detail (F7, B-6, B-11). Reads deployment
+ *  rows directly from `skill.deployments` and loads target registry metadata
+ *  without triggering O(projects) disk scans. */
 export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
   const { t } = useTranslation();
   const app = useOptionalApp();
   const tools = app?.tools ?? [];
 
-  const [pendingKey, setPendingKey] = useState<string | null>(null);
+  const [pendingResourceKeys, setPendingResourceKeys] = useState<Set<string>>(() => new Set());
+  const pendingResourceKeysRef = useRef<Set<string>>(new Set());
   const [expanded, setExpanded] = useState(false);
   const [loadedTargetsByProject, setLoadedTargetsByProject] = useState<
     Record<string, ProjectAgentTarget[]>
   >({});
   const [loadingTargetsFor, setLoadingTargetsFor] = useState<string | null>(null);
+  const [registeredTargets, setRegisteredTargets] = useState<DeploymentTargetRecord[]>([]);
+  const [descriptorsById, setDescriptorsById] = useState<Record<string, TargetDeployDescriptorDto>>(
+    {},
+  );
+  const [enablingShared, setEnablingShared] = useState(false);
+  const [collisionPreview, setCollisionPreview] = useState<{
+    targetId: string;
+    targetLabel: string;
+    warnings: IdentityCollisionWarningDto[];
+    pendingDeploy: boolean;
+  } | null>(null);
+  const [preflightError, setPreflightError] = useState<{
+    target: TargetActionSpec;
+    message: string;
+  } | null>(null);
   // Track optimistic adds/removes until `refreshManagedSkills()` updates `skill.deployments`.
   const [optimisticAdded, setOptimisticAdded] = useState<SkillDeployment[]>([]);
   const [optimisticRemovedIds, setOptimisticRemovedIds] = useState<Set<string>>(new Set());
@@ -141,6 +215,65 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     agentLabel: string;
   } | null>(null);
 
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const tryAcquireResource = (resourceKey: string): boolean => {
+    if (pendingResourceKeysRef.current.has(resourceKey)) return false;
+    const next = new Set(pendingResourceKeysRef.current);
+    next.add(resourceKey);
+    pendingResourceKeysRef.current = next;
+    setPendingResourceKeys(next);
+    return true;
+  };
+
+  const releaseResource = (resourceKey: string) => {
+    if (!pendingResourceKeysRef.current.has(resourceKey)) return;
+    const next = new Set(pendingResourceKeysRef.current);
+    next.delete(resourceKey);
+    pendingResourceKeysRef.current = next;
+    if (aliveRef.current) {
+      setPendingResourceKeys(next);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      listDeploymentTargets({ includeHidden: false }).catch(() => null),
+      listTargetDeployDescriptors().catch(() => null),
+    ]).then(([list, descriptors]) => {
+      if (cancelled) return;
+      if (Array.isArray(list)) {
+        setRegisteredTargets(list);
+      }
+      if (Array.isArray(descriptors)) {
+        const mapped: Record<string, TargetDeployDescriptorDto> = {};
+        for (const descriptor of descriptors) {
+          if (descriptor && typeof descriptor.target_id === "string") {
+            mapped[descriptor.target_id] = descriptor;
+          }
+        }
+        setDescriptorsById(mapped);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [skill.id]);
+
+  // Keep post-deploy collision banners & preflight errors across `skill.deployments`
+  // refreshes; clear them only when switching to a different skill (`AGY-W8-W3-1`).
+  useEffect(() => {
+    setCollisionPreview(null);
+    setPreflightError(null);
+  }, [skill.id]);
+
   useEffect(() => {
     setOptimisticAdded([]);
     setOptimisticRemovedIds(new Set());
@@ -150,9 +283,14 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
 
   const deployments = useMemo(() => {
     const base = getSkillDeployments(skill).filter((dep) => !optimisticRemovedIds.has(dep.id));
-    const existingKeys = new Set(base.map((dep) => `${dep.project_id ?? ""}:${dep.agent_key}:${dep.relative_path}`));
+    const existingKeys = new Set(
+      base.map((dep) => `${dep.target_id}:${dep.project_id ?? ""}:${dep.agent_key}:${dep.relative_path}`),
+    );
     const extras = optimisticAdded.filter(
-      (dep) => !existingKeys.has(`${dep.project_id ?? ""}:${dep.agent_key}:${dep.relative_path}`),
+      (dep) =>
+        !existingKeys.has(
+          `${dep.target_id}:${dep.project_id ?? ""}:${dep.agent_key}:${dep.relative_path}`,
+        ),
     );
     return [...base, ...extras];
   }, [skill, optimisticAdded, optimisticRemovedIds]);
@@ -162,6 +300,33 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     () => deployments.filter(isDeploymentActive).length,
     [deployments],
   );
+
+  const sharedRegisteredTarget = useMemo(
+    () =>
+      registeredTargets.find(
+        (target) =>
+          target.id === SHARED_USER_AGENTS_TARGET_ID || target.kind === "shared_dir",
+      ) ?? null,
+    [registeredTargets],
+  );
+
+  const instanceRegisteredTargets = useMemo(
+    () => registeredTargets.filter((target) => target.kind === "agent_instance"),
+    [registeredTargets],
+  );
+
+  const deploymentByTargetId = useMemo(() => {
+    const map = new Map<string, SkillDeployment>();
+    for (const dep of deployments) {
+      map.set(dep.target_id, dep);
+    }
+    return map;
+  }, [deployments]);
+
+  const orphanInstanceDeployments = useMemo(() => {
+    const knownIds = new Set(instanceRegisteredTargets.map((target) => target.id));
+    return grouped.instance.filter((dep) => !knownIds.has(dep.target_id));
+  }, [grouped.instance, instanceRegisteredTargets]);
 
   const projectDeploymentsByProjectId = useMemo(() => {
     const map = new Map<string, SkillDeployment[]>();
@@ -214,88 +379,422 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     }
   };
 
+  const handleEnableSharedTarget = async () => {
+    setEnablingShared(true);
+    try {
+      const created = await ensureSharedUserAgentsTarget();
+      if (!aliveRef.current) return;
+      setRegisteredTargets((prev) => {
+        const without = prev.filter((item) => item.id !== created.id);
+        return [created, ...without];
+      });
+      listTargetDeployDescriptors()
+        .then((descriptors) => {
+          if (!aliveRef.current || !Array.isArray(descriptors)) return;
+          const mapped: Record<string, TargetDeployDescriptorDto> = {};
+          for (const descriptor of descriptors) {
+            if (descriptor && typeof descriptor.target_id === "string") {
+              mapped[descriptor.target_id] = descriptor;
+            }
+          }
+          setDescriptorsById(mapped);
+        })
+        .catch(() => {});
+      toast.success(
+        t("deployments.picker.sharedEnabledToast", {
+          defaultValue: "Enabled Shared (~/.agents/skills) target",
+        }),
+      );
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setEnablingShared(false);
+    }
+  };
+
+  const refreshSharedAfterMutation = () =>
+    Promise.allSettled([
+      Promise.resolve(onChanged?.()),
+      Promise.resolve(app?.refreshManagedSkills()),
+    ]);
+
+  const runDeployToTargetLocked = async (target: TargetActionSpec) => {
+    const outcome = await deploySkillToTarget(skill.id, target.id);
+    if (aliveRef.current) {
+      const addedRow: SkillDeployment = {
+        id: outcome.deployment_id || `opt:${target.id}:${skill.id}`,
+        target_id: outcome.target_id,
+        target_kind: outcome.target_kind,
+        agent_key: target.agent_key,
+        instance_key: target.instance_key,
+        display_name: outcome.target_display_name || target.display_name,
+        project_id: null,
+        project_name: null,
+        relative_path: outcome.relative_path,
+        target_path: outcome.target_path,
+        mode: outcome.mode,
+        enabled: true,
+        target_enabled: true,
+        effectively_enabled: true,
+        status: "ok",
+        synced_at: Date.now(),
+      };
+      setOptimisticAdded((prev) => [
+        ...prev.filter((item) => item.target_id !== target.id),
+        addedRow,
+      ]);
+
+      const warnings = outcome.identity_warnings ?? [];
+      if (warnings.length > 0) {
+        setCollisionPreview({
+          targetId: target.id,
+          targetLabel: outcome.target_display_name || target.display_name,
+          warnings,
+          pendingDeploy: false,
+        });
+      } else {
+        setCollisionPreview(null);
+      }
+
+      toast.success(
+        t("deployments.picker.deployedToast", {
+          defaultValue: "Deployed {{skill}} to {{target}}",
+          skill: skill.name,
+          target: outcome.target_display_name || target.display_name,
+        }),
+      );
+    }
+    await refreshSharedAfterMutation();
+  };
+
+  const handleDeployToTarget = async (
+    target: TargetActionSpec,
+    skipCollisionCheck = false,
+  ) => {
+    const resourceKey = `target:${target.id}`;
+    if (!tryAcquireResource(resourceKey)) return;
+    setPreflightError((prev) => (prev?.target.id === target.id ? null : prev));
+
+    try {
+      if (!skipCollisionCheck) {
+        try {
+          const warnings = await checkTargetDeployIdentity(skill.id, target.id);
+          if (!aliveRef.current) return;
+          if (Array.isArray(warnings) && warnings.length > 0) {
+            setCollisionPreview({
+              targetId: target.id,
+              targetLabel: target.display_name,
+              warnings,
+              pendingDeploy: true,
+            });
+            return;
+          }
+        } catch (error) {
+          // Never silently bypass a failed collision preflight (`CODEX-W8-W3-6`):
+          // disclose the error inline and require explicit Retry or Deploy Anyway.
+          if (aliveRef.current) {
+            setPreflightError({
+              target,
+              message: getErrorMessage(
+                error,
+                t("deployments.picker.preflightErrorFallback", {
+                  defaultValue: "Could not check target for frontmatter name collisions.",
+                }),
+              ),
+            });
+          }
+          return;
+        }
+      }
+
+      await runDeployToTargetLocked(target);
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      releaseResource(resourceKey);
+    }
+  };
+
+  const handleUndeployFromTarget = async (deployment: SkillDeployment, targetLabel: string) => {
+    const resourceKey = `target:${deployment.target_id}`;
+    if (!tryAcquireResource(resourceKey)) return;
+    try {
+      await undeploySkillFromTarget(skill.id, deployment.target_id);
+      if (aliveRef.current) {
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          next.add(deployment.id);
+          return next;
+        });
+        setOptimisticAdded((prev) => prev.filter((item) => item.target_id !== deployment.target_id));
+        toast.success(
+          t("deployments.picker.undeployedToast", {
+            defaultValue: "Removed {{skill}} from {{target}}",
+            skill: skill.name,
+            target: targetLabel,
+          }),
+        );
+      }
+      await refreshSharedAfterMutation();
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      releaseResource(resourceKey);
+    }
+  };
+
+  const handleRemoveMissingRecord = async (deployment: SkillDeployment, targetLabel: string) => {
+    const resourceKey = `target:${deployment.target_id}`;
+    if (!tryAcquireResource(resourceKey)) return;
+    try {
+      await forgetDeploymentDbOnly(deployment.id, false, { requireMissingOnDisk: true });
+      if (aliveRef.current) {
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          next.add(deployment.id);
+          return next;
+        });
+        setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
+        toast.success(
+          t("deployments.picker.removedMissingToast", {
+            defaultValue: "Removed missing deployment record for {{skill}} on {{target}}",
+            skill: skill.name,
+            target: targetLabel,
+          }),
+        );
+      }
+      await refreshSharedAfterMutation();
+    } catch (error) {
+      // Placement may have been restored on disk since inspection (`CODEX-W8-W3-1`):
+      // warn the operator and hold the target lock until live state refreshes (`CODEX-W8-W3-9`).
+      if (aliveRef.current) {
+        toast.warning(getErrorMessage(error, t("common.error")));
+      }
+      await refreshSharedAfterMutation();
+    } finally {
+      releaseResource(resourceKey);
+    }
+  };
+
+  const handleForgetTargetDeployment = async (deployment: SkillDeployment, targetLabel: string) => {
+    const resourceKey = `target:${deployment.target_id}`;
+    if (!tryAcquireResource(resourceKey)) return;
+    try {
+      await forgetDeploymentDbOnly(deployment.id, true);
+      if (aliveRef.current) {
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          next.add(deployment.id);
+          return next;
+        });
+        setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
+        toast.success(
+          t("deployments.picker.forgottenToast", {
+            defaultValue: "Forgot stale record for {{skill}} on {{target}}",
+            skill: skill.name,
+            target: targetLabel,
+          }),
+        );
+      }
+      await refreshSharedAfterMutation();
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      releaseResource(resourceKey);
+    }
+  };
+
   const handleAdd = async (project: Project, target: ProjectAgentTarget) => {
     if (!target.installed || !target.enabled) {
       toast.error(t("addFromLibrary.errors.noTarget"));
       return;
     }
-    const key = `${project.id}:${target.key}`;
-    setPendingKey(key);
+    const resourceKey = `project:${project.id}`;
+    if (!tryAcquireResource(resourceKey)) return;
     try {
       const committed = await api.exportSkillToProject(
         skill.id,
         project.id,
         project.workspace_type === "linked" ? undefined : [target.key],
       );
-      toast.success(
-        t("addFromLibrary.toastAddedToProject", {
-          skill: skill.name,
-          project: project.name,
-        }),
-      );
-      // Record only authoritative committed deployments returned by Rust
-      // (exact central directory basename, deployment_id, agent_key, and mode).
-      if (Array.isArray(committed) && committed.length > 0) {
-        const committedRows: SkillDeployment[] = committed.map((item) => ({
-          id: item.deployment_id,
-          target_id: `project:${project.id}:${item.agent_key}`,
-          target_kind: project.workspace_type === "linked" ? "linked_workspace" : "project_dir",
-          agent_key: item.agent_key,
-          instance_key: null,
-          display_name:
-            tools.find((tool) => tool.key === item.agent_key)?.display_name ||
-            target.display_name,
-          project_id: project.id,
-          project_name: project.name,
-          relative_path: item.relative_path,
-          target_path: item.target_path,
-          mode: item.mode,
-          enabled: true,
-          target_enabled: true,
-          effectively_enabled: true,
-          status: "ok",
-          synced_at: Date.now(),
-        }));
-        setOptimisticAdded((prev) => [...prev, ...committedRows]);
+      if (aliveRef.current) {
+        toast.success(
+          t("addFromLibrary.toastAddedToProject", {
+            skill: skill.name,
+            project: project.name,
+          }),
+        );
+        // Record only authoritative committed deployments returned by Rust
+        // (exact central directory basename, deployment_id, agent_key, and mode).
+        if (Array.isArray(committed) && committed.length > 0) {
+          const committedRows: SkillDeployment[] = committed.map((item) => ({
+            id: item.deployment_id,
+            target_id: `project:${project.id}:${item.agent_key}`,
+            target_kind: project.workspace_type === "linked" ? "linked_workspace" : "project_dir",
+            agent_key: item.agent_key,
+            instance_key: null,
+            display_name:
+              tools.find((tool) => tool.key === item.agent_key)?.display_name ||
+              target.display_name,
+            project_id: project.id,
+            project_name: project.name,
+            relative_path: item.relative_path,
+            target_path: item.target_path,
+            mode: item.mode,
+            enabled: true,
+            target_enabled: true,
+            effectively_enabled: true,
+            status: "ok",
+            synced_at: Date.now(),
+          }));
+          setOptimisticAdded((prev) => [...prev, ...committedRows]);
+        }
       }
-      onChanged?.();
-      void app?.refreshManagedSkills();
+      await refreshSharedAfterMutation();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setPendingKey(null);
+      releaseResource(resourceKey);
     }
   };
 
   const handleRemove = async (project: Project, deployment: SkillDeployment) => {
-    const key = `${project.id}:${deployment.agent_key}:${deployment.relative_path}`;
-    setPendingKey(key);
+    const resourceKey = `project:${project.id}`;
+    if (!tryAcquireResource(resourceKey)) return;
     try {
       await api.deleteProjectSkill(project.id, deployment.relative_path, deployment.agent_key);
-      toast.success(
-        t("addFromLibrary.toastRemovedFromProject", {
-          skill: skill.name,
-          project: project.name,
-        }),
-      );
-      setOptimisticRemovedIds((prev) => {
-        const next = new Set(prev);
-        next.add(deployment.id);
-        return next;
-      });
-      setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
-      onChanged?.();
-      void app?.refreshManagedSkills();
+      if (aliveRef.current) {
+        toast.success(
+          t("addFromLibrary.toastRemovedFromProject", {
+            skill: skill.name,
+            project: project.name,
+          }),
+        );
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          next.add(deployment.id);
+          return next;
+        });
+        setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
+      }
+      await refreshSharedAfterMutation();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
-      setPendingKey(null);
+      releaseResource(resourceKey);
     }
   };
 
-  if (projects.length === 0 && deployments.length === 0) return null;
-
   const visibleProjects = expanded ? projects : projects.slice(0, 4);
+  const sharedDeployment =
+    grouped.shared[0] ??
+    (sharedRegisteredTarget ? deploymentByTargetId.get(sharedRegisteredTarget.id) : undefined) ??
+    null;
+
+  const renderTargetRowActions = (
+    target: TargetActionSpec & { enabled: boolean },
+    deployment: SkillDeployment | undefined,
+  ) => {
+    const rowBusy = pendingResourceKeys.has(`target:${target.id}`);
+    const isForeignReplaced = deployment?.status === "foreign_replaced";
+
+    if (isForeignReplaced && deployment) {
+      // Skill Detail deployments do not carry observed link witnesses (`actual_link_target` /
+      // `can_relink`), so Re-link stays in Health and Effective Load while Skill Detail offers
+      // DB-only Forget Record (`CODEX-W8-W3-7`).
+      return (
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={rowBusy}
+            onClick={() => void handleForgetTargetDeployment(deployment, target.display_name)}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+          >
+            {rowBusy ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <Trash2 className="h-3 w-3" />
+            )}
+            <span>
+              {t("deployments.picker.forgetRecord", { defaultValue: "Forget Record" })}
+            </span>
+          </button>
+        </div>
+      );
+    }
+
+    if (deployment) {
+      const isMissing = deployment.status === "missing";
+      return (
+        <div className="flex items-center gap-1.5">
+          {isMissing && target.enabled && (
+            <button
+              type="button"
+              disabled={rowBusy}
+              onClick={() => void handleDeployToTarget(target)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-accent-border bg-accent-dark px-2 text-[12px] font-medium text-white transition-colors hover:bg-accent disabled:opacity-50"
+            >
+              {rowBusy ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Plus className="h-3 w-3" />
+              )}
+              <span>{t("deployments.picker.redeploy", { defaultValue: "Re-deploy" })}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={rowBusy}
+            onClick={() =>
+              void (isMissing
+                ? handleRemoveMissingRecord(deployment, target.display_name)
+                : handleUndeployFromTarget(deployment, target.display_name))
+            }
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-surface px-2 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+          >
+            {rowBusy ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <Trash2 className="h-3 w-3" />
+            )}
+            <span>
+              {isMissing
+                ? t("deployments.picker.removeRecord", { defaultValue: "Remove Record" })
+                : t("deployments.picker.undeploy", { defaultValue: "Undeploy" })}
+            </span>
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        disabled={!target.enabled || rowBusy}
+        onClick={() => void handleDeployToTarget(target)}
+        className="inline-flex h-7 items-center gap-1 rounded-md border border-accent-border bg-accent-bg px-2 text-[12px] font-semibold text-accent-light transition-colors hover:bg-accent-bg/80 disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        {rowBusy ? (
+          <Loader2 className="h-3 w-3 animate-spin" />
+        ) : (
+          <Plus className="h-3 w-3" />
+        )}
+        <span>{t("deployments.picker.deploy", { defaultValue: "Deploy" })}</span>
+      </button>
+    );
+  };
 
   return (
     <section
@@ -320,6 +819,87 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
           </span>
         </div>
       </div>
+
+      {preflightError && (
+        <div className="border-b border-border-subtle px-4 py-2.5">
+          <div
+            role="alert"
+            data-testid="deploy-preflight-error"
+            className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2.5 text-[12px]"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-500" />
+              <div className="min-w-0 flex-1">
+                <p className="font-semibold text-primary">
+                  {t("deployments.picker.preflightErrorTitle", {
+                    defaultValue: "Collision preflight check failed for {{target}}",
+                    target: preflightError.target.display_name,
+                  })}
+                </p>
+                <p className="mt-0.5 break-words text-secondary">{preflightError.message}</p>
+              </div>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-2 pl-5">
+              <button
+                type="button"
+                disabled={pendingResourceKeys.has(`target:${preflightError.target.id}`)}
+                onClick={() => void handleDeployToTarget(preflightError.target, false)}
+                className="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-surface px-2.5 py-1 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+              >
+                <RefreshCw className="h-3 w-3" />
+                {t("common.retry", { defaultValue: "Retry" })}
+              </button>
+              <button
+                type="button"
+                disabled={pendingResourceKeys.has(`target:${preflightError.target.id}`)}
+                onClick={() => void handleDeployToTarget(preflightError.target, true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[12px] font-medium text-amber-700 transition-colors hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-300"
+              >
+                {t("deployments.picker.deployAnyway", { defaultValue: "Deploy Anyway" })}
+              </button>
+              <button
+                type="button"
+                disabled={pendingResourceKeys.has(`target:${preflightError.target.id}`)}
+                onClick={() => setPreflightError(null)}
+                className="rounded-lg border border-border-subtle bg-surface px-2.5 py-1 text-[12px] font-medium text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
+              >
+                {t("common.cancel")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {collisionPreview && (
+        <div className="border-b border-border-subtle px-4 py-2.5">
+          <IdentityCollisionBanner
+            warnings={collisionPreview.warnings}
+            targetLabel={collisionPreview.targetLabel}
+            busy={pendingResourceKeys.has(`target:${collisionPreview.targetId}`)}
+            onDismiss={() => setCollisionPreview(null)}
+            onProceedAnyway={
+              collisionPreview.pendingDeploy
+                ? () => {
+                    const matched =
+                      registeredTargets.find((item) => item.id === collisionPreview.targetId) ??
+                      (collisionPreview.targetId === SHARED_USER_AGENTS_TARGET_ID
+                        ? {
+                            id: SHARED_USER_AGENTS_TARGET_ID,
+                            display_name: collisionPreview.targetLabel,
+                            kind: "shared_dir" as const,
+                            agent_key: "agents_shared",
+                            instance_key: null,
+                          }
+                        : null);
+                    if (matched) {
+                      void handleDeployToTarget(matched, true);
+                    }
+                  }
+                : undefined
+            }
+          />
+        </div>
+      )}
 
       {grouped.global.length > 0 && (
         <div
@@ -360,7 +940,114 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
         </div>
       )}
 
-      {grouped.instance.length > 0 && (
+      <div
+        data-testid="deployments-scope-shared"
+        className="border-b border-border-subtle px-4 py-2.5"
+      >
+        <div className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-muted">
+          <FolderSync className="h-3.5 w-3.5 shrink-0" />
+          <span>{t("deployments.scope.shared", { defaultValue: "Shared (~/.agents/skills)" })}</span>
+          {sharedDeployment && <span className="text-[11px] text-faint">1</span>}
+        </div>
+        {sharedRegisteredTarget || sharedDeployment ? (
+          <div
+            data-testid="shared-target-row"
+            className={cn(
+              "flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-[12px]",
+              sharedDeployment && !hasDeploymentWarning(sharedDeployment)
+                ? "border-emerald-500/30 bg-emerald-500/5"
+                : sharedDeployment && hasDeploymentWarning(sharedDeployment)
+                  ? "border-amber-500/30 bg-amber-500/5"
+                  : "border-border-subtle bg-background",
+            )}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <span className="font-medium text-secondary">
+                {sharedRegisteredTarget?.display_name ||
+                  (sharedDeployment
+                    ? formatSharedLabel(sharedDeployment)
+                    : t("deployments.scope.shared", {
+                        defaultValue: "Shared (~/.agents/skills)",
+                      }))}
+              </span>
+              {sharedDeployment ? (
+                <DeploymentBadges deployment={sharedDeployment} t={t} />
+              ) : (
+                <span
+                  data-testid="target-mode-badge"
+                  className="rounded-full border border-border-subtle bg-surface px-1.5 py-0.5 text-[11px] font-normal text-muted"
+                >
+                  {modeLabel(
+                    t,
+                    descriptorsById[
+                      sharedRegisteredTarget?.id || SHARED_USER_AGENTS_TARGET_ID
+                    ]?.effective_sync_mode ||
+                      sharedRegisteredTarget?.sync_mode_override ||
+                      "inherited",
+                  )}
+                </span>
+              )}
+              <ReachabilityBadge
+                descriptor={
+                  descriptorsById[
+                    sharedRegisteredTarget?.id ||
+                      sharedDeployment?.target_id ||
+                      SHARED_USER_AGENTS_TARGET_ID
+                  ]
+                }
+                t={t}
+              />
+              {sharedRegisteredTarget && !sharedRegisteredTarget.enabled && (
+                <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  {t("workspaceInstances.badgePaused", { defaultValue: "Paused" })}
+                </span>
+              )}
+            </div>
+            {renderTargetRowActions(
+              sharedRegisteredTarget ?? {
+                id: sharedDeployment?.target_id || SHARED_USER_AGENTS_TARGET_ID,
+                display_name: sharedDeployment
+                  ? formatSharedLabel(sharedDeployment)
+                  : "Shared (~/.agents/skills)",
+                kind: "shared_dir",
+                agent_key: "agents_shared",
+                instance_key: null,
+                enabled: sharedDeployment?.target_enabled ?? true,
+              },
+              sharedDeployment ?? undefined,
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-border-subtle bg-background px-3 py-2 text-[12px]">
+            <span className="text-muted">
+              {t("deployments.picker.sharedOptInHint", {
+                defaultValue:
+                  "Opt in to deploy cross-agent skills once into ~/.agents/skills.",
+              })}
+            </span>
+            <button
+              type="button"
+              data-testid="enable-shared-target-btn"
+              disabled={enablingShared}
+              onClick={() => void handleEnableSharedTarget()}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border-subtle bg-surface px-2.5 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+            >
+              {enablingShared ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Plus className="h-3 w-3" />
+              )}
+              <span>
+                {t("deployments.picker.enableShared", {
+                  defaultValue: "Enable Shared (~/.agents/skills) Target",
+                })}
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {(instanceRegisteredTargets.length > 0 || orphanInstanceDeployments.length > 0) && (
         <div
           data-testid="deployments-scope-instance"
           className="border-b border-border-subtle px-4 py-2.5"
@@ -368,33 +1055,121 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
           <div className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-muted">
             <Layers className="h-3.5 w-3.5 shrink-0" />
             <span>{t("deployments.scope.instance", { defaultValue: "Profiles" })}</span>
-            <span className="text-[11px] text-faint">{grouped.instance.length}</span>
+            <span className="text-[11px] text-faint">
+              {grouped.instance.length}
+            </span>
           </div>
-          <div className="flex flex-wrap gap-1.5">
-            {grouped.instance.map((deployment) => {
-              const label = formatInstanceLabel(deployment);
-              const warning = hasDeploymentWarning(deployment);
+          <div className="space-y-1.5">
+            {instanceRegisteredTargets.map((target) => {
+              const deployment = deploymentByTargetId.get(target.id);
+              const descriptor = descriptorsById[target.id];
+              const isWsl = descriptor?.is_wsl ?? isWslUncPath(target.skills_dir);
+              const warning = deployment ? hasDeploymentWarning(deployment) : false;
+              const effectiveMode =
+                descriptor?.effective_sync_mode || target.sync_mode_override || "inherited";
+
               return (
-                <span
-                  key={deployment.id}
-                  title={deployment.target_path || label}
+                <div
+                  key={target.id}
+                  data-testid={`instance-target-row-${target.id}`}
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] font-medium",
-                    warning
-                      ? "border-amber-500/30 bg-amber-500/5 text-secondary"
-                      : "border-border-subtle bg-background text-secondary",
+                    "flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-[12px]",
+                    deployment && !warning && isDeploymentActive(deployment)
+                      ? "border-emerald-500/30 bg-emerald-500/5"
+                      : warning
+                        ? "border-amber-500/30 bg-amber-500/5"
+                        : "border-border-subtle bg-background",
                   )}
                 >
-                  <AgentIcon
-                    agentKey={deployment.agent_key}
-                    displayName={label}
-                    className="h-3.5 w-3.5 rounded-[4px]"
-                  />
-                  <span>{label}</span>
-                  <DeploymentBadges deployment={deployment} t={t} />
-                </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <AgentIcon
+                        agentKey={target.agent_key}
+                        displayName={target.display_name}
+                        className="h-3.5 w-3.5 rounded-[4px]"
+                      />
+                      <span className="font-medium text-secondary">
+                        {deployment ? formatInstanceLabel(deployment) : target.display_name}
+                      </span>
+                      {deployment ? (
+                        <DeploymentBadges deployment={deployment} t={t} />
+                      ) : (
+                        <span
+                          data-testid="target-mode-badge"
+                          className="rounded-full border border-border-subtle bg-surface px-1.5 py-0.5 text-[11px] font-normal text-muted"
+                        >
+                          {modeLabel(t, effectiveMode)}
+                        </span>
+                      )}
+                      {isWsl && (
+                        <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                          WSL
+                        </span>
+                      )}
+                      <ReachabilityBadge descriptor={descriptor} t={t} />
+                      {!target.enabled && !deployment && (
+                        <span className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {t("workspaceInstances.badgePaused", { defaultValue: "Paused" })}
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className="mt-0.5 truncate font-mono text-[11px] text-muted"
+                      title={deployment?.target_path || target.skills_dir}
+                    >
+                      {compactHomePath(deployment?.target_path || target.skills_dir)}
+                    </p>
+                  </div>
+                  {renderTargetRowActions(target, deployment)}
+                </div>
               );
             })}
+
+            {orphanInstanceDeployments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {orphanInstanceDeployments.map((deployment) => {
+                  const label = formatInstanceLabel(deployment);
+                  const warning = hasDeploymentWarning(deployment);
+                  const isForeignReplaced = deployment.status === "foreign_replaced";
+                  const rowBusy = pendingResourceKeys.has(`target:${deployment.target_id}`);
+                  return (
+                    <span
+                      key={deployment.id}
+                      title={deployment.target_path || label}
+                      className={cn(
+                        "inline-flex flex-wrap items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] font-medium",
+                        warning
+                          ? "border-amber-500/30 bg-amber-500/5 text-secondary"
+                          : "border-border-subtle bg-background text-secondary",
+                      )}
+                    >
+                      <AgentIcon
+                        agentKey={deployment.agent_key}
+                        displayName={label}
+                        className="h-3.5 w-3.5 rounded-[4px]"
+                      />
+                      <span>{label}</span>
+                      <DeploymentBadges deployment={deployment} t={t} />
+                      {isForeignReplaced && (
+                        <button
+                          type="button"
+                          disabled={rowBusy}
+                          onClick={() => void handleForgetTargetDeployment(deployment, label)}
+                          className="ml-1 inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+                        >
+                          {rowBusy ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-3 w-3" />
+                          )}
+                          {t("deployments.picker.forgetRecord", { defaultValue: "Forget Record" })}
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -435,8 +1210,7 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
                   : getAvailableTargetsForProject(project).filter(
                       (target) => !installedAgentKeys.has(target.key),
                     );
-              const projectExportPending =
-                pendingKey !== null && pendingKey.startsWith(`${project.id}:`);
+              const projectBusy = pendingResourceKeys.has(`project:${project.id}`);
               const hasInstalled = projectDeployments.length > 0;
               const hasWarning = projectDeployments.some(hasDeploymentWarning);
               const canLazyLoadTargets =
@@ -471,8 +1245,6 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
                           tools.find((tool) => tool.key === deployment.agent_key)?.display_name ||
                           deployment.display_name ||
                           deployment.agent_key;
-                        const removeKey = `${project.id}:${deployment.agent_key}:${deployment.relative_path}`;
-                        const isPending = pendingKey === removeKey;
                         const warning = hasDeploymentWarning(deployment);
                         const isActive = isDeploymentActive(deployment);
 
@@ -481,7 +1253,7 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
                             key={deployment.id}
                             type="button"
                             title={t("addFromLibrary.tooltip.remove")}
-                            disabled={isPending || projectExportPending}
+                            disabled={projectBusy}
                             onClick={() =>
                               setRemoveTarget({ project, deployment, agentLabel })
                             }
@@ -499,7 +1271,7 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
                               displayName={agentLabel}
                               className="h-3.5 w-3.5 rounded-[4px]"
                             />
-                            {isPending ? (
+                            {projectBusy ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
                             ) : warning ? (
                               <AlertTriangle className="h-3 w-3" />
@@ -513,14 +1285,12 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
                       })}
 
                       {availableTargets.map((target) => {
-                        const addKey = `${project.id}:${target.key}`;
-                        const isPending = pendingKey === addKey;
                         return (
                           <button
                             key={target.key}
                             type="button"
                             title={target.display_name}
-                            disabled={isPending}
+                            disabled={projectBusy}
                             onClick={() => void handleAdd(project, target)}
                             className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] font-semibold text-accent-light transition-colors hover:bg-accent-bg disabled:opacity-50"
                           >
@@ -529,7 +1299,7 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
                               displayName={target.display_name}
                               className="h-3.5 w-3.5 rounded-[4px]"
                             />
-                            {isPending ? (
+                            {projectBusy ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
                             ) : (
                               <Plus className="h-3 w-3" />

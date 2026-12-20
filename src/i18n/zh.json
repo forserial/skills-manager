@@ -15,7 +15,8 @@
     "projects": "项目工作区",
     "addProject": "关联项目",
     "settings": "设置",
-    "syncInbox": "同步收件箱"
+    "syncInbox": "同步收件箱",
+    "effectiveLoad": "实际加载"
   },
   "help": {
     "eyebrow": "操作指南",
@@ -405,6 +406,42 @@
       "unannotatedFiles": "{{count}} 个未添加备注的文件",
       "unannotatedGit": "未备注的 Git 技能本地改动 ({{count}})",
       "uncheckpointedLocal": "未建立检查点的本地改动 ({{count}})"
+    },
+    "deploymentIntegrity": {
+      "brokenLinksTitle": "失效链接 ({{count}})",
+      "cleanBadge": "已校验",
+      "danglingTarget": "失效目标: {{target}}",
+      "foreignTitle": "被外部替换的部署 ({{count}})",
+      "forgetRecord": "忘记记录 (仅数据库)",
+      "forgottenToast": "已忘记 {{target}} 上 {{skill}} 的数据库记录（未修改磁盘）",
+      "hindsightDiverged": "{{count}} 个 Hindsight 技能副本与 ~/.agents/skills 存在差异。请在“实际加载”或“同步收件箱”中比较副本。",
+      "incompleteTitle": "部分目标未能完成检查",
+      "inspectSkill": "查看",
+      "missingTitle": "缺失的部署 ({{count}})",
+      "pointsTo": "指向: {{target}}",
+      "reconcilePointers": "校准指针",
+      "reconciledToast": "已校准 {{checked}} 项部署：更新 {{updated}} 项，外部替换 {{foreign}} 项，缺失 {{missing}} 项",
+      "redeploy": "重新部署",
+      "redeployedToast": "已重新部署 {{skill}} 到 {{target}}",
+      "removeBrokenLink": "移除失效链接",
+      "removeRecord": "移除记录",
+      "removedBrokenToast": "已移除失效链接 {{path}}",
+      "removedMissingToast": "已移除 {{target}} 上 {{skill}} 的缺失部署记录",
+      "subtitle": "检查外部替换、悬空链接、缺失的目标槽位以及重复的 Frontmatter 名称。",
+      "title": "部署完整性与身份标识",
+      "trackedDeploymentBadge": "已跟踪部署",
+      "unmanagedEntryBadge": "未纳管条目",
+      "brokenLinkBlockedFallback": "受保护的失效链接无法自动移除或重新链接。",
+      "reconciledPartialToast": "已核对 {{checked}} 条部署并存在警告（更新 {{updated}}，外部替换 {{foreign}}，缺失 {{missing}}）：{{details}}",
+      "reconciledSkippedDetail": "已跳过 {{count}} 个目标：{{targets}}",
+      "relinkBlockedFallback": "该位置被真实目录或受保护条目占用，无法自动重新链接。请先在磁盘上手动移走，或使用“仅遗忘数据库记录”。",
+      "relinkToLibrary": "重新链接到技能库",
+      "relinkedToast": "已将 {{target}} 上的 {{skill}} 重新链接到技能库"
+    },
+    "identity": {
+      "duplicateFrontmatter": "重复的 Frontmatter 名称: {{name}} ({{count}} 个技能)",
+      "slugMismatchTitle": "文件夹名与 Frontmatter 名称不一致 ({{count}})",
+      "title": "技能身份冲突与名称不匹配"
     }
   },
   "firstRun": {
@@ -1061,7 +1098,8 @@
     "expandAll": "展开全部",
     "collapse": "收起",
     "close": "关闭",
-    "refresh": "刷新"
+    "refresh": "刷新",
+    "add": "添加"
   },
   "addFromLibrary": {
     "title": "从技能库添加",
@@ -1732,7 +1770,9 @@
     "scope": {
       "global": "全局",
       "instance": "配置文件",
-      "project": "项目"
+      "project": "项目",
+      "shared": "共享目录 (~/.agents/skills)",
+      "sharedShort": "共享"
     },
     "card": {
       "instanceCount": "{{count}} 个配置文件",
@@ -1741,12 +1781,63 @@
     "mode": {
       "symlink": "符号链接",
       "junction": "目录联接",
-      "copy": "副本"
+      "copy": "副本",
+      "inherited": "继承默认"
     },
     "status": {
       "missing": "缺失",
       "foreignReplaced": "已被外部替换",
       "error": "错误"
+    },
+    "picker": {
+      "batchDeployPartial": "已部署 {{deployed}} 个技能到 {{target}}；{{failed}} 个失败",
+      "batchDeploySuccess": "已部署 {{count}} 个技能到 {{target}}",
+      "batchFailuresTitle": "{{count}} 个技能未能部署",
+      "batchSubtitle": "将所选库技能部署到共享目录 (~/.agents/skills) 或已发现的代理实例。",
+      "batchTitle": "将 {{count}} 个技能部署到目标",
+      "collisionHeading": "Frontmatter 名称冲突警告 ({{count}})",
+      "collisionHeadingWithTarget": "{{target}} 上存在 Frontmatter 名称冲突 ({{count}})",
+      "deploy": "部署",
+      "deployAnyway": "仍然部署",
+      "deploySelected": "部署 ({{count}})",
+      "deployToTarget": "部署到目标 ({{count}})",
+      "deployedToast": "已将 {{skill}} 部署到 {{target}}",
+      "enableShared": "启用共享目录 (~/.agents/skills) 目标",
+      "forgetRecord": "忘记记录",
+      "forgottenToast": "已忘记 {{target}} 上 {{skill}} 的过期记录",
+      "redeploy": "重新部署",
+      "removeRecord": "移除记录",
+      "sharedEnabledToast": "已启用共享目录 (~/.agents/skills) 目标",
+      "sharedOptInHint": "按需启用以将跨代理技能统一部署到 ~/.agents/skills。",
+      "undeploy": "取消部署",
+      "undeployedToast": "已从 {{target}} 移除 {{skill}}",
+      "batchPreflightErrorFallback": "批量部署冲突预检失败，未写入任何技能。",
+      "batchPreflightErrorTitle": "{{target}} 预检失败",
+      "batchPreflightFailuresTitle": "{{count}} 个技能在 {{target}} 预检失败；未写入任何技能",
+      "batchPreflightSubsetWarnings": "有效子集中还检测到 {{count}} 条名称冲突警告：",
+      "deployValidSubset": "仅部署有效子集（{{count}}）",
+      "batchUndeployNoneDeployed": "所选技能均未部署到 {{target}}",
+      "batchUndeployPartial": "已从 {{target}} 卸载 {{removed}} 个技能；{{failed}} 个失败，{{skipped}} 个未部署",
+      "batchUndeploySubtitle": "从单个共享目录或智能体实例目标中移除所选技能，同时保留副本编辑与外部归属保护。",
+      "batchUndeploySuccess": "已从 {{target}} 卸载 {{count}} 个技能",
+      "batchUndeploySummary": "{{target}} 卸载结果：已移除 {{removed}} 个，未部署 {{skipped}} 个，受保护/失败 {{failed}} 个",
+      "batchUndeployTitle": "从目标卸载 {{count}} 个技能",
+      "deployedCountRatio": "已部署 {{deployed}}/{{total}}",
+      "modeTabsLabel": "批量目标操作",
+      "outcomeNotDeployed": "未部署到此目标",
+      "outcomeRemoved": "已移除",
+      "preflightErrorFallback": "无法检查目标上的 frontmatter 名称冲突。",
+      "preflightErrorTitle": "{{target}} 冲突预检失败",
+      "relink": "重新链接",
+      "relinkedToast": "已将 {{target}} 上的 {{skill}} 重新链接到技能库",
+      "removedMissingToast": "已移除 {{target}} 上 {{skill}} 的缺失部署记录",
+      "sharedNotEnabled": "尚未启用共享 (~/.agents/skills) 目标。",
+      "undeployFromTarget": "从目标卸载 ({{count}})",
+      "undeploySelected": "卸载 ({{count}})"
+    },
+    "reachability": {
+      "offline": "离线",
+      "unknown": "未知"
     }
   },
   "syncInbox": {
@@ -1767,7 +1858,8 @@
       "restoreToInbox": "恢复到收件箱",
       "scanAll": "扫描全部目标",
       "scanTarget": "扫描当前目标",
-      "viewDiff": "查看差异"
+      "viewDiff": "查看差异",
+      "removeBrokenLink": "移除失效链接"
     },
     "adoptedToast": "已纳入 {{name}}（{{mode}}）",
     "allTargets": "全部目标",
@@ -1776,7 +1868,8 @@
       "editedBundled": "已修改内置技能",
       "libraryDiverged": "分叉副本",
       "thirdParty": "第三方",
-      "vendorBundled": "原版内置"
+      "vendorBundled": "原版内置",
+      "brokenLink": "失效链接"
     },
     "classificationIncompleteWarning": "无法检查 {{count}} 个目标的已跟踪副本，列表可能不完整。",
     "customSlugLabel": "中央库目录名",
@@ -1826,7 +1919,8 @@
       "allActionable": "全部待处理",
       "divergedCopies": "分叉副本",
       "editedBundled": "已修改内置",
-      "newSkills": "新建技能"
+      "newSkills": "新建技能",
+      "brokenLinks": "失效链接"
     },
     "targetFilterLabel": "目标",
     "title": "同步收件箱",
@@ -1835,7 +1929,24 @@
       "includeIgnored": "显示已忽略 / 外部维护 ({{count}})"
     },
     "trackedCopyBadge": "已跟踪副本",
-    "untouchedBundledHint": "与 Hermes 原版 .bundled_manifest 哈希一致，默认在收件箱中隐藏，除非你选择分支纳入。"
+    "untouchedBundledHint": "与 Hermes 原版 .bundled_manifest 哈希一致，默认在收件箱中隐藏，除非你选择分支纳入。",
+    "brokenLinkHint": "此符号链接或联接点指向不存在的目标，无法纳管到技能库。请移除失效链接以清理目标目录。",
+    "hindsightDivergedHint": "此 Hindsight 技能副本与 ~/.agents/skills 中的副本不同。",
+    "ownerHint": {
+      "brokenLink": "失效链接",
+      "claudeSynced": "Claude 同步",
+      "codexSystem": "Codex 系统",
+      "cuaDriver": "CUA Driver",
+      "devOverride": "开发覆盖",
+      "hermesBundled": "Hermes 内置",
+      "hermesHub": "Hermes Hub",
+      "hindsight": "Hindsight",
+      "orca": "Orca"
+    },
+    "removedBrokenLinkToast": "已移除失效链接 {{path}}",
+    "scanReasonPartialCount": "{{count}} 次部分扫描",
+    "scanReasonStaleCount": "{{count}} 次被新扫描取代",
+    "brokenLinkProtectedFallback": "受保护的失效链接无法自动移除。"
   },
   "workspaceInstances": {
     "addForm": {
@@ -1884,6 +1995,241 @@
     "targetEnabled": "已启用",
     "targetPaused": "已暂停",
     "title": "Hermes 配置与代理实例",
-    "wslCannotSymlink": "WSL UNC 目标保持副本模式"
+    "wslCannotSymlink": "WSL UNC 目标保持副本模式",
+    "effectiveLoad": "实际加载",
+    "inspectEffectiveLoad": "查看实际加载",
+    "wslDiscoveredCount": "新发现: {{count}}",
+    "wslDiscoveredToast": "在 {{distros}} 个运行中的发行版中发现 {{count}} 个 WSL 目标",
+    "wslExistingCount": "已注册: {{count}}",
+    "wslFeedbackTitle": "运行中 WSL 扫描完成",
+    "wslInfraSkipped": "已跳过基础设施发行版: {{distros}}",
+    "wslNoNewToast": "已检查 {{distros}} 个运行中的 WSL 发行版；{{existing}} 个目标已注册",
+    "wslNonWakingNote": "仅检查当前正在运行的 WSL 发行版；已停止的发行版不会被唤醒。",
+    "wslNoneRunningToast": "未检测到正在运行的 WSL 发行版。已停止的发行版不会被唤醒。",
+    "wslRunningCount": "运行中的发行版: {{count}}",
+    "wslScanButton": "扫描运行中的 WSL 发行版"
+  },
+  "effectiveLoad": {
+    "title": "实际加载",
+    "subtitle": "查看每个 Agent 运行面实际加载的技能、优先级覆盖、厂商内置层以及估算的提示词清单预算。",
+    "emptySurfaces": "未找到可见的 Agent 运行面。打开“配置运行面”以取消隐藏。",
+    "surfaces": {
+      "tablistLabel": "Agent 运行面",
+      "instanceBadge": "实例"
+    },
+    "actions": {
+      "configureSurfaces": "配置运行面",
+      "reconcilePointers": "校验指针",
+      "refresh": "刷新"
+    },
+    "controls": {
+      "projectContext": "+ 项目",
+      "projectContextLabel": "项目上下文",
+      "globalOnly": "仅全局",
+      "includeVendorTiers": "包含厂商插件 / 同步 / 系统层",
+      "projectOverlayBadge": "项目叠加：{{project}}"
+    },
+    "policy": {
+      "firstWins": "按名称先匹配生效",
+      "firstWinsDesc": "高优先级根目录会覆盖低优先级目录中同名 frontmatter 技能。",
+      "loadsAllDuplicates": "加载所有重复项",
+      "loadsAllDuplicatesDesc": "跨目录的重复技能都会被加载到会话提示词中。",
+      "namespacedVendor": "厂商命名空间共存",
+      "namespacedVendorDesc": "厂商与插件技能使用命名空间，与用户目录技能共存。",
+      "honorsDmi": "支持 DMI 隐藏",
+      "honorsDmiDesc": "从模型可见列表中排除设置了 disable-model-invocation: true 的技能。"
+    },
+    "format": {
+      "nameDescPath": "名称 + 描述 + 路径",
+      "compactNamePath": "紧凑 · 名称 + 路径"
+    },
+    "budget": {
+      "title": "上下文清单预算",
+      "estimatedCostTitle": "估算清单开销",
+      "estFormat": "估算 · {{format}}",
+      "meterLabel": "估算技能清单 Token 预算",
+      "tokensUnit": "tok",
+      "userRoots": "托管与用户目录",
+      "vendorTiers": "厂商内置层",
+      "totalEstTokens": "估算总 Token"
+    },
+    "filters": {
+      "groupLabel": "筛选技能条目",
+      "all": "全部",
+      "activeVisible": "生效可见",
+      "shadowed": "已被覆盖",
+      "duplicates": "重复加载",
+      "hiddenDmi": "已隐藏 (DMI)",
+      "nameCollisions": "同名冲突",
+      "linkIssues": "链接异常",
+      "vendorTiers": "厂商层",
+      "showingCount": "显示 {{shown}} / {{total}}",
+      "searchPlaceholder": "按名称、目录、归属或路径筛选...",
+      "clearSearch": "清除搜索",
+      "resetFilters": "清除筛选"
+    },
+    "incompleteRoots": {
+      "title": "有 {{count}} 个目录被跳过或未完整评估",
+      "subtitle": "已停止的 WSL 发行版和不可读配置不会被自动唤醒或修改。"
+    },
+    "precedence": {
+      "title": "读取集优先级栈",
+      "rootCount": "{{available}} / {{total}} 个目录可用",
+      "orderHint": "从最高优先级 (1) 到最低",
+      "empty": "此运行面未配置任何读取目录。",
+      "notPresent": "不存在",
+      "activeStat": "{{count}} 生效",
+      "shadowedStat": "{{count}} 被覆盖",
+      "duplicateStat": "{{count}} 重复",
+      "hiddenDmiStat": "{{count}} 隐藏",
+      "brokenStat": "{{count}} 损坏"
+    },
+    "rootKind": {
+      "project": "项目",
+      "shared": "共享 ~/.agents",
+      "globalAgent": "全局 Agent",
+      "instance": "实例",
+      "vendorSystem": "厂商系统",
+      "vendorSynced": "厂商同步",
+      "vendorPlugin": "厂商插件",
+      "custom": "自定义"
+    },
+    "groups": {
+      "managedAndUser": "托管与用户目录",
+      "managedAndUserDesc": "项目、共享 ~/.agents/skills、全局 Agent 及实例目标。",
+      "vendorTiers": "只读厂商层",
+      "vendorTiersDesc": "已启用的厂商插件、同步包及内置系统技能。"
+    },
+    "table": {
+      "colSkill": "技能",
+      "colStatus": "状态",
+      "colSourceOwner": "来源与归属",
+      "colCost": "估算开销",
+      "colActions": "操作",
+      "nameCollisionBadge": "同名冲突",
+      "shadowedBy": "被 {{path}} 覆盖",
+      "linkTarget": "指向 -> {{target}}",
+      "emptyFiltered": "当前筛选条件下无匹配技能条目。",
+      "emptySurface": "此运行面的读取集中未发现技能。",
+      "alsoLoadedFrom": "同时加载自 {{path}}",
+      "coexistsWithUser": "与用户技能共存于 {{path}}"
+    },
+    "status": {
+      "active": "生效",
+      "shadowed": "已被覆盖",
+      "duplicate": "重复加载",
+      "hiddenDmi": "隐藏 · DMI",
+      "brokenLink": "损坏链接",
+      "foreignReplaced": "外部替换"
+    },
+    "owner": {
+      "managed": "已托管",
+      "orca": "Orca",
+      "hindsight": "Hindsight",
+      "cuaDriver": "cua-driver",
+      "hermesHub": "Hermes Hub",
+      "hermesBundled": "Hermes 内置",
+      "devOverride": "开发覆盖",
+      "codexSystem": "Codex 系统",
+      "claudeSynced": "Claude 同步",
+      "antigravityPlugin": "Antigravity 插件",
+      "codexPlugin": "Codex 插件",
+      "claudePlugin": "Claude 插件",
+      "brokenLink": "损坏链接",
+      "agentAuthored": "Agent 自建",
+      "vendorBundled": "厂商内置",
+      "thirdParty": "第三方",
+      "libraryMatch": "匹配中央库",
+      "libraryDiverged": "与中央库分歧",
+      "unmanaged": "未托管",
+      "staleDbRecord": "过期数据库记录"
+    },
+    "remediation": {
+      "undeploy": "取消部署",
+      "forgetDb": "遗忘记录",
+      "relink": "重新链接",
+      "removeBrokenLink": "移除链接",
+      "scanTarget": "扫描目标",
+      "inspectDiff": "对比路径",
+      "openSkill": "打开"
+    },
+    "shadowDiff": {
+      "title": "优先级覆盖对比 · {{name}}",
+      "description": "更高优先级的根目录先解析了此 frontmatter 名称，从而覆盖了 {{root}} 中的副本。",
+      "winnerLabel": "生效路径（已加载）",
+      "shadowedLabel": "被覆盖路径（已忽略）",
+      "copyPath": "复制路径",
+      "copied": "路径已复制到剪贴板。",
+      "copyFailed": "无法复制路径。",
+      "duplicateTitle": "两份副本均已加载 · {{name}}",
+      "duplicateDescription": "此表面会将共享该 frontmatter 名称的所有重复副本加载到会话提示中。",
+      "firstLoadedLabel": "首个加载副本",
+      "alsoLoadedLabel": "同时加载副本",
+      "coexistTitle": "命名空间共存技能 · {{name}}",
+      "coexistDescription": "供应商技能在此表面采用命名空间隔离，与 {{root}} 中的用户根目录副本共存。",
+      "userCopyLabel": "用户根目录副本",
+      "vendorCopyLabel": "命名空间供应商副本",
+      "dmiWinnerTitle": "被 DMI 隐藏优先项遮蔽 · {{name}}",
+      "dmiWinnerDescription": "更高优先级根目录中设置了 disable-model-invocation: true 的技能先占用了此名称，遮蔽了 {{root}} 中的副本。",
+      "dmiWinnerLabel": "优先路径（已通过 DMI 隐藏）",
+      "comparing": "正在对比 SKILL.md 文件...",
+      "compareFailed": "无法对比 SKILL.md 文件。",
+      "identicalContent": "SKILL.md 内容完全一致",
+      "differentContent": "SKILL.md 内容存在差异",
+      "incompleteContent": "对比不完整（文件不可用或超过 256 KB 预览限制）",
+      "missingFile": "此路径下未找到 SKILL.md。"
+    },
+    "overrides": {
+      "title": "配置运行面与预算覆盖",
+      "surfacesList": "运行面",
+      "hiddenBadge": "已隐藏",
+      "resetSurface": "重置此运行面",
+      "hideSurface": "从标签栏隐藏此运行面",
+      "hideSurfaceHint": "隐藏未使用的运行面（如 Antigravity IDE），不影响已有部署。",
+      "ceilingLabel": "自定义 Token 上限覆盖",
+      "ceilingPlaceholder": "无默认上限",
+      "ceilingHint": "留空以保留该运行面的内置上限。",
+      "extraRootsTitle": "额外自定义读取目录",
+      "recursive": "递归",
+      "removeExtraRoot": "移除自定义目录",
+      "rootLabelPlaceholder": "名称",
+      "rootPathPlaceholder": "~/custom/skills",
+      "scanRecursive": "递归扫描嵌套子目录",
+      "resetAllBtn": "全部重置为默认",
+      "extraRootRequired": "请同时填写名称和文件夹路径。",
+      "invalidCeiling": "{{surface}} 的 Token 上限必须为正整数。",
+      "loadFailed": "加载运行面配置失败。",
+      "saved": "运行面读取集配置已保存。",
+      "saveFailed": "保存运行面配置失败。",
+      "resetOne": "该运行面配置已重置为默认。",
+      "resetAll": "所有运行面配置已重置为默认。",
+      "resetFailed": "重置运行面配置失败。",
+      "loadErrorTitle": "无法加载当前表面覆盖配置",
+      "loadErrorSaveBlocked": "在配置成功加载之前已禁用保存，以防止覆盖现有配置。",
+      "reloadLatest": "重新加载最新配置"
+    },
+    "toasts": {
+      "reconciled": "已校验 {{checked}} 条部署指针（更新 {{updated}} 条）。",
+      "undeployed": "已从 {{target}} 取消部署 {{skill}}。",
+      "forgotten": "已遗忘 {{skill}} 的部署记录（未修改磁盘）。",
+      "relinked": "已重新链接 {{skill}} 到目标。",
+      "brokenLinkRemoved": "已移除 {{skill}} 的损坏链接。",
+      "targetScanned": "已扫描 {{target}}。",
+      "targetScanOffline": "已跳过 {{target}}：目标离线（{{reason}}）。",
+      "targetScanPartial": "仅部分扫描了 {{target}}（{{reason}}）。",
+      "reconciledWithWarnings": "已核对 {{checked}} 个部署指针（更新 {{updated}} 个），另有 {{skipped}} 个跳过目标和 {{warnings}} 条警告：{{details}}"
+    },
+    "errors": {
+      "bannerTitle": "无法加载实际加载报告",
+      "loadSurfacesFailed": "加载 Agent 运行面失败。",
+      "evaluateFailed": "评估实际加载失败。",
+      "reconcileFailed": "校验部署指针失败。",
+      "remediationFailed": "修复操作失败。"
+    }
+  },
+  "installSkills": {
+    "unifiedScan": {
+      "note": "仅扫描可达的已注册目标；已自动排除内置、已忽略、外部托管和已停止的 WSL 条目。"
+    }
   }
 }

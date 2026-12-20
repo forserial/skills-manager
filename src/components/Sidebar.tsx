@@ -4,6 +4,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   LayoutDashboard,
   Layers,
+  Gauge,
   Globe,
   Download,
   CloudUpload,
@@ -197,6 +198,11 @@ export function Sidebar() {
   const NAV_ITEMS = [
     { name: t("sidebar.dashboard"), path: "/", icon: LayoutDashboard },
     { name: t("sidebar.mySkills"), path: "/my-skills", icon: Layers },
+    {
+      name: t("sidebar.effectiveLoad", { defaultValue: "Effective Load" }),
+      path: "/effective-load",
+      icon: Gauge,
+    },
     { name: t("sidebar.installSkills"), path: "/install", icon: Download },
     { name: t("sidebar.backup"), path: "/backup", icon: CloudUpload },
     { name: t("sidebar.health"), path: "/health", icon: HeartPulse },

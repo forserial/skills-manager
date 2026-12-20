@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use super::error::{AppError, TargetConflictDetail};
 use super::hermes_profiles;
 use super::skill_store::SkillStore;
 use super::target_registry::{
@@ -160,6 +161,10 @@ pub struct AgentSurfaceSpec {
     pub honors_disable_model_invocation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<TokenBudgetSpec>,
+    /// Unoverridden base visibility before `surface_readset_overrides` is applied
+    /// (`false` for built-ins/adapters; `target.hidden` for target-projected surfaces).
+    #[serde(default)]
+    pub default_hidden: bool,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
@@ -310,8 +315,55 @@ pub fn save_surface_overrides(
     store.set_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, &serialized)
 }
 
+/// Validate and atomically persist device-local surface read-set overrides in
+/// SQLite `settings` using an optional expected-snapshot compare-and-swap
+/// (`CODEX-W8-W3-4`).
+///
+/// When `check_expected_raw` is `true`, reads `settings["surface_readset_overrides"]`
+/// inside an atomic `BEGIN IMMEDIATE` write transaction (`SkillStore::update_setting`),
+/// normalizes absent (`None` or `Some("")`) -> `None`, and refuses with
+/// `ErrorKind::TargetConflict` without writing if another writer modified the setting.
+pub fn save_surface_overrides_checked(
+    store: &SkillStore,
+    overrides: &SurfaceOverridesMap,
+    check_expected_raw: bool,
+    expected_raw_json: Option<&str>,
+) -> std::result::Result<(), AppError> {
+    validate_surface_overrides(overrides).map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+    let serialized = serde_json::to_string(overrides)
+        .map_err(|err| AppError::internal(format!("Failed to serialize surface_readset_overrides: {err}")))?;
+
+    if !check_expected_raw {
+        return store
+            .set_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, &serialized)
+            .map_err(AppError::db);
+    }
+
+    let expected_norm = expected_raw_json.filter(|s| !s.is_empty());
+    let outcome = store
+        .update_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, |current| {
+            let current_norm = current.as_deref().filter(|s| !s.is_empty());
+            if current_norm != expected_norm {
+                return Err(AppError::target_conflict(
+                    "Surface overrides were modified concurrently; reload latest settings before saving",
+                    vec![TargetConflictDetail {
+                        path: SURFACE_READSET_OVERRIDES_SETTING_KEY.to_string(),
+                        reason: "concurrent modification detected".to_string(),
+                    }],
+                ));
+            }
+            Ok((Some(serialized.clone()), ()))
+        })
+        .map_err(AppError::db)?;
+    outcome
+}
+
 /// Reset surface read-set overrides for a single `surface_id`, or clear all overrides
 /// when `surface_id` is `None`.
+///
+/// Executes atomically inside `SkillStore::update_setting` (`BEGIN IMMEDIATE`) so
+/// resetting one surface cannot lose a concurrent override written to a sibling
+/// surface (`CODEX-W8-W3-4`).
 pub fn reset_surface_overrides(store: &SkillStore, surface_id: Option<&str>) -> Result<()> {
     match surface_id {
         Some(id) => {
@@ -319,11 +371,26 @@ pub fn reset_surface_overrides(store: &SkillStore, surface_id: Option<&str>) -> 
             if trimmed.is_empty() || id != trimmed || trimmed.chars().any(char::is_control) {
                 bail!("Invalid surface_id in reset_surface_overrides: {id:?}");
             }
-            let mut overrides = load_surface_overrides(store)?;
-            overrides.remove(trimmed);
-            save_surface_overrides(store, &overrides)
+            store
+                .update_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, |current| {
+                    let mut overrides = match current.as_deref().map(str::trim) {
+                        Some(raw) if !raw.is_empty() => parse_surface_overrides_json(raw)?,
+                        _ => SurfaceOverridesMap::new(),
+                    };
+                    overrides.remove(trimmed);
+                    let serialized = serde_json::to_string(&overrides)
+                        .context("Failed to serialize surface_readset_overrides")?;
+                    Ok::<_, anyhow::Error>((Some(serialized), ()))
+                })??;
+            Ok(())
         }
-        None => store.set_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, "{}"),
+        None => {
+            store
+                .update_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, |_current| {
+                    Ok::<_, anyhow::Error>((Some("{}".to_string()), ()))
+                })??;
+            Ok(())
+        }
     }
 }
 
@@ -488,6 +555,7 @@ pub fn list_agent_surfaces(
             prompt_format: PromptListingFormat::NameDescPath,
             honors_disable_model_invocation: false,
             token_budget: None,
+            default_hidden: target.hidden,
             hidden: target.hidden,
             is_builtin: false,
         };
@@ -661,6 +729,7 @@ pub(crate) fn get_agent_surface_with_targets(
                     prompt_format: PromptListingFormat::NameDescPath,
                     honors_disable_model_invocation: false,
                     token_budget: None,
+                    default_hidden: target.hidden,
                     hidden: target.hidden,
                     is_builtin: false,
                 });
@@ -869,6 +938,7 @@ fn build_builtin_surface_by_id(
             prompt_format: PromptListingFormat::NameDescPath,
             honors_disable_model_invocation: false,
             token_budget: Some(agy_budget()),
+            default_hidden: false,
             hidden: false,
             is_builtin: true,
         }),
@@ -893,6 +963,7 @@ fn build_builtin_surface_by_id(
             prompt_format: PromptListingFormat::NameDescPath,
             honors_disable_model_invocation: false,
             token_budget: Some(agy_budget()),
+            default_hidden: false,
             hidden: false,
             is_builtin: true,
         }),
@@ -911,6 +982,7 @@ fn build_builtin_surface_by_id(
             prompt_format: PromptListingFormat::NameDescPath,
             honors_disable_model_invocation: false,
             token_budget: None,
+            default_hidden: false,
             hidden: false,
             is_builtin: true,
         }),
@@ -939,6 +1011,7 @@ fn build_builtin_surface_by_id(
             prompt_format: PromptListingFormat::CompactNamePath,
             honors_disable_model_invocation: true,
             token_budget: None,
+            default_hidden: false,
             hidden: false,
             is_builtin: true,
         }),
@@ -965,6 +1038,7 @@ fn build_builtin_surface_by_id(
             prompt_format: PromptListingFormat::NameDescPath,
             honors_disable_model_invocation: true,
             token_budget: None,
+            default_hidden: false,
             hidden: false,
             is_builtin: true,
         }),
@@ -978,6 +1052,7 @@ fn build_builtin_surface_by_id(
             prompt_format: PromptListingFormat::NameDescPath,
             honors_disable_model_invocation: false,
             token_budget: None,
+            default_hidden: false,
             hidden: false,
             is_builtin: true,
         }),
@@ -1042,6 +1117,7 @@ fn project_instance_surface(target: &DeploymentTargetRecord) -> AgentSurfaceSpec
         prompt_format,
         honors_disable_model_invocation,
         token_budget: None,
+        default_hidden: target.hidden,
         hidden: target.hidden,
         is_builtin: false,
     }
@@ -1093,6 +1169,7 @@ fn project_adapter_surface(
         prompt_format: PromptListingFormat::NameDescPath,
         honors_disable_model_invocation: false,
         token_budget: None,
+        default_hidden: false,
         hidden: false,
         is_builtin: false,
     }
@@ -1942,5 +2019,122 @@ mod tests {
             estimate_entry_listing_tokens(PromptListingFormat::CompactNamePath, "", "ignored", ""),
             0
         );
+    }
+
+    #[test]
+    fn w3_r4_default_hidden_preserves_unoverridden_base_visibility_across_overrides() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let hidden_hermes_dir = scratch.path().join("hermes-hidden-bot-skills");
+        std::fs::create_dir_all(&hidden_hermes_dir).unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:profile:hidden-bot".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("profile:hidden-bot".to_string()),
+                project_id: None,
+                display_name: "Hermes · hidden-bot".to_string(),
+                skills_dir: hidden_hermes_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "hermes_profile".to_string(),
+                enabled: true,
+                hidden: true,
+                created_at: 10,
+                updated_at: 10,
+            })
+            .unwrap();
+
+        // Without overrides: built-ins have default_hidden=false, hidden=false;
+        // target-hidden Hermes profile has default_hidden=true, hidden=true.
+        let initial_all = list_agent_surfaces(&store, true).unwrap();
+        let codex_initial = initial_all
+            .iter()
+            .find(|s| s.surface_id == "codex")
+            .expect("codex built-in surface");
+        assert!(!codex_initial.default_hidden);
+        assert!(!codex_initial.hidden);
+
+        let hermes_initial = initial_all
+            .iter()
+            .find(|s| s.surface_id == "hermes:profile:hidden-bot")
+            .expect("target-hidden hermes profile surface");
+        assert!(hermes_initial.default_hidden);
+        assert!(hermes_initial.hidden);
+
+        let visible_initial = list_agent_surfaces(&store, false).unwrap();
+        assert!(
+            !visible_initial
+                .iter()
+                .any(|s| s.surface_id == "hermes:profile:hidden-bot"),
+            "target-hidden Hermes profile must be excluded from visible surfaces by default"
+        );
+
+        // Apply opposite overrides: hide built-in `codex`, unhide target-hidden Hermes profile.
+        let mut overrides = SurfaceOverridesMap::new();
+        overrides.insert(
+            "codex".to_string(),
+            SurfaceOverrideConfig {
+                hidden: Some(true),
+                ceiling_tokens_override: None,
+                extra_read_roots: vec![],
+            },
+        );
+        overrides.insert(
+            "hermes:profile:hidden-bot".to_string(),
+            SurfaceOverrideConfig {
+                hidden: Some(false),
+                ceiling_tokens_override: None,
+                extra_read_roots: vec![],
+            },
+        );
+        save_surface_overrides(&store, &overrides).unwrap();
+
+        let overridden_all = list_agent_surfaces(&store, true).unwrap();
+        let codex_after = overridden_all
+            .iter()
+            .find(|s| s.surface_id == "codex")
+            .unwrap();
+        assert!(
+            !codex_after.default_hidden,
+            "default_hidden must stay false for built-in codex even when overridden hidden"
+        );
+        assert!(codex_after.hidden);
+
+        let hermes_after = overridden_all
+            .iter()
+            .find(|s| s.surface_id == "hermes:profile:hidden-bot")
+            .unwrap();
+        assert!(
+            hermes_after.default_hidden,
+            "default_hidden must stay true for target-hidden Hermes profile even when overridden visible"
+        );
+        assert!(!hermes_after.hidden);
+
+        let visible_after = list_agent_surfaces(&store, false).unwrap();
+        assert!(
+            visible_after
+                .iter()
+                .any(|s| s.surface_id == "hermes:profile:hidden-bot"),
+            "explicit hidden=false override must make target-hidden Hermes profile visible"
+        );
+        assert!(
+            !visible_after.iter().any(|s| s.surface_id == "codex"),
+            "explicit hidden=true override must hide built-in codex"
+        );
+
+        // get_agent_surface must preserve the same default_hidden contract.
+        let codex_single = get_agent_surface(&store, "codex").unwrap().unwrap();
+        assert!(!codex_single.default_hidden);
+        assert!(codex_single.hidden);
+        let hermes_single = get_agent_surface(&store, "hermes:profile:hidden-bot")
+            .unwrap()
+            .unwrap();
+        assert!(hermes_single.default_hidden);
+        assert!(!hermes_single.hidden);
     }
 }

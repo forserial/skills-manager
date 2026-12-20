@@ -207,7 +207,15 @@ impl ContainingTargetGuard {
 
         for entry in &mut self.entries {
             let lexically_inside =
-                target_registry::strip_lexical_prefix(source_path, &entry.effective_root).is_some();
+                target_registry::strip_lexical_prefix(source_path, &entry.effective_root)
+                    .is_some()
+                    || (target_registry::is_wsl_unc_path(source_path)
+                        && target_registry::is_wsl_unc_path(&entry.effective_root)
+                        && target_registry::strip_lexical_prefix(
+                            &skill_identity::canonical_wsl_or_local_dir_key(source_path),
+                            &skill_identity::canonical_wsl_or_local_dir_key(&entry.effective_root),
+                        )
+                        .is_some());
             let physically_inside = if lexically_inside
                 || skill_identity::is_offline_or_stopped_wsl_path(&entry.effective_root).is_some()
             {
@@ -1434,6 +1442,173 @@ mod tests {
         assert!(
             bad_accesses.is_empty(),
             "expected zero accesses to offline_root, got: {bad_accesses:?}"
+        );
+    }
+
+    #[test]
+    fn w3c_aliased_home_scan_excludes_offline_incomplete_and_avoids_duplicate_seed() {
+        use super::{
+            import_all_discovered_unlocked, import_existing_skill_unlocked,
+            scan_local_skills_internal,
+        };
+        use crate::commands::inbox::register_agent_instance_target_internal;
+        use crate::core::central_repo;
+        use crate::core::skill_identity::{FsAccessLogGuard, OfflineRootGuard};
+        use crate::core::skill_store::SkillStore;
+        use crate::core::target_registry;
+        use std::fs;
+
+        let scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        // Reproduce macOS `/var -> /private/var` and Windows CI 8.3 short paths
+        // (`RUNNER~1 -> runneradmin`) deterministically with an `alias_home -> real_home`
+        // directory junction/symlink.
+        let real_home = scratch.path().join("real-home");
+        let alias_home = scratch.path().join("alias-home");
+        fs::create_dir_all(&real_home).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
+                junction::create(&real_home, &alias_home).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_home, &alias_home).unwrap();
+        }
+        central_repo::set_test_home_dir_override(Some(alias_home.clone()));
+
+        let alias_offline_root = alias_home.join("simulated-wsl-root");
+        let real_offline_root = real_home.join("simulated-wsl-root");
+        let offline_skill = alias_offline_root.join("wsl-authored");
+        fs::create_dir_all(&offline_skill).unwrap();
+        fs::write(
+            offline_skill.join("SKILL.md"),
+            "---\nname: wsl-authored\ndescription: wsl skill\n---\n# wsl\n",
+        )
+        .unwrap();
+
+        // Registration canonicalizes `alias_offline_root` to `real_offline_root`.
+        register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:alias-offline",
+            "Hermes (alias-offline)",
+            &alias_offline_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        let online_scan = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(online_scan.skills_found, 1);
+
+        // Seed an incomplete target whose `.hub` links to the aliased offline root.
+        let incomplete_root = alias_home.join("incomplete-local-root");
+        let incomplete_skill = incomplete_root.join("incomplete-authored");
+        fs::create_dir_all(&incomplete_skill).unwrap();
+        fs::write(
+            incomplete_skill.join("SKILL.md"),
+            "---\nname: incomplete-authored\ndescription: incomplete\n---\n# inc\n",
+        )
+        .unwrap();
+        let hub_link = incomplete_root.join(".hub");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&alias_offline_root, &hub_link).is_err() {
+                junction::create(&alias_offline_root, &hub_link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&alias_offline_root, &hub_link).unwrap();
+        }
+        register_agent_instance_target_internal(
+            &store,
+            "hermes",
+            "profile:alias-incomplete",
+            "Hermes (alias-incomplete)",
+            &incomplete_root.to_string_lossy(),
+            true,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        // Also register an existing Claude skills root via `real_home` so
+        // `ensure_installed_global_scan_targets` under `alias_home` must not double-seed it.
+        let real_claude_skills = real_home.join(".claude").join("skills");
+        fs::create_dir_all(&real_claude_skills).unwrap();
+        register_agent_instance_target_internal(
+            &store,
+            "claude_code",
+            "profile:existing-claude",
+            "Existing Claude",
+            &real_claude_skills.to_string_lossy(),
+            false,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+
+        let _offline_guard = OfflineRootGuard::new(vec![alias_offline_root.clone()]);
+        let access_log = FsAccessLogGuard::start();
+
+        let offline_scan = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(
+            offline_scan.skills_found, 0,
+            "aliased offline and incomplete targets must both yield 0 skills"
+        );
+        assert!(
+            store
+                .get_deployment_target("global:claude_code")
+                .unwrap()
+                .is_none(),
+            "ensure_installed_global_scan_targets must not double-seed a root already covered via real_home"
+        );
+
+        // ContainingTargetGuard must block direct import via BOTH alias and real paths.
+        let real_incomplete_skill = real_home
+            .join("incomplete-local-root")
+            .join("incomplete-authored");
+        assert!(
+            import_existing_skill_unlocked(
+                &store,
+                incomplete_skill.to_string_lossy().to_string(),
+                None
+            )
+            .is_err(),
+            "direct import via alias path must be blocked by incomplete target"
+        );
+        assert!(
+            import_existing_skill_unlocked(
+                &store,
+                real_incomplete_skill.to_string_lossy().to_string(),
+                None
+            )
+            .is_err(),
+            "direct import via canonical real path must be blocked by incomplete target"
+        );
+
+        import_all_discovered_unlocked(&store).unwrap();
+        assert!(store.get_all_skills().unwrap().is_empty());
+
+        let alias_off_str = alias_offline_root.to_string_lossy();
+        let real_off_str = real_offline_root.to_string_lossy();
+        let touched_offline: Vec<_> = access_log
+            .snapshot()
+            .into_iter()
+            .filter(|p| {
+                let ps = p.to_string_lossy();
+                target_registry::same_platform_path(&ps, &alias_off_str)
+                    || target_registry::strip_lexical_prefix(&ps, &alias_off_str).is_some()
+                    || target_registry::same_platform_path(&ps, &real_off_str)
+                    || target_registry::strip_lexical_prefix(&ps, &real_off_str).is_some()
+            })
+            .collect();
+        assert!(
+            touched_offline.is_empty(),
+            "zero OS syscalls may touch offline root via alias or real path: {touched_offline:?}"
         );
     }
 }

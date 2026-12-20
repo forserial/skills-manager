@@ -28,7 +28,6 @@ use crate::core::skill_store::{SkillRecord, SkillStore, SkillTargetRecord};
 use crate::core::skill_update_merge::exposure::{
     ensure_replacement_keeps_local_only, CheckFiles,
 };
-#[cfg(test)]
 use crate::core::target_registry::hermes_profiles;
 use crate::core::target_registry::{
     self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetKind, UserDisposition,
@@ -133,6 +132,22 @@ pub struct BatchTargetDeployOutcome {
     pub target_id: String,
     pub deployed: Vec<TargetDeployOutcome>,
     pub failed: Vec<BatchTargetDeployFailure>,
+}
+
+/// Authoritative effective deploy mode & non-waking reachability descriptor for
+/// one registered deployment target (`CODEX-W8-W3-15`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetDeployDescriptorDto {
+    pub target_id: String,
+    /// `"symlink"` | `"copy"`.
+    pub effective_sync_mode: String,
+    /// `"override"` | `"wsl_copy_only"` | `"hermes_default_copy"` | `"global_setting"`.
+    pub mode_source: String,
+    pub is_wsl: bool,
+    /// `"online"` | `"offline"` | `"unknown"`.
+    pub reachability: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability_reason: Option<String>,
 }
 
 fn error_kind_label(kind: &ErrorKind) -> &'static str {
@@ -1076,6 +1091,777 @@ pub fn batch_deploy_to_target(
         target_id: target.id,
         deployed,
         failed,
+    })
+}
+
+fn query_running_wsl_distros_status() -> Option<Vec<String>> {
+    #[cfg(test)]
+    {
+        Some(hermes_profiles::running_wsl_distros())
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        let output = crate::core::process::hidden_command("wsl.exe")
+            .env("WSL_UTF8", "1")
+            .args(["-l", "--running", "-q"])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                Some(hermes_profiles::parse_wsl_running_output(&out.stdout))
+            }
+            _ => None,
+        }
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        Some(Vec::new())
+    }
+}
+
+/// Compute effective sync mode, mode source, and strictly non-waking
+/// reachability for every registered `deployment_targets` row (`CODEX-W8-W3-15`).
+pub fn list_target_deploy_descriptors(
+    store: &SkillStore,
+) -> Result<Vec<TargetDeployDescriptorDto>, AppError> {
+    let targets = store.list_deployment_targets().map_err(AppError::db)?;
+    let tool_settings = store
+        .in_read_transaction(tool_adapters::GlobalToolSettingsSnapshot::read_in_conn)
+        .map_err(AppError::db)?;
+    let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
+    let mut cached_running_wsl: Option<Option<Vec<String>>> = None;
+
+    let mut out = Vec::with_capacity(targets.len());
+    for target in &targets {
+        let effective_skills_dir =
+            effective_target_skills_dir_from_settings(&tool_settings, target);
+        let is_wsl = target_registry::is_wsl_unc_path(&effective_skills_dir);
+        let symlink_unsupported = safety::unsupported_symlink_target_reason(store, target);
+
+        let (effective_sync_mode, mode_source) = if is_wsl {
+            ("copy", "wsl_copy_only")
+        } else if symlink_unsupported.is_some() {
+            ("copy", "override")
+        } else if target.kind == TargetKind::GlobalAgent {
+            let mode =
+                sync_engine::sync_mode_for_tool(&target.agent_key, configured_mode.as_deref());
+            (mode.as_str(), "global_setting")
+        } else if let Some(raw_override) = target
+            .sync_mode_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mode = parse_explicit_mode(raw_override).unwrap_or(sync_engine::SyncMode::Copy);
+            (mode.as_str(), "override")
+        } else if target.agent_key == "hermes" && target.kind == TargetKind::AgentInstance {
+            ("copy", "hermes_default_copy")
+        } else {
+            let mode = sync_engine::configured_sync_mode(configured_mode.as_deref());
+            (mode.as_str(), "global_setting")
+        };
+
+        let (reachability, reachability_reason) = if effective_skills_dir.trim().is_empty() {
+            (
+                "offline".to_string(),
+                Some("Target skills directory is empty".to_string()),
+            )
+        } else if is_wsl {
+            let distro = target_registry::wsl_distro_from_unc_path(&effective_skills_dir)
+                .unwrap_or_else(|| "wsl".to_string());
+            let running_status =
+                cached_running_wsl.get_or_insert_with(query_running_wsl_distros_status);
+            match running_status {
+                None => (
+                    "unknown".to_string(),
+                    Some("Could not query running WSL distributions".to_string()),
+                ),
+                Some(running)
+                    if !running
+                        .iter()
+                        .any(|item| item.eq_ignore_ascii_case(&distro)) =>
+                {
+                    (
+                        "offline".to_string(),
+                        Some(format!("WSL distribution '{distro}' is stopped")),
+                    )
+                }
+                Some(_) => {
+                    if let Some(reason) =
+                        skill_identity::is_offline_or_stopped_wsl_path(&effective_skills_dir)
+                    {
+                        ("offline".to_string(), Some(reason))
+                    } else {
+                        match skill_identity::resolve_path_non_waking(
+                            Path::new(&effective_skills_dir),
+                            true,
+                            false,
+                        ) {
+                            NonWakingPathStatus::Resolved { is_dir: true, .. }
+                            | NonWakingPathStatus::MissingTail { .. } => {
+                                ("online".to_string(), None)
+                            }
+                            NonWakingPathStatus::UnavailableOffline { reason } => {
+                                ("offline".to_string(), Some(reason))
+                            }
+                            NonWakingPathStatus::Resolved { is_dir: false, .. } => (
+                                "offline".to_string(),
+                                Some("Target skills path is not a directory".to_string()),
+                            ),
+                            NonWakingPathStatus::Broken { .. } => (
+                                "offline".to_string(),
+                                Some("Target skills path is a broken symlink".to_string()),
+                            ),
+                            NonWakingPathStatus::HopLimitOrLoop { .. } => (
+                                "offline".to_string(),
+                                Some("Target skills path exceeded symlink hop limit".to_string()),
+                            ),
+                            NonWakingPathStatus::IoError(msg) => ("offline".to_string(), Some(msg)),
+                        }
+                    }
+                }
+            }
+        } else if let Some(reason) =
+            skill_identity::is_offline_or_stopped_wsl_path(&effective_skills_dir)
+        {
+            ("offline".to_string(), Some(reason))
+        } else {
+            match skill_identity::resolve_path_non_waking(
+                Path::new(&effective_skills_dir),
+                true,
+                false,
+            ) {
+                NonWakingPathStatus::Resolved { is_dir: true, .. } => ("online".to_string(), None),
+                NonWakingPathStatus::MissingTail {
+                    existing_ancestor,
+                    tail,
+                } => {
+                    let parent_exists = tail.components().count() <= 1
+                        || (matches!(
+                            target.kind,
+                            TargetKind::SharedDir | TargetKind::GlobalAgent
+                        ) && existing_ancestor.parent().is_some());
+                    if parent_exists {
+                        ("online".to_string(), None)
+                    } else {
+                        (
+                            "offline".to_string(),
+                            Some(format!(
+                                "Target directory '{}' is missing on disk",
+                                effective_skills_dir
+                            )),
+                        )
+                    }
+                }
+                NonWakingPathStatus::UnavailableOffline { reason } => {
+                    ("offline".to_string(), Some(reason))
+                }
+                NonWakingPathStatus::Resolved { is_dir: false, .. } => (
+                    "offline".to_string(),
+                    Some("Target skills path is not a directory".to_string()),
+                ),
+                NonWakingPathStatus::Broken { .. } => (
+                    "offline".to_string(),
+                    Some("Target skills path is a broken symlink".to_string()),
+                ),
+                NonWakingPathStatus::HopLimitOrLoop { .. } => (
+                    "offline".to_string(),
+                    Some("Target skills path exceeded symlink hop limit".to_string()),
+                ),
+                NonWakingPathStatus::IoError(msg) => ("offline".to_string(), Some(msg)),
+            }
+        };
+
+        out.push(TargetDeployDescriptorDto {
+            target_id: target.id.clone(),
+            effective_sync_mode: effective_sync_mode.to_string(),
+            mode_source: mode_source.to_string(),
+            is_wsl,
+            reachability,
+            reachability_reason,
+        });
+    }
+
+    Ok(out)
+}
+
+fn normalize_witness_path_exact(raw: &str, is_windows: bool) -> String {
+    let trimmed = raw.trim();
+    if is_windows {
+        let cleaned =
+            crate::core::ownership_classifier::clean_link_target_display(Path::new(trimmed));
+        let slashed = cleaned.replace('\\', "/");
+        let is_unc = slashed.starts_with("//");
+        let stripped = slashed.trim_end_matches('/');
+        if stripped.is_empty() {
+            return if is_unc { "//".to_string() } else { "/".to_string() };
+        }
+        let bytes = stripped.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return format!("{stripped}/");
+        }
+        stripped.to_string()
+    } else {
+        let stripped = trimmed.trim_end_matches('/');
+        if stripped.is_empty() && trimmed.starts_with('/') {
+            "/".to_string()
+        } else {
+            stripped.to_string()
+        }
+    }
+}
+
+fn link_target_matches_witness(expected: &str, raw_link: &str, clean_link: &str) -> bool {
+    let expected_norm = normalize_witness_path_exact(expected, cfg!(windows));
+    let raw_norm = normalize_witness_path_exact(raw_link, cfg!(windows));
+    let clean_norm = normalize_witness_path_exact(clean_link, cfg!(windows));
+    expected_norm == raw_norm || expected_norm == clean_norm
+}
+
+/// Safely repair a tracked deployment whose on-disk slot is currently a
+/// foreign-replaced or dangling symlink/junction (`CODEX-W8-W3-7`, `AGY-W8-W3-5`).
+///
+/// Refuses real directories, regular files, missing slots, protected entries,
+/// and changed link witnesses under `TargetMutationLock` (`RepoLock` -> sorted
+/// target locks). Atomically swaps ONLY the symlink/junction so the foreign
+/// destination directory that the old link pointed to is 100% preserved.
+pub fn relink_tracked_deployment(
+    store: &SkillStore,
+    deployment_id: &str,
+    expected_link_target: Option<&str>,
+    expect_broken_link: Option<bool>,
+) -> Result<TargetDeployOutcome, AppError> {
+    let dep_preview = store
+        .get_deployment(deployment_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Deployment not found: {deployment_id}")))?;
+
+    let (_lock, snapshot, skill) = acquire_target_lock_and_reload(
+        store,
+        &dep_preview.target_id,
+        &dep_preview.skill_id,
+        "re-link tracked deployment",
+    )?;
+
+    let dep = store
+        .get_deployment(deployment_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found(format!("Deployment not found: {deployment_id}")))?;
+    if dep.target_id != snapshot.target.id || dep.skill_id != skill.id {
+        return Err(conflict_single(
+            Path::new(&dep.target_path),
+            "deployment changed concurrently",
+            "Deployment record changed concurrently; refresh first",
+        ));
+    }
+
+    let target = &snapshot.target;
+    if !target.enabled {
+        return Err(conflict_single(
+            Path::new(&dep.target_path),
+            "target is paused",
+            "Target is paused; enable it before re-linking",
+        ));
+    }
+
+    let expected_link_target = expected_link_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            conflict_single(
+                Path::new(&dep.target_path),
+                "missing observed link target witness",
+                "Re-link requires observed link target and broken-state witnesses; refresh first",
+            )
+        })?;
+    let expect_broken_link = expect_broken_link.ok_or_else(|| {
+        conflict_single(
+            Path::new(&dep.target_path),
+            "missing broken-state witness",
+            "Re-link requires observed link target and broken-state witnesses; refresh first",
+        )
+    })?;
+
+    let effective_skills_dir =
+        preflight_and_resolve_target_skills_dir(&snapshot.tool_settings, target, false)?;
+    let skills_root = Path::new(&effective_skills_dir);
+    let relative_path = safety::validate_relative_path(&dep.relative_path)
+        .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+    let central_dir = safety::validated_library_dir(&skill.name, &skill.central_path)
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+
+    let recorded_raw = dep.target_path.trim();
+    if recorded_raw.is_empty() || recorded_raw.starts_with("global://") {
+        return Err(conflict_single(
+            Path::new(&dep.target_path),
+            "recorded deployment path is missing or unresolved",
+            "Recorded deployment path differs from current target root; refresh first",
+        ));
+    }
+    if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(recorded_raw) {
+        return Err(conflict_single(
+            Path::new(recorded_raw),
+            "recorded path offline",
+            reason,
+        ));
+    }
+
+    let current_slot = safety::join_rel_segments(skills_root, &relative_path);
+    let recorded_slot = Path::new(recorded_raw);
+    let slot = safety::validated_target_path_under_root(
+        &target.id,
+        "skills_dir",
+        &effective_skills_dir,
+        &relative_path,
+        recorded_raw,
+    )
+    .map_err(|err| {
+        conflict_single(
+            recorded_slot,
+            "recorded deployment path differs from current target root",
+            format!("Recorded deployment path differs from current target root; refresh first ({err:#})"),
+        )
+    })?;
+
+    deployment_diagnostics::ensure_deploy_destination_outside_central_library(
+        &slot,
+        skills_root,
+        None,
+    )
+    .map_err(|err| {
+        conflict_single(
+            &slot,
+            "overlaps central library storage",
+            format!("{err:#}"),
+        )
+    })?;
+    deployment_diagnostics::ensure_removal_preserves_central_library(&slot, None).map_err(
+        |err| {
+            conflict_single(
+                &slot,
+                "overlaps central library storage",
+                format!("{err:#}"),
+            )
+        },
+    )?;
+
+    // Non-waking leaf check: BOTH current target slot and recorded deployment
+    // path MUST currently resolve to the exact same symlink/junction on disk.
+    let resolve_link_slot = |path: &Path| -> Result<PathBuf, AppError> {
+        match skill_identity::resolve_path_non_waking(path, false, true) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind: sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction,
+                ..
+            } => Ok(resolved_path),
+            NonWakingPathStatus::Resolved { .. } | NonWakingPathStatus::MissingTail { .. } => {
+                Err(conflict_single(
+                    path,
+                    "slot is not a symlink or junction",
+                    "Slot is not a symlink or junction on disk; move any real directory aside or Forget Record",
+                ))
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                Err(conflict_single(path, "target offline", reason))
+            }
+            NonWakingPathStatus::Broken { .. }
+            | NonWakingPathStatus::HopLimitOrLoop { .. }
+            | NonWakingPathStatus::IoError(_) => Err(conflict_single(
+                path,
+                "slot path inaccessible",
+                format!("Cannot re-link '{}': slot path is inaccessible", path.display()),
+            )),
+        }
+    };
+
+    let resolved_link_path = resolve_link_slot(&current_slot)?;
+    let resolved_recorded_path = resolve_link_slot(recorded_slot)?;
+    // Fail closed (`CODEX-W8-W3-7`): require affirmative no-follow OS
+    // `PhysicalEntryId` equality for the occupied link slot itself (zero
+    // case-folded path-string fallback).
+    let same_slot = matches!(
+        (
+            skill_identity::physical_entry_id_no_follow(&resolved_recorded_path),
+            skill_identity::physical_entry_id_no_follow(&resolved_link_path),
+        ),
+        (Some(rec_link_id), Some(cur_link_id)) if rec_link_id == cur_link_id
+    );
+    if !same_slot {
+        return Err(conflict_single(
+            recorded_slot,
+            "recorded deployment path differs from current target root",
+            "Recorded deployment path differs from current target root; refresh first",
+        ));
+    }
+
+    // Enforce protection guard on this target and any physically sharing roots.
+    check_target_protection_guard(
+        &effective_skills_dir,
+        &target.display_name,
+        &relative_path,
+        &slot,
+        &central_dir,
+        &skill,
+        "re-link",
+    )?;
+    let all_targets: Vec<DeploymentTargetRecord> = snapshot
+        .all_targets_with_epochs
+        .iter()
+        .map(|(t, _)| t.clone())
+        .collect();
+    for other in &all_targets {
+        if other.id == target.id {
+            continue;
+        }
+        let other_root = effective_target_skills_dir_from_settings(&snapshot.tool_settings, other);
+        if !other_root.trim().is_empty()
+            && other_root != effective_skills_dir
+            && skill_identity::same_physical_dir_root_non_waking(
+                Path::new(&other_root),
+                skills_root,
+            )
+        {
+            check_target_protection_guard(
+                &other_root,
+                &other.display_name,
+                &relative_path,
+                &slot,
+                &central_dir,
+                &skill,
+                "re-link",
+            )?;
+        }
+    }
+
+    // Verify mandatory observed link destination witness under lock.
+    let raw_link_target = std::fs::read_link(&resolved_link_path)
+        .map_err(|err| AppError::io(format!("Failed to read link '{}': {err}", slot.display())))?;
+    let raw_link_str = raw_link_target.to_string_lossy().to_string();
+    let clean_link_str =
+        crate::core::ownership_classifier::clean_link_target_display(&raw_link_target);
+
+    if !link_target_matches_witness(expected_link_target, &raw_link_str, &clean_link_str) {
+        return Err(conflict_single(
+            &slot,
+            "observed link target changed",
+            "Observed link target changed since inspection; refresh first",
+        ));
+    }
+
+    let follow_status = skill_identity::resolve_path_non_waking(&resolved_link_path, true, false);
+    if expect_broken_link {
+        match follow_status {
+            NonWakingPathStatus::Broken { .. } => {}
+            NonWakingPathStatus::Resolved { .. } => {
+                return Err(conflict_single(
+                    &slot,
+                    "link is no longer broken",
+                    "Link is no longer broken; refresh first",
+                ));
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return Err(conflict_single(&slot, "link target offline", reason));
+            }
+            NonWakingPathStatus::MissingTail { .. }
+            | NonWakingPathStatus::HopLimitOrLoop { .. }
+            | NonWakingPathStatus::IoError(_) => {
+                return Err(conflict_single(
+                    &slot,
+                    "link status changed",
+                    "Could not verify broken link state; refresh first",
+                ));
+            }
+        }
+    } else {
+        match follow_status {
+            NonWakingPathStatus::Resolved {
+                resolved_path: target_dest,
+                ..
+            } => {
+                let expected_dest_path = skill_identity::resolve_link_target_lexical(
+                    &resolved_link_path,
+                    Path::new(expected_link_target),
+                );
+                if let NonWakingPathStatus::Resolved {
+                    resolved_path: expected_resolved,
+                    ..
+                } = skill_identity::resolve_path_non_waking(&expected_dest_path, true, false)
+                {
+                    let live_target_matches = matches!(
+                        (
+                            skill_identity::physical_entry_id_no_follow(&target_dest),
+                            skill_identity::physical_entry_id_no_follow(&expected_resolved),
+                        ),
+                        (Some(live_id), Some(exp_id)) if live_id == exp_id
+                    );
+                    if !live_target_matches {
+                        return Err(conflict_single(
+                            &slot,
+                            "observed link target changed",
+                            "Observed link target changed since inspection; refresh first",
+                        ));
+                    }
+                }
+                if skill_identity::same_physical_entry_non_waking(&target_dest, &central_dir) {
+                    return Err(conflict_single(
+                        &slot,
+                        "already pointing to central skill directory",
+                        "Deployment link already points to the central skill directory; refresh first",
+                    ));
+                }
+            }
+            NonWakingPathStatus::Broken { .. } | NonWakingPathStatus::MissingTail { .. } => {
+                return Err(conflict_single(
+                    &slot,
+                    "foreign link destination is no longer present",
+                    "Foreign link destination is no longer present; refresh first",
+                ));
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return Err(conflict_single(&slot, "link target offline", reason));
+            }
+            NonWakingPathStatus::HopLimitOrLoop { .. } | NonWakingPathStatus::IoError(_) => {
+                return Err(conflict_single(
+                    &slot,
+                    "foreign link destination could not be verified",
+                    "Foreign link destination could not be verified; refresh first",
+                ));
+            }
+        }
+    }
+
+    // Preserve the recorded mode when supported; enforce copy-only targets.
+    let is_wsl = target_registry::is_wsl_unc_path(&effective_skills_dir);
+    let symlink_unsupported = safety::unsupported_symlink_target_reason(store, target).is_some();
+    let desired_mode = if is_wsl || symlink_unsupported || dep.mode.eq_ignore_ascii_case("copy") {
+        sync_engine::SyncMode::Copy
+    } else {
+        sync_engine::SyncMode::Symlink
+    };
+    let fallback = link_fallback_for_shared_root(
+        &all_targets,
+        &snapshot.tool_settings,
+        target,
+        &effective_skills_dir,
+    );
+
+    let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&effective_skills_dir);
+    let all_deployments = skill_identity::list_all_deployments_from_store(store)?;
+    let mut sibling_deps: Vec<DeploymentRecord> = Vec::new();
+    for other_dep in &all_deployments {
+        if other_dep.id == dep.id || other_dep.target_id == target.id {
+            continue;
+        }
+        if other_dep.skill_id == skill.id
+            && skill_identity::same_physical_entry_non_waking(
+                Path::new(&other_dep.target_path),
+                &slot,
+            )
+        {
+            sibling_deps.push(other_dep.clone());
+        }
+    }
+
+    let sibling_target_ids: Vec<String> =
+        sibling_deps.iter().map(|s| s.target_id.clone()).collect();
+    let fences = build_target_fences_from_snapshot(&snapshot, true, &sibling_target_ids)?;
+
+    // Phase 1: stage & atomically swap ONLY the link at `slot`.
+    // Passing `TargetState::ForeignLink` guarantees finalization deletes only
+    // the backed-up link and never touches the foreign destination directory.
+    file_watcher::mute_self_writes(skills_root);
+    file_watcher::mute_self_writes(&slot);
+    let (publication, actual_mode, tree_oid) = publish_fresh_entry(
+        &central_dir,
+        &slot,
+        skills_root,
+        &relative_path,
+        desired_mode,
+        fallback,
+        sync_engine::TargetState::ForeignLink,
+    )?;
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let source_hash = content_hash::hash_directory(&central_dir)
+        .ok()
+        .or_else(|| skill.content_hash.clone());
+
+    // Phase 2: pin `baselines.git` refs if copy mode.
+    let mut ref_pins: Vec<(String, CommittedRefPin)> = Vec::new();
+    if actual_mode == sync_engine::SyncMode::Copy {
+        if let Some(oid) = tree_oid.as_deref() {
+            let mut pin_ids: Vec<String> = vec![dep.id.clone()];
+            for sib in &sibling_deps {
+                if !pin_ids.contains(&sib.id) {
+                    pin_ids.push(sib.id.clone());
+                }
+            }
+            for pid in pin_ids {
+                match CommittedRefPin::pin(&pid, oid) {
+                    Ok(pin) => ref_pins.push((pid, pin)),
+                    Err(err) => {
+                        let mut rb_notes = Vec::new();
+                        for (prev_id, prev_pin) in ref_pins {
+                            if let Err(rb_err) = prev_pin.rollback() {
+                                rb_notes.push(format!("pin '{prev_id}': {rb_err:#}"));
+                            }
+                        }
+                        if let Err(rb_err) = publication.rollback() {
+                            rb_notes.push(format!("{rb_err:#}"));
+                        }
+                        return Err(attach_rollback_notes(
+                            AppError::io(format!("{err:#}")),
+                            rb_notes,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let updated_record = DeploymentRecord {
+        id: dep.id.clone(),
+        skill_id: skill.id.clone(),
+        target_id: target.id.clone(),
+        relative_path: relative_path.clone(),
+        target_path: slot.to_string_lossy().to_string(),
+        mode: actual_mode.as_str().to_string(),
+        enabled: true,
+        status: "ok".to_string(),
+        synced_at: Some(now),
+        last_error: None,
+        source_hash: source_hash.clone(),
+        deployed_tree_oid: if actual_mode == sync_engine::SyncMode::Copy {
+            tree_oid.clone()
+        } else {
+            None
+        },
+    };
+
+    // Phase 3: atomic SQLite commit transaction.
+    let mut fence_conflict: Option<String> = None;
+    let db_result = store.in_write_transaction(|conn| {
+        if let Err(msg) = verify_target_fences_in_conn(conn, &fences)? {
+            fence_conflict = Some(msg.clone());
+            return Err(anyhow_to_rusqlite(anyhow::anyhow!(msg)));
+        }
+
+        let saved = target_registry::upsert_deployment_in_conn(conn, &updated_record, true)
+            .map_err(anyhow_to_rusqlite)?;
+
+        if target.kind == TargetKind::GlobalAgent && target.instance_key.is_none() {
+            conn.execute(
+                "INSERT OR REPLACE INTO skill_targets (
+                    id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    saved.id,
+                    saved.skill_id,
+                    target.agent_key,
+                    saved.target_path,
+                    saved.mode,
+                    saved.status,
+                    saved.synced_at,
+                    saved.last_error,
+                    saved.source_hash,
+                ],
+            )?;
+        }
+
+        for sib in &sibling_deps {
+            let updated_sib = DeploymentRecord {
+                mode: saved.mode.clone(),
+                status: "ok".to_string(),
+                synced_at: Some(now),
+                last_error: None,
+                source_hash: source_hash.clone(),
+                deployed_tree_oid: saved.deployed_tree_oid.clone(),
+                ..sib.clone()
+            };
+            let saved_sib = target_registry::upsert_deployment_in_conn(conn, &updated_sib, true)
+                .map_err(anyhow_to_rusqlite)?;
+
+            if let Some(sib_target) =
+                target_registry::get_deployment_target_in_conn(conn, &saved_sib.target_id)?
+            {
+                if sib_target.kind == TargetKind::GlobalAgent && sib_target.instance_key.is_none() {
+                    conn.execute(
+                        "UPDATE skill_targets
+                         SET mode = ?1, status = 'ok', synced_at = ?2, last_error = NULL, source_hash = ?3
+                         WHERE skill_id = ?4 AND tool = ?5 AND target_path = ?6",
+                        params![
+                            saved_sib.mode,
+                            now,
+                            source_hash,
+                            saved_sib.skill_id,
+                            sib_target.agent_key,
+                            saved_sib.target_path,
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        retire_stale_target_entries_in_conn(
+            conn,
+            target,
+            skills_root,
+            &relative_path,
+            case_insensitive,
+        )?;
+
+        Ok(saved)
+    });
+
+    let saved = match db_result {
+        Ok(saved) => saved,
+        Err(err) => {
+            let mut rb_notes = Vec::new();
+            for (pid, pin) in ref_pins {
+                if let Err(rb_err) = pin.rollback() {
+                    rb_notes.push(format!("pin '{pid}': {rb_err:#}"));
+                }
+            }
+            if let Err(rb_err) = publication.rollback() {
+                rb_notes.push(format!("{rb_err:#}"));
+            }
+            let base_err = if let Some(msg) = fence_conflict {
+                conflict_single(&slot, "target changed concurrently", msg)
+            } else {
+                AppError::db(err)
+            };
+            return Err(attach_rollback_notes(base_err, rb_notes));
+        }
+    };
+
+    // Phase 4: finalize pins and remove ONLY the backed-up link.
+    if actual_mode == sync_engine::SyncMode::Copy {
+        for (_, pin) in ref_pins {
+            pin.finalize();
+        }
+    } else if can_use_base_store() {
+        baseline::forget_deployment_tree(&saved.id);
+        for sib in &sibling_deps {
+            baseline::forget_deployment_tree(&sib.id);
+        }
+    }
+
+    publication.finalize();
+
+    Ok(TargetDeployOutcome {
+        ok: true,
+        dry_run: false,
+        changed: true,
+        skill_id: skill.id,
+        skill_name: skill.name,
+        target_id: target.id.clone(),
+        target_display_name: target.display_name.clone(),
+        target_kind: target.kind,
+        deployment_id: Some(saved.id),
+        relative_path: saved.relative_path,
+        target_path: saved.target_path,
+        mode: saved.mode,
+        deployed_tree_oid: saved.deployed_tree_oid,
+        identity_warnings: Vec::new(),
     })
 }
 

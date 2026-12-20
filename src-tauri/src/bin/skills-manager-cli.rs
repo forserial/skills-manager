@@ -3738,10 +3738,49 @@ pub(crate) struct CliOfflineRootGuard {
 }
 
 #[cfg(test)]
+fn canonicalize_cli_offline_root(root: &Path) -> Option<PathBuf> {
+    let raw_str = root.to_string_lossy();
+    if app_lib::core::target_registry::is_wsl_unc_path(&raw_str) {
+        return None;
+    }
+    if let Ok(canon) = dunce::canonicalize(root) {
+        return Some(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = root;
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+        if let Ok(mut base) = dunce::canonicalize(cursor) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(base);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 impl CliOfflineRootGuard {
     pub(crate) fn new(roots: Vec<PathBuf>) -> Self {
-        let prev =
-            CLI_TEST_OFFLINE_ROOTS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), roots));
+        let mut expanded = Vec::with_capacity(roots.len() * 2);
+        for root in roots {
+            let canon = canonicalize_cli_offline_root(&root);
+            let root_str = root.to_string_lossy().to_string();
+            expanded.push(root);
+            if let Some(canon_path) = canon {
+                let canon_str = canon_path.to_string_lossy();
+                if !app_lib::core::target_registry::same_platform_path(&root_str, &canon_str) {
+                    expanded.push(canon_path);
+                }
+            }
+        }
+        let prev = CLI_TEST_OFFLINE_ROOTS
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), expanded));
         Self { prev }
     }
 }
@@ -3847,19 +3886,201 @@ fn is_cli_offline_or_stopped_wsl_path(path: &Path) -> bool {
 
     #[cfg(test)]
     {
-        let raw_key = app_lib::core::target_registry::normalize_platform_dir_key(&stripped_str);
         let matched = CLI_TEST_OFFLINE_ROOTS.with(|slot| {
-            slot.borrow().iter().any(|root| {
-                let root_stripped = strip_device_prefix_preserve_native_path(root);
-                let root_key = app_lib::core::target_registry::normalize_platform_dir_key(
-                    &root_stripped.to_string_lossy(),
+            let roots = slot.borrow();
+            if roots.is_empty() {
+                return false;
+            }
+            let matches_key = |candidate_key: &str| -> bool {
+                roots.iter().any(|root| {
+                    let root_stripped = strip_device_prefix_preserve_native_path(root);
+                    let root_key = app_lib::core::target_registry::normalize_platform_dir_key(
+                        &root_stripped.to_string_lossy(),
+                    );
+                    !root_key.is_empty()
+                        && (candidate_key == root_key
+                            || candidate_key
+                                .strip_prefix(&root_key)
+                                .is_some_and(|rest| rest.starts_with('/')))
+                })
+            };
+            let matches_path = |candidate: &Path| -> bool {
+                let s = strip_device_prefix_preserve_native_path(candidate);
+                let key = app_lib::core::target_registry::normalize_platform_dir_key(
+                    &s.to_string_lossy(),
                 );
-                !root_key.is_empty()
-                    && (raw_key == root_key
-                        || raw_key
-                            .strip_prefix(&root_key)
-                            .is_some_and(|rest| rest.starts_with('/')))
-            })
+                matches_key(&key)
+            };
+            let check_wsl_policy_lexical = |path_str: &str| -> Option<bool> {
+                if app_lib::core::target_registry::is_wsl_unc_path(path_str)
+                    || app_lib::core::skill_identity::is_any_wsl_path_lexical(path_str).is_some()
+                {
+                    return Some(
+                        app_lib::core::target_registry::hermes_profiles::ensure_wsl_path_running(
+                            path_str,
+                        )
+                        .is_err(),
+                    );
+                }
+                None
+            };
+            if matches_path(&stripped) {
+                return true;
+            }
+            if let Some(wsl_offline) = check_wsl_policy_lexical(&stripped_str) {
+                return wsl_offline;
+            }
+
+            // Bounded non-leaf ancestor alias check (max 4 hops, never following
+            // the leaf symlink or probing an offline root or WSL UNC path itself;
+            // `CODEX-W8-W3-17`).
+            const MAX_GUARD_ALIAS_HOPS: usize = 4;
+            let mut current = stripped.clone();
+            let mut hops = 0usize;
+            loop {
+                if matches_path(&current) {
+                    return true;
+                }
+                let current_str = current.to_string_lossy();
+                if let Some(wsl_offline) = check_wsl_policy_lexical(&current_str) {
+                    return wsl_offline;
+                }
+
+                let components: Vec<std::path::Component<'_>> = current.components().collect();
+                let Some(last_normal_idx) = components
+                    .iter()
+                    .rposition(|c| matches!(c, std::path::Component::Normal(_)))
+                else {
+                    return false;
+                };
+                let mut resolved = PathBuf::new();
+                let mut expanded: Option<PathBuf> = None;
+                for (idx, comp) in components.iter().enumerate() {
+                    match comp {
+                        std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                            resolved.push(comp);
+                        }
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            if !resolved.pop() {
+                                resolved.push(comp);
+                            }
+                        }
+                        std::path::Component::Normal(seg) => {
+                            let parent = resolved.clone();
+                            resolved.push(seg);
+                            if matches_path(&resolved) {
+                                return true;
+                            }
+                            let resolved_str = resolved.to_string_lossy();
+                            if let Some(wsl_offline) = check_wsl_policy_lexical(&resolved_str) {
+                                return wsl_offline;
+                            }
+                            let is_last = idx == last_normal_idx
+                                && components[idx + 1..]
+                                    .iter()
+                                    .all(|c| matches!(c, std::path::Component::CurDir));
+                            let build_canon =
+                                |base_parent: &Path, tail: &[std::path::Component<'_>]| {
+                                    let base_str = base_parent.to_string_lossy();
+                                    let mut base = if base_parent.as_os_str().is_empty()
+                                        || app_lib::core::target_registry::is_wsl_unc_path(&base_str)
+                                        || app_lib::core::skill_identity::is_any_wsl_path_lexical(
+                                            &base_str,
+                                        )
+                                        .is_some()
+                                    {
+                                        base_parent.to_path_buf()
+                                    } else {
+                                        record_cli_fs_access(base_parent);
+                                        dunce::canonicalize(base_parent)
+                                            .unwrap_or_else(|_| base_parent.to_path_buf())
+                                    };
+                                    for c in tail {
+                                        if !matches!(c, std::path::Component::CurDir) {
+                                            base.push(c);
+                                        }
+                                    }
+                                    base
+                                };
+                            if is_last {
+                                return matches_path(&build_canon(&parent, &components[idx..]));
+                            }
+                            if matches_path(&build_canon(
+                                &parent,
+                                &[std::path::Component::Normal(seg)],
+                            )) {
+                                return true;
+                            }
+                            record_cli_fs_access(&resolved);
+                            match std::fs::symlink_metadata(&resolved) {
+                                Ok(meta) => {
+                                    let is_link = meta.file_type().is_symlink() || {
+                                        #[cfg(windows)]
+                                        {
+                                            use std::os::windows::fs::MetadataExt;
+                                            (meta.file_attributes() & 0x0400) != 0
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            false
+                                        }
+                                    };
+                                    if is_link {
+                                        record_cli_fs_access(&resolved);
+                                        if let Ok(raw_target) = std::fs::read_link(&resolved) {
+                                            hops += 1;
+                                            if hops > MAX_GUARD_ALIAS_HOPS {
+                                                return false;
+                                            }
+                                            let cleaned =
+                                                strip_device_prefix_preserve_native_path(&raw_target);
+                                            let mut rebuilt = if cleaned.is_absolute() {
+                                                cleaned
+                                            } else {
+                                                parent.join(cleaned)
+                                            };
+                                            for tail_comp in &components[idx + 1..] {
+                                                if !matches!(tail_comp, std::path::Component::CurDir)
+                                                {
+                                                    rebuilt.push(tail_comp);
+                                                }
+                                            }
+                                            if matches_path(&rebuilt) {
+                                                return true;
+                                            }
+                                            let rebuilt_str = rebuilt.to_string_lossy();
+                                            if let Some(wsl_offline) =
+                                                check_wsl_policy_lexical(&rebuilt_str)
+                                            {
+                                                return wsl_offline;
+                                            }
+                                            expanded = Some(rebuilt);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    return matches_path(&build_canon(&parent, &components[idx..]));
+                                }
+                            }
+                        }
+                    }
+                }
+                match expanded {
+                    Some(next) => {
+                        if matches_path(&next) {
+                            return true;
+                        }
+                        let next_str = next.to_string_lossy();
+                        if let Some(wsl_offline) = check_wsl_policy_lexical(&next_str) {
+                            return wsl_offline;
+                        }
+                        current = next;
+                    }
+                    None => return false,
+                }
+            }
         });
         if matched {
             return true;
@@ -9480,6 +9701,160 @@ mod project_tests {
         assert!(
             proj_only.is_empty(),
             "project-only .agents/skills custom adapter must remain excluded"
+        );
+    }
+
+    #[test]
+    fn w3_r1_cli_offline_root_guard_canonicalizes_missing_tail_under_aliased_home() {
+        let scratch = tempfile::tempdir().unwrap();
+        let outer_real = scratch.path().join("outer-cli-temp-real");
+        let outer_alias = scratch.path().join("outer-cli-temp-alias");
+        let real_home = outer_real.join("real-cli-home");
+        let alias_home = outer_real.join("alias-cli-home");
+        fs::create_dir_all(&real_home).unwrap();
+
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&outer_real, &outer_alias).is_err() {
+                junction::create(&outer_real, &outer_alias).unwrap();
+            }
+            if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
+                junction::create(&real_home, &alias_home).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outer_real, &outer_alias).unwrap();
+            std::os::unix::fs::symlink(&real_home, &alias_home).unwrap();
+        }
+
+        // Uncreated offline leaf under two nested aliases (simulating an aliased runner
+        // TEMP like `/var -> /private/var` or `RUNNER~1 -> runneradmin` plus an aliased HOME).
+        let uncreated_double_alias = outer_alias
+            .join("alias-cli-home")
+            .join("never-created-dir")
+            .join("offline-leaf");
+        let uncreated_intermediate = outer_alias
+            .join("real-cli-home")
+            .join("never-created-dir")
+            .join("offline-leaf");
+        let uncreated_canonical = dunce::canonicalize(&real_home)
+            .unwrap()
+            .join("never-created-dir")
+            .join("offline-leaf");
+
+        let _guard = CliOfflineRootGuard::new(vec![
+            uncreated_double_alias.clone(),
+            PathBuf::from(r"\\wsl.localhost\NeverWakeCliDistro\home\dev\.hermes\skills"),
+        ]);
+
+        assert!(
+            is_cli_offline_or_stopped_wsl_path(&uncreated_double_alias),
+            "outer_alias/alias_home spelling must be marked offline"
+        );
+        assert!(
+            is_cli_offline_or_stopped_wsl_path(&uncreated_intermediate),
+            "intermediate outer_alias/real_home spelling must also be marked offline"
+        );
+        assert!(
+            is_cli_offline_or_stopped_wsl_path(&uncreated_canonical),
+            "canonical real-home spelling must also be marked offline when leaf does not exist yet"
+        );
+        assert!(
+            is_cli_offline_or_stopped_wsl_path(Path::new(
+                r"\\wsl.localhost\NeverWakeCliDistro\home\dev\.hermes\skills\foo"
+            )),
+            "WSL UNC root must be recognized offline without canonicalization syscalls"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w3_r3_cli_offline_root_guard_stops_before_wsl_unc_after_local_link_expansion() {
+        let scratch = tempfile::tempdir().unwrap();
+        let unrelated_offline = scratch.path().join("cli-unrelated-offline");
+        fs::create_dir_all(&unrelated_offline).unwrap();
+
+        let local_bridge = scratch.path().join("cli-local-wsl-bridge");
+        let wsl_target = Path::new(r"\\wsl.localhost\unregistered-stopped-distro\home\user");
+
+        if let Err(err) = std::os::windows::fs::symlink_dir(wsl_target, &local_bridge) {
+            if err.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create local WSL UNC symlink: {err}");
+        }
+
+        let _guard = CliOfflineRootGuard::new(vec![unrelated_offline.clone()]);
+        let fs_log = CliFsAccessLogGuard::start();
+
+        let candidate = local_bridge.join("skills").join("foo");
+        let is_offline = is_cli_offline_or_stopped_wsl_path(&candidate);
+        let presence = probe_slot_presence_non_waking(&candidate);
+        let probed = fs_log.snapshot();
+
+        assert!(
+            is_offline,
+            "CLI guard must classify local link to stopped WSL UNC as offline without probing UNC"
+        );
+        assert_eq!(
+            presence,
+            NonWakingSlotPresence::Unverified,
+            "non-waking CLI slot probe through local WSL bridge must fail closed as Unverified"
+        );
+        assert!(
+            !probed.iter().any(|p| {
+                let s = p.to_string_lossy();
+                let lower = s.to_ascii_lowercase();
+                lower.contains("wsl.localhost")
+                    || lower.contains("wsl$")
+                    || app_lib::core::target_registry::is_wsl_unc_path(&s)
+            }),
+            "zero CLI filesystem calls may touch any WSL UNC path after local link expansion: {probed:?}"
+        );
+    }
+
+    #[test]
+    fn w3_r4_cli_offline_root_guard_stops_after_local_link_expands_into_offline_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        let offline_root = scratch.path().join("offline-mount").join("skills-root");
+        fs::create_dir_all(offline_root.join("sub").join("foo")).unwrap();
+
+        let local_bridge = scratch.path().join("cli-local-offline-bridge");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &local_bridge).is_err() {
+                junction::create(&offline_root, &local_bridge).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &local_bridge).unwrap();
+        }
+
+        let _guard = CliOfflineRootGuard::new(vec![offline_root.clone()]);
+        let fs_log = CliFsAccessLogGuard::start();
+
+        let candidate = local_bridge.join("sub").join("foo");
+        let is_offline = is_cli_offline_or_stopped_wsl_path(&candidate);
+        let presence = probe_slot_presence_non_waking(&candidate);
+        let probed = fs_log.snapshot();
+
+        assert!(
+            is_offline,
+            "CLI guard must classify local link expanding into registered offline root as offline"
+        );
+        assert_eq!(
+            presence,
+            NonWakingSlotPresence::Unverified,
+            "non-waking CLI slot probe through local link to offline root must fail closed as Unverified"
+        );
+        assert!(
+            !probed.iter().any(|p| {
+                let s = p.to_string_lossy();
+                s.contains("offline-mount") || s.contains("skills-root")
+            }),
+            "zero CLI filesystem calls may touch offline_root or any path beneath it after local link expansion: {probed:?}"
         );
     }
 }

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { GitCredentialSource } from "./tauri";
+import type { LibraryIdentityReportDto } from "./targetSyncApi";
 
 // Mirrors src-tauri/src/core/health_report.rs (sm-2eo.7): the report the
 // Health page and `skills-manager-cli health` both render. Field names are
@@ -191,6 +192,55 @@ export interface LocalEditsHealthSummary {
   inbox_pending_count: number;
 }
 
+/** One global/shared deployment whose live pointer status is `foreign_replaced`
+ *  or `missing` during read-only inspection (`F5` / `A-5`). */
+export interface DeploymentIntegrityItem {
+  deployment_id: string;
+  skill_id: string;
+  skill_name: string;
+  target_id: string;
+  target_label: string;
+  target_path: string;
+  actual_link_target?: string | null;
+  owner_hint?: string | null;
+  can_relink?: boolean;
+  relink_blocked_reason?: string | null;
+}
+
+/** One dangling symlink/junction on a reachable target root (`A-6`). */
+export interface BrokenLinkIntegrityItem {
+  entry_id?: string | null;
+  deployment_id?: string | null;
+  skill_id?: string | null;
+  skill_name?: string | null;
+  source_kind: "tracked_deployment" | "unmanaged_entry" | (string & {});
+  target_id: string;
+  target_label: string;
+  relative_path: string;
+  path: string;
+  link_target?: string | null;
+  can_remove?: boolean;
+  can_relink?: boolean;
+  blocked_reason?: string | null;
+}
+
+/** Strictly read-only deployment integrity and skill-identity summary attached
+ *  to `HealthReport` (`F5`, `B-8`, `B-11`). */
+export interface DeploymentIntegrityReport {
+  foreign_replaced_count: number;
+  foreign_replaced: DeploymentIntegrityItem[];
+  missing_deployment_count: number;
+  missing_deployments: DeploymentIntegrityItem[];
+  broken_link_count: number;
+  broken_links: BrokenLinkIntegrityItem[];
+  identity_collision_count: number;
+  slug_mismatch_count: number;
+  identity_report: LibraryIdentityReportDto;
+  hindsight_diverged_count: number;
+  inspection_incomplete?: boolean;
+  inspection_warnings?: string[];
+}
+
 export interface HealthReport {
   generated_at: string;
   /** Whether the sources and the backup remote were checked first. */
@@ -204,6 +254,8 @@ export interface HealthReport {
   legacy_adoption: LegacyAdoptionHealth | null;
   /** Non-alarming review queue summary (sm-w5y.2). */
   local_edits?: LocalEditsHealthSummary;
+  /** Read-only deployment pointer integrity, broken links, and library identity summary. */
+  deployment_integrity?: DeploymentIntegrityReport;
 }
 
 export interface RepointResult {

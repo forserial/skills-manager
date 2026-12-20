@@ -113,6 +113,10 @@ pub enum EffectiveLoadActionHint {
         deployment_id: String,
         skill_id: String,
         target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_link_target: Option<String>,
+        #[serde(default)]
+        expect_broken_link: bool,
     },
     RemoveBrokenLink {
         target_id: String,
@@ -226,6 +230,49 @@ pub struct EffectiveSkillEntryDto {
     pub remediations: Vec<EffectiveLoadActionHint>,
 }
 
+/// Immutable home/project prefix snapshot captured during live surface
+/// evaluation so [`preview_surface_with_delta`] computes `CompactNamePath`
+/// display paths in pure memory with zero filesystem or canonicalization
+/// syscalls (`CODEX-W8-W3-5`, `CODEX-W8-W3-11`, `AGY-W8-W3-3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayCompactionSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_project_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_home: Option<String>,
+}
+
+/// Strictly read-only, non-waking `SKILL.md` comparison between two skill paths
+/// for the Effective Load compare modal (`CODEX-W8-W3-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompareEffectiveSkillPathsDto {
+    pub left_path: String,
+    pub right_path: String,
+    pub left_exists: bool,
+    pub right_exists: bool,
+    pub identical_content: bool,
+    /// Tri-state verdict: `"identical"`, `"different"`, or `"incomplete"`.
+    pub comparison_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
 /// Full effective-load report for one agent surface.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectiveLoadReportDto {
@@ -242,6 +289,8 @@ pub struct EffectiveLoadReportDto {
     pub project_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_compaction: Option<DisplayCompactionSnapshot>,
     pub evaluated_at: i64,
     pub roots: Vec<EvaluatedSurfaceRootDto>,
     pub incomplete_roots: Vec<RootSkipReasonDto>,
@@ -3092,14 +3141,16 @@ fn precedence_entries_are_distinct(
 }
 
 /// Single shared precedence, collision, DMI, and token-budget pass used by both
-/// live surface evaluation and pure delta previews (`CODEX-W8-W2-8`).
+/// live surface evaluation and pure delta previews (`CODEX-W8-W2-8`, `CODEX-W8-W3-5`).
+///
+/// Pure in memory: performs ZERO filesystem or canonicalization syscalls by
+/// reading all display-path compaction prefixes from `compaction_snapshot`.
 fn resolve_precedence_and_tokens<'a>(
     items: &'a [PrecedenceInput<'a>],
     collision_policy: CollisionPolicy,
     honors_disable_model_invocation: bool,
     prompt_format: PromptListingFormat,
-    home: Option<&Path>,
-    project_root: Option<&Path>,
+    compaction_snapshot: &DisplayCompactionSnapshot,
 ) -> Vec<PrecedenceResolution> {
     let mut winners: HashMap<&'a str, SharedWinner<'a>> = HashMap::with_capacity(items.len());
     let mut out: Vec<PrecedenceResolution> = Vec::with_capacity(items.len());
@@ -3204,13 +3255,12 @@ fn resolve_precedence_and_tokens<'a>(
             status,
             EffectiveEntryStatus::Active | EffectiveEntryStatus::DuplicateLoaded
         ) {
-            estimate_tokens_from_lengths(
+            estimate_tokens_from_lengths_with_snapshot(
                 prompt_format,
                 item.frontmatter_name,
                 item.description_len,
                 item.path,
-                home,
-                project_root,
+                compaction_snapshot,
             )
         } else {
             0
@@ -3255,12 +3305,19 @@ pub fn preview_surface_with_delta(
     base: &EffectiveLoadReportDto,
     delta: &EffectiveLoadSimulationInput,
 ) -> Result<EffectiveLoadDeltaDto, AppError> {
-    let home = effective_home_dir();
-    let project_root = base
-        .project_root_path
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| infer_project_root_from_roots(&base.roots));
+    let compaction_snapshot = base.display_compaction.clone().unwrap_or_else(|| {
+        let project_root = base
+            .project_root_path
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| infer_project_root_from_roots(&base.roots));
+        DisplayCompactionSnapshot {
+            raw_project_root: project_root.map(|p| p.to_string_lossy().to_string()),
+            resolved_project_root: None,
+            raw_home: effective_home_dir().map(|p| p.to_string_lossy().to_string()),
+            resolved_home: None,
+        }
+    });
 
     // Preserve the exact baseline discovery order from `base.entries` so an
     // empty delta is strictly invariant (`CODEX-W8-W2-8`).
@@ -3467,8 +3524,7 @@ pub fn preview_surface_with_delta(
         base.collision_policy,
         base.honors_disable_model_invocation,
         base.prompt_format,
-        home.as_deref(),
-        project_root.as_deref(),
+        &compaction_snapshot,
     );
 
     let after_tokens: u32 = resolutions
@@ -3879,7 +3935,7 @@ fn evaluate_surface_with_snapshot(
 
     let project_root = snapshot.project_root();
     let mut next_rank: usize = 0;
-    let mut verified_ancestors: HashSet<PathBuf> = HashSet::new();
+    let mut verified_ancestors = skill_identity::VerifiedAncestorCache::default();
 
     for read_root in &surface.read_roots {
         if matches!(read_root.root, SurfaceRootKind::ProjectRelative { .. })
@@ -3989,13 +4045,25 @@ fn evaluate_surface_with_snapshot(
             is_broken: raw.is_broken,
         })
         .collect();
+    let compaction_snapshot = if surface.prompt_format == PromptListingFormat::CompactNamePath {
+        capture_display_compaction_snapshot(snapshot.effective_home.as_deref(), project_root)
+    } else {
+        DisplayCompactionSnapshot {
+            raw_project_root: project_root.map(|p| p.to_string_lossy().to_string()),
+            resolved_project_root: None,
+            raw_home: snapshot
+                .effective_home
+                .as_deref()
+                .map(|p| p.to_string_lossy().to_string()),
+            resolved_home: None,
+        }
+    };
     let resolutions = resolve_precedence_and_tokens(
         &precedence_inputs,
         surface.collision_policy,
         surface.honors_disable_model_invocation,
         surface.prompt_format,
-        snapshot.effective_home.as_deref(),
-        project_root,
+        &compaction_snapshot,
     );
 
     let mut entries: Vec<EffectiveSkillEntryDto> = Vec::with_capacity(deduped_entries.len());
@@ -4140,6 +4208,7 @@ fn evaluate_surface_with_snapshot(
         project_id: snapshot.project.as_ref().map(|p| p.id.clone()),
         project_name: snapshot.project.as_ref().map(|p| p.name.clone()),
         project_root_path: snapshot.project.as_ref().map(|p| p.path.clone()),
+        display_compaction: Some(compaction_snapshot),
         evaluated_at: chrono::Utc::now().timestamp_millis(),
         roots: roots_summary,
         incomplete_roots,
@@ -4201,6 +4270,37 @@ pub fn estimate_tokens_from_lengths(
     home: Option<&Path>,
     project_root: Option<&Path>,
 ) -> u32 {
+    let snapshot = if format == PromptListingFormat::CompactNamePath {
+        capture_display_compaction_snapshot(home, project_root)
+    } else {
+        DisplayCompactionSnapshot::default()
+    };
+    estimate_tokens_from_lengths_with_snapshot(format, name, description_chars, path, &snapshot)
+}
+
+fn capture_display_compaction_snapshot(
+    home: Option<&Path>,
+    project_root: Option<&Path>,
+) -> DisplayCompactionSnapshot {
+    DisplayCompactionSnapshot {
+        raw_project_root: project_root.map(|p| p.to_string_lossy().to_string()),
+        resolved_project_root: project_root
+            .and_then(resolve_local_alias_dir_non_waking)
+            .map(|p| p.to_string_lossy().to_string()),
+        raw_home: home.map(|p| p.to_string_lossy().to_string()),
+        resolved_home: home
+            .and_then(resolve_local_alias_dir_non_waking)
+            .map(|p| p.to_string_lossy().to_string()),
+    }
+}
+
+fn estimate_tokens_from_lengths_with_snapshot(
+    format: PromptListingFormat,
+    name: &str,
+    description_chars: usize,
+    path: &str,
+    snapshot: &DisplayCompactionSnapshot,
+) -> u32 {
     let trimmed_name = name.trim();
     let name_chars = if trimmed_name.is_ascii() {
         trimmed_name.len()
@@ -4217,7 +4317,7 @@ pub fn estimate_tokens_from_lengths(
             }
         }
         PromptListingFormat::CompactNamePath => {
-            let compact = compact_display_path(path, home, project_root);
+            let compact = compact_display_path_from_snapshot(path, snapshot);
             if compact.is_ascii() {
                 compact.len()
             } else {
@@ -4233,22 +4333,347 @@ pub fn estimate_tokens_from_lengths(
     )
 }
 
-fn compact_display_path(path: &str, home: Option<&Path>, project_root: Option<&Path>) -> String {
+/// Resolve a local (non-WSL, non-offline) directory's symlink/junction or
+/// Windows 8.3 alias once without waking stopped WSL distributions.
+fn resolve_local_alias_dir_non_waking(dir: &Path) -> Option<PathBuf> {
+    let dir_str = dir.to_string_lossy();
+    let trimmed = dir_str.trim();
+    if trimmed.is_empty()
+        || target_registry::is_wsl_unc_path(trimmed)
+        || skill_identity::is_offline_or_stopped_wsl_path(trimmed).is_some()
+    {
+        return None;
+    }
+
+    let resolved = match skill_identity::resolve_path_non_waking(dir, true, true) {
+        NonWakingPathStatus::Resolved { resolved_path, .. } => {
+            dunce::canonicalize(&resolved_path).unwrap_or(resolved_path)
+        }
+        NonWakingPathStatus::MissingTail {
+            existing_ancestor,
+            tail,
+        } => {
+            let base = dunce::canonicalize(&existing_ancestor).unwrap_or(existing_ancestor);
+            base.join(tail)
+        }
+        _ => return None,
+    };
+
+    if paths_lexically_exact_same(dir, &resolved) {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
+/// Pure in-memory display-path compaction checking BOTH project-root spellings
+/// (raw lexical, then resolved alias) before BOTH home spellings (raw lexical,
+/// then resolved alias) (`AGY-W8-W3-3`, `CODEX-W8-W3-11`, `CODEX-W8-W3-5`).
+fn compact_display_path_from_snapshot(path: &str, snapshot: &DisplayCompactionSnapshot) -> String {
     let trimmed = path.trim();
-    if let Some(proj) = project_root {
-        let proj_str = proj.to_string_lossy();
-        if let Some(rel) = target_registry::strip_lexical_prefix(trimmed, &proj_str) {
+    if let Some(ref raw_proj) = snapshot.raw_project_root {
+        if let Some(rel) = target_registry::strip_lexical_prefix(trimmed, raw_proj) {
             return target_registry::normalize_relative_path(&rel);
         }
     }
-    if let Some(h) = home {
-        let home_str = h.to_string_lossy();
-        if let Some(rel) = target_registry::strip_lexical_prefix(trimmed, &home_str) {
+    if let Some(ref canon_proj) = snapshot.resolved_project_root {
+        if let Some(rel) = target_registry::strip_lexical_prefix(trimmed, canon_proj) {
+            return target_registry::normalize_relative_path(&rel);
+        }
+    }
+    if let Some(ref raw_home) = snapshot.raw_home {
+        if let Some(rel) = target_registry::strip_lexical_prefix(trimmed, raw_home) {
             let norm = target_registry::normalize_relative_path(&rel);
             return format!("~/{norm}");
         }
     }
+    if let Some(ref canon_home) = snapshot.resolved_home {
+        if let Some(rel) = target_registry::strip_lexical_prefix(trimmed, canon_home) {
+            let norm = target_registry::normalize_relative_path(&rel);
+            return format!("~/{norm}");
+        }
+    }
+
     trimmed.to_string()
+}
+
+#[cfg(test)]
+fn compact_display_path(path: &str, home: Option<&Path>, project_root: Option<&Path>) -> String {
+    let snapshot = capture_display_compaction_snapshot(home, project_root);
+    compact_display_path_from_snapshot(path, &snapshot)
+}
+
+const MAX_COMPARE_SKILL_MD_BYTES: u64 = 256 * 1024;
+const MAX_COMPARE_EXCERPT_LINES: usize = 40;
+const MAX_COMPARE_EXCERPT_CHARS: usize = 3_000;
+
+struct CompareSkillSide {
+    exists: bool,
+    bytes: Option<u64>,
+    name: Option<String>,
+    excerpt: Option<String>,
+    raw_content: Option<Vec<u8>>,
+    truncated: bool,
+    warning: Option<String>,
+}
+
+fn build_compare_excerpt(content: &str) -> String {
+    let mut lines: Vec<&str> = content.lines().take(MAX_COMPARE_EXCERPT_LINES).collect();
+    let mut joined = lines.join("\n");
+    if joined.chars().count() > MAX_COMPARE_EXCERPT_CHARS {
+        joined = joined.chars().take(MAX_COMPARE_EXCERPT_CHARS).collect();
+        joined.push_str("\n...");
+    } else if content.lines().count() > lines.len() {
+        lines.push("...");
+        joined = lines.join("\n");
+    }
+    joined
+}
+
+fn read_skill_md_for_compare(raw_dir: &str) -> CompareSkillSide {
+    let trimmed = raw_dir.trim();
+    if trimmed.is_empty() {
+        return CompareSkillSide {
+            exists: false,
+            bytes: None,
+            name: None,
+            excerpt: None,
+            raw_content: None,
+            truncated: false,
+            warning: Some("Skill path is empty".to_string()),
+        };
+    }
+
+    if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(trimmed) {
+        return CompareSkillSide {
+            exists: false,
+            bytes: None,
+            name: None,
+            excerpt: None,
+            raw_content: None,
+            truncated: false,
+            warning: Some(format!("Skipped offline path '{}': {reason}", trimmed)),
+        };
+    }
+
+    let resolved_dir = match skill_identity::resolve_path_non_waking(Path::new(trimmed), true, false)
+    {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => resolved_path,
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            return CompareSkillSide {
+                exists: false,
+                bytes: None,
+                name: None,
+                excerpt: None,
+                raw_content: None,
+                truncated: false,
+                warning: Some(format!("Skipped offline path '{}': {reason}", trimmed)),
+            };
+        }
+        NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            return CompareSkillSide {
+                exists: false,
+                bytes: None,
+                name: None,
+                excerpt: None,
+                raw_content: None,
+                truncated: false,
+                warning: Some(format!(
+                    "Path '{}' exceeded symlink hop limit or looped",
+                    trimmed
+                )),
+            };
+        }
+        NonWakingPathStatus::IoError(msg) => {
+            return CompareSkillSide {
+                exists: false,
+                bytes: None,
+                name: None,
+                excerpt: None,
+                raw_content: None,
+                truncated: false,
+                warning: Some(format!("Could not inspect '{}': {msg}", trimmed)),
+            };
+        }
+        _ => {
+            return CompareSkillSide {
+                exists: false,
+                bytes: None,
+                name: None,
+                excerpt: None,
+                raw_content: None,
+                truncated: false,
+                warning: None,
+            };
+        }
+    };
+
+    let mut found_file: Option<PathBuf> = None;
+    for marker in ["SKILL.md", "skill.md"] {
+        let candidate = resolved_dir.join(marker);
+        match skill_identity::resolve_path_non_waking(&candidate, true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: false,
+                ..
+            } => {
+                found_file = Some(resolved_path);
+                break;
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return CompareSkillSide {
+                    exists: false,
+                    bytes: None,
+                    name: None,
+                    excerpt: None,
+                    raw_content: None,
+                    truncated: false,
+                    warning: Some(format!(
+                        "Skipped offline SKILL.md at '{}': {reason}",
+                        candidate.display()
+                    )),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let Some(skill_md_path) = found_file else {
+        return CompareSkillSide {
+            exists: false,
+            bytes: None,
+            name: None,
+            excerpt: None,
+            raw_content: None,
+            truncated: false,
+            warning: None,
+        };
+    };
+
+    let file = match File::open(&skill_md_path) {
+        Ok(f) => f,
+        Err(err) => {
+            return CompareSkillSide {
+                exists: false,
+                bytes: None,
+                name: None,
+                excerpt: None,
+                raw_content: None,
+                truncated: false,
+                warning: Some(format!(
+                    "Could not open '{}': {err}",
+                    skill_md_path.display()
+                )),
+            };
+        }
+    };
+
+    let file_len = file.metadata().ok().map(|m| m.len());
+    let mut buf = Vec::new();
+    let mut limited = file.take(MAX_COMPARE_SKILL_MD_BYTES + 1);
+    if let Err(err) = limited.read_to_end(&mut buf) {
+        return CompareSkillSide {
+            exists: false,
+            bytes: file_len,
+            name: None,
+            excerpt: None,
+            raw_content: None,
+            truncated: false,
+            warning: Some(format!(
+                "Could not read '{}': {err}",
+                skill_md_path.display()
+            )),
+        };
+    }
+
+    let truncated = (buf.len() as u64) > MAX_COMPARE_SKILL_MD_BYTES;
+    if truncated {
+        buf.truncate(MAX_COMPARE_SKILL_MD_BYTES as usize);
+    }
+    let total_bytes = file_len.unwrap_or(buf.len() as u64);
+    let content = String::from_utf8_lossy(&buf);
+    // Parse frontmatter strictly from the already-read bounded buffer so we
+    // never open or read past MAX_COMPARE_SKILL_MD_BYTES + 1 (`CODEX-W8-W3-12`).
+    let name = skill_metadata::parse_frontmatter(&content).name;
+    let excerpt = Some(build_compare_excerpt(&content));
+    let warning = if truncated {
+        Some(format!(
+            "SKILL.md at '{}' exceeded {} KB and was truncated for comparison",
+            skill_md_path.display(),
+            MAX_COMPARE_SKILL_MD_BYTES / 1024
+        ))
+    } else {
+        None
+    };
+
+    CompareSkillSide {
+        exists: true,
+        bytes: Some(total_bytes),
+        name,
+        excerpt,
+        raw_content: Some(buf),
+        truncated,
+        warning,
+    }
+}
+
+/// Strictly read-only, non-waking comparison of `SKILL.md` across two skill
+/// directories (`CODEX-W8-W3-12`).
+pub fn compare_effective_skill_paths(
+    left_path: &str,
+    right_path: &str,
+) -> Result<CompareEffectiveSkillPathsDto, AppError> {
+    let left = read_skill_md_for_compare(left_path);
+    let right = read_skill_md_for_compare(right_path);
+
+    let (comparison_status, identical_content) = if !left.exists || !right.exists {
+        ("incomplete", false)
+    } else if !left.truncated && !right.truncated {
+        if left.raw_content == right.raw_content {
+            ("identical", true)
+        } else {
+            ("different", false)
+        }
+    } else if left.raw_content != right.raw_content || left.truncated != right.truncated {
+        // Even with truncation, differing bounded prefixes or one file fitting
+        // within the cap while the other exceeds it proves the files differ.
+        ("different", false)
+    } else {
+        ("incomplete", false)
+    };
+
+    let mut warnings = Vec::new();
+    if let Some(w) = left.warning {
+        warnings.push(w);
+    }
+    if let Some(w) = right.warning {
+        warnings.push(w);
+    }
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
+    };
+
+    Ok(CompareEffectiveSkillPathsDto {
+        left_path: left_path.to_string(),
+        right_path: right_path.to_string(),
+        left_exists: left.exists,
+        right_exists: right.exists,
+        identical_content,
+        comparison_status: comparison_status.to_string(),
+        left_bytes: left.bytes,
+        right_bytes: right.bytes,
+        left_name: left.name,
+        right_name: right.name,
+        left_excerpt: left.excerpt,
+        right_excerpt: right.excerpt,
+        warning,
+    })
 }
 
 // ── Root Resolution & Non-Waking Helpers ──
@@ -4303,7 +4728,7 @@ fn validate_dir_root_non_waking(path: &Path, root_label: &str) -> SafeDirValidat
 fn validate_dir_root_non_waking_with_cache(
     path: &Path,
     root_label: &str,
-    verified_ancestors: Option<&mut HashSet<PathBuf>>,
+    verified_ancestors: Option<&mut skill_identity::VerifiedAncestorCache>,
 ) -> SafeDirValidation {
     match skill_identity::resolve_path_non_waking_cached_ancestors(
         path,
@@ -4437,7 +4862,7 @@ fn evaluate_user_root(
     rank: usize,
     root_path: &Path,
     include_vendor_tiers: bool,
-    verified_ancestors: &mut HashSet<PathBuf>,
+    verified_ancestors: &mut skill_identity::VerifiedAncestorCache,
     root_dto: &mut EvaluatedSurfaceRootDto,
     incomplete_roots: &mut Vec<RootSkipReasonDto>,
     out_entries: &mut Vec<RawDiscoveredEntry>,
@@ -4466,6 +4891,10 @@ fn evaluate_user_root(
 
     let mut root_deployments: Vec<(&DeploymentRecord, PathBuf)> = Vec::new();
     let mut root_target_entries: Vec<&TargetEntryRecord> = Vec::new();
+    let mut verified_root_aliases: Vec<PathBuf> = Vec::new();
+    if !paths_lexically_exact_same(root_path, &validated_root) {
+        verified_root_aliases.push(root_path.to_path_buf());
+    }
     let mut is_hermes_root = surface.primary_agent_key == "hermes";
 
     for target in &matched_targets {
@@ -4477,6 +4906,26 @@ fn evaluate_user_root(
             .get(&target.id)
             .map(String::as_str)
             .unwrap_or(&target.skills_dir);
+        let target_dir_trimmed = target_dir.trim();
+        if !target_dir_trimmed.is_empty() && !target_dir_trimmed.starts_with("global://") {
+            let alias_path = Path::new(target_dir_trimmed);
+            let already_tracked = paths_lexically_exact_same(alias_path, &validated_root)
+                || verified_root_aliases
+                    .iter()
+                    .any(|p| paths_lexically_exact_same(p, alias_path));
+            if !already_tracked {
+                // Non-primary targets were already verified by `find_matching_targets`;
+                // verify a differing primary `target_dir` once before treating it as an alias.
+                let is_verified = read_root.target_id.as_deref() != Some(target.id.as_str())
+                    || skill_identity::same_physical_dir_root_non_waking(
+                        alias_path,
+                        &validated_root,
+                    );
+                if is_verified {
+                    verified_root_aliases.push(alias_path.to_path_buf());
+                }
+            }
+        }
         if let Some(deps) = snapshot.deployments_by_target.get(&target.id) {
             for dep in deps {
                 if !dep.enabled {
@@ -4534,6 +4983,7 @@ fn evaluate_user_root(
     // `CODEX-W8-W2-5`).
     let mut row_index = RootRowIndex::build(
         &validated_root,
+        &verified_root_aliases,
         &root_deployments,
         &root_target_entries,
         case_insensitive,
@@ -4578,17 +5028,46 @@ fn evaluate_user_root(
 
             if let Some((dep, _)) = matched_dep {
                 // Managed broken deployments cannot be removed via
-                // `remove_broken_link_entry` — offer Forget + Relink only
-                // (`AGY-W8-W2-7`, `CODEX-W8-W2-15`).
+                // `remove_broken_link_entry` — offer Forget, and emit Relink
+                // only when the slot is an unprotected symlink/junction
+                // (`AGY-W8-W2-7`, `CODEX-W8-W2-15`, `CODEX-W8-W3-7`).
                 extra_remediations.push(EffectiveLoadActionHint::ForgetDeploymentDbOnly {
                     deployment_id: dep.id.clone(),
                     target_id: dep.target_id.clone(),
                 });
-                extra_remediations.push(EffectiveLoadActionHint::RelinkDeployment {
-                    deployment_id: dep.id.clone(),
-                    skill_id: dep.skill_id.clone(),
-                    target_id: dep.target_id.clone(),
+                let guard_result = protection_guard_cache.get_or_insert_with(|| {
+                    match safety::TargetProtectionGuard::load(&validated_root) {
+                        Ok(guard) => Ok(guard),
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            incomplete_roots.push(RootSkipReasonDto {
+                                root_label: read_root.label.clone(),
+                                path: Some(validated_root.to_string_lossy().to_string()),
+                                kind: "unverifiable_protection_metadata".to_string(),
+                                message: format!(
+                                    "Target protection metadata could not be verified at {}: {msg}",
+                                    validated_root.display()
+                                ),
+                            });
+                            Err(msg)
+                        }
+                    }
                 });
+                let can_relink = matches!(
+                    candidate.entry_kind,
+                    Some(EntryKind::Symlink | EntryKind::Junction)
+                ) && matches!(guard_result, Ok(guard) if guard
+                    .protected_reason(&candidate.relative_path, &candidate.entry_path, None)
+                    .is_none());
+                if can_relink {
+                    extra_remediations.push(EffectiveLoadActionHint::RelinkDeployment {
+                        deployment_id: dep.id.clone(),
+                        skill_id: dep.skill_id.clone(),
+                        target_id: dep.target_id.clone(),
+                        expected_link_target: candidate.link_target.clone(),
+                        expect_broken_link: true,
+                    });
+                }
             } else if let Some(ref tid) = entry_target_id {
                 let guard_result = protection_guard_cache.get_or_insert_with(|| {
                     match safety::TargetProtectionGuard::load(&validated_root) {
@@ -4762,11 +5241,48 @@ fn evaluate_user_root(
                     deployment_id: dep.id.clone(),
                     target_id: dep.target_id.clone(),
                 });
-                extra_remediations.push(EffectiveLoadActionHint::RelinkDeployment {
-                    deployment_id: dep.id.clone(),
-                    skill_id: dep.skill_id.clone(),
-                    target_id: dep.target_id.clone(),
-                });
+                // Emit `RelinkDeployment` ONLY when the foreign-replaced slot is
+                // a repairable symlink/junction and not `.bundled_manifest` /
+                // `.hub/lock.json` protected (`CODEX-W8-W3-7`, `AGY-W8-W3-5`).
+                if matches!(
+                    candidate.entry_kind,
+                    Some(EntryKind::Symlink | EntryKind::Junction)
+                ) {
+                    let guard_result = protection_guard_cache.get_or_insert_with(|| {
+                        match safety::TargetProtectionGuard::load(&validated_root) {
+                            Ok(guard) => Ok(guard),
+                            Err(err) => {
+                                let msg = format!("{err:#}");
+                                incomplete_roots.push(RootSkipReasonDto {
+                                    root_label: read_root.label.clone(),
+                                    path: Some(validated_root.to_string_lossy().to_string()),
+                                    kind: "unverifiable_protection_metadata".to_string(),
+                                    message: format!(
+                                        "Target protection metadata could not be verified at {}: {msg}",
+                                        validated_root.display()
+                                    ),
+                                });
+                                Err(msg)
+                            }
+                        }
+                    });
+                    let is_unprotected = matches!(guard_result, Ok(guard) if guard
+                        .protected_reason(
+                            &candidate.relative_path,
+                            &candidate.entry_path,
+                            meta.name.as_deref(),
+                        )
+                        .is_none());
+                    if is_unprotected {
+                        extra_remediations.push(EffectiveLoadActionHint::RelinkDeployment {
+                            deployment_id: dep.id.clone(),
+                            skill_id: dep.skill_id.clone(),
+                            target_id: dep.target_id.clone(),
+                            expected_link_target: candidate.link_target.clone(),
+                            expect_broken_link: false,
+                        });
+                    }
+                }
             }
         }
 
@@ -4923,19 +5439,45 @@ fn evaluate_user_root(
         let slug = skill_identity::folder_slug_from_path(&dep.relative_path, "");
         let norm_key = skill_identity::normalize_identity_key(&slug);
         let phys_id = skill_identity::physical_entry_id_under_validated_parent(&resolved_path);
-        // Tracked deployments are remediated via Forget + Relink, never
-        // `RemoveBrokenLink` (`AGY-W8-W2-7`, `CODEX-W8-W2-15`).
-        let extra_remediations = vec![
-            EffectiveLoadActionHint::ForgetDeploymentDbOnly {
-                deployment_id: dep.id.clone(),
-                target_id: dep.target_id.clone(),
-            },
-            EffectiveLoadActionHint::RelinkDeployment {
+        let cleaned_link_target = first_leaf_link_target
+            .as_deref()
+            .map(clean_link_target_display);
+        // Tracked deployments are remediated via Forget + guarded Relink, never
+        // `RemoveBrokenLink` (`AGY-W8-W2-7`, `CODEX-W8-W2-15`, `CODEX-W8-W3-7`).
+        let mut extra_remediations = vec![EffectiveLoadActionHint::ForgetDeploymentDbOnly {
+            deployment_id: dep.id.clone(),
+            target_id: dep.target_id.clone(),
+        }];
+        let guard_result = protection_guard_cache.get_or_insert_with(|| {
+            match safety::TargetProtectionGuard::load(&validated_root) {
+                Ok(guard) => Ok(guard),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    incomplete_roots.push(RootSkipReasonDto {
+                        root_label: read_root.label.clone(),
+                        path: Some(validated_root.to_string_lossy().to_string()),
+                        kind: "unverifiable_protection_metadata".to_string(),
+                        message: format!(
+                            "Target protection metadata could not be verified at {}: {msg}",
+                            validated_root.display()
+                        ),
+                    });
+                    Err(msg)
+                }
+            }
+        });
+        let can_relink = matches!(guard_result, Ok(guard) if guard
+            .protected_reason(&dep.relative_path, &resolved_path, None)
+            .is_none());
+        if can_relink {
+            extra_remediations.push(EffectiveLoadActionHint::RelinkDeployment {
                 deployment_id: dep.id.clone(),
                 skill_id: dep.skill_id.clone(),
                 target_id: dep.target_id.clone(),
-            },
-        ];
+                expected_link_target: cleaned_link_target.clone(),
+                expect_broken_link: true,
+            });
+        }
         out_entries.push(RawDiscoveredEntry {
             frontmatter_name: slug.clone(),
             normalized_key: norm_key,
@@ -4951,9 +5493,7 @@ fn evaluate_user_root(
             path: dep_path.to_string_lossy().to_string(),
             phys_id,
             resolved_target_identity: None,
-            link_target: first_leaf_link_target
-                .as_deref()
-                .map(clean_link_target_display),
+            link_target: cleaned_link_target,
             ownership_class: Some(OwnershipClass::BrokenLink),
             owner_hint: Some(ownership_classifier::OWNER_HINT_BROKEN_LINK.to_string()),
             description_len: 0,
@@ -5371,11 +5911,11 @@ fn scan_user_dir_non_waking(
             continue;
         }
 
-        let rel_path = if depth == 0 && !name.contains('\\') && !name.contains('/') {
+        let rel_path = if depth == 0 && !name.contains('/') && (!cfg!(windows) || !name.contains('\\')) {
             name
         } else {
             match path.strip_prefix(root) {
-                Ok(rel) => target_registry::normalize_relative_path(&rel.to_string_lossy()),
+                Ok(rel) => normalize_relative_path_for_os(&rel.to_string_lossy(), cfg!(windows)),
                 Err(_) => continue,
             }
         };
@@ -5808,7 +6348,9 @@ fn scan_linked_skill_subskills(
             SkillMdProbe::Found(skill_md, skill_md_stat) => {
                 let logical_entry_path = link_entry_path.join("subskills").join(&name);
                 let rel_path = match logical_entry_path.strip_prefix(root) {
-                    Ok(rel) => target_registry::normalize_relative_path(&rel.to_string_lossy()),
+                    Ok(rel) => {
+                        normalize_relative_path_for_os(&rel.to_string_lossy(), cfg!(windows))
+                    }
                     Err(_) => continue,
                 };
                 let child_id = skill_identity::physical_dir_id_validated(&valid_child);
@@ -5887,6 +6429,223 @@ fn effective_deployment_path(dep: &DeploymentRecord, target_effective_dir: &str)
     }
 }
 
+#[inline]
+fn is_path_sep_for_os(byte: u8, is_windows: bool) -> bool {
+    if is_windows {
+        byte == b'/' || byte == b'\\'
+    } else {
+        byte == b'/'
+    }
+}
+
+/// Platform-accurate relative path normalization preserving literal `\` bytes
+/// inside POSIX filename components while normalizing `\` -> `/` on Windows
+/// (`CODEX-W8-W3-3`).
+fn normalize_relative_path_for_os(rel: &str, is_windows: bool) -> String {
+    let trimmed = rel.trim();
+    if is_windows {
+        return target_registry::normalize_relative_path(trimmed);
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+fn normalize_relative_path_cow_for_os<'a>(
+    rel: &'a str,
+    is_windows: bool,
+) -> std::borrow::Cow<'a, str> {
+    if is_windows {
+        return target_registry::normalize_relative_path_cow(rel);
+    }
+    if !rel.is_empty()
+        && rel.trim() == rel
+        && !rel.starts_with('/')
+        && !rel.ends_with('/')
+        && !rel.contains("//")
+        && rel != "."
+        && !rel.starts_with("./")
+        && !rel.ends_with("/.")
+        && !rel.contains("/./")
+    {
+        std::borrow::Cow::Borrowed(rel)
+    } else {
+        std::borrow::Cow::Owned(normalize_relative_path_for_os(rel, false))
+    }
+}
+
+/// Exact suffix match for an aliased root comparing the candidate's ACTUAL
+/// path suffix below `validated_root_prefix` against the stored path suffix
+/// below any verified root alias (`CODEX-W8-W3-3`). Never folds case and
+/// preserves literal `\` bytes on POSIX.
+fn matches_entry_exact_for_os(
+    validated_root_prefix: &str,
+    alias_prefixes: &[String],
+    entry_path: &Path,
+    stored_path: &Path,
+    is_windows: bool,
+) -> bool {
+    if entry_path == stored_path {
+        return true;
+    }
+    if !alias_prefixes.is_empty() {
+        // Fast raw-byte slice match (`memcmp` only, zero UTF-8 conversion
+        // or heap allocations) for aliased roots such as macOS `/var -> /private/var`,
+        // Windows 8.3 short paths, or home junctions/symlinks.
+        let val_prefix_bytes = validated_root_prefix.as_bytes();
+        let entry_raw = entry_path.as_os_str().as_encoded_bytes();
+        if !val_prefix_bytes.is_empty()
+            && val_prefix_bytes != b"/"
+            && entry_raw.len() > val_prefix_bytes.len() + 1
+            && &entry_raw[..val_prefix_bytes.len()] == val_prefix_bytes
+            && is_path_sep_for_os(entry_raw[val_prefix_bytes.len()], is_windows)
+        {
+            let entry_tail = &entry_raw[val_prefix_bytes.len() + 1..];
+            let stored_raw = stored_path.as_os_str().as_encoded_bytes();
+            for alias in alias_prefixes {
+                let alias_bytes = alias.as_bytes();
+                if stored_raw.len() == alias_bytes.len() + 1 + entry_tail.len()
+                    && is_path_sep_for_os(stored_raw[alias_bytes.len()], is_windows)
+                    && &stored_raw[..alias_bytes.len()] == alias_bytes
+                    && &stored_raw[alias_bytes.len() + 1..] == entry_tail
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let entry_lossy = entry_path.to_string_lossy();
+    let stored_lossy = stored_path.to_string_lossy();
+    if paths_lexically_exact_same_for_os(entry_lossy.as_ref(), stored_lossy.as_ref(), is_windows) {
+        return true;
+    }
+    if alias_prefixes.is_empty() {
+        return false;
+    }
+    let Some(entry_tail) = strip_exact_codepoint_root_prefix_for_os(
+        entry_lossy.as_ref(),
+        validated_root_prefix,
+        is_windows,
+    ) else {
+        return false;
+    };
+    let entry_tail_bytes = entry_tail.as_bytes();
+    for alias in alias_prefixes {
+        let Some(stored_tail) =
+            strip_exact_codepoint_root_prefix_for_os(stored_lossy.as_ref(), alias, is_windows)
+        else {
+            continue;
+        };
+        let stored_tail_bytes = stored_tail.as_bytes();
+        if stored_tail_bytes.len() != entry_tail_bytes.len() {
+            continue;
+        }
+        let tail_matches = if is_windows {
+            stored_tail_bytes
+                .iter()
+                .zip(entry_tail_bytes.iter())
+                .all(|(&a, &b)| {
+                    let na = if a == b'\\' { b'/' } else { a };
+                    let nb = if b == b'\\' { b'/' } else { b };
+                    na == nb
+                })
+        } else {
+            stored_tail_bytes == entry_tail_bytes
+        };
+        if tail_matches {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_verbatim_slice_for_os(raw: &str, is_windows: bool) -> &str {
+    if is_windows {
+        let stripped = if raw.starts_with(r"\\?\") && !raw.starts_with(r"\\?\UNC\") {
+            &raw[4..]
+        } else {
+            raw
+        };
+        stripped.trim_end_matches(['/', '\\'])
+    } else {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            "/"
+        } else {
+            trimmed
+        }
+    }
+}
+
+/// Platform-accurate exact codepoint path equality (never folds ASCII or Unicode
+/// case; on POSIX `\` is an ordinary literal filename byte and `\\?\` is never
+/// stripped) (`CODEX-W8-W3-3`).
+fn paths_lexically_exact_same_for_os(a: &str, b: &str, is_windows: bool) -> bool {
+    let sa = strip_verbatim_slice_for_os(a, is_windows);
+    let sb = strip_verbatim_slice_for_os(b, is_windows);
+    if sa.len() != sb.len() {
+        return false;
+    }
+    if !is_windows {
+        return sa.as_bytes() == sb.as_bytes();
+    }
+    sa.bytes().zip(sb.bytes()).all(|(x, y)| {
+        let nx = if x == b'\\' { b'/' } else { x };
+        let ny = if y == b'\\' { b'/' } else { y };
+        nx == ny
+    })
+}
+
+/// Platform-accurate exact codepoint prefix strip returning the relative tail
+/// below `root` (`CODEX-W8-W3-3`). Never folds case and preserves literal `\`
+/// bytes on POSIX.
+fn strip_exact_codepoint_root_prefix_for_os<'a>(
+    path: &'a str,
+    root: &str,
+    is_windows: bool,
+) -> Option<&'a str> {
+    let cleaned_path = strip_verbatim_slice_for_os(path, is_windows);
+    let cleaned_root = strip_verbatim_slice_for_os(root, is_windows);
+    if cleaned_root.is_empty() {
+        return None;
+    }
+    if !is_windows && cleaned_root == "/" {
+        return cleaned_path
+            .strip_prefix('/')
+            .filter(|tail| !tail.is_empty());
+    }
+    let path_bytes = cleaned_path.as_bytes();
+    let root_bytes = cleaned_root.as_bytes();
+    if path_bytes.len() <= root_bytes.len() + 1 {
+        return None;
+    }
+    if !is_path_sep_for_os(path_bytes[root_bytes.len()], is_windows) {
+        return None;
+    }
+    let prefix_matches = if is_windows {
+        path_bytes[..root_bytes.len()]
+            .iter()
+            .zip(root_bytes.iter())
+            .all(|(&a, &b)| {
+                let na = if a == b'\\' { b'/' } else { a };
+                let nb = if b == b'\\' { b'/' } else { b };
+                na == nb
+            })
+    } else {
+        &path_bytes[..root_bytes.len()] == root_bytes
+    };
+    if !prefix_matches {
+        return None;
+    }
+    let tail = &cleaned_path[root_bytes.len() + 1..];
+    (!tail.is_empty()).then_some(tail)
+}
+
 /// Exact case-preserving lexical comparison for two paths already known to live
 /// under the same evaluated root (used only to avoid an extra physical-ID query
 /// when exact spellings are byte-identical).
@@ -5894,26 +6653,11 @@ fn paths_lexically_exact_same(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    fn strip_prefix(raw: &str) -> &str {
-        let stripped = if raw.starts_with(r"\\?\") && !raw.starts_with(r"\\?\UNC\") {
-            &raw[4..]
-        } else {
-            raw
-        };
-        stripped.trim_end_matches(['/', '\\'])
-    }
-    let a_lossy = a.to_string_lossy();
-    let b_lossy = b.to_string_lossy();
-    let sa = strip_prefix(a_lossy.as_ref());
-    let sb = strip_prefix(b_lossy.as_ref());
-    if sa.len() != sb.len() {
-        return false;
-    }
-    sa.bytes().zip(sb.bytes()).all(|(x, y)| {
-        let nx = if x == b'\\' { b'/' } else { x };
-        let ny = if y == b'\\' { b'/' } else { y };
-        nx == ny
-    })
+    paths_lexically_exact_same_for_os(
+        a.to_string_lossy().as_ref(),
+        b.to_string_lossy().as_ref(),
+        cfg!(windows),
+    )
 }
 
 enum IndexSlot {
@@ -5947,6 +6691,8 @@ impl IndexSlot {
 /// (`CODEX-W8-W2-18`, `CODEX-W8-W2-5`).
 struct RootRowIndex<'a> {
     validated_root: &'a Path,
+    validated_root_prefix: String,
+    alias_prefixes: Vec<String>,
     case_insensitive: bool,
     deployments: &'a [(&'a DeploymentRecord, PathBuf)],
     dep_phys_cache: Vec<Option<Option<PhysicalEntryId>>>,
@@ -5960,18 +6706,33 @@ struct RootRowIndex<'a> {
     te_folded: Option<HashMap<String, Vec<usize>>>,
 }
 
+fn strip_verbatim_slice(raw: &str) -> &str {
+    strip_verbatim_slice_for_os(raw, cfg!(windows))
+}
+
 impl<'a> RootRowIndex<'a> {
     fn build(
         validated_root: &'a Path,
+        verified_root_aliases: &'a [PathBuf],
         deployments: &'a [(&'a DeploymentRecord, PathBuf)],
         target_entries: &'a [&'a TargetEntryRecord],
         case_insensitive: bool,
     ) -> Self {
+        let validated_root_prefix =
+            strip_verbatim_slice(&validated_root.to_string_lossy()).to_string();
+        let alias_prefixes: Vec<String> = verified_root_aliases
+            .iter()
+            .filter_map(|p| {
+                let raw = p.to_string_lossy();
+                let cleaned = strip_verbatim_slice(&raw);
+                (!cleaned.is_empty()).then(|| cleaned.to_string())
+            })
+            .collect();
         let mut dep_exact: HashMap<std::borrow::Cow<'a, str>, IndexSlot> =
             HashMap::with_capacity(deployments.len());
         let mut dep_needs_case_fold = false;
         for (idx, (dep, _)) in deployments.iter().enumerate() {
-            let norm = target_registry::normalize_relative_path_cow(&dep.relative_path);
+            let norm = normalize_relative_path_cow_for_os(&dep.relative_path, cfg!(windows));
             if !dep_needs_case_fold && norm.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii())
             {
                 dep_needs_case_fold = true;
@@ -5986,7 +6747,7 @@ impl<'a> RootRowIndex<'a> {
             HashMap::with_capacity(target_entries.len());
         let mut te_needs_case_fold = false;
         for (idx, te) in target_entries.iter().enumerate() {
-            let norm = target_registry::normalize_relative_path_cow(&te.relative_path);
+            let norm = normalize_relative_path_cow_for_os(&te.relative_path, cfg!(windows));
             if !te_needs_case_fold && norm.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
                 te_needs_case_fold = true;
             }
@@ -5998,6 +6759,8 @@ impl<'a> RootRowIndex<'a> {
 
         Self {
             validated_root,
+            validated_root_prefix,
+            alias_prefixes,
             case_insensitive,
             deployments,
             dep_phys_cache: vec![None; deployments.len()],
@@ -6039,6 +6802,46 @@ impl<'a> RootRowIndex<'a> {
         self.te_folded = Some(map);
     }
 
+    /// Match a stored row path against a discovered `entry_path` under
+    /// `validated_root` without per-skill OS ancestor walks or heap allocations
+    /// when the row was persisted through a verified root alias (e.g. macOS
+    /// `/var -> /private/var`, Windows 8.3 short paths, or a home
+    /// junction/symlink) and the candidate's actual suffix below `validated_root`
+    /// matches the stored suffix below the verified alias (`CODEX-W8-W3-3`).
+    fn matches_entry_exact(&self, entry_path: &Path, stored_path: &Path) -> bool {
+        matches_entry_exact_for_os(
+            &self.validated_root_prefix,
+            &self.alias_prefixes,
+            entry_path,
+            stored_path,
+            cfg!(windows),
+        )
+    }
+
+    fn resolve_direct_child_under_validated_root(&self, stored_path: &Path) -> Option<PathBuf> {
+        if self.alias_prefixes.is_empty() {
+            return None;
+        }
+        let stored_lossy = stored_path.to_string_lossy();
+        for alias in &self.alias_prefixes {
+            let Some(tail) = strip_exact_codepoint_root_prefix_for_os(
+                stored_lossy.as_ref(),
+                alias,
+                cfg!(windows),
+            ) else {
+                continue;
+            };
+            if !tail.is_empty()
+                && !tail.bytes().any(|b| is_path_sep_for_os(b, cfg!(windows)))
+                && tail != "."
+                && tail != ".."
+            {
+                return Some(self.validated_root.join(tail));
+            }
+        }
+        None
+    }
+
     fn dep_phys_id(&mut self, idx: usize) -> Option<PhysicalEntryId> {
         if let Some(cached) = self.dep_phys_cache[idx] {
             return cached;
@@ -6046,6 +6849,8 @@ impl<'a> RootRowIndex<'a> {
         let dep_path = &self.deployments[idx].1;
         let resolved = if dep_path.starts_with(self.validated_root) {
             skill_identity::physical_entry_id_under_validated_parent(dep_path)
+        } else if let Some(rebased) = self.resolve_direct_child_under_validated_root(dep_path) {
+            skill_identity::physical_entry_id_under_validated_parent(&rebased)
         } else {
             skill_identity::physical_entry_id_non_waking(dep_path)
         };
@@ -6060,6 +6865,8 @@ impl<'a> RootRowIndex<'a> {
         let te_path = Path::new(&self.target_entries[idx].found_path);
         let resolved = if te_path.starts_with(self.validated_root) {
             skill_identity::physical_entry_id_under_validated_parent(te_path)
+        } else if let Some(rebased) = self.resolve_direct_child_under_validated_root(te_path) {
+            skill_identity::physical_entry_id_under_validated_parent(&rebased)
         } else {
             skill_identity::physical_entry_id_non_waking(te_path)
         };
@@ -6093,7 +6900,7 @@ impl<'a> RootRowIndex<'a> {
             let mut needs_phys_fallback = false;
             for &idx in indices {
                 let (dep, dep_path) = &self.deployments[idx];
-                if paths_lexically_exact_same(entry_path, dep_path) {
+                if self.matches_entry_exact(entry_path, dep_path) {
                     if primary_target_id.is_some_and(|pid| dep.target_id == pid) {
                         return Some(&self.deployments[idx]);
                     }
@@ -6112,16 +6919,19 @@ impl<'a> RootRowIndex<'a> {
                 let cloned = indices.to_vec();
                 for idx in cloned {
                     let (dep, dep_path) = &self.deployments[idx];
-                    let confirmed = paths_lexically_exact_same(entry_path, dep_path) || {
-                        let cand_id = Self::candidate_phys_id(entry_path, candidate_phys_cache);
-                        match (cand_id, self.dep_phys_id(idx)) {
-                            (Some(a), Some(b)) => a == b,
-                            (None, None) => {
-                                skill_identity::same_physical_entry_non_waking(entry_path, dep_path)
+                    let confirmed = self.matches_entry_exact(entry_path, dep_path)
+                        || {
+                            let cand_id = Self::candidate_phys_id(entry_path, candidate_phys_cache);
+                            match (cand_id, self.dep_phys_id(idx)) {
+                                (Some(a), Some(b)) => a == b,
+                                (None, None) => {
+                                    skill_identity::same_physical_entry_non_waking(
+                                        entry_path, dep_path,
+                                    )
+                                }
+                                _ => false,
                             }
-                            _ => false,
-                        }
-                    };
+                        };
                     if !confirmed {
                         continue;
                     }
@@ -6202,7 +7012,7 @@ impl<'a> RootRowIndex<'a> {
             for &idx in indices {
                 let te = self.target_entries[idx];
                 let te_path = Path::new(&te.found_path);
-                if paths_lexically_exact_same(entry_path, te_path) {
+                if self.matches_entry_exact(entry_path, te_path) {
                     return Some(te);
                 }
                 needs_phys_fallback = true;
@@ -6603,8 +7413,9 @@ fn scan_vendor_dir_bounded(
                                     .strip_prefix(base_root)
                                     .ok()
                                     .map(|r| {
-                                        target_registry::normalize_relative_path(
+                                        normalize_relative_path_for_os(
                                             &r.to_string_lossy(),
+                                            cfg!(windows),
                                         )
                                     })
                                     .unwrap_or_else(|| name.clone());
@@ -6635,7 +7446,10 @@ fn scan_vendor_dir_bounded(
                                 .strip_prefix(base_root)
                                 .ok()
                                 .map(|r| {
-                                    target_registry::normalize_relative_path(&r.to_string_lossy())
+                                    normalize_relative_path_for_os(
+                                        &r.to_string_lossy(),
+                                        cfg!(windows),
+                                    )
                                 })
                                 .unwrap_or_else(|| name.clone());
                             push_vendor_entry(
@@ -13328,5 +14142,889 @@ stamp = 2026-12-19T08:30Z
                 invocation_warnings
             );
         }
+    }
+
+    #[test]
+    fn w3c_aliased_home_compact_display_path_and_token_parity() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let real_home = scratch.path().join("real-home");
+        let alias_home = scratch.path().join("alias-home");
+        fs::create_dir_all(&real_home).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
+                junction::create(&real_home, &alias_home).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_home, &alias_home).unwrap();
+        }
+        central_repo::set_test_home_dir_override(Some(alias_home.clone()));
+
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        // 1. Home-relative Codex skill discovered through `alias_home -> real_home`.
+        let home_skill_dir = real_home.join(".codex").join("skills").join("unicode-日本語");
+        write_skill(&home_skill_dir, "unicode-日本語", "Ignored description", "");
+        let canon_home_skill = dunce::canonicalize(&home_skill_dir).unwrap();
+        assert_eq!(
+            compact_display_path(&canon_home_skill.to_string_lossy(), Some(&alias_home), None),
+            "~/.codex/skills/unicode-日本語"
+        );
+
+        let home_report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        let home_entry = home_report
+            .entries
+            .iter()
+            .find(|e| e.frontmatter_name == "unicode-日本語")
+            .expect("home unicode-日本語 entry");
+        let expected_home_compact = agent_surfaces::estimate_entry_listing_tokens(
+            PromptListingFormat::CompactNamePath,
+            "unicode-日本語",
+            "Ignored description",
+            "~/.codex/skills/unicode-日本語",
+        );
+        assert_eq!(home_entry.estimated_tokens, expected_home_compact);
+
+        // 2. Project-relative Codex skill whose registered `project.path` is also aliased.
+        let real_proj = scratch.path().join("real-proj");
+        let alias_proj = scratch.path().join("alias-proj");
+        fs::create_dir_all(&real_proj).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_proj, &alias_proj).is_err() {
+                junction::create(&real_proj, &alias_proj).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_proj, &alias_proj).unwrap();
+        }
+        let proj_skill_dir = real_proj.join(".agents").join("skills").join("unicode-日本語");
+        write_skill(&proj_skill_dir, "unicode-日本語", "Ignored description", "");
+        store
+            .insert_project(&ProjectRecord {
+                id: "proj-alias-parity".to_string(),
+                name: "alias-proj".to_string(),
+                path: alias_proj.to_string_lossy().to_string(),
+                disabled_path: None,
+                workspace_type: "project".to_string(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let proj_report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: Some("proj-alias-parity".to_string()),
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        let proj_entry = proj_report
+            .entries
+            .iter()
+            .find(|e| {
+                e.frontmatter_name == "unicode-日本語"
+                    && e.source_root_label.starts_with("Project")
+            })
+            .expect("project unicode-日本語 entry");
+        let expected_proj_compact = agent_surfaces::estimate_entry_listing_tokens(
+            PromptListingFormat::CompactNamePath,
+            "unicode-日本語",
+            "Ignored description",
+            ".agents/skills/unicode-日本語",
+        );
+        assert_eq!(expected_proj_compact, 12);
+        assert_eq!(proj_entry.estimated_tokens, expected_proj_compact);
+
+        let delta = preview_surface_with_delta(
+            &proj_report,
+            &EffectiveLoadSimulationInput::default(),
+        )
+        .unwrap();
+        assert_eq!(delta.token_delta, 0);
+        assert_eq!(delta.after_tokens, proj_report.budget.total_tokens);
+    }
+
+    #[test]
+    fn w3c_aliased_home_warm_150_skills_is_fast_and_bounded_accesses() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let real_home = scratch.path().join("real-home");
+        let alias_home = scratch.path().join("alias-home");
+        fs::create_dir_all(&real_home).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
+                junction::create(&real_home, &alias_home).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_home, &alias_home).unwrap();
+        }
+        central_repo::set_test_home_dir_override(Some(alias_home.clone()));
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let central = central_repo::skills_dir();
+        let alias_gemini_dir = alias_home.join(".gemini").join("skills");
+        fs::create_dir_all(&alias_gemini_dir).unwrap();
+        let tid = global_target_id("gemini_cli");
+        insert_target(
+            &store,
+            &tid,
+            TargetKind::GlobalAgent,
+            "gemini_cli",
+            None,
+            None,
+            &alias_gemini_dir,
+            false,
+        );
+
+        for idx in 0..150usize {
+            let slug = format!("skill-{idx:03}");
+            let entry_dir = alias_gemini_dir.join(&slug);
+            write_skill(
+                &entry_dir,
+                &slug,
+                &format!("Aliased home warm benchmark skill {idx:03}"),
+                "",
+            );
+            if idx % 3 == 0 {
+                let cdir = central.join(&slug);
+                write_skill(&cdir, &slug, "Central copy", "");
+                let sid = format!("sk-alias-{idx:03}");
+                insert_skill(&store, &sid, &slug, &cdir);
+                insert_deployment(
+                    &store,
+                    &format!("dep-alias-{idx:03}"),
+                    &sid,
+                    &tid,
+                    &slug,
+                    &entry_dir,
+                    "copy",
+                );
+            }
+            insert_target_entry(
+                &store,
+                &format!("te-alias-{idx:03}"),
+                &tid,
+                &slug,
+                &entry_dir,
+                OwnershipClass::AgentAuthored,
+            );
+        }
+
+        let cold =
+            evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        assert_eq!(cold.counts.active_visible, 150);
+
+        // Verify bounded recorded FS accesses on the first warm pass (no
+        // per-skill ancestor re-walks), then drop the test access logger so
+        // warm latency measurement reflects production cost without logger
+        // allocations.
+        let mut warm = {
+            let access_log = skill_identity::FsAccessLogGuard::start();
+            let first_warm =
+                evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+            let warm_accesses = access_log.snapshot();
+            assert!(
+                warm_accesses.len() <= 32,
+                "aliased-home warm 150-skill pass must not re-walk per-skill ancestors; got {} accesses (sample={:?})",
+                warm_accesses.len(),
+                &warm_accesses[..warm_accesses.len().min(20)]
+            );
+            first_warm
+        };
+
+        let mut min_warm = std::time::Duration::MAX;
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let report =
+                evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+            let elapsed = start.elapsed();
+            if elapsed < min_warm {
+                min_warm = elapsed;
+            }
+            warm = report;
+        }
+
+        eprintln!(
+            "[w3c_aliased_home_150_skills] min_warm={:.3}ms entries={}",
+            min_warm.as_secs_f64() * 1000.0,
+            warm.entries.len()
+        );
+
+        assert_eq!(warm.counts, cold.counts);
+        assert_eq!(warm.budget, cold.budget);
+        assert_eq!(
+            warm.entries.iter().filter(|e| e.deployment_id.is_some()).count(),
+            50
+        );
+        assert_eq!(
+            warm.entries.iter().filter(|e| e.target_entry_id.is_some()).count(),
+            150
+        );
+        // Runs ~6-7ms isolated (matching `r1_codex18_warm_150_skills`); use a
+        // 25ms ceiling here so parallel full-suite runs / shared CI runners
+        // never flake on transient NTFS junction contention while still
+        // decisively catching any per-skill ancestor re-walk regression (>150ms).
+        // Bounded FS access count (`<= 32`) is asserted deterministically above.
+        assert!(
+            min_warm < std::time::Duration::from_millis(25),
+            "aliased-home warm 150-skill evaluation took {:.3}ms (expected <25ms)",
+            min_warm.as_secs_f64() * 1000.0
+        );
+
+        // Live edit invalidation still fires immediately under aliased home.
+        write_skill(
+            &alias_gemini_dir.join("skill-017"),
+            "skill-017",
+            "Significantly longer updated description to prove immediate cache invalidation through aliased home",
+            "",
+        );
+        let after_edit =
+            evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        assert!(after_edit.budget.total_tokens > warm.budget.total_tokens);
+    }
+
+    fn make_w3_r1_dir_link(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_err() {
+                junction::create(target, link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    #[test]
+    fn w3_r1_alias_index_component_exact_rejects_kelvin_sibling_for_deployments_and_entries() {
+        let scratch = central_repo::Scratch::new();
+        let base = scratch.path().join("kelvin-case");
+        let real_root = base.join("real-target");
+        let key_parent = base.join("Key");
+        let kelvin_parent = base.join("\u{212A}ey"); // U+212A KELVIN SIGN
+
+        fs::create_dir_all(&real_root).unwrap();
+        write_skill(&real_root.join("alpha"), "alpha", "real key skill", "");
+        make_w3_r1_dir_link(&real_root, &key_parent);
+
+        // If the host FS allows distinct `Key` and `Key` siblings (NTFS / Linux),
+        // create a separate real directory at `Key` with its own distinct `alpha`.
+        let kelvin_created = fs::create_dir_all(&kelvin_parent).is_ok()
+            && !skill_identity::same_physical_entry_non_waking(&key_parent, &kelvin_parent);
+        if kelvin_created {
+            write_skill(&kelvin_parent.join("alpha"), "alpha", "kelvin sibling", "");
+        }
+
+        let validated_root = dunce::canonicalize(&real_root).unwrap();
+        let verified_aliases = vec![key_parent.clone()];
+
+        let kelvin_dep_path = kelvin_parent.join("alpha");
+        let dep_record = DeploymentRecord {
+            id: "dep-kelvin".to_string(),
+            skill_id: "sk-kelvin".to_string(),
+            target_id: "global:codex".to_string(),
+            relative_path: "alpha".to_string(),
+            target_path: kelvin_dep_path.to_string_lossy().to_string(),
+            mode: "symlink".to_string(),
+            enabled: true,
+            status: "ok".to_string(),
+            synced_at: Some(1),
+            last_error: None,
+            source_hash: None,
+            deployed_tree_oid: None,
+        };
+        let te_record = TargetEntryRecord {
+            id: "te-kelvin".to_string(),
+            target_id: "global:codex".to_string(),
+            relative_path: "alpha".to_string(),
+            found_path: kelvin_dep_path.to_string_lossy().to_string(),
+            frontmatter_name: Some("alpha".to_string()),
+            fingerprint: None,
+            ownership_class: OwnershipClass::AgentAuthored,
+            matched_skill_id: None,
+            user_disposition: crate::core::target_registry::UserDisposition::Inbox,
+            owner_hint: None,
+            link_target: None,
+            first_seen_at: 1,
+            last_seen_at: 1,
+        };
+
+        let deployments = vec![(&dep_record, kelvin_dep_path.clone())];
+        let entries = vec![&te_record];
+        let mut index = RootRowIndex::build(
+            &validated_root,
+            &verified_aliases,
+            &deployments,
+            &entries,
+            true,
+        );
+
+        // Exact alias spelling (`Key\alpha`) DOES rebase onto `validated_root`.
+        assert_eq!(
+            index.resolve_direct_child_under_validated_root(&key_parent.join("alpha")),
+            Some(validated_root.join("alpha"))
+        );
+        // Distinct Kelvin spelling (`Key\alpha`) and case-differing (`KEY\alpha`) MUST NOT rebase!
+        assert_eq!(
+            index.resolve_direct_child_under_validated_root(&kelvin_dep_path),
+            None,
+            "Kelvin sibling parent must never rebase onto Key's validated_root"
+        );
+        assert_eq!(
+            index.resolve_direct_child_under_validated_root(&base.join("KEY").join("alpha")),
+            None,
+            "case-differing parent spelling must never rebase onto validated_root"
+        );
+
+        if kelvin_created {
+            let candidate_path = validated_root.join("alpha");
+            let mut phys_cache = None;
+            assert!(
+                index
+                    .find_matching_deployment(
+                        &candidate_path,
+                        "alpha",
+                        &mut phys_cache,
+                        Some("global:codex"),
+                    )
+                    .is_none(),
+                "historical deployment under distinct Kelvin parent must NOT match Key's child"
+            );
+            assert!(
+                index
+                    .find_matching_target_entry(&candidate_path, "alpha", &mut phys_cache)
+                    .is_none(),
+                "historical target_entry under distinct Kelvin parent must NOT match Key's child"
+            );
+        }
+    }
+
+    #[test]
+    fn w3_r1_preview_delta_zero_fs_probes_after_alias_rename_and_project_wins_over_home() {
+        let scratch = central_repo::Scratch::new();
+        let real_home = scratch.path().join("real-home");
+        let alias_home = scratch.path().join("alias-home");
+        let moved_alias_home = scratch.path().join("moved-alias-home");
+        let real_proj = real_home.join("real-repos").join("my-long-project-name");
+        let proj_alias = real_home.join("work").join("proj-link");
+
+        fs::create_dir_all(real_home.join(".codex").join("skills")).unwrap();
+        fs::create_dir_all(real_proj.join(".agents").join("skills")).unwrap();
+        fs::create_dir_all(proj_alias.parent().unwrap()).unwrap();
+        make_w3_r1_dir_link(&real_home, &alias_home);
+        make_w3_r1_dir_link(&real_proj, &proj_alias);
+
+        // 1. Project compaction wins over home compaction even when project is a
+        //    symlink inside canonical `$HOME` (`AGY-W8-W3-3`, `CODEX-W8-W3-11`).
+        let canon_home = dunce::canonicalize(&real_home).unwrap();
+        let canon_proj_skill = dunce::canonicalize(&real_proj)
+            .unwrap()
+            .join(".agents")
+            .join("skills")
+            .join("demo");
+        let compacted = compact_display_path(
+            &canon_proj_skill.to_string_lossy(),
+            Some(&canon_home),
+            Some(&proj_alias),
+        );
+        assert_eq!(
+            compacted, ".agents/skills/demo",
+            "resolved project root must beat canonical home prefix"
+        );
+
+        // 2. Capture Codex report under `alias_home`, rename the alias away, then
+        //    verify `preview_surface_with_delta` issues ZERO OS path probes and
+        //    preserves exact token totals for empty & non-empty deltas (`CODEX-W8-W3-5`).
+        central_repo::set_test_home_dir_override(Some(alias_home.clone()));
+        let store = SkillStore::new(&scratch.path().join("preview-zero-fs.db")).unwrap();
+        write_skill(
+            &real_home.join(".codex").join("skills").join("alpha"),
+            "alpha",
+            "alpha desc",
+            "",
+        );
+
+        let base = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        assert!(base.display_compaction.is_some());
+        assert!(base.budget.total_tokens > 0);
+
+        // Rename the temporary home junction alias AFTER capturing `base`.
+        fs::rename(&alias_home, &moved_alias_home).unwrap();
+
+        let empty_log = skill_identity::FsAccessLogGuard::start();
+        let empty_delta = preview_surface_with_delta(
+            &base,
+            &EffectiveLoadSimulationInput {
+                additions: Vec::new(),
+                removals: Vec::new(),
+            },
+        )
+        .unwrap();
+        let empty_probes = empty_log.snapshot();
+
+        assert!(
+            empty_probes.is_empty(),
+            "empty preview_surface_with_delta must issue 0 OS probes, got: {empty_probes:?}"
+        );
+        assert_eq!(empty_delta.before_tokens, empty_delta.after_tokens);
+        assert_eq!(empty_delta.token_delta, 0);
+        assert!(empty_delta.newly_active.is_empty());
+        assert!(empty_delta.newly_shadowed.is_empty());
+        assert!(empty_delta.newly_unshadowed.is_empty());
+
+        let add_log = skill_identity::FsAccessLogGuard::start();
+        let add_delta = preview_surface_with_delta(
+            &base,
+            &EffectiveLoadSimulationInput {
+                additions: vec![SimulatedSkillAddition {
+                    target_id: Some("global:codex".to_string()),
+                    root_path: None,
+                    skill_id: Some("sk-beta".to_string()),
+                    slug: "beta".to_string(),
+                    frontmatter_name: Some("beta".to_string()),
+                    description_len: 20,
+                    disable_model_invocation: false,
+                }],
+                removals: Vec::new(),
+            },
+        )
+        .unwrap();
+        let add_probes = add_log.snapshot();
+
+        assert!(
+            add_probes.is_empty(),
+            "non-empty preview_surface_with_delta must issue 0 OS probes, got: {add_probes:?}"
+        );
+        assert_eq!(add_delta.newly_active.len(), 1);
+        assert!(add_delta.token_delta > 0);
+    }
+
+    #[test]
+    fn w3_r1_foreign_real_dir_suppresses_relink_and_compare_effective_skill_paths_works_non_waking() {
+        let scratch = central_repo::Scratch::new();
+        let home = scratch.path().join("home-compare");
+        let claude_skills = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+        fs::create_dir_all(central_repo::skills_dir()).unwrap();
+        central_repo::set_test_home_dir_override(Some(home.clone()));
+
+        let store = SkillStore::new(&scratch.path().join("compare.db")).unwrap();
+        let central_a = central_repo::skills_dir().join("real-occ");
+        write_skill(&central_a, "real-occ", "central version", "");
+        let skill_rec = crate::core::skill_store::SkillRecord {
+            id: "sk-real-occ".to_string(),
+            name: "real-occ".to_string(),
+            description: Some("central version".to_string()),
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: central_a.to_string_lossy().to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        };
+        store.insert_skill(&skill_rec).unwrap();
+
+        // Replace symlink deployment with a REAL directory -> must emit ForgetDeploymentDbOnly, NOT RelinkDeployment!
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        let real_slot = claude_skills.join("real-occ");
+        write_skill(&real_slot, "real-occ", "local real dir", "");
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-real-occ".to_string(),
+                skill_id: skill_rec.id.clone(),
+                target_id: "global:claude_code".to_string(),
+                relative_path: "real-occ".to_string(),
+                target_path: real_slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let report = evaluate_surface(
+            &store,
+            "claude_code",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        let entry = report
+            .entries
+            .iter()
+            .find(|e| e.slug == "real-occ")
+            .expect("real-occ entry");
+        assert!(entry.is_foreign_replaced);
+        assert!(entry.remediations.iter().any(|h| matches!(
+            h,
+            EffectiveLoadActionHint::ForgetDeploymentDbOnly { deployment_id, .. }
+                if deployment_id == "dep-real-occ"
+        )));
+        assert!(
+            !entry
+                .remediations
+                .iter()
+                .any(|h| matches!(h, EffectiveLoadActionHint::RelinkDeployment { .. })),
+            "real directory occupant must NOT advertise RelinkDeployment: {:?}",
+            entry.remediations
+        );
+
+        // Compare identical vs differing vs offline SKILL.md paths cleanly.
+        let copy_same = scratch.path().join("copy-same");
+        write_skill(&copy_same, "real-occ", "central version", "");
+        let same_res = compare_effective_skill_paths(
+            &central_a.to_string_lossy(),
+            &copy_same.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(same_res.left_exists && same_res.right_exists);
+        assert!(same_res.identical_content);
+        assert_eq!(same_res.left_name.as_deref(), Some("real-occ"));
+
+        let diff_res = compare_effective_skill_paths(
+            &central_a.to_string_lossy(),
+            &real_slot.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(!diff_res.identical_content);
+        assert!(diff_res.left_excerpt.as_deref().unwrap().contains("central version"));
+        assert!(diff_res.right_excerpt.as_deref().unwrap().contains("local real dir"));
+
+        let offline_path = scratch.path().join("offline-compare");
+        fs::create_dir_all(&offline_path).unwrap();
+        let _offline = skill_identity::OfflineRootGuard::new(vec![offline_path.clone()]);
+        let fs_log = skill_identity::FsAccessLogGuard::start();
+        let offline_res = compare_effective_skill_paths(
+            &central_a.to_string_lossy(),
+            &offline_path.to_string_lossy(),
+        )
+        .unwrap();
+        let probed = fs_log.snapshot();
+        assert!(!offline_res.right_exists);
+        assert_eq!(offline_res.comparison_status, "incomplete");
+        assert!(offline_res.warning.is_some());
+        assert!(
+            !probed.iter().any(|p| p.starts_with(&offline_path)),
+            "compare_effective_skill_paths must not probe offline root: {probed:?}"
+        );
+    }
+
+    #[test]
+    fn w3_r2_posix_literal_backslash_does_not_alias_slash_components() {
+        // POSIX (`is_windows = false`): `\` is a literal filename character, never a separator,
+        // and `\\?\` is NOT stripped.
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os(
+                r"/tmp/a\b/root/skill",
+                "/tmp/a/b/root",
+                false
+            ),
+            None,
+            "POSIX path with literal backslash component must NOT match slash-separated root"
+        );
+        assert!(!paths_lexically_exact_same_for_os(
+            r"/tmp/a\b/root/skill",
+            "/tmp/a/b/root/skill",
+            false
+        ));
+        assert!(!paths_lexically_exact_same_for_os(
+            r"\\?\tmp/root/skill",
+            "tmp/root/skill",
+            false
+        ));
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os("/tmp/a/b/root/skill", "/tmp/a/b/root", false),
+            Some("skill")
+        );
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os(
+                r"/tmp/a\b/root/skill",
+                r"/tmp/a\b/root",
+                false
+            ),
+            Some("skill")
+        );
+
+        // Windows (`is_windows = true`): `/` and `\` are interchangeable, `\\?\` is stripped,
+        // and case/Kelvin sign (`K` vs `K`) are NEVER folded.
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os(
+                r"\\?\C:\Users\dev\root\skill",
+                "C:/Users/dev/root",
+                true
+            ),
+            Some("skill")
+        );
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os(
+                r"C:\Users\dev\Key\skill",
+                r"C:\Users\dev\Key",
+                true
+            ),
+            None,
+            "Windows helper must never fold Kelvin sign U+212A to ASCII K"
+        );
+        assert!(paths_lexically_exact_same_for_os(
+            r"\\?\C:\Users\dev\root\skill",
+            "C:/Users/dev/root/skill",
+            true
+        ));
+
+        // Relative-path normalizer & alias fast-path suffix matcher (`CODEX-W8-W3-3`):
+        // on POSIX, direct child `a\b` stays `a\b` and NEVER matches nested `a/b`.
+        assert_eq!(normalize_relative_path_for_os(r"a\b", false), r"a\b");
+        assert_eq!(normalize_relative_path_for_os("a/b", false), "a/b");
+        assert_eq!(normalize_relative_path_for_os(r"dir/a\b", false), r"dir/a\b");
+        assert_eq!(normalize_relative_path_for_os(r"a\b", true), "a/b");
+        assert_eq!(normalize_relative_path_cow_for_os(r"a\b", false).as_ref(), r"a\b");
+
+        let posix_aliases = vec!["/alias/root".to_string()];
+        assert!(
+            !matches_entry_exact_for_os(
+                "/real/root",
+                &posix_aliases,
+                Path::new(r"/real/root/a\b"),
+                Path::new("/alias/root/a/b"),
+                false
+            ),
+            "POSIX direct child `a\\b` must NEVER match nested stored `/alias/root/a/b`"
+        );
+        assert!(
+            !matches_entry_exact_for_os(
+                "/real/root",
+                &posix_aliases,
+                Path::new("/real/root/a/b"),
+                Path::new(r"/alias/root/a\b"),
+                false
+            ),
+            "POSIX nested child `a/b` must NEVER match literal stored `/alias/root/a\\b`"
+        );
+        assert!(matches_entry_exact_for_os(
+            "/real/root",
+            &posix_aliases,
+            Path::new(r"/real/root/a\b"),
+            Path::new(r"/alias/root/a\b"),
+            false
+        ));
+        assert!(matches_entry_exact_for_os(
+            "/real/root",
+            &posix_aliases,
+            Path::new("/real/root/a/b"),
+            Path::new("/alias/root/a/b"),
+            false
+        ));
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn assert_posix_literal_backslash_vs_nested_deployment(
+        scratch: &Scratch,
+        alias_root: &Path,
+    ) {
+        clear_frontmatter_cache();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let central_dir = scratch.path().join("central-nested");
+        write_skill(&central_dir, "nested-slash-skill", "nested skill a/b", "");
+        insert_skill(&store, "sk-nested-ab", "nested-slash-skill", &central_dir);
+
+        insert_target(
+            &store,
+            "global:codex",
+            TargetKind::GlobalAgent,
+            "codex",
+            None,
+            None,
+            alias_root,
+            true,
+        );
+        insert_deployment(
+            &store,
+            "dep-nested-ab",
+            "sk-nested-ab",
+            "global:codex",
+            "a/b",
+            &alias_root.join("a").join("b"),
+            "copy",
+        );
+
+        let report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+
+        let literal_entry = report
+            .entries
+            .iter()
+            .find(|e| e.frontmatter_name == "literal-backslash-skill")
+            .expect("literal a\\b skill discovered");
+        assert_eq!(literal_entry.relative_path, r"a\b");
+        assert!(
+            literal_entry.deployment_id.is_none(),
+            "literal a\\b skill must NOT match nested a/b deployment: {literal_entry:?}"
+        );
+
+        let nested_entry = report
+            .entries
+            .iter()
+            .find(|e| e.frontmatter_name == "nested-slash-skill")
+            .expect("nested a/b skill discovered");
+        assert_eq!(nested_entry.relative_path, "a/b");
+        assert_eq!(nested_entry.deployment_id.as_deref(), Some("dep-nested-ab"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w3_r3_posix_literal_backslash_child_does_not_match_nested_deployment_under_aliased_root() {
+        let scratch = Scratch::new();
+        let real_root = scratch.path().join("real-codex-skills");
+        let alias_root = scratch.path().join("alias-codex-skills");
+        let literal_child = real_root.join(r"a\b");
+        let nested_child = real_root.join("a").join("b");
+        fs::create_dir_all(&literal_child).unwrap();
+        fs::create_dir_all(&nested_child).unwrap();
+        std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
+
+        write_skill(
+            &literal_child,
+            "literal-backslash-skill",
+            "direct child with backslash",
+            "",
+        );
+        write_skill(&nested_child, "nested-slash-skill", "nested skill a/b", "");
+
+        assert_posix_literal_backslash_vs_nested_deployment(&scratch, &alias_root);
+    }
+
+    #[test]
+    fn w3_r2_compare_effective_skill_paths_tri_state_and_single_bounded_read() {
+        let scratch = central_repo::Scratch::new();
+        let left_big = scratch.path().join("big-left");
+        let right_big = scratch.path().join("big-right");
+        let diff_big = scratch.path().join("big-diff");
+        let small_same_a = scratch.path().join("small-a");
+        let small_same_b = scratch.path().join("small-b");
+        for d in [&left_big, &right_big, &diff_big, &small_same_a, &small_same_b] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Two byte-identical 257 KiB SKILL.md files -> comparison_status == "incomplete" (NOT "different").
+        let header = "---\nname: giant-skill\ndescription: huge guide\n---\n";
+        let padding = "x".repeat(257 * 1024);
+        let big_body = format!("{header}{padding}");
+        fs::write(left_big.join("SKILL.md"), &big_body).unwrap();
+        fs::write(right_big.join("SKILL.md"), &big_body).unwrap();
+
+        let big_identical = compare_effective_skill_paths(
+            &left_big.to_string_lossy(),
+            &right_big.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(big_identical.left_exists && big_identical.right_exists);
+        assert!(!big_identical.identical_content);
+        assert_eq!(big_identical.comparison_status, "incomplete");
+        assert_eq!(big_identical.left_name.as_deref(), Some("giant-skill"));
+        assert_eq!(big_identical.right_name.as_deref(), Some("giant-skill"));
+        assert!(big_identical.warning.is_some());
+
+        // Two 257 KiB files that already differ in the first 256 KiB -> "different".
+        let diff_body = format!("---\nname: giant-skill-alt\ndescription: huge guide\n---\n{padding}");
+        fs::write(diff_big.join("SKILL.md"), &diff_body).unwrap();
+        let big_diff = compare_effective_skill_paths(
+            &left_big.to_string_lossy(),
+            &diff_big.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(!big_diff.identical_content);
+        assert_eq!(big_diff.comparison_status, "different");
+
+        // Small identical files -> "identical".
+        fs::write(small_same_a.join("SKILL.md"), header).unwrap();
+        fs::write(small_same_b.join("SKILL.md"), header).unwrap();
+        let small_eq = compare_effective_skill_paths(
+            &small_same_a.to_string_lossy(),
+            &small_same_b.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(small_eq.identical_content);
+        assert_eq!(small_eq.comparison_status, "identical");
+        assert!(small_eq.warning.is_none());
+
+        // Missing file -> "incomplete".
+        let missing = compare_effective_skill_paths(
+            &small_same_a.to_string_lossy(),
+            &scratch.path().join("does-not-exist").to_string_lossy(),
+        )
+        .unwrap();
+        assert!(!missing.identical_content);
+        assert_eq!(missing.comparison_status, "incomplete");
     }
 }

@@ -2265,6 +2265,158 @@ impl SkillStore {
         };
         Ok(rows)
     }
+
+    /// Remove a single `deployments` row by exact ID without touching disk,
+    /// preserving `skill_targets` whenever another surviving deployment for
+    /// `(skill_id, target_id)` still exists (`CODEX-W8-W3-1`).
+    ///
+    /// When `mark_external_owned` is `false` (used for missing-record cleanup),
+    /// no `target_entries` row is created on the absent slot.
+    pub(crate) fn forget_deployment_db_only_preserving_siblings(
+        &self,
+        deployment_id: &str,
+        mark_external_owned: bool,
+    ) -> Result<Option<super::target_registry::DeploymentRecord>> {
+        use super::target_registry::{
+            bump_target_mutation_epoch_in_conn, record_explicit_entry_disposition_in_conn,
+            DeploymentRecord, OwnershipClass, TargetKind, UserDisposition,
+        };
+
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DeploymentRecord> {
+            Ok(DeploymentRecord {
+                id: row.get(0)?,
+                skill_id: row.get(1)?,
+                target_id: row.get(2)?,
+                relative_path: row.get(3)?,
+                target_path: row.get(4)?,
+                mode: row.get(5)?,
+                enabled: row.get::<_, i32>(6)? != 0,
+                status: row.get(7)?,
+                synced_at: row.get(8)?,
+                last_error: row.get(9)?,
+                source_hash: row.get(10)?,
+                deployed_tree_oid: row.get(11)?,
+            })
+        };
+
+        self.in_write_transaction(|conn| {
+            let existing: Option<(DeploymentRecord, String, String)> = conn
+                .query_row(
+                    "SELECT d.id, d.skill_id, d.target_id, d.relative_path, d.target_path,
+                            d.mode, d.enabled, d.status, d.synced_at, d.last_error,
+                            d.source_hash, d.deployed_tree_oid, t.kind, t.agent_key
+                     FROM deployments d
+                     INNER JOIN deployment_targets t ON t.id = d.target_id
+                     WHERE d.id = ?1",
+                    params![deployment_id],
+                    |row| Ok((map_row(row)?, row.get(12)?, row.get(13)?)),
+                )
+                .optional()?;
+
+            let Some((deployment, kind, agent_key)) = existing else {
+                return Ok(None);
+            };
+
+            conn.execute(
+                "DELETE FROM deployments WHERE id = ?1",
+                params![deployment.id],
+            )?;
+
+            if kind == TargetKind::GlobalAgent.as_str() {
+                let survivor: Option<DeploymentRecord> = conn
+                    .query_row(
+                        "SELECT id, skill_id, target_id, relative_path, target_path,
+                                mode, enabled, status, synced_at, last_error,
+                                source_hash, deployed_tree_oid
+                         FROM deployments
+                         WHERE skill_id = ?1 AND target_id = ?2
+                         ORDER BY enabled DESC, COALESCE(synced_at, 0) DESC, id ASC
+                         LIMIT 1",
+                        params![deployment.skill_id, deployment.target_id],
+                        map_row,
+                    )
+                    .optional()?;
+
+                match survivor {
+                    None => {
+                        conn.execute(
+                            "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = ?2",
+                            params![deployment.skill_id, agent_key],
+                        )?;
+                    }
+                    Some(surviving) => {
+                        // Repoint legacy `skill_targets` only if it referenced the deleted row.
+                        conn.execute(
+                            "UPDATE skill_targets
+                             SET id = ?1, target_path = ?2, mode = ?3, status = ?4,
+                                 synced_at = ?5, last_error = ?6, source_hash = ?7
+                             WHERE skill_id = ?8 AND tool = ?9
+                               AND (id = ?10 OR target_path = ?11)",
+                            params![
+                                surviving.id,
+                                surviving.target_path,
+                                surviving.mode,
+                                surviving.status,
+                                surviving.synced_at,
+                                surviving.last_error,
+                                surviving.source_hash,
+                                deployment.skill_id,
+                                agent_key,
+                                deployment.id,
+                                deployment.target_path,
+                            ],
+                        )?;
+                    }
+                }
+            }
+
+            if mark_external_owned {
+                let now = chrono::Utc::now().timestamp_millis();
+                let entry_id = uuid::Uuid::new_v4().to_string();
+                conn.execute(
+                    "INSERT INTO target_entries (
+                        id, target_id, relative_path, found_path, frontmatter_name, fingerprint,
+                        ownership_class, matched_skill_id, user_disposition, first_seen_at, last_seen_at
+                     )
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8, ?9, ?9)
+                     ON CONFLICT(target_id, relative_path) DO UPDATE SET
+                        found_path = excluded.found_path,
+                        ownership_class = excluded.ownership_class,
+                        matched_skill_id = excluded.matched_skill_id,
+                        user_disposition = excluded.user_disposition,
+                        last_seen_at = excluded.last_seen_at",
+                    params![
+                        entry_id,
+                        deployment.target_id,
+                        deployment.relative_path,
+                        deployment.target_path,
+                        deployment.source_hash,
+                        OwnershipClass::ThirdParty.as_str(),
+                        deployment.skill_id,
+                        UserDisposition::ExternalOwned.as_str(),
+                        now,
+                    ],
+                )?;
+                let saved_entry_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM target_entries WHERE target_id = ?1 AND relative_path = ?2",
+                        params![deployment.target_id, deployment.relative_path],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = saved_entry_id {
+                    record_explicit_entry_disposition_in_conn(
+                        conn,
+                        &id,
+                        UserDisposition::ExternalOwned,
+                    )?;
+                }
+            }
+
+            bump_target_mutation_epoch_in_conn(conn, &deployment.target_id)?;
+            Ok(Some(deployment))
+        })
+    }
 }
 
 #[cfg(test)]

@@ -19,12 +19,14 @@ import {
   adoptTargetEntry,
   bindDivergedInboxEntryAsCopy,
   classifyTargetDeployments,
+  describeIncompleteScans,
   getTargetEntryOrDeploymentDiff,
   listDeploymentTargets,
   listInboxItems,
   mergeWithTarget,
   pullFromTarget,
   pushToTarget,
+  removeBrokenLinkEntry,
   scanAllDeploymentTargets,
   scanDeploymentTarget,
   setInboxEntryDisposition,
@@ -51,7 +53,8 @@ type InboxFilterTab =
   | "all"
   | "agent_authored"
   | "vendor_bundled_edited"
-  | "library_diverged";
+  | "library_diverged"
+  | "broken_link";
 
 const ACTIONABLE_TRACKED_STATES = new Set<TargetSyncState>([
   "target_edited",
@@ -351,6 +354,7 @@ function SyncInboxSheetBody({
         agent_authored: 0,
         vendor_bundled_edited: 0,
         library_diverged: 0,
+        broken_link: 0,
       };
     }
     const items = activePayload.inbox.items;
@@ -364,13 +368,17 @@ function SyncInboxSheetBody({
     const divergedInbox = actionable.filter(
       (item) => item.ownership_class === "library_diverged"
     ).length;
+    const brokenLinks = actionable.filter(
+      (item) => item.ownership_class === "broken_link"
+    ).length;
     const trackedCount = activePayload.trackedDeployments.length;
 
     return {
-      all: agentAuthored + editedBundled + divergedInbox + trackedCount,
+      all: agentAuthored + editedBundled + divergedInbox + brokenLinks + trackedCount,
       agent_authored: agentAuthored,
       vendor_bundled_edited: editedBundled,
       library_diverged: divergedInbox + trackedCount,
+      broken_link: brokenLinks,
     };
   }, [activePayload]);
 
@@ -395,6 +403,8 @@ function SyncInboxSheetBody({
     try {
       if (targetIdAtClick) {
         const summary = await scanDeploymentTarget(targetIdAtClick);
+        notifySyncInboxChanged();
+        onChanged?.();
         if (!aliveRef.current) return;
         if (summary.skipped_offline) {
           toast.warning(
@@ -421,11 +431,37 @@ function SyncInboxSheetBody({
         }
       } else {
         const summaries = await scanAllDeploymentTargets({ includeHidden: false });
+        notifySyncInboxChanged();
+        onChanged?.();
         if (!aliveRef.current) return;
         const { completed, incomplete, offline } = summarizeScanBatch(summaries);
         if (incomplete > 0) {
+          const details = describeIncompleteScans(summaries);
+          const reasonParts: string[] = [];
+          if (details.staleCount > 0) {
+            reasonParts.push(
+              t("syncInbox.scanReasonStaleCount", {
+                defaultValue: "{{count}} superseded",
+                count: details.staleCount,
+              })
+            );
+          }
+          if (details.partialCount + details.otherCount > 0) {
+            reasonParts.push(
+              t("syncInbox.scanReasonPartialCount", {
+                defaultValue: "{{count}} partial walk",
+                count: details.partialCount + details.otherCount,
+              })
+            );
+          }
+          const affected = details.targets.map((item) => item.displayName).join(", ");
+          const detailSuffix =
+            reasonParts.length > 0
+              ? ` (${reasonParts.join(", ")}${affected ? `: ${affected}` : ""})`
+              : "";
+
           toast.warning(
-            offline > 0
+            (offline > 0
               ? t("syncInbox.scanAllPartialWithOffline", {
                   defaultValue:
                     "Scanned {{completed}} target(s); {{incomplete}} incomplete, {{offline}} offline skipped",
@@ -437,7 +473,7 @@ function SyncInboxSheetBody({
                   defaultValue: "Scanned {{completed}} target(s); {{incomplete}} incomplete",
                   completed,
                   incomplete,
-                })
+                })) + detailSuffix
           );
         } else if (offline > 0) {
           toast.info(
@@ -458,8 +494,6 @@ function SyncInboxSheetBody({
       }
       if (!aliveRef.current) return;
       await reloadActiveFilter();
-      notifySyncInboxChanged();
-      onChanged?.();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -480,7 +514,13 @@ function SyncInboxSheetBody({
         preferLink: options.preferLink,
         dryRun: false,
       });
-      if (!aliveRef.current) return;
+      notifySyncInboxChanged();
+      onChanged?.();
+      const refreshSkills = app?.refreshManagedSkills?.() ?? Promise.resolve();
+      if (!aliveRef.current) {
+        await refreshSkills;
+        return;
+      }
       toast.success(
         t("syncInbox.adoptedToast", {
           defaultValue: "Adopted {{name}} ({{mode}})",
@@ -488,12 +528,7 @@ function SyncInboxSheetBody({
           mode: result.binding_mode,
         })
       );
-      await Promise.all([
-        reloadActiveFilter(),
-        app?.refreshManagedSkills?.() ?? Promise.resolve(),
-      ]);
-      notifySyncInboxChanged();
-      onChanged?.();
+      await Promise.all([reloadActiveFilter(), refreshSkills]);
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -510,6 +545,8 @@ function SyncInboxSheetBody({
     setBusyEntryId(item.id);
     try {
       await setInboxEntryDisposition(item.id, disposition);
+      notifySyncInboxChanged();
+      onChanged?.();
       if (!aliveRef.current) return;
       if (disposition === "external_owned") {
         toast.success(
@@ -531,8 +568,6 @@ function SyncInboxSheetBody({
         );
       }
       await reloadActiveFilter();
-      notifySyncInboxChanged();
-      onChanged?.();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -593,19 +628,20 @@ function SyncInboxSheetBody({
     setBusyDeploymentId(deployment.deployment_id);
     try {
       await pullFromTarget(deployment.deployment_id, { force });
-      if (!aliveRef.current) return;
+      notifySyncInboxChanged();
+      onChanged?.();
+      const refreshSkills = app?.refreshManagedSkills?.() ?? Promise.resolve();
+      if (!aliveRef.current) {
+        await refreshSkills;
+        return;
+      }
       toast.success(
         t("project.exactSync.pulledToast", {
           defaultValue: "Pulled {{name}} into library",
           name: deployment.skill_name,
         })
       );
-      await Promise.all([
-        reloadActiveFilter(),
-        app?.refreshManagedSkills?.() ?? Promise.resolve(),
-      ]);
-      notifySyncInboxChanged();
-      onChanged?.();
+      await Promise.all([reloadActiveFilter(), refreshSkills]);
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -619,7 +655,13 @@ function SyncInboxSheetBody({
     setBusyDeploymentId(deployment.deployment_id);
     try {
       await pushToTarget(deployment.deployment_id, { force });
-      if (!aliveRef.current) return;
+      notifySyncInboxChanged();
+      onChanged?.();
+      const refreshSkills = app?.refreshManagedSkills?.() ?? Promise.resolve();
+      if (!aliveRef.current) {
+        await refreshSkills;
+        return;
+      }
       toast.success(
         t("syncInbox.pushedToTargetToast", {
           defaultValue: "Pushed {{name}} to {{target}}",
@@ -627,12 +669,7 @@ function SyncInboxSheetBody({
           target: deployment.target_display_name,
         })
       );
-      await Promise.all([
-        reloadActiveFilter(),
-        app?.refreshManagedSkills?.() ?? Promise.resolve(),
-      ]);
-      notifySyncInboxChanged();
-      onChanged?.();
+      await Promise.all([reloadActiveFilter(), refreshSkills]);
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -648,11 +685,11 @@ function SyncInboxSheetBody({
     setBusyDeploymentId(deployment.deployment_id);
     try {
       const outcome = await mergeWithTarget(deployment.deployment_id);
-      if (!aliveRef.current) return;
-      const filterChanged =
-        activeFilterRef.current.key !== originFilterKey ||
-        filterEpochRef.current !== originEpoch;
       if (outcome.status === "conflicts") {
+        if (!aliveRef.current) return;
+        const filterChanged =
+          activeFilterRef.current.key !== originFilterKey ||
+          filterEpochRef.current !== originEpoch;
         // Fence late merge conflict dialogs by the filter generation that opened them (`M2`).
         if (filterChanged) return;
         mergeConflictOriginRef.current = {
@@ -671,6 +708,13 @@ function SyncInboxSheetBody({
         });
         return;
       }
+      notifySyncInboxChanged();
+      onChanged?.();
+      const refreshSkills = app?.refreshManagedSkills?.() ?? Promise.resolve();
+      if (!aliveRef.current) {
+        await refreshSkills;
+        return;
+      }
       toast.success(
         t("syncInbox.mergedToast", {
           defaultValue: "Merged {{name}} cleanly between library and {{target}}",
@@ -678,12 +722,7 @@ function SyncInboxSheetBody({
           target: deployment.target_display_name,
         })
       );
-      await Promise.all([
-        reloadActiveFilter(),
-        app?.refreshManagedSkills?.() ?? Promise.resolve(),
-      ]);
-      notifySyncInboxChanged();
-      onChanged?.();
+      await Promise.all([reloadActiveFilter(), refreshSkills]);
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -715,11 +754,11 @@ function SyncInboxSheetBody({
         resolutions,
         expectedWitness,
       });
-      if (!aliveRef.current) return;
-      const filterChanged =
-        activeFilterRef.current.key !== origin.filterKey ||
-        filterEpochRef.current !== origin.epoch;
       if (outcome.status === "conflicts") {
+        if (!aliveRef.current) return;
+        const filterChanged =
+          activeFilterRef.current.key !== origin.filterKey ||
+          filterEpochRef.current !== origin.epoch;
         if (filterChanged) {
           setMergeConflictState(null);
           mergeConflictOriginRef.current = null;
@@ -748,6 +787,13 @@ function SyncInboxSheetBody({
         );
         return;
       }
+      notifySyncInboxChanged();
+      onChanged?.();
+      const refreshSkills = app?.refreshManagedSkills?.() ?? Promise.resolve();
+      if (!aliveRef.current) {
+        await refreshSkills;
+        return;
+      }
       const mergedName = outcome.skill_name || currentState.skillName;
       setMergeConflictState(null);
       mergeConflictOriginRef.current = null;
@@ -758,12 +804,7 @@ function SyncInboxSheetBody({
           target: currentState.targetLabel || "",
         })
       );
-      await Promise.all([
-        reloadActiveFilter(),
-        app?.refreshManagedSkills?.() ?? Promise.resolve(),
-      ]);
-      notifySyncInboxChanged();
-      onChanged?.();
+      await Promise.all([reloadActiveFilter(), refreshSkills]);
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -790,7 +831,17 @@ function SyncInboxSheetBody({
       const bound = await bindDivergedInboxEntryAsCopy(item.id);
       if (direction === "pull") {
         await pullFromTarget(bound.deployment_id, { force: true });
-        if (!aliveRef.current) return;
+      } else {
+        await pushToTarget(bound.deployment_id, { force: true });
+      }
+      notifySyncInboxChanged();
+      onChanged?.();
+      const refreshSkills = app?.refreshManagedSkills?.() ?? Promise.resolve();
+      if (!aliveRef.current) {
+        await refreshSkills;
+        return;
+      }
+      if (direction === "pull") {
         toast.success(
           t("project.exactSync.pulledToast", {
             defaultValue: "Pulled {{name}} into library",
@@ -798,8 +849,6 @@ function SyncInboxSheetBody({
           })
         );
       } else {
-        await pushToTarget(bound.deployment_id, { force: true });
-        if (!aliveRef.current) return;
         toast.success(
           t("syncInbox.pushedToTargetToast", {
             defaultValue: "Pushed {{name}} to {{target}}",
@@ -808,12 +857,31 @@ function SyncInboxSheetBody({
           })
         );
       }
-      await Promise.all([
-        reloadActiveFilter(),
-        app?.refreshManagedSkills?.() ?? Promise.resolve(),
-      ]);
+      await Promise.all([reloadActiveFilter(), refreshSkills]);
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setBusyEntryId(null);
+    }
+  };
+
+  const handleRemoveBrokenLink = async (item: InboxItemDto) => {
+    if (item.can_remove_broken_link === false) return;
+    setBusyEntryId(item.id);
+    try {
+      await removeBrokenLinkEntry(item.id, { dryRun: false });
       notifySyncInboxChanged();
       onChanged?.();
+      if (!aliveRef.current) return;
+      toast.success(
+        t("syncInbox.removedBrokenLinkToast", {
+          defaultValue: "Removed broken link {{path}}",
+          path: item.relative_path,
+        })
+      );
+      await reloadActiveFilter();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -850,6 +918,15 @@ function SyncInboxSheetBody({
       label: t("syncInbox.tabs.divergedCopies", { defaultValue: "Diverged Copies" }),
       count: tabCounts.library_diverged,
     },
+    ...(tabCounts.broken_link > 0 || activeTab === "broken_link"
+      ? [
+          {
+            id: "broken_link" as const,
+            label: t("syncInbox.tabs.brokenLinks", { defaultValue: "Broken Links" }),
+            count: tabCounts.broken_link,
+          },
+        ]
+      : []),
   ];
 
   const reconcileDialogTitle =
@@ -1143,6 +1220,7 @@ function SyncInboxSheetBody({
                   busy={busyEntryId === item.id}
                   onAdopt={handleAdopt}
                   onSetDisposition={handleSetDisposition}
+                  onRemoveBrokenLink={handleRemoveBrokenLink}
                   onOpenMatchedSkill={handleOpenMatchedSkill}
                   onViewDiff={(entry) =>
                     void openDiffViewer(

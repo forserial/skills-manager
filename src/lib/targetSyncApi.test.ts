@@ -1,22 +1,36 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   adoptTargetEntry,
+  auditLibrarySkillIdentity,
+  batchDeployToTarget,
+  batchUndeployFromTarget,
   bindDivergedInboxEntryAsCopy,
   canLinkInboxEntry,
+  checkTargetDeployIdentity,
   classifyDeploymentSync,
   classifyTargetDeployments,
   convertCopyToSymlink,
+  deploySkillToTarget,
+  describeIncompleteScans,
   discoverHermesProfiles,
+  discoverWslTargets,
+  ensureSharedUserAgentsTarget,
+  forgetDeploymentDbOnly,
+  formatOwnerHintLabel,
   getProjectDetail,
   getTargetEntryOrDeploymentDiff,
   isWslUncPath,
   linkIdenticalForTarget,
   listDeploymentTargets,
   listInboxItems,
+  listTargetDeployDescriptors,
   mergeWithTarget,
   pullFromTarget,
   pushToTarget,
+  reconcileGlobalDeploymentPointers,
   registerAgentInstanceTarget,
+  relinkTrackedDeployment,
+  removeBrokenLinkEntry,
   removeRedundantProjectSkill,
   scanAllDeploymentTargets,
   scanDeploymentTarget,
@@ -24,6 +38,7 @@ import {
   setInboxEntryDisposition,
   setTargetAutoLinkIdentical,
   summarizeScanBatch,
+  undeploySkillFromTarget,
   type DeploymentTargetRecord,
   type InboxItemDto,
   type TargetScanSummaryDto,
@@ -196,6 +211,172 @@ describe("targetSyncApi IPC wrappers", () => {
       projectId: "proj-1",
     });
   });
+
+  it("invokes all Wave 2 target deploy, shared dir, WSL discovery, reconcile, broken-link, forget, and identity commands", async () => {
+    await deploySkillToTarget("skill-1", "shared:user_agents", {
+      modeOverride: "copy",
+      categoryRelDir: "ops",
+      forceOverwriteDiverged: true,
+      dryRun: true,
+    });
+    expect(invoke).toHaveBeenLastCalledWith("deploy_skill_to_target", {
+      skillId: "skill-1",
+      targetId: "shared:user_agents",
+      modeOverride: "copy",
+      categoryRelDir: "ops",
+      forceOverwriteDiverged: true,
+      dryRun: true,
+    });
+
+    await undeploySkillFromTarget("skill-1", "shared:user_agents", {
+      discardUnpushedCopyEdits: true,
+      dryRun: false,
+    });
+    expect(invoke).toHaveBeenLastCalledWith("undeploy_skill_from_target", {
+      skillId: "skill-1",
+      targetId: "shared:user_agents",
+      discardUnpushedCopyEdits: true,
+      dryRun: false,
+    });
+
+    await batchDeployToTarget(["skill-1", "skill-2"], "instance:hermes:profile:cadence", {
+      dry_run: true,
+    });
+    expect(invoke).toHaveBeenLastCalledWith("batch_deploy_to_target", {
+      skillIds: ["skill-1", "skill-2"],
+      targetId: "instance:hermes:profile:cadence",
+      opts: { dry_run: true },
+    });
+
+    await ensureSharedUserAgentsTarget();
+    expect(invoke).toHaveBeenLastCalledWith("ensure_shared_user_agents_target");
+
+    await discoverWslTargets({ dryRun: true });
+    expect(invoke).toHaveBeenLastCalledWith("discover_wsl_targets", { dryRun: true });
+
+    await reconcileGlobalDeploymentPointers({ targetId: "global:claude_code", dryRun: false });
+    expect(invoke).toHaveBeenLastCalledWith("reconcile_global_deployment_pointers", {
+      targetId: "global:claude_code",
+      dryRun: false,
+    });
+
+    await removeBrokenLinkEntry("entry-broken-1", { dryRun: false });
+    expect(invoke).toHaveBeenLastCalledWith("remove_broken_link_entry", {
+      entryId: "entry-broken-1",
+      dryRun: false,
+    });
+
+    invoke.mockResolvedValueOnce({ removed: true });
+    const forgetResult = await forgetDeploymentDbOnly("dep-foreign-1");
+    expect(forgetResult).toBeUndefined();
+    expect(invoke).toHaveBeenLastCalledWith("forget_deployment_db_only", {
+      deploymentId: "dep-foreign-1",
+      markExternalOwned: true,
+      requireMissingOnDisk: false,
+    });
+
+    await forgetDeploymentDbOnly("dep-missing-1", false, { requireMissingOnDisk: true });
+    expect(invoke).toHaveBeenLastCalledWith("forget_deployment_db_only", {
+      deploymentId: "dep-missing-1",
+      markExternalOwned: false,
+      requireMissingOnDisk: true,
+    });
+
+    await relinkTrackedDeployment({
+      deploymentId: "dep-foreign-2",
+      expectedLinkTarget: "/home/.agents/skills/orca-cli",
+      expectBrokenLink: false,
+    });
+    expect(invoke).toHaveBeenLastCalledWith("relink_tracked_deployment", {
+      deploymentId: "dep-foreign-2",
+      expectedLinkTarget: "/home/.agents/skills/orca-cli",
+      expectBrokenLink: false,
+    });
+
+    await relinkTrackedDeployment({ deploymentId: "dep-broken-1" });
+    expect(invoke).toHaveBeenLastCalledWith("relink_tracked_deployment", {
+      deploymentId: "dep-broken-1",
+      expectedLinkTarget: null,
+      expectBrokenLink: null,
+    });
+
+    await listTargetDeployDescriptors();
+    expect(invoke).toHaveBeenLastCalledWith("list_target_deploy_descriptors");
+
+    await auditLibrarySkillIdentity();
+    expect(invoke).toHaveBeenLastCalledWith("audit_library_skill_identity");
+
+    await checkTargetDeployIdentity("skill-2", "shared:user_agents", "handoff-2");
+    expect(invoke).toHaveBeenLastCalledWith("check_target_deploy_identity", {
+      skillId: "skill-2",
+      targetId: "shared:user_agents",
+      destRelPath: "handoff-2",
+    });
+  });
+
+  it("batchUndeployFromTarget reports mixed undeployed, not_deployed, and protected failures without discarding edits", async () => {
+    invoke.mockImplementation(async (cmd: string, args?: { skillId?: string }) => {
+      if (cmd !== "undeploy_skill_from_target") return {};
+      if (args?.skillId === "s-ok") {
+        return {
+          ok: true,
+          dry_run: false,
+          changed: true,
+          removed_from_disk: true,
+          removed_db_record: true,
+          skill_id: "s-ok",
+          skill_name: "ok-skill",
+          target_id: "instance:hermes:profile:alpha",
+          target_display_name: "Hermes (alpha)",
+          target_kind: "agent_instance",
+          deployment_id: "dep-1",
+        };
+      }
+      if (args?.skillId === "s-missing") {
+        return {
+          ok: true,
+          dry_run: false,
+          changed: false,
+          removed_from_disk: false,
+          removed_db_record: false,
+          skill_id: "s-missing",
+          skill_name: "missing-skill",
+          target_id: "instance:hermes:profile:alpha",
+          target_display_name: "Hermes (alpha)",
+          target_kind: "agent_instance",
+        };
+      }
+      throw {
+        kind: "target_conflict",
+        message: "Target copy has unpushed local edits",
+      };
+    });
+
+    const outcome = await batchUndeployFromTarget(
+      ["s-ok", "s-not-deployed", "s-missing", "s-protected"],
+      "instance:hermes:profile:alpha",
+      { deployedSkillIds: new Set(["s-ok", "s-missing", "s-protected"]) }
+    );
+
+    expect(outcome.ok).toBe(false);
+    expect(outcome.undeployed.map((u) => u.skill_id)).toEqual(["s-ok"]);
+    expect(outcome.skipped.map((s) => s.skill_id)).toEqual(["s-not-deployed", "s-missing"]);
+    expect(outcome.failed).toEqual([
+      {
+        skill_id: "s-protected",
+        error_kind: "target_conflict",
+        message: "Target copy has unpushed local edits",
+      },
+    ]);
+    // Preserves discardUnpushedCopyEdits: false and skips s-not-deployed cleanly.
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenCalledWith("undeploy_skill_from_target", {
+      skillId: "s-ok",
+      targetId: "instance:hermes:profile:alpha",
+      discardUnpushedCopyEdits: false,
+      dryRun: false,
+    });
+  });
 });
 
 describe("canLinkInboxEntry and isWslUncPath policy helpers", () => {
@@ -280,6 +461,9 @@ describe("canLinkInboxEntry and isWslUncPath policy helpers", () => {
       canLinkInboxEntry({ ...baseItem, ownership_class: "third_party" }, symlinkTarget)
     ).toBe(false);
     expect(
+      canLinkInboxEntry({ ...baseItem, ownership_class: "broken_link" }, symlinkTarget)
+    ).toBe(false);
+    expect(
       canLinkInboxEntry({
         ...baseItem,
         found_path: "//wsl.localhost/openclaw/home/openclaw/.hermes/skills/foo",
@@ -342,5 +526,50 @@ describe("canLinkInboxEntry and isWslUncPath policy helpers", () => {
         { ...baseSummary, target_id: "t3", complete: false, skipped_offline: true },
       ])
     ).toEqual({ completed: 1, incomplete: 1, offline: 1 });
+
+    expect(
+      describeIncompleteScans([
+        baseSummary,
+        {
+          ...baseSummary,
+          target_id: "t2",
+          display_name: "Hermes (Cadence)",
+          complete: false,
+          skip_reason: "stale_scan_epoch",
+        },
+        {
+          ...baseSummary,
+          target_id: "t4",
+          display_name: "Codex",
+          complete: false,
+          skip_reason: null,
+        },
+        { ...baseSummary, target_id: "t3", complete: false, skipped_offline: true },
+      ])
+    ).toEqual({
+      staleCount: 1,
+      partialCount: 1,
+      otherCount: 0,
+      targets: [
+        { targetId: "t2", displayName: "Hermes (Cadence)", reason: "stale_scan_epoch" },
+        { targetId: "t4", displayName: "Codex", reason: null },
+      ],
+    });
+  });
+
+  it("maps known owner_hint tokens to human labels and preserves unknown values", () => {
+    const t = (_key: string, opts?: Record<string, unknown>) =>
+      String(opts?.defaultValue ?? _key);
+    expect(formatOwnerHintLabel("orca", t)).toBe("Orca");
+    expect(formatOwnerHintLabel("hindsight", t)).toBe("Hindsight");
+    expect(formatOwnerHintLabel("cua-driver", t)).toBe("CUA Driver");
+    expect(formatOwnerHintLabel("hermes_hub", t)).toBe("Hermes Hub");
+    expect(formatOwnerHintLabel("codex_system", t)).toBe("Codex System");
+    expect(formatOwnerHintLabel("claude_synced", t)).toBe("Claude Synced");
+    expect(formatOwnerHintLabel("dev_override", t)).toBe("Dev Override");
+    expect(formatOwnerHintLabel("hermes_bundled", t)).toBe("Hermes Bundled");
+    expect(formatOwnerHintLabel("broken_link", t)).toBe("Broken Link");
+    expect(formatOwnerHintLabel("custom_vendor", t)).toBe("custom_vendor");
+    expect(formatOwnerHintLabel(null, t)).toBeNull();
   });
 });

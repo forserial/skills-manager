@@ -24,6 +24,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderOpen,
+  FolderSync,
   FolderTree,
   AlertTriangle,
   Pencil,
@@ -47,6 +48,10 @@ import { SkillDetailPanel } from "../components/SkillDetailPanel";
 import { MultiSelectToolbar } from "../components/MultiSelectToolbar";
 import { BatchTagDialog } from "../components/BatchTagDialog";
 import { BatchSyncAgentDialog } from "../components/BatchSyncAgentDialog";
+import {
+  BatchTargetDeployDialog,
+  type BatchTargetMode,
+} from "../components/skill-targets/BatchTargetDeployDialog";
 import { SyncDots } from "../components/SyncDots";
 import { ToggleSwitch } from "../components/ToggleSwitch";
 import { CardActionMenu } from "../components/CardActionMenu";
@@ -64,6 +69,7 @@ import {
   countSkillsByDeployment,
   formatInstanceLabel,
   formatProjectName,
+  formatSharedLabel,
   getSkillDeployments,
   groupDeploymentsByScope,
   hasDeploymentWarning,
@@ -225,6 +231,7 @@ export function MySkills() {
   const [batchDeleteConfirm, setBatchDeleteConfirm] = useState(false);
   const [batchTagDialogOpen, setBatchTagDialogOpen] = useState(false);
   const [batchSyncDialogOpen, setBatchSyncDialogOpen] = useState(false);
+  const [batchTargetDialogMode, setBatchTargetDialogMode] = useState<BatchTargetMode | null>(null);
   const [batchToggling, setBatchToggling] = useState(false);
   const [checkingAll, setCheckingAll] = useState(false);
   const [checkingSkillId, setCheckingSkillId] = useState<string | null>(null);
@@ -483,7 +490,11 @@ export function MySkills() {
       filterMode,
       viewedPreset?.id ?? null,
     ]),
-    escapeEnabled: !batchTagDialogOpen && !batchSyncDialogOpen && !batchDeleteConfirm,
+    escapeEnabled:
+      !batchTagDialogOpen &&
+      !batchSyncDialogOpen &&
+      batchTargetDialogMode === null &&
+      !batchDeleteConfirm,
   });
 
   // Selected skills with no row on screen: the skills of a Source collapsed
@@ -1337,7 +1348,20 @@ export function MySkills() {
 
   const renderNonGlobalScopeBadges = (skill: ManagedSkill) => {
     const grouped = groupDeploymentsByScope(getSkillDeployments(skill));
-    if (grouped.instance.length === 0 && grouped.project.length === 0) return null;
+    if (
+      grouped.shared.length === 0 &&
+      grouped.instance.length === 0 &&
+      grouped.project.length === 0
+    ) {
+      return null;
+    }
+
+    const sharedHasWarning = grouped.shared.some(hasDeploymentWarning);
+    const sharedHasActive = grouped.shared.some(isDeploymentActive);
+    const sharedTitles = grouped.shared.map((dep) => {
+      const label = formatSharedLabel(dep);
+      return hasDeploymentWarning(dep) ? `${label} (${dep.status})` : label;
+    });
 
     const instanceHasWarning = grouped.instance.some(hasDeploymentWarning);
     const instanceHasActive = grouped.instance.some(isDeploymentActive);
@@ -1368,6 +1392,29 @@ export function MySkills() {
 
     return (
       <>
+        {grouped.shared.length > 0 && (
+          <span
+            data-testid="skill-shared-scope-badge"
+            title={sharedTitles.join(", ")}
+            className={cn(
+              "inline-flex max-w-[140px] shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium",
+              sharedHasWarning
+                ? "bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                : sharedHasActive
+                  ? "bg-violet-500/10 text-violet-600 dark:text-violet-400"
+                  : "bg-surface-hover text-muted",
+            )}
+          >
+            {sharedHasWarning ? (
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+            ) : (
+              <FolderSync className="h-3 w-3 shrink-0" />
+            )}
+            <span className="truncate">
+              {t("deployments.scope.sharedShort", { defaultValue: "Shared" })}
+            </span>
+          </span>
+        )}
         {grouped.instance.length > 0 && (
           <span
             data-testid="skill-instance-scope-badge"
@@ -1590,6 +1637,12 @@ export function MySkills() {
                     visible: deploymentCounts.global > 0 || deploymentFilter === "global",
                   },
                   {
+                    mode: "shared" as const,
+                    label: t("deployments.scope.sharedShort", { defaultValue: "Shared" }),
+                    count: deploymentCounts.shared,
+                    visible: deploymentCounts.shared > 0 || deploymentFilter === "shared",
+                  },
+                  {
                     mode: "instance" as const,
                     label: t("deployments.scope.instance", { defaultValue: "Profiles" }),
                     count: deploymentCounts.instance,
@@ -1679,6 +1732,24 @@ export function MySkills() {
               label: t("mySkills.batchSyncAgents", { count: selectedIds.size }),
               icon: <Share2 className="h-3.5 w-3.5" />,
               onSelect: () => setBatchSyncDialogOpen(true),
+            },
+            {
+              key: "deploy-target",
+              label: t("deployments.picker.deployToTarget", {
+                defaultValue: "Deploy to Target ({{count}})",
+                count: selectedIds.size,
+              }),
+              icon: <Layers className="h-3.5 w-3.5" />,
+              onSelect: () => setBatchTargetDialogMode("deploy"),
+            },
+            {
+              key: "undeploy-target",
+              label: t("deployments.picker.undeployFromTarget", {
+                defaultValue: "Undeploy from Target ({{count}})",
+                count: selectedIds.size,
+              }),
+              icon: <FolderSync className="h-3.5 w-3.5" />,
+              onSelect: () => setBatchTargetDialogMode("undeploy"),
             },
             {
               key: "tags",
@@ -2440,6 +2511,16 @@ export function MySkills() {
         tools={tools}
         onClose={() => setBatchSyncDialogOpen(false)}
         onApply={handleBatchSyncAgents}
+      />
+
+      <BatchTargetDeployDialog
+        open={batchTargetDialogMode !== null}
+        initialMode={batchTargetDialogMode ?? "deploy"}
+        skills={skills.filter((s) => selectedIds.has(s.id))}
+        onClose={() => setBatchTargetDialogMode(null)}
+        onDeployed={() => {
+          void refreshManagedSkills();
+        }}
       />
     </div>
   );

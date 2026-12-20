@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import {
   Compass,
+  Gauge,
   Inbox,
   Link2,
   Loader2,
   Plus,
   RefreshCw,
   Server,
+  Terminal,
+  X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -15,7 +19,9 @@ import { getErrorMessage } from "../../lib/error";
 import { useOptionalApp } from "../../context/AppContext";
 import { ToggleSwitch } from "../../components/ToggleSwitch";
 import {
+  describeIncompleteScans,
   discoverHermesProfiles,
+  discoverWslTargets,
   isWslUncPath,
   linkIdenticalForTarget,
   listDeploymentTargets,
@@ -25,6 +31,7 @@ import {
   setTargetAutoLinkIdentical,
   summarizeScanBatch,
   type DeploymentTargetRecord,
+  type WslDiscoveryReportDto,
 } from "../../lib/targetSyncApi";
 import { notifySyncInboxChanged, openSyncInbox } from "../../components/sync-inbox/inboxEvents";
 import { AddInstanceDialog } from "./AddInstanceDialog";
@@ -36,11 +43,14 @@ interface AgentInstancesSectionProps {
 
 export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesSectionProps) {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const app = useOptionalApp();
   const [targets, setTargets] = useState<DeploymentTargetRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [showHidden, setShowHidden] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [discoveringWsl, setDiscoveringWsl] = useState(false);
+  const [wslReport, setWslReport] = useState<WslDiscoveryReportDto | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -84,9 +94,18 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
       setTargets(filtered);
     } catch {
       if (!aliveRef.current || loadReqSeqRef.current !== seq) return;
-      // Preserve an already-loaded target list when a background refresh fails.
+      // Preserve an already-loaded target list only after filtering it against
+      // the live query so hidden profiles never linger when Show Hidden is unchecked (`sm-3lz`).
       if (!hasLoadedRef.current) {
         setTargets([]);
+      } else {
+        setTargets((prev) =>
+          prev.filter(
+            (item) =>
+              (reqIncludeHidden || !item.hidden) &&
+              (!reqAgentFilter || item.agent_key === reqAgentFilter)
+          )
+        );
       }
     } finally {
       if (aliveRef.current && loadReqSeqRef.current === seq) {
@@ -109,8 +128,32 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
       if (!aliveRef.current) return;
       const { completed, incomplete, offline } = summarizeScanBatch(summaries);
       if (incomplete > 0) {
+        const details = describeIncompleteScans(summaries);
+        const reasonParts: string[] = [];
+        if (details.staleCount > 0) {
+          reasonParts.push(
+            t("syncInbox.scanReasonStaleCount", {
+              defaultValue: "{{count}} superseded",
+              count: details.staleCount,
+            })
+          );
+        }
+        if (details.partialCount + details.otherCount > 0) {
+          reasonParts.push(
+            t("syncInbox.scanReasonPartialCount", {
+              defaultValue: "{{count}} partial walk",
+              count: details.partialCount + details.otherCount,
+            })
+          );
+        }
+        const affected = details.targets.map((item) => item.displayName).join(", ");
+        const detailSuffix =
+          reasonParts.length > 0
+            ? ` (${reasonParts.join(", ")}${affected ? `: ${affected}` : ""})`
+            : "";
+
         toast.warning(
-          offline > 0
+          (offline > 0
             ? t("workspaceInstances.discoverScanPartialWithOffline", {
                 defaultValue:
                   "Discovered {{profiles}} Hermes profile(s); scanned {{scanned}} target(s), {{incomplete}} incomplete, {{offline}} offline skipped",
@@ -125,7 +168,7 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
                 profiles: discovered.length,
                 scanned: completed,
                 incomplete,
-              })
+              })) + detailSuffix
         );
       } else {
         toast.success(
@@ -156,13 +199,60 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
     }
   };
 
+  const handleDiscoverWsl = async () => {
+    setDiscoveringWsl(true);
+    try {
+      const report = await discoverWslTargets({ dryRun: false });
+      if (report.discovered.length > 0) {
+        void app?.refreshManagedSkills?.();
+        notifySyncInboxChanged();
+      }
+      if (!aliveRef.current) return;
+      setWslReport(report);
+      if (report.discovered.length > 0) {
+        toast.success(
+          t("workspaceInstances.wslDiscoveredToast", {
+            defaultValue:
+              "Found {{count}} WSL target(s) across {{distros}} running distro(s)",
+            count: report.discovered.length,
+            distros: report.running_distros.length,
+          })
+        );
+        await loadTargets();
+      } else if (report.running_distros.length === 0) {
+        toast.info(
+          t("workspaceInstances.wslNoneRunningToast", {
+            defaultValue:
+              "No running WSL distros detected. Stopped distros were not woken.",
+          })
+        );
+      } else {
+        toast.info(
+          t("workspaceInstances.wslNoNewToast", {
+            defaultValue:
+              "Checked {{distros}} running WSL distro(s); {{existing}} target(s) already registered",
+            distros: report.running_distros.length,
+            existing: report.skipped_existing.length,
+          })
+        );
+      }
+    } catch (error) {
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
+    } finally {
+      if (aliveRef.current) setDiscoveringWsl(false);
+    }
+  };
+
   const handleToggleEnabled = async (target: DeploymentTargetRecord) => {
     setBusyKey(`enable:${target.id}`);
     try {
       const updated = await setDeploymentTargetEnabled(target.id, !target.enabled);
+      // Always refresh shared managed skills even if the user navigated away mid-flight (`sm-3lz`).
+      void app?.refreshManagedSkills?.();
       if (!aliveRef.current) return;
       setTargets((prev) => prev.map((item) => (item.id === target.id ? updated : item)));
-      void app?.refreshManagedSkills?.();
       toast.success(
         updated.enabled
           ? t("workspaceInstances.enabledToast", {
@@ -360,6 +450,23 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
 
           <button
             type="button"
+            data-testid="scan-running-wsl-btn"
+            onClick={() => void handleDiscoverWsl()}
+            disabled={discoveringWsl}
+            className="app-toolbar-button app-toolbar-button-secondary h-8 px-2.5 text-[12px]"
+          >
+            {discoveringWsl ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Terminal className="h-3.5 w-3.5" />
+            )}
+            {t("workspaceInstances.wslScanButton", {
+              defaultValue: "Scan Running WSL Distros",
+            })}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setAddOpen(true)}
             className="app-toolbar-button app-toolbar-button-primary h-8 px-2.5 text-[12px]"
           >
@@ -368,6 +475,84 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
           </button>
         </div>
       </div>
+
+      {wslReport && (
+        <div
+          data-testid="wsl-discovery-feedback"
+          className="app-panel space-y-2 border border-sky-500/30 bg-sky-500/5 p-3 text-[12px]"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 space-y-1">
+              <p className="font-semibold text-primary">
+                {t("workspaceInstances.wslFeedbackTitle", {
+                  defaultValue: "Running WSL Discovery Complete",
+                })}
+              </p>
+              <p className="text-muted">
+                {t("workspaceInstances.wslNonWakingNote", {
+                  defaultValue:
+                    "Only currently running WSL distributions were inspected; stopped distributions were never woken.",
+                })}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWslReport(null)}
+              aria-label={t("common.close")}
+              className="rounded-md p-1 text-muted hover:bg-surface-hover hover:text-secondary"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-2 text-[11px]">
+            <span className="rounded-full border border-border-subtle bg-surface px-2 py-0.5 text-secondary">
+              {t("workspaceInstances.wslRunningCount", {
+                defaultValue: "Running distros: {{count}}",
+                count: wslReport.running_distros.length,
+              })}
+              {wslReport.running_distros.length > 0 &&
+                ` (${wslReport.running_distros.join(", ")})`}
+            </span>
+            <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+              {t("workspaceInstances.wslDiscoveredCount", {
+                defaultValue: "Discovered: {{count}}",
+                count: wslReport.discovered.length,
+              })}
+            </span>
+            <span className="rounded-full border border-border-subtle bg-surface px-2 py-0.5 text-muted">
+              {t("workspaceInstances.wslExistingCount", {
+                defaultValue: "Already registered: {{count}}",
+                count: wslReport.skipped_existing.length,
+              })}
+            </span>
+            {wslReport.skipped_infra_distros.length > 0 && (
+              <span className="rounded-full border border-border-subtle bg-surface px-2 py-0.5 text-muted">
+                {t("workspaceInstances.wslInfraSkipped", {
+                  defaultValue: "Skipped infra distros: {{distros}}",
+                  distros: wslReport.skipped_infra_distros.join(", "),
+                })}
+              </span>
+            )}
+          </div>
+
+          {wslReport.discovered.length > 0 && (
+            <ul className="space-y-1 text-secondary">
+              {wslReport.discovered.map((item) => (
+                <li key={item.target.id} className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-medium text-primary">{item.target.display_name}</span>
+                  <span className="rounded-full bg-surface px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                    {item.distro} · {item.linux_user}
+                  </span>
+                  <span className="rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+                    {item.status}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
 
       {loading ? (
         <div className="flex items-center gap-2 py-4 text-[13px] text-muted">
@@ -473,6 +658,20 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
                     >
                       <RefreshCw className={cn("h-3.5 w-3.5", scanning && "animate-spin")} />
                       {t("workspaceInstances.scan", { defaultValue: "Scan" })}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid={`instance-effective-load-${target.id}`}
+                      onClick={() =>
+                        navigate(`/effective-load?target=${encodeURIComponent(target.id)}`)
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface px-2.5 py-1.5 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover"
+                    >
+                      <Gauge className="h-3.5 w-3.5" />
+                      {t("workspaceInstances.effectiveLoad", {
+                        defaultValue: "Effective Load",
+                      })}
                     </button>
 
                     <button
