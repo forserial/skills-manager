@@ -963,6 +963,18 @@ fn remove_empty_dir_no_follow(path: &Path) -> Result<()> {
     }
 }
 
+/// Check whether `path` is absent on disk without following symlinks or
+/// reparse points, propagating any unexpected I/O error other than `NotFound`.
+/// Uses OS filesystem lookup (not lexical map comparison) so case-variant
+/// pre-existing aliases on case-insensitive volumes return `Ok(false)`.
+fn path_absent_no_follow(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err).with_context(|| format!("Failed to inspect '{}'", path.display())),
+    }
+}
+
 /// Snapshot raw file bytes for rollback if a multi-step metadata write fails
 /// (`CODEX-W9-W1-1`). Missing files are recorded as `None` (removed on rollback).
 /// Rejects symlinks, junctions/reparse points, and non-regular files fail-closed.
@@ -987,6 +999,14 @@ fn restore_snapshot_file(path: &Path, prior: Option<&[u8]>) -> Result<()> {
         Some(bytes) => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if !is_symlink_or_reparse(&meta)
+                    && meta.is_file()
+                    && fs::read(path).ok().as_deref() == Some(bytes)
+                {
+                    return Ok(());
+                }
             }
             let tmp = path.with_extension(format!("rollback.tmp.{}", uuid::Uuid::now_v7()));
             fs::write(&tmp, bytes)?;
@@ -1416,10 +1436,8 @@ pub fn extract_shared_core_preset(
         let snapshot_roots = [scenarios_dir.clone(), scenario_skills_dir.clone()];
 
         let mut prior_tree_files: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
-        let mut prior_tree_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         for root in &snapshot_roots {
             if preflight_real_metadata_dir(root)? {
-                prior_tree_dirs.insert(root.clone());
                 for entry in walkdir::WalkDir::new(root)
                     .follow_links(false)
                     .follow_root_links(false)
@@ -1434,11 +1452,9 @@ pub fn extract_shared_core_preset(
                             path.display()
                         );
                     }
-                    if meta.is_dir() {
-                        prior_tree_dirs.insert(path);
-                    } else if meta.is_file() {
+                    if meta.is_file() {
                         prior_tree_files.insert(path.clone(), fs::read(&path)?);
-                    } else {
+                    } else if !meta.is_dir() {
                         bail!(
                             "Refusing metadata operation: '{}' is not a regular file or directory",
                             path.display()
@@ -1478,46 +1494,50 @@ pub fn extract_shared_core_preset(
             }
         }
 
-        // Exact set of canonical `.json` files and directories that this
-        // operation (including `sync_metadata::write_all_from_db_unlocked`) may
-        // create if absent from the pre-snapshot. Rollback removes ONLY these
-        // proven operation-created paths (never walking arbitrary trees).
-        let mut operation_created_files: Vec<PathBuf> = Vec::new();
-        let mut record_created_file = |p: PathBuf| {
-            if !prior_tree_files.contains_key(&p) && !operation_created_files.contains(&p) {
-                operation_created_files.push(p);
+        // Exact set of canonical `.json` files and directories that were
+        // actually absent on disk (checked via no-follow `fs::symlink_metadata`
+        // so case-variant pre-existing aliases like `scenarios/P-A.json` on
+        // Windows/macOS are recognized as pre-existing and never marked for
+        // deletion). Rollback removes ONLY these proven absent-before-mutation
+        // paths and runs removals BEFORE restoring pre-existing snapshots.
+        let mut absent_before_mutation_files: Vec<PathBuf> = Vec::new();
+        let mut record_absent_file = |p: PathBuf| -> Result<()> {
+            if !absent_before_mutation_files.contains(&p) && path_absent_no_follow(&p)? {
+                absent_before_mutation_files.push(p);
             }
+            Ok(())
         };
-        record_created_file(scenarios_dir.join(format!("{new_core_id}.json")));
+        record_absent_file(scenarios_dir.join(format!("{new_core_id}.json")))?;
         for pid in before_snapshot.presets_by_id.keys() {
-            record_created_file(scenarios_dir.join(format!("{pid}.json")));
+            record_absent_file(scenarios_dir.join(format!("{pid}.json")))?;
         }
         for skid in &planned.extracted_skill_ids {
-            record_created_file(
+            record_absent_file(
                 scenario_skills_dir
                     .join(&new_core_id)
                     .join(format!("{skid}.json")),
-            );
+            )?;
         }
         for (pid, skills) in &before_snapshot.direct_skills {
             for skid in skills {
-                record_created_file(scenario_skills_dir.join(pid).join(format!("{skid}.json")));
+                record_absent_file(scenario_skills_dir.join(pid).join(format!("{skid}.json")))?;
             }
         }
 
         // Child directories first, then top-level roots, only if absent pre-op.
-        let mut operation_created_dirs: Vec<PathBuf> = Vec::new();
-        let mut record_created_dir = |d: PathBuf| {
-            if !prior_tree_dirs.contains(&d) && !operation_created_dirs.contains(&d) {
-                operation_created_dirs.push(d);
+        let mut absent_before_mutation_dirs: Vec<PathBuf> = Vec::new();
+        let mut record_absent_dir = |d: PathBuf| -> Result<()> {
+            if !absent_before_mutation_dirs.contains(&d) && path_absent_no_follow(&d)? {
+                absent_before_mutation_dirs.push(d);
             }
+            Ok(())
         };
-        record_created_dir(scenario_skills_dir.join(&new_core_id));
+        record_absent_dir(scenario_skills_dir.join(&new_core_id))?;
         for pid in before_snapshot.presets_by_id.keys() {
-            record_created_dir(scenario_skills_dir.join(pid));
+            record_absent_dir(scenario_skills_dir.join(pid))?;
         }
-        record_created_dir(scenario_skills_dir.clone());
-        record_created_dir(scenarios_dir.clone());
+        record_absent_dir(scenario_skills_dir.clone())?;
+        record_absent_dir(scenarios_dir.clone())?;
 
         store.in_write_transaction(|conn| {
             let next_preset_sort: i32 = conn.query_row(
@@ -1661,29 +1681,38 @@ pub fn extract_shared_core_preset(
             }) {
                 rollback_errs.push(format!("sqlite rollback failed: {err:#}"));
             }
-            for (path, bytes) in &prior_tree_files {
-                if let Err(err) = restore_snapshot_file(path, Some(bytes.as_slice())) {
-                    rollback_errs.push(format!("restore {} failed: {err:#}", path.display()));
-                }
-            }
-            // Remove ONLY proven operation-created canonical files and empty
-            // directories, using no-follow metadata checks (never walking
-            // arbitrary trees or deleting un-snapshotted paths).
-            for path in &operation_created_files {
+            // Delete proven absent-before-mutation paths FIRST, then restore
+            // pre-existing snapshots SECOND, so rollback can never remove a
+            // restored pre-existing file on any case-insensitive volume.
+            for path in &absent_before_mutation_files {
                 if let Err(err) = remove_regular_file_no_follow(path) {
                     rollback_errs
                         .push(format!("remove created {} failed: {err:#}", path.display()));
                 }
             }
-            for dir in &operation_created_dirs {
+            for dir in &absent_before_mutation_dirs {
                 if let Err(err) = remove_empty_dir_no_follow(dir) {
                     rollback_errs
                         .push(format!("remove created dir {} failed: {err:#}", dir.display()));
                 }
             }
-            for (path, prior) in &prior_include_files {
-                if let Err(err) = restore_snapshot_file(path, prior.as_deref()) {
+            for (path, bytes) in &prior_tree_files {
+                if let Err(err) = restore_snapshot_file(path, Some(bytes.as_slice())) {
                     rollback_errs.push(format!("restore {} failed: {err:#}", path.display()));
+                }
+            }
+            for (path, prior) in &prior_include_files {
+                if prior.is_none() {
+                    if let Err(err) = restore_snapshot_file(path, None) {
+                        rollback_errs.push(format!("remove {} failed: {err:#}", path.display()));
+                    }
+                }
+            }
+            for (path, prior) in &prior_include_files {
+                if let Some(bytes) = prior.as_deref() {
+                    if let Err(err) = restore_snapshot_file(path, Some(bytes)) {
+                        rollback_errs.push(format!("restore {} failed: {err:#}", path.display()));
+                    }
                 }
             }
             if let Err(err) = restore_snapshot_file(&deferred_path, prior_deferred.as_deref()) {
@@ -2667,11 +2696,24 @@ mod tests {
             .unwrap();
         sync_metadata::write_all_from_db(&fx.store).unwrap();
 
+        // Rename `scenarios/p-a.json` to an uppercase case-variant spelling
+        // (`scenarios/P-A.json`, via an intermediate temp name so NTFS/APFS
+        // actually updates the directory entry casing) to prove rollback
+        // preserves pre-existing case-variant filenames and bytes on
+        // case-insensitive volumes (`wave9-w1-final-1file-signoff-codex.md`).
+        let meta_root = sync_metadata::metadata_dir();
+        let scenarios_dir = meta_root.join("scenarios");
+        let canonical_pa = scenarios_dir.join("p-a.json");
+        let tmp_pa = scenarios_dir.join("p-a.case-rename.tmp");
+        let upper_pa = scenarios_dir.join("P-A.json");
+        let pa_bytes = fs::read(&canonical_pa).unwrap();
+        fs::rename(&canonical_pa, &tmp_pa).unwrap();
+        fs::rename(&tmp_pa, &upper_pa).unwrap();
+
         // Relocate `p-a/shared-1`'s membership JSON to a supported non-canonical
         // 2-level path (`scenario-skills/imported/member.json`) to prove rollback
         // restores payload-identified non-canonical files byte-for-byte
         // (`CODEX-W9-W1-1`).
-        let meta_root = sync_metadata::metadata_dir();
         let canonical_member = meta_root
             .join("scenario-skills")
             .join("p-a")
@@ -2779,6 +2821,19 @@ mod tests {
                 restored_toggle,
                 (1, 17),
                 "step {fail_step}: scenario_skill_tools row and updated_at must survive rollback"
+            );
+            let scenario_names: BTreeSet<String> = fs::read_dir(&scenarios_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                scenario_names.contains("P-A.json"),
+                "step {fail_step}: case-variant scenarios/P-A.json filename must survive rollback: {scenario_names:?}"
+            );
+            assert_eq!(
+                fs::read(&upper_pa).unwrap(),
+                pa_bytes,
+                "step {fail_step}: case-variant scenarios/P-A.json bytes must survive rollback"
             );
             assert_eq!(
                 fs::read(&imported_member).unwrap(),
