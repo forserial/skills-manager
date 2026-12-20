@@ -205,11 +205,34 @@ export function getEntryStatusMeta(
   }
 }
 
+export function hasStaleDbRecordBadge(
+  entry: Pick<
+    EffectiveSkillEntryDto,
+    "deployment_id" | "is_foreign_replaced" | "status"
+  >
+): boolean {
+  return (
+    Boolean(entry.deployment_id) &&
+    (entry.is_foreign_replaced || entry.status === "foreign_replaced")
+  );
+}
+
 export function getOwnerBadgeMeta(
   t: TFunction,
-  entry: Pick<EffectiveSkillEntryDto, "deployment_id" | "owner_hint" | "ownership_class">
+  entry: Pick<
+    EffectiveSkillEntryDto,
+    | "deployment_id"
+    | "owner_hint"
+    | "ownership_class"
+    | "is_foreign_replaced"
+    | "status"
+  >
 ): { label: string; className: string } {
-  if (entry.deployment_id) {
+  if (
+    entry.deployment_id &&
+    !entry.is_foreign_replaced &&
+    entry.status !== "foreign_replaced"
+  ) {
     return {
       label: t("effectiveLoad.owner.managed", { defaultValue: "Managed" }),
       className: "border-accent-border bg-accent-bg text-accent",
@@ -405,6 +428,41 @@ export function getRemediationActionKey(hint: EffectiveLoadActionHint): string {
   }
 }
 
+/**
+ * Resource-scoped lock keys preventing conflicting verbs (e.g. Forget DB vs
+ * Re-link vs Undeploy) from executing concurrently on the same deployment or
+ * on-disk slot (`CODEX-W8-W3-9`).
+ */
+export function getRemediationResourceKeys(
+  hint: EffectiveLoadActionHint,
+  entry: Pick<EffectiveSkillEntryDto, "deployment_id" | "path" | "target_id">
+): string[] {
+  const keys = new Set<string>();
+  switch (hint.action) {
+    case "forget_deployment_db_only":
+    case "relink_deployment":
+      keys.add(`dep:${hint.deployment_id}`);
+      if (entry.path) keys.add(`slot:${entry.path}`);
+      break;
+    case "undeploy_from_target":
+      if (entry.deployment_id) keys.add(`dep:${entry.deployment_id}`);
+      keys.add(`skill-target:${hint.skill_id}:${hint.target_id}`);
+      if (entry.path) keys.add(`slot:${entry.path}`);
+      break;
+    case "remove_broken_link":
+      keys.add(`broken-entry:${hint.entry_id}`);
+      keys.add(`slot:${hint.path}`);
+      break;
+    case "scan_target":
+      keys.add(`scan-target:${hint.target_id}`);
+      break;
+    case "inspect_shadow_diff":
+    case "open_skill_detail":
+      break;
+  }
+  return Array.from(keys);
+}
+
 export function matchesFilter(
   entry: EffectiveSkillEntryDto,
   filter: EffectiveLoadFilterKey
@@ -465,9 +523,13 @@ export function getFilterCount(
     case "hidden_dmi":
       return report.counts.hidden_dmi;
     case "name_collisions":
-      return report.counts.name_collisions;
+      return report.entries.filter((entry) =>
+        matchesFilter(entry, "name_collisions")
+      ).length;
     case "link_issues":
-      return report.counts.broken_links + report.counts.foreign_replaced;
+      return report.entries.filter((entry) =>
+        matchesFilter(entry, "link_issues")
+      ).length;
     case "vendor_tiers":
       return report.counts.vendor_tier_entries;
   }

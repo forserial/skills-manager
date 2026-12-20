@@ -327,7 +327,176 @@ pub fn forget_deployment_locked(
         return Ok(None);
     };
     let _lock = TargetMutationLock::acquire(&existing.target_id, "forget deployment")?;
-    let removed = store.forget_deployment_db_only(deployment_id, mark_external_owned)?;
+    let removed =
+        store.forget_deployment_db_only_preserving_siblings(deployment_id, mark_external_owned)?;
+    if let Some(ref dep) = removed {
+        baseline::forget_deployment_tree(&dep.id);
+    }
+    Ok(removed)
+}
+
+/// Locked DB-only deployment removal with an optional non-waking missing-on-disk
+/// witness check (`CODEX-W8-W3-1`).
+///
+/// When `require_missing_on_disk` is `true`, verifies under `TargetMutationLock`
+/// that the target root is reachable without waking stopped WSL and that NO
+/// entry (symlink, junction, directory, file, or dangling link) exists at the
+/// deployment slot before dropping the SQLite row.
+pub fn forget_deployment_locked_checked(
+    store: &SkillStore,
+    deployment_id: &str,
+    mark_external_owned: bool,
+    require_missing_on_disk: bool,
+) -> std::result::Result<Option<DeploymentRecord>, crate::core::error::AppError> {
+    use crate::core::error::{AppError, TargetConflictDetail};
+    use crate::core::skill_identity::{self, NonWakingPathStatus};
+
+    let Some(preview) = store.get_deployment(deployment_id).map_err(AppError::db)? else {
+        return Ok(None);
+    };
+    let _lock = TargetMutationLock::acquire(&preview.target_id, "forget deployment")
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+
+    let Some(existing) = store.get_deployment(deployment_id).map_err(AppError::db)? else {
+        return Ok(None);
+    };
+
+    if require_missing_on_disk {
+        let target = store
+            .get_deployment_target(&existing.target_id)
+            .map_err(AppError::db)?
+            .ok_or_else(|| {
+                AppError::target_conflict(
+                    format!(
+                        "Cannot verify missing deployment '{}': target '{}' is no longer registered",
+                        existing.id, existing.target_id
+                    ),
+                    vec![TargetConflictDetail {
+                        path: existing.target_path.clone(),
+                        reason: "target missing".to_string(),
+                    }],
+                )
+            })?;
+
+        let effective_root = skill_identity::effective_target_skills_dir(store, &target);
+        if effective_root.trim().is_empty() {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Cannot verify missing deployment on target '{}': skills_dir is empty",
+                    target.display_name
+                ),
+                vec![TargetConflictDetail {
+                    path: existing.target_path.clone(),
+                    reason: "empty skills_dir".to_string(),
+                }],
+            ));
+        }
+
+        if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(&effective_root) {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Cannot verify missing deployment on offline target '{}': {reason}",
+                    target.display_name
+                ),
+                vec![TargetConflictDetail {
+                    path: effective_root,
+                    reason,
+                }],
+            ));
+        }
+
+        let root_path = Path::new(&effective_root);
+        match skill_identity::resolve_path_non_waking(root_path, true, false) {
+            NonWakingPathStatus::Resolved { is_dir: true, .. }
+            | NonWakingPathStatus::MissingTail { .. } => {}
+            NonWakingPathStatus::Resolved { is_dir: false, .. } => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Cannot verify missing deployment on target '{}': skills root is not a directory",
+                        target.display_name
+                    ),
+                    vec![TargetConflictDetail {
+                        path: effective_root,
+                        reason: "target root is not a directory".to_string(),
+                    }],
+                ));
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Cannot verify missing deployment on offline target '{}': {reason}",
+                        target.display_name
+                    ),
+                    vec![TargetConflictDetail {
+                        path: effective_root,
+                        reason,
+                    }],
+                ));
+            }
+            NonWakingPathStatus::Broken { .. }
+            | NonWakingPathStatus::HopLimitOrLoop { .. }
+            | NonWakingPathStatus::IoError(_) => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Cannot verify missing deployment on target '{}': target root is inaccessible",
+                        target.display_name
+                    ),
+                    vec![TargetConflictDetail {
+                        path: effective_root,
+                        reason: "target root inaccessible".to_string(),
+                    }],
+                ));
+            }
+        }
+
+        let rel_path = safety::validate_relative_path(&existing.relative_path)
+            .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+        let slot = safety::join_rel_segments(root_path, &rel_path);
+        match skill_identity::resolve_path_non_waking(&slot, false, true) {
+            NonWakingPathStatus::MissingTail { .. } => {
+                // Slot is genuinely absent on disk.
+            }
+            NonWakingPathStatus::Resolved { .. } => {
+                return Err(AppError::target_conflict(
+                    "Deployment slot is no longer missing on disk; refresh first",
+                    vec![TargetConflictDetail {
+                        path: slot.to_string_lossy().to_string(),
+                        reason: "entry exists on disk".to_string(),
+                    }],
+                ));
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Cannot verify missing deployment at '{}': {reason}",
+                        slot.display()
+                    ),
+                    vec![TargetConflictDetail {
+                        path: slot.to_string_lossy().to_string(),
+                        reason,
+                    }],
+                ));
+            }
+            NonWakingPathStatus::Broken { .. }
+            | NonWakingPathStatus::HopLimitOrLoop { .. }
+            | NonWakingPathStatus::IoError(_) => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Cannot verify missing deployment at '{}': path is inaccessible",
+                        slot.display()
+                    ),
+                    vec![TargetConflictDetail {
+                        path: slot.to_string_lossy().to_string(),
+                        reason: "path inaccessible".to_string(),
+                    }],
+                ));
+            }
+        }
+    }
+
+    let removed = store
+        .forget_deployment_db_only_preserving_siblings(deployment_id, mark_external_owned)
+        .map_err(AppError::db)?;
     if let Some(ref dep) = removed {
         baseline::forget_deployment_tree(&dep.id);
     }

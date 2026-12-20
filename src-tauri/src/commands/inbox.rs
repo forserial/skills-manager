@@ -114,6 +114,11 @@ pub struct InboxItemDto {
     /// Default binding mode (`"copy"` or `"symlink"`) when `prefer_link` is omitted.
     #[serde(default)]
     pub default_binding_mode: String,
+    /// Authoritative backend eligibility for safe `Remove Broken Link` (`CODEX-W8-W3-19`).
+    #[serde(default)]
+    pub can_remove_broken_link: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken_link_blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2705,6 +2710,12 @@ pub fn list_inbox_items_internal(
                 &mut unsupported_link_cache,
                 &mut protection_guard_cache,
             );
+        let (can_remove_broken_link, broken_link_blocked_reason) =
+            evaluate_inbox_broken_link_removal_eligibility(
+                &target_for_eval,
+                &entry,
+                &mut protection_guard_cache,
+            );
 
         items.push(InboxItemDto {
             id: entry.id,
@@ -2730,6 +2741,8 @@ pub fn list_inbox_items_internal(
             can_link,
             cannot_link_reason,
             default_binding_mode,
+            can_remove_broken_link,
+            broken_link_blocked_reason,
         });
     }
 
@@ -3101,6 +3114,91 @@ fn evaluate_inbox_link_eligibility(
         "symlink"
     };
     (true, None, default_mode.to_string())
+}
+
+/// Authoritative non-waking eligibility check for `remove_broken_link_entry`
+/// surfaced on `InboxItemDto` (`CODEX-W8-W3-19`).
+fn evaluate_inbox_broken_link_removal_eligibility(
+    target: &DeploymentTargetRecord,
+    entry: &TargetEntryRecord,
+    guard_cache: &mut HashMap<String, Option<Result<target_sync::TargetProtectionGuard, String>>>,
+) -> (bool, Option<String>) {
+    if entry.ownership_class != OwnershipClass::BrokenLink {
+        return (false, None);
+    }
+
+    let expected_rel = validate_relative_path(&entry.relative_path).ok();
+    let lexically_in_current_root = expected_rel.as_deref().is_some_and(|rel| {
+        target_registry::strip_lexical_prefix(&entry.found_path, &target.skills_dir).is_some_and(
+            |stripped| {
+                let case_insensitive =
+                    target_registry::path_uses_case_insensitive_segments(&target.skills_dir);
+                if case_insensitive {
+                    stripped.eq_ignore_ascii_case(rel)
+                } else {
+                    stripped == rel
+                }
+            },
+        )
+    });
+    if !lexically_in_current_root {
+        return (
+            false,
+            Some("Entry path is outside the current target root; rescan target first".to_string()),
+        );
+    }
+
+    if hermes_profiles::ensure_wsl_path_running(&target.skills_dir).is_err()
+        || hermes_profiles::ensure_wsl_path_running(&entry.found_path).is_err()
+        || skill_identity::is_offline_or_stopped_wsl_path(&target.skills_dir).is_some()
+        || skill_identity::is_offline_or_stopped_wsl_path(&entry.found_path).is_some()
+    {
+        return (
+            false,
+            Some("Target is offline or its WSL distribution is stopped".to_string()),
+        );
+    }
+
+    let guard_entry = guard_cache.entry(target.id.clone()).or_insert_with(|| {
+        if hermes_profiles::check_target_root_accessibility(&target.skills_dir)
+            == TargetRootAccessibility::Accessible
+        {
+            Some(
+                target_sync::TargetProtectionGuard::load(Path::new(&target.skills_dir))
+                    .map_err(|err| format!("{err:#}")),
+            )
+        } else {
+            None
+        }
+    });
+    match guard_entry {
+        Some(Ok(guard)) => {
+            if let Some(reason) = guard.protected_reason(
+                &entry.relative_path,
+                Path::new(&entry.found_path),
+                entry.frontmatter_name.as_deref(),
+            ) {
+                (
+                    false,
+                    Some(format!(
+                        "Protected entry ({reason}); cannot remove automatically"
+                    )),
+                )
+            } else {
+                (true, None)
+            }
+        }
+        Some(Err(err)) => (
+            false,
+            Some(format!(
+                "Target protection metadata could not be verified ({err})"
+            )),
+        ),
+        None => (
+            false,
+            Some("Target root is currently inaccessible; rescan when available".to_string()),
+        ),
+    }
 }
 
 /// Evaluate live ownership, disposition, and binding-mode policy using live
@@ -11346,6 +11444,82 @@ mod tests {
         assert!(
             fs::symlink_metadata(&q2).is_ok(),
             "quarantined link must remain preserved on disk for recovery"
+        );
+    }
+
+    #[test]
+    fn w3_r1_list_inbox_items_reports_broken_link_eligibility_and_manifest_protection() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("inbox-broken-elig.db")).unwrap();
+        let root = scratch.path().join("hermes-skills");
+        fs::create_dir_all(&root).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:profile:elig".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("profile:elig".to_string()),
+                project_id: None,
+                display_name: "Hermes Elig".to_string(),
+                skills_dir: root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let gone_a = scratch.path().join("gone-a");
+        let gone_b = scratch.path().join("gone-b");
+        fs::create_dir_all(&gone_a).unwrap();
+        fs::create_dir_all(&gone_b).unwrap();
+        let link_ok = root.join("removable-broken");
+        let link_prot = root.join("stock-broken");
+        create_link_dir(&gone_a, &link_ok);
+        create_link_dir(&gone_b, &link_prot);
+        fs::remove_dir_all(&gone_a).unwrap();
+        fs::remove_dir_all(&gone_b).unwrap();
+        fs::write(root.join(".bundled_manifest"), "stock-broken:deadbeef\n").unwrap();
+
+        scan_deployment_target_internal(&store, "instance:hermes:profile:elig").unwrap();
+
+        let list = list_inbox_items_internal(
+            &store,
+            Some("instance:hermes:profile:elig"),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let ok_item = list
+            .items
+            .iter()
+            .find(|i| i.relative_path == "removable-broken")
+            .expect("removable broken item");
+        assert!(ok_item.can_remove_broken_link);
+        assert!(ok_item.broken_link_blocked_reason.is_none());
+
+        let prot_item = list
+            .items
+            .iter()
+            .find(|i| i.relative_path == "stock-broken")
+            .expect("protected broken item");
+        assert!(!prot_item.can_remove_broken_link);
+        assert!(
+            prot_item
+                .broken_link_blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains(".bundled_manifest"),
+            "expected .bundled_manifest protection reason, got: {:?}",
+            prot_item.broken_link_blocked_reason
         );
     }
 }

@@ -11,7 +11,7 @@ import {
   forgetDeploymentDbOnlyForEffectiveLoad,
   listEffectiveLoadSurfaces,
   reconcileGlobalPointersForEffectiveLoad,
-  relinkSkillToTargetForEffectiveLoad,
+  relinkTrackedDeploymentForEffectiveLoad,
   removeBrokenLinkForEffectiveLoad,
   resolveInitialSurfaceId,
   scanTargetForEffectiveLoad,
@@ -21,6 +21,7 @@ import {
   type EffectiveLoadReportDto,
   type EffectiveSkillEntryDto,
 } from "../lib/effectiveLoadApi";
+import { notifySyncInboxChanged } from "../components/sync-inbox/inboxEvents";
 import { EffectiveLoadSurfaceBar } from "../components/effective-load/EffectiveLoadSurfaceBar";
 import { EffectiveLoadBudgetStrip } from "../components/effective-load/EffectiveLoadBudgetStrip";
 import { EffectiveLoadPrecedenceStack } from "../components/effective-load/EffectiveLoadPrecedenceStack";
@@ -32,10 +33,26 @@ import {
 import { SurfaceOverridesModal } from "../components/effective-load/SurfaceOverridesModal";
 import {
   getRemediationActionKey,
+  getRemediationResourceKeys,
   matchesFilter,
   matchesSearch,
   type EffectiveLoadFilterKey,
 } from "../components/effective-load/labels";
+
+interface ActiveLoadQuery {
+  surfaceId: string | null;
+  projectId: string;
+  includeVendorTiers: boolean;
+}
+
+function makeQueryKey(
+  surfaceId: string | null,
+  projectId: string,
+  includeVendorTiers: boolean
+): string {
+  if (!surfaceId) return "";
+  return `${surfaceId}::${projectId}::${includeVendorTiers ? "1" : "0"}`;
+}
 
 export function EffectiveLoadView() {
   const { t } = useTranslation();
@@ -55,6 +72,7 @@ export function EffectiveLoadView() {
   const [includeVendorTiers, setIncludeVendorTiers] = useState(true);
 
   const [report, setReport] = useState<EffectiveLoadReportDto | null>(null);
+  const [reportQueryKey, setReportQueryKey] = useState<string | null>(null);
   const [loadingSurfaces, setLoadingSurfaces] = useState(true);
   const [loadingReport, setLoadingReport] = useState(false);
   const [reconciling, setReconciling] = useState(false);
@@ -71,10 +89,44 @@ export function EffectiveLoadView() {
     () => new Set()
   );
   const busyActionKeysRef = useRef<Set<string>>(new Set());
+  const [busyResourceKeys, setBusyResourceKeys] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const busyResourceCountsRef = useRef<Map<string, number>>(new Map());
 
   const surfaceListEpochRef = useRef(0);
   const evalEpochRef = useRef(0);
   const searchParamsKey = searchParams.toString();
+
+  // Always track the latest active selection so async post-mutation refreshes
+  // never overwrite a newer surface/project/vendor selection (`CODEX-W8-W3-2`).
+  const latestQueryRef = useRef<ActiveLoadQuery>({
+    surfaceId: selectedSurfaceId,
+    projectId: selectedProjectId,
+    includeVendorTiers,
+  });
+  latestQueryRef.current = {
+    surfaceId: selectedSurfaceId,
+    projectId: selectedProjectId,
+    includeVendorTiers,
+  };
+
+  const activeQueryKey = makeQueryKey(
+    selectedSurfaceId,
+    selectedProjectId,
+    includeVendorTiers
+  );
+
+  // Only present a report whose query key strictly matches the active selection
+  // and is neither loading a replacement nor in an error state (`CODEX-W8-W3-2`).
+  const visibleReport =
+    report &&
+    Boolean(activeQueryKey) &&
+    reportQueryKey === activeQueryKey &&
+    !loadingReport &&
+    !loadError
+      ? report
+      : null;
 
   const loadSurfaces = useCallback(async (): Promise<AgentSurfaceSpec[]> => {
     const epoch = ++surfaceListEpochRef.current;
@@ -89,6 +141,8 @@ export function EffectiveLoadView() {
     } catch (error) {
       if (epoch !== surfaceListEpochRef.current) return [];
       setSurfacesLoaded(true);
+      setReport(null);
+      setReportQueryKey(null);
       setLoadError(
         getErrorMessage(
           error,
@@ -145,11 +199,17 @@ export function EffectiveLoadView() {
       projectId: string,
       withVendorTiers: boolean
     ) => {
+      const epoch = ++evalEpochRef.current;
       if (!surfaceId) {
         setReport(null);
+        setReportQueryKey(null);
+        setLoadingReport(false);
         return;
       }
-      const epoch = ++evalEpochRef.current;
+      const queryKey = makeQueryKey(surfaceId, projectId, withVendorTiers);
+      setReport(null);
+      setReportQueryKey(null);
+      setLoadError(null);
       setLoadingReport(true);
       try {
         const nextReport = await evaluateEffectiveLoadSurface({
@@ -159,9 +219,12 @@ export function EffectiveLoadView() {
         });
         if (epoch !== evalEpochRef.current) return;
         setReport(nextReport);
+        setReportQueryKey(queryKey);
         setLoadError(null);
       } catch (error) {
         if (epoch !== evalEpochRef.current) return;
+        setReport(null);
+        setReportQueryKey(null);
         setLoadError(
           getErrorMessage(
             error,
@@ -180,7 +243,6 @@ export function EffectiveLoadView() {
   );
 
   useEffect(() => {
-    if (!selectedSurfaceId) return;
     void evaluateActiveSurface(
       selectedSurfaceId,
       selectedProjectId,
@@ -221,36 +283,58 @@ export function EffectiveLoadView() {
   );
 
   const handleRefresh = useCallback(() => {
+    const current = latestQueryRef.current;
     void evaluateActiveSurface(
-      selectedSurfaceId,
-      selectedProjectId,
-      includeVendorTiers
+      current.surfaceId,
+      current.projectId,
+      current.includeVendorTiers
     );
-  }, [
-    evaluateActiveSurface,
-    selectedSurfaceId,
-    selectedProjectId,
-    includeVendorTiers,
-  ]);
+  }, [evaluateActiveSurface]);
 
   const handleReconcilePointers = useCallback(async () => {
     if (reconciling) return;
     setReconciling(true);
     try {
       const result = await reconcileGlobalPointersForEffectiveLoad();
-      toast.success(
-        t("effectiveLoad.toasts.reconciled", {
-          checked: result.deployments_checked,
-          updated: result.updated_count,
-          defaultValue:
-            "Reconciled {{checked}} deployment pointers ({{updated}} updated).",
-        })
-      );
-      await evaluateActiveSurface(
-        selectedSurfaceId,
-        selectedProjectId,
-        includeVendorTiers
-      );
+      notifySyncInboxChanged();
+
+      const skippedTargets = result.skipped_targets ?? [];
+      const warnings = result.unverified_warnings ?? [];
+      if (skippedTargets.length > 0 || warnings.length > 0) {
+        const detailParts = [
+          ...skippedTargets.map((s) => `${s.display_name}: ${s.reason}`),
+          ...warnings,
+        ];
+        toast.warning(
+          t("effectiveLoad.toasts.reconciledWithWarnings", {
+            checked: result.deployments_checked,
+            updated: result.updated_count,
+            skipped: skippedTargets.length,
+            warnings: warnings.length,
+            details: detailParts.join("; "),
+            defaultValue:
+              "Reconciled {{checked}} deployment pointers ({{updated}} updated), with {{skipped}} skipped target(s) and {{warnings}} warning(s): {{details}}",
+          })
+        );
+      } else {
+        toast.success(
+          t("effectiveLoad.toasts.reconciled", {
+            checked: result.deployments_checked,
+            updated: result.updated_count,
+            defaultValue:
+              "Reconciled {{checked}} deployment pointers ({{updated}} updated).",
+          })
+        );
+      }
+
+      const current = latestQueryRef.current;
+      if (current.surfaceId) {
+        await evaluateActiveSurface(
+          current.surfaceId,
+          current.projectId,
+          current.includeVendorTiers
+        );
+      }
     } catch (error) {
       toast.error(
         getErrorMessage(
@@ -263,14 +347,7 @@ export function EffectiveLoadView() {
     } finally {
       setReconciling(false);
     }
-  }, [
-    reconciling,
-    t,
-    evaluateActiveSurface,
-    selectedSurfaceId,
-    selectedProjectId,
-    includeVendorTiers,
-  ]);
+  }, [reconciling, t, evaluateActiveSurface]);
 
   const handleRunRemediation = useCallback(
     async (hint: EffectiveLoadActionHint, entry: EffectiveSkillEntryDto) => {
@@ -281,20 +358,42 @@ export function EffectiveLoadView() {
       }
 
       if (hint.action === "inspect_shadow_diff") {
+        const currentReport = visibleReport;
+        const winnerEntry = currentReport?.entries.find(
+          (candidate) => candidate.path === hint.winner_path
+        );
         setShadowDiffTarget({
           skillName: entry.frontmatter_name,
           winnerPath: hint.winner_path,
           shadowedPath: hint.shadowed_path,
           sourceRootLabel: entry.source_root_label,
+          entryStatus: entry.status,
+          collisionPolicy:
+            currentReport?.collision_policy ?? "first_wins_by_name",
+          winnerStatus: winnerEntry?.status ?? null,
+          isVendorTier: entry.is_vendor_tier,
         });
         return;
       }
 
       const actionKey = getRemediationActionKey(hint);
-      if (busyActionKeysRef.current.has(actionKey)) return;
+      const resourceKeys = getRemediationResourceKeys(hint, entry);
+      if (
+        busyActionKeysRef.current.has(actionKey) ||
+        resourceKeys.some((k) => (busyResourceCountsRef.current.get(k) ?? 0) > 0)
+      ) {
+        return;
+      }
 
       busyActionKeysRef.current.add(actionKey);
       setBusyActionKeys(new Set(busyActionKeysRef.current));
+      for (const k of resourceKeys) {
+        busyResourceCountsRef.current.set(
+          k,
+          (busyResourceCountsRef.current.get(k) ?? 0) + 1
+        );
+      }
+      setBusyResourceKeys(new Set(busyResourceCountsRef.current.keys()));
 
       try {
         let shouldRefreshLibrary = false;
@@ -305,6 +404,7 @@ export function EffectiveLoadView() {
               hint.skill_id,
               hint.target_id
             );
+            notifySyncInboxChanged();
             shouldRefreshLibrary = true;
             toast.success(
               t("effectiveLoad.toasts.undeployed", {
@@ -317,6 +417,7 @@ export function EffectiveLoadView() {
           }
           case "forget_deployment_db_only": {
             await forgetDeploymentDbOnlyForEffectiveLoad(hint.deployment_id);
+            notifySyncInboxChanged();
             shouldRefreshLibrary = true;
             toast.success(
               t("effectiveLoad.toasts.forgotten", {
@@ -328,10 +429,13 @@ export function EffectiveLoadView() {
             break;
           }
           case "relink_deployment": {
-            await relinkSkillToTargetForEffectiveLoad(
-              hint.skill_id,
-              hint.target_id
-            );
+            await relinkTrackedDeploymentForEffectiveLoad(hint.deployment_id, {
+              expectedLinkTarget:
+                hint.expected_link_target ?? entry.link_target ?? null,
+              expectBrokenLink:
+                hint.expect_broken_link ?? entry.status === "broken_link",
+            });
+            notifySyncInboxChanged();
             shouldRefreshLibrary = true;
             toast.success(
               t("effectiveLoad.toasts.relinked", {
@@ -343,6 +447,7 @@ export function EffectiveLoadView() {
           }
           case "remove_broken_link": {
             await removeBrokenLinkForEffectiveLoad(hint.entry_id);
+            notifySyncInboxChanged();
             toast.success(
               t("effectiveLoad.toasts.brokenLinkRemoved", {
                 skill: entry.frontmatter_name,
@@ -352,22 +457,46 @@ export function EffectiveLoadView() {
             break;
           }
           case "scan_target": {
-            await scanTargetForEffectiveLoad(hint.target_id);
-            toast.success(
-              t("effectiveLoad.toasts.targetScanned", {
-                target: hint.target_label,
-                defaultValue: "Scanned {{target}}.",
-              })
-            );
+            const summary = await scanTargetForEffectiveLoad(hint.target_id);
+            notifySyncInboxChanged();
+            const targetLabel = summary?.display_name || hint.target_label;
+            if (summary?.skipped_offline) {
+              toast.warning(
+                t("effectiveLoad.toasts.targetScanOffline", {
+                  target: targetLabel,
+                  reason: summary.skip_reason ?? "offline",
+                  defaultValue:
+                    "Skipped {{target}}: target is offline ({{reason}}).",
+                })
+              );
+            } else if (summary && summary.complete === false) {
+              toast.warning(
+                t("effectiveLoad.toasts.targetScanPartial", {
+                  target: targetLabel,
+                  reason: summary.skip_reason ?? "incomplete walk",
+                  defaultValue: "Partially scanned {{target}} ({{reason}}).",
+                })
+              );
+            } else {
+              toast.success(
+                t("effectiveLoad.toasts.targetScanned", {
+                  target: targetLabel,
+                  defaultValue: "Scanned {{target}}.",
+                })
+              );
+            }
             break;
           }
         }
 
-        await evaluateActiveSurface(
-          selectedSurfaceId,
-          selectedProjectId,
-          includeVendorTiers
-        );
+        const current = latestQueryRef.current;
+        if (current.surfaceId) {
+          await evaluateActiveSurface(
+            current.surfaceId,
+            current.projectId,
+            current.includeVendorTiers
+          );
+        }
         if (shouldRefreshLibrary) {
           await refreshManagedSkills?.();
         }
@@ -383,27 +512,34 @@ export function EffectiveLoadView() {
       } finally {
         busyActionKeysRef.current.delete(actionKey);
         setBusyActionKeys(new Set(busyActionKeysRef.current));
+        for (const k of resourceKeys) {
+          const next = (busyResourceCountsRef.current.get(k) ?? 1) - 1;
+          if (next <= 0) {
+            busyResourceCountsRef.current.delete(k);
+          } else {
+            busyResourceCountsRef.current.set(k, next);
+          }
+        }
+        setBusyResourceKeys(new Set(busyResourceCountsRef.current.keys()));
       }
     },
     [
       openSkillDetailById,
       navigate,
+      visibleReport,
       t,
       evaluateActiveSurface,
-      selectedSurfaceId,
-      selectedProjectId,
-      includeVendorTiers,
       refreshManagedSkills,
     ]
   );
 
   const filteredEntries = useMemo(() => {
-    if (!report) return [];
-    return report.entries.filter(
+    if (!visibleReport) return [];
+    return visibleReport.entries.filter(
       (entry) =>
         matchesFilter(entry, activeFilter) && matchesSearch(entry, searchQuery)
     );
-  }, [report, activeFilter, searchQuery]);
+  }, [visibleReport, activeFilter, searchQuery]);
 
   const hasActiveFilters =
     activeFilter !== "all" || searchQuery.trim().length > 0;
@@ -422,13 +558,13 @@ export function EffectiveLoadView() {
             })}
           </p>
         </div>
-        {report?.project_name && (
+        {visibleReport?.project_name && (
           <span
             data-testid="active-project-badge"
             className="app-badge border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300"
           >
             {t("effectiveLoad.controls.projectOverlayBadge", {
-              project: report.project_name,
+              project: visibleReport.project_name,
               defaultValue: "Project overlay: {{project}}",
             })}
           </span>
@@ -486,8 +622,11 @@ export function EffectiveLoadView() {
         </section>
       )}
 
-      {loadingSurfaces && !report ? (
-        <div className="flex items-center gap-2 py-8 text-[13px] text-muted">
+      {(loadingSurfaces || loadingReport) && !visibleReport && !loadError ? (
+        <div
+          data-testid="effective-load-loading"
+          className="flex items-center gap-2 py-8 text-[13px] text-muted"
+        >
           <Loader2 className="h-4 w-4 animate-spin" />
           {t("common.loading", { defaultValue: "Loading..." })}
         </div>
@@ -500,7 +639,7 @@ export function EffectiveLoadView() {
         </section>
       ) : null}
 
-      {report && (
+      {visibleReport && (
         <div
           role="tabpanel"
           aria-labelledby={
@@ -509,7 +648,7 @@ export function EffectiveLoadView() {
           className="space-y-4"
         >
           {/* Non-alarming Incomplete / Non-Waking Roots Banner */}
-          {report.incomplete_roots.length > 0 && (
+          {visibleReport.incomplete_roots.length > 0 && (
             <section
               data-testid="incomplete-roots-banner"
               className="app-panel border-amber-500/30 bg-amber-500/10 p-4"
@@ -520,7 +659,7 @@ export function EffectiveLoadView() {
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[13px] font-semibold text-primary">
                       {t("effectiveLoad.incompleteRoots.title", {
-                        count: report.incomplete_roots.length,
+                        count: visibleReport.incomplete_roots.length,
                         defaultValue:
                           "{{count}} root(s) skipped or partially evaluated",
                       })}
@@ -533,7 +672,7 @@ export function EffectiveLoadView() {
                     </span>
                   </div>
                   <ul className="space-y-1.5">
-                    {report.incomplete_roots.map((reason, idx) => (
+                    {visibleReport.incomplete_roots.map((reason, idx) => (
                       <li
                         key={`${reason.root_label}-${reason.kind}-${idx}`}
                         className="rounded-lg border border-amber-500/20 bg-surface/80 px-3 py-2 text-[12px]"
@@ -564,7 +703,7 @@ export function EffectiveLoadView() {
           )}
 
           <EffectiveLoadBudgetStrip
-            report={report}
+            report={visibleReport}
             activeFilter={activeFilter}
             onSelectFilter={setActiveFilter}
             searchQuery={searchQuery}
@@ -572,11 +711,13 @@ export function EffectiveLoadView() {
             filteredCount={filteredEntries.length}
           />
 
-          <EffectiveLoadPrecedenceStack roots={report.roots} />
+          <EffectiveLoadPrecedenceStack roots={visibleReport.roots} />
 
           <EffectiveLoadEntriesTable
             entries={filteredEntries}
+            collisionPolicy={visibleReport.collision_policy}
             busyActionKeys={busyActionKeys}
+            busyResourceKeys={busyResourceKeys}
             onRunRemediation={(hint, entry) =>
               void handleRunRemediation(hint, entry)
             }
@@ -600,22 +741,28 @@ export function EffectiveLoadView() {
         onClose={() => setConfigureOpen(false)}
         onSaved={async () => {
           const freshSurfaces = await loadSurfaces();
+          const current = latestQueryRef.current;
           const stillVisible =
-            selectedSurfaceId !== null &&
-            freshSurfaces.some((s) => s.surface_id === selectedSurfaceId);
+            current.surfaceId !== null &&
+            freshSurfaces.some((s) => s.surface_id === current.surfaceId);
           if (stillVisible) {
             await evaluateActiveSurface(
-              selectedSurfaceId,
-              selectedProjectId,
-              includeVendorTiers
+              current.surfaceId,
+              current.projectId,
+              current.includeVendorTiers
             );
           } else {
             const fallbackId = freshSurfaces[0]?.surface_id ?? null;
             if (fallbackId) {
               handleSelectSurface(fallbackId);
             } else {
+              // Invalidate any in-flight evaluation and clear stale report
+              // immediately when hiding the last visible surface (`CODEX-W8-W3-2`).
+              evalEpochRef.current += 1;
               setSelectedSurfaceId(null);
               setReport(null);
+              setReportQueryKey(null);
+              setLoadingReport(false);
             }
           }
         }}

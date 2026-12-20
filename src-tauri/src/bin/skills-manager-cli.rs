@@ -3738,14 +3738,43 @@ pub(crate) struct CliOfflineRootGuard {
 }
 
 #[cfg(test)]
+fn canonicalize_cli_offline_root(root: &Path) -> Option<PathBuf> {
+    let raw_str = root.to_string_lossy();
+    if app_lib::core::target_registry::is_wsl_unc_path(&raw_str) {
+        return None;
+    }
+    if let Ok(canon) = dunce::canonicalize(root) {
+        return Some(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = root;
+    while let Some(name) = cursor.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+        if let Ok(mut base) = dunce::canonicalize(cursor) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(base);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 impl CliOfflineRootGuard {
     pub(crate) fn new(roots: Vec<PathBuf>) -> Self {
         let mut expanded = Vec::with_capacity(roots.len() * 2);
         for root in roots {
-            let canon = dunce::canonicalize(&root).ok();
+            let canon = canonicalize_cli_offline_root(&root);
+            let root_str = root.to_string_lossy().to_string();
             expanded.push(root);
             if let Some(canon_path) = canon {
-                if expanded.last().is_none_or(|prev| prev != &canon_path) {
+                let canon_str = canon_path.to_string_lossy();
+                if !app_lib::core::target_registry::same_platform_path(&root_str, &canon_str) {
                     expanded.push(canon_path);
                 }
             }
@@ -9490,6 +9519,49 @@ mod project_tests {
         assert!(
             proj_only.is_empty(),
             "project-only .agents/skills custom adapter must remain excluded"
+        );
+    }
+
+    #[test]
+    fn w3_r1_cli_offline_root_guard_canonicalizes_missing_tail_under_aliased_home() {
+        let scratch = tempfile::tempdir().unwrap();
+        let real_home = scratch.path().join("real-cli-home");
+        let alias_home = scratch.path().join("alias-cli-home");
+        fs::create_dir_all(&real_home).unwrap();
+
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
+                junction::create(&real_home, &alias_home).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_home, &alias_home).unwrap();
+        }
+
+        // Uncreated offline leaf below the aliased home.
+        let uncreated_via_alias = alias_home.join("never-created-dir").join("offline-leaf");
+        let uncreated_via_real = real_home.join("never-created-dir").join("offline-leaf");
+
+        let _guard = CliOfflineRootGuard::new(vec![
+            uncreated_via_alias.clone(),
+            PathBuf::from(r"\\wsl.localhost\NeverWakeCliDistro\home\dev\.hermes\skills"),
+        ]);
+
+        assert!(
+            is_cli_offline_or_stopped_wsl_path(&uncreated_via_alias),
+            "alias spelling must be marked offline"
+        );
+        assert!(
+            is_cli_offline_or_stopped_wsl_path(&uncreated_via_real),
+            "canonical real-home spelling must also be marked offline when leaf does not exist yet"
+        );
+        assert!(
+            is_cli_offline_or_stopped_wsl_path(Path::new(
+                r"\\wsl.localhost\NeverWakeCliDistro\home\dev\.hermes\skills\foo"
+            )),
+            "WSL UNC root must be recognized offline without canonicalization syscalls"
         );
     }
 }

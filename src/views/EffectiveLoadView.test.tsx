@@ -3,6 +3,7 @@ import { act } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, mount } from "../test-utils/mount";
+import { onSyncInboxChanged } from "../components/sync-inbox/inboxEvents";
 import type { Project } from "../lib/tauri";
 import type {
   AgentSurfaceSpec,
@@ -672,12 +673,35 @@ describe("EffectiveLoadView", () => {
             return { ok: true, dry_run: false, changed: true };
           case "deploy_skill_to_target":
             return { ok: true, dry_run: false, changed: true };
+          case "relink_tracked_deployment":
+            return { ok: true, dry_run: false, changed: true };
+          case "compare_effective_skill_paths":
+            return {
+              left_path: String(args?.leftPath ?? ""),
+              right_path: String(args?.rightPath ?? ""),
+              left_exists: true,
+              right_exists: true,
+              identical_content: false,
+              left_bytes: 120,
+              right_bytes: 98,
+              left_name: "readable-code",
+              right_name: "readable-code",
+              left_excerpt: "---\nname: readable-code\n---\nWinner version",
+              right_excerpt: "---\nname: readable-code\n---\nOther copy",
+              warning: null,
+            };
           case "forget_deployment_db_only":
             return { ok: true };
           case "remove_broken_link_entry":
             return { ok: true, removed_from_disk: true, db_entry_removed: true };
           case "scan_deployment_target":
-            return { target_id: args?.targetId, complete: true };
+            return {
+              target_id: args?.targetId,
+              display_name: "Gemini Global",
+              complete: true,
+              skipped_offline: false,
+              skip_reason: null,
+            };
           case "reconcile_global_deployment_pointers":
             return {
               dry_run: false,
@@ -887,6 +911,7 @@ describe("EffectiveLoadView", () => {
     expect(invoke).toHaveBeenCalledWith("forget_deployment_db_only", {
       deploymentId: "dep-orca",
       markExternalOwned: true,
+      requireMissingOnDisk: false,
     });
 
     // 4. Relink Deployment
@@ -895,13 +920,10 @@ describe("EffectiveLoadView", () => {
         .querySelector<HTMLButtonElement>('[data-testid="action-relink-orca-cli"]')!
         .click();
     });
-    expect(invoke).toHaveBeenCalledWith("deploy_skill_to_target", {
-      skillId: "sk-orca",
-      targetId: "global:claude_code",
-      modeOverride: null,
-      categoryRelDir: null,
-      forceOverwriteDiverged: false,
-      dryRun: false,
+    expect(invoke).toHaveBeenCalledWith("relink_tracked_deployment", {
+      deploymentId: "dep-orca",
+      expectedLinkTarget: "C:\\Users\\dev\\.agents\\skills\\orca-cli",
+      expectBrokenLink: false,
     });
 
     // 5. Remove Broken Link
@@ -1080,5 +1102,475 @@ describe("EffectiveLoadView", () => {
     expect(invoke).toHaveBeenCalledWith("reset_surface_readset_override", {
       surfaceId: "antigravity_cli",
     });
+  });
+
+  // ── Wave 3 Round 1 Regression Tests (Lane 3A) ──
+
+  it("never renders stale surface report/actions while loading, on rejection, after out-of-order remediation, or when hiding the last surface (CODEX-W8-W3-2)", async () => {
+    let rejectCodex: ((err: Error) => void) | null = null;
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (
+        cmd === "evaluate_effective_load_surface" &&
+        args?.surfaceId === "codex"
+      ) {
+        return new Promise<EffectiveLoadReportDto>((_resolve, reject) => {
+          rejectCodex = reject;
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const node = await renderView("/effective-load");
+    expect(
+      node.querySelector('[data-testid="action-forget-db-orca-cli"]')
+    ).not.toBeNull();
+
+    // Switch to Codex while Codex evaluation is pending -> Antigravity report & actions must vanish immediately.
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="surface-tab-codex"]')!
+        .click();
+    });
+    expect(
+      node.querySelector('[data-testid="action-forget-db-orca-cli"]')
+    ).toBeNull();
+    expect(
+      node.querySelector('[data-testid="budget-gauge"]')
+    ).toBeNull();
+
+    // Reject Codex evaluation -> error banner appears, still ZERO Antigravity rows or Forget buttons!
+    await act(async () => {
+      rejectCodex?.(new Error("codex evaluation failed"));
+    });
+    expect(
+      node.querySelector('[data-testid="effective-load-error"]')
+    ).not.toBeNull();
+    expect(
+      node.querySelector('[data-testid="action-forget-db-orca-cli"]')
+    ).toBeNull();
+
+    // Now test out-of-order post-remediation refresh: start Forget on Antigravity,
+    // switch to Codex while Forget is pending, then resolve Forget -> Codex must stay rendered!
+    let resolveForget: (() => void) | null = null;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "forget_deployment_db_only") {
+        return new Promise((resolve) => {
+          resolveForget = () => resolve({ ok: true });
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="surface-tab-antigravity_cli"]'
+        )!
+        .click();
+    });
+    await act(async () => {});
+    expect(
+      node.querySelector('[data-testid="action-forget-db-orca-cli"]')
+    ).not.toBeNull();
+
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="action-forget-db-orca-cli"]'
+        )!
+        .click();
+    });
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="surface-tab-codex"]')!
+        .click();
+    });
+    await act(async () => {});
+    expect(node.querySelector('[data-testid="budget-breakdown"]')).not.toBeNull();
+
+    // Resolve older Antigravity Forget -> must refresh Codex, NOT restore Antigravity's gauge!
+    await act(async () => {
+      resolveForget?.();
+    });
+    await act(async () => {});
+    expect(node.querySelector('[data-testid="budget-breakdown"]')).not.toBeNull();
+    expect(node.querySelector('[data-testid="budget-gauge"]')).toBeNull();
+
+    // Hiding the last visible surface clears report and invalidates any in-flight evaluation.
+    let resolveInflight: ((r: EffectiveLoadReportDto) => void) | null = null;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_effective_load_surfaces" && !args?.includeHidden) {
+        return Promise.resolve([]);
+      }
+      if (cmd === "evaluate_effective_load_surface") {
+        return new Promise<EffectiveLoadReportDto>((resolve) => {
+          resolveInflight = resolve;
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="configure-surfaces-btn"]'
+        )!
+        .click();
+    });
+    await act(async () => {});
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="save-surface-overrides-btn"]'
+        )!
+        .click();
+    });
+    await act(async () => {});
+    await act(async () => {
+      resolveInflight?.(makeCodexReport());
+    });
+    expect(node.querySelector('[data-testid="budget-breakdown"]')).toBeNull();
+    expect(node.querySelector('[data-testid="budget-gauge"]')).toBeNull();
+  });
+
+  it("blocks destructive save in SurfaceOverridesModal on settings error/malformed JSON and resets custom-root drafts on surface switch (CODEX-W8-W3-4, AGY-W8-W3-4)", async () => {
+    const baseImpl = invoke.getMockImplementation()!;
+    let settingsShouldFail = true;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") {
+        if (settingsShouldFail) {
+          return Promise.reject(new Error("sqlite busy"));
+        }
+        return Promise.resolve(
+          JSON.stringify({
+            antigravity_ide: { hidden: true },
+            unlisted_custom: { ceiling_tokens_override: 9000 },
+          })
+        );
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const node = await renderView("/effective-load");
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="configure-surfaces-btn"]'
+        )!
+        .click();
+    });
+    await act(async () => {});
+
+    expect(
+      node.querySelector('[data-testid="surface-overrides-load-error"]')
+    ).not.toBeNull();
+    const saveBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="save-surface-overrides-btn"]'
+    )!;
+    expect(saveBtn.disabled).toBe(true);
+
+    // Retry succeeds -> Save becomes enabled and preserves unloaded surface keys.
+    settingsShouldFail = false;
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="retry-load-overrides-btn"]'
+        )!
+        .click();
+    });
+    await act(async () => {});
+    expect(
+      node.querySelector('[data-testid="surface-overrides-load-error"]')
+    ).toBeNull();
+    expect(saveBtn.disabled).toBe(false);
+
+    // Type an unsaved custom root label/path, then switch surface -> draft inputs must clear!
+    const modal = node.querySelector('[data-testid="surface-overrides-modal"]')!;
+    const textInputs = modal.querySelectorAll<HTMLInputElement>('input[type="text"]');
+    await act(async () => {
+      setInputValue(textInputs[0], "Draft Label");
+      setInputValue(textInputs[1], "~/draft/path");
+    });
+    expect(textInputs[0].value).toBe("Draft Label");
+
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="override-select-codex"]')!
+        .click();
+    });
+    const textInputsAfterSwitch = modal.querySelectorAll<HTMLInputElement>(
+      'input[type="text"]'
+    );
+    expect(textInputsAfterSwitch[0].value).toBe("");
+    expect(textInputsAfterSwitch[1].value).toBe("");
+
+    // Saving preserves `unlisted_custom` from stored overrides!
+    await act(async () => {
+      saveBtn.click();
+    });
+    expect(invoke).toHaveBeenCalledWith("save_surface_readset_overrides", {
+      overrides: {
+        antigravity_ide: { hidden: true },
+        unlisted_custom: { ceiling_tokens_override: 9000 },
+      },
+    });
+  });
+
+  it("renders live owner_hint + Stale DB Record badge on foreign_replaced entries instead of Managed, and locks conflicting verbs per deployment (AGY-W8-W3-2, CODEX-W8-W3-16, CODEX-W8-W3-9)", async () => {
+    let resolveForget: (() => void) | null = null;
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "forget_deployment_db_only") {
+        return new Promise((resolve) => {
+          resolveForget = () => resolve({ ok: true });
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const node = await renderView("/effective-load");
+    const orcaRow = node.querySelector('[data-testid^="entry-row-orca-cli-"]')!;
+    expect(orcaRow.textContent).toContain("Orca");
+    expect(orcaRow.textContent).toContain("Stale DB Record");
+    expect(orcaRow.textContent).not.toContain("Managed");
+
+    // Clicking Forget DB locks BOTH Forget DB and Re-link on dep-orca until completion.
+    const forgetBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="action-forget-db-orca-cli"]'
+    )!;
+    const relinkBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="action-relink-orca-cli"]'
+    )!;
+    await act(async () => {
+      forgetBtn.click();
+    });
+    expect(forgetBtn.disabled).toBe(true);
+    expect(relinkBtn.disabled).toBe(true);
+
+    // Attempting to click Re-link while Forget DB is in flight must not dispatch!
+    await act(async () => {
+      relinkBtn.click();
+    });
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "relink_tracked_deployment")
+    ).toHaveLength(0);
+
+    await act(async () => {
+      resolveForget?.();
+    });
+    await act(async () => {});
+  });
+
+  it("labels Codex duplicate_loaded accurately, compares SKILL.md in modal, and matches Name Collisions pill count to rows (CODEX-W8-W3-12, CODEX-W8-W3-13)", async () => {
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (
+        cmd === "evaluate_effective_load_surface" &&
+        args?.surfaceId === "codex"
+      ) {
+        return Promise.resolve(
+          makeCodexReport({
+            collision_policy: "loads_all_duplicates",
+            counts: {
+              active_visible: 1,
+              hidden_dmi: 0,
+              shadowed: 0,
+              duplicate_loaded: 1,
+              name_collisions: 1,
+              broken_links: 0,
+              foreign_replaced: 0,
+              vendor_tier_entries: 0,
+            },
+            entries: [
+              {
+                frontmatter_name: "handoff",
+                normalized_key: "handoff",
+                slug: "handoff",
+                relative_path: "handoff",
+                source_root_rank: 1,
+                source_root_label: "Codex Global",
+                source_root_kind: {
+                  kind: "global_agent_dir",
+                  agent_key: "codex",
+                  recursive: true,
+                },
+                target_id: "global:codex",
+                deployment_id: "dep-1",
+                skill_id: "sk-1",
+                target_entry_id: null,
+                path: "C:\\Users\\dev\\.codex\\skills\\handoff",
+                link_target: null,
+                status: "active",
+                shadowed_by_path: null,
+                ownership_class: null,
+                owner_hint: null,
+                description_len: 40,
+                disable_model_invocation: false,
+                estimated_tokens: 20,
+                is_vendor_tier: false,
+                is_foreign_replaced: false,
+                has_name_collision: true,
+                remediations: [],
+              },
+              {
+                frontmatter_name: "handoff",
+                normalized_key: "handoff",
+                slug: "handoff-dup",
+                relative_path: "handoff-dup",
+                source_root_rank: 2,
+                source_root_label: "Shared (~/.agents/skills)",
+                source_root_kind: { kind: "shared_user_dir" },
+                target_id: "shared:user_agents",
+                deployment_id: "dep-2",
+                skill_id: "sk-2",
+                target_entry_id: null,
+                path: "C:\\Users\\dev\\.agents\\skills\\handoff-dup",
+                link_target: null,
+                status: "duplicate_loaded",
+                shadowed_by_path: "C:\\Users\\dev\\.codex\\skills\\handoff",
+                ownership_class: null,
+                owner_hint: null,
+                description_len: 40,
+                disable_model_invocation: false,
+                estimated_tokens: 20,
+                is_vendor_tier: false,
+                is_foreign_replaced: false,
+                has_name_collision: true,
+                remediations: [
+                  {
+                    action: "inspect_shadow_diff",
+                    winner_path: "C:\\Users\\dev\\.codex\\skills\\handoff",
+                    shadowed_path: "C:\\Users\\dev\\.agents\\skills\\handoff-dup",
+                  },
+                ],
+              },
+            ],
+          })
+        );
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const node = await renderView("/effective-load?surface=codex");
+
+    // Name Collisions pill badge must match the exact 2 rows shown when clicked!
+    const collisionPill = node.querySelector<HTMLButtonElement>(
+      '[data-testid="filter-pill-name_collisions"]'
+    )!;
+    expect(collisionPill.textContent).toContain("2");
+    await act(async () => {
+      collisionPill.click();
+    });
+    expect(
+      node.querySelector('[data-testid="filtered-entries-summary"]')?.textContent
+    ).toContain("Showing 2 of 2");
+
+    // Duplicate row says "Also loaded from", NEVER "Shadowed by"!
+    const dupRow = node.querySelector('[data-testid="entry-row-handoff-2"]')!;
+    expect(dupRow.textContent).toContain("Also loaded from");
+    expect(dupRow.textContent).not.toContain("Shadowed by");
+
+    // Opening Compare invokes compare_effective_skill_paths and displays "Both Copies Loaded" + excerpts.
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="action-inspect-diff-handoff"]'
+        )!
+        .click();
+    });
+    await act(async () => {});
+    const modal = node.querySelector('[data-testid="shadow-diff-modal"]')!;
+    expect(modal.textContent).toContain("Both Copies Loaded");
+    expect(modal.textContent).toContain("First Loaded Copy");
+    expect(modal.textContent).toContain("Also Loaded Copy");
+    expect(modal.textContent).toContain("Different SKILL.md content");
+    expect(
+      modal.querySelector('[data-testid="shadow-left-excerpt"]')?.textContent
+    ).toContain("Winner version");
+  });
+
+  it("warns on incomplete/offline scan and partial reconcile and broadcasts Sync Inbox invalidation (CODEX-W8-W3-14, CODEX-W8-W3-20)", async () => {
+    const inboxEvents: number[] = [];
+    const unsubscribe = onSyncInboxChanged(() => {
+      inboxEvents.push(Date.now());
+    });
+
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "scan_deployment_target") {
+        return Promise.resolve({
+          target_id: args?.targetId,
+          display_name: "Gemini Global",
+          complete: false,
+          skipped_offline: true,
+          skip_reason: "WSL distro stopped",
+        });
+      }
+      if (cmd === "reconcile_global_deployment_pointers") {
+        return Promise.resolve({
+          dry_run: false,
+          targets_checked: 2,
+          deployments_checked: 10,
+          updated_count: 1,
+          ok_count: 9,
+          foreign_replaced_count: 0,
+          missing_count: 0,
+          broken_link_count: 0,
+          skipped_targets: [
+            {
+              target_id: "instance:hermes:wsl",
+              display_name: "Hermes WSL",
+              reason: "wsl_distro_stopped",
+            },
+          ],
+          unverified_warnings: ["Unverified symlink loop on Claude"],
+          items: [],
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    try {
+      const node = await renderView("/effective-load");
+
+      // Offline scan -> warning toast (never unqualified success) + inbox event.
+      await act(async () => {
+        node
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="action-scan-target-dead-link"]'
+          )!
+          .click();
+      });
+      expect(toast.warning).toHaveBeenCalledWith(
+        expect.stringContaining("Gemini Global")
+      );
+      expect(toast.success).not.toHaveBeenCalled();
+
+      // Reconcile with skipped_targets + unverified_warnings -> warning toast + inbox event.
+      await act(async () => {
+        node
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="reconcile-pointers-btn"]'
+          )!
+          .click();
+      });
+      expect(toast.warning).toHaveBeenCalledWith(
+        expect.stringContaining("Hermes WSL")
+      );
+      expect(toast.success).not.toHaveBeenCalled();
+
+      // Remove broken link -> emits inbox event.
+      await act(async () => {
+        node
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="action-remove-broken-dead-link"]'
+          )!
+          .click();
+      });
+
+      expect(inboxEvents.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      unsubscribe();
+    }
   });
 });

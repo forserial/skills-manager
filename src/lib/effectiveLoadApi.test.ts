@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  compareEffectiveSkillPaths,
   evaluateAllEffectiveLoadSurfaces,
   evaluateEffectiveLoadSurface,
   forgetDeploymentDbOnlyForEffectiveLoad,
   listEffectiveLoadSurfaces,
   loadSurfaceReadsetOverrides,
+  parseSurfaceReadsetOverrides,
   previewEffectiveLoadDelta,
   reconcileGlobalPointersForEffectiveLoad,
   relinkSkillToTargetForEffectiveLoad,
+  relinkTrackedDeploymentForEffectiveLoad,
   removeBrokenLinkForEffectiveLoad,
   resetSurfaceReadsetOverride,
   resolveInitialSurfaceId,
@@ -215,8 +218,19 @@ describe("effectiveLoadApi IPC wrappers", () => {
       antigravity_ide: { hidden: true, ceiling_tokens_override: 15000 },
     });
 
-    invoke.mockResolvedValueOnce("not-valid-json{");
+    invoke.mockResolvedValueOnce(null);
     expect(await loadSurfaceReadsetOverrides()).toEqual({});
+
+    invoke.mockResolvedValueOnce("");
+    expect(await loadSurfaceReadsetOverrides()).toEqual({});
+
+    invoke.mockResolvedValueOnce("not-valid-json{");
+    await expect(loadSurfaceReadsetOverrides()).rejects.toThrow(
+      /malformed JSON/i
+    );
+
+    expect(() => parseSurfaceReadsetOverrides("[]")).toThrow(/JSON object/i);
+    expect(() => parseSurfaceReadsetOverrides('"hello"')).toThrow(/JSON object/i);
 
     const overrides = { antigravity_ide: { hidden: true } };
     await saveSurfaceReadsetOverrides(overrides);
@@ -255,6 +269,22 @@ describe("effectiveLoadApi IPC wrappers", () => {
       dryRun: true,
     });
 
+    await relinkTrackedDeploymentForEffectiveLoad("dep-99", {
+      expectedLinkTarget: "/foreign/orca-cli",
+      expectBrokenLink: false,
+    });
+    expect(invoke).toHaveBeenCalledWith("relink_tracked_deployment", {
+      deploymentId: "dep-99",
+      expectedLinkTarget: "/foreign/orca-cli",
+      expectBrokenLink: false,
+    });
+
+    await compareEffectiveSkillPaths("/win/skill", "/lose/skill");
+    expect(invoke).toHaveBeenCalledWith("compare_effective_skill_paths", {
+      leftPath: "/win/skill",
+      rightPath: "/lose/skill",
+    });
+
     await relinkSkillToTargetForEffectiveLoad("sk-2", "global:claude_code");
     expect(invoke).toHaveBeenCalledWith("deploy_skill_to_target", {
       skillId: "sk-2",
@@ -269,14 +299,17 @@ describe("effectiveLoadApi IPC wrappers", () => {
     expect(invoke).toHaveBeenCalledWith("forget_deployment_db_only", {
       deploymentId: "dep-99",
       markExternalOwned: true,
+      requireMissingOnDisk: false,
     });
 
     await forgetDeploymentDbOnlyForEffectiveLoad("dep-99", {
       markExternalOwned: false,
+      requireMissingOnDisk: true,
     });
     expect(invoke).toHaveBeenCalledWith("forget_deployment_db_only", {
       deploymentId: "dep-99",
       markExternalOwned: false,
+      requireMissingOnDisk: true,
     });
 
     await removeBrokenLinkForEffectiveLoad("entry-42");

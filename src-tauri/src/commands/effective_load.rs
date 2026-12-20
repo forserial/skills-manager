@@ -9,8 +9,8 @@ use tauri::State;
 
 use crate::core::agent_surfaces::{self, AgentSurfaceSpec, SurfaceOverridesMap};
 use crate::core::effective_load::{
-    self, EffectiveLoadDeltaDto, EffectiveLoadOptions, EffectiveLoadReportDto,
-    EffectiveLoadSimulationInput,
+    self, CompareEffectiveSkillPathsDto, EffectiveLoadDeltaDto, EffectiveLoadOptions,
+    EffectiveLoadReportDto, EffectiveLoadSimulationInput,
 };
 use crate::core::error::AppError;
 use crate::core::skill_store::SkillStore;
@@ -181,6 +181,24 @@ pub async fn reset_surface_readset_override(
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         reset_surface_readset_override_internal(&store, surface_id.as_deref())
+    })
+    .await?
+}
+
+pub fn compare_effective_skill_paths_internal(
+    left_path: &str,
+    right_path: &str,
+) -> Result<CompareEffectiveSkillPathsDto, AppError> {
+    effective_load::compare_effective_skill_paths(left_path, right_path)
+}
+
+#[tauri::command]
+pub async fn compare_effective_skill_paths(
+    left_path: String,
+    right_path: String,
+) -> Result<CompareEffectiveSkillPathsDto, AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        compare_effective_skill_paths_internal(&left_path, &right_path)
     })
     .await?
 }

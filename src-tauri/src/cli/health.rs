@@ -724,6 +724,8 @@ mod local_edits_render_tests {
                 target_path: "/home/user/.claude/skills/orca-cli".to_string(),
                 actual_link_target: Some("/home/user/.agents/skills/orca-cli".to_string()),
                 owner_hint: Some("orca".to_string()),
+                can_relink: true,
+                relink_blocked_reason: None,
             }],
             missing_deployment_count: 0,
             missing_deployments: Vec::new(),
@@ -739,6 +741,9 @@ mod local_edits_render_tests {
                 relative_path: "stale-link".to_string(),
                 path: "/home/user/.codex/skills/stale-link".to_string(),
                 link_target: Some("/missing/target".to_string()),
+                can_remove: true,
+                can_relink: false,
+                blocked_reason: None,
             }],
             identity_collision_count: 1,
             slug_mismatch_count: 1,
@@ -814,6 +819,8 @@ mod local_edits_render_tests {
                 target_path: "/home/user/.claude/skills/missing-skill".to_string(),
                 actual_link_target: None,
                 owner_hint: None,
+                can_relink: false,
+                relink_blocked_reason: None,
             }];
         let rendered_missing = Rendered {
             output: render_plain(&missing_only),
@@ -869,6 +876,9 @@ mod local_edits_render_tests {
                 relative_path: "dangling-skill".to_string(),
                 path: "/home/user/.codex/skills/dangling-skill".to_string(),
                 link_target: Some("/gone/skill".to_string()),
+                can_remove: false,
+                can_relink: true,
+                blocked_reason: None,
             }];
         let text_tracked = render_plain(&tracked_broken);
         assert!(text_tracked.contains("dangling-skill (deployment dep-dangling) on Codex"));

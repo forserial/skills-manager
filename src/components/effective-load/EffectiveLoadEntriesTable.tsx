@@ -11,6 +11,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { cn, compactHomePath } from "../../utils";
 import type {
+  CollisionPolicy,
   EffectiveLoadActionHint,
   EffectiveSkillEntryDto,
 } from "../../lib/effectiveLoadApi";
@@ -19,11 +20,15 @@ import {
   getEntryStatusMeta,
   getOwnerBadgeMeta,
   getRemediationActionKey,
+  getRemediationResourceKeys,
+  hasStaleDbRecordBadge,
 } from "./labels";
 
 interface EffectiveLoadEntriesTableProps {
   entries: EffectiveSkillEntryDto[];
+  collisionPolicy: CollisionPolicy;
   busyActionKeys: ReadonlySet<string>;
+  busyResourceKeys?: ReadonlySet<string>;
   onRunRemediation: (
     hint: EffectiveLoadActionHint,
     entry: EffectiveSkillEntryDto
@@ -123,15 +128,19 @@ function EntryTableGroup({
   title,
   subtitle,
   entries,
+  collisionPolicy,
   groupTestId,
   busyActionKeys,
+  busyResourceKeys,
   onRunRemediation,
 }: {
   title: string;
   subtitle: string;
   entries: EffectiveSkillEntryDto[];
+  collisionPolicy: CollisionPolicy;
   groupTestId: string;
   busyActionKeys: ReadonlySet<string>;
+  busyResourceKeys: ReadonlySet<string>;
   onRunRemediation: (
     hint: EffectiveLoadActionHint,
     entry: EffectiveSkillEntryDto
@@ -193,6 +202,7 @@ function EntryTableGroup({
             {entries.map((entry, idx) => {
               const statusMeta = getEntryStatusMeta(t, entry.status);
               const ownerMeta = getOwnerBadgeMeta(t, entry);
+              const showStaleDbBadge = hasStaleDbRecordBadge(entry);
               const showSlug =
                 entry.slug.trim() !== "" &&
                 entry.slug.toLowerCase() !==
@@ -202,6 +212,18 @@ function EntryTableGroup({
                 entry.status === "hidden_dmi" ||
                 entry.status === "broken_link";
               const hints = entry.remediations ?? [];
+              const coexistHint =
+                collisionPolicy === "namespaced_vendor" &&
+                entry.is_vendor_tier &&
+                entry.has_name_collision &&
+                !entry.shadowed_by_path
+                  ? hints.find(
+                      (h): h is Extract<
+                        EffectiveLoadActionHint,
+                        { action: "inspect_shadow_diff" }
+                      > => h.action === "inspect_shadow_diff"
+                    )
+                  : undefined;
 
               return (
                 <tr
@@ -247,9 +269,25 @@ function EntryTableGroup({
                         className="mt-1 break-all text-[11px] text-amber-700 dark:text-amber-300"
                         title={entry.shadowed_by_path}
                       >
-                        {t("effectiveLoad.table.shadowedBy", {
-                          path: compactHomePath(entry.shadowed_by_path),
-                          defaultValue: "Shadowed by {{path}}",
+                        {entry.status === "duplicate_loaded"
+                          ? t("effectiveLoad.table.alsoLoadedFrom", {
+                              path: compactHomePath(entry.shadowed_by_path),
+                              defaultValue: "Also loaded from {{path}}",
+                            })
+                          : t("effectiveLoad.table.shadowedBy", {
+                              path: compactHomePath(entry.shadowed_by_path),
+                              defaultValue: "Shadowed by {{path}}",
+                            })}
+                      </p>
+                    )}
+                    {coexistHint && (
+                      <p
+                        className="mt-1 break-all text-[11px] text-violet-700 dark:text-violet-300"
+                        title={coexistHint.winner_path}
+                      >
+                        {t("effectiveLoad.table.coexistsWithUser", {
+                          path: compactHomePath(coexistHint.winner_path),
+                          defaultValue: "Coexists with user skill at {{path}}",
                         })}
                       </p>
                     )}
@@ -295,6 +333,16 @@ function EntryTableGroup({
                       >
                         {ownerMeta.label}
                       </span>
+                      {showStaleDbBadge && (
+                        <span
+                          data-testid={`stale-db-record-badge-${entry.normalized_key}`}
+                          className="inline-flex items-center rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                        >
+                          {t("effectiveLoad.owner.staleDbRecord", {
+                            defaultValue: "Stale DB Record",
+                          })}
+                        </span>
+                      )}
                     </div>
                   </td>
 
@@ -318,15 +366,23 @@ function EntryTableGroup({
                       <div className="flex flex-wrap justify-end gap-1.5">
                         {hints.map((hint) => {
                           const actionKey = getRemediationActionKey(hint);
-                          const isBusy = busyActionKeys.has(actionKey);
+                          const isActionBusy = busyActionKeys.has(actionKey);
+                          const resourceKeys = getRemediationResourceKeys(
+                            hint,
+                            entry
+                          );
+                          const isResourceLocked = resourceKeys.some((k) =>
+                            busyResourceKeys.has(k)
+                          );
+                          const isDisabled = isActionBusy || isResourceLocked;
                           const meta = getActionButtonMeta(t, hint);
                           const Icon = meta.icon;
                           return (
                             <button
                               key={actionKey}
                               type="button"
-                              disabled={isBusy}
-                              aria-busy={isBusy || undefined}
+                              disabled={isDisabled}
+                              aria-busy={isActionBusy || undefined}
                               data-testid={`${meta.testIdPrefix}-${entry.normalized_key}`}
                               onClick={() => onRunRemediation(hint, entry)}
                               className={cn(
@@ -334,7 +390,7 @@ function EntryTableGroup({
                                 getActionToneClass(meta.tone)
                               )}
                             >
-                              {isBusy ? (
+                              {isActionBusy ? (
                                 <Loader2 className="h-3 w-3 animate-spin" />
                               ) : (
                                 <Icon className="h-3 w-3" />
@@ -358,12 +414,15 @@ function EntryTableGroup({
 
 export function EffectiveLoadEntriesTable({
   entries,
+  collisionPolicy,
   busyActionKeys,
+  busyResourceKeys,
   onRunRemediation,
   hasActiveFilters,
   onClearFilters,
 }: EffectiveLoadEntriesTableProps) {
   const { t } = useTranslation();
+  const lockedResources = busyResourceKeys ?? EMPTY_LOCK_SET;
 
   if (entries.length === 0) {
     return (
@@ -410,8 +469,10 @@ export function EffectiveLoadEntriesTable({
               "Project, shared ~/.agents/skills, global agent, and instance targets.",
           })}
           entries={userEntries}
+          collisionPolicy={collisionPolicy}
           groupTestId="entries-group-user"
           busyActionKeys={busyActionKeys}
+          busyResourceKeys={lockedResources}
           onRunRemediation={onRunRemediation}
         />
       )}
@@ -426,11 +487,15 @@ export function EffectiveLoadEntriesTable({
               "Enabled vendor plugins, synced bundles, and built-in system skills.",
           })}
           entries={vendorEntries}
+          collisionPolicy={collisionPolicy}
           groupTestId="entries-group-vendor"
           busyActionKeys={busyActionKeys}
+          busyResourceKeys={lockedResources}
           onRunRemediation={onRunRemediation}
         />
       )}
     </div>
   );
 }
+
+const EMPTY_LOCK_SET: ReadonlySet<string> = new Set();

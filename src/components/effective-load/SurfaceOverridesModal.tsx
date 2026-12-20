@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { Loader2, Plus, RotateCcw, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { AlertTriangle, Loader2, Plus, RotateCcw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { cn } from "../../utils";
@@ -60,8 +60,11 @@ export function SurfaceOverridesModal({
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
+  const loadEpochRef = useRef(0);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [snapshotValid, setSnapshotValid] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [surfaces, setSurfaces] = useState<AgentSurfaceSpec[]>([]);
   const [existingOverrides, setExistingOverrides] =
     useState<SurfaceOverridesMap>({});
@@ -71,6 +74,54 @@ export function SurfaceOverridesModal({
   const [newRootPath, setNewRootPath] = useState("");
   const [newRootRecursive, setNewRootRecursive] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+
+  const resetDraftRootInputs = useCallback(() => {
+    setNewRootLabel("");
+    setNewRootPath("");
+    setNewRootRecursive(false);
+    setValidationError(null);
+  }, []);
+
+  const loadSnapshot = useCallback(async () => {
+    const epoch = ++loadEpochRef.current;
+    setLoading(true);
+    setSnapshotValid(false);
+    setLoadError(null);
+    resetDraftRootInputs();
+    try {
+      const [allSurfaces, storedOverrides] = await Promise.all([
+        listEffectiveLoadSurfaces(true),
+        loadSurfaceReadsetOverrides(),
+      ]);
+      if (epoch !== loadEpochRef.current) return;
+      setSurfaces(allSurfaces);
+      setExistingOverrides(storedOverrides);
+      setDrafts(buildInitialDrafts(allSurfaces, storedOverrides));
+      const preferred =
+        initialSurfaceId &&
+        allSurfaces.some((s) => s.surface_id === initialSurfaceId)
+          ? initialSurfaceId
+          : (allSurfaces[0]?.surface_id ?? null);
+      setActiveSurfaceId(preferred);
+      setSnapshotValid(true);
+      setLoadError(null);
+    } catch (error) {
+      if (epoch !== loadEpochRef.current) return;
+      const msg = getErrorMessage(
+        error,
+        t("effectiveLoad.overrides.loadFailed", {
+          defaultValue: "Failed to load surface configuration.",
+        })
+      );
+      setSnapshotValid(false);
+      setLoadError(msg);
+      toast.error(msg);
+    } finally {
+      if (epoch === loadEpochRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [initialSurfaceId, resetDraftRootInputs, t]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -93,44 +144,15 @@ export function SurfaceOverridesModal({
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
-    let active = true;
-    setLoading(true);
-    setValidationError(null);
-    Promise.all([
-      listEffectiveLoadSurfaces(true),
-      loadSurfaceReadsetOverrides().catch(() => ({} as SurfaceOverridesMap)),
-    ])
-      .then(([allSurfaces, storedOverrides]) => {
-        if (!active) return;
-        setSurfaces(allSurfaces);
-        setExistingOverrides(storedOverrides);
-        setDrafts(buildInitialDrafts(allSurfaces, storedOverrides));
-        const preferred =
-          initialSurfaceId &&
-          allSurfaces.some((s) => s.surface_id === initialSurfaceId)
-            ? initialSurfaceId
-            : (allSurfaces[0]?.surface_id ?? null);
-        setActiveSurfaceId(preferred);
-      })
-      .catch((error) => {
-        if (!active) return;
-        toast.error(
-          getErrorMessage(
-            error,
-            t("effectiveLoad.overrides.loadFailed", {
-              defaultValue: "Failed to load surface configuration.",
-            })
-          )
-        );
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [open, initialSurfaceId, t]);
+    if (!open) {
+      loadEpochRef.current += 1;
+      setSnapshotValid(false);
+      setLoadError(null);
+      resetDraftRootInputs();
+      return;
+    }
+    void loadSnapshot();
+  }, [open, loadSnapshot, resetDraftRootInputs]);
 
   if (!open) return null;
 
@@ -186,6 +208,7 @@ export function SurfaceOverridesModal({
   };
 
   const handleSave = async () => {
+    if (!snapshotValid || loadError || loading) return;
     const nextOverrides: SurfaceOverridesMap = { ...existingOverrides };
 
     for (const surface of surfaces) {
@@ -259,16 +282,36 @@ export function SurfaceOverridesModal({
   };
 
   const handleResetSurface = async (surfaceId: string | null) => {
+    const epoch = ++loadEpochRef.current;
     setSaving(true);
     setValidationError(null);
+    resetDraftRootInputs();
     try {
       const updatedSurfaces = await resetSurfaceReadsetOverride(surfaceId);
-      const refreshedOverrides = await loadSurfaceReadsetOverrides().catch(
-        () => ({} as SurfaceOverridesMap)
-      );
-      setSurfaces(updatedSurfaces);
-      setExistingOverrides(refreshedOverrides);
-      setDrafts(buildInitialDrafts(updatedSurfaces, refreshedOverrides));
+      if (epoch !== loadEpochRef.current) return;
+      try {
+        const refreshedOverrides = await loadSurfaceReadsetOverrides();
+        if (epoch !== loadEpochRef.current) return;
+        setSurfaces(updatedSurfaces);
+        setExistingOverrides(refreshedOverrides);
+        setDrafts(buildInitialDrafts(updatedSurfaces, refreshedOverrides));
+        setSnapshotValid(true);
+        setLoadError(null);
+      } catch (reloadError) {
+        if (epoch !== loadEpochRef.current) return;
+        const msg = getErrorMessage(
+          reloadError,
+          t("effectiveLoad.overrides.loadFailed", {
+            defaultValue: "Failed to load surface configuration.",
+          })
+        );
+        setSurfaces(updatedSurfaces);
+        setSnapshotValid(false);
+        setLoadError(msg);
+        toast.error(msg);
+        await onSaved();
+        return;
+      }
       toast.success(
         surfaceId
           ? t("effectiveLoad.overrides.resetOne", {
@@ -289,7 +332,9 @@ export function SurfaceOverridesModal({
         )
       );
     } finally {
-      setSaving(false);
+      if (epoch === loadEpochRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -336,6 +381,44 @@ export function SurfaceOverridesModal({
               <Loader2 className="h-4 w-4 animate-spin" />
               {t("common.loading", { defaultValue: "Loading..." })}
             </div>
+          ) : loadError || !snapshotValid ? (
+            <div
+              role="alert"
+              data-testid="surface-overrides-load-error"
+              className="rounded-xl border border-red-500/40 bg-red-500/10 p-4 space-y-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+                <div className="space-y-1">
+                  <p className="text-[13px] font-semibold text-primary">
+                    {t("effectiveLoad.overrides.loadErrorTitle", {
+                      defaultValue: "Could not load current surface overrides",
+                    })}
+                  </p>
+                  {loadError && (
+                    <p className="font-mono text-[12px] text-secondary">
+                      {loadError}
+                    </p>
+                  )}
+                  <p className="text-[12px] text-muted">
+                    {t("effectiveLoad.overrides.loadErrorSaveBlocked", {
+                      defaultValue:
+                        "Saving is disabled until configuration loads successfully so existing overrides are never overwritten.",
+                    })}
+                  </p>
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  data-testid="retry-load-overrides-btn"
+                  onClick={() => void loadSnapshot()}
+                  className="app-button-secondary px-3 py-1.5 text-[12px]"
+                >
+                  {t("common.retry", { defaultValue: "Retry" })}
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="grid gap-4 md:grid-cols-[220px_minmax(0,1fr)]">
               {/* Surface selector list */}
@@ -352,7 +435,12 @@ export function SurfaceOverridesModal({
                     <button
                       key={surface.surface_id}
                       type="button"
-                      onClick={() => setActiveSurfaceId(surface.surface_id)}
+                      onClick={() => {
+                        if (surface.surface_id !== activeSurfaceId) {
+                          setActiveSurfaceId(surface.surface_id);
+                          resetDraftRootInputs();
+                        }
+                      }}
                       data-testid={`override-select-${surface.surface_id}`}
                       className={cn(
                         "flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-[12px] transition-colors outline-none",
@@ -601,7 +689,7 @@ export function SurfaceOverridesModal({
             </button>
             <button
               type="button"
-              disabled={saving || loading}
+              disabled={saving || loading || !snapshotValid || Boolean(loadError)}
               data-testid="save-surface-overrides-btn"
               onClick={() => void handleSave()}
               className="app-button-primary px-3.5 py-1.5 text-[13px]"

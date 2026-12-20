@@ -188,6 +188,9 @@ pub(crate) struct OfflineRootGuard {
 
 #[cfg(test)]
 fn canonicalize_root_for_offline_guard(root: &Path) -> Option<PathBuf> {
+    if target_registry::is_wsl_unc_path(&root.to_string_lossy()) {
+        return None;
+    }
     if let Ok(canon) = dunce::canonicalize(root) {
         return Some(canon);
     }

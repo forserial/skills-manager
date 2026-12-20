@@ -116,6 +116,8 @@ export type EffectiveLoadActionHint =
       deployment_id: string;
       skill_id: string;
       target_id: string;
+      expected_link_target?: string | null;
+      expect_broken_link?: boolean;
     }
   | {
       action: "remove_broken_link";
@@ -204,6 +206,21 @@ export interface EffectiveSkillEntryDto {
   has_name_collision: boolean;
   resolved_target_identity?: string | null;
   remediations?: EffectiveLoadActionHint[];
+}
+
+export interface CompareEffectiveSkillPathsDto {
+  left_path: string;
+  right_path: string;
+  left_exists: boolean;
+  right_exists: boolean;
+  identical_content: boolean;
+  left_bytes?: number | null;
+  right_bytes?: number | null;
+  left_name?: string | null;
+  right_name?: string | null;
+  left_excerpt?: string | null;
+  right_excerpt?: string | null;
+  warning?: string | null;
 }
 
 export interface EffectiveLoadReportDto {
@@ -441,21 +458,45 @@ export const previewEffectiveLoadDelta = (
     delta: params.delta,
   });
 
+export function parseSurfaceReadsetOverrides(
+  raw: string | null | undefined
+): SurfaceOverridesMap {
+  if (raw === undefined || raw === null || raw.trim() === "") {
+    return {};
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Stored ${SURFACE_READSET_OVERRIDES_SETTING_KEY} setting contains malformed JSON: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `Stored ${SURFACE_READSET_OVERRIDES_SETTING_KEY} setting must be a JSON object.`
+    );
+  }
+  return parsed as SurfaceOverridesMap;
+}
+
 export const loadSurfaceReadsetOverrides = async (): Promise<SurfaceOverridesMap> => {
   const raw = await invoke<string | null>("get_settings", {
     key: SURFACE_READSET_OVERRIDES_SETTING_KEY,
   });
-  if (!raw || !raw.trim()) return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as SurfaceOverridesMap;
-    }
-    return {};
-  } catch {
-    return {};
-  }
+  return parseSurfaceReadsetOverrides(raw);
 };
+
+export const compareEffectiveSkillPaths = (
+  leftPath: string,
+  rightPath: string
+) =>
+  invoke<CompareEffectiveSkillPathsDto>("compare_effective_skill_paths", {
+    leftPath,
+    rightPath,
+  });
 
 export const saveSurfaceReadsetOverrides = (overrides: SurfaceOverridesMap) =>
   invoke<AgentSurfaceSpec[]>("save_surface_readset_overrides", { overrides });
@@ -479,6 +520,19 @@ export const undeploySkillFromTargetForEffectiveLoad = (
     dryRun: options?.dryRun ?? false,
   });
 
+export const relinkTrackedDeploymentForEffectiveLoad = (
+  deploymentId: string,
+  options?: {
+    expectedLinkTarget?: string | null;
+    expectBrokenLink?: boolean | null;
+  }
+) =>
+  invoke<EffectiveLoadDeployOutcomeDto>("relink_tracked_deployment", {
+    deploymentId,
+    expectedLinkTarget: options?.expectedLinkTarget ?? null,
+    expectBrokenLink: options?.expectBrokenLink ?? null,
+  });
+
 export const relinkSkillToTargetForEffectiveLoad = (
   skillId: string,
   targetId: string,
@@ -499,17 +553,17 @@ export const relinkSkillToTargetForEffectiveLoad = (
   });
 
 /**
- * Drops a `foreign_replaced` or broken deployment row from SQLite without
- * touching disk. Contract documented in `wave8-w3a-dossier.md` for `W3-C`
- * Tauri command registration (`forget_deployment_db_only`).
+ * Drops a `foreign_replaced`, broken, or missing deployment row from SQLite
+ * without touching disk (`CODEX-W8-W3-1`).
  */
 export const forgetDeploymentDbOnlyForEffectiveLoad = (
   deploymentId: string,
-  options?: { markExternalOwned?: boolean }
+  options?: { markExternalOwned?: boolean; requireMissingOnDisk?: boolean }
 ) =>
   invoke<unknown>("forget_deployment_db_only", {
     deploymentId,
     markExternalOwned: options?.markExternalOwned ?? true,
+    requireMissingOnDisk: options?.requireMissingOnDisk ?? false,
   });
 
 export const removeBrokenLinkForEffectiveLoad = (

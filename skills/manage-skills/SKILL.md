@@ -588,8 +588,8 @@ Remove deletes the central-library copy, all synced targets across agents, and t
 
 # Unified targets: shared:user_agents (~/.agents/skills), Hermes profiles, WSL targets, projects
 "$SM" skills deploy <skill>... --target shared:user_agents [--dry-run]
-"$SM" skills deploy <skill>... --target <target_ref>... [--category <rel_dir>] [--mode copy|symlink] [--force-overwrite-diverged] [--dry-run]
-"$SM" skills undeploy <skill>... --target <target_ref>... [--discard-unpushed-copy-edits] [--dry-run]
+"$SM" skills deploy <skill>... --target <ref1> --target <ref2> [--category <rel_dir>] [--mode copy|symlink] [--force-overwrite-diverged] [--dry-run]
+"$SM" skills undeploy <skill>... --target <ref1> --target <ref2> [--discard-unpushed-copy-edits] [--dry-run]
 ```
 
 These commands change real managed deployments without deleting the central-library copy or changing preset membership. `skills enable/disable` are deprecated compatibility commands and do not change deployment; never use them.
@@ -602,7 +602,7 @@ These commands change real managed deployments without deleting the central-libr
 "$SM" --json skills identity [--collisions-only]
 ```
 
-Read-only audit of library-wide frontmatter `name:` collisions and folder-slug mismatches (`--collisions-only` omits non-colliding slug mismatches).
+Read-only audit of library-wide frontmatter `name:` collisions and folder-slug mismatches (`--collisions-only` retains duplicate frontmatter `name:` groups and clears `slug_name_mismatches` to an empty list).
 
 ## Legacy exclusive sync
 

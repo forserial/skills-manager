@@ -12,8 +12,8 @@ use crate::core::skill_identity::{
 };
 use crate::core::skill_store::SkillStore;
 use crate::core::target_deploy::{
-    self, BatchTargetDeployOutcome, TargetDeployOptions, TargetDeployOutcome,
-    TargetUndeployOptions, TargetUndeployOutcome,
+    self, BatchTargetDeployOutcome, TargetDeployDescriptorDto, TargetDeployOptions,
+    TargetDeployOutcome, TargetUndeployOptions, TargetUndeployOutcome,
 };
 use crate::core::target_registry::{self, DeploymentRecord, DeploymentTargetRecord};
 use crate::core::wsl_discovery::{self, WslDiscoveryOptions, WslDiscoveryReportDto};
@@ -123,9 +123,37 @@ pub fn forget_deployment_db_only_internal(
     store: &SkillStore,
     deployment_id: &str,
     mark_external_owned: bool,
+    require_missing_on_disk: bool,
 ) -> Result<Option<DeploymentRecord>, AppError> {
-    crate::core::target_sync::forget_deployment_locked(store, deployment_id, mark_external_owned)
-        .map_err(|err| AppError::internal(format!("{err:#}")))
+    crate::core::target_sync::forget_deployment_locked_checked(
+        store,
+        deployment_id,
+        mark_external_owned,
+        require_missing_on_disk,
+    )
+}
+
+pub fn relink_tracked_deployment_internal(
+    store: &SkillStore,
+    deployment_id: &str,
+    expected_link_target: Option<&str>,
+    expect_broken_link: Option<bool>,
+) -> Result<TargetDeployOutcome, AppError> {
+    if let Ok(Some(dep)) = store.get_deployment(deployment_id) {
+        mute_target_root_if_live(store, &dep.target_id, false);
+    }
+    target_deploy::relink_tracked_deployment(
+        store,
+        deployment_id,
+        expected_link_target,
+        expect_broken_link,
+    )
+}
+
+pub fn list_target_deploy_descriptors_internal(
+    store: &SkillStore,
+) -> Result<Vec<TargetDeployDescriptorDto>, AppError> {
+    target_deploy::list_target_deploy_descriptors(store)
 }
 
 // ── Tauri command entry points ──
@@ -234,14 +262,49 @@ pub async fn check_target_deploy_identity(
 pub async fn forget_deployment_db_only(
     deployment_id: String,
     mark_external_owned: Option<bool>,
+    require_missing_on_disk: Option<bool>,
     store: State<'_, Arc<SkillStore>>,
 ) -> Result<Option<DeploymentRecord>, AppError> {
     let store = store.inner().clone();
     let mark_external_owned = mark_external_owned.unwrap_or(true);
+    let require_missing_on_disk = require_missing_on_disk.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        forget_deployment_db_only_internal(&store, &deployment_id, mark_external_owned)
+        forget_deployment_db_only_internal(
+            &store,
+            &deployment_id,
+            mark_external_owned,
+            require_missing_on_disk,
+        )
     })
     .await?
+}
+
+#[tauri::command]
+pub async fn relink_tracked_deployment(
+    deployment_id: String,
+    expected_link_target: Option<String>,
+    expect_broken_link: Option<bool>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<TargetDeployOutcome, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        relink_tracked_deployment_internal(
+            &store,
+            &deployment_id,
+            expected_link_target.as_deref(),
+            expect_broken_link,
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn list_target_deploy_descriptors(
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<Vec<TargetDeployDescriptorDto>, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || list_target_deploy_descriptors_internal(&store))
+        .await?
 }
 
 #[cfg(test)]
@@ -449,7 +512,7 @@ mod tests {
         assert_eq!(deps.len(), 1);
         let dep_id = deps[0].id.clone();
 
-        let removed = forget_deployment_db_only_internal(&store, &dep_id, true)
+        let removed = forget_deployment_db_only_internal(&store, &dep_id, true, false)
             .unwrap()
             .expect("deployment should be forgotten");
         assert_eq!(removed.id, dep_id);
@@ -472,7 +535,7 @@ mod tests {
         assert_eq!(entries[0].user_disposition, UserDisposition::ExternalOwned);
 
         // Idempotent second call returns Ok(None).
-        assert!(forget_deployment_db_only_internal(&store, &dep_id, true)
+        assert!(forget_deployment_db_only_internal(&store, &dep_id, true, false)
             .unwrap()
             .is_none());
 
@@ -489,7 +552,7 @@ mod tests {
         let dep_b_id = dep_b.deployment_id.expect("deployment id");
         let dep_b_path = std::path::PathBuf::from(&dep_b.target_path);
 
-        let removed_b = forget_deployment_db_only_internal(&store, &dep_b_id, false)
+        let removed_b = forget_deployment_db_only_internal(&store, &dep_b_id, false, false)
             .unwrap()
             .expect("second deployment should be forgotten");
         assert_eq!(removed_b.id, dep_b_id);
@@ -499,5 +562,484 @@ mod tests {
             dep_b_path.symlink_metadata().is_ok(),
             "forget_deployment_db_only must leave deployed entry untouched on disk"
         );
+    }
+
+    fn make_dir_link_for_test(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_err() {
+                junction::create(target, link).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
+    #[test]
+    fn w3_r1_forget_deployment_require_missing_refuses_restored_and_preserves_sibling_and_no_external_mark() {
+        use crate::core::error::ErrorKind;
+        use crate::core::skill_identity::OfflineRootGuard;
+        use crate::core::skill_store::SkillTargetRecord;
+        use crate::core::target_registry::{global_target_id, DeploymentTargetRecord, TargetKind};
+
+        let scratch = central_repo::Scratch::new();
+        fs::create_dir_all(central_repo::base_dir()).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let skill = seed_skill(&store, "guarded-forget", "guarded-forget");
+        let claude_dir = scratch.path().join("claude-skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let global_id = global_target_id("claude_code");
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: global_id.clone(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // Seed two placements for the same (skill_id, target_id):
+        // - `dep-restored` currently restored on disk (must REFUSE when require_missing_on_disk=true)
+        // - `dep-stale` genuinely absent on disk (must succeed and PRESERVE `skill_targets` because `dep-restored` survives!)
+        let live_slot = claude_dir.join("guarded-forget");
+        make_dir_link_for_test(Path::new(&skill.central_path), &live_slot);
+        let stale_slot = claude_dir.join("guarded-forget-old");
+
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-restored".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: global_id.clone(),
+                relative_path: "guarded-forget".to_string(),
+                target_path: live_slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(200),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-stale".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: global_id.clone(),
+                relative_path: "guarded-forget-old".to_string(),
+                target_path: stale_slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "missing".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        store
+            .insert_target(&SkillTargetRecord {
+                id: "dep-stale".to_string(),
+                skill_id: skill.id.clone(),
+                tool: "claude_code".to_string(),
+                target_path: stale_slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                status: "missing".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+            })
+            .unwrap();
+
+        // 1. Restored slot MUST fail closed with TargetConflict without mutating DB or disk.
+        let err = forget_deployment_db_only_internal(&store, "dep-restored", false, true)
+            .expect_err("restored deployment must be refused when require_missing_on_disk=true");
+        assert_eq!(err.kind, ErrorKind::TargetConflict);
+        assert!(err.message.contains("no longer missing on disk"));
+        assert!(store.get_deployment("dep-restored").unwrap().is_some());
+        assert!(live_slot.symlink_metadata().is_ok());
+
+        // 2. Offline target MUST fail closed without mutating DB.
+        {
+            let _offline = OfflineRootGuard::new(vec![claude_dir.clone()]);
+            let offline_err = forget_deployment_db_only_internal(&store, "dep-stale", false, true)
+                .expect_err("offline target must refuse require_missing_on_disk");
+            assert_eq!(offline_err.kind, ErrorKind::TargetConflict);
+            assert!(store.get_deployment("dep-stale").unwrap().is_some());
+        }
+
+        // 3. Truly missing slot succeeds with mark_external_owned=false, creates NO target_entries row,
+        //    and preserves legacy `skill_targets` because sibling `dep-restored` survives!
+        let removed = forget_deployment_db_only_internal(&store, "dep-stale", false, true)
+            .unwrap()
+            .expect("stale deployment should be forgotten");
+        assert_eq!(removed.id, "dep-stale");
+        assert!(store.get_deployment("dep-stale").unwrap().is_none());
+        assert!(store.get_deployment("dep-restored").unwrap().is_some());
+        assert!(
+            store.list_target_entries(Some(&global_id)).unwrap().is_empty(),
+            "mark_external_owned=false must not create external_owned row on absent slot"
+        );
+        let legacy = store.get_targets_for_skill(&skill.id).unwrap();
+        assert_eq!(
+            legacy.len(),
+            1,
+            "surviving sibling deployment must keep legacy skill_targets row"
+        );
+        assert_eq!(legacy[0].id, "dep-restored");
+        assert!(live_slot.symlink_metadata().is_ok());
+    }
+
+    #[test]
+    fn w3_r1_relink_tracked_deployment_repairs_foreign_and_broken_links_preserves_foreign_dir_and_enforces_witness() {
+        use crate::core::error::ErrorKind;
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let scratch = central_repo::Scratch::new();
+        fs::create_dir_all(central_repo::base_dir()).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let skill = seed_skill(&store, "orca-cli", "orca-cli");
+        let target_dir = scratch.path().join("claude-relink");
+        fs::create_dir_all(&target_dir).unwrap();
+        let target_id = "global:claude_code".to_string();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: target_id.clone(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: target_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // 1. Foreign link pointing to an external Orca directory.
+        let foreign_dir = scratch.path().join("orca-foreign-dir");
+        fs::create_dir_all(&foreign_dir).unwrap();
+        fs::write(foreign_dir.join("SKILL.md"), "---\nname: orca-cli\n---\n# Orca\n").unwrap();
+        fs::write(foreign_dir.join("keep.txt"), "foreign-data-must-survive").unwrap();
+        let slot = target_dir.join("orca-cli");
+        make_dir_link_for_test(&foreign_dir, &slot);
+
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-orca-relink".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: target_id.clone(),
+                relative_path: "orca-cli".to_string(),
+                target_path: slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "foreign_replaced".to_string(),
+                synced_at: Some(50),
+                last_error: Some("replaced by foreign link".to_string()),
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Stale witness must fail closed.
+        let witness_err = relink_tracked_deployment_internal(
+            &store,
+            "dep-orca-relink",
+            Some("/some/other/link/target"),
+            Some(false),
+        )
+        .expect_err("changed witness must refuse re-link");
+        assert_eq!(witness_err.kind, ErrorKind::TargetConflict);
+
+        // Matching witness succeeds, restores link to central library, sets status='ok',
+        // AND preserves 100% of `foreign_dir` on disk!
+        let foreign_str = foreign_dir.to_string_lossy().to_string();
+        let outcome = relink_tracked_deployment_internal(
+            &store,
+            "dep-orca-relink",
+            Some(&foreign_str),
+            Some(false),
+        )
+        .expect("relink with matching witness should succeed");
+        assert!(outcome.ok && outcome.changed);
+        assert_eq!(outcome.deployment_id.as_deref(), Some("dep-orca-relink"));
+        assert_eq!(
+            store.get_deployment("dep-orca-relink").unwrap().unwrap().status,
+            "ok"
+        );
+        assert_eq!(
+            fs::read_to_string(foreign_dir.join("keep.txt")).unwrap(),
+            "foreign-data-must-survive",
+            "re-linking must NEVER delete or mutate the foreign destination directory"
+        );
+        assert!(
+            crate::core::skill_identity::same_physical_entry_non_waking(
+                &fs::canonicalize(&slot).unwrap(),
+                Path::new(&skill.central_path),
+            ),
+            "re-linked slot must now resolve to central library skill"
+        );
+
+        // 2. Tracked broken link: expect_broken_link=true succeeds after destination is removed.
+        let gone_dir = scratch.path().join("gone-target-dir");
+        fs::create_dir_all(&gone_dir).unwrap();
+        let broken_skill = seed_skill(&store, "broken-tracked", "broken-tracked");
+        let broken_slot = target_dir.join("broken-tracked");
+        make_dir_link_for_test(&gone_dir, &broken_slot);
+        fs::remove_dir_all(&gone_dir).unwrap();
+
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-broken-relink".to_string(),
+                skill_id: broken_skill.id.clone(),
+                target_id: target_id.clone(),
+                relative_path: "broken-tracked".to_string(),
+                target_path: broken_slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "missing".to_string(),
+                synced_at: Some(50),
+                last_error: None,
+                source_hash: broken_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let broken_outcome = relink_tracked_deployment_internal(
+            &store,
+            "dep-broken-relink",
+            Some(&gone_dir.to_string_lossy()),
+            Some(true),
+        )
+        .expect("tracked broken link should re-link cleanly");
+        assert!(broken_outcome.ok);
+        assert_eq!(
+            store.get_deployment("dep-broken-relink").unwrap().unwrap().status,
+            "ok"
+        );
+
+        // 3. Real directory occupying slot must be refused without deleting it.
+        let real_skill = seed_skill(&store, "real-dir-slot", "real-dir-slot");
+        let real_slot = target_dir.join("real-dir-slot");
+        fs::create_dir_all(&real_slot).unwrap();
+        fs::write(real_slot.join("user-note.txt"), "keep-me").unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-real-dir".to_string(),
+                skill_id: real_skill.id.clone(),
+                target_id: target_id.clone(),
+                relative_path: "real-dir-slot".to_string(),
+                target_path: real_slot.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "foreign_replaced".to_string(),
+                synced_at: Some(50),
+                last_error: None,
+                source_hash: real_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let real_err = relink_tracked_deployment_internal(&store, "dep-real-dir", None, Some(false))
+            .expect_err("real directory slot must refuse re-link");
+        assert_eq!(real_err.kind, ErrorKind::TargetConflict);
+        assert!(real_err.message.contains("not a symlink or junction"));
+        assert_eq!(fs::read_to_string(real_slot.join("user-note.txt")).unwrap(), "keep-me");
+    }
+
+    #[test]
+    fn w3_r1_list_target_deploy_descriptors_matches_mode_rules_and_non_waking_reachability() {
+        use crate::core::skill_identity::FsAccessLogGuard;
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let scratch = central_repo::Scratch::new();
+        fs::create_dir_all(central_repo::base_dir()).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let local_non_hermes = scratch.path().join("codex-inst");
+        let local_hermes = scratch.path().join("hermes-inst");
+        let override_dir = scratch.path().join("override-inst");
+        fs::create_dir_all(&local_non_hermes).unwrap();
+        fs::create_dir_all(&local_hermes).unwrap();
+        fs::create_dir_all(&override_dir).unwrap();
+
+        let missing_deep = scratch.path().join("no-such-parent").join("skills");
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:codex:work".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "codex".to_string(),
+                instance_key: Some("work".to_string()),
+                project_id: None,
+                display_name: "Codex Work".to_string(),
+                skills_dir: local_non_hermes.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:default".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("default".to_string()),
+                project_id: None,
+                display_name: "Hermes Local".to_string(),
+                skills_dir: local_hermes.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:symlink-override".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("symlink-override".to_string()),
+                project_id: None,
+                display_name: "Hermes Override".to_string(),
+                skills_dir: override_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("symlink".to_string()),
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:wsl:stopped".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("wsl:stopped".to_string()),
+                project_id: None,
+                display_name: "Hermes WSL Stopped".to_string(),
+                skills_dir: r"\\wsl.localhost\StoppedDistro\home\dev\.hermes\skills".to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "wsl".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:codex:missing".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "codex".to_string(),
+                instance_key: Some("missing".to_string()),
+                project_id: None,
+                display_name: "Codex Missing".to_string(),
+                skills_dir: missing_deep.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        crate::core::target_registry::hermes_profiles::set_test_running_wsl_distros(Some(vec![]));
+        store.set_setting("sync_mode", "symlink").unwrap();
+        let fs_log = FsAccessLogGuard::start();
+        let descriptors = list_target_deploy_descriptors_internal(&store).unwrap();
+        let probed = fs_log.snapshot();
+        crate::core::target_registry::hermes_profiles::set_test_running_wsl_distros(None);
+
+        assert!(
+            !probed
+                .iter()
+                .any(|p| p.to_string_lossy().contains("StoppedDistro")),
+            "descriptor check must never probe stopped WSL UNC path: {probed:?}"
+        );
+
+        let by_id: std::collections::HashMap<_, _> = descriptors
+            .into_iter()
+            .map(|d| (d.target_id.clone(), d))
+            .collect();
+
+        let codex_inst = &by_id["instance:codex:work"];
+        assert_eq!(codex_inst.effective_sync_mode, "symlink");
+        assert_eq!(codex_inst.mode_source, "global_setting");
+        assert_eq!(codex_inst.reachability, "online");
+
+        let hermes_inst = &by_id["instance:hermes:default"];
+        assert_eq!(hermes_inst.effective_sync_mode, "copy");
+        assert_eq!(hermes_inst.mode_source, "hermes_default_copy");
+        assert_eq!(hermes_inst.reachability, "online");
+
+        let hermes_override = &by_id["instance:hermes:symlink-override"];
+        assert_eq!(hermes_override.effective_sync_mode, "symlink");
+        assert_eq!(hermes_override.mode_source, "override");
+
+        let wsl_stopped = &by_id["instance:hermes:wsl:stopped"];
+        assert_eq!(wsl_stopped.effective_sync_mode, "copy");
+        assert_eq!(wsl_stopped.mode_source, "wsl_copy_only");
+        assert!(wsl_stopped.is_wsl);
+        assert_eq!(wsl_stopped.reachability, "offline");
+        assert!(wsl_stopped.reachability_reason.is_some());
+
+        let missing_inst = &by_id["instance:codex:missing"];
+        assert_eq!(missing_inst.reachability, "offline");
+
+        // Switching global sync_mode to copy flips local non-Hermes instance to copy.
+        store.set_setting("sync_mode", "copy").unwrap();
+        let descriptors_copy = list_target_deploy_descriptors_internal(&store).unwrap();
+        let codex_copy = descriptors_copy
+            .iter()
+            .find(|d| d.target_id == "instance:codex:work")
+            .unwrap();
+        assert_eq!(codex_copy.effective_sync_mode, "copy");
+        assert_eq!(codex_copy.mode_source, "global_setting");
     }
 }

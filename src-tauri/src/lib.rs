@@ -1204,6 +1204,7 @@ pub fn run() {
             commands::effective_load::preview_effective_load_delta,
             commands::effective_load::save_surface_readset_overrides,
             commands::effective_load::reset_surface_readset_override,
+            commands::effective_load::compare_effective_skill_paths,
             commands::inbox::reconcile_global_deployment_pointers,
             commands::inbox::remove_broken_link_entry,
             commands::target_deploy::deploy_skill_to_target,
@@ -1214,6 +1215,8 @@ pub fn run() {
             commands::target_deploy::audit_library_skill_identity,
             commands::target_deploy::check_target_deploy_identity,
             commands::target_deploy::forget_deployment_db_only,
+            commands::target_deploy::relink_tracked_deployment,
+            commands::target_deploy::list_target_deploy_descriptors,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
