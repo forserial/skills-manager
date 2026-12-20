@@ -762,7 +762,7 @@ mod tests {
             .unwrap();
         store.add_skill_to_scenario("active", "s1").unwrap();
         store.set_active_scenario("active").unwrap();
-        scenario_service::ensure_default_startup_scenario(&store).unwrap();
+        scenario_service::sync_scenario_skills(&store, "active").unwrap();
         sync_metadata::write_all_from_db(&store).unwrap();
 
         let deployed = target_base.join("my-skill");

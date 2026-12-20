@@ -248,6 +248,9 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
             fs::create_dir_all(metadata_dir().join("scenarios"))?;
             fs::create_dir_all(metadata_dir().join("scenario-skills"))?;
             let written = write_scenario_records_from_db(store, rewrite, &kept)?;
+            if rewrite == Rewrite::Allowed {
+                super::preset_composition::write_all_preset_includes_files_unlocked(store)?;
+            }
             // Only a whole write leaves records of the presets to go.
             (rewrite == Rewrite::Allowed).then_some(written)
         }
@@ -259,6 +262,9 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
         let skill_files = (skills_rewrite == Rewrite::Allowed).then_some(&skill_files);
         remove_stale_records(skill_files, preset_files.as_ref())?;
         super::fork_files::sweep_orphans_unlocked(store)?;
+        if preset_files.is_some() {
+            super::preset_composition::sweep_orphan_preset_includes_unlocked(store)?;
+        }
     }
     Ok(())
 }
@@ -434,7 +440,10 @@ pub(crate) fn write_preset_edit_unlocked(store: &SkillStore, edit: PresetEdit<'_
             }
             Ok(())
         }
-        PresetEdit::Deleted(id) => remove_records_of_preset(id),
+        PresetEdit::Deleted(id) => {
+            remove_records_of_preset(id)?;
+            super::preset_composition::on_preset_deleted_files_unlocked(store, id)
+        }
         // A skill added has its record from the write above, unless one is
         // there already.
         PresetEdit::Members(id, skills) => {
@@ -505,6 +514,26 @@ fn keep_preset_edit(store: &SkillStore, edit: &PresetEdit<'_>) -> Result<()> {
                 edits.member_order.insert(id.to_string(), order);
             })?;
         }
+    }
+    Ok(())
+}
+
+/// Persist one preset's outgoing `preset_includes` edges to
+/// `.skills-manager/fork-preset-includes.<preset_id>.json` and buffer the edit
+/// in `DeferredEdits` when reindex is deferred. Caller holds `RepoLock`.
+pub(crate) fn write_preset_includes_edit_unlocked(
+    store: &SkillStore,
+    preset_id: &str,
+    included_ids: &[String],
+) -> Result<()> {
+    let keeps_edits = super::reindex_guard::is_reindex_deferred() || DeferredEdits::are_kept();
+    if keeps_edits {
+        DeferredEdits::keep(|edits| {
+            edits.note_preset_includes(preset_id, included_ids.to_vec());
+        })?;
+    }
+    if metadata_dir().exists() || !keeps_edits {
+        super::preset_composition::write_preset_includes_file_unlocked(store, preset_id)?;
     }
     Ok(())
 }
@@ -965,6 +994,16 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
     if has_complete_scenario_snapshot {
         store.replace_scenarios_from_metadata(&scenarios)?;
         store.replace_scenario_memberships_from_metadata(&memberships)?;
+        let valid_scenario_ids: HashSet<String> = scenarios
+            .iter()
+            .map(|scenario| scenario.scenario_id.clone())
+            .collect();
+        super::preset_composition::reindex_preset_includes_from_metadata_unlocked(
+            store,
+            &valid_scenario_ids,
+            &edits.preset_includes,
+            &edits.deleted_presets,
+        )?;
     }
     transaction.commit()?;
     // sm-2eo.7 R11: only the edits it read go, and before the markers do;

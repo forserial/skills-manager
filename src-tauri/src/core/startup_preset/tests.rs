@@ -320,34 +320,46 @@ fn a_cli_command_does_not_choose_a_preset() {
     }
 }
 
-// ── a valid active preset ──
+// ── v12: active_scenario is retired — startup never activates or auto-syncs ──
 
 #[test]
-fn app_start_restores_and_syncs_the_active_preset() {
+fn app_start_never_auto_deploys_or_overwrites_even_with_stale_active_row() {
     let library = Library::new("copy");
     library.add_preset("first", 0);
     library.add_preset("chosen", 1);
     library.store.set_active_scenario("chosen").unwrap();
 
     start_app();
-    assert_eq!(library.active_preset().as_deref(), Some("chosen"));
-    assert_eq!(library.deployed_skills(), ["chosen-skill"]);
+    assert!(
+        library.deployed_skills().is_empty(),
+        "v12 startup must not auto-deploy a preset"
+    );
 
-    // A later start still brings the agent's copy up to date with the library.
+    // Even when a skill is already deployed in copy mode and the library changes,
+    // startup must not silently overwrite the agent's copy.
+    scenario_service::apply_skills_to_tools(
+        &library.store,
+        &["chosen-skill".to_string()],
+        &[AGENT.to_string()],
+        scenario_service::BatchApplyMode::Add,
+    )
+    .unwrap();
+    let deployed = library.agent_dir().join("chosen-skill/SKILL.md");
+    let before = fs::read_to_string(&deployed).unwrap();
     fs::write(library.skill_dir("chosen-skill").join("SKILL.md"), "changed").unwrap();
     start_app();
-    let deployed = library.agent_dir().join("chosen-skill/SKILL.md");
-    assert_eq!(fs::read_to_string(deployed).unwrap(), "changed");
-    assert_eq!(library.active_preset().as_deref(), Some("chosen"));
+    assert_eq!(fs::read_to_string(&deployed).unwrap(), before);
 }
 
 #[test]
-fn a_cli_command_keeps_the_active_preset() {
+fn apply_and_cli_open_leave_no_active_preset_in_v12() {
     let library = Library::with_an_applied_preset("copy");
+    assert_eq!(library.active_preset(), None);
 
     open_from_cli();
 
-    assert_eq!(library.active_preset().as_deref(), Some("applied"));
+    assert_eq!(library.active_preset(), None);
+    assert_eq!(library.deployed_skills(), ["applied-skill"]);
 }
 
 // ── no presets ──
@@ -358,12 +370,12 @@ fn assert_opens_with_one_stable_default(library: &Library, case: &str, opens: &[
     assert_eq!(presets.len(), 1, "{case}: {presets:?}");
     assert_eq!(presets[0].name, "Default", "{case}");
     let created = presets[0].id.clone();
-    assert_eq!(library.active_preset().as_ref(), Some(&created), "{case}");
+    assert_eq!(library.active_preset(), None, "{case}");
 
     for open in &opens[1..] {
         open();
         assert_eq!(library.preset_ids(), [created.clone()], "{case}");
-        assert_eq!(library.active_preset().as_ref(), Some(&created), "{case}");
+        assert_eq!(library.active_preset(), None, "{case}");
     }
 }
 
@@ -456,6 +468,41 @@ fn metadata_without_preset_records_leaves_the_presets_in_the_database() {
     for open in [start_app, open_from_cli] {
         open();
         assert_eq!(library.preset_ids(), default_preset);
-        assert_eq!(library.active_preset().as_ref(), default_preset.first());
+        assert_eq!(library.active_preset(), None);
     }
+}
+
+/// sm-0c6: concurrent first opens on a brand-new empty library atomically seed
+/// at most one unselected `"Default"` preset without duplicate-key errors.
+#[test]
+fn concurrent_first_open_seeds_exactly_one_default_preset_sm_0c6() {
+    let library = Library::new("copy");
+    let db_path = central_repo::db_path();
+    let results: Vec<Result<Option<ScenarioRecord>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let db = db_path.clone();
+                scope.spawn(move || {
+                    let store = SkillStore::new(&db).map_err(|e| format!("{e:#}"))?;
+                    store
+                        .seed_default_scenario_if_empty()
+                        .map_err(|e| format!("{e:#}"))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for res in &results {
+        assert!(res.is_ok(), "concurrent seed failed: {res:?}");
+    }
+    let seeded_count = results
+        .iter()
+        .filter(|r| r.as_ref().ok().and_then(|o| o.as_ref()).is_some())
+        .count();
+    assert_eq!(seeded_count, 1, "exactly one opener should insert Default");
+
+    let presets = library.store.get_all_scenarios().unwrap();
+    assert_eq!(presets.len(), 1);
+    assert_eq!(presets[0].name, "Default");
+    assert_eq!(library.active_preset(), None);
 }

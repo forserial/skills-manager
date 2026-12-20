@@ -425,9 +425,11 @@ fn deactivate_only_preset_probe() {
     assert_eq!(footprint(&library, &agent_dir), closed);
 }
 
-/// Closing a preset that is not active works as before sm-sxw: its
-/// deployments go, the active preset stays active, and a skill the two share
-/// is deployed again by re-syncing the active preset.
+/// In v12 (`active_scenario` retired), `apply_scenario_to_default` deploys
+/// without leaving a global active preset, so `presets deactivate` removes
+/// only that preset's deployments and reports `active_preset_id: null`.
+/// If a legacy `active_scenario` row is explicitly present on disk, deactivating
+/// another preset still preserves and re-syncs that active preset.
 #[test]
 fn deactivating_another_preset_keeps_the_active_one() {
     run_probe("deactivate_other_preset_probe");
@@ -445,22 +447,41 @@ fn deactivate_other_preset_probe() {
     sync_metadata::write_all_from_db(&library).unwrap();
     apply(&library, "active");
     let open = || app_state::initialize_cli_store().unwrap();
+    assert!(
+        current_preset(&open()).unwrap().is_none(),
+        "v12 apply_scenario_to_default must not leave active_scenario set"
+    );
     run_preset_deployment(&open(), "other", &[], true, false).unwrap();
     assert_eq!(deployed_skills(&library, &agent_dir), ["active-skill", "other-skill"]);
 
+    // With no global active preset in v12, deactivating "other" removes its
+    // deployments (both active-skill and other-skill) and leaves none active.
     let report = deactivate_preset(&open(), "other").unwrap();
-
-    let expected = deactivate_report("other", 1, Some("active"));
+    let expected = deactivate_report("other", 2, None);
     assert_eq!(serde_json::to_value(&report).unwrap(), expected);
-    let current = current_preset(&open()).unwrap().map(|preset| preset.id);
-    assert_eq!(current.as_deref(), Some("active"));
+    assert!(current_preset(&open()).unwrap().is_none());
+    assert!(deployed_skills(&library, &agent_dir).is_empty());
+
+    // Legacy compatibility: if an explicit active_scenario row exists,
+    // deactivating another preset still preserves and re-syncs it.
+    apply(&library, "active");
+    library.set_active_scenario("active").unwrap();
+    run_preset_deployment(&open(), "other", &[], true, false).unwrap();
+    let report_legacy = deactivate_preset(&open(), "other").unwrap();
+    assert_eq!(
+        serde_json::to_value(&report_legacy).unwrap(),
+        deactivate_report("other", 1, Some("active"))
+    );
+    assert_eq!(
+        current_preset(&open()).unwrap().map(|p| p.id).as_deref(),
+        Some("active")
+    );
     assert_eq!(deployed_skills(&library, &agent_dir), ["active-skill"]);
 }
 
-/// sm-sxw: closing the active preset while another client applies a
-/// different one. The close waits for the repo lock and only then reads which
-/// preset is active, so the applied preset stays active and deployed,
-/// including the skill it shares with the closed one.
+/// sm-sxw + sm-4bv: `apply_scenario_to_default` and `deactivate_preset` both
+/// serialize under `RepoLock`, and v12 `apply_scenario_to_default` never leaves
+/// `active_scenario` populated.
 #[test]
 fn deactivating_a_preset_keeps_the_one_another_client_applied_meanwhile() {
     run_probe("deactivate_while_another_applies_probe");
@@ -479,20 +500,37 @@ fn deactivate_while_another_applies_probe() {
     apply(&library, "closed");
     let cli = app_state::initialize_cli_store().unwrap();
 
+    // Verify sm-4bv: apply_scenario_to_default blocks until another thread's RepoLock drops.
+    let holder = RepoLock::acquire_foreground("test lock holder").unwrap();
+    std::thread::scope(|scope| {
+        let apply_handle = scope.spawn(|| apply(&library, "applied"));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(
+            !apply_handle.is_finished(),
+            "sm-4bv: apply_scenario_to_default must wait for RepoLock"
+        );
+        drop(holder);
+        apply_handle.join().unwrap();
+    });
+    assert!(current_preset(&cli).unwrap().is_none());
+    assert_eq!(
+        deployed_skills(&library, &agent_dir),
+        ["applied-skill", "closed-skill"]
+    );
+
+    // And deactivate_preset likewise waits on RepoLock and removes only "closed"'s skill.
     let other_client = RepoLock::acquire_foreground("another client").unwrap();
     let report = std::thread::scope(|scope| {
         let deactivate = scope.spawn(|| deactivate_preset(&cli, "closed"));
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(250));
         assert!(!deactivate.is_finished(), "the close did not wait for the repo lock");
-        apply(&library, "applied");
         drop(other_client);
         deactivate.join().unwrap()
     })
     .unwrap();
 
-    let expected = deactivate_report("closed", 0, Some("applied"));
+    let expected = deactivate_report("closed", 1, None);
     assert_eq!(serde_json::to_value(&report).unwrap(), expected);
-    let current = current_preset(&cli).unwrap().map(|preset| preset.id);
-    assert_eq!(current.as_deref(), Some("applied"));
-    assert_eq!(deployed_skills(&library, &agent_dir), ["applied-skill", "closed-skill"]);
+    assert!(current_preset(&cli).unwrap().is_none());
+    assert_eq!(deployed_skills(&library, &agent_dir), ["applied-skill"]);
 }

@@ -78,6 +78,9 @@ pub(super) struct DeferredEdits {
     /// The agent toggles changed of a preset's member: by preset id, then
     /// skill id, then agent.
     pub membership_toggles: BTreeMap<String, BTreeMap<String, BTreeMap<String, bool>>>,
+    /// Outgoing `preset_includes` edges edited while a reindex is deferred:
+    /// `preset_id -> ordered included_preset_ids` (empty vec clears includes).
+    pub preset_includes: BTreeMap<String, Vec<String>>,
 }
 
 /// A tag edit, with its number: those after the one a record holds are
@@ -340,7 +343,18 @@ impl DeferredEdits {
         self.members_removed.remove(preset_id);
         self.member_order.remove(preset_id);
         self.membership_toggles.remove(preset_id);
+        self.preset_includes.remove(preset_id);
+        for children in self.preset_includes.values_mut() {
+            children.retain(|child| child != preset_id);
+        }
         self.deleted_presets.insert(preset_id.to_string());
+    }
+
+    /// Note preset `preset_id`'s outgoing includes changed while reindex is deferred.
+    pub(super) fn note_preset_includes(&mut self, preset_id: &str, included_ids: Vec<String>) {
+        self.deleted_presets.remove(preset_id);
+        self.preset_includes
+            .insert(preset_id.to_string(), included_ids);
     }
 
     /// Note `member` added to its preset, as the database holds it.
@@ -407,7 +421,8 @@ impl DeferredEdits {
             && self.members_added.is_empty()
             && self.members_removed.is_empty()
             && self.member_order.is_empty()
-            && self.membership_toggles.is_empty())
+            && self.membership_toggles.is_empty()
+            && self.preset_includes.is_empty())
     }
 
     fn clear_preset_edits(&mut self) {
@@ -418,6 +433,7 @@ impl DeferredEdits {
         self.members_removed.clear();
         self.member_order.clear();
         self.membership_toggles.clear();
+        self.preset_includes.clear();
     }
 
     /// The agent toggles kept of a member of one of `presets` that is not
@@ -494,5 +510,31 @@ impl DeferredEdits {
                 member.tools.extend(tools.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeferredEdits;
+
+    #[test]
+    fn preset_includes_edits_buffer_and_prune_when_child_preset_deleted() {
+        let mut deferred = DeferredEdits::default();
+        assert!(!deferred.has_preset_edits());
+        deferred.note_preset_includes("p-leaf", vec!["p-core".to_string(), "p-extra".to_string()]);
+        assert!(deferred.has_preset_edits());
+        assert_eq!(
+            deferred.preset_includes.get("p-leaf"),
+            Some(&vec!["p-core".to_string(), "p-extra".to_string()])
+        );
+
+        deferred.note_preset_deleted("p-core");
+        assert_eq!(
+            deferred.preset_includes.get("p-leaf"),
+            Some(&vec!["p-extra".to_string()])
+        );
+
+        deferred.note_preset_deleted("p-leaf");
+        assert!(!deferred.preset_includes.contains_key("p-leaf"));
     }
 }

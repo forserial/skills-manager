@@ -82,7 +82,12 @@ fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<()> {
     }
     let skills = carry_skill_records(local, clone, theirs, &local_records)?;
     let presets = carry_presets(local, theirs)?;
-    carry_memberships(local, theirs, &skills, &presets)
+    carry_memberships(local, theirs, &skills, &presets)?;
+    let preset_id_map: HashMap<String, (String, bool)> = presets
+        .into_iter()
+        .map(|(local_id, placed)| (local_id, (placed.id, placed.from_local)))
+        .collect();
+    super::preset_composition::carry_local_preset_includes(local, theirs, &preset_id_map)
 }
 
 /// Where a local skill or preset ended up after the merge: its id in the
@@ -250,7 +255,9 @@ fn carry_fork_files(local: &Path, theirs: &Path, skill_id: &str) -> Result<()> {
         let Some(name) = name.to_str() else { continue };
         let is_fork_file = name
             .strip_suffix(&suffix)
-            .is_some_and(|stem| stem.starts_with("fork-") && !stem.contains('.'));
+            .is_some_and(|stem| {
+                stem.starts_with("fork-") && !stem.contains('.') && stem != "fork-preset-includes"
+            });
         if is_fork_file && entry.file_type()?.is_file() && !exists(&theirs.join(name))? {
             copy_new(&entry.path(), &theirs.join(name))?;
         }

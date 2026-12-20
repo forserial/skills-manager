@@ -541,3 +541,46 @@ fn a_reclone_carries_local_only_records_too() {
     assert!(local.fork_file(ForkConcern::Watch, "solo-d").is_some());
     assert_eq!(local.ids_at("shared"), vec!["shared-a".to_string()]);
 }
+
+/// First-connect clone carries `fork-preset-includes.<id>.json` files and
+/// remaps local preset IDs when a local preset merges by name into a remote one.
+#[test]
+fn first_connect_by_clone_carries_and_remaps_preset_includes() {
+    let env = setup();
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (".skills-manager/skills/shared-a.json", skill_meta("shared-a", "shared")),
+        (".skills-manager/scenarios/core-a.json", preset_meta("core-a", "Core")),
+        (
+            ".skills-manager/scenario-skills/core-a/shared-a.json",
+            member_meta("core-a", "shared-a", 0),
+        ),
+    ]);
+
+    let local = env.local();
+    local.add_skill("shared-d", "shared", None);
+    local.add_skill("solo-d", "solo", None);
+    // Local has "Core" under id `core-d` (collides by name with remote `core-a`)
+    // and local-only "Persona" (`persona-d`) which includes `core-d`.
+    local.add_preset("core-d", "Core", &["shared-d"]);
+    local.add_preset("persona-d", "Persona", &["solo-d"]);
+    crate::core::preset_composition::add_preset_include(&local.store, "persona-d", "core-d")
+        .unwrap();
+    local.write_metadata();
+
+    local.connect_by_clone(env.remote_url()).unwrap();
+
+    // After clone + reindex, `persona-d` must include `core-a` (remapped from `core-d`).
+    let includes =
+        crate::core::preset_composition::list_preset_includes(&local.store, "persona-d").unwrap();
+    assert_eq!(includes.len(), 1);
+    assert_eq!(includes[0].included_preset_id, "core-a");
+
+    let effective: BTreeSet<String> =
+        crate::core::preset_composition::resolve_preset_effective_skills(&local.store, "persona-d")
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(effective, set(&["solo-d", "shared-a"]));
+}

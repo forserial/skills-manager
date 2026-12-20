@@ -1,29 +1,29 @@
-//! sm-m4g / sm-z65: opening a library never chooses a preset.
+//! sm-m4g / sm-z65 / sm-0c6 / Track 2 Decision 4: opening a library never
+//! activates or auto-deploys a preset.
 //!
-//! "No preset is active" is a normal state: it is what deleting the active
-//! preset leaves behind. Opening the library used to end it by activating the
-//! first preset in the list, and at an app start by deploying that preset's
-//! skills too, although the owner had chosen neither.
+//! Legacy global `active_scenario` activation and startup auto-sync are retired
+//! in schema `v12`. The only startup preset step left is seeding an unselected
+//! `"Default"` preset atomically when a brand-new empty library opens for the
+//! first time.
 
 use super::error::AppError;
 use super::reindex_guard;
 use super::skill_store::{ScenarioRecord, SkillStore};
 use super::sync_metadata;
 
-/// Whether opening the library has to leave its presets as they are: none is
-/// active, or the one recorded as active no longer exists. The exception is a
-/// new library, which gets its "Default" preset.
-pub(crate) fn must_stay_without_active_preset(store: &SkillStore) -> Result<bool, AppError> {
+/// Whether opening the library should seed a brand-new unselected `"Default"`
+/// preset (true ONLY for a genuinely new library with zero presets and no
+/// incoming/existing sync metadata).
+pub(crate) fn should_seed_default_preset(store: &SkillStore) -> Result<bool, AppError> {
     let presets = store.get_all_scenarios().map_err(AppError::db)?;
-    if is_new_library(&presets) {
-        return Ok(false);
-    }
+    Ok(is_new_library(&presets))
+}
 
-    let active = store.get_active_scenario_id().map_err(AppError::db)?;
-    let active_preset_exists = presets
-        .iter()
-        .any(|preset| Some(&preset.id) == active.as_ref());
-    Ok(!active_preset_exists)
+/// Legacy predicate kept for callers/tests: in `v12`, opening a library ALWAYS
+/// stays without an active preset (`sm-0c6`).
+#[allow(dead_code)]
+pub(crate) fn must_stay_without_active_preset(_store: &SkillStore) -> Result<bool, AppError> {
+    Ok(true)
 }
 
 /// A library is new when it has no presets and no metadata. Metadata without

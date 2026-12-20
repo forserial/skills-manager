@@ -1576,6 +1576,45 @@ impl SkillStore {
         Ok(())
     }
 
+    /// Atomically seed an unselected `"Default"` preset only when `scenarios`
+    /// is empty (`sm-0c6`). Concurrent first opens serialize on SQLite's
+    /// `BEGIN IMMEDIATE` write lock so the second opener observes the existing
+    /// row cleanly instead of tripping `UNIQUE constraint failed: scenarios.name`.
+    pub fn seed_default_scenario_if_empty(&self) -> Result<Option<ScenarioRecord>> {
+        self.in_write_transaction(|conn| {
+            let count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM scenarios", [], |row| row.get(0))?;
+            if count > 0 {
+                return Ok(None);
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            let default_scenario = ScenarioRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: "Default".to_string(),
+                description: Some("Default startup scenario".to_string()),
+                icon: None,
+                sort_order: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO scenarios
+                    (id, name, description, icon, sort_order, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    default_scenario.id,
+                    default_scenario.name,
+                    default_scenario.description,
+                    default_scenario.icon,
+                    default_scenario.sort_order,
+                    default_scenario.created_at,
+                    default_scenario.updated_at,
+                ],
+            )?;
+            Ok((inserted > 0).then_some(default_scenario))
+        })
+    }
+
     pub fn get_all_scenarios(&self) -> Result<Vec<ScenarioRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1717,31 +1756,6 @@ impl SkillStore {
             conn.prepare("SELECT scenario_id FROM scenario_skills WHERE skill_id = ?1")?;
         let rows = stmt.query_map(params![skill_id], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    pub(crate) fn get_active_scenario_id_in_conn(
-        conn: &Connection,
-    ) -> rusqlite::Result<Option<String>> {
-        let mut stmt =
-            conn.prepare("SELECT scenario_id FROM active_scenario WHERE key = 'current'")?;
-        let mut rows = stmt.query_map([], |row| row.get::<_, Option<String>>(0))?;
-        match rows.next() {
-            Some(row) => row,
-            None => Ok(None),
-        }
-    }
-
-    pub(crate) fn is_skill_in_scenario_in_conn(
-        conn: &Connection,
-        scenario_id: &str,
-        skill_id: &str,
-    ) -> rusqlite::Result<bool> {
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM scenario_skills WHERE scenario_id = ?1 AND skill_id = ?2)",
-            params![scenario_id, skill_id],
-            |row| row.get(0),
-        )?;
-        Ok(exists != 0)
     }
 
     pub(crate) fn ensure_scenario_skill_tool_defaults_in_conn(

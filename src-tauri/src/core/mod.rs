@@ -46,6 +46,8 @@ pub mod ownership_classifier;
 pub mod panic_log;
 pub mod path_guard;
 pub mod pinning;
+pub mod preset_bindings;
+pub mod preset_composition;
 pub mod process;
 pub mod project_scanner;
 pub mod reindex_guard; // sm-69q.18 / sm-69q.22

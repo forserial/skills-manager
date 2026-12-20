@@ -38,7 +38,7 @@ use crate::core::target_sync::safety::{
 };
 use crate::core::target_sync::{self, TargetSyncState};
 use crate::core::{
-    content_hash, deployment_diagnostics, file_watcher, scenario_service, skill_metadata,
+    content_hash, deployment_diagnostics, file_watcher, skill_metadata,
     sync_engine, tool_adapters,
 };
 
@@ -946,63 +946,10 @@ pub fn undeploy_skill_from_target(
         acquire_target_lock_and_reload(store, target_id, skill_id, "undeploy skill from target")?;
 
     let Some(plan) = plan_target_undeploy(store, &skill, &snapshot, &opts)? else {
-        // Retry reconciliation for primary GlobalAgent undeploy (`R2-10`):
-        // if no deployment remains on this or any secondary global target for
-        // `(skill.id, target.agent_key)`, ensure the active preset toggle and
-        // scenario YAML reflect disabled.
-        if snapshot.target.kind == TargetKind::GlobalAgent && snapshot.target.instance_key.is_none()
-        {
-            reconcile_absent_global_undeploy_preset_toggle(store, &skill, &snapshot.target)?;
-        }
         return Ok(noop_undeploy_outcome(&skill, &snapshot.target, false));
     };
 
     execute_undeploy_plan(store, &skill, &snapshot.target, plan)
-}
-
-fn reconcile_absent_global_undeploy_preset_toggle(
-    store: &SkillStore,
-    skill: &SkillRecord,
-    target: &DeploymentTargetRecord,
-) -> Result<(), AppError> {
-    let all_targets = store.list_deployment_targets().map_err(AppError::db)?;
-    let all_deployments = skill_identity::list_all_deployments_from_store(store)?;
-    let global_target_ids: HashSet<&str> = all_targets
-        .iter()
-        .filter(|t| t.kind == TargetKind::GlobalAgent && t.agent_key == target.agent_key)
-        .map(|t| t.id.as_str())
-        .collect();
-    let any_global_remains = all_deployments
-        .iter()
-        .any(|d| d.skill_id == skill.id && global_target_ids.contains(d.target_id.as_str()));
-    let any_legacy_remains = store
-        .get_all_targets()
-        .map_err(AppError::db)?
-        .iter()
-        .any(|row| row.skill_id == skill.id && row.tool == target.agent_key);
-    if any_global_remains || any_legacy_remains {
-        return Ok(());
-    }
-
-    let adapter_keys: Vec<String> = tool_adapters::enabled_installed_adapters(store)
-        .iter()
-        .map(|a| a.key.clone())
-        .collect();
-    let toggle_write = store
-        .in_write_transaction(|conn| {
-            scenario_service::set_active_preset_tool_toggle_in_conn(
-                conn,
-                &adapter_keys,
-                &skill.id,
-                &target.agent_key,
-                false,
-            )
-        })
-        .map_err(AppError::db)?;
-    if let Some(write) = toggle_write {
-        scenario_service::flush_active_preset_toggle_metadata_unlocked(store, &write)?;
-    }
-    Ok(())
 }
 
 /// Deploy multiple skills sequentially into one `deployment_targets.id`,
@@ -3485,23 +3432,13 @@ fn execute_deploy_plan(
     opts: &TargetDeployOptions,
     plan: UnifiedDeployPlan,
 ) -> Result<TargetDeployOutcome, AppError> {
-    let adapter_keys: Vec<String> =
-        if target.kind == TargetKind::GlobalAgent && target.instance_key.is_none() {
-            tool_adapters::enabled_installed_adapters(store)
-                .iter()
-                .map(|a| a.key.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
     let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&plan.effective_skills_dir);
 
     if plan.already_current {
-        // Reconcile any stale non-`ExternalOwned` inbox observations and any
-        // out-of-sync active preset toggle/YAML even when disk & deployment row
-        // are already current (`R2-10`), while still enforcing the CAS fence (`R2-09`).
+        // Reconcile any stale non-`ExternalOwned` inbox observations even when
+        // disk & deployment row are already current, while enforcing the CAS fence (`R2-09`).
         let mut fence_conflict: Option<String> = None;
-        let toggle_write = store.in_write_transaction(|conn| {
+        let tx_res = store.in_write_transaction(|conn| {
             if let Err(msg) = verify_target_fences_in_conn(conn, &plan.fences)? {
                 fence_conflict = Some(msg.clone());
                 return Err(anyhow_to_rusqlite(anyhow::anyhow!(msg)));
@@ -3513,31 +3450,13 @@ fn execute_deploy_plan(
                 &plan.relative_path,
                 case_insensitive,
             )?;
-            let toggle = if target.kind == TargetKind::GlobalAgent && target.instance_key.is_none()
-            {
-                scenario_service::set_active_preset_tool_toggle_in_conn(
-                    conn,
-                    &adapter_keys,
-                    &skill.id,
-                    &target.agent_key,
-                    true,
-                )?
-            } else {
-                None
-            };
-            Ok(toggle)
+            Ok(())
         });
-        let toggle_write = match toggle_write {
-            Ok(w) => w,
-            Err(err) => {
-                if let Some(msg) = fence_conflict {
-                    return Err(conflict_single(&plan.dest_path, "target changed concurrently", msg));
-                }
-                return Err(AppError::db(err));
+        if let Err(err) = tx_res {
+            if let Some(msg) = fence_conflict {
+                return Err(conflict_single(&plan.dest_path, "target changed concurrently", msg));
             }
-        };
-        if let Some(write) = toggle_write {
-            scenario_service::flush_active_preset_toggle_metadata_unlocked(store, &write)?;
+            return Err(AppError::db(err));
         }
 
         let existing = plan.owned_dep.as_ref();
@@ -3819,24 +3738,10 @@ fn execute_deploy_plan(
             crate::commands::projects::bump_project_reconcile_epoch_in_conn(conn, project_id)?;
         }
 
-        // Update active preset toggle atomically inside the commit transaction (`R2-10`).
-        let toggle_write =
-            if target.kind == TargetKind::GlobalAgent && target.instance_key.is_none() {
-                scenario_service::set_active_preset_tool_toggle_in_conn(
-                    conn,
-                    &adapter_keys,
-                    &skill.id,
-                    &target.agent_key,
-                    true,
-                )?
-            } else {
-                None
-            };
-
-        Ok((saved, toggle_write))
+        Ok(saved)
     });
 
-    let (saved, toggle_write) = match db_result {
+    let saved = match db_result {
         Ok(res) => res,
         Err(err) => {
             let mut rb_notes = Vec::new();
@@ -3857,7 +3762,7 @@ fn execute_deploy_plan(
         }
     };
 
-    // Phase 4: finalize pins, disk backup, and flush scenario YAML metadata under `RepoLock`.
+    // Phase 4: finalize pins and disk backup under `RepoLock`.
     if actual_mode == sync_engine::SyncMode::Copy {
         for (pid, pin) in ref_pins {
             if pid == deployment_id && saved.id != deployment_id {
@@ -3877,10 +3782,6 @@ fn execute_deploy_plan(
     }
 
     publication.finalize();
-
-    if let Some(write) = toggle_write {
-        scenario_service::flush_active_preset_toggle_metadata_unlocked(store, &write)?;
-    }
 
     Ok(TargetDeployOutcome {
         ok: true,
@@ -3949,7 +3850,6 @@ struct UndeployPlacementItem {
 struct UnifiedUndeployPlan {
     items: Vec<UndeployPlacementItem>,
     delete_legacy_tool: Option<String>,
-    should_disable_preset_toggle: bool,
     fences: Vec<PlannedTargetFence>,
     affected_project_ids: BTreeSet<String>,
 }
@@ -4096,11 +3996,6 @@ fn plan_target_undeploy(
     } else {
         None
     };
-
-    let should_disable_preset_toggle = target.kind == TargetKind::GlobalAgent
-        && !other_global_remains
-        && (delete_legacy_tool.is_some()
-            || (target.instance_key.is_none() && legacy_for_tool.is_none()));
 
     let central_dir = PathBuf::from(&skill.central_path);
     let mut items = Vec::with_capacity(removing_entries.len());
@@ -4260,7 +4155,6 @@ fn plan_target_undeploy(
     Ok(Some(UnifiedUndeployPlan {
         items,
         delete_legacy_tool,
-        should_disable_preset_toggle,
         fences,
         affected_project_ids,
     }))
@@ -4590,15 +4484,6 @@ fn execute_undeploy_plan(
     target: &DeploymentTargetRecord,
     plan: UnifiedUndeployPlan,
 ) -> Result<TargetUndeployOutcome, AppError> {
-    let adapter_keys: Vec<String> = if plan.should_disable_preset_toggle {
-        tool_adapters::enabled_installed_adapters(store)
-            .iter()
-            .map(|a| a.key.clone())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
     // Fail fast BEFORE setting aside disk entries when target settings changed
     // between locked reload/planning and execution (`R2-09`); Phase 2 repeats
     // the same CAS check atomically inside `in_write_transaction`.
@@ -4659,44 +4544,30 @@ fn execute_undeploy_plan(
         for project_id in &plan.affected_project_ids {
             crate::commands::projects::bump_project_reconcile_epoch_in_conn(conn, project_id)?;
         }
-        let toggle_write = if plan.should_disable_preset_toggle {
-            scenario_service::set_active_preset_tool_toggle_in_conn(
-                conn,
-                &adapter_keys,
-                &skill.id,
-                &target.agent_key,
-                false,
-            )?
-        } else {
-            None
-        };
-        Ok(toggle_write)
+        Ok(())
     });
 
-    let toggle_write = match db_result {
-        Ok(w) => w,
-        Err(err) => {
-            let mut rb_notes = Vec::new();
-            for guard in staged_removals.into_iter().rev() {
-                if let Err(msg) = guard.rollback() {
-                    rb_notes.push(msg);
-                }
+    if let Err(err) = db_result {
+        let mut rb_notes = Vec::new();
+        for guard in staged_removals.into_iter().rev() {
+            if let Err(msg) = guard.rollback() {
+                rb_notes.push(msg);
             }
-            let base_err = if let Some(msg) = fence_conflict {
-                let path = plan
-                    .items
-                    .first()
-                    .map(|i| i.dest_path.as_path())
-                    .unwrap_or_else(|| Path::new(&target.skills_dir));
-                conflict_single(path, "target changed concurrently", msg)
-            } else {
-                AppError::db(err)
-            };
-            return Err(attach_rollback_notes(base_err, rb_notes));
         }
-    };
+        let base_err = if let Some(msg) = fence_conflict {
+            let path = plan
+                .items
+                .first()
+                .map(|i| i.dest_path.as_path())
+                .unwrap_or_else(|| Path::new(&target.skills_dir));
+            conflict_single(path, "target changed concurrently", msg)
+        } else {
+            AppError::db(err)
+        };
+        return Err(attach_rollback_notes(base_err, rb_notes));
+    }
 
-    // Phase 3: finalize disk deletions, prune empty parents, forget refs, flush scenario YAML.
+    // Phase 3: finalize disk deletions, prune empty parents, forget refs.
     let removed_from_disk = !staged_removals.is_empty();
     for guard in staged_removals {
         guard.finalize();
@@ -4705,9 +4576,6 @@ fn execute_undeploy_plan(
         for item in &plan.items {
             baseline::forget_deployment_tree(&item.dep_id);
         }
-    }
-    if let Some(write) = toggle_write {
-        scenario_service::flush_active_preset_toggle_metadata_unlocked(store, &write)?;
     }
 
     let first = &plan.items[0];
@@ -7486,7 +7354,7 @@ mod tests {
     }
 
     #[test]
-    fn r2_10_preset_toggle_atomic_rollback_retry_and_repeat_deploy_reconciliation() {
+    fn r2_10_repeat_deploy_retires_stale_inbox_without_mutating_retired_scenario_skill_tools() {
         let scratch = central_repo::Scratch::new();
         let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
         store.set_setting("sync_mode", "copy").unwrap();
@@ -7497,16 +7365,13 @@ mod tests {
             register_custom_global(&store, "r210tool", "R210 Tool", &tool_dir.to_string_lossy());
         let skill = create_skill(&store, "sk-r210", "preset-skill", "preset-skill", "v1");
 
-        // Create an active preset containing `sk-r210` with `r210tool` toggle initially OFF.
+        // Seed a legacy `scenario_skill_tools` row (OFF): v12 retires active-preset
+        // toggle write-through, so deploy/undeploy must leave it untouched.
         store
             .in_write_transaction(|conn| {
                 conn.execute(
                     "INSERT INTO scenarios (id, name, description, icon, sort_order, created_at, updated_at)
-                     VALUES ('sc-r210', 'Active R210', NULL, NULL, 0, 1, 1)",
-                    [],
-                )?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO active_scenario (key, scenario_id) VALUES ('current', 'sc-r210')",
+                     VALUES ('sc-r210', 'Legacy R210', NULL, NULL, 0, 1, 1)",
                     [],
                 )?;
                 conn.execute(
@@ -7522,45 +7387,6 @@ mod tests {
             })
             .unwrap();
 
-        // 1. Inject SQLite trigger failing `scenario_skill_tools` UPDATE during deploy ->
-        //    entire deploy (disk + deployments + skill_targets) rolls back atomically!
-        store
-            .in_write_transaction(|conn| {
-                conn.execute_batch(
-                    "CREATE TEMP TRIGGER fail_preset_toggle_r210
-                     BEFORE UPDATE ON scenario_skill_tools
-                     BEGIN
-                         SELECT RAISE(ABORT, 'injected_r210_toggle_failure');
-                     END;",
-                )?;
-                Ok(())
-            })
-            .unwrap();
-
-        let deploy_err = deploy_skill_to_target(
-            &store,
-            &skill.id,
-            &target.id,
-            TargetDeployOptions::default(),
-        )
-        .expect_err("preset toggle SQLite failure must fail deploy");
-        assert_eq!(deploy_err.kind, ErrorKind::Database);
-        assert!(
-            !tool_dir.join("preset-skill").exists(),
-            "disk must roll back on preset toggle failure"
-        );
-        assert!(store
-            .list_deployments_for_target(&target.id)
-            .unwrap()
-            .is_empty());
-
-        // Drop trigger -> retry succeeds and turns preset toggle ON.
-        store
-            .in_write_transaction(|conn| {
-                conn.execute_batch("DROP TRIGGER IF EXISTS temp.fail_preset_toggle_r210;")?;
-                Ok(())
-            })
-            .unwrap();
         let d_ok = deploy_skill_to_target(
             &store,
             &skill.id,
@@ -7569,21 +7395,21 @@ mod tests {
         )
         .unwrap();
         assert!(d_ok.changed);
-        let toggle_on = store
+        let toggle_after_deploy = store
             .get_scenario_skill_tool_toggles("sc-r210", &skill.id)
             .unwrap()
             .into_iter()
             .find(|t| t.tool == "r210tool")
             .unwrap()
             .enabled;
-        assert!(toggle_on);
+        assert!(
+            !toggle_after_deploy,
+            "v12 target_deploy must not write through to retired scenario_skill_tools"
+        );
 
-        // 2. Seed out-of-sync toggle (OFF) + stale Inbox observation on the managed slot +
-        //    ExternalOwned observation on another slot -> repeat deploy (`already_current`)
-        //    reconciles toggle to ON, retires stale Inbox row, and preserves ExternalOwned.
-        store
-            .set_scenario_skill_tool_enabled("sc-r210", &skill.id, "r210tool", false)
-            .unwrap();
+        // Seed stale Inbox observation on the managed slot + ExternalOwned observation on
+        // another slot -> repeat deploy (`already_current`) retires stale Inbox row and
+        // preserves ExternalOwned.
         store
             .upsert_target_entry(&target_registry::TargetEntryRecord {
                 id: "ent-stale-inbox-r210".to_string(),
@@ -7627,17 +7453,6 @@ mod tests {
         )
         .unwrap();
         assert!(!d_repeat.changed);
-        let toggle_reconciled = store
-            .get_scenario_skill_tool_toggles("sc-r210", &skill.id)
-            .unwrap()
-            .into_iter()
-            .find(|t| t.tool == "r210tool")
-            .unwrap()
-            .enabled;
-        assert!(
-            toggle_reconciled,
-            "repeat already_current global deploy must reconcile preset toggle to enabled"
-        );
         let remaining_entries = store.list_target_entries(Some(&target.id)).unwrap();
         assert!(
             remaining_entries.iter().all(|e| e.id != "ent-stale-inbox-r210"),
@@ -7648,43 +7463,6 @@ mod tests {
             "ExternalOwned entry must be preserved"
         );
 
-        // 3. Inject trigger failing `scenario_skill_tools` UPDATE during undeploy ->
-        //    disk + DB roll back atomically; drop trigger -> retry succeeds with toggle OFF.
-        store
-            .in_write_transaction(|conn| {
-                conn.execute_batch(
-                    "CREATE TEMP TRIGGER fail_preset_toggle_un_r210
-                     BEFORE UPDATE ON scenario_skill_tools
-                     BEGIN
-                         SELECT RAISE(ABORT, 'injected_r210_undeploy_toggle_failure');
-                     END;",
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let un_err = undeploy_skill_from_target(
-            &store,
-            &skill.id,
-            &target.id,
-            TargetUndeployOptions::default(),
-        )
-        .expect_err("preset toggle SQLite failure must fail undeploy and roll back");
-        assert_eq!(un_err.kind, ErrorKind::Database);
-        assert!(
-            tool_dir.join("preset-skill").join("SKILL.md").exists(),
-            "disk copy must be restored on undeploy toggle failure"
-        );
-        assert_eq!(
-            store.list_deployments_for_target(&target.id).unwrap().len(),
-            1
-        );
-
-        store
-            .in_write_transaction(|conn| {
-                conn.execute_batch("DROP TRIGGER IF EXISTS temp.fail_preset_toggle_un_r210;")?;
-                Ok(())
-            })
-            .unwrap();
         let un_ok = undeploy_skill_from_target(
             &store,
             &skill.id,
@@ -7693,14 +7471,6 @@ mod tests {
         )
         .unwrap();
         assert!(un_ok.removed_from_disk);
-        let toggle_off = store
-            .get_scenario_skill_tool_toggles("sc-r210", &skill.id)
-            .unwrap()
-            .into_iter()
-            .find(|t| t.tool == "r210tool")
-            .unwrap()
-            .enabled;
-        assert!(!toggle_off);
     }
 
     #[test]
