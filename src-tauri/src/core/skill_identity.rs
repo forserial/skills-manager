@@ -187,12 +187,14 @@ pub(crate) struct OfflineRootGuard {
 }
 
 #[cfg(test)]
-fn canonicalize_root_for_offline_guard(root: &Path) -> Option<PathBuf> {
-    if target_registry::is_wsl_unc_path(&root.to_string_lossy()) {
+fn canonicalize_root_with_existing_prefix(root: &Path) -> Option<(PathBuf, Vec<std::ffi::OsString>)> {
+    if path_contains_interior_nul(root)
+        || target_registry::is_wsl_unc_path(&root.to_string_lossy())
+    {
         return None;
     }
     if let Ok(canon) = dunce::canonicalize(root) {
-        return Some(canon);
+        return Some((canon, Vec::new()));
     }
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = root;
@@ -202,27 +204,152 @@ fn canonicalize_root_for_offline_guard(root: &Path) -> Option<PathBuf> {
             break;
         };
         cursor = parent;
-        if let Ok(mut base) = dunce::canonicalize(cursor) {
-            for seg in tail.into_iter().rev() {
-                base.push(seg);
-            }
-            return Some(base);
+        if let Ok(base) = dunce::canonicalize(cursor) {
+            tail.reverse();
+            return Some((base, tail));
         }
     }
     None
 }
 
+#[cfg(all(test, windows))]
+fn windows_entry_names_for_offline_guard(path: &Path) -> Vec<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let Some(wide) = encode_windows_wide_checked(path) else {
+        return Vec::new();
+    };
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is a NUL-terminated UTF-16 string with no interior NULs;
+    // `FindFirstFileW` inspects only the directory entry in `path.parent()`
+    // without following a junction/symlink leaf or hydrating cloud files.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    unsafe {
+        FindClose(handle);
+    }
+
+    let decode = |buf: &[u16]| -> Option<std::ffi::OsString> {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len == 0 {
+            return None;
+        }
+        let name = std::ffi::OsString::from_wide(&buf[..len]);
+        if name == "." || name == ".." {
+            None
+        } else {
+            Some(name)
+        }
+    };
+
+    let mut names = Vec::with_capacity(2);
+    if let Some(long_name) = decode(&data.cFileName) {
+        names.push(long_name);
+    }
+    if let Some(short_name) = decode(&data.cAlternateFileName) {
+        if !names.iter().any(|existing| existing == &short_name) {
+            names.push(short_name);
+        }
+    }
+    names
+}
+
+#[cfg(all(test, windows))]
+fn push_windows_entry_name_variants(
+    expanded: &mut Vec<PathBuf>,
+    parent: &Path,
+    entry_names: &[std::ffi::OsString],
+    tail: &[std::ffi::OsString],
+) {
+    for name in entry_names {
+        let mut candidate = parent.join(name);
+        for seg in tail {
+            candidate.push(seg);
+        }
+        push_unique_offline_root(expanded, candidate);
+    }
+}
+
+/// Register the long and Windows 8.3 alternate names of the deepest existing
+/// directory entry along `root` strictly under that entry's own parent
+/// directory (both raw and canonicalized parent), without following a leaf
+/// junction/symlink into its target's namespace.
+#[cfg(all(test, windows))]
+fn register_windows_entry_scoped_aliases(expanded: &mut Vec<PathBuf>, root: &Path) {
+    if path_contains_interior_nul(root)
+        || target_registry::is_wsl_unc_path(&root.to_string_lossy())
+    {
+        return;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = root;
+    while let Some(seg) = cursor.file_name() {
+        let entry_names = windows_entry_names_for_offline_guard(cursor);
+        if !entry_names.is_empty() {
+            if let Some(raw_parent) = cursor.parent() {
+                let ordered_tail: Vec<std::ffi::OsString> = tail.into_iter().rev().collect();
+                push_windows_entry_name_variants(expanded, raw_parent, &entry_names, &ordered_tail);
+                if let Some((canon_parent_base, canon_parent_tail)) =
+                    canonicalize_root_with_existing_prefix(raw_parent)
+                {
+                    let mut canon_parent = canon_parent_base;
+                    for parent_seg in canon_parent_tail {
+                        canon_parent.push(parent_seg);
+                    }
+                    push_windows_entry_name_variants(
+                        expanded,
+                        &canon_parent,
+                        &entry_names,
+                        &ordered_tail,
+                    );
+                }
+            }
+            return;
+        }
+        tail.push(seg.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+}
+
+#[cfg(test)]
+fn push_unique_offline_root(expanded: &mut Vec<PathBuf>, candidate: PathBuf) {
+    let candidate_str = candidate.to_string_lossy();
+    if !expanded.iter().any(|existing| {
+        target_registry::same_platform_path(&existing.to_string_lossy(), &candidate_str)
+    }) {
+        expanded.push(candidate);
+    }
+}
+
 #[cfg(test)]
 fn expand_offline_root_aliases(roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut expanded = Vec::with_capacity(roots.len() * 2);
+    let mut expanded = Vec::with_capacity(roots.len() * 4);
     for root in roots {
-        let canon = canonicalize_root_for_offline_guard(&root);
-        let root_str = root.to_string_lossy().to_string();
-        expanded.push(root);
-        if let Some(canon_path) = canon {
-            let canon_str = canon_path.to_string_lossy();
-            if !target_registry::same_platform_path(&root_str, &canon_str) {
-                expanded.push(canon_path);
+        let canon_parts = canonicalize_root_with_existing_prefix(&root);
+        #[cfg(windows)]
+        register_windows_entry_scoped_aliases(&mut expanded, &root);
+        push_unique_offline_root(&mut expanded, root);
+        if let Some((existing_canon, tail)) = canon_parts {
+            let mut canon_full = existing_canon.clone();
+            for seg in &tail {
+                canon_full.push(seg);
+            }
+            push_unique_offline_root(&mut expanded, canon_full);
+
+            // Separately capture the canonical target entry's own long and 8.3
+            // alternate names strictly under `existing_canon.parent()` so target
+            // short names never leak into a junction's parent directory.
+            #[cfg(windows)]
+            if let Some(canon_parent) = existing_canon.parent() {
+                let target_names = windows_entry_names_for_offline_guard(&existing_canon);
+                push_windows_entry_name_variants(&mut expanded, canon_parent, &target_names, &tail);
             }
         }
     }
@@ -345,6 +472,9 @@ fn match_candidate_via_bounded_parent_aliases(
     let mut hops = 0usize;
 
     loop {
+        if path_contains_interior_nul(&current) {
+            return None;
+        }
         // Re-check registered offline roots AND WSL UNC policy at the start of
         // every traversal step so expanding a local link to a WSL UNC target
         // never issues any OS filesystem call on the UNC path (`CODEX-W8-W3-17`).
@@ -390,9 +520,9 @@ fn match_candidate_via_bounded_parent_aliases(
                             .iter()
                             .all(|c| matches!(c, Component::CurDir));
 
-                    let build_canon_with_tail = |base_parent: &Path, tail_comps: &[Component<'_>]| {
+                    let canonicalize_parent = |base_parent: &Path| {
                         let base_str = base_parent.to_string_lossy();
-                        let mut base = if base_parent.as_os_str().is_empty()
+                        if base_parent.as_os_str().is_empty()
                             || target_registry::is_wsl_unc_path(&base_str)
                             || is_any_wsl_path_lexical(&base_str).is_some()
                         {
@@ -401,25 +531,65 @@ fn match_candidate_via_bounded_parent_aliases(
                             record_test_fs_access(base_parent);
                             dunce::canonicalize(base_parent)
                                 .unwrap_or_else(|_| base_parent.to_path_buf())
-                        };
+                        }
+                    };
+                    let append_tail = |base: &Path, tail_comps: &[Component<'_>]| {
+                        let mut out = base.to_path_buf();
                         for c in tail_comps {
                             if !matches!(c, Component::CurDir) {
-                                base.push(c);
+                                out.push(c);
                             }
                         }
-                        base
+                        out
                     };
 
+                    let canon_parent = canonicalize_parent(&parent);
                     if is_last {
-                        let rebuilt = build_canon_with_tail(&parent, &components[idx..]);
+                        let rebuilt = append_tail(&canon_parent, &components[idx..]);
                         return matches(&rebuilt.to_string_lossy());
                     }
 
-                    // Check canonicalized parent + current segment BEFORE probing
-                    // `resolved` so an existing offline root is never touched by syscalls.
-                    let canon_prefix = build_canon_with_tail(&parent, &[Component::Normal(seg)]);
+                    // Check canonicalized parent + current segment AND + remaining
+                    // tail BEFORE probing `resolved` so an existing or deeper
+                    // offline root is never touched by syscalls (including when an
+                    // ancestor uses a Windows 8.3 short name like `RUNNER~1`).
+                    let canon_prefix = append_tail(&canon_parent, &[Component::Normal(seg)]);
                     if let Some(hit) = matches(&canon_prefix.to_string_lossy()) {
                         return Some(hit);
+                    }
+                    let canon_full = append_tail(&canon_parent, &components[idx..]);
+                    if let Some(hit) = matches(&canon_full.to_string_lossy()) {
+                        return Some(hit);
+                    }
+
+                    #[cfg(windows)]
+                    if component_may_be_windows_short_name(seg) {
+                        let is_wsl = {
+                            let resolved_lossy = resolved.to_string_lossy();
+                            target_registry::is_wsl_unc_path(&resolved_lossy)
+                                || is_any_wsl_path_lexical(&resolved_lossy).is_some()
+                        };
+                        if !is_wsl {
+                            if let Some(long_name) =
+                                expand_windows_short_name_component(&resolved, seg)
+                            {
+                                resolved = parent.join(&long_name);
+                                if let Some(hit) = matches(&resolved.to_string_lossy()) {
+                                    return Some(hit);
+                                }
+                                let canon_expanded_prefix = canon_parent.join(&long_name);
+                                if let Some(hit) =
+                                    matches(&canon_expanded_prefix.to_string_lossy())
+                                {
+                                    return Some(hit);
+                                }
+                                let canon_expanded_full =
+                                    append_tail(&canon_expanded_prefix, &components[idx + 1..]);
+                                if let Some(hit) = matches(&canon_expanded_full.to_string_lossy()) {
+                                    return Some(hit);
+                                }
+                            }
+                        }
                     }
 
                     record_test_fs_access(&resolved);
@@ -465,7 +635,7 @@ fn match_candidate_via_bounded_parent_aliases(
                             }
                         }
                         Err(_) => {
-                            let rebuilt = build_canon_with_tail(&parent, &components[idx..]);
+                            let rebuilt = append_tail(&canon_parent, &components[idx..]);
                             return matches(&rebuilt.to_string_lossy());
                         }
                     }
@@ -745,23 +915,126 @@ enum WindowsComponentProbe {
     Leaf { kind: sync_engine::EntryKind, is_link: bool, is_dir: bool },
 }
 
+fn os_str_contains_nul(s: &std::ffi::OsStr) -> bool {
+    if let Some(utf8) = s.to_str() {
+        return utf8.as_bytes().contains(&0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().any(|u| u == 0)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        s.as_bytes().contains(&0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
+fn path_contains_interior_nul(path: &Path) -> bool {
+    os_str_contains_nul(path.as_os_str())
+}
+
+#[cfg(windows)]
+fn encode_windows_wide_checked(path: &Path) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if unit == 0 {
+            return None;
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
+    Some(wide)
+}
+
+#[cfg(windows)]
+fn component_may_be_windows_short_name(seg: &std::ffi::OsStr) -> bool {
+    if let Some(s) = seg.to_str() {
+        let bytes = s.as_bytes();
+        return bytes.contains(&b'~')
+            && !bytes.contains(&0)
+            && !bytes.contains(&b'*')
+            && !bytes.contains(&b'?');
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let mut has_tilde = false;
+    for unit in seg.encode_wide() {
+        if unit == 0 || unit == b'*' as u16 || unit == b'?' as u16 {
+            return false;
+        }
+        if unit == b'~' as u16 {
+            has_tilde = true;
+        }
+    }
+    has_tilde
+}
+
+/// Resolve the true long filename for a single local Windows path component
+/// containing `'~'` (such as an NTFS 8.3 short name like `RUNNER~1`).
+///
+/// Queries the parent directory entry via `FindFirstFileW` without following
+/// reparse points or opening a handle to the child.
+#[cfg(windows)]
+fn expand_windows_short_name_component(
+    path: &Path,
+    seg: &std::ffi::OsStr,
+) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    let wide = encode_windows_wide_checked(path)?;
+    record_test_fs_access(path);
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string with no interior
+    // NULs outliving the call, and callers already rejected `*`/`?` wildcards
+    // and WSL UNC paths.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe {
+        FindClose(handle);
+    }
+
+    let len = data
+        .cFileName
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(data.cFileName.len());
+    if len == 0 {
+        return None;
+    }
+    let long_name = std::ffi::OsString::from_wide(&data.cFileName[..len]);
+    if long_name == "." || long_name == ".." || long_name == seg {
+        return None;
+    }
+    Some(long_name)
+}
+
 #[cfg(windows)]
 fn probe_windows_component_no_follow(
     path: &Path,
     is_last: bool,
 ) -> std::io::Result<WindowsComponentProbe> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA,
     };
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = encode_windows_wide_checked(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains an interior nul byte",
+        )
+    })?;
     let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { std::mem::zeroed() };
     let ok = unsafe {
         GetFileAttributesExW(
@@ -833,6 +1106,8 @@ pub(crate) fn resolve_path_non_waking_with_policy(
 pub(crate) struct VerifiedAncestorCache {
     pub(crate) non_link_dirs: HashSet<PathBuf>,
     pub(crate) link_targets: std::collections::HashMap<PathBuf, PathBuf>,
+    #[cfg(windows)]
+    pub(crate) short_name_dirs: std::collections::HashMap<PathBuf, PathBuf>,
 }
 
 /// Same as [`resolve_path_non_waking_with_policy`], optionally reusing a
@@ -845,6 +1120,15 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
     local_only: bool,
     mut verified_ancestors: Option<&mut VerifiedAncestorCache>,
 ) -> NonWakingPathStatus {
+    if path_contains_interior_nul(path) {
+        return NonWakingPathStatus::IoError(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path contains an interior nul byte",
+            )
+            .to_string(),
+        );
+    }
     let initial_str = path.to_string_lossy();
     if let Some(reason) = check_path_blocked_by_policy(&initial_str, local_only) {
         return NonWakingPathStatus::UnavailableOffline { reason };
@@ -856,6 +1140,15 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
     let mut first_leaf_link_target: Option<PathBuf> = None;
 
     loop {
+        if path_contains_interior_nul(&current) {
+            return NonWakingPathStatus::IoError(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "path contains an interior nul byte",
+                )
+                .to_string(),
+            );
+        }
         let current_str = current.to_string_lossy();
         if let Some(reason) = check_path_blocked_by_policy(&current_str, local_only) {
             return NonWakingPathStatus::UnavailableOffline { reason };
@@ -922,6 +1215,17 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
                             if cache.non_link_dirs.contains(&resolved) {
                                 continue;
                             }
+                            #[cfg(windows)]
+                            if let Some(expanded_dir) = cache.short_name_dirs.get(&resolved) {
+                                let expanded_str = expanded_dir.to_string_lossy();
+                                if let Some(reason) =
+                                    check_path_blocked_by_policy(&expanded_str, local_only)
+                                {
+                                    return NonWakingPathStatus::UnavailableOffline { reason };
+                                }
+                                resolved = expanded_dir.clone();
+                                continue;
+                            }
                             if let Some(cached_target) = cache.link_targets.get(&resolved) {
                                 let mut tail = PathBuf::new();
                                 for tail_comp in &components[idx + 1..] {
@@ -953,6 +1257,7 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
                         }
                     }
 
+                    drop(resolved_str);
                     record_test_fs_access(&resolved);
                     #[cfg(windows)]
                     let (kind, is_reparse, entry_is_dir, preloaded_link_target) =
@@ -1025,6 +1330,33 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
                         Err(err) => return NonWakingPathStatus::IoError(err.to_string()),
                     };
 
+                    #[cfg(windows)]
+                    let mut raw_short_resolved: Option<PathBuf> = None;
+                    #[cfg(windows)]
+                    if component_may_be_windows_short_name(seg) {
+                        let is_wsl = {
+                            let resolved_lossy = resolved.to_string_lossy();
+                            target_registry::is_wsl_unc_path(&resolved_lossy)
+                                || is_any_wsl_path_lexical(&resolved_lossy).is_some()
+                        };
+                        if !is_wsl {
+                            if let Some(long_name) =
+                                expand_windows_short_name_component(&resolved, seg)
+                            {
+                                let expanded = prev_dir.join(long_name);
+                                if let Some(reason) = check_path_blocked_by_policy(
+                                    &expanded.to_string_lossy(),
+                                    local_only,
+                                ) {
+                                    return NonWakingPathStatus::UnavailableOffline { reason };
+                                }
+                                raw_short_resolved =
+                                    Some(std::mem::replace(&mut resolved, expanded));
+                            }
+                        }
+                    }
+                    let resolved_str = resolved.to_string_lossy();
+
                     if !is_last {
                         if is_reparse {
                             let mut tail = PathBuf::new();
@@ -1079,6 +1411,10 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
                             }
                             if let Some(ref mut cache) = verified_ancestors {
                                 cache.link_targets.insert(resolved.clone(), rebuilt.clone());
+                                #[cfg(windows)]
+                                if let Some(raw_short) = raw_short_resolved.take() {
+                                    cache.link_targets.insert(raw_short, rebuilt.clone());
+                                }
                             }
                             rebuilt.push(&tail);
                             if let Some(reason) = check_path_blocked_by_policy(
@@ -1098,6 +1434,10 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
                         }
                         if let Some(ref mut cache) = verified_ancestors {
                             cache.non_link_dirs.insert(resolved.clone());
+                            #[cfg(windows)]
+                            if let Some(raw_short) = raw_short_resolved.take() {
+                                cache.short_name_dirs.insert(raw_short, resolved.clone());
+                            }
                         }
                     } else if is_reparse && follow_leaf {
                         record_test_fs_access(&resolved);
@@ -1318,7 +1658,6 @@ pub fn canonical_wsl_lexical_key(raw: &str) -> String {
 /// directory entry WITHOUT following a leaf symlink or Windows junction (`R2-07`).
 #[cfg(windows)]
 fn physical_entry_file_id_validated(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -1326,16 +1665,13 @@ fn physical_entry_file_id_validated(path: &Path) -> Option<(u64, u64)> {
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
 
+    let wide = encode_windows_wide_checked(path)?;
     record_test_fs_access(path);
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path that outlives `CreateFileW`.
-    // Passing `dwDesiredAccess = 0` opens a metadata-only handle without requiring
-    // read/write permissions, and `FILE_FLAG_OPEN_REPARSE_POINT` inspects the link
-    // entry itself rather than its pointee.
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path with no interior NULs
+    // that outlives `CreateFileW`. Passing `dwDesiredAccess = 0` opens a
+    // metadata-only handle without requiring read/write permissions, and
+    // `FILE_FLAG_OPEN_REPARSE_POINT` inspects the link entry itself rather than
+    // its pointee.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -1500,6 +1836,31 @@ pub(crate) fn canonicalize_dir_non_waking_with_policy(
             dunce::canonicalize(&resolved_path).ok().or(Some(resolved_path))
         }
         _ => None,
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn windows_short_path_for_test(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide = encode_windows_wide_checked(path)?;
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..written as usize]));
+    let short_str = short.to_string_lossy();
+    let orig_str = path.to_string_lossy();
+    if short_str.contains('~') && !short_str.eq_ignore_ascii_case(&orig_str) {
+        Some(short)
+    } else {
+        None
     }
 }
 
@@ -3387,5 +3748,537 @@ mod tests {
             }),
             "zero filesystem calls may touch offline_root or any path beneath it after local link expansion: {probed:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_offline_root_guard_matches_nested_aliased_temp_and_home_under_short_path() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let long_base = scratch.path().join("runneradmin_long_home");
+        fs::create_dir_all(&long_base).unwrap();
+
+        let Some(short_base) = windows_short_path_for_test(&long_base) else {
+            eprintln!(
+                "[win83] volume has 8dot3name disabled for {}; skipping live 8.3 probe",
+                long_base.display()
+            );
+            return;
+        };
+        assert!(
+            short_base.to_string_lossy().contains('~'),
+            "expected an 8.3 short path containing '~', got {}",
+            short_base.display()
+        );
+
+        let outer_real = short_base.join("outer-temp-real");
+        let outer_alias = short_base.join("outer-temp-alias");
+        let real_home = outer_real.join("real-home");
+        let alias_home_under_real = outer_real.join("alias-home");
+        fs::create_dir_all(&real_home).unwrap();
+
+        if std::os::windows::fs::symlink_dir(&outer_real, &outer_alias).is_err() {
+            junction::create(&outer_real, &outer_alias).unwrap();
+        }
+        if std::os::windows::fs::symlink_dir(&real_home, &alias_home_under_real).is_err() {
+            junction::create(&real_home, &alias_home_under_real).unwrap();
+        }
+
+        // Non-waking resolution must expand Windows 8.3 ancestors to match `dunce::canonicalize`.
+        let expected_real_home = dunce::canonicalize(&real_home).unwrap();
+        match resolve_path_non_waking(&outer_alias.join("real-home"), true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => {
+                assert!(
+                    target_registry::same_platform_path(
+                        &resolved_path.to_string_lossy(),
+                        &expected_real_home.to_string_lossy(),
+                    ),
+                    "expected 8.3 ancestor to expand to '{}', got '{}'",
+                    expected_real_home.display(),
+                    resolved_path.display()
+                );
+            }
+            other => panic!("expected Resolved dir for aliased 8.3 real-home, got {other:?}"),
+        }
+
+        // Literal '~' filenames that are NOT 8.3 aliases must still resolve cleanly.
+        let literal_tilde = real_home.join("literal~tilde-dir");
+        fs::create_dir_all(&literal_tilde).unwrap();
+        match resolve_path_non_waking(&literal_tilde, true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => {
+                let expected_tilde = dunce::canonicalize(&literal_tilde).unwrap();
+                assert!(
+                    target_registry::same_platform_path(
+                        &resolved_path.to_string_lossy(),
+                        &expected_tilde.to_string_lossy(),
+                    ),
+                    "expected literal '~' dir '{}', got '{}'",
+                    expected_tilde.display(),
+                    resolved_path.display()
+                );
+            }
+            other => panic!("expected Resolved dir for literal '~' dir, got {other:?}"),
+        }
+
+        // Stopped WSL UNC path containing '~' must never issue any FS probe.
+        hermes_profiles::set_test_running_wsl_distros(Some(vec![]));
+        let wsl_log = FsAccessLogGuard::start();
+        let wsl_tilde_path = Path::new(r"\\wsl.localhost\Stopped83Distro\home\user~1\skills");
+        assert!(matches!(
+            resolve_path_non_waking(wsl_tilde_path, true, false),
+            NonWakingPathStatus::UnavailableOffline { .. }
+        ));
+        assert!(
+            wsl_log.snapshot().is_empty(),
+            "stopped WSL UNC path containing '~' must issue 0 FS probes: {:?}",
+            wsl_log.snapshot()
+        );
+        drop(wsl_log);
+        hermes_profiles::set_test_running_wsl_distros(None);
+
+        let spelling_double_alias = outer_alias
+            .join("alias-home")
+            .join("offline-leaf")
+            .join("skills");
+        let spelling_intermediate = outer_alias
+            .join("real-home")
+            .join("offline-leaf")
+            .join("skills");
+        let spelling_canonical = expected_real_home.join("offline-leaf").join("skills");
+
+        let _guard = OfflineRootGuard::new(vec![
+            spelling_double_alias.clone(),
+            PathBuf::from(r"\\wsl.localhost\NeverWakeNestedDistro\home\dev\.hermes\skills"),
+        ]);
+        let fs_log = FsAccessLogGuard::start();
+
+        assert!(
+            is_offline_or_stopped_wsl_path(&spelling_double_alias.to_string_lossy()).is_some(),
+            "outer_alias/alias_home 8.3 spelling must match OfflineRootGuard"
+        );
+        assert!(
+            is_offline_or_stopped_wsl_path(&spelling_intermediate.to_string_lossy()).is_some(),
+            "intermediate outer_alias/real_home 8.3 spelling must match OfflineRootGuard"
+        );
+        assert!(
+            is_offline_or_stopped_wsl_path(&spelling_canonical.to_string_lossy()).is_some(),
+            "canonical real_home spelling must match OfflineRootGuard"
+        );
+        assert!(
+            matches!(
+                resolve_path_non_waking(&spelling_intermediate, false, false),
+                NonWakingPathStatus::UnavailableOffline { .. }
+            ),
+            "non-waking resolve on 8.3 intermediate offline path must fail closed"
+        );
+
+        let probed = fs_log.snapshot();
+        assert!(
+            !probed.iter().any(|p| {
+                let s = p.to_string_lossy();
+                s.contains("offline-leaf")
+                    || target_registry::is_wsl_unc_path(&s)
+                    || is_any_wsl_path_lexical(&s).is_some()
+            }),
+            "OfflineRootGuard checks under 8.3 short path must never probe offline roots or WSL UNC paths: {probed:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_offline_root_guard_blocks_short_and_tilde_leaves_with_zero_probes() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let real_home = scratch.path().join("real-home");
+        let alias_home = scratch.path().join("alias-home");
+        let protected_long = real_home.join("protected-offline-leaf");
+        let protected_sub = protected_long.join("sub");
+        let tilde_offline = real_home.join("my~offline-leaf");
+        let tilde_sub = tilde_offline.join("sub");
+        fs::create_dir_all(&protected_sub).unwrap();
+        fs::create_dir_all(&tilde_sub).unwrap();
+        fs::write(protected_sub.join("SKILL.md"), "---\nname: secret\n---\n").unwrap();
+        fs::write(tilde_sub.join("SKILL.md"), "---\nname: tilde\n---\n").unwrap();
+
+        if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
+            junction::create(&real_home, &alias_home).unwrap();
+        }
+
+        let Some(short_protected_full) = windows_short_path_for_test(&protected_long) else {
+            eprintln!(
+                "[win83] volume has 8dot3name disabled for {}; skipping short-leaf guard test",
+                protected_long.display()
+            );
+            return;
+        };
+        let short_leaf = short_protected_full
+            .file_name()
+            .expect("8.3 short leaf name")
+            .to_os_string();
+        let short_leaf_lower = short_leaf.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            short_leaf_lower.contains('~'),
+            "expected 8.3 short leaf containing '~', got '{}'",
+            short_leaf.to_string_lossy()
+        );
+
+        let tilde_short_leaf_lower = windows_short_path_for_test(&tilde_offline)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()));
+
+        // (a) Verify `FindFirstFileW` expansion on a non-offline 8.3 directory IS logged.
+        let allowed_long = real_home.join("allowed-long-dir");
+        fs::create_dir_all(&allowed_long).unwrap();
+        let allowed_short = windows_short_path_for_test(&allowed_long)
+            .expect("8.3 short path for allowed-long-dir");
+        let allowed_log = FsAccessLogGuard::start();
+        let expanded_allowed = expand_windows_short_name_component(
+            &allowed_short,
+            allowed_short.file_name().unwrap(),
+        );
+        assert_eq!(
+            expanded_allowed.as_deref(),
+            Some(std::ffi::OsStr::new("allowed-long-dir"))
+        );
+        assert!(
+            allowed_log
+                .snapshot()
+                .iter()
+                .any(|p| target_registry::same_platform_path(
+                    &p.to_string_lossy(),
+                    &allowed_short.to_string_lossy()
+                )),
+            "FindFirstFileW lookup must be recorded in FsAccessLogGuard: {:?}",
+            allowed_log.snapshot()
+        );
+        drop(allowed_log);
+
+        // (b) Protected directory registered by LONG name + literal '~' offline leaf.
+        {
+            let _guard =
+                OfflineRootGuard::new(vec![protected_long.clone(), tilde_offline.clone()]);
+            let fs_log = FsAccessLogGuard::start();
+
+            let short_queries = vec![
+                real_home.join(&short_leaf),
+                real_home.join(&short_leaf).join("sub").join("SKILL.md"),
+                alias_home.join(&short_leaf),
+                alias_home.join(&short_leaf).join("sub").join("SKILL.md"),
+                real_home.join("my~offline-leaf"),
+                alias_home.join("my~offline-leaf"),
+                alias_home.join("my~offline-leaf").join("sub").join("SKILL.md"),
+            ];
+            for q in &short_queries {
+                assert!(
+                    is_offline_or_stopped_wsl_path(&q.to_string_lossy()).is_some(),
+                    "OfflineRootGuard must block '{}'",
+                    q.display()
+                );
+                assert!(
+                    matches!(
+                        resolve_path_non_waking(q, false, false),
+                        NonWakingPathStatus::UnavailableOffline { .. }
+                    ),
+                    "resolve_path_non_waking(follow=false) must block '{}'",
+                    q.display()
+                );
+                assert!(
+                    matches!(
+                        resolve_path_non_waking(q, true, false),
+                        NonWakingPathStatus::UnavailableOffline { .. }
+                    ),
+                    "resolve_path_non_waking(follow=true) must block '{}'",
+                    q.display()
+                );
+            }
+            if let Some(ref tilde_short_leaf) = tilde_short_leaf_lower {
+                let q = alias_home
+                    .join(tilde_short_leaf)
+                    .join("sub")
+                    .join("SKILL.md");
+                assert!(is_offline_or_stopped_wsl_path(&q.to_string_lossy()).is_some());
+                assert!(matches!(
+                    resolve_path_non_waking(&q, false, false),
+                    NonWakingPathStatus::UnavailableOffline { .. }
+                ));
+            }
+
+            let probed = fs_log.snapshot();
+            assert!(
+                !probed.iter().any(|p| {
+                    let lower = p.to_string_lossy().to_ascii_lowercase();
+                    lower.contains("protected-offline-leaf")
+                        || lower.contains(&short_leaf_lower)
+                        || lower.contains("my~offline-leaf")
+                        || tilde_short_leaf_lower
+                            .as_deref()
+                            .is_some_and(|s| lower.contains(s))
+                }),
+                "zero FS accesses may touch protected long, 8.3 short, or literal-tilde leaves: {probed:?}"
+            );
+        }
+
+        // (c) Protected directory registered by 8.3 SHORT leaf, queried by LONG leaf.
+        {
+            let _guard = OfflineRootGuard::new(vec![real_home.join(&short_leaf)]);
+            let fs_log = FsAccessLogGuard::start();
+
+            for q in [
+                alias_home.join("protected-offline-leaf"),
+                alias_home
+                    .join("protected-offline-leaf")
+                    .join("sub")
+                    .join("SKILL.md"),
+            ] {
+                assert!(is_offline_or_stopped_wsl_path(&q.to_string_lossy()).is_some());
+                assert!(matches!(
+                    resolve_path_non_waking(&q, false, false),
+                    NonWakingPathStatus::UnavailableOffline { .. }
+                ));
+            }
+
+            let probed = fs_log.snapshot();
+            assert!(
+                !probed.iter().any(|p| {
+                    let lower = p.to_string_lossy().to_ascii_lowercase();
+                    lower.contains("protected-offline-leaf") || lower.contains(&short_leaf_lower)
+                }),
+                "short-registered OfflineRootGuard must never probe protected leaf by long or short name: {probed:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_interior_nul_paths_fail_closed_without_truncation_or_probes() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let long_dir = scratch.path().join("runneradmin_nul_target");
+        let tilde_dir = scratch.path().join("literal~nuldir");
+        fs::create_dir_all(&long_dir).unwrap();
+        fs::create_dir_all(&tilde_dir).unwrap();
+        fs::write(long_dir.join("SKILL.md"), "---\nname: target\n---\n").unwrap();
+        fs::write(tilde_dir.join("SKILL.md"), "---\nname: tilde\n---\n").unwrap();
+
+        let short_dir = windows_short_path_for_test(&long_dir).unwrap_or_else(|| long_dir.clone());
+
+        assert!(!component_may_be_windows_short_name(std::ffi::OsStr::new(
+            "RUNNER~1\0junk"
+        )));
+        assert!(!component_may_be_windows_short_name(std::ffi::OsStr::new(
+            "literal~nuldir\0tail"
+        )));
+
+        let malformed_cases = [
+            PathBuf::from(format!("{}\0junk", short_dir.display())),
+            PathBuf::from(format!("{}\0junk\\SKILL.md", short_dir.display())),
+            PathBuf::from(format!("{}\0tail", tilde_dir.display())),
+            PathBuf::from(format!("{}\0tail\\SKILL.md", tilde_dir.display())),
+            PathBuf::from(format!("{}\0suffix", long_dir.display())),
+        ];
+
+        let _guard = OfflineRootGuard::new(vec![scratch.path().join("unrelated-offline")]);
+        let fs_log = FsAccessLogGuard::start();
+
+        for bad in &malformed_cases {
+            if let Some(leaf) = bad.file_name() {
+                assert!(
+                    expand_windows_short_name_component(bad, leaf).is_none(),
+                    "expand_windows_short_name_component must reject interior NUL path '{bad:?}'"
+                );
+            }
+            assert!(
+                is_offline_or_stopped_wsl_path(&bad.to_string_lossy()).is_none(),
+                "unrelated OfflineRootGuard must not match interior NUL path '{bad:?}'"
+            );
+            match resolve_path_non_waking(bad, true, false) {
+                NonWakingPathStatus::IoError(msg) => {
+                    assert!(
+                        msg.to_ascii_lowercase().contains("nul"),
+                        "expected invalid-input NUL error, got '{msg}'"
+                    );
+                }
+                other => panic!(
+                    "interior NUL path '{bad:?}' must fail closed with IoError, got {other:?}"
+                ),
+            }
+            assert!(
+                physical_entry_file_id_validated(bad).is_none(),
+                "physical_entry_file_id_validated must reject interior NUL path '{bad:?}'"
+            );
+        }
+
+        assert!(
+            fs_log.snapshot().is_empty(),
+            "interior NUL paths must issue 0 Win32 filesystem probes: {:?}",
+            fs_log.snapshot()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_offline_root_guard_scopes_junction_leaf_83_names_to_own_parent() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let targets_dir = scratch.path().join("targets");
+        let links_dir = scratch.path().join("links");
+        let alias_links_dir = scratch.path().join("alias-links");
+
+        let canonical_target = targets_dir.join("Canonical-Skills-Folder");
+        let target_sub = canonical_target.join("sub");
+        let unrelated_sibling = links_dir.join("Canonical-Skills-Sibling");
+        let junction_leaf = links_dir.join("Offline-Skills-Junction");
+
+        fs::create_dir_all(&target_sub).unwrap();
+        fs::create_dir_all(&unrelated_sibling).unwrap();
+        fs::write(target_sub.join("SKILL.md"), "---\nname: offline\n---\n").unwrap();
+        fs::write(unrelated_sibling.join("SKILL.md"), "---\nname: sibling\n---\n").unwrap();
+
+        junction::create(&canonical_target, &junction_leaf).unwrap();
+        if std::os::windows::fs::symlink_dir(&links_dir, &alias_links_dir).is_err() {
+            junction::create(&links_dir, &alias_links_dir).unwrap();
+        }
+
+        let Some(junction_short_full) = windows_short_path_for_test(&junction_leaf) else {
+            eprintln!(
+                "[win83] volume has 8dot3name disabled for {}; skipping junction-leaf guard test",
+                junction_leaf.display()
+            );
+            return;
+        };
+        let junction_short_leaf = junction_short_full
+            .file_name()
+            .expect("junction 8.3 short leaf")
+            .to_os_string();
+        let junction_short_lower = junction_short_leaf.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            junction_short_lower.contains('~'),
+            "expected junction 8.3 short leaf containing '~', got '{}'",
+            junction_short_leaf.to_string_lossy()
+        );
+
+        let target_short_full = windows_short_path_for_test(&canonical_target)
+            .expect("target 8.3 short path");
+        let target_short_leaf = target_short_full
+            .file_name()
+            .expect("target 8.3 short leaf")
+            .to_os_string();
+        let target_short_lower = target_short_leaf.to_string_lossy().to_ascii_lowercase();
+
+        let sibling_short_full = windows_short_path_for_test(&unrelated_sibling)
+            .expect("sibling 8.3 short path");
+        let sibling_short_leaf = sibling_short_full
+            .file_name()
+            .expect("sibling 8.3 short leaf")
+            .to_os_string();
+        assert!(
+            sibling_short_leaf
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&target_short_leaf.to_string_lossy()),
+            "expected sibling short leaf '{}' to match target short leaf '{}' so cross-parent leakage would be caught",
+            sibling_short_leaf.to_string_lossy(),
+            target_short_leaf.to_string_lossy()
+        );
+
+        let _guard = OfflineRootGuard::new(vec![junction_leaf.clone()]);
+
+        // (a) Protected junction leaf, its 8.3 short leaf, target long/short leaves,
+        // and descendants under both direct and aliased ancestors must block with 0 probes
+        // touching the junction or target.
+        let fs_log = FsAccessLogGuard::start();
+        let blocked_queries = [
+            links_dir.join("Offline-Skills-Junction"),
+            links_dir.join(&junction_short_leaf),
+            links_dir
+                .join(&junction_short_leaf)
+                .join("sub")
+                .join("SKILL.md"),
+            alias_links_dir.join("Offline-Skills-Junction"),
+            alias_links_dir.join(&junction_short_leaf),
+            alias_links_dir
+                .join(&junction_short_leaf)
+                .join("sub")
+                .join("SKILL.md"),
+            targets_dir.join("Canonical-Skills-Folder"),
+            targets_dir.join(&target_short_leaf),
+            targets_dir
+                .join(&target_short_leaf)
+                .join("sub")
+                .join("SKILL.md"),
+        ];
+        for q in &blocked_queries {
+            assert!(
+                is_offline_or_stopped_wsl_path(&q.to_string_lossy()).is_some(),
+                "OfflineRootGuard must block '{}'",
+                q.display()
+            );
+            assert!(
+                matches!(
+                    resolve_path_non_waking(q, false, false),
+                    NonWakingPathStatus::UnavailableOffline { .. }
+                ),
+                "resolve_path_non_waking(follow=false) must block '{}'",
+                q.display()
+            );
+            assert!(
+                matches!(
+                    resolve_path_non_waking(q, true, false),
+                    NonWakingPathStatus::UnavailableOffline { .. }
+                ),
+                "resolve_path_non_waking(follow=true) must block '{}'",
+                q.display()
+            );
+        }
+        let probed = fs_log.snapshot();
+        assert!(
+            !probed.iter().any(|p| {
+                let lower = p.to_string_lossy().to_ascii_lowercase();
+                lower.contains("offline-skills-junction")
+                    || lower.contains(&junction_short_lower)
+                    || lower.contains("canonical-skills-folder")
+                    || lower.contains(&target_short_lower)
+            }),
+            "zero FS accesses may touch protected junction or target under long or 8.3 spellings: {probed:?}"
+        );
+        drop(fs_log);
+
+        // (b) Unrelated sibling in `links\` (whose 8.3 name collides with `targets\`'s
+        // `CANONI~1`) MUST remain accessible by both long and 8.3 short paths.
+        let expected_sibling = dunce::canonicalize(&unrelated_sibling).unwrap();
+        for accessible in [
+            links_dir.join("Canonical-Skills-Sibling"),
+            links_dir.join(&sibling_short_leaf),
+            alias_links_dir.join(&sibling_short_leaf),
+        ] {
+            assert!(
+                is_offline_or_stopped_wsl_path(&accessible.to_string_lossy()).is_none(),
+                "unrelated sibling '{}' must NOT be blocked by OfflineRootGuard",
+                accessible.display()
+            );
+            match resolve_path_non_waking(&accessible, true, false) {
+                NonWakingPathStatus::Resolved {
+                    resolved_path,
+                    is_dir: true,
+                    ..
+                } => {
+                    assert!(
+                        target_registry::same_platform_path(
+                            &resolved_path.to_string_lossy(),
+                            &expected_sibling.to_string_lossy()
+                        ),
+                        "expected unrelated sibling to resolve to '{}', got '{}'",
+                        expected_sibling.display(),
+                        resolved_path.display()
+                    );
+                }
+                other => panic!(
+                    "unrelated sibling '{}' must resolve cleanly, got {other:?}",
+                    accessible.display()
+                ),
+            }
+        }
     }
 }

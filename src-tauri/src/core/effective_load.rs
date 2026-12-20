@@ -15027,4 +15027,303 @@ stamp = 2026-12-19T08:30Z
         assert!(!missing.identical_content);
         assert_eq!(missing.comparison_status, "incomplete");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_aliased_home_compact_display_path_and_token_parity() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+
+        let long_base = scratch.path().join("runneradmin_long_home");
+        fs::create_dir_all(&long_base).unwrap();
+        let Some(short_base) = skill_identity::windows_short_path_for_test(&long_base) else {
+            eprintln!(
+                "[win83] volume has 8dot3name disabled for {}; skipping live 8.3 probe",
+                long_base.display()
+            );
+            return;
+        };
+        assert!(
+            short_base.to_string_lossy().contains('~'),
+            "expected 8.3 short path containing '~', got {}",
+            short_base.display()
+        );
+
+        let real_home = short_base.join("real-home");
+        let alias_home = short_base.join("alias-home");
+        fs::create_dir_all(&real_home).unwrap();
+        if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
+            junction::create(&real_home, &alias_home).unwrap();
+        }
+        central_repo::set_test_home_dir_override(Some(alias_home.clone()));
+
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        // 1. Home-relative Codex skill discovered through `short_base\alias-home -> real-home`.
+        let home_skill_dir = real_home.join(".codex").join("skills").join("unicode-日本語");
+        write_skill(&home_skill_dir, "unicode-日本語", "Ignored description", "");
+        let canon_home_skill = dunce::canonicalize(&home_skill_dir).unwrap();
+        assert_eq!(
+            compact_display_path(&canon_home_skill.to_string_lossy(), Some(&alias_home), None),
+            "~/.codex/skills/unicode-日本語"
+        );
+
+        let home_report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        let home_entry = home_report
+            .entries
+            .iter()
+            .find(|e| e.frontmatter_name == "unicode-日本語")
+            .expect("home unicode-日本語 entry");
+        let expected_home_compact = agent_surfaces::estimate_entry_listing_tokens(
+            PromptListingFormat::CompactNamePath,
+            "unicode-日本語",
+            "Ignored description",
+            "~/.codex/skills/unicode-日本語",
+        );
+        assert_eq!(expected_home_compact, 12);
+        assert_eq!(home_entry.estimated_tokens, expected_home_compact);
+
+        // 2. Project-relative Codex skill whose registered `project.path` is also under `short_base`.
+        let real_proj = short_base.join("real-proj");
+        let alias_proj = short_base.join("alias-proj");
+        fs::create_dir_all(&real_proj).unwrap();
+        if std::os::windows::fs::symlink_dir(&real_proj, &alias_proj).is_err() {
+            junction::create(&real_proj, &alias_proj).unwrap();
+        }
+        let proj_skill_dir = real_proj.join(".agents").join("skills").join("unicode-日本語");
+        write_skill(&proj_skill_dir, "unicode-日本語", "Ignored description", "");
+        store
+            .insert_project(&ProjectRecord {
+                id: "proj-win83-alias-parity".to_string(),
+                name: "alias-proj".to_string(),
+                path: alias_proj.to_string_lossy().to_string(),
+                disabled_path: None,
+                workspace_type: "project".to_string(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let proj_report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: Some("proj-win83-alias-parity".to_string()),
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+        let proj_entry = proj_report
+            .entries
+            .iter()
+            .find(|e| {
+                e.frontmatter_name == "unicode-日本語"
+                    && e.source_root_label.starts_with("Project")
+            })
+            .expect("project unicode-日本語 entry");
+        let expected_proj_compact = agent_surfaces::estimate_entry_listing_tokens(
+            PromptListingFormat::CompactNamePath,
+            "unicode-日本語",
+            "Ignored description",
+            ".agents/skills/unicode-日本語",
+        );
+        assert_eq!(expected_proj_compact, 12);
+        assert_eq!(proj_entry.estimated_tokens, expected_proj_compact);
+
+        let delta = preview_surface_with_delta(
+            &proj_report,
+            &EffectiveLoadSimulationInput::default(),
+        )
+        .unwrap();
+        assert_eq!(delta.token_delta, 0);
+        assert_eq!(delta.after_tokens, proj_report.budget.total_tokens);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_aliased_home_warm_150_skills_is_fast_and_bounded_accesses() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+
+        let long_base = scratch.path().join("runneradmin_long_home");
+        fs::create_dir_all(&long_base).unwrap();
+        let Some(short_base) = skill_identity::windows_short_path_for_test(&long_base) else {
+            eprintln!(
+                "[win83] volume has 8dot3name disabled for {}; skipping live 8.3 probe",
+                long_base.display()
+            );
+            return;
+        };
+
+        let real_home = short_base.join("real-home");
+        let alias_home = short_base.join("alias-home");
+        fs::create_dir_all(&real_home).unwrap();
+        if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
+            junction::create(&real_home, &alias_home).unwrap();
+        }
+        central_repo::set_test_home_dir_override(Some(alias_home.clone()));
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+
+        let central = central_repo::skills_dir();
+        let alias_gemini_dir = alias_home.join(".gemini").join("skills");
+        fs::create_dir_all(&alias_gemini_dir).unwrap();
+        let tid = global_target_id("gemini_cli");
+        insert_target(
+            &store,
+            &tid,
+            TargetKind::GlobalAgent,
+            "gemini_cli",
+            None,
+            None,
+            &alias_gemini_dir,
+            false,
+        );
+
+        for idx in 0..150usize {
+            let slug = format!("skill-{idx:03}");
+            let entry_dir = alias_gemini_dir.join(&slug);
+            write_skill(
+                &entry_dir,
+                &slug,
+                &format!("Win83 aliased home warm benchmark skill {idx:03}"),
+                "",
+            );
+            if idx % 3 == 0 {
+                let cdir = central.join(&slug);
+                write_skill(&cdir, &slug, "Central copy", "");
+                let sid = format!("sk-win83-{idx:03}");
+                insert_skill(&store, &sid, &slug, &cdir);
+                insert_deployment(
+                    &store,
+                    &format!("dep-win83-{idx:03}"),
+                    &sid,
+                    &tid,
+                    &slug,
+                    &entry_dir,
+                    "copy",
+                );
+            }
+            insert_target_entry(
+                &store,
+                &format!("te-win83-{idx:03}"),
+                &tid,
+                &slug,
+                &entry_dir,
+                OwnershipClass::AgentAuthored,
+            );
+        }
+
+        let cold =
+            evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        assert_eq!(cold.counts.active_visible, 150);
+
+        let mut warm = {
+            let access_log = skill_identity::FsAccessLogGuard::start();
+            let first_warm =
+                evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+            let warm_accesses = access_log.snapshot();
+            assert!(
+                warm_accesses.len() <= 32,
+                "win83 aliased-home warm 150-skill pass must not re-walk per-skill ancestors; got {} accesses (sample={:?})",
+                warm_accesses.len(),
+                &warm_accesses[..warm_accesses.len().min(20)]
+            );
+            first_warm
+        };
+
+        let mut min_warm = std::time::Duration::MAX;
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            let report =
+                evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+            let elapsed = start.elapsed();
+            if elapsed < min_warm {
+                min_warm = elapsed;
+            }
+            warm = report;
+        }
+
+        eprintln!(
+            "[win83_aliased_home_150_skills] min_warm={:.3}ms entries={}",
+            min_warm.as_secs_f64() * 1000.0,
+            warm.entries.len()
+        );
+
+        assert_eq!(warm.counts, cold.counts);
+        assert_eq!(warm.budget, cold.budget);
+        assert_eq!(
+            warm.entries.iter().filter(|e| e.deployment_id.is_some()).count(),
+            50
+        );
+        assert_eq!(
+            warm.entries.iter().filter(|e| e.target_entry_id.is_some()).count(),
+            150
+        );
+        assert!(
+            min_warm < std::time::Duration::from_millis(25),
+            "win83 aliased-home warm 150-skill evaluation took {:.3}ms (expected <25ms)",
+            min_warm.as_secs_f64() * 1000.0
+        );
+
+        write_skill(
+            &alias_gemini_dir.join("skill-017"),
+            "skill-017",
+            "Significantly longer updated description to prove immediate cache invalidation through 8.3 aliased home",
+            "",
+        );
+        let after_edit =
+            evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        assert!(after_edit.budget.total_tokens > warm.budget.total_tokens);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_compare_effective_skill_paths_rejects_interior_nul_without_probes() {
+        let scratch = Scratch::new();
+        let long_skill = scratch.path().join("runneradmin_compare_skill");
+        let tilde_skill = scratch.path().join("my~compare-skill");
+        fs::create_dir_all(&long_skill).unwrap();
+        fs::create_dir_all(&tilde_skill).unwrap();
+        write_skill(&long_skill, "runneradmin-skill", "Valid skill", "");
+        write_skill(&tilde_skill, "tilde-skill", "Valid tilde skill", "");
+
+        let short_skill =
+            skill_identity::windows_short_path_for_test(&long_skill).unwrap_or_else(|| long_skill.clone());
+        let bad_short = format!("{}\0suffix", short_skill.display());
+        let bad_tilde = format!("{}\0suffix", tilde_skill.display());
+
+        let fs_log = skill_identity::FsAccessLogGuard::start();
+        let compared = compare_effective_skill_paths(&bad_short, &bad_tilde).unwrap();
+        let probed = fs_log.snapshot();
+
+        assert!(
+            !compared.left_exists && !compared.right_exists,
+            "interior NUL paths must not resolve to existing skill directories: {compared:?}"
+        );
+        assert!(!compared.identical_content);
+        assert_eq!(compared.comparison_status, "incomplete");
+        assert!(
+            compared
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.to_ascii_lowercase().contains("nul")),
+            "expected NUL invalid-input warning, got {:?}",
+            compared.warning
+        );
+        assert!(
+            probed.is_empty(),
+            "compare_effective_skill_paths must issue 0 FS probes on interior NUL paths: {probed:?}"
+        );
+    }
 }
