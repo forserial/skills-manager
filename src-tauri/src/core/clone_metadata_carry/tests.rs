@@ -19,17 +19,31 @@ use crate::core::{central_repo, git_backup};
 const SCHEMA: &[u8] =
     b"{\n  \"schema_version\": 1,\n  \"app_min_version\": \"2.0.0\",\n  \"created_by\": \"skills-manager\"\n}\n";
 
+struct TestOverridesGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl TestOverridesGuard {
+    fn acquire() -> Self {
+        Self {
+            _lock: central_repo::test_base_dir_lock(),
+        }
+    }
+}
+
+impl Drop for TestOverridesGuard {
+    fn drop(&mut self) {
+        central_repo::set_test_base_dir_override(None);
+        central_repo::set_test_home_dir_override(None);
+        central_repo::set_test_config_path_override(None);
+    }
+}
+
 struct Env {
-    _guard: std::sync::MutexGuard<'static, ()>,
     tmp: tempfile::TempDir,
     remote: PathBuf,
     seed: PathBuf,
-}
-
-impl Drop for Env {
-    fn drop(&mut self) {
-        central_repo::set_test_base_dir_override(None);
-    }
+    _guard: TestOverridesGuard,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -49,7 +63,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn setup() -> Env {
-    let guard = central_repo::test_base_dir_lock();
+    let guard = TestOverridesGuard::acquire();
     let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("remote.git");
     let seed = tmp.path().join("seed");
@@ -58,10 +72,10 @@ fn setup() -> Env {
     git(&seed, &["init", "-b", "main"]);
     git(&seed, &["remote", "add", "origin", remote.to_str().unwrap()]);
     Env {
-        _guard: guard,
         tmp,
         remote,
         seed,
+        _guard: guard,
     }
 }
 
@@ -83,6 +97,8 @@ impl Env {
         let base = self.tmp.path().join("local");
         let skills = base.join("skills");
         std::fs::create_dir_all(&skills).unwrap();
+        central_repo::set_test_home_dir_override(Some(self.tmp.path().join("home")));
+        central_repo::set_test_config_path_override(Some(self.tmp.path().join("config/repo.json")));
         central_repo::set_test_base_dir_override(Some(base.clone()));
         let store = SkillStore::new(&base.join("db.sqlite")).unwrap();
         Local { skills, store }
@@ -540,4 +556,484 @@ fn a_reclone_carries_local_only_records_too() {
     assert_eq!(local.ids_at("solo"), vec!["solo-d".to_string()]);
     assert!(local.fork_file(ForkConcern::Watch, "solo-d").is_some());
     assert_eq!(local.ids_at("shared"), vec!["shared-a".to_string()]);
+}
+
+/// First-connect clone carries `fork-preset-includes.<id>.json` files and
+/// remaps local preset IDs when a local preset merges by name into a remote one.
+#[test]
+fn first_connect_by_clone_carries_and_remaps_preset_includes() {
+    let env = setup();
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (".skills-manager/skills/shared-a.json", skill_meta("shared-a", "shared")),
+        (".skills-manager/scenarios/core-a.json", preset_meta("core-a", "Core")),
+        (
+            ".skills-manager/scenario-skills/core-a/shared-a.json",
+            member_meta("core-a", "shared-a", 0),
+        ),
+    ]);
+
+    let local = env.local();
+    local.add_skill("shared-d", "shared", None);
+    local.add_skill("solo-d", "solo", None);
+    // Local has "Core" under id `core-d` (collides by name with remote `core-a`)
+    // and local-only "Persona" (`persona-d`) which includes `core-d`.
+    local.add_preset("core-d", "Core", &["shared-d"]);
+    local.add_preset("persona-d", "Persona", &["solo-d"]);
+    crate::core::preset_composition::add_preset_include(&local.store, "persona-d", "core-d")
+        .unwrap();
+    local.write_metadata();
+
+    local.connect_by_clone(env.remote_url()).unwrap();
+
+    // After clone + reindex, `persona-d` must include `core-a` (remapped from `core-d`).
+    let includes =
+        crate::core::preset_composition::list_preset_includes(&local.store, "persona-d").unwrap();
+    assert_eq!(includes.len(), 1);
+    assert_eq!(includes[0].included_preset_id, "core-a");
+
+    let effective: BTreeSet<String> =
+        crate::core::preset_composition::resolve_preset_effective_skills(&local.store, "persona-d")
+            .unwrap()
+            .into_iter()
+            .collect();
+    assert_eq!(effective, set(&["solo-d", "shared-a"]));
+}
+
+/// AGY-W9-W1-6 + CODEX-W9-W1-18: clone fails closed (rolling back cleanly) when
+/// merging local children into an unreadable destination `fork-preset-includes`
+/// file, and retrying after repairing the destination carries the child once.
+#[test]
+fn r1_agy6_codex18_clone_refuses_unreadable_dest_composition_and_recovers_on_retry() {
+    let env = setup();
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (".skills-manager/skills/shared-a.json", skill_meta("shared-a", "shared")),
+        (".skills-manager/scenarios/work-a.json", preset_meta("work-a", "Work")),
+        (
+            ".skills-manager/scenario-skills/work-a/shared-a.json",
+            member_meta("work-a", "shared-a", 0),
+        ),
+        (
+            ".skills-manager/fork-preset-includes.work-a.json",
+            b"{ not valid json".to_vec(),
+        ),
+    ]);
+
+    let local = env.local();
+    local.add_skill("shared-d", "shared", None);
+    local.add_skill("solo-d", "solo", None);
+    local.add_preset("work-d", "Work", &["shared-d"]);
+    local.add_preset("child-d", "Local Child", &["solo-d"]);
+    crate::core::preset_composition::add_preset_include(&local.store, "work-d", "child-d")
+        .unwrap();
+    local.write_metadata();
+
+    let err = local.connect_by_clone(env.remote_url()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unreadable clone file"),
+        "expected unreadable clone composition error, got: {err:#}"
+    );
+    // Rollback preserved local library and local includes cleanly.
+    assert!(!local.skills.join(".git").exists());
+    assert_eq!(
+        crate::core::preset_composition::list_preset_includes(&local.store, "work-d")
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Repair remote file and retry: carries child-d onto remapped work-a exactly once.
+    env.remote_holds(&[(
+        ".skills-manager/fork-preset-includes.work-a.json",
+        br#"{"schema_version":1,"preset_id":"work-a","includes":[]}"#.to_vec(),
+    )]);
+    local.connect_by_clone(env.remote_url()).unwrap();
+    let carried =
+        crate::core::preset_composition::list_preset_includes(&local.store, "work-a").unwrap();
+    assert_eq!(carried.len(), 1);
+    assert_eq!(carried[0].included_preset_id, "child-d");
+}
+
+/// CODEX-W9-W1-20: first-connect clone preserves device-local
+/// `target_preset_bindings` and `target_preset_exclusions` across same-name
+/// preset ID remapping and same-folder skill ID remapping without writing them
+/// into `.skills-manager/`.
+#[test]
+fn r1_codex20_first_connect_clone_preserves_local_bindings_and_exclusions_across_id_remap() {
+    let env = setup();
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (".skills-manager/skills/shared-a.json", skill_meta("shared-a", "shared")),
+        (".skills-manager/scenarios/work-a.json", preset_meta("work-a", "Work")),
+        (
+            ".skills-manager/scenario-skills/work-a/shared-a.json",
+            member_meta("work-a", "shared-a", 0),
+        ),
+    ]);
+
+    let local = env.local();
+    local.add_skill("shared-d", "shared", None);
+    local.add_preset("work-d", "Work", &["shared-d"]);
+
+    let agent_dir = env.tmp.path().join("local-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let target = crate::core::target_registry::DeploymentTargetRecord {
+        id: crate::core::target_registry::global_target_id("clone_policy_agent"),
+        kind: crate::core::target_registry::TargetKind::GlobalAgent,
+        agent_key: "clone_policy_agent".into(),
+        instance_key: None,
+        project_id: None,
+        display_name: "Clone Policy Agent".into(),
+        skills_dir: agent_dir.to_string_lossy().to_string(),
+        disabled_dir: None,
+        recursive_scan: false,
+        sync_mode_override: None,
+        auto_link_identical: false,
+        discovery_source: "manual".into(),
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    local.store.upsert_deployment_target(&target).unwrap();
+    crate::core::preset_bindings::bind_preset_to_target(&local.store, &target.id, "work-d")
+        .unwrap();
+    crate::core::preset_bindings::set_target_skill_exclusion(
+        &local.store,
+        &target.id,
+        "shared-d",
+        true,
+        Some("keep off this host"),
+    )
+    .unwrap();
+    local.write_metadata();
+
+    local.connect_by_clone(env.remote_url()).unwrap();
+
+    // Local policy survived ID remapping: work-d -> work-a, shared-d -> shared-a.
+    let bindings =
+        crate::core::preset_bindings::list_target_preset_bindings(&local.store, Some(&target.id), None)
+            .unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].preset_id, "work-a");
+
+    let exclusions =
+        crate::core::preset_bindings::list_target_preset_exclusions(&local.store, Some(&target.id))
+            .unwrap();
+    assert_eq!(exclusions.len(), 1);
+    assert_eq!(exclusions[0].skill_id, "shared-a");
+    assert_eq!(exclusions[0].reason.as_deref(), Some("keep off this host"));
+
+    // Repeat reconciliation preserves them once and writes zero binding files into `.skills-manager/`.
+    crate::commands::git_backup::reconcile_skills_index_unlocked(&local.store).unwrap();
+    assert_eq!(
+        crate::core::preset_bindings::list_target_preset_bindings(&local.store, Some(&target.id), None)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        crate::core::preset_bindings::list_target_preset_exclusions(&local.store, Some(&target.id))
+            .unwrap()
+            .len(),
+        1
+    );
+    for entry in walkdir::WalkDir::new(local.skills.join(".skills-manager")) {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(!name.contains("binding") && !name.contains("exclusion"), "leaked {name}");
+    }
+}
+
+/// Repair-Delta #2 (Item C): an ordinary `reindex_from_metadata` pull where a
+/// bound preset `id-old` ("Ops") was deleted and an unrelated preset `id-new`
+/// ("Ops") was created MUST NOT transfer `id-old`'s local target binding to
+/// `id-new`.
+#[test]
+fn r2_item_c_ordinary_reindex_same_name_delete_recreate_does_not_transfer_binding() {
+    let env = setup();
+    let local = env.local();
+    local.add_skill("s-ops", "s-ops", None);
+    local.add_preset("id-old", "Ops", &["s-ops"]);
+
+    let agent_dir = env.tmp.path().join("ops-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let target = crate::core::target_registry::DeploymentTargetRecord {
+        id: crate::core::target_registry::global_target_id("ops_agent"),
+        kind: crate::core::target_registry::TargetKind::GlobalAgent,
+        agent_key: "ops_agent".into(),
+        instance_key: None,
+        project_id: None,
+        display_name: "Ops Agent".into(),
+        skills_dir: agent_dir.to_string_lossy().to_string(),
+        disabled_dir: None,
+        recursive_scan: false,
+        sync_mode_override: None,
+        auto_link_identical: false,
+        discovery_source: "manual".into(),
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    local.store.upsert_deployment_target(&target).unwrap();
+    crate::core::preset_bindings::bind_preset_to_target(&local.store, &target.id, "id-old")
+        .unwrap();
+    local.write_metadata();
+
+    // Simulate an ordinary remote pull that deleted `id-old` ("Ops") and added
+    // a brand-new unrelated preset `id-new` ("Ops") without any first-connect clone.
+    let meta = local.skills.join(".skills-manager");
+    std::fs::remove_file(meta.join("scenarios").join("id-old.json")).unwrap();
+    let old_ss_dir = meta.join("scenario-skills").join("id-old");
+    if old_ss_dir.exists() {
+        std::fs::remove_dir_all(&old_ss_dir).unwrap();
+    }
+    std::fs::write(
+        meta.join("scenarios").join("id-new.json"),
+        preset_meta("id-new", "Ops"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(meta.join("scenario-skills").join("id-new")).unwrap();
+    std::fs::write(
+        meta.join("scenario-skills")
+            .join("id-new")
+            .join("s-ops.json"),
+        member_meta("id-new", "s-ops", 0),
+    )
+    .unwrap();
+
+    crate::core::sync_metadata::reindex_from_metadata(&local.store).unwrap();
+
+    let scenarios = local.store.get_all_scenarios().unwrap();
+    assert!(scenarios.iter().any(|s| s.id == "id-new"));
+    assert!(!scenarios.iter().any(|s| s.id == "id-old"));
+    let bindings =
+        crate::core::preset_bindings::list_target_preset_bindings(&local.store, Some(&target.id), None)
+            .unwrap();
+    assert!(
+        bindings.is_empty(),
+        "ordinary reindex must NEVER transfer binding from deleted id-old to unrelated same-name id-new: {bindings:?}"
+    );
+}
+
+/// Item C: a failed sidecar write for confirmed clone ID remaps rolls back
+/// `clone_into_unlocked` cleanly (preserving the local library and local policy),
+/// and retrying once writable carries bindings and exclusions cleanly.
+#[test]
+fn r2_item_c_sidecar_write_failure_rolls_back_clone_and_retry_carries_policy() {
+    let env = setup();
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (".skills-manager/skills/shared-a.json", skill_meta("shared-a", "shared")),
+        (".skills-manager/scenarios/work-a.json", preset_meta("work-a", "Work")),
+        (
+            ".skills-manager/scenario-skills/work-a/shared-a.json",
+            member_meta("work-a", "shared-a", 0),
+        ),
+    ]);
+
+    let local = env.local();
+    local.add_skill("shared-d", "shared", None);
+    local.add_preset("work-d", "Work", &["shared-d"]);
+
+    let agent_dir = env.tmp.path().join("sidecar-fail-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let target = crate::core::target_registry::DeploymentTargetRecord {
+        id: crate::core::target_registry::global_target_id("sidecar_fail_agent"),
+        kind: crate::core::target_registry::TargetKind::GlobalAgent,
+        agent_key: "sidecar_fail_agent".into(),
+        instance_key: None,
+        project_id: None,
+        display_name: "Sidecar Fail Agent".into(),
+        skills_dir: agent_dir.to_string_lossy().to_string(),
+        disabled_dir: None,
+        recursive_scan: false,
+        sync_mode_override: None,
+        auto_link_identical: false,
+        discovery_source: "manual".into(),
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    local.store.upsert_deployment_target(&target).unwrap();
+    crate::core::preset_bindings::bind_preset_to_target(&local.store, &target.id, "work-d")
+        .unwrap();
+    crate::core::preset_bindings::set_target_skill_exclusion(
+        &local.store,
+        &target.id,
+        "shared-d",
+        true,
+        Some("local rule"),
+    )
+    .unwrap();
+    local.write_metadata();
+
+    // Inject sidecar write failure by placing a directory at the unified sidecar path.
+    let sidecar_path = super::pending_clone_id_remaps_path();
+    std::fs::create_dir_all(&sidecar_path).unwrap();
+
+    let err = local.connect_by_clone(env.remote_url()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Failed to persist confirmed clone ID remaps"),
+        "expected sidecar write failure, got: {err:#}"
+    );
+    // Rollback kept the local library intact (not converted to a git clone) and
+    // preserved local target bindings and exclusions untouched!
+    assert!(!local.skills.join(".git").exists());
+    assert!(local.skills.join("shared/SKILL.md").is_file());
+    assert_eq!(
+        crate::core::preset_bindings::list_target_preset_bindings(
+            &local.store,
+            Some(&target.id),
+            None
+        )
+        .unwrap()[0]
+            .preset_id,
+        "work-d"
+    );
+    assert_eq!(
+        crate::core::preset_bindings::list_target_preset_exclusions(
+            &local.store,
+            Some(&target.id)
+        )
+        .unwrap()[0]
+            .skill_id,
+        "shared-d"
+    );
+
+    // Clear the injected obstacle and retry: clone succeeds and carries local policy once.
+    std::fs::remove_dir_all(&sidecar_path).unwrap();
+    local.connect_by_clone(env.remote_url()).unwrap();
+    let bindings = crate::core::preset_bindings::list_target_preset_bindings(
+        &local.store,
+        Some(&target.id),
+        None,
+    )
+    .unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].preset_id, "work-a");
+    let exclusions = crate::core::preset_bindings::list_target_preset_exclusions(
+        &local.store,
+        Some(&target.id),
+    )
+    .unwrap();
+    assert_eq!(exclusions.len(), 1);
+    assert_eq!(exclusions[0].skill_id, "shared-a");
+    assert_eq!(exclusions[0].reason.as_deref(), Some("local rule"));
+    assert!(!sidecar_path.exists());
+}
+
+/// Item C: in external-store layouts (`skills_dir.parent() != central_repo::base_dir()`),
+/// producer and consumer share `central_repo::base_dir()/.skills-manager.clone-id-remaps.json`
+/// so local bindings and exclusions survive first-connect clone ID remapping.
+#[test]
+fn r2_item_c_external_store_layout_uses_unified_base_dir_sidecar() {
+    struct ExternalSkillsOverrideGuard;
+    impl Drop for ExternalSkillsOverrideGuard {
+        fn drop(&mut self) {
+            central_repo::set_runtime_skills_dir_override(None);
+        }
+    }
+
+    let env = setup();
+    let ext_base = env.tmp.path().join("external-base");
+    let ext_parent = env.tmp.path().join("external-workspace");
+    let ext_skills = ext_parent.join("my-skills-root");
+    std::fs::create_dir_all(&ext_base).unwrap();
+    std::fs::create_dir_all(&ext_skills).unwrap();
+    central_repo::set_test_home_dir_override(Some(env.tmp.path().join("home")));
+    central_repo::set_test_config_path_override(Some(env.tmp.path().join("config/repo.json")));
+    central_repo::set_test_base_dir_override(Some(ext_base.clone()));
+    let _ext_guard = ExternalSkillsOverrideGuard;
+    central_repo::set_runtime_skills_dir_override(Some(ext_skills.clone()));
+
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (".skills-manager/skills/shared-a.json", skill_meta("shared-a", "shared")),
+        (".skills-manager/scenarios/work-a.json", preset_meta("work-a", "Work")),
+        (
+            ".skills-manager/scenario-skills/work-a/shared-a.json",
+            member_meta("work-a", "shared-a", 0),
+        ),
+    ]);
+
+    let store = SkillStore::new(&central_repo::db_path()).unwrap();
+    let local = Local {
+        skills: ext_skills.clone(),
+        store,
+    };
+    assert_ne!(
+        ext_skills.parent().unwrap(),
+        central_repo::base_dir().as_path(),
+        "external-store layout must place skills_dir outside central_repo::base_dir()"
+    );
+    local.add_skill("shared-d", "shared", None);
+    local.add_preset("work-d", "Work", &["shared-d"]);
+
+    let agent_dir = env.tmp.path().join("ext-agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let target = crate::core::target_registry::DeploymentTargetRecord {
+        id: crate::core::target_registry::global_target_id("ext_agent"),
+        kind: crate::core::target_registry::TargetKind::GlobalAgent,
+        agent_key: "ext_agent".into(),
+        instance_key: None,
+        project_id: None,
+        display_name: "External Store Agent".into(),
+        skills_dir: agent_dir.to_string_lossy().to_string(),
+        disabled_dir: None,
+        recursive_scan: false,
+        sync_mode_override: None,
+        auto_link_identical: false,
+        discovery_source: "manual".into(),
+        enabled: true,
+        hidden: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    local.store.upsert_deployment_target(&target).unwrap();
+    crate::core::preset_bindings::bind_preset_to_target(&local.store, &target.id, "work-d")
+        .unwrap();
+    crate::core::preset_bindings::set_target_skill_exclusion(
+        &local.store,
+        &target.id,
+        "shared-d",
+        true,
+        Some("ext keep off"),
+    )
+    .unwrap();
+    local.write_metadata();
+
+    local.connect_by_clone(env.remote_url()).unwrap();
+
+    assert!(
+        !ext_parent.join(".skills-manager.clone-id-remaps.json").exists(),
+        "sidecar must NEVER be written beside external skills_dir.parent()"
+    );
+    assert!(
+        !super::pending_clone_id_remaps_path().exists(),
+        "unified base_dir sidecar must be consumed cleanly after reindex"
+    );
+    let bindings = crate::core::preset_bindings::list_target_preset_bindings(
+        &local.store,
+        Some(&target.id),
+        None,
+    )
+    .unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].preset_id, "work-a");
+    let exclusions = crate::core::preset_bindings::list_target_preset_exclusions(
+        &local.store,
+        Some(&target.id),
+    )
+    .unwrap();
+    assert_eq!(exclusions.len(), 1);
+    assert_eq!(exclusions[0].skill_id, "shared-a");
+    assert_eq!(exclusions[0].reason.as_deref(), Some("ext keep off"));
 }

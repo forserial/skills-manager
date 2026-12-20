@@ -8,7 +8,7 @@ use super::{
     audit_log::AuditDraft,
     central_repo, content_hash, copy_journal,
     error::{AppError, TargetConflictDetail},
-    skill_store::{ScenarioRecord, SkillStore, SkillTargetRecord},
+    skill_store::{SkillStore, SkillTargetRecord},
     sync_engine, sync_metadata, tool_adapters,
     tool_service,
 };
@@ -76,9 +76,14 @@ pub fn collect_scenario_sync_targets(
     store: &SkillStore,
     scenario_id: &str,
 ) -> Result<Vec<ScenarioSyncTarget>, AppError> {
-    let skills = store
-        .get_skills_for_scenario(scenario_id)
-        .map_err(AppError::db)?;
+    let effective_ids =
+        super::preset_composition::resolve_preset_effective_skills(store, scenario_id)?;
+    let mut skills = Vec::with_capacity(effective_ids.len());
+    for sid in effective_ids {
+        if let Some(skill) = store.get_skill_by_id(&sid).map_err(AppError::db)? {
+            skills.push(skill);
+        }
+    }
     let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
     let existing_targets = store.get_all_targets().map_err(AppError::db)?;
     let mut targets = Vec::new();
@@ -1856,9 +1861,8 @@ pub fn unsync_obsolete_scenario_targets(
         })
         .collect();
 
-    let old_skill_ids = store
-        .get_skill_ids_for_scenario(old_scenario_id)
-        .map_err(AppError::db)?;
+    let old_skill_ids =
+        super::preset_composition::resolve_preset_effective_skills(store, old_scenario_id)?;
     for skill_id in &old_skill_ids {
         let targets = store.get_targets_for_skill(skill_id).unwrap_or_default();
         for target in &targets {
@@ -1887,9 +1891,8 @@ pub fn unsync_obsolete_scenario_targets(
 }
 
 pub fn unsync_scenario_skills(store: &SkillStore, scenario_id: &str) -> Result<(), AppError> {
-    let skill_ids = store
-        .get_skill_ids_for_scenario(scenario_id)
-        .map_err(AppError::db)?;
+    let skill_ids =
+        super::preset_composition::resolve_preset_effective_skills(store, scenario_id)?;
 
     for skill_id in &skill_ids {
         let targets = store.get_targets_for_skill(skill_id).unwrap_or_default();
@@ -1916,10 +1919,15 @@ pub fn sync_scenario_skills(
     sync_desired_targets(store, &desired_targets)
 }
 
+/// Legacy deprecated exclusive preset apply shim serialized under `RepoLock`
+/// (`sm-4bv`). Resolves effective (composed) skills, deploys them, and keeps
+/// `active_scenario` empty so startup auto-sync never re-deploys them in `v12`.
 pub fn apply_scenario_to_default(
     store: &SkillStore,
     scenario_id: &str,
 ) -> Result<Vec<TargetConflict>, AppError> {
+    let _lock = super::repo_lock::RepoLock::acquire_foreground("apply preset to default")
+        .map_err(AppError::db)?;
     ensure_scenario_exists(store, scenario_id)?;
     let desired_targets = collect_scenario_sync_targets(store, scenario_id)?;
 
@@ -1929,8 +1937,21 @@ pub fn apply_scenario_to_default(
         }
     }
 
-    store.set_active_scenario(scenario_id).map_err(AppError::db)?;
+    // Track 2 Decision 4: never leave `active_scenario` populated in v12.
+    store.clear_active_scenario().map_err(AppError::db)?;
     sync_desired_targets(store, &desired_targets)
+}
+
+/// Legacy deprecated preset deactivate shim serialized under `RepoLock` (`sm-4bv`).
+pub fn deactivate_active_scenario(store: &SkillStore, scenario_id: &str) -> Result<(), AppError> {
+    let _lock = super::repo_lock::RepoLock::acquire_foreground("deactivate preset")
+        .map_err(AppError::db)?;
+    ensure_scenario_exists(store, scenario_id)?;
+    unsync_scenario_skills(store, scenario_id)?;
+    store
+        .clear_active_scenario_if(scenario_id)
+        .map_err(AppError::db)?;
+    Ok(())
 }
 
 pub fn sync_skill_to_active_scenario(
@@ -2097,84 +2118,22 @@ pub fn sync_skill_to_active_scenario(
 }
 
 pub fn ensure_default_startup_scenario(store: &SkillStore) -> Result<(), AppError> {
-    if super::startup_preset::must_stay_without_active_preset(store)? {
-        return Ok(()); // sm-m4g: opening a library never chooses a preset
-    }
-    let mut scenarios = store.get_all_scenarios().map_err(AppError::db)?;
-    if scenarios.is_empty() {
-        let now = chrono::Utc::now().timestamp_millis();
-        let default_scenario = ScenarioRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: "Default".to_string(),
-            description: Some("Default startup scenario".to_string()),
-            icon: None,
-            sort_order: 0,
-            created_at: now,
-            updated_at: now,
-        };
-        store.insert_scenario(&default_scenario).map_err(AppError::db)?;
-        scenarios.push(default_scenario);
-    }
-
-    // Startup restores whatever preset was last active; there is no separate
-    // "default startup preset" setting to override it.
-    let current_active = store.get_active_scenario_id().map_err(AppError::db)?;
-
-    let desired_active = current_active
-        .clone()
-        .filter(|id| scenarios.iter().any(|scenario| scenario.id == *id))
-        .unwrap_or_else(|| scenarios[0].id.clone());
-
-    if current_active.as_deref() != Some(desired_active.as_str()) {
-        if let Some(old_active) = current_active.as_deref() {
-            unsync_scenario_skills(store, old_active)?;
-        }
-        store
-            .set_active_scenario(&desired_active)
-            .map_err(AppError::db)?;
-    }
-
-    // Startup policy: a collision must never stop the app from launching. The
-    // colliding skill simply is not deployed, its content is untouched, and the
-    // workspace view shows it as not synced.
-    let refusals = sync_scenario_skills(store, &desired_active)?;
-    for refusal in &refusals {
-        log::warn!("startup sync skipped a target: {refusal}");
+    // sm-0c6 / Track 2 Decision 4: opening a library never activates or
+    // auto-deploys a preset. A genuinely brand-new empty library atomically
+    // receives one unselected "Default" preset.
+    if super::startup_preset::should_seed_default_preset(store)? {
+        let _ = store.seed_default_scenario_if_empty().map_err(AppError::db)?;
     }
     Ok(())
 }
 
 pub fn ensure_cli_scenario_state(store: &SkillStore) -> Result<(), AppError> {
-    if super::startup_preset::must_stay_without_active_preset(store)? {
-        return Ok(()); // sm-m4g: opening a library never chooses a preset
+    // sm-0c6 / Track 2 Decision 4: same atomic unselected "Default" seed as
+    // desktop startup, with zero active_scenario mutation.
+    if super::startup_preset::should_seed_default_preset(store)? {
+        let _ = store.seed_default_scenario_if_empty().map_err(AppError::db)?;
     }
-    let mut scenarios = store.get_all_scenarios().map_err(AppError::db)?;
-    if scenarios.is_empty() {
-        let now = chrono::Utc::now().timestamp_millis();
-        let default_scenario = ScenarioRecord {
-            id: uuid::Uuid::new_v4().to_string(),
-            name: "Default".to_string(),
-            description: Some("Default startup scenario".to_string()),
-            icon: None,
-            sort_order: 0,
-            created_at: now,
-            updated_at: now,
-        };
-        store.insert_scenario(&default_scenario).map_err(AppError::db)?;
-        scenarios.push(default_scenario);
-    }
-
-    let current_active = store.get_active_scenario_id().map_err(AppError::db)?;
-    if current_active
-        .as_deref()
-        .is_some_and(|id| scenarios.iter().any(|scenario| scenario.id == id))
-    {
-        return Ok(());
-    }
-
-    store
-        .set_active_scenario(&scenarios[0].id)
-        .map_err(AppError::db)
+    Ok(())
 }
 
 pub fn restore_all_skills_sync_included(store: &SkillStore) -> Result<bool, AppError> {
@@ -2455,95 +2414,6 @@ pub fn set_active_preset_tool_toggles(
         set_active_preset_tool_toggles_unlocked_inner(store, &active_id, &filtered, tool_keys, enabled)
     })
     .map_err(AppError::db)
-}
-
-/// Metadata handle returned by [`set_active_preset_tool_toggle_in_conn`] so
-/// the caller can flush the active scenario's `.skills-manager/` YAML file
-/// after the SQLite transaction commits while still holding `RepoLock` (`R2-10`).
-#[derive(Debug, Clone)]
-pub(crate) struct ActivePresetToggleWrite {
-    pub scenario_id: String,
-    pub skill_id: String,
-    pub tool_key: String,
-}
-
-/// Update the active preset's `scenario_skill_tools` toggle directly on the
-/// caller's SQLite transaction (`&rusqlite::Connection`) so any SQLite failure
-/// rolls back the deployment/undeployment atomically (`R2-10`).
-///
-/// Returns `Ok(Some(..))` when `skill_id` belongs to the active preset and its
-/// toggle row was updated (caller should flush scenario YAML via
-/// [`flush_active_preset_toggle_metadata_unlocked`] after commit).
-pub(crate) fn set_active_preset_tool_toggle_in_conn(
-    conn: &rusqlite::Connection,
-    adapter_keys: &[String],
-    skill_id: &str,
-    tool_key: &str,
-    enabled: bool,
-) -> rusqlite::Result<Option<ActivePresetToggleWrite>> {
-    let Some(active_id) = SkillStore::get_active_scenario_id_in_conn(conn)? else {
-        return Ok(None);
-    };
-    if !SkillStore::is_skill_in_scenario_in_conn(conn, &active_id, skill_id)? {
-        return Ok(None);
-    }
-    SkillStore::ensure_scenario_skill_tool_defaults_in_conn(
-        conn,
-        &active_id,
-        skill_id,
-        adapter_keys,
-    )?;
-    SkillStore::set_scenario_skill_tool_enabled_in_conn(
-        conn, &active_id, skill_id, tool_key, enabled,
-    )?;
-    Ok(Some(ActivePresetToggleWrite {
-        scenario_id: active_id,
-        skill_id: skill_id.to_string(),
-        tool_key: tool_key.to_string(),
-    }))
-}
-
-/// Flush the `.skills-manager/` scenario YAML file for an already-committed
-/// [`ActivePresetToggleWrite`] while the caller holds `RepoLock` (`R2-10`).
-pub(crate) fn flush_active_preset_toggle_metadata_unlocked(
-    store: &SkillStore,
-    write: &ActivePresetToggleWrite,
-) -> Result<(), AppError> {
-    sync_metadata::write_scenario_skill_unlocked(
-        store,
-        &write.scenario_id,
-        &write.skill_id,
-        std::slice::from_ref(&write.tool_key),
-    )
-    .map_err(AppError::db)
-}
-
-/// Lock-aware variant of [`set_active_preset_tool_toggles`] for callers that
-/// already hold `RepoLock` (e.g., via `TargetMutationLock`), preventing
-/// recursive `RepoLock` re-acquisition.
-#[allow(dead_code)]
-pub(crate) fn set_active_preset_tool_toggles_unlocked(
-    store: &SkillStore,
-    skill_ids: &[String],
-    tool_keys: &[String],
-    enabled: bool,
-) -> Result<(), AppError> {
-    let Ok(Some(active_id)) = store.get_active_scenario_id() else {
-        return Ok(());
-    };
-    let members = store
-        .get_skill_ids_for_scenario(&active_id)
-        .map_err(AppError::db)?;
-    let filtered: Vec<String> = skill_ids
-        .iter()
-        .filter(|id| members.contains(*id))
-        .cloned()
-        .collect();
-    if filtered.is_empty() || tool_keys.is_empty() {
-        return Ok(());
-    }
-    set_active_preset_tool_toggles_unlocked_inner(store, &active_id, &filtered, tool_keys, enabled)
-        .map_err(AppError::db)
 }
 
 fn set_active_preset_tool_toggles_unlocked_inner(
@@ -3748,5 +3618,123 @@ mod skip_check_mode_tests {
     fn unknown_existing_mode_is_incompatible() {
         assert!(skip_check_mode("garbage", SyncMode::Symlink).is_none());
         assert!(skip_check_mode("", SyncMode::Copy).is_none());
+    }
+
+    #[test]
+    fn apply_scenario_to_default_deploys_composed_skills_and_leaves_active_empty() {
+        // RAII guard ensures overrides clear on panic unwind and the mutex
+        // releases ONLY after `store` and `tmp` have dropped (`AGY-W9-W1-7`, `CODEX-W9-W1-15`).
+        struct ScopedGuard {
+            tmp: tempfile::TempDir,
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for ScopedGuard {
+            fn drop(&mut self) {
+                crate::core::central_repo::set_test_base_dir_override(None);
+                crate::core::central_repo::set_test_home_dir_override(None);
+                crate::core::central_repo::set_test_config_path_override(None);
+            }
+        }
+
+        let lock = crate::core::central_repo::test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = ScopedGuard { tmp, _lock: lock };
+        crate::core::central_repo::set_test_home_dir_override(Some(guard.tmp.path().join("home")));
+        crate::core::central_repo::set_test_config_path_override(Some(
+            guard.tmp.path().join("config/repo.json"),
+        ));
+        crate::core::central_repo::set_test_base_dir_override(Some(
+            guard.tmp.path().join("library"),
+        ));
+        std::fs::create_dir_all(crate::core::central_repo::skills_dir()).unwrap();
+
+        let store =
+            crate::core::skill_store::SkillStore::new(&crate::core::central_repo::db_path())
+                .unwrap();
+        let agent_dir = guard.tmp.path().join("agent-skills");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let custom_tools = vec![crate::core::tool_adapters::CustomToolDef {
+            key: "test_composed_agent".to_string(),
+            display_name: "Test Composed Agent".to_string(),
+            skills_dir: agent_dir.to_string_lossy().to_string(),
+            project_relative_skills_dir: None,
+            category: Default::default(),
+            icon: None,
+        }];
+        let disabled_tools: Vec<String> = crate::core::tool_adapters::default_tool_adapters()
+            .into_iter()
+            .map(|a| a.key)
+            .collect();
+        store
+            .set_setting(
+                "custom_tools",
+                &serde_json::to_string(&custom_tools).unwrap(),
+            )
+            .unwrap();
+        store
+            .set_setting(
+                "disabled_tools",
+                &serde_json::to_string(&disabled_tools).unwrap(),
+            )
+            .unwrap();
+
+        for skill in ["core-skill", "leaf-skill"] {
+            let dir = crate::core::central_repo::skills_dir().join(skill);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), format!("---\nname: {skill}\n---\n")).unwrap();
+            store
+                .insert_skill(&crate::core::skill_store::SkillRecord {
+                    id: skill.to_string(),
+                    name: skill.to_string(),
+                    description: None,
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: None,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+
+        for (id, name, skill) in [
+            ("core", "Core", "core-skill"),
+            ("leaf", "Leaf", "leaf-skill"),
+        ] {
+            store
+                .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    description: None,
+                    icon: None,
+                    sort_order: 0,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            store.add_skill_to_scenario(id, skill).unwrap();
+        }
+        crate::core::preset_composition::add_preset_include(&store, "leaf", "core").unwrap();
+
+        let refusals = super::apply_scenario_to_default(&store, "leaf").unwrap();
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(
+            store.get_active_scenario_id().unwrap(),
+            None,
+            "v12 apply_scenario_to_default must keep active_scenario empty"
+        );
+        assert!(agent_dir.join("core-skill").exists());
+        assert!(agent_dir.join("leaf-skill").exists());
+        drop(store);
     }
 }

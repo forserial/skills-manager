@@ -425,9 +425,11 @@ fn deactivate_only_preset_probe() {
     assert_eq!(footprint(&library, &agent_dir), closed);
 }
 
-/// Closing a preset that is not active works as before sm-sxw: its
-/// deployments go, the active preset stays active, and a skill the two share
-/// is deployed again by re-syncing the active preset.
+/// In v12 (`active_scenario` retired), `apply_scenario_to_default` deploys
+/// without leaving a global active preset, so `presets deactivate` removes
+/// only that preset's deployments and reports `active_preset_id: null`.
+/// If a legacy `active_scenario` row is explicitly present on disk, deactivating
+/// another preset still preserves and re-syncs that active preset.
 #[test]
 fn deactivating_another_preset_keeps_the_active_one() {
     run_probe("deactivate_other_preset_probe");
@@ -445,22 +447,41 @@ fn deactivate_other_preset_probe() {
     sync_metadata::write_all_from_db(&library).unwrap();
     apply(&library, "active");
     let open = || app_state::initialize_cli_store().unwrap();
+    assert!(
+        current_preset(&open()).unwrap().is_none(),
+        "v12 apply_scenario_to_default must not leave active_scenario set"
+    );
     run_preset_deployment(&open(), "other", &[], true, false).unwrap();
     assert_eq!(deployed_skills(&library, &agent_dir), ["active-skill", "other-skill"]);
 
+    // With no global active preset in v12, deactivating "other" removes its
+    // deployments (both active-skill and other-skill) and leaves none active.
     let report = deactivate_preset(&open(), "other").unwrap();
-
-    let expected = deactivate_report("other", 1, Some("active"));
+    let expected = deactivate_report("other", 2, None);
     assert_eq!(serde_json::to_value(&report).unwrap(), expected);
-    let current = current_preset(&open()).unwrap().map(|preset| preset.id);
-    assert_eq!(current.as_deref(), Some("active"));
+    assert!(current_preset(&open()).unwrap().is_none());
+    assert!(deployed_skills(&library, &agent_dir).is_empty());
+
+    // Legacy compatibility: if an explicit active_scenario row exists,
+    // deactivating another preset still preserves and re-syncs it.
+    apply(&library, "active");
+    library.set_active_scenario("active").unwrap();
+    run_preset_deployment(&open(), "other", &[], true, false).unwrap();
+    let report_legacy = deactivate_preset(&open(), "other").unwrap();
+    assert_eq!(
+        serde_json::to_value(&report_legacy).unwrap(),
+        deactivate_report("other", 1, Some("active"))
+    );
+    assert_eq!(
+        current_preset(&open()).unwrap().map(|p| p.id).as_deref(),
+        Some("active")
+    );
     assert_eq!(deployed_skills(&library, &agent_dir), ["active-skill"]);
 }
 
-/// sm-sxw: closing the active preset while another client applies a
-/// different one. The close waits for the repo lock and only then reads which
-/// preset is active, so the applied preset stays active and deployed,
-/// including the skill it shares with the closed one.
+/// sm-sxw + sm-4bv: `apply_scenario_to_default` and `deactivate_preset` both
+/// serialize under `RepoLock`, and v12 `apply_scenario_to_default` never leaves
+/// `active_scenario` populated.
 #[test]
 fn deactivating_a_preset_keeps_the_one_another_client_applied_meanwhile() {
     run_probe("deactivate_while_another_applies_probe");
@@ -479,20 +500,105 @@ fn deactivate_while_another_applies_probe() {
     apply(&library, "closed");
     let cli = app_state::initialize_cli_store().unwrap();
 
+    // Verify sm-4bv: apply_scenario_to_default blocks until another thread's RepoLock drops.
+    let holder = RepoLock::acquire_foreground("test lock holder").unwrap();
+    std::thread::scope(|scope| {
+        let apply_handle = scope.spawn(|| apply(&library, "applied"));
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(
+            !apply_handle.is_finished(),
+            "sm-4bv: apply_scenario_to_default must wait for RepoLock"
+        );
+        drop(holder);
+        apply_handle.join().unwrap();
+    });
+    assert!(current_preset(&cli).unwrap().is_none());
+    assert_eq!(
+        deployed_skills(&library, &agent_dir),
+        ["applied-skill", "closed-skill"]
+    );
+
+    // And deactivate_preset likewise waits on RepoLock and removes only "closed"'s skill.
     let other_client = RepoLock::acquire_foreground("another client").unwrap();
     let report = std::thread::scope(|scope| {
         let deactivate = scope.spawn(|| deactivate_preset(&cli, "closed"));
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::thread::sleep(std::time::Duration::from_millis(250));
         assert!(!deactivate.is_finished(), "the close did not wait for the repo lock");
-        apply(&library, "applied");
         drop(other_client);
         deactivate.join().unwrap()
     })
     .unwrap();
 
-    let expected = deactivate_report("closed", 0, Some("applied"));
+    let expected = deactivate_report("closed", 1, None);
     assert_eq!(serde_json::to_value(&report).unwrap(), expected);
-    let current = current_preset(&cli).unwrap().map(|preset| preset.id);
-    assert_eq!(current.as_deref(), Some("applied"));
-    assert_eq!(deployed_skills(&library, &agent_dir), ["applied-skill", "closed-skill"]);
+    assert!(current_preset(&cli).unwrap().is_none());
+    assert_eq!(deployed_skills(&library, &agent_dir), ["applied-skill"]);
+}
+
+/// CODEX-W9-W1-12: `skills sync --preset P --tool T` never populates retired
+/// `active_scenario` on either success or refusal, and only deploys to `T`.
+#[test]
+fn skills_sync_with_preset_and_tool_never_sets_active_preset_sm_w1_12() {
+    run_probe("skills_sync_preset_tool_probe");
+}
+
+#[test]
+#[ignore = "run by skills_sync_with_preset_and_tool_never_sets_active_preset_sm_w1_12 in a child process"]
+fn skills_sync_preset_tool_probe() {
+    let Some(root) = probe_root() else { return };
+    let agent_a = root.join("agent-a");
+    let agent_b = root.join("agent-b");
+    central_repo::set_runtime_base_dir_override(Some(root.join("base")));
+    central_repo::set_runtime_skills_dir_override(Some(root.join("skills")));
+    for dir in [&root.join("base/skills"), &root.join("skills"), &agent_a, &agent_b] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let store = SkillStore::new(&central_repo::db_path()).unwrap();
+    let custom_tools = [
+        tool_adapters::CustomToolDef {
+            key: "agent_a".to_string(),
+            display_name: "Agent A".to_string(),
+            skills_dir: agent_a.to_string_lossy().to_string(),
+            project_relative_skills_dir: None,
+            category: Default::default(),
+            icon: None,
+        },
+        tool_adapters::CustomToolDef {
+            key: "agent_b".to_string(),
+            display_name: "Agent B".to_string(),
+            skills_dir: agent_b.to_string_lossy().to_string(),
+            project_relative_skills_dir: None,
+            category: Default::default(),
+            icon: None,
+        },
+    ];
+    let builtin_tools: Vec<String> = tool_adapters::default_tool_adapters()
+        .into_iter()
+        .map(|adapter| adapter.key)
+        .collect();
+    store
+        .set_setting("custom_tools", &serde_json::to_string(&custom_tools).unwrap())
+        .unwrap();
+    store
+        .set_setting(
+            "disabled_tools",
+            &serde_json::to_string(&builtin_tools).unwrap(),
+        )
+        .unwrap();
+
+    add_preset(&store, "work", 0);
+
+    // 1. Successful tool-filtered sync deploys ONLY to agent_a and keeps active_scenario empty.
+    let report = run_sync(&store, Some("work"), Some("agent_a"), false).unwrap();
+    assert!(report.ok);
+    assert!(current_preset(&store).unwrap().is_none());
+    assert!(agent_a.join("work-skill").exists());
+    assert!(!agent_b.join("work-skill").exists());
+
+    // 2. Refused tool-filtered sync (unmanaged occupant in agent_b) ALSO leaves active_scenario empty.
+    fs::create_dir_all(agent_b.join("work-skill")).unwrap();
+    fs::write(agent_b.join("work-skill").join("SKILL.md"), "unmanaged").unwrap();
+    let err = run_sync(&store, Some("work"), Some("agent_b"), false);
+    assert!(err.is_err(), "unmanaged occupant must refuse sync");
+    assert!(current_preset(&store).unwrap().is_none());
 }

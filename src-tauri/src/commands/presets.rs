@@ -451,9 +451,8 @@ pub async fn apply_preset_to_coding_agents(
     let store = store.inner().clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
         scenario_service::ensure_scenario_exists(&store, &preset_id)?;
-        let skill_ids = store
-            .get_skill_ids_for_scenario(&preset_id)
-            .map_err(AppError::db)?;
+        let skill_ids =
+            crate::core::preset_composition::resolve_preset_effective_skills(&store, &preset_id)?;
         if skill_ids.is_empty() {
             return Ok(());
         }
@@ -892,8 +891,9 @@ mod tests {
             delete.join().unwrap().unwrap();
 
             assert_eq!(
-                store.get_active_scenario_id().unwrap().as_deref(),
-                Some("remaining")
+                store.get_active_scenario_id().unwrap(),
+                None,
+                "v12 apply_scenario_to_default leaves active_scenario empty"
             );
             assert_eq!(deployed.snapshot(), applied);
         });

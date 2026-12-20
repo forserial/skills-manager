@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 
 /// Current schema version. Bump this when adding a new migration.
-pub(crate) const LATEST_VERSION: u32 = 11;
+pub(crate) const LATEST_VERSION: u32 = 12;
 
 /// Run all pending migrations on the database.
 ///
@@ -58,6 +58,7 @@ fn migrate_step(conn: &Connection, from_version: u32) -> Result<()> {
         8 => migrate_v8_to_v9(conn),
         9 => migrate_v9_to_v10(conn),
         10 => migrate_v10_to_v11(conn),
+        11 => migrate_v11_to_v12(conn),
         _ => bail!("unknown migration version: {from_version}"),
     }
 }
@@ -699,6 +700,59 @@ fn migrate_v10_to_v11(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v11 → v12: composable preset DAG (`preset_includes`), strictly device-local
+/// preset-to-target bindings (`target_preset_bindings`) and per-target skill
+/// exclusions (`target_preset_exclusions`), plus retirement of the legacy
+/// single global `active_scenario` row (retaining the empty table for schema
+/// safety and writing zero guessed bindings).
+fn migrate_v11_to_v12(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS preset_includes (
+            preset_id TEXT NOT NULL REFERENCES scenarios(id) ON DELETE CASCADE,
+            included_preset_id TEXT NOT NULL REFERENCES scenarios(id) ON DELETE CASCADE,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (preset_id, included_preset_id),
+            CHECK (preset_id != included_preset_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_preset_includes_child
+            ON preset_includes(included_preset_id);
+
+        CREATE TABLE IF NOT EXISTS target_preset_bindings (
+            target_id TEXT NOT NULL REFERENCES deployment_targets(id) ON DELETE CASCADE,
+            preset_id TEXT NOT NULL REFERENCES scenarios(id) ON DELETE CASCADE,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (target_id, preset_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_target_preset_bindings_preset
+            ON target_preset_bindings(preset_id);
+
+        CREATE TABLE IF NOT EXISTS target_preset_exclusions (
+            target_id TEXT NOT NULL REFERENCES deployment_targets(id) ON DELETE CASCADE,
+            skill_id TEXT NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+            reason TEXT,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (target_id, skill_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_target_preset_exclusions_skill
+            ON target_preset_exclusions(skill_id);
+        ",
+    )?;
+
+    let has_active_scenario: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'active_scenario')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_active_scenario {
+        conn.execute("DELETE FROM active_scenario", [])?;
+    }
+
+    Ok(())
+}
+
 // ── Helpers ──
 
 fn add_column_if_missing(
@@ -770,6 +824,9 @@ mod tests {
         assert!(tables.contains(&"deployment_targets".to_string()));
         assert!(tables.contains(&"deployments".to_string()));
         assert!(tables.contains(&"target_entries".to_string()));
+        assert!(tables.contains(&"preset_includes".to_string()));
+        assert!(tables.contains(&"target_preset_bindings".to_string()));
+        assert!(tables.contains(&"target_preset_exclusions".to_string()));
     }
 
     #[test]
@@ -1407,7 +1464,7 @@ mod tests {
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, LATEST_VERSION);
         assert!(has_column(&conn, "target_entries", "owner_hint").unwrap());
         assert!(has_column(&conn, "target_entries", "link_target").unwrap());
 
@@ -1444,6 +1501,117 @@ mod tests {
         let version_after: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version_after, 11);
+        assert_eq!(version_after, LATEST_VERSION);
+    }
+
+    #[test]
+    fn v11_to_v12_adds_preset_composition_and_binding_tables_clears_active_and_cascades() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+
+        for version in 0..11 {
+            migrate_step(&conn, version).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 11).unwrap();
+
+        conn.execute_batch(
+            r#"
+            INSERT INTO skills (id, name, source_type, central_path, enabled, created_at, updated_at, status)
+            VALUES ('s-1', 'demo', 'local', 'C:\center\demo', 1, 10, 10, 'ok');
+
+            INSERT INTO scenarios (id, name, description, icon, sort_order, created_at, updated_at)
+            VALUES
+                ('p-core', 'Core', NULL, NULL, 0, 10, 10),
+                ('p-child', 'Child', NULL, NULL, 1, 10, 10);
+
+            INSERT INTO scenario_skills (scenario_id, skill_id, added_at, sort_order)
+            VALUES ('p-core', 's-1', 10, 0);
+
+            INSERT INTO active_scenario (key, scenario_id) VALUES ('current', 'p-core');
+
+            INSERT INTO deployment_targets (
+                id, kind, agent_key, instance_key, project_id, display_name,
+                skills_dir, normalized_skills_dir, disabled_dir, recursive_scan,
+                sync_mode_override, auto_link_identical, discovery_source,
+                enabled, hidden, created_at, updated_at
+            ) VALUES (
+                'global:codex', 'global_agent', 'codex', NULL, NULL, 'Codex',
+                'C:\Users\me\.codex\skills', 'c:/users/me/.codex/skills', NULL, 0,
+                NULL, 0, 'builtin', 1, 0, 10, 10
+            );
+
+            INSERT INTO deployments (
+                id, skill_id, target_id, relative_path, target_path, mode,
+                enabled, status, synced_at
+            ) VALUES (
+                'dep-1', 's-1', 'global:codex', 'demo', 'C:\Users\me\.codex\skills\demo',
+                'symlink', 1, 'ok', 100
+            );
+            "#,
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 12);
+
+        // Legacy active_scenario cleared; zero guessed bindings written; existing data intact.
+        let active_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM active_scenario", [], |r| r.get(0))
+            .unwrap();
+        let binding_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM target_preset_bindings", [], |r| r.get(0))
+            .unwrap();
+        let dep_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM deployments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_count, 0);
+        assert_eq!(binding_count, 0);
+        assert_eq!(dep_count, 1);
+
+        // Self-include violates CHECK constraint.
+        assert!(conn
+            .execute(
+                "INSERT INTO preset_includes (preset_id, included_preset_id, sort_order, created_at)
+                 VALUES ('p-core', 'p-core', 0, 20)",
+                [],
+            )
+            .is_err());
+
+        // Valid include, binding, and exclusion cascade properly on parent delete.
+        conn.execute_batch(
+            "INSERT INTO preset_includes (preset_id, included_preset_id, sort_order, created_at)
+             VALUES ('p-child', 'p-core', 0, 20);
+             INSERT INTO target_preset_bindings (target_id, preset_id, created_at, updated_at)
+             VALUES ('global:codex', 'p-child', 20, 20);
+             INSERT INTO target_preset_exclusions (target_id, skill_id, reason, created_at)
+             VALUES ('global:codex', 's-1', 'intentional', 20);",
+        )
+        .unwrap();
+
+        conn.execute("DELETE FROM scenarios WHERE id = 'p-core'", [])
+            .unwrap();
+        let inc_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM preset_includes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(inc_count, 0);
+
+        conn.execute("DELETE FROM deployment_targets WHERE id = 'global:codex'", [])
+            .unwrap();
+        let b_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM target_preset_bindings", [], |r| r.get(0))
+            .unwrap();
+        let e_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM target_preset_exclusions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(b_after, 0);
+        assert_eq!(e_after, 0);
+
+        // Idempotent re-run.
+        migrate_v11_to_v12(&conn).unwrap();
+        run_migrations(&conn).unwrap();
     }
 }
