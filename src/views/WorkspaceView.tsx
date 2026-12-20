@@ -41,7 +41,19 @@ import { AddSkillsSheet } from "../components/AddSkillsSheet";
 import { useMultiSelect } from "../hooks/useMultiSelect";
 import { MultiSelectToolbar } from "../components/MultiSelectToolbar";
 import { openSyncInbox } from "../components/sync-inbox/inboxEvents";
-import { listDeploymentTargets, type DeploymentTargetRecord } from "../lib/targetSyncApi";
+import {
+  ensureSharedUserAgentsTarget,
+  listDeploymentTargets,
+  type DeploymentTargetRecord,
+} from "../lib/targetSyncApi";
+import {
+  getAllTargetPresetDrifts,
+  type TargetPresetDriftReport,
+} from "../lib/presetBindingsApi";
+import {
+  notifyPresetBindingsChanged,
+  onPresetBindingsChanged,
+} from "../lib/presetStatus";
 import { TargetPresetBindingsBar } from "../components/presets/TargetPresetBindingsBar";
 import { SuggestBindingsDialog } from "../components/presets/SuggestBindingsDialog";
 import { AgentInstancesSection } from "./workspace/AgentInstancesSection";
@@ -273,7 +285,21 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   const [batchRunning, setBatchRunning] = useState(false);
   const [suggestAllOpen, setSuggestAllOpen] = useState(false);
   const [deploymentTargets, setDeploymentTargets] = useState<DeploymentTargetRecord[]>([]);
+  const [deploymentTargetsLoaded, setDeploymentTargetsLoaded] = useState(false);
+  const [enablingSharedTarget, setEnablingSharedTarget] = useState(false);
+  const [boundDrifts, setBoundDrifts] = useState<TargetPresetDriftReport[]>([]);
   const localDetailRequestRef = useRef(0);
+
+  const loadDeploymentTargets = useCallback(async () => {
+    try {
+      const list = await listDeploymentTargets();
+      setDeploymentTargets(Array.isArray(list) ? list : []);
+    } catch {
+      setDeploymentTargets([]);
+    } finally {
+      setDeploymentTargetsLoaded(true);
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -283,11 +309,87 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
       })
       .catch(() => {
         if (active) setDeploymentTargets([]);
+      })
+      .finally(() => {
+        if (active) setDeploymentTargetsLoaded(true);
       });
     return () => {
       active = false;
     };
   }, [agentKey]);
+
+  // On overview, track which `(skillId, agentKey)` copies are governed by
+  // bound presets on `global:<agentKey>` so legacy multi-agent PresetBar
+  // deactivation never strips bound preset skills behind the binding engine's back.
+  useEffect(() => {
+    if (agentKey) return;
+    let active = true;
+    const refreshBoundDrifts = () => {
+      getAllTargetPresetDrifts()
+        .then((reports) => {
+          if (active && Array.isArray(reports)) setBoundDrifts(reports);
+        })
+        .catch(() => {
+          if (active) setBoundDrifts([]);
+        });
+    };
+    refreshBoundDrifts();
+    const unsub = onPresetBindingsChanged(refreshBoundDrifts);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [agentKey]);
+
+  const boundProtectedPairs = useMemo(() => {
+    const protectedSet = new Set<string>();
+    for (const report of boundDrifts) {
+      if (!report.target_id.startsWith("global:") || report.bound_presets.length === 0) {
+        continue;
+      }
+      const key = report.target_id.slice("global:".length);
+      for (const item of report.items) {
+        if (
+          item.status === "in_sync" ||
+          item.status === "missing" ||
+          item.status === "blocked_disabled" ||
+          item.status === "blocked_foreign"
+        ) {
+          protectedSet.add(`${item.skill_id}::${key}`);
+        }
+      }
+    }
+    return protectedSet;
+  }, [boundDrifts]);
+
+  const isSkillProtectedOnGlobalAgent = useCallback(
+    (skill: ManagedSkill, key: string) => boundProtectedPairs.has(`${skill.id}::${key}`),
+    [boundProtectedPairs]
+  );
+
+  const handleEnableSharedTarget = async () => {
+    if (enablingSharedTarget) return;
+    setEnablingSharedTarget(true);
+    try {
+      const created = await ensureSharedUserAgentsTarget();
+      if (created && typeof created === "object" && created.id) {
+        setDeploymentTargets((prev) =>
+          prev.some((item) => item.id === created.id) ? prev : [...prev, created]
+        );
+      }
+      await loadDeploymentTargets();
+      notifyPresetBindingsChanged();
+      toast.success(
+        t("presetBindings.sharedTarget.enabledToast", {
+          defaultValue: "Enabled shared ~/.agents/skills target.",
+        })
+      );
+    } catch (error) {
+      toast.error(getErrorMessage(error, t("common.error")));
+    } finally {
+      setEnablingSharedTarget(false);
+    }
+  };
 
   // Cross-category redirect: a deep link like /global-workspace/openclaw should
   // land on /lobster-workspace/openclaw. Compute it before any filtering so a
@@ -581,6 +683,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
       if (removed > 0) toast.success(t("globalWorkspace.batchRemoved", { count: removed }));
       if (failed > 0) toast.error(t("globalWorkspace.batchRemoveFailed", { count: failed }));
       await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
+      notifyPresetBindingsChanged();
     } finally {
       setBatchRunning(false);
       setBatchUnsyncConfirm(false);
@@ -605,6 +708,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
       if (deleted > 0) toast.success(t("globalWorkspace.localSkills.deletedLocalBatch", { count: deleted }));
       if (failed > 0) toast.error(t("globalWorkspace.localSkills.deleteLocalBatchFailed", { count: failed }));
       await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
+      notifyPresetBindingsChanged();
     } finally {
       setBatchRunning(false);
       setBatchDeleteConfirm(false);
@@ -618,6 +722,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     try {
       await api.unsyncSkillFromTool(skill.center_skill_id, agentKey);
       await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
+      notifyPresetBindingsChanged();
       toast.success(t("globalWorkspace.removedToast", { name: skill.name }));
     } catch (e) {
       toast.error(getErrorMessage(e, t("common.error")));
@@ -628,6 +733,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
 
   const handleSheetInstalled = useCallback(async () => {
     await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
+    notifyPresetBindingsChanged();
   }, [loadLocalSkills, refreshManagedSkills, refreshTools]);
 
   const handleUploadLocalSkill = useCallback(
@@ -639,6 +745,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
         await api.importGlobalLocalSkillToCenter(currentTool.key, skill.relative_path);
         toast.success(t("globalWorkspace.localSkills.uploadedToast", { name: skill.name, agent: currentTool.display_name }));
         await Promise.all([loadLocalSkills(), refreshManagedSkills()]);
+        notifyPresetBindingsChanged();
       } catch (error: unknown) {
         toast.error(getErrorMessage(error, t("common.error")));
       } finally {
@@ -658,6 +765,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
         await api.deleteGlobalLocalSkill(currentTool.key, skill.relative_path);
         toast.success(t("globalWorkspace.localSkills.deletedLocalToast", { name: skill.name, agent: currentTool.display_name }));
         await loadLocalSkills();
+        notifyPresetBindingsChanged();
       } catch (error: unknown) {
         toast.error(getErrorMessage(error, t("common.error")));
       } finally {
@@ -677,6 +785,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
         await api.updateGlobalLocalSkillFromCenter(currentTool.key, skill.relative_path);
         toast.success(t("globalWorkspace.localSkills.pulledToast", { name: skill.name, agent: currentTool.display_name }));
         await loadLocalSkills();
+        notifyPresetBindingsChanged();
       } catch (error: unknown) {
         toast.error(getErrorMessage(error, t("common.error")));
       } finally {
@@ -744,6 +853,7 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
 
   const handlePresetComplete = useCallback(async () => {
     await Promise.all([refreshManagedSkills(), refreshTools(), loadLocalSkills()]);
+    notifyPresetBindingsChanged();
   }, [loadLocalSkills, refreshManagedSkills, refreshTools]);
 
   const renderLocalSkillActions = (skill: ProjectSkill, variant: "grid" | "list") => {
@@ -916,15 +1026,55 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
               onAddSkill={handlePresetAdd}
               onRemoveSkill={handlePresetRemove}
               onComplete={handlePresetComplete}
+              isSkillProtectedOnAgent={isSkillProtectedOnGlobalAgent}
             />
           )}
 
-          {sharedAgentsTarget && (
+          {sharedAgentsTarget ? (
             <TargetPresetBindingsBar
+              key="shared:user_agents"
               targetId="shared:user_agents"
               targetDisplayName={sharedAgentsTarget.display_name}
               onChanged={handlePresetComplete}
             />
+          ) : (
+            config.category === "coding" &&
+            deploymentTargetsLoaded && (
+              <div
+                data-testid="enable-shared-target-card"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-border bg-surface p-3 text-[12px]"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-primary">
+                    {t("presetBindings.sharedTarget.title", {
+                      defaultValue: "Shared ~/.agents/skills Target",
+                    })}
+                  </p>
+                  <p className="text-muted">
+                    {t("presetBindings.sharedTarget.description", {
+                      defaultValue:
+                        "Register the shared user skills directory to bind presets across compatible agents.",
+                    })}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="enable-shared-target-btn"
+                  disabled={enablingSharedTarget}
+                  onClick={() => void handleEnableSharedTarget()}
+                  className="app-toolbar-button app-toolbar-button-secondary px-3 text-[12px]"
+                >
+                  {enablingSharedTarget ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="h-3.5 w-3.5" />
+                  )}
+                  {t("presetBindings.sharedTarget.enableButton", {
+                    defaultValue: "Enable Shared ~/.agents/skills Target",
+                  })}
+                </button>
+              </div>
+            )
           )}
         </div>
 
@@ -1145,25 +1295,27 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
           </div>
         )}
 
-        {/* Preset bar */}
-        {presets.length > 0 && (
-          <PresetBar
-            presets={presets}
-            managedSkills={managedSkills}
-            agentKeys={presetBarAgentKeys}
-            existsInWorkspace={existsInGlobal}
-            onAddSkill={handlePresetAdd}
-            onRemoveSkill={handlePresetRemove}
-            onComplete={handlePresetComplete}
-          />
-        )}
-
-        {currentGlobalTargetId && (
+        {/* Preset controls: single-agent targets use TargetPresetBindingsBar as
+            sole preset authority; fallback to PresetBar only if no target ID exists. */}
+        {currentGlobalTargetId ? (
           <TargetPresetBindingsBar
+            key={currentGlobalTargetId}
             targetId={currentGlobalTargetId}
             targetDisplayName={currentTool.display_name}
             onChanged={handlePresetComplete}
           />
+        ) : (
+          presets.length > 0 && (
+            <PresetBar
+              presets={presets}
+              managedSkills={managedSkills}
+              agentKeys={presetBarAgentKeys}
+              existsInWorkspace={existsInGlobal}
+              onAddSkill={handlePresetAdd}
+              onRemoveSkill={handlePresetRemove}
+              onComplete={handlePresetComplete}
+            />
+          )
         )}
       </div>
 

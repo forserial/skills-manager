@@ -1186,5 +1186,31 @@ describe("ProjectDetail overlaps, collisions, and exact two-way sync / 3-way mer
     expect(
       node.querySelector('[data-testid="target-preset-bindings-bar-project:proj-1:.freehand/skills"]')
     ).not.toBeNull();
+
+    // Legacy PresetBar is omitted when registered project targets exist (CODEX-W9-W3-9)
+    expect(node.textContent).not.toContain("sidebar.presets");
+    cleanup();
+
+    // Deep-link ?target= selects the requested project target directory automatically (CODEX-W9-W3-15)
+    const deepLinked = mount(
+      <MemoryRouter
+        initialEntries={[
+          "/project/proj-1?target=project%3Aproj-1%3A.freehand%2Fskills",
+        ]}
+      >
+        <Routes>
+          <Route path="/project/:id" element={<ProjectDetail />} />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(
+      deepLinked.querySelector(
+        '[data-testid="target-preset-bindings-bar-project:proj-1:.freehand/skills"]'
+      )
+    ).not.toBeNull();
   });
 });

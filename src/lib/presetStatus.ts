@@ -19,6 +19,33 @@ export function onPresetBindingsChanged(listener: () => void): () => void {
   return () => window.removeEventListener(PRESET_BINDINGS_CHANGED_EVENT, handler);
 }
 
+/**
+ * Resolves the canonical desktop route for a bound deployment target.
+ * Project and linked workspace targets preserve the exact `target_id` in `?target=`
+ * so multi-directory projects select the clicked target directory (`CODEX-W9-W3-15`, `AGY-W9-W3-10`).
+ */
+export function resolveBoundTargetRoute(
+  targetId: string,
+  targetKind?: string | null,
+  projectId?: string | null,
+): string {
+  const isProjectTarget =
+    Boolean(projectId) ||
+    targetId.startsWith("project:") ||
+    targetId.startsWith("linked:") ||
+    targetKind === "project_dir" ||
+    targetKind === "linked_workspace";
+
+  if (isProjectTarget) {
+    const resolvedProjectId =
+      projectId?.trim() || targetId.split(":")[1]?.trim() || "";
+    if (resolvedProjectId) {
+      return `/project/${encodeURIComponent(resolvedProjectId)}?target=${encodeURIComponent(targetId)}`;
+    }
+  }
+  return `/effective-load?target=${encodeURIComponent(targetId)}`;
+}
+
 export interface PresetStatusResult {
   status: PresetStatus;
   installed: number;

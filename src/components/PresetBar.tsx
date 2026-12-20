@@ -22,6 +22,11 @@ export interface PresetBarProps {
   onComplete: () => Promise<void>;
   /** Asked before a preset's copies are removed; resolving false cancels. */
   confirmRemove?: (pairs: { skill: ManagedSkill; agentKey: string }[]) => Promise<boolean>;
+  /**
+   * Optional predicate that protects `(skill, agentKey)` copies currently
+   * required by a bound preset policy on that target from legacy deactivation.
+   */
+  isSkillProtectedOnAgent?: (skill: ManagedSkill, agentKey: string) => boolean;
   /** Whether the status badge counts agent copies or logical skills. */
   statusMode?: PresetStatusMode;
 }
@@ -35,6 +40,7 @@ export function PresetBar({
   onRemoveSkill,
   onComplete,
   confirmRemove,
+  isSkillProtectedOnAgent,
   statusMode = "agent-pair",
 }: PresetBarProps) {
   const { t } = useTranslation();
@@ -97,12 +103,31 @@ export function PresetBar({
   }, [agentKeys, existsInWorkspace, managedSkills, onAddSkill, onComplete, presets, t]);
 
   const handleDeactivate = useCallback(async (preset: Preset) => {
-    const pairs = getEffectiveSkillsForPreset(preset, managedSkills, presets)
+    const allPairs = getEffectiveSkillsForPreset(preset, managedSkills, presets)
       .flatMap((skill) =>
         agentKeys
           .filter((agentKey) => existsInWorkspace(skill, agentKey))
           .map((agentKey) => ({ skill, agentKey }))
       );
+    const protectedPairs: { skill: ManagedSkill; agentKey: string }[] = [];
+    const pairs: { skill: ManagedSkill; agentKey: string }[] = [];
+    for (const pair of allPairs) {
+      if (isSkillProtectedOnAgent?.(pair.skill, pair.agentKey)) {
+        protectedPairs.push(pair);
+      } else {
+        pairs.push(pair);
+      }
+    }
+    if (pairs.length === 0 && protectedPairs.length > 0) {
+      toast.info(
+        t("presetActions.protectedByBindingsToast", {
+          defaultValue:
+            "Kept {{count}} skill(s) managed by bound target presets.",
+          count: protectedPairs.length,
+        })
+      );
+      return;
+    }
     // Busy before asking, so a second click cannot start another removal.
     setLoadingKey(`${preset.id}-remove`);
     try {
@@ -115,8 +140,17 @@ export function PresetBar({
       }
       if (removed > 0) {
         toast.success(t("presetActions.removedToast", { removed }));
-      } else if (failed === 0) {
+      } else if (failed === 0 && protectedPairs.length === 0) {
         toast.info(t("presetActions.nothingToRemove"));
+      }
+      if (protectedPairs.length > 0) {
+        toast.info(
+          t("presetActions.protectedByBindingsToast", {
+            defaultValue:
+              "Kept {{count}} skill(s) managed by bound target presets.",
+            count: protectedPairs.length,
+          })
+        );
       }
       if (failed > 0) {
         toast.error(
@@ -131,7 +165,7 @@ export function PresetBar({
     } finally {
       setLoadingKey(null);
     }
-  }, [agentKeys, confirmRemove, existsInWorkspace, managedSkills, onComplete, onRemoveSkill, presets, t]);
+  }, [agentKeys, confirmRemove, existsInWorkspace, isSkillProtectedOnAgent, managedSkills, onComplete, onRemoveSkill, presets, t]);
 
   if (visiblePresets.length === 0) return null;
 

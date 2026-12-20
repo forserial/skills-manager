@@ -195,4 +195,128 @@ describe("ReconcileImpactModal", () => {
     expect(onReconciled).toHaveBeenCalledOnce();
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("fires exactly one preview when opened with initialPruneExtras=true, resets discard flag on mode switch, deduplicates blocked items, and keeps modal open on ok:false", async () => {
+    const onClose = vi.fn();
+    const onReconciled = vi.fn();
+
+    const blockedPreview = (pruneExtras: boolean): TargetReconcileImpactPreview => ({
+      ...makePreview(pruneExtras),
+      blocked_removals: [
+        {
+          skill_id: "s-extra",
+          skill_name: "ad-hoc-skill",
+          action: "blocked_conflict",
+          message: "Unpushed copy edits",
+        },
+      ],
+    });
+
+    let reconcileMode: "partial" | "offline" = "partial";
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "preview_target_preset_reconcile") {
+        return blockedPreview(Boolean(args?.pruneExtras));
+      }
+      if (cmd === "reconcile_target_presets") {
+        if (reconcileMode === "partial") {
+          return {
+            ok: false,
+            dry_run: false,
+            target_id: "shared:user_agents",
+            target_display_name: "Shared (~/.agents/skills)",
+            status: "partial",
+            status_reason: "Copy edits blocked removal",
+            deployed: [],
+            undeployed: [],
+            pruned: [],
+            blocked: [
+              {
+                skill_id: "s-extra",
+                skill_name: "ad-hoc-skill",
+                action: "blocked_conflict",
+                message: "Unpushed copy edits",
+              },
+            ],
+            failed: [],
+          };
+        }
+        return {
+          ok: false,
+          dry_run: false,
+          target_id: "shared:user_agents",
+          target_display_name: "Shared (~/.agents/skills)",
+          status: "target_offline",
+          status_reason: "Target went offline",
+          deployed: [],
+          undeployed: [],
+          pruned: [],
+          blocked: [],
+          failed: [],
+        };
+      }
+      return null;
+    });
+
+    const view = mount(
+      <ReconcileImpactModal
+        open={true}
+        targetId="shared:user_agents"
+        initialPruneExtras={true}
+        onClose={onClose}
+        onReconciled={onReconciled}
+      />
+    );
+    await flush();
+
+    // Exactly 1 preview call on open with pruneExtras: true (no double fetch)
+    const previewCalls = invoke.mock.calls.filter(([cmd]) => cmd === "preview_target_preset_reconcile");
+    expect(previewCalls).toHaveLength(1);
+    expect(previewCalls[0][1]).toEqual({
+      targetId: "shared:user_agents",
+      pruneExtras: true,
+      includeSurfaceImpact: true,
+    });
+
+    // Check discard edits, then click confirm -> partial result reloads preview without duplicating blocked row
+    const discardBox = view.querySelector<HTMLInputElement>(
+      '[data-testid="impact-discard-copy-edits"]'
+    )!;
+    await act(async () => discardBox.click());
+    expect(discardBox.checked).toBe(true);
+
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="impact-confirm-btn"]')!.click();
+    });
+    await flush();
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(view.querySelectorAll('[data-testid="impact-blocked-section"] li')).toHaveLength(1);
+
+    // Switching mode Additive <-> Prune resets allowDiscardCopyEdits and clears stale status reason
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="impact-mode-additive"]')!.click();
+    });
+    await flush();
+    expect(view.querySelector('[data-testid="impact-reconcile-status-reason"]')).toBeNull();
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="impact-mode-prune"]')!.click();
+    });
+    await flush();
+    expect(
+      view.querySelector<HTMLInputElement>('[data-testid="impact-discard-copy-edits"]')!.checked
+    ).toBe(false);
+
+    // Confirming when target_offline returns ok:false keeps modal open and surfaces status_reason
+    reconcileMode = "offline";
+    toast.success.mockClear();
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="impact-confirm-btn"]')!.click();
+    });
+    await flush();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(view.querySelector('[data-testid="impact-reconcile-status-reason"]')?.textContent).toContain(
+      "Target went offline"
+    );
+  });
 });

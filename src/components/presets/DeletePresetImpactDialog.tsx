@@ -17,25 +17,21 @@ export interface DeletePresetImpactDialogProps {
   onDeleted?: (deletedPresetId: string) => Promise<void> | void;
 }
 
-function normalizeDeleteImpact(
+function parseDeleteImpact(
   raw: unknown,
-  fallback: Pick<Preset, "id" | "name">,
-): PresetDeleteImpact {
+  expectedPresetId: string,
+): PresetDeleteImpact | null {
   if (
     raw &&
     typeof raw === "object" &&
     !Array.isArray(raw) &&
+    (raw as PresetDeleteImpact).preset_id === expectedPresetId &&
     Array.isArray((raw as PresetDeleteImpact).parent_presets) &&
     Array.isArray((raw as PresetDeleteImpact).bound_targets)
   ) {
     return raw as PresetDeleteImpact;
   }
-  return {
-    preset_id: fallback.id,
-    preset_name: fallback.name,
-    parent_presets: [],
-    bound_targets: [],
-  };
+  return null;
 }
 
 export function DeletePresetImpactDialog({
@@ -57,16 +53,26 @@ export function DeletePresetImpactDialog({
   tRef.current = t;
 
   const presetId = preset?.id ?? null;
-  const presetName = preset?.name ?? "";
 
-  const loadImpact = useCallback(async (id: string, name: string) => {
+  const loadImpact = useCallback(async (id: string) => {
     const seq = ++reqSeqRef.current;
+    setImpact(null);
     setPreviewLoading(true);
     setPreviewError(null);
     try {
       const result = await previewDeletePreset(id);
       if (reqSeqRef.current !== seq) return;
-      setImpact(normalizeDeleteImpact(result, { id, name }));
+      const parsed = parseDeleteImpact(result, id);
+      if (!parsed) {
+        setImpact(null);
+        setPreviewError(
+          tRef.current("presetComposition.deleteImpact.previewError", {
+            defaultValue: "Could not inspect delete impact.",
+          }),
+        );
+        return;
+      }
+      setImpact(parsed);
     } catch (error) {
       if (reqSeqRef.current !== seq) return;
       setImpact(null);
@@ -94,8 +100,8 @@ export function DeletePresetImpactDialog({
       setPreviewLoading(false);
       return;
     }
-    void loadImpact(presetId, presetName);
-  }, [presetId, presetName, loadImpact]);
+    void loadImpact(presetId);
+  }, [presetId, loadImpact]);
 
   useEffect(() => {
     if (!preset || deleting) return;
@@ -108,8 +114,10 @@ export function DeletePresetImpactDialog({
 
   if (!preset) return null;
 
-  const parentPresets = impact?.parent_presets ?? [];
-  const boundTargets = impact?.bound_targets ?? [];
+  const validImpact = impact !== null && impact.preset_id === preset.id ? impact : null;
+  const canConfirmDelete = !deleting && !previewLoading && !previewError && validImpact !== null;
+  const parentPresets = validImpact?.parent_presets ?? [];
+  const boundTargets = validImpact?.bound_targets ?? [];
   const hasImpact = parentPresets.length > 0 || boundTargets.length > 0;
 
   const handleClose = () => {
@@ -117,7 +125,7 @@ export function DeletePresetImpactDialog({
   };
 
   const handleConfirmDelete = async () => {
-    if (deletingRef.current) return;
+    if (deletingRef.current || !canConfirmDelete) return;
     deletingRef.current = true;
     setDeleting(true);
     setDeleteError(null);
@@ -201,7 +209,7 @@ export function DeletePresetImpactDialog({
               <p className="font-medium">{previewError}</p>
               <button
                 type="button"
-                onClick={() => void loadImpact(preset.id, preset.name)}
+                onClick={() => void loadImpact(preset.id)}
                 className="mt-2 inline-flex items-center gap-1 rounded-md border border-amber-500/40 px-2 py-1 text-[12px] font-medium transition-colors hover:bg-amber-500/15"
               >
                 <RefreshCw className="h-3 w-3" />
@@ -310,7 +318,7 @@ export function DeletePresetImpactDialog({
             type="button"
             data-testid="delete-preset-confirm-btn"
             onClick={() => void handleConfirmDelete()}
-            disabled={deleting || previewLoading}
+            disabled={!canConfirmDelete}
             className="rounded-lg border border-red-500/50 bg-red-600/90 px-3 py-1.5 text-[13px] font-medium text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {deleting ? t("common.loading") : t("common.delete")}

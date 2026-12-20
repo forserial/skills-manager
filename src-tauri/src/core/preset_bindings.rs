@@ -2800,6 +2800,201 @@ pub fn apply_suggested_target_preset_bindings_for_targets(
     })
 }
 
+/// One user-reviewed suggestion tuple submitted from the desktop UI (`CODEX-W9-W3-4`, `CODEX-W9-W3-5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedTargetBindingSuggestionInput {
+    pub target_id: String,
+    pub preset_id: String,
+    #[serde(default)]
+    pub excluded_skill_ids: Vec<String>,
+}
+
+/// Per-target atomic receipt for [`apply_selected_target_binding_suggestions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedTargetBindingSuggestionReceipt {
+    pub target_id: String,
+    pub ok: bool,
+    pub applied_preset_ids: Vec<String>,
+    pub applied_excluded_skill_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Batch outcome for [`apply_selected_target_binding_suggestions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyTargetBindingSuggestionsResponse {
+    pub ok: bool,
+    pub applied_targets: usize,
+    pub failed_targets: usize,
+    pub applied_bindings: usize,
+    pub applied_exclusions: usize,
+    pub results: Vec<AppliedTargetBindingSuggestionReceipt>,
+}
+
+/// Atomically apply an exact user-reviewed list of `(target_id, preset_id, excluded_skill_ids)`
+/// selections per target under `RepoLock` (`CODEX-W9-W3-4`, `CODEX-W9-W3-5`).
+///
+/// Each `target_id` commits all of its bindings and exclusions inside a single
+/// SQLite write transaction so a failing exclusion rolls back every binding on
+/// that target (never leaving a broader-than-approved policy), while remaining
+/// targets in the batch still execute and report independent receipts.
+pub fn apply_selected_target_binding_suggestions(
+    store: &SkillStore,
+    selections: &[SelectedTargetBindingSuggestionInput],
+) -> Result<ApplyTargetBindingSuggestionsResponse, AppError> {
+    let _repo_lock =
+        RepoLock::acquire_foreground("apply selected target preset binding suggestions")
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+
+    if selections.is_empty() {
+        return Ok(ApplyTargetBindingSuggestionsResponse {
+            ok: true,
+            applied_targets: 0,
+            failed_targets: 0,
+            applied_bindings: 0,
+            applied_exclusions: 0,
+            results: Vec::new(),
+        });
+    }
+
+    let mut target_order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    for item in selections {
+        let tid = item.target_id.trim();
+        let pid = item.preset_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        let entry = grouped.entry(tid.to_string()).or_insert_with(|| {
+            target_order.push(tid.to_string());
+            (Vec::new(), Vec::new())
+        });
+        if !pid.is_empty() && !entry.0.iter().any(|existing| existing == pid) {
+            entry.0.push(pid.to_string());
+        }
+        for sid in &item.excluded_skill_ids {
+            let trimmed_sid = sid.trim();
+            if !trimmed_sid.is_empty() && !entry.1.iter().any(|existing| existing == trimmed_sid) {
+                entry.1.push(trimmed_sid.to_string());
+            }
+        }
+    }
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let reason = "suggested from existing target deployments";
+    let mut applied_targets = 0usize;
+    let mut failed_targets = 0usize;
+    let mut applied_bindings = 0usize;
+    let mut applied_exclusions = 0usize;
+    let mut results = Vec::with_capacity(target_order.len());
+
+    for tid in target_order {
+        let (preset_ids, excluded_skill_ids) = grouped.remove(&tid).unwrap_or_default();
+        if preset_ids.is_empty() {
+            failed_targets += 1;
+            results.push(AppliedTargetBindingSuggestionReceipt {
+                target_id: tid,
+                ok: false,
+                applied_preset_ids: Vec::new(),
+                applied_excluded_skill_ids: Vec::new(),
+                error: Some("No preset selected for target".to_string()),
+            });
+            continue;
+        }
+
+        let outcome: anyhow::Result<(Vec<String>, Vec<String>)> =
+            store.in_write_transaction(|conn| {
+                let target_exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM deployment_targets WHERE id = ?1)",
+                    params![&tid],
+                    |row| row.get(0),
+                )?;
+                if !target_exists {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                        Some(format!("Deployment target not found: {tid}")),
+                    ));
+                }
+
+                for pid in &preset_ids {
+                    let preset_exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM scenarios WHERE id = ?1)",
+                        params![pid],
+                        |row| row.get(0),
+                    )?;
+                    if !preset_exists {
+                        return Err(rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                            Some(format!("Preset not found: {pid}")),
+                        ));
+                    }
+                    conn.execute(
+                        "INSERT INTO target_preset_bindings (target_id, preset_id, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?3)
+                         ON CONFLICT(target_id, preset_id) DO UPDATE SET updated_at = excluded.updated_at",
+                        params![&tid, pid, now],
+                    )?;
+                }
+
+                for skill_id in &excluded_skill_ids {
+                    let skill_exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM skills WHERE id = ?1)",
+                        params![skill_id],
+                        |row| row.get(0),
+                    )?;
+                    if !skill_exists {
+                        return Err(rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                            Some(format!("Skill not found for suggested exclusion: {skill_id}")),
+                        ));
+                    }
+                    conn.execute(
+                        "INSERT INTO target_preset_exclusions (target_id, skill_id, reason, created_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(target_id, skill_id) DO UPDATE SET reason = excluded.reason",
+                        params![&tid, skill_id, reason, now],
+                    )?;
+                }
+
+                Ok((preset_ids, excluded_skill_ids))
+            });
+
+        match outcome {
+            Ok((applied_presets, applied_excls)) => {
+                applied_targets += 1;
+                applied_bindings += applied_presets.len();
+                applied_exclusions += applied_excls.len();
+                results.push(AppliedTargetBindingSuggestionReceipt {
+                    target_id: tid,
+                    ok: true,
+                    applied_preset_ids: applied_presets,
+                    applied_excluded_skill_ids: applied_excls,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                failed_targets += 1;
+                results.push(AppliedTargetBindingSuggestionReceipt {
+                    target_id: tid,
+                    ok: false,
+                    applied_preset_ids: Vec::new(),
+                    applied_excluded_skill_ids: Vec::new(),
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(ApplyTargetBindingSuggestionsResponse {
+        ok: failed_targets == 0,
+        applied_targets,
+        failed_targets,
+        applied_bindings,
+        applied_exclusions,
+        results,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

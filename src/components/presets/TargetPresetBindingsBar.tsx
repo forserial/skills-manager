@@ -40,6 +40,7 @@ import {
   type TargetPresetDriftReport,
   type TargetPresetDriftSkill,
   type TargetReconcileActionItem,
+  type TargetReconcileResult,
   type UnbindPresetResult,
 } from "../../lib/presetBindingsApi";
 import { ReconcileImpactModal } from "./ReconcileImpactModal";
@@ -50,15 +51,38 @@ export interface TargetPresetBindingsBarProps {
   targetDisplayName?: string;
   compact?: boolean;
   onChanged?: () => void | Promise<void>;
+  /**
+   * Optional batched drift state managed by a parent section (for example
+   * `AgentInstancesSection`). When provided (including `null` while loading),
+   * the bar skips per-target drift polling and delegates refresh requests back
+   * to `onRequestRefresh`.
+   */
+  externalReport?: TargetPresetDriftReport | null;
+  externalLoading?: boolean;
+  externalError?: string | null;
+  onRequestRefresh?: () => void | Promise<void>;
   className?: string;
 }
 
-function isValidDriftReport(value: unknown): value is TargetPresetDriftReport {
+function isValidDriftReport(
+  value: unknown,
+  expectedTargetId: string
+): value is TargetPresetDriftReport {
   return (
     Boolean(value) &&
     typeof value === "object" &&
+    (value as TargetPresetDriftReport).target_id === expectedTargetId &&
     Array.isArray((value as TargetPresetDriftReport).bound_presets) &&
     Array.isArray((value as TargetPresetDriftReport).items)
+  );
+}
+
+function isReconcileClean(result: TargetReconcileResult): boolean {
+  return (
+    result.ok &&
+    (result.status === "reconciled" || result.status === "in_sync") &&
+    result.blocked.length === 0 &&
+    result.failed.length === 0
   );
 }
 
@@ -89,19 +113,28 @@ export function TargetPresetBindingsBar({
   targetDisplayName,
   compact = false,
   onChanged,
+  externalReport,
+  externalLoading = false,
+  externalError = null,
+  onRequestRefresh,
   className,
 }: TargetPresetBindingsBarProps) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
   const navigate = useNavigate();
   const app = useOptionalApp();
   const presets = useMemo(() => app?.presets ?? [], [app?.presets]);
+  const isExternallyManaged = externalReport !== undefined;
 
   const [report, setReport] = useState<TargetPresetDriftReport | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!isExternallyManaged);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pendingUnbind, setPendingUnbind] = useState<PendingUnbindState | null>(null);
   const [syncBlockedItems, setSyncBlockedItems] = useState<TargetReconcileActionItem[]>([]);
+  const [syncStatusReason, setSyncStatusReason] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [impactModal, setImpactModal] = useState<{
     open: boolean;
@@ -112,6 +145,10 @@ export function TargetPresetBindingsBar({
 
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
+  const latestTargetIdRef = useRef(targetId);
+  latestTargetIdRef.current = targetId;
+  const busyRef = useRef(false);
+  const pickerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     aliveRef.current = true;
@@ -120,55 +157,143 @@ export function TargetPresetBindingsBar({
     };
   }, []);
 
-  const loadDrift = useCallback(async () => {
-    const seq = ++reqSeqRef.current;
-    setLoading(true);
-    try {
-      const res = await getTargetPresetDrift(targetId);
-      if (!aliveRef.current || reqSeqRef.current !== seq) return;
-      if (isValidDriftReport(res)) {
-        setReport(res);
-      } else {
+  const loadDrift = useCallback(
+    async (forTargetId: string = latestTargetIdRef.current) => {
+      if (isExternallyManaged) {
+        await onRequestRefresh?.();
+        return;
+      }
+      const seq = ++reqSeqRef.current;
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const res = await getTargetPresetDrift(forTargetId);
+        if (
+          !aliveRef.current ||
+          reqSeqRef.current !== seq ||
+          latestTargetIdRef.current !== forTargetId
+        ) {
+          return;
+        }
+        if (isValidDriftReport(res, forTargetId)) {
+          setReport(res);
+          setLoadError(null);
+        } else {
+          setReport(null);
+          setLoadError(
+            tRef.current("presetBindings.bar.loadFailed", {
+              defaultValue: "Could not load preset bindings for this target.",
+            })
+          );
+        }
+      } catch (err) {
+        if (
+          !aliveRef.current ||
+          reqSeqRef.current !== seq ||
+          latestTargetIdRef.current !== forTargetId
+        ) {
+          return;
+        }
         setReport(null);
+        setLoadError(
+          getErrorMessage(
+            err,
+            tRef.current("presetBindings.bar.loadFailed", {
+              defaultValue: "Could not load preset bindings for this target.",
+            })
+          )
+        );
+      } finally {
+        if (
+          aliveRef.current &&
+          reqSeqRef.current === seq &&
+          latestTargetIdRef.current === forTargetId
+        ) {
+          setLoading(false);
+        }
       }
-    } catch {
-      if (!aliveRef.current || reqSeqRef.current !== seq) return;
-      setReport(null);
-    } finally {
-      if (aliveRef.current && reqSeqRef.current === seq) {
-        setLoading(false);
-      }
-    }
-  }, [targetId]);
+    },
+    [isExternallyManaged, onRequestRefresh]
+  );
 
+  // Immediately clear all target-scoped state whenever `targetId` changes so
+  // delayed responses or open drawers/modals from target A can never leak into B.
   useEffect(() => {
+    reqSeqRef.current += 1;
+    setReport(null);
+    setLoadError(null);
+    setDrawerOpen(false);
+    setPickerOpen(false);
     setPendingUnbind(null);
     setSyncBlockedItems([]);
-    setPickerOpen(false);
-    void loadDrift();
-  }, [loadDrift]);
+    setSyncStatusReason(null);
+    setAdoptPresetChoice({});
+    setImpactModal({ open: false, pruneExtras: false });
+    setSuggestOpen(false);
+    if (!isExternallyManaged) {
+      void loadDrift(targetId);
+    }
+  }, [targetId, isExternallyManaged, loadDrift]);
 
   useEffect(() => {
+    if (isExternallyManaged) return;
     return onPresetBindingsChanged(() => {
       if (aliveRef.current) {
-        void loadDrift();
+        void loadDrift(latestTargetIdRef.current);
       }
     });
-  }, [loadDrift]);
+  }, [isExternallyManaged, loadDrift]);
 
-  const notifyAll = useCallback(async () => {
-    await Promise.all([
-      app?.refreshPresets?.(),
-      app?.refreshManagedSkills?.(),
-    ]);
-    notifyPresetBindingsChanged();
-    await onChanged?.();
-    await loadDrift();
-  }, [app, onChanged, loadDrift]);
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const handleMouseDown = (event: MouseEvent) => {
+      if (
+        pickerRef.current &&
+        event.target instanceof Node &&
+        !pickerRef.current.contains(event.target)
+      ) {
+        setPickerOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleMouseDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleMouseDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [pickerOpen]);
+
+  const notifyAll = useCallback(
+    async (opTargetId: string) => {
+      await Promise.all([
+        app?.refreshPresets?.(),
+        app?.refreshManagedSkills?.(),
+      ]);
+      notifyPresetBindingsChanged();
+      await onChanged?.();
+      if (isExternallyManaged) {
+        await onRequestRefresh?.();
+      } else if (aliveRef.current && latestTargetIdRef.current === opTargetId) {
+        await loadDrift(opTargetId);
+      }
+    },
+    [app, onChanged, isExternallyManaged, onRequestRefresh, loadDrift]
+  );
+
+  const rawReport = isExternallyManaged ? externalReport : report;
+  const activeReport =
+    rawReport && rawReport.target_id === targetId ? rawReport : null;
+  const effectiveLoading = isExternallyManaged ? externalLoading : loading;
+  const effectiveError = isExternallyManaged ? externalError : loadError;
 
   const boundPresetIds = useMemo(
-    () => new Set((report?.bound_presets ?? []).map((p) => p.id)),
-    [report]
+    () => new Set((activeReport?.bound_presets ?? []).map((p) => p.id)),
+    [activeReport]
   );
 
   const unboundPresets = useMemo(
@@ -179,12 +304,14 @@ export function TargetPresetBindingsBar({
   const presetNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const preset of presets) map.set(preset.id, preset.name);
-    for (const preset of report?.bound_presets ?? []) map.set(preset.id, preset.name);
+    for (const preset of activeReport?.bound_presets ?? []) {
+      map.set(preset.id, preset.name);
+    }
     return map;
-  }, [presets, report]);
+  }, [presets, activeReport]);
 
   const groupedItems = useMemo(() => {
-    const items = report?.items ?? [];
+    const items = activeReport?.items ?? [];
     return {
       missing: items.filter((item) => item.status === "missing"),
       excluded: items.filter(
@@ -197,20 +324,48 @@ export function TargetPresetBindingsBar({
       ),
       adHocExtra: items.filter((item) => item.status === "ad_hoc_extra"),
     };
-  }, [report]);
+  }, [activeReport]);
 
-  if (loading && !report) {
-    return null;
-  }
-  if (!report) {
+  if (effectiveLoading && !activeReport) {
     return null;
   }
 
-  const summary = summarizeTargetPresetDrift(report);
-  const isOnline = report.reachability === "online";
-  const canWriteDisk = report.target_enabled && isOnline;
+  if (!activeReport && effectiveError) {
+    return (
+      <section
+        data-testid={`target-bindings-error-${targetId}`}
+        className={cn(
+          "flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 text-[12px] text-amber-800 dark:text-amber-300",
+          compact ? "p-2.5" : "p-3",
+          className
+        )}
+      >
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>{effectiveError}</span>
+        </span>
+        <button
+          type="button"
+          data-testid={`target-bindings-retry-${targetId}`}
+          onClick={() => void loadDrift(targetId)}
+          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-surface px-2.5 py-1 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover"
+        >
+          <RefreshCw className="h-3 w-3" />
+          {t("presetBindings.bar.retry", { defaultValue: "Retry" })}
+        </button>
+      </section>
+    );
+  }
+
+  if (!activeReport) {
+    return null;
+  }
+
+  const summary = summarizeTargetPresetDrift(activeReport);
+  const isOnline = activeReport.reachability === "online";
+  const canWriteDisk = activeReport.target_enabled && isOnline;
   const effectiveDisplayName =
-    targetDisplayName || report.target_display_name || targetId;
+    targetDisplayName || activeReport.target_display_name || targetId;
   const drawerItemCount =
     groupedItems.missing.length +
     groupedItems.excluded.length +
@@ -219,30 +374,64 @@ export function TargetPresetBindingsBar({
   const busy = busyKey !== null;
 
   const handleBind = async (presetId: string, reconcileNow: boolean) => {
+    if (busyRef.current || effectiveLoading) return;
+    const opTargetId = targetId;
+    const opDisplayName = effectiveDisplayName;
+    const shouldReconcile = reconcileNow && canWriteDisk;
+    busyRef.current = true;
     setBusyKey(`bind:${presetId}`);
     setSyncBlockedItems([]);
+    setSyncStatusReason(null);
     try {
-      await bindPresetToTarget({
-        targetId,
+      const response = await bindPresetToTarget({
+        targetId: opTargetId,
         presetId,
-        reconcileNow: reconcileNow && canWriteDisk,
+        reconcileNow: shouldReconcile,
       });
-      setPickerOpen(false);
-      await notifyAll();
+      await notifyAll(opTargetId);
+      if (!aliveRef.current) return;
+      if (latestTargetIdRef.current === opTargetId) {
+        setPickerOpen(false);
+      }
+
+      if (shouldReconcile && response?.reconcile && !isReconcileClean(response.reconcile)) {
+        const rec = response.reconcile;
+        const blockedAndFailed = [...rec.blocked, ...rec.failed];
+        const reason =
+          rec.status_reason ||
+          blockedAndFailed[0]?.message ||
+          rec.status;
+        if (latestTargetIdRef.current === opTargetId) {
+          setSyncBlockedItems(blockedAndFailed);
+          setSyncStatusReason(reason);
+        }
+        toast.warning(
+          t("presetBindings.toasts.policySavedSyncIncomplete", {
+            defaultValue:
+              "Policy saved on {{target}}, but sync did not complete: {{reason}}",
+            target: opDisplayName,
+            reason,
+          })
+        );
+        return;
+      }
+
       toast.success(
-        reconcileNow && canWriteDisk
+        shouldReconcile
           ? t("presetBindings.toasts.boundAndSynced", {
               defaultValue: "Bound preset and synced {{target}}.",
-              target: effectiveDisplayName,
+              target: opDisplayName,
             })
           : t("presetBindings.toasts.boundOnly", {
               defaultValue: "Bound preset to {{target}}.",
-              target: effectiveDisplayName,
+              target: opDisplayName,
             })
       );
     } catch (err) {
+      await notifyAll(opTargetId).catch(() => {});
       toast.error(getErrorMessage(err, t("presetBindings.toasts.bindFailed")));
     } finally {
+      busyRef.current = false;
       if (aliveRef.current) setBusyKey(null);
     }
   };
@@ -251,27 +440,68 @@ export function TargetPresetBindingsBar({
     preset: PresetSummaryRef,
     options: { keepDeployed: boolean; allowDiscardCopyEdits?: boolean }
   ) => {
+    if (busyRef.current || effectiveLoading) return;
+    const opTargetId = targetId;
+    const opDisplayName = effectiveDisplayName;
+    busyRef.current = true;
     setBusyKey(`unbind:${preset.id}`);
     setSyncBlockedItems([]);
+    setSyncStatusReason(null);
     try {
       const result = await unbindPresetFromTarget({
-        targetId,
+        targetId: opTargetId,
         presetId: preset.id,
         keepDeployed: options.keepDeployed,
         allowDiscardCopyEdits: options.allowDiscardCopyEdits ?? false,
       });
-      await notifyAll();
-      if (!aliveRef.current) return;
+      await notifyAll(opTargetId);
+      if (!aliveRef.current || latestTargetIdRef.current !== opTargetId) return;
 
-      if (result.blocked.length > 0 || result.binding_retained) {
+      const unbindIncomplete =
+        !result.ok ||
+        result.binding_retained ||
+        result.blocked.length > 0 ||
+        result.failed.length > 0;
+      if (unbindIncomplete) {
         setPendingUnbind({ preset, blockedResult: result });
-        toast.warning(
-          t("presetBindings.toasts.unbindBlocked", {
-            defaultValue:
-              "Unbinding {{preset}} was blocked by unpushed copy edits or protected files.",
-            preset: preset.name,
-          })
+        const hasCopyConflict = result.blocked.some(
+          (item) => item.action === "blocked_conflict"
         );
+        if (hasCopyConflict) {
+          toast.warning(
+            t("presetBindings.toasts.unbindBlocked", {
+              defaultValue:
+                "Unbinding {{preset}} was blocked by unpushed copy edits or protected files.",
+              preset: preset.name,
+            })
+          );
+        } else if (
+          result.status === "target_offline" ||
+          result.status === "target_disabled"
+        ) {
+          toast.warning(
+            t("presetBindings.toasts.unbindTargetUnavailable", {
+              defaultValue:
+                "Could not unbind {{preset}} on {{target}}: {{reason}}",
+              preset: preset.name,
+              target: opDisplayName,
+              reason: result.status_reason || result.status,
+            })
+          );
+        } else {
+          toast.warning(
+            t("presetBindings.toasts.unbindIncomplete", {
+              defaultValue:
+                "Unbinding {{preset}} did not complete: {{reason}}",
+              preset: preset.name,
+              reason:
+                result.status_reason ||
+                result.failed[0]?.message ||
+                result.blocked[0]?.message ||
+                result.status,
+            })
+          );
+        }
         return;
       }
 
@@ -291,37 +521,58 @@ export function TargetPresetBindingsBar({
             })
       );
     } catch (err) {
+      await notifyAll(opTargetId).catch(() => {});
       toast.error(getErrorMessage(err, t("presetBindings.toasts.unbindFailed")));
     } finally {
+      busyRef.current = false;
       if (aliveRef.current) setBusyKey(null);
     }
   };
 
   const handleAdditiveSync = async () => {
-    if (!canWriteDisk || busy) return;
+    if (!canWriteDisk || busyRef.current || effectiveLoading) return;
+    const opTargetId = targetId;
+    const opDisplayName = effectiveDisplayName;
+    busyRef.current = true;
     setBusyKey("sync");
     setSyncBlockedItems([]);
+    setSyncStatusReason(null);
     try {
       const result = await reconcileTargetPresets({
-        targetId,
+        targetId: opTargetId,
         pruneExtras: false,
       });
-      await notifyAll();
-      if (!aliveRef.current) return;
+      await notifyAll(opTargetId);
+      if (!aliveRef.current || latestTargetIdRef.current !== opTargetId) return;
 
       const blockedAndFailed = [...result.blocked, ...result.failed];
-      if (blockedAndFailed.length > 0) {
+      if (!isReconcileClean(result)) {
+        const reason =
+          result.status_reason ||
+          blockedAndFailed[0]?.message ||
+          result.status;
         setSyncBlockedItems(blockedAndFailed);
-        toast.warning(
-          t("presetBindings.toasts.reconcilePartial", {
-            defaultValue:
-              "Reconciled {{target}}: {{deployed}} deployed, {{removed}} removed, {{blocked}} blocked/failed.",
-            target: effectiveDisplayName,
-            deployed: result.deployed.length,
-            removed: result.undeployed.length + result.pruned.length,
-            blocked: blockedAndFailed.length,
-          })
-        );
+        setSyncStatusReason(reason);
+        if (blockedAndFailed.length > 0) {
+          toast.warning(
+            t("presetBindings.toasts.reconcilePartial", {
+              defaultValue:
+                "Reconciled {{target}}: {{deployed}} deployed, {{removed}} removed, {{blocked}} blocked/failed.",
+              target: opDisplayName,
+              deployed: result.deployed.length,
+              removed: result.undeployed.length + result.pruned.length,
+              blocked: blockedAndFailed.length,
+            })
+          );
+        } else {
+          toast.warning(
+            t("presetBindings.toasts.reconcileNotApplied", {
+              defaultValue: "Sync did not run on {{target}}: {{reason}}",
+              target: opDisplayName,
+              reason,
+            })
+          );
+        }
         return;
       }
 
@@ -329,14 +580,16 @@ export function TargetPresetBindingsBar({
         t("presetBindings.toasts.reconciled", {
           defaultValue:
             "Synced {{target}}: {{deployed}} deployed, {{removed}} removed.",
-          target: effectiveDisplayName,
+          target: opDisplayName,
           deployed: result.deployed.length,
           removed: result.undeployed.length + result.pruned.length,
         })
       );
     } catch (err) {
+      await notifyAll(opTargetId).catch(() => {});
       toast.error(getErrorMessage(err, t("presetBindings.toasts.reconcileFailed")));
     } finally {
+      busyRef.current = false;
       if (aliveRef.current) setBusyKey(null);
     }
   };
@@ -345,44 +598,83 @@ export function TargetPresetBindingsBar({
     item: TargetPresetDriftSkill,
     excluded: boolean
   ) => {
+    if (busyRef.current || effectiveLoading) return;
+    const opTargetId = targetId;
+    const opDisplayName = effectiveDisplayName;
+    const shouldReconcile = !excluded && canWriteDisk;
+    busyRef.current = true;
     setBusyKey(`excl:${item.skill_id}`);
     setSyncBlockedItems([]);
+    setSyncStatusReason(null);
     try {
-      await setTargetSkillExclusion({
-        targetId,
+      const response = await setTargetSkillExclusion({
+        targetId: opTargetId,
         skillId: item.skill_id,
         excluded,
-        reconcileNow: !excluded && canWriteDisk,
+        reconcileNow: shouldReconcile,
       });
-      await notifyAll();
+      await notifyAll(opTargetId);
+      if (!aliveRef.current) return;
+
+      if (shouldReconcile && response?.reconcile && !isReconcileClean(response.reconcile)) {
+        const rec = response.reconcile;
+        const blockedAndFailed = [...rec.blocked, ...rec.failed];
+        const reason =
+          rec.status_reason ||
+          blockedAndFailed[0]?.message ||
+          rec.status;
+        if (latestTargetIdRef.current === opTargetId) {
+          setSyncBlockedItems(blockedAndFailed);
+          setSyncStatusReason(reason);
+        }
+        toast.warning(
+          t("presetBindings.toasts.policySavedSyncIncomplete", {
+            defaultValue:
+              "Policy saved on {{target}}, but sync did not complete: {{reason}}",
+            target: opDisplayName,
+            reason,
+          })
+        );
+        return;
+      }
+
       toast.success(
         excluded
           ? t("presetBindings.toasts.excluded", {
               defaultValue: "Excluded {{skill}} on {{target}}.",
               skill: item.skill_name,
-              target: effectiveDisplayName,
+              target: opDisplayName,
             })
           : t("presetBindings.toasts.unexcluded", {
               defaultValue: "Removed exclusion for {{skill}} on {{target}}.",
               skill: item.skill_name,
-              target: effectiveDisplayName,
+              target: opDisplayName,
             })
       );
     } catch (err) {
+      await notifyAll(opTargetId).catch(() => {});
       toast.error(getErrorMessage(err, t("presetBindings.toasts.exclusionFailed")));
     } finally {
+      busyRef.current = false;
       if (aliveRef.current) setBusyKey(null);
     }
   };
 
   const handleAdoptExtra = async (item: TargetPresetDriftSkill) => {
+    if (busyRef.current || effectiveLoading) return;
+    const candidatePresetId = adoptPresetChoice[item.skill_id];
     const selectedPresetId =
-      adoptPresetChoice[item.skill_id] ?? report.bound_presets[0]?.id;
+      candidatePresetId &&
+      activeReport.bound_presets.some((p) => p.id === candidatePresetId)
+        ? candidatePresetId
+        : activeReport.bound_presets[0]?.id;
     if (!selectedPresetId) return;
+    const opTargetId = targetId;
+    busyRef.current = true;
     setBusyKey(`adopt:${item.skill_id}`);
     try {
       await api.addSkillToPreset(item.skill_id, selectedPresetId);
-      await notifyAll();
+      await notifyAll(opTargetId);
       toast.success(
         t("presetBindings.toasts.adoptedExtra", {
           defaultValue: "Added {{skill}} to preset {{preset}}.",
@@ -393,6 +685,7 @@ export function TargetPresetBindingsBar({
     } catch (err) {
       toast.error(getErrorMessage(err, t("presetBindings.toasts.adoptFailed")));
     } finally {
+      busyRef.current = false;
       if (aliveRef.current) setBusyKey(null);
     }
   };
@@ -414,12 +707,12 @@ export function TargetPresetBindingsBar({
             {t("presetBindings.bar.label", { defaultValue: "Bound Presets" })}
           </span>
 
-          {report.bound_presets.length === 0 ? (
+          {activeReport.bound_presets.length === 0 ? (
             <span className="text-[12px] text-muted">
               {t("presetBindings.bar.noneBound", { defaultValue: "None bound" })}
             </span>
           ) : (
-            report.bound_presets.map((preset) => (
+            activeReport.bound_presets.map((preset) => (
               <span
                 key={preset.id}
                 data-testid={`bound-preset-pill-${preset.id}`}
@@ -452,7 +745,7 @@ export function TargetPresetBindingsBar({
           )}
 
           {/* + Bind Preset picker */}
-          <div className="relative">
+          <div ref={pickerRef} className="relative">
             <button
               type="button"
               disabled={busy}
@@ -556,7 +849,7 @@ export function TargetPresetBindingsBar({
 
           {/* 7-state drift & reachability summary badges */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {!report.target_enabled && (
+            {!activeReport.target_enabled && (
               <span
                 data-testid="drift-badge-disabled"
                 className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
@@ -567,7 +860,7 @@ export function TargetPresetBindingsBar({
             {!isOnline && (
               <span
                 data-testid="drift-badge-offline"
-                title={report.reachability_reason ?? undefined}
+                title={activeReport.reachability_reason ?? undefined}
                 className="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-bg-secondary px-2 py-0.5 text-[11px] font-medium text-muted"
               >
                 <WifiOff className="h-3 w-3" />
@@ -581,22 +874,22 @@ export function TargetPresetBindingsBar({
                 className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 tabular-nums"
               >
                 <CheckCircle2 className="h-3 w-3" />
-                {report.excluded_absent_count > 0
+                {activeReport.excluded_absent_count > 0
                   ? t("presetBindings.status.inSyncWithExcluded", {
                       defaultValue: "{{synced}}/{{total}} in sync ({{excluded}} excluded)",
-                      synced: report.in_sync_count,
-                      total: report.desired_count,
-                      excluded: report.excluded_absent_count,
+                      synced: activeReport.in_sync_count,
+                      total: activeReport.desired_count,
+                      excluded: activeReport.excluded_absent_count,
                     })
                   : t("presetBindings.status.inSync", {
                       defaultValue: "{{synced}}/{{total}} in sync",
-                      synced: report.in_sync_count,
-                      total: report.desired_count,
+                      synced: activeReport.in_sync_count,
+                      total: activeReport.desired_count,
                     })}
               </span>
             )}
 
-            {report.missing_count > 0 && (
+            {activeReport.missing_count > 0 && (
               <span
                 data-testid="drift-badge-missing"
                 className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300 tabular-nums"
@@ -604,12 +897,12 @@ export function TargetPresetBindingsBar({
                 <AlertTriangle className="h-3 w-3" />
                 {t("presetBindings.status.missing", {
                   defaultValue: "{{count}} missing",
-                  count: report.missing_count,
+                  count: activeReport.missing_count,
                 })}
               </span>
             )}
 
-            {report.excluded_present_count > 0 && (
+            {activeReport.excluded_present_count > 0 && (
               <span
                 data-testid="drift-badge-excluded-present"
                 className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300 tabular-nums"
@@ -617,7 +910,7 @@ export function TargetPresetBindingsBar({
                 <AlertTriangle className="h-3 w-3" />
                 {t("presetBindings.status.excludedDeployed", {
                   defaultValue: "{{count}} excluded deployed",
-                  count: report.excluded_present_count,
+                  count: activeReport.excluded_present_count,
                 })}
               </span>
             )}
@@ -635,14 +928,14 @@ export function TargetPresetBindingsBar({
               </span>
             )}
 
-            {report.ad_hoc_extra_count > 0 && (
+            {activeReport.ad_hoc_extra_count > 0 && (
               <span
                 data-testid="drift-badge-ad-hoc"
                 className="inline-flex items-center rounded-full border border-border-subtle bg-bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary tabular-nums"
               >
                 {t("presetBindings.status.adHoc", {
                   defaultValue: "+{{count}} ad-hoc",
-                  count: report.ad_hoc_extra_count,
+                  count: activeReport.ad_hoc_extra_count,
                 })}
               </span>
             )}
@@ -651,7 +944,7 @@ export function TargetPresetBindingsBar({
 
         {/* 1-click actions */}
         <div className="flex flex-wrap items-center gap-1.5">
-          {report.bound_presets.length > 0 && (
+          {activeReport.bound_presets.length > 0 && (
             <>
               <button
                 type="button"
@@ -777,48 +1070,120 @@ export function TargetPresetBindingsBar({
             </button>
           </div>
 
-          {pendingUnbind.blockedResult && (
-            <div
-              data-testid="unbind-blocked-warning"
-              className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 space-y-1 text-red-700 dark:text-red-300"
-            >
-              <p className="font-semibold">
-                {t("presetBindings.unbind.copyEditsBlockedTitle", {
-                  defaultValue:
-                    "Removal blocked — binding was retained to protect local edits:",
-                })}
-              </p>
-              <ul className="space-y-0.5 text-[11px] text-secondary">
-                {pendingUnbind.blockedResult.blocked.map((item, idx) => (
-                  <li key={`${item.skill_id}-${idx}`}>
-                    <span className="font-medium text-primary">
-                      {item.skill_name}
-                    </span>
-                    {item.message ? `: ${item.message}` : ` (${item.action})`}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+          {pendingUnbind.blockedResult && (() => {
+            const blockedResult = pendingUnbind.blockedResult;
+            const blockedList = Array.isArray(blockedResult.blocked) ? blockedResult.blocked : [];
+            const failedList = Array.isArray(blockedResult.failed) ? blockedResult.failed : [];
+            const hasCopyConflict = blockedList.some(
+              (item) => item.action === "blocked_conflict"
+            );
+            const isTargetUnavailable =
+              blockedResult.status === "target_offline" ||
+              blockedResult.status === "target_disabled";
+            const allIssues = [...blockedList, ...failedList];
+            const removedCount = Math.max(
+              blockedResult.undeployed_skill_ids?.length ?? 0,
+              blockedResult.undeployed_paths?.length ?? 0
+            );
+            const preservedCount = blockedResult.preserved_shared_skill_ids?.length ?? 0;
+
+            return (
+              <div
+                data-testid="unbind-blocked-warning"
+                className="rounded-lg border border-red-500/30 bg-red-500/10 p-2.5 space-y-1 text-red-700 dark:text-red-300"
+              >
+                <p className="font-semibold">
+                  {hasCopyConflict
+                    ? t("presetBindings.unbind.copyEditsBlockedTitle", {
+                        defaultValue:
+                          "Removal blocked — binding was retained to protect local edits:",
+                      })
+                    : isTargetUnavailable
+                      ? t("presetBindings.unbind.targetUnavailableTitle", {
+                          defaultValue:
+                            "Target unavailable — binding was retained:",
+                        })
+                      : t("presetBindings.unbind.removalFailedTitle", {
+                          defaultValue:
+                            "Removal could not complete — binding was retained:",
+                        })}
+                </p>
+                {blockedResult.status_reason && (
+                  <p
+                    data-testid="unbind-status-reason"
+                    className="text-[11px] text-secondary"
+                  >
+                    {blockedResult.status_reason}
+                  </p>
+                )}
+                {(removedCount > 0 || preservedCount > 0) && (
+                  <p
+                    data-testid="unbind-partial-summary"
+                    className="text-[11px] text-secondary tabular-nums"
+                  >
+                    {t("presetBindings.unbind.partialSummary", {
+                      defaultValue:
+                        "Already removed: {{removed}} · Shared kept: {{preserved}}",
+                      removed: removedCount,
+                      preserved: preservedCount,
+                    })}
+                  </p>
+                )}
+                {allIssues.length > 0 && (
+                  <ul className="space-y-0.5 text-[11px] text-secondary">
+                    {allIssues.map((item, idx) => (
+                      <li key={`${item.skill_id}-${item.action}-${idx}`}>
+                        <span className="font-medium text-primary">
+                          {item.skill_name}
+                        </span>
+                        {item.message ? `: ${item.message}` : ` (${item.action})`}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="flex flex-wrap items-center gap-2">
             {pendingUnbind.blockedResult ? (
-              <button
-                type="button"
-                disabled={busy}
-                data-testid="unbind-retry-discard-btn"
-                onClick={() =>
-                  void handleUnbind(pendingUnbind.preset, {
-                    keepDeployed: false,
-                    allowDiscardCopyEdits: true,
-                  })
-                }
-                className="rounded-lg border border-red-500/50 bg-red-600/90 px-2.5 py-1 text-[12px] font-medium text-white transition-colors hover:bg-red-500 disabled:opacity-50"
-              >
-                {t("presetBindings.unbind.retryDiscardCopyEdits", {
-                  defaultValue: "Retry & Discard Copy Edits",
-                })}
-              </button>
+              pendingUnbind.blockedResult.blocked.some(
+                (item) => item.action === "blocked_conflict"
+              ) ? (
+                <button
+                  type="button"
+                  disabled={busy || !canWriteDisk}
+                  data-testid="unbind-retry-discard-btn"
+                  onClick={() =>
+                    void handleUnbind(pendingUnbind.preset, {
+                      keepDeployed: false,
+                      allowDiscardCopyEdits: true,
+                    })
+                  }
+                  className="rounded-lg border border-red-500/50 bg-red-600/90 px-2.5 py-1 text-[12px] font-medium text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {t("presetBindings.unbind.retryDiscardCopyEdits", {
+                    defaultValue: "Retry & Discard Copy Edits",
+                  })}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy || !canWriteDisk}
+                  data-testid="unbind-retry-safe-btn"
+                  onClick={() =>
+                    void handleUnbind(pendingUnbind.preset, {
+                      keepDeployed: false,
+                      allowDiscardCopyEdits: false,
+                    })
+                  }
+                  className="rounded-lg border border-red-500/50 bg-red-600/90 px-2.5 py-1 text-[12px] font-medium text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {t("presetBindings.unbind.retrySmart", {
+                    defaultValue: "Retry Smart Unbind",
+                  })}
+                </button>
+              )
             ) : (
               <button
                 type="button"
@@ -856,38 +1221,55 @@ export function TargetPresetBindingsBar({
         </div>
       )}
 
-      {/* Sync blocked warning */}
-      {syncBlockedItems.length > 0 && (
+      {/* Sync blocked or skipped warning */}
+      {(syncBlockedItems.length > 0 || syncStatusReason) && (
         <div
           data-testid="sync-blocked-warning"
           className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-1.5 text-[12px]"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-amber-800 dark:text-amber-300">
-              {t("presetBindings.bar.syncBlockedTitle", {
-                defaultValue:
-                  "Some items were blocked during Sync (open Preview Impact to review or discard copy edits):",
-              })}
+              {syncBlockedItems.length > 0
+                ? t("presetBindings.bar.syncBlockedTitle", {
+                    defaultValue:
+                      "Some items were blocked during Sync (open Preview Impact to review or discard copy edits):",
+                  })
+                : t("presetBindings.bar.syncNotCompletedTitle", {
+                    defaultValue: "Sync did not complete:",
+                  })}
             </span>
             <button
               type="button"
-              onClick={() => setSyncBlockedItems([])}
+              onClick={() => {
+                setSyncBlockedItems([]);
+                setSyncStatusReason(null);
+              }}
               aria-label={t("common.close")}
               className="rounded-md p-0.5 text-muted hover:text-secondary"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
-          <ul className="space-y-0.5 text-[11px] text-secondary">
-            {syncBlockedItems.map((item, idx) => (
-              <li key={`${item.skill_id}-${idx}`}>
-                <span className="font-medium text-primary">
-                  {item.skill_name}
-                </span>
-                {item.message ? ` — ${item.message}` : ` (${item.action})`}
-              </li>
-            ))}
-          </ul>
+          {syncStatusReason && (
+            <p
+              data-testid="sync-status-reason"
+              className="text-[11px] text-secondary"
+            >
+              {syncStatusReason}
+            </p>
+          )}
+          {syncBlockedItems.length > 0 && (
+            <ul className="space-y-0.5 text-[11px] text-secondary">
+              {syncBlockedItems.map((item, idx) => (
+                <li key={`${item.skill_id}-${item.action}-${idx}`}>
+                  <span className="font-medium text-primary">
+                    {item.skill_name}
+                  </span>
+                  {item.message ? ` — ${item.message}` : ` (${item.action})`}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
@@ -1012,7 +1394,7 @@ export function TargetPresetBindingsBar({
                       <span className="text-[11px] text-red-700 dark:text-red-300">
                         {item.status === "blocked_disabled"
                           ? t("presetBindings.drawer.blockedDisabledReason", {
-                              defaultValue: "Disabled in library",
+                              defaultValue: "Disabled on this target",
                             })
                           : t("presetBindings.drawer.blockedForeignReason", {
                               defaultValue: "Unmanaged file occupies target path",
@@ -1064,10 +1446,12 @@ export function TargetPresetBindingsBar({
 
               <ul className="space-y-1">
                 {groupedItems.adHocExtra.map((item) => {
+                  const rawChoice = adoptPresetChoice[item.skill_id];
                   const chosenPresetId =
-                    adoptPresetChoice[item.skill_id] ??
-                    report.bound_presets[0]?.id ??
-                    "";
+                    rawChoice &&
+                    activeReport.bound_presets.some((p) => p.id === rawChoice)
+                      ? rawChoice
+                      : activeReport.bound_presets[0]?.id ?? "";
                   return (
                     <li
                       key={item.skill_id}
@@ -1077,7 +1461,7 @@ export function TargetPresetBindingsBar({
                         {item.skill_name}
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {report.bound_presets.length > 1 && (
+                        {activeReport.bound_presets.length > 1 && (
                           <select
                             aria-label={t("presetBindings.drawer.adoptTargetPreset", {
                               defaultValue: "Select bound preset",
@@ -1092,14 +1476,14 @@ export function TargetPresetBindingsBar({
                             }
                             className="rounded-md border border-border-subtle bg-surface px-1.5 py-0.5 text-[11px] text-secondary"
                           >
-                            {report.bound_presets.map((p) => (
+                            {activeReport.bound_presets.map((p) => (
                               <option key={p.id} value={p.id}>
                                 {p.name}
                               </option>
                             ))}
                           </select>
                         )}
-                        {report.bound_presets.length > 0 && (
+                        {activeReport.bound_presets.length > 0 && (
                           <button
                             type="button"
                             disabled={busy || !chosenPresetId}
@@ -1141,7 +1525,7 @@ export function TargetPresetBindingsBar({
         onClose={() => setImpactModal((prev) => ({ ...prev, open: false }))}
         onReconciled={async () => {
           await onChanged?.();
-          await loadDrift();
+          await loadDrift(targetId);
         }}
       />
 
@@ -1152,7 +1536,7 @@ export function TargetPresetBindingsBar({
         onClose={() => setSuggestOpen(false)}
         onApplied={async () => {
           await onChanged?.();
-          await loadDrift();
+          await loadDrift(targetId);
         }}
       />
     </section>

@@ -18,7 +18,10 @@ import type {
   TargetPresetDriftSummaryItem,
 } from "../../lib/healthApi";
 import { reconcileTargetPresets } from "../../lib/presetBindingsApi";
-import { notifyPresetBindingsChanged } from "../../lib/presetStatus";
+import {
+  notifyPresetBindingsChanged,
+  resolveBoundTargetRoute,
+} from "../../lib/presetStatus";
 
 export interface PresetDriftCardProps {
   presetDrift: PresetDriftHealthSummary;
@@ -63,17 +66,29 @@ export function PresetDriftCard({
       await onRefresh();
 
       const blockedCount = result.blocked.length + result.failed.length;
-      if (blockedCount > 0) {
-        toast.warning(
-          t("presetBindings.toasts.reconcilePartial", {
-            defaultValue:
-              "Reconciled {{target}}: {{deployed}} deployed, {{removed}} removed, {{blocked}} blocked/failed.",
-            target: item.target_display_name,
-            deployed: result.deployed.length,
-            removed: result.undeployed.length + result.pruned.length,
-            blocked: blockedCount,
-          })
-        );
+      const isCleanSuccess =
+        result.ok && (result.status === "reconciled" || result.status === "in_sync");
+      if (!isCleanSuccess) {
+        if (blockedCount > 0) {
+          toast.warning(
+            t("presetBindings.toasts.reconcilePartial", {
+              defaultValue:
+                "Reconciled {{target}}: {{deployed}} deployed, {{removed}} removed, {{blocked}} blocked/failed.",
+              target: item.target_display_name,
+              deployed: result.deployed.length,
+              removed: result.undeployed.length + result.pruned.length,
+              blocked: blockedCount,
+            })
+          );
+        } else {
+          toast.warning(
+            t("presetBindings.toasts.reconcileNotApplied", {
+              defaultValue: "Sync did not run for {{target}}: {{reason}}",
+              target: item.target_display_name,
+              reason: result.status_reason || result.status,
+            })
+          );
+        }
       } else {
         toast.success(
           t("presetBindings.toasts.reconciled", {
@@ -290,7 +305,7 @@ export function PresetDriftCard({
                       data-testid={`health-effective-load-target-${item.target_id}`}
                       onClick={() =>
                         navigate(
-                          `/effective-load?target=${encodeURIComponent(item.target_id)}`
+                          resolveBoundTargetRoute(item.target_id, item.target_kind)
                         )
                       }
                       className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface px-2.5 py-1 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover"

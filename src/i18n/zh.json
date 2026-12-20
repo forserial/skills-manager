@@ -1408,6 +1408,7 @@
     "addMissing": "添加缺失 Skills",
     "removeMatching": "移除匹配 Skills",
     "removePreset": "从当前工作区移除 {{name}}",
+    "protectedByBindingsToast": "已保留 {{count}} 个受已绑定目标预设管理的技能。",
     "agents": "Agents",
     "selectAgents": "请至少选择一个 Agent",
     "noPresets": "没有可用 Preset",
@@ -2259,7 +2260,9 @@
       "statusExcludedAbsent": "已在此目标排除",
       "statusAdHoc": "手工部署",
       "excludeOnTarget": "在此目标排除",
-      "unexcludeOnTarget": "取消目标排除"
+      "unexcludeOnTarget": "取消目标排除",
+      "loadFailed": "无法加载目标绑定状态。",
+      "dormantExclusionBadge": "已排除（手工部署）"
     }
   },
   "presetBindings": {
@@ -2282,7 +2285,16 @@
       "effectiveLoad": "实际加载",
       "details": "详情 ({{count}})",
       "targetDirectory": "目标目录：",
-      "syncBlockedTitle": "同步过程中部分条目被阻止（打开“预览影响”查看详情或选择放弃副本修改）："
+      "loadFailed": "无法加载此目标的预设绑定状态。",
+      "retry": "重试",
+      "syncBlockedTitle": "同步过程中部分条目被阻止（打开“预览影响”查看详情或选择放弃副本修改）：",
+      "syncNotCompletedTitle": "同步未完成："
+    },
+    "sharedTarget": {
+      "title": "共享 ~/.agents/skills 目标",
+      "description": "注册共享用户技能目录，以便在兼容的 Agent 之间绑定预设。",
+      "enableButton": "启用共享 ~/.agents/skills 目标",
+      "enabledToast": "已启用共享 ~/.agents/skills 目标。"
     },
     "status": {
       "disabled": "已禁用",
@@ -2298,7 +2310,11 @@
       "title": "确定从 {{target}} 解绑 {{preset}} 吗？",
       "description": "智能解绑仅移除此预设独有的技能，保留与其他已绑定预设共享的技能。",
       "copyEditsBlockedTitle": "移除被阻止 — 已保留绑定以保护本地未推送的副本修改：",
+      "targetUnavailableTitle": "目标不可用 — 已保留绑定：",
+      "removalFailedTitle": "移除未能完成 — 已保留绑定：",
+      "partialSummary": "已移除：{{removed}} · 已保留共享：{{preserved}}",
       "retryDiscardCopyEdits": "重试并放弃副本修改",
+      "retrySmart": "重试智能解绑",
       "smartRemove": "智能解绑（移除独有技能）",
       "policyOnly": "仅解绑策略（保留已部署文件）"
     },
@@ -2310,7 +2326,7 @@
       "excludedAbsentTag": "已排除",
       "unexclude": "取消排除",
       "blockedTitle": "受阻技能 ({{count}})",
-      "blockedDisabledReason": "已在中央库禁用",
+      "blockedDisabledReason": "已在此目标禁用",
       "blockedForeignReason": "目标路径被未纳管文件占用",
       "excludeOnTarget": "在此目标排除",
       "adHocTitle": "目标额外手工部署 ({{count}})",
@@ -2357,6 +2373,8 @@
       "loadFailed": "加载预设绑定推荐失败。",
       "applyFailed": "应用推荐的预设绑定失败。",
       "appliedToast": "已应用 {{bindings}} 项预设绑定和 {{exclusions}} 项排除规则，未修改现有磁盘文件。",
+      "applyPartialToast": "已应用 {{appliedTargets}} 个目标（{{bindings}} 项绑定，{{exclusions}} 项排除）；{{failedTargets}} 个目标失败并已回滚。",
+      "failedTargetsHeading": "{{count}} 个目标应用失败（已回滚）：",
       "emptyTitle": "暂无新的预设绑定推荐",
       "emptyHint": "目标均已绑定预设，或当前部署与现有预设的重叠度不足。",
       "selectedCount": "已选择 {{selected}} / {{total}}",
@@ -2372,12 +2390,16 @@
       "boundAndSynced": "已绑定预设并同步 {{target}}。",
       "boundOnly": "已将预设绑定到 {{target}}。",
       "bindFailed": "绑定预设失败。",
+      "policySavedSyncIncomplete": "已在 {{target}} 保存策略，但同步未完成：{{reason}}",
       "unbindBlocked": "解绑 {{preset}} 因未推送的副本修改或受保护文件被阻止。",
+      "unbindTargetUnavailable": "无法在 {{target}} 解绑 {{preset}}：{{reason}}",
+      "unbindIncomplete": "解绑 {{preset}} 未能完成：{{reason}}",
       "unboundKeepFiles": "已解绑 {{preset}}（保留已部署文件）。",
       "unboundSmart": "已解绑 {{preset}}（移除 {{removed}} 个，保留 {{preserved}} 个共享技能）。",
       "unbindFailed": "解绑预设失败。",
       "reconciled": "已同步 {{target}}：部署 {{deployed}} 个，移除 {{removed}} 个。",
       "reconcilePartial": "已协调 {{target}}：部署 {{deployed}} 个，移除 {{removed}} 个，受阻/失败 {{blocked}} 个。",
+      "reconcileNotApplied": "{{target}} 未执行同步：{{reason}}",
       "reconcileFailed": "同步预设绑定失败。",
       "excluded": "已在 {{target}} 排除 {{skill}}。",
       "unexcluded": "已取消 {{target}} 对 {{skill}} 的排除。",

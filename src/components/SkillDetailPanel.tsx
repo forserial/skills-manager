@@ -41,8 +41,8 @@ interface Props {
   toolToggles?: SkillToolToggle[] | null;
   togglingTool?: string | null;
   onToggleTool?: (tool: string, enabled: boolean) => void;
-  /** Whether `toolToggles` belong to the active preset, the only one that deploys. */
-  isActivePreset: boolean;
+  /** @deprecated Legacy scenario_skill_tools prop retained optionally for test compatibility. */
+  isActivePreset?: boolean;
   projects?: Project[];
   onProjectsChanged?: () => void;
 }

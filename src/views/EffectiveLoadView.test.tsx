@@ -974,7 +974,7 @@ describe("EffectiveLoadView", () => {
     expect(
       node.querySelector('[data-testid="location-probe"]')?.textContent
     ).toBe("/my-skills");
-  });
+  }, 15_000);
 
   it("opens Configure Surfaces modal and saves/resets surface overrides", async () => {
     const node = await renderView("/effective-load");

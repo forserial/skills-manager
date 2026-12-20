@@ -285,6 +285,29 @@ export interface SuggestTargetBindingsResponse {
   applied_exclusions: number;
 }
 
+export interface SelectedTargetBindingSuggestionInput {
+  target_id: string;
+  preset_id: string;
+  excluded_skill_ids: string[];
+}
+
+export interface AppliedTargetBindingSuggestionReceipt {
+  target_id: string;
+  ok: boolean;
+  applied_preset_ids: string[];
+  applied_excluded_skill_ids: string[];
+  error?: string | null;
+}
+
+export interface ApplyTargetBindingSuggestionsResponse {
+  ok: boolean;
+  applied_targets: number;
+  failed_targets: number;
+  applied_bindings: number;
+  applied_exclusions: number;
+  results: AppliedTargetBindingSuggestionReceipt[];
+}
+
 // ── IPC Parameter Types ──
 
 export interface ExtractCorePresetParams {
@@ -461,6 +484,14 @@ export const suggestTargetPresetBindings = (params?: SuggestTargetPresetBindings
     targetId: params?.targetId ?? null,
     apply: params?.apply ?? false,
   });
+
+export const applySelectedTargetBindingSuggestions = (
+  selections: SelectedTargetBindingSuggestionInput[],
+) =>
+  invoke<ApplyTargetBindingSuggestionsResponse>(
+    "apply_selected_target_binding_suggestions",
+    { selections },
+  );
 
 // ── Shared Pure Helpers for W3-A / W3-B UI Lanes ──
 

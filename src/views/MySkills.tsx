@@ -95,7 +95,6 @@ import type {
   Preset,
   ToolInfo,
   GitBackupStatus,
-  SkillToolToggle,
 } from "../lib/tauri";
 import { getErrorMessage } from "../lib/error";
 import { normalizeSkillSearch, skillSearchMatches } from "../lib/skillSearch";
@@ -193,9 +192,14 @@ function centralDirName(skill: ManagedSkill) {
   return skill.central_path.split(/[\\/]/).filter(Boolean).pop() || skill.name;
 }
 
+const MAX_FALLBACK_CHAIN_HOPS = 32;
+
 /**
  * Fallback cycle-safe transitive inheritance lookup used while
  * `get_preset_composition` is in flight or unavailable in minimal test harnesses.
+ *
+ * Uses a linear O(V + E) BFS predecessor map and reconstructs bounded display
+ * chains lazily only for presets that actually own a skill.
  */
 function buildFallbackInheritedMap(
   viewedPreset: Preset,
@@ -211,42 +215,59 @@ function buildFallbackInheritedMap(
     presetById.set(preset.id, preset);
   }
 
-  const chainByDescendant = new Map<string, PresetSummaryRef[]>();
+  // parentByDescendant maps each reachable descendant preset ID to its BFS
+  // predecessor (`null` for direct includes of `viewedPreset`).
+  const parentByDescendant = new Map<string, string | null>();
   const visited = new Set<string>([viewedPreset.id]);
-  const queue: Array<{ id: string; chain: PresetSummaryRef[] }> = [];
+  const queue: string[] = [];
 
   for (const childId of directIncludes) {
     if (visited.has(childId)) continue;
     visited.add(childId);
-    const child = presetById.get(childId);
-    const chain: PresetSummaryRef[] = [
-      { id: childId, name: child?.name ?? childId, icon: child?.icon ?? null },
-    ];
-    chainByDescendant.set(childId, chain);
-    queue.push({ id: childId, chain });
+    parentByDescendant.set(childId, null);
+    queue.push(childId);
   }
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    const currentPreset = presetById.get(current.id);
+  for (let head = 0; head < queue.length; head += 1) {
+    const currentId = queue[head];
+    const currentPreset = presetById.get(currentId);
     for (const nextId of currentPreset?.included_preset_ids ?? []) {
       if (visited.has(nextId)) continue;
       visited.add(nextId);
-      const nextPreset = presetById.get(nextId);
-      const nextChain: PresetSummaryRef[] = [
-        ...current.chain,
-        { id: nextId, name: nextPreset?.name ?? nextId, icon: nextPreset?.icon ?? null },
-      ];
-      chainByDescendant.set(nextId, nextChain);
-      queue.push({ id: nextId, chain: nextChain });
+      parentByDescendant.set(nextId, currentId);
+      queue.push(nextId);
     }
   }
+
+  if (parentByDescendant.size === 0) return map;
+
+  const chainCache = new Map<string, PresetSummaryRef[]>();
+  const buildChain = (descendantId: string): PresetSummaryRef[] => {
+    const cached = chainCache.get(descendantId);
+    if (cached) return cached;
+
+    const reversed: PresetSummaryRef[] = [];
+    let cursor: string | null | undefined = descendantId;
+    while (cursor && reversed.length < MAX_FALLBACK_CHAIN_HOPS) {
+      const p = presetById.get(cursor);
+      reversed.push({
+        id: cursor,
+        name: p?.name ?? cursor,
+        icon: p?.icon ?? null,
+      });
+      cursor = parentByDescendant.get(cursor);
+    }
+    reversed.reverse();
+    chainCache.set(descendantId, reversed);
+    return reversed;
+  };
 
   for (const skill of skills) {
     const chains: PresetSummaryRef[][] = [];
     for (const presetId of skill.preset_ids) {
-      const chain = chainByDescendant.get(presetId);
-      if (chain) chains.push(chain);
+      if (parentByDescendant.has(presetId)) {
+        chains.push(buildChain(presetId));
+      }
     }
     if (chains.length > 0) {
       map.set(skill.id, {
@@ -317,8 +338,6 @@ export function MySkills() {
   const [checkingSkillId, setCheckingSkillId] = useState<string | null>(null);
   const [updatingSkillId, setUpdatingSkillId] = useState<string | null>(null);
   const [batchUpdating, setBatchUpdating] = useState(false);
-  const [toolToggles, setToolToggles] = useState<SkillToolToggle[] | null>(null);
-  const [togglingToolKey, setTogglingToolKey] = useState<string | null>(null);
   const [togglingTarget, setTogglingTarget] = useState<{ skillId: string; tool: string } | null>(null);
   const [gitStatus, setGitStatus] = useState<GitBackupStatus | null>(null);
   const [gitRemoteConfig, setGitRemoteConfig] = useState("");
@@ -778,54 +797,6 @@ export function MySkills() {
     }, 400);
     return () => window.clearTimeout(timer);
   }, [skills, refreshGitStatusLocal]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const loadToggles = async () => {
-      if (!selectedSkill || !viewedPreset) {
-        setToolToggles(null);
-        return;
-      }
-      if (!selectedSkill.preset_ids.includes(viewedPreset.id)) {
-        setToolToggles(null);
-        return;
-      }
-      try {
-        const toggles = await api.getSkillToolToggles(selectedSkill.id, viewedPreset.id);
-        if (!cancelled) setToolToggles(toggles);
-      } catch {
-        if (!cancelled) setToolToggles(null);
-      }
-    };
-    loadToggles();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedSkill, viewedPreset]);
-
-  const handleToggleSkillTool = async (toolKey: string, enabled: boolean) => {
-    if (!selectedSkill || !viewedPreset) return;
-    setTogglingToolKey(toolKey);
-    try {
-      await api.setSkillToolToggle(selectedSkill.id, viewedPreset.id, toolKey, enabled);
-      const displayName = getToolDisplayName(toolKey, tools);
-      toast.success(
-        enabled
-          ? t("mySkills.agentToggleEnabled", { agent: displayName })
-          : t("mySkills.agentToggleDisabled", { agent: displayName })
-      );
-      const [, toggles] = await Promise.all([
-        refreshManagedSkills(),
-        api.getSkillToolToggles(selectedSkill.id, viewedPreset.id),
-      ]);
-      setToolToggles(toggles);
-    } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
-      await refreshManagedSkills();
-    } finally {
-      setTogglingToolKey(null);
-    }
-  };
 
   const handleToggleSkillTarget = useCallback(
     async (skill: ManagedSkill, toolKey: string, enabled: boolean) => {
@@ -1692,6 +1663,7 @@ export function MySkills() {
           presets={presets}
           membershipFilter={membershipFilter}
           presetScopeActive={filterMode === "enabled"}
+          inheritedFilterCount={inheritedSkillMap.size}
           onSelectMembershipFilter={handleSelectMembershipFilter}
           onCompositionLoaded={setCompositionDetail}
           onSelectPreset={(presetId) => setViewedPresetId?.(presetId)}
@@ -2644,10 +2616,6 @@ export function MySkills() {
         skill={selectedSkill}
         onClose={closeSkillDetail}
         tools={tools}
-        toolToggles={toolToggles}
-        togglingTool={togglingToolKey}
-        onToggleTool={handleToggleSkillTool}
-        isActivePreset={false}
         projects={projects}
         onProjectsChanged={refreshProjects}
       />

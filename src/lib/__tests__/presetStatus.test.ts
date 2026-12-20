@@ -6,6 +6,7 @@ import {
   getEffectiveSkillsForPreset,
   notifyPresetBindingsChanged,
   onPresetBindingsChanged,
+  resolveBoundTargetRoute,
 } from "../presetStatus";
 import type { ManagedSkill, Preset } from "../tauri";
 
@@ -130,5 +131,17 @@ describe("presetStatus composition expansion", () => {
     unsub();
     notifyPresetBindingsChanged();
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("routes project/linked targets to /project/<id>?target=<targetId> and others to /effective-load?target=<targetId>", () => {
+    expect(
+      resolveBoundTargetRoute("project:proj-1:.freehand/skills", "project_dir"),
+    ).toBe("/project/proj-1?target=project%3Aproj-1%3A.freehand%2Fskills");
+    expect(
+      resolveBoundTargetRoute("linked:proj-2", "linked_workspace", "proj-2"),
+    ).toBe("/project/proj-2?target=linked%3Aproj-2");
+    expect(resolveBoundTargetRoute("global:codex", "global_agent")).toBe(
+      "/effective-load?target=global%3Acodex",
+    );
   });
 });

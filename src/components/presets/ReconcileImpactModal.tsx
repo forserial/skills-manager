@@ -158,9 +158,14 @@ export function ReconcileImpactModal({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [reconciling, setReconciling] = useState(false);
   const [lastBlockedResult, setLastBlockedResult] = useState<TargetReconcileActionItem[]>([]);
+  const [lastStatusReason, setLastStatusReason] = useState<string | null>(null);
 
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
+  const reconcilingRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const tRef = useRef(t);
+  tRef.current = t;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -168,13 +173,6 @@ export function ReconcileImpactModal({
       aliveRef.current = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    setPruneExtras(initialPruneExtras);
-    setAllowDiscardCopyEdits(false);
-    setLastBlockedResult([]);
-  }, [open, initialPruneExtras, targetId]);
 
   const loadPreview = useCallback(
     async (nextPruneExtras: boolean) => {
@@ -192,20 +190,53 @@ export function ReconcileImpactModal({
       } catch (err) {
         if (!aliveRef.current || reqSeqRef.current !== seq) return;
         setPreview(null);
-        setPreviewError(getErrorMessage(err, t("presetBindings.impactModal.previewFailed")));
+        setPreviewError(
+          getErrorMessage(err, tRef.current("presetBindings.impactModal.previewFailed"))
+        );
       } finally {
         if (aliveRef.current && reqSeqRef.current === seq) {
           setLoading(false);
         }
       }
     },
-    [targetId, t]
+    [targetId]
   );
 
+  // Unify open + mode fetch so opening with `initialPruneExtras={true}` fires
+  // exactly ONE `preview_target_preset_reconcile` call (`AGY-W9-W3-5`).
   useEffect(() => {
-    if (!open) return;
-    void loadPreview(pruneExtras);
-  }, [open, pruneExtras, loadPreview]);
+    if (!open) {
+      wasOpenRef.current = false;
+      reqSeqRef.current += 1;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    const effectiveMode = justOpened ? initialPruneExtras : pruneExtras;
+    if (justOpened && pruneExtras !== initialPruneExtras) {
+      setPruneExtras(initialPruneExtras);
+    }
+    setAllowDiscardCopyEdits(false);
+    setLastBlockedResult([]);
+    setLastStatusReason(null);
+    void loadPreview(effectiveMode);
+  }, [open, targetId, initialPruneExtras, pruneExtras, loadPreview]);
+
+  // Clear copy-edit discard consent whenever the previewed removal/conflict set
+  // changes so consent granted for one removal scope never carries over (`CODEX-W9-W3-17`).
+  const removalScopeSignature = useMemo(() => {
+    if (!preview) return "";
+    const removals = [...preview.planned_removals].sort().join(",");
+    const blockedRem = (preview.blocked_removals ?? [])
+      .map((item) => `${item.skill_id}:${item.action}`)
+      .sort()
+      .join(",");
+    return `${preview.target_id}|${removals}|${blockedRem}`;
+  }, [preview]);
+
+  useEffect(() => {
+    setAllowDiscardCopyEdits(false);
+  }, [removalScopeSignature]);
 
   useEffect(() => {
     if (!open || reconciling) return;
@@ -233,7 +264,18 @@ export function ReconcileImpactModal({
     targetDisplayName || preview?.drift.target_display_name || targetId;
   const blockedAdditions = preview?.blocked_additions ?? [];
   const blockedRemovals = preview?.blocked_removals ?? [];
-  const allBlocked = [...blockedAdditions, ...blockedRemovals, ...lastBlockedResult];
+  // Deduplicate post-reconcile blocked/failed items against reloaded preview items (`AGY-W9-W3-5`).
+  const allBlocked = (() => {
+    const seen = new Set<string>();
+    const out: TargetReconcileActionItem[] = [];
+    for (const item of [...blockedAdditions, ...blockedRemovals, ...lastBlockedResult]) {
+      const key = `${item.skill_id}::${item.action}::${item.message ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(item);
+    }
+    return out;
+  })();
   const removalPaths = preview?.planned_removal_paths ?? [];
   const dbOnlyRemovalCount = Math.max(
     0,
@@ -248,10 +290,20 @@ export function ReconcileImpactModal({
     (preview?.planned_additions.length ?? 0) > 0 ||
     (preview?.planned_removals.length ?? 0) > 0;
 
+  const handleSelectMode = (nextPrune: boolean) => {
+    if (reconciling || nextPrune === pruneExtras) return;
+    setAllowDiscardCopyEdits(false);
+    setLastBlockedResult([]);
+    setLastStatusReason(null);
+    setPruneExtras(nextPrune);
+  };
+
   const handleConfirm = async () => {
-    if (reconciling || loading || !isReady) return;
+    if (reconcilingRef.current || loading || !isReady) return;
+    reconcilingRef.current = true;
     setReconciling(true);
     setLastBlockedResult([]);
+    setLastStatusReason(null);
     try {
       const result = await reconcileTargetPresets({
         targetId,
@@ -269,18 +321,32 @@ export function ReconcileImpactModal({
 
       const blockedCount = result.blocked.length;
       const failedCount = result.failed.length;
-      if (blockedCount > 0 || failedCount > 0) {
+      const isCleanSuccess =
+        result.ok && (result.status === "reconciled" || result.status === "in_sync");
+
+      if (!isCleanSuccess) {
         setLastBlockedResult([...result.blocked, ...result.failed]);
-        toast.warning(
-          t("presetBindings.toasts.reconcilePartial", {
-            defaultValue:
-              "Reconciled {{target}}: {{deployed}} deployed, {{removed}} removed, {{blocked}} blocked/failed.",
-            target: displayName,
-            deployed: result.deployed.length,
-            removed: result.undeployed.length + result.pruned.length,
-            blocked: blockedCount + failedCount,
-          })
-        );
+        setLastStatusReason(result.status_reason ?? null);
+        if (blockedCount > 0 || failedCount > 0) {
+          toast.warning(
+            t("presetBindings.toasts.reconcilePartial", {
+              defaultValue:
+                "Reconciled {{target}}: {{deployed}} deployed, {{removed}} removed, {{blocked}} blocked/failed.",
+              target: displayName,
+              deployed: result.deployed.length,
+              removed: result.undeployed.length + result.pruned.length,
+              blocked: blockedCount + failedCount,
+            })
+          );
+        } else {
+          toast.warning(
+            t("presetBindings.toasts.reconcileNotApplied", {
+              defaultValue: "Sync did not run for {{target}}: {{reason}}",
+              target: displayName,
+              reason: result.status_reason || result.status,
+            })
+          );
+        }
         void loadPreview(pruneExtras);
         return;
       }
@@ -300,6 +366,7 @@ export function ReconcileImpactModal({
         toast.error(getErrorMessage(err, t("presetBindings.toasts.reconcileFailed")));
       }
     } finally {
+      reconcilingRef.current = false;
       if (aliveRef.current) setReconciling(false);
     }
   };
@@ -356,7 +423,7 @@ export function ReconcileImpactModal({
               type="button"
               data-testid="impact-mode-additive"
               disabled={reconciling}
-              onClick={() => setPruneExtras(false)}
+              onClick={() => handleSelectMode(false)}
               className={cn(
                 "rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors",
                 !pruneExtras
@@ -372,7 +439,7 @@ export function ReconcileImpactModal({
               type="button"
               data-testid="impact-mode-prune"
               disabled={reconciling}
-              onClick={() => setPruneExtras(true)}
+              onClick={() => handleSelectMode(true)}
               className={cn(
                 "rounded-md px-2.5 py-1 text-[12px] font-medium transition-colors",
                 pruneExtras
@@ -417,6 +484,16 @@ export function ReconcileImpactModal({
             </div>
           ) : preview ? (
             <>
+              {lastStatusReason && (
+                <div
+                  data-testid="impact-reconcile-status-reason"
+                  className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-[12px] text-amber-800 dark:text-amber-300"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{lastStatusReason}</span>
+                </div>
+              )}
+
               {preview.target_status !== "ready" && (
                 <div
                   data-testid="impact-target-not-ready"

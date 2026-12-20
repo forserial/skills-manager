@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Ban, CheckCircle2, Layers, Loader2, RotateCcw } from "lucide-react";
+import {
+  AlertTriangle,
+  Ban,
+  CheckCircle2,
+  Layers,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { cn } from "../../utils";
@@ -24,6 +32,7 @@ interface SkillTargetBindingRow {
   targetId: string;
   targetDisplayName: string;
   status: PresetSkillDriftStatus;
+  isExcluded: boolean;
   supplyingPresetNames: string[];
   exclusionReason?: string | null;
 }
@@ -112,10 +121,14 @@ export function SkillPresetBindingsSection({
 
   const [drifts, setDrifts] = useState<TargetPresetDriftReport[]>([]);
   const [exclusions, setExclusions] = useState<TargetPresetExclusionRecord[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadingTargets, setLoadingTargets] = useState(false);
   const [busyTargetId, setBusyTargetId] = useState<string | null>(null);
 
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
+  const tRef = useRef(t);
+  tRef.current = t;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -126,21 +139,45 @@ export function SkillPresetBindingsSection({
 
   const loadTargetData = useCallback(async () => {
     const seq = ++reqSeqRef.current;
-    try {
-      const [allDrifts, skillExclusions] = await Promise.all([
-        getAllTargetPresetDrifts().catch(() => [] as TargetPresetDriftReport[]),
-        listTargetSkillExclusions({ skillId: skill.id }).catch(
-          () => [] as TargetPresetExclusionRecord[]
-        ),
-      ]);
-      if (!aliveRef.current || reqSeqRef.current !== seq) return;
-      setDrifts(Array.isArray(allDrifts) ? allDrifts : []);
-      setExclusions(Array.isArray(skillExclusions) ? skillExclusions : []);
-    } catch {
-      if (!aliveRef.current || reqSeqRef.current !== seq) return;
+    setLoadingTargets(true);
+    setLoadError(null);
+    const [driftsResult, exclusionsResult] = await Promise.allSettled([
+      getAllTargetPresetDrifts(),
+      listTargetSkillExclusions({ skillId: skill.id }),
+    ]);
+    if (!aliveRef.current || reqSeqRef.current !== seq) return;
+
+    const errors: string[] = [];
+    if (driftsResult.status === "fulfilled") {
+      setDrifts(Array.isArray(driftsResult.value) ? driftsResult.value : []);
+    } else {
       setDrifts([]);
-      setExclusions([]);
+      errors.push(
+        getErrorMessage(
+          driftsResult.reason,
+          tRef.current("skillDetail.presetBindings.loadFailed", {
+            defaultValue: "Could not load target binding status.",
+          })
+        )
+      );
     }
+
+    if (exclusionsResult.status === "fulfilled") {
+      setExclusions(Array.isArray(exclusionsResult.value) ? exclusionsResult.value : []);
+    } else {
+      setExclusions([]);
+      errors.push(
+        getErrorMessage(
+          exclusionsResult.reason,
+          tRef.current("skillDetail.presetBindings.loadFailed", {
+            defaultValue: "Could not load target binding status.",
+          })
+        )
+      );
+    }
+
+    setLoadError(errors.length > 0 ? errors.join(" · ") : null);
+    setLoadingTargets(false);
   }, [skill.id]);
 
   useEffect(() => {
@@ -216,6 +253,7 @@ export function SkillPresetBindingsSection({
         targetId: report.target_id,
         targetDisplayName: report.target_display_name || report.target_id,
         status: item?.status ?? "excluded_absent",
+        isExcluded: Boolean(ex),
         supplyingPresetNames: supplyingNames,
         exclusionReason: item?.exclusion_reason ?? ex?.reason ?? null,
       });
@@ -227,6 +265,7 @@ export function SkillPresetBindingsSection({
         targetId: ex.target_id,
         targetDisplayName: ex.target_id,
         status: "excluded_absent",
+        isExcluded: true,
         supplyingPresetNames: [],
         exclusionReason: ex.reason ?? null,
       });
@@ -238,7 +277,8 @@ export function SkillPresetBindingsSection({
   if (
     directPresets.length === 0 &&
     inheritedByPresets.length === 0 &&
-    targetRows.length === 0
+    targetRows.length === 0 &&
+    !loadError
   ) {
     return null;
   }
@@ -343,6 +383,33 @@ export function SkillPresetBindingsSection({
         </div>
       )}
 
+      {/* Partial or complete target-read error notice with Retry (`CODEX-W9-W3-14`) */}
+      {loadError && (
+        <div
+          data-testid="skill-preset-bindings-error"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-800 dark:text-amber-300"
+        >
+          <span className="flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            {loadError}
+          </span>
+          <button
+            type="button"
+            disabled={loadingTargets}
+            data-testid="skill-preset-bindings-retry"
+            onClick={() => void loadTargetData()}
+            className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+          >
+            {loadingTargets ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3 w-3" />
+            )}
+            {t("presetBindings.bar.retry", { defaultValue: "Retry" })}
+          </button>
+        </div>
+      )}
+
       {/* Bound Target Provenance & Exclusions */}
       {targetRows.length > 0 && (
         <div className="space-y-1.5">
@@ -355,6 +422,8 @@ export function SkillPresetBindingsSection({
           <ul className="space-y-1.5">
             {targetRows.map((row) => {
               const statusMeta = getTargetRowStatusMeta(t, row.status);
+              // Derive exclusion control strictly from the policy row (`CODEX-W9-W3-13`).
+              const isExcluded = row.isExcluded || statusMeta.isExcluded;
               const busy = busyTargetId === row.targetId;
               return (
                 <li
@@ -378,6 +447,16 @@ export function SkillPresetBindingsSection({
                         )}
                         {statusMeta.label}
                       </span>
+                      {row.isExcluded && !statusMeta.isExcluded && (
+                        <span
+                          data-testid={`skill-target-dormant-exclusion-${row.targetId}`}
+                          className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+                        >
+                          {t("skillDetail.presetBindings.dormantExclusionBadge", {
+                            defaultValue: "Exclusion policy active",
+                          })}
+                        </span>
+                      )}
                     </div>
                     {row.supplyingPresetNames.length > 0 && (
                       <p className="text-[11px] text-muted">
@@ -399,18 +478,18 @@ export function SkillPresetBindingsSection({
                     disabled={busy}
                     data-testid={`skill-target-exclusion-btn-${row.targetId}`}
                     onClick={() =>
-                      void handleToggleExclusion(row, !statusMeta.isExcluded)
+                      void handleToggleExclusion(row, !isExcluded)
                     }
                     className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border-subtle bg-surface px-2 py-1 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
                   >
                     {busy ? (
                       <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : statusMeta.isExcluded ? (
+                    ) : isExcluded ? (
                       <RotateCcw className="h-3 w-3" />
                     ) : (
                       <Ban className="h-3 w-3" />
                     )}
-                    {statusMeta.isExcluded
+                    {isExcluded
                       ? t("skillDetail.presetBindings.unexcludeOnTarget", {
                           defaultValue: "Unexclude on Target",
                         })

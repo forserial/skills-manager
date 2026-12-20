@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ManagedSkill, Preset } from "../../../lib/tauri";
 import type { ExtractCorePresetResult } from "../../../lib/presetBindingsApi";
@@ -238,5 +238,109 @@ describe("ExtractCoreDialog", () => {
     });
     expect(node.querySelector('[data-testid="extract-core-min-overlap-error"]')).not.toBeNull();
     expect(submitBtn.disabled).toBe(true);
+  });
+
+  it("preserves in-progress draft inputs across presets refreshes and prunes only deleted preset IDs", async () => {
+    mocks.invoke.mockResolvedValue({
+      dry_run: true,
+      applicable: true,
+      created_preset_id: null,
+      name: "My Core Draft",
+      min_overlap: 2,
+      extracted_skill_ids: ["s-1"],
+      updated_source_preset_ids: ["p-a", "p-b"],
+      skipped_source_preset_ids: [],
+      removed_direct_membership_count: 2,
+    } satisfies ExtractCorePresetResult);
+
+    const presetC = makePreset("p-c", "Gamma", 1, 1);
+
+    function Harness() {
+      const [list, setList] = useState([...presets, presetC]);
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="harness-refresh-presets"
+            onClick={() => setList((prev) => prev.map((item) => ({ ...item })))}
+          >
+            refresh
+          </button>
+          <button
+            type="button"
+            data-testid="harness-delete-c"
+            onClick={() => setList((prev) => prev.filter((item) => item.id !== "p-c"))}
+          >
+            deleteC
+          </button>
+          <ExtractCoreDialog
+            open={true}
+            initialPresetId="p-a"
+            presets={list}
+            managedSkills={skills}
+            onClose={vi.fn()}
+          />
+        </>
+      );
+    }
+
+    const node = mount(<Harness />);
+    await act(async () => {});
+
+    // User fills draft name, description, minOverlap, and selects p-b + p-c
+    await act(async () => {
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-source-p-b"]')!.click();
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-source-p-c"]')!.click();
+    });
+    await act(async () => {
+      setInputValue(
+        node.querySelector<HTMLInputElement>('[data-testid="extract-core-name-input"]')!,
+        "My Core Draft",
+      );
+      setInputValue(
+        node.querySelector<HTMLInputElement>('[data-testid="extract-core-description-input"]')!,
+        "Keep my description",
+      );
+      setInputValue(
+        node.querySelector<HTMLInputElement>('[data-testid="extract-core-min-overlap-input"]')!,
+        "2",
+      );
+    });
+
+    // Background refresh clones presets array -> draft must survive intact
+    await act(async () => {
+      node.querySelector<HTMLButtonElement>('[data-testid="harness-refresh-presets"]')!.click();
+    });
+
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-name-input"]')!.value,
+    ).toBe("My Core Draft");
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-description-input"]')!.value,
+    ).toBe("Keep my description");
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-min-overlap-input"]')!.value,
+    ).toBe("2");
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-source-p-b"]')!.checked,
+    ).toBe(true);
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-source-p-c"]')!.checked,
+    ).toBe(true);
+
+    // Deleting p-c while open prunes p-c without wiping name or surviving selections
+    await act(async () => {
+      node.querySelector<HTMLButtonElement>('[data-testid="harness-delete-c"]')!.click();
+    });
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-name-input"]')!.value,
+    ).toBe("My Core Draft");
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-source-p-a"]')!.checked,
+    ).toBe(true);
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="extract-core-source-p-b"]')!.checked,
+    ).toBe(true);
+    expect(node.querySelector('[data-testid="extract-core-source-p-c"]')).toBeNull();
   });
 });

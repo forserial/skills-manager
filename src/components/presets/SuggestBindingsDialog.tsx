@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2, Loader2, Sparkles, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, Sparkles, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { cn } from "../../utils";
@@ -7,9 +7,9 @@ import { getErrorMessage } from "../../lib/error";
 import { useOptionalApp } from "../../context/AppContext";
 import { notifyPresetBindingsChanged } from "../../lib/presetStatus";
 import {
-  bindPresetToTarget,
-  setTargetSkillExclusion,
+  applySelectedTargetBindingSuggestions,
   suggestTargetPresetBindings,
+  type AppliedTargetBindingSuggestionReceipt,
   type SuggestedTargetPresetBinding,
 } from "../../lib/presetBindingsApi";
 
@@ -39,9 +39,15 @@ export function SuggestBindingsDialog({
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [failedReceipts, setFailedReceipts] = useState<
+    AppliedTargetBindingSuggestionReceipt[]
+  >([]);
 
   const aliveRef = useRef(true);
   const reqSeqRef = useRef(0);
+  const applyingRef = useRef(false);
+  const tRef = useRef(t);
+  tRef.current = t;
 
   useEffect(() => {
     aliveRef.current = true;
@@ -54,6 +60,7 @@ export function SuggestBindingsDialog({
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setLoadError(null);
+    setFailedReceipts([]);
     try {
       const res = await suggestTargetPresetBindings({
         targetId: targetId ?? null,
@@ -68,14 +75,14 @@ export function SuggestBindingsDialog({
       setSuggestions([]);
       setSelectedKeys(new Set());
       setLoadError(
-        getErrorMessage(err, t("presetBindings.suggestDialog.loadFailed"))
+        getErrorMessage(err, tRef.current("presetBindings.suggestDialog.loadFailed"))
       );
     } finally {
       if (aliveRef.current && reqSeqRef.current === seq) {
         setLoading(false);
       }
     }
-  }, [targetId, t]);
+  }, [targetId]);
 
   useEffect(() => {
     if (!open) return;
@@ -125,63 +132,90 @@ export function SuggestBindingsDialog({
   };
 
   const handleApply = async () => {
-    if (applying || selectedItems.length === 0) return;
+    if (applyingRef.current || selectedItems.length === 0) return;
+    applyingRef.current = true;
     setApplying(true);
+    setFailedReceipts([]);
     try {
-      let appliedBindings = 0;
-      let appliedExclusions = 0;
+      // Always submit the exact reviewed `(target_id, preset_id, excluded_skill_ids)`
+      // tuples atomically per target so newly appeared deployments are never bound
+      // sight-unseen and a failing exclusion rolls back its target's binding (`CODEX-W9-W3-4`, `CODEX-W9-W3-5`).
+      const selections = selectedItems.map((item) => ({
+        target_id: item.target_id,
+        preset_id: item.preset_id,
+        excluded_skill_ids: [...item.suggested_exclusions],
+      }));
 
-      if (allSelected) {
-        const res = await suggestTargetPresetBindings({
-          targetId: targetId ?? null,
-          apply: true,
-        });
-        appliedBindings = res.applied_bindings;
-        appliedExclusions = res.applied_exclusions;
-      } else {
-        for (const item of selectedItems) {
-          await bindPresetToTarget({
-            targetId: item.target_id,
-            presetId: item.preset_id,
-            reconcileNow: false,
-          });
-          appliedBindings += 1;
-          for (const skillId of item.suggested_exclusions) {
-            await setTargetSkillExclusion({
-              targetId: item.target_id,
-              skillId,
-              excluded: true,
-              reconcileNow: false,
-            });
-            appliedExclusions += 1;
-          }
-        }
+      const res = await applySelectedTargetBindingSuggestions(selections);
+      const receipts = Array.isArray(res?.results) ? res.results : [];
+      const failures = receipts.filter((receipt) => !receipt.ok);
+      const appliedTargetIds = new Set(
+        receipts.filter((receipt) => receipt.ok).map((receipt) => receipt.target_id)
+      );
+
+      if (res.applied_targets > 0 || res.applied_bindings > 0 || res.applied_exclusions > 0) {
+        await Promise.all([
+          app?.refreshPresets?.(),
+          app?.refreshManagedSkills?.(),
+        ]);
+        notifyPresetBindingsChanged();
+        await onApplied?.();
       }
 
-      await Promise.all([
-        app?.refreshPresets?.(),
-        app?.refreshManagedSkills?.(),
-      ]);
-      notifyPresetBindingsChanged();
-      await onApplied?.();
-
       if (!aliveRef.current) return;
+
+      if (!res.ok || failures.length > 0) {
+        setFailedReceipts(failures);
+        if (appliedTargetIds.size > 0) {
+          setSuggestions((prev) =>
+            prev.filter((item) => !appliedTargetIds.has(item.target_id))
+          );
+          setSelectedKeys((prev) => {
+            const next = new Set(prev);
+            for (const item of selectedItems) {
+              if (appliedTargetIds.has(item.target_id)) {
+                next.delete(suggestionKey(item));
+              }
+            }
+            return next;
+          });
+        }
+        toast.warning(
+          t("presetBindings.suggestDialog.applyPartialToast", {
+            defaultValue:
+              "Applied {{appliedTargets}} target(s) ({{bindings}} bindings, {{exclusions}} exclusions); {{failedTargets}} target(s) failed and were rolled back.",
+            appliedTargets: res.applied_targets,
+            bindings: res.applied_bindings,
+            exclusions: res.applied_exclusions,
+            failedTargets: failures.length || res.failed_targets,
+          })
+        );
+        return;
+      }
+
       toast.success(
         t("presetBindings.suggestDialog.appliedToast", {
           defaultValue:
             "Applied {{bindings}} preset binding(s) and {{exclusions}} exclusion(s). Existing files were not modified.",
-          bindings: appliedBindings,
-          exclusions: appliedExclusions,
+          bindings: res.applied_bindings,
+          exclusions: res.applied_exclusions,
         })
       );
       onClose();
     } catch (err) {
+      // Refresh live state defensively even on an unexpected IPC rejection.
+      await Promise.all([
+        app?.refreshPresets?.(),
+        app?.refreshManagedSkills?.(),
+      ]).catch(() => {});
+      notifyPresetBindingsChanged();
       if (aliveRef.current) {
         toast.error(
           getErrorMessage(err, t("presetBindings.suggestDialog.applyFailed"))
         );
       }
     } finally {
+      applyingRef.current = false;
       if (aliveRef.current) setApplying(false);
     }
   };
@@ -238,6 +272,32 @@ export function SuggestBindingsDialog({
 
         {/* Body */}
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
+          {failedReceipts.length > 0 && (
+            <div
+              data-testid="suggest-apply-failures"
+              className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 space-y-1 text-[12px] text-red-700 dark:text-red-300"
+            >
+              <p className="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                {t("presetBindings.suggestDialog.failedTargetsHeading", {
+                  defaultValue:
+                    "{{count}} target(s) failed and were rolled back:",
+                  count: failedReceipts.length,
+                })}
+              </p>
+              <ul className="space-y-0.5 text-[11px] text-secondary">
+                {failedReceipts.map((receipt) => (
+                  <li key={receipt.target_id}>
+                    <span className="font-medium text-primary">
+                      {receipt.target_id}
+                    </span>
+                    {receipt.error ? `: ${receipt.error}` : ""}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-10 text-[13px] text-muted">
               <Loader2 className="h-4 w-4 animate-spin" />

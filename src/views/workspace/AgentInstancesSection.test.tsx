@@ -111,14 +111,21 @@ afterEach(() => {
 });
 
 describe("AgentInstancesSection compact TargetPresetBindingsBar integration", () => {
-  it("renders compact preset bindings bars on Hermes profiles and keeps offline WSL targets non-waking with Sync disabled", async () => {
+  it("batches preset drift via a single get_all_target_preset_drifts call, renders compact bars, keeps offline WSL non-waking, and disables Sync when paused", async () => {
+    let profileEnabled = true;
     invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "list_deployment_targets") {
-        return [PROFILE_TARGET, WSL_OFFLINE_TARGET];
+        return [{ ...PROFILE_TARGET, enabled: profileEnabled }, WSL_OFFLINE_TARGET];
       }
-      if (cmd === "get_target_preset_drift") {
-        if (args?.targetId === PROFILE_TARGET.id) return makeDrift(PROFILE_TARGET, false);
-        if (args?.targetId === WSL_OFFLINE_TARGET.id) return makeDrift(WSL_OFFLINE_TARGET, true);
+      if (cmd === "get_all_target_preset_drifts") {
+        return [
+          makeDrift({ ...PROFILE_TARGET, enabled: profileEnabled }, false),
+          makeDrift(WSL_OFFLINE_TARGET, true),
+        ];
+      }
+      if (cmd === "set_deployment_target_enabled") {
+        profileEnabled = Boolean(args?.enabled);
+        return { ...PROFILE_TARGET, enabled: profileEnabled };
       }
       return null;
     });
@@ -132,6 +139,14 @@ describe("AgentInstancesSection compact TargetPresetBindingsBar integration", ()
       await Promise.resolve();
       await Promise.resolve();
     });
+
+    // Single batched get_all_target_preset_drifts call; 0 per-card get_target_preset_drift calls (CODEX-W9-W3-18)
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "get_all_target_preset_drifts")
+    ).toHaveLength(1);
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "get_target_preset_drift")
+    ).toHaveLength(0);
 
     const profileBar = node.querySelector(
       `[data-testid="target-preset-bindings-bar-${PROFILE_TARGET.id}"]`
@@ -151,6 +166,33 @@ describe("AgentInstancesSection compact TargetPresetBindingsBar integration", ()
     expect(
       wslBar!.querySelector<HTMLButtonElement>(
         `[data-testid="sync-presets-btn-${WSL_OFFLINE_TARGET.id}"]`
+      )!.disabled
+    ).toBe(true);
+
+    // Pausing an active instance emits preset-bindings-changed and disables Sync (AGY-W9-W3-4)
+    const profileCard = node.querySelector<HTMLElement>(
+      `[data-instance-target="${PROFILE_TARGET.id}"]`
+    )!;
+    const pauseSwitch = profileCard.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Pause target"]'
+    )!;
+    await act(async () => {
+      pauseSwitch.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "get_all_target_preset_drifts").length
+    ).toBeGreaterThanOrEqual(2);
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "get_target_preset_drift")
+    ).toHaveLength(0);
+    expect(
+      node.querySelector<HTMLButtonElement>(
+        `[data-testid="sync-presets-btn-${PROFILE_TARGET.id}"]`
       )!.disabled
     ).toBe(true);
   });

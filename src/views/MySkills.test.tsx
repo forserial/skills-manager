@@ -24,6 +24,7 @@ const fixture = vi.hoisted(() => ({
     },
   ] as import("../lib/tauri").Preset[],
   viewedPresetId: "preset" as string | null,
+  detailSkillId: null as string | null,
 }));
 // Commands the view sends through the api wrappers that are not mocked below,
 // and the detail sheet a card opens.
@@ -66,6 +67,7 @@ vi.mock("../context/AppContext", () => {
       presets: fixture.presets,
       viewedPreset,
       activePreset: null,
+      detailSkillId: fixture.detailSkillId,
       managedSkills: fixture.skills,
     };
   };
@@ -842,5 +844,53 @@ describe("MySkills preset composition direct vs inherited membership (W3-A)", ()
     await click(node.querySelector<HTMLButtonElement>('[data-testid="composition-filter-all"]')!);
     expectSkills(node, []);
     expect(node.textContent).toContain("mySkills.noSkills");
+  });
+
+  it("never calls retired get_skill_tool_toggles when opening SkillDetailPanel and resolves deep fallback inheritance chains linearly", async () => {
+    // Build a 120-preset linear chain ending in p-leaf with a skill on p-leaf
+    const chainLength = 120;
+    const chainPresets = Array.from({ length: chainLength }, (_, idx) => ({
+      id: `p-${idx}`,
+      name: `Preset ${idx}`,
+      description: null,
+      icon: null,
+      sort_order: idx,
+      skill_count: idx === chainLength - 1 ? 1 : 0,
+      direct_skill_count: idx === chainLength - 1 ? 1 : 0,
+      effective_skill_count: 1,
+      included_preset_ids: idx < chainLength - 1 ? [`p-${idx + 1}`] : [],
+      included_by_preset_ids: idx > 0 ? [`p-${idx - 1}`] : [],
+      bound_target_count: 0,
+      created_at: 0,
+      updated_at: 0,
+    }));
+    fixture.presets = chainPresets;
+    fixture.viewedPresetId = "p-0";
+    fixture.skills = [
+      { ...skill("deep-skill", "repo-a", []), preset_ids: [`p-${chainLength - 1}`] },
+    ];
+    fixture.detailSkillId = "deep-skill";
+
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      // Keep get_preset_composition pending so buildFallbackInheritedMap runs
+      if (cmd === "get_preset_composition") return new Promise(() => {});
+      return [];
+    });
+
+    const node = await render();
+    // Fallback inheritance detected deep-skill across 120 hops without blowing up
+    expect(
+      node.querySelector('[data-testid="skill-inherited-via-deep-skill"]')
+    ).not.toBeNull();
+    // Retired legacy get_skill_tool_toggles is never invoked (AGY-W9-W3-7, CODEX-W9-W3-10)
+    expect(
+      mocks.invoke.mock.calls.filter(([cmd]) => cmd === "get_skill_tool_toggles")
+    ).toHaveLength(0);
+    expect(mocks.lastDetailPanelProps?.skill).toMatchObject({ id: "deep-skill" });
+    expect(mocks.lastDetailPanelProps).not.toHaveProperty("toolToggles");
+    expect(mocks.lastDetailPanelProps).not.toHaveProperty("onToggleTool");
+    expect(mocks.lastDetailPanelProps).not.toHaveProperty("isActivePreset");
+    fixture.detailSkillId = null;
   });
 });

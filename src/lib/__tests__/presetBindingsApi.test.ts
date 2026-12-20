@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   addPresetInclude,
+  applySelectedTargetBindingSuggestions,
   bindPresetToTarget,
   extractCorePreset,
   getAllTargetPresetDrifts,
@@ -311,6 +312,19 @@ describe("presetBindingsApi IPC wrappers", () => {
       targetId: "global:codex",
       apply: true,
     });
+
+    const selections = [
+      {
+        target_id: "global:codex",
+        preset_id: "preset-core",
+        excluded_skill_ids: ["skill-1"],
+      },
+    ];
+    await applySelectedTargetBindingSuggestions(selections);
+    expect(invoke).toHaveBeenLastCalledWith(
+      "apply_selected_target_binding_suggestions",
+      { selections },
+    );
   });
 });
 

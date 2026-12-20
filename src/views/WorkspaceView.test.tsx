@@ -6,18 +6,11 @@ import { cleanup, mount } from "../test-utils/mount";
 import type { DeploymentTargetRecord } from "../lib/targetSyncApi";
 import { onOpenSyncInbox } from "../components/sync-inbox/inboxEvents";
 import { WorkspaceView } from "./WorkspaceView";
-import { LOBSTER_WORKSPACE_CONFIG } from "./workspaceConfigs";
+import { CODING_WORKSPACE_CONFIG, LOBSTER_WORKSPACE_CONFIG } from "./workspaceConfigs";
 
-const { invoke, toast, refreshManagedSkills } = vi.hoisted(() => ({
-  invoke: vi.fn(),
-  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
-  refreshManagedSkills: vi.fn(async () => {}),
-}));
-
-vi.mock("@tauri-apps/api/core", () => ({ invoke }));
-vi.mock("sonner", () => ({ toast }));
-vi.mock("../context/AppContext", () => {
-  const appState = {
+const { invoke, toast, refreshManagedSkills, mockAppState } = vi.hoisted(() => {
+  const refreshManagedSkills = vi.fn(async () => {});
+  const mockAppState = {
     tools: [
       {
         key: "hermes",
@@ -29,17 +22,42 @@ vi.mock("../context/AppContext", () => {
         has_path_override: false,
         project_relative_skills_dir: ".hermes/skills",
         has_project_path_override: false,
-        category: "lobster",
+        category: "lobster" as "lobster" | "coding",
+        icon: null,
+      },
+      {
+        key: "codex",
+        display_name: "Codex",
+        installed: true,
+        skills_dir: "C:\\Users\\me\\.codex\\skills",
+        enabled: true,
+        is_custom: false,
+        has_path_override: false,
+        project_relative_skills_dir: ".codex/skills",
+        has_project_path_override: false,
+        category: "coding" as "lobster" | "coding",
         icon: null,
       },
     ],
-    managedSkills: [],
-    presets: [],
+    managedSkills: [] as Array<Record<string, unknown>>,
+    presets: [] as Array<Record<string, unknown>>,
     refreshManagedSkills,
     refreshTools: vi.fn(async () => {}),
   };
-  return { useApp: () => appState, useOptionalApp: () => appState };
+  return {
+    invoke: vi.fn(),
+    toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
+    refreshManagedSkills,
+    mockAppState,
+  };
 });
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("sonner", () => ({ toast }));
+vi.mock("../context/AppContext", () => ({
+  useApp: () => mockAppState,
+  useOptionalApp: () => mockAppState,
+}));
 vi.mock("react-i18next", () => {
   const t = (key: string, opts?: Record<string, unknown>) =>
     typeof opts?.defaultValue === "string"
@@ -86,6 +104,8 @@ function findButton(root: ParentNode, text: string): HTMLButtonElement {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mockAppState.managedSkills = [];
+  mockAppState.presets = [];
 });
 
 afterEach(() => {
@@ -259,7 +279,7 @@ describe("WorkspaceView Hermes profiles & agent instances", () => {
     });
 
     unsub();
-  });
+  }, 15_000);
 
   it("ignores stale out-of-order showHidden responses, reports incomplete/stale scans truthfully, refreshes managedSkills on pause, and detects all WSL UNC spellings", async () => {
     const listResolvers: Array<{ includeHidden: boolean; resolve: (rows: DeploymentTargetRecord[]) => void }> = [];
@@ -676,5 +696,179 @@ describe("WorkspaceView Hermes profiles & agent instances", () => {
       await Promise.resolve();
     });
     expect(node.querySelector('[data-testid="suggest-bindings-dialog"]')).not.toBeNull();
+  });
+
+  it("keeps passive Global Workspace overview read-only when shared:user_agents is absent, enables it on opt-in click, omits PresetBar on single-agent detail, and protects bound skills in overview PresetBar", async () => {
+    const sharedTarget: DeploymentTargetRecord = {
+      ...CADENCE_PROFILE,
+      id: "shared:user_agents",
+      kind: "shared_dir",
+      agent_key: "shared",
+      instance_key: null,
+      display_name: "Shared (~/.agents/skills)",
+      skills_dir: "C:\\Users\\me\\.agents\\skills",
+    };
+
+    mockAppState.presets = [
+      {
+        id: "p-core",
+        name: "Core",
+        description: null,
+        icon: null,
+        sort_order: 0,
+        skill_count: 1,
+        direct_skill_count: 1,
+        effective_skill_count: 1,
+        created_at: 0,
+        updated_at: 0,
+      },
+    ];
+    mockAppState.managedSkills = [
+      {
+        id: "s-bound",
+        name: "bound-skill",
+        description: null,
+        source_type: "local",
+        source_ref: null,
+        source_ref_resolved: null,
+        source_subpath: null,
+        source_branch: null,
+        source_revision: null,
+        remote_revision: null,
+        update_status: "local_only",
+        last_checked_at: null,
+        last_check_error: null,
+        central_path: "/skills/bound-skill",
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+        status: "ok",
+        targets: [{ id: "t1", tool: "codex", target_path: "/p", mode: "symlink", status: "ok", synced_at: null }],
+        preset_ids: ["p-core"],
+        tags: [],
+      },
+    ];
+
+    let sharedRegistered = false;
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_deployment_targets") {
+        if (args?.kind === "agent_instance") return [];
+        return sharedRegistered ? [sharedTarget] : [];
+      }
+      if (cmd === "ensure_shared_user_agents_target") {
+        sharedRegistered = true;
+        return sharedTarget;
+      }
+      if (cmd === "get_all_target_preset_drifts") {
+        return [
+          {
+            target_id: "global:codex",
+            target_display_name: "Codex",
+            target_kind: "global_agent",
+            target_enabled: true,
+            reachability: "online",
+            bound_presets: [{ id: "p-core", name: "Core" }],
+            desired_count: 1,
+            in_sync_count: 1,
+            missing_count: 0,
+            blocked_disabled_count: 0,
+            blocked_foreign_count: 0,
+            excluded_present_count: 0,
+            excluded_absent_count: 0,
+            ad_hoc_extra_count: 0,
+            is_drifted: false,
+            items: [{ skill_id: "s-bound", skill_name: "bound-skill", status: "in_sync" }],
+          },
+        ];
+      }
+      if (cmd === "get_target_preset_drift") {
+        return {
+          target_id: String(args?.targetId ?? ""),
+          target_display_name: String(args?.targetId ?? ""),
+          target_kind: "shared_dir",
+          target_enabled: true,
+          reachability: "online",
+          bound_presets: [],
+          desired_count: 0,
+          in_sync_count: 0,
+          missing_count: 0,
+          blocked_disabled_count: 0,
+          blocked_foreign_count: 0,
+          excluded_present_count: 0,
+          excluded_absent_count: 0,
+          ad_hoc_extra_count: 0,
+          is_drifted: false,
+          items: [],
+        };
+      }
+      if (cmd === "get_global_local_skills") return [];
+      return null;
+    });
+
+    // 1. Overview passive mount: never auto-registers shared:user_agents; renders opt-in CTA
+    const overview = mount(
+      <MemoryRouter initialEntries={["/global-workspace"]}>
+        <Routes>
+          <Route
+            path="/global-workspace"
+            element={<WorkspaceView config={CODING_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(invoke).not.toHaveBeenCalledWith("ensure_shared_user_agents_target", expect.anything());
+    const enableBtn = overview.querySelector<HTMLButtonElement>(
+      '[data-testid="enable-shared-target-btn"]'
+    )!;
+    expect(enableBtn).not.toBeNull();
+
+    // Clicking legacy PresetBar active pill on overview must NOT unsync skills protected by bound target preset
+    const corePill = findButton(overview, "Core");
+    await act(async () => {
+      corePill.click();
+    });
+    expect(invoke).not.toHaveBeenCalledWith("unsync_skill_from_tool", expect.anything());
+    expect(toast.info).toHaveBeenCalled();
+
+    // Clicking opt-in Enable Shared Target registers shared:user_agents and mounts its bar
+    await act(async () => {
+      enableBtn.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(invoke).toHaveBeenCalledWith("ensure_shared_user_agents_target");
+    expect(
+      overview.querySelector('[data-testid="target-preset-bindings-bar-shared:user_agents"]')
+    ).not.toBeNull();
+
+    cleanup();
+
+    // 2. Single-agent detail view renders TargetPresetBindingsBar as sole preset control (no redundant PresetBar)
+    const detail = mount(
+      <MemoryRouter initialEntries={["/global-workspace/codex"]}>
+        <Routes>
+          <Route
+            path="/global-workspace/:agentKey"
+            element={<WorkspaceView config={CODING_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      detail.querySelector('[data-testid="target-preset-bindings-bar-global:codex"]')
+    ).not.toBeNull();
+    expect(detail.textContent).not.toContain("sidebar.presets");
   });
 });

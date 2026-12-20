@@ -9,7 +9,8 @@ use tauri::State;
 use crate::core::{
     error::AppError,
     preset_bindings::{
-        self, SuggestedTargetPresetBinding, TargetPresetBindingRecord, TargetPresetDriftReport,
+        self, ApplyTargetBindingSuggestionsResponse, SelectedTargetBindingSuggestionInput,
+        SuggestedTargetPresetBinding, TargetPresetBindingRecord, TargetPresetDriftReport,
         TargetPresetExclusionRecord, TargetReconcileImpactPreview, TargetReconcileOptions,
         TargetReconcileResult, UnbindPresetResult,
     },
@@ -166,6 +167,13 @@ pub(crate) fn suggest_target_preset_bindings_blocking(
         applied_bindings: 0,
         applied_exclusions: 0,
     })
+}
+
+pub(crate) fn apply_selected_target_binding_suggestions_blocking(
+    store: &SkillStore,
+    selections: &[SelectedTargetBindingSuggestionInput],
+) -> Result<ApplyTargetBindingSuggestionsResponse, AppError> {
+    preset_bindings::apply_selected_target_binding_suggestions(store, selections)
 }
 
 // ── Tauri IPC Commands ──
@@ -392,6 +400,25 @@ pub async fn suggest_target_preset_bindings(
     .await?;
     if result.is_ok() && do_apply {
         refresh_tray_menu_best_effort(&app);
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn apply_selected_target_binding_suggestions(
+    app: tauri::AppHandle,
+    selections: Vec<SelectedTargetBindingSuggestionInput>,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<ApplyTargetBindingSuggestionsResponse, AppError> {
+    let store = store.inner().clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        apply_selected_target_binding_suggestions_blocking(&store, &selections)
+    })
+    .await?;
+    if let Ok(ref summary) = result {
+        if summary.applied_bindings > 0 || summary.applied_exclusions > 0 {
+            refresh_tray_menu_best_effort(&app);
+        }
     }
     result
 }
@@ -826,5 +853,110 @@ mod tests {
         .unwrap();
         assert!(kept.ok && kept.keep_deployed);
         assert!(dir.join("s-only-p1/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn w3_r1_codex4_apply_selected_suggestions_is_atomic_per_target_and_continues_remaining_targets() {
+        let fx = IpcBindingsFixture::new();
+        for sid in ["s-1", "s-2", "s-3"] {
+            fx.add_skill(sid);
+        }
+        fx.add_preset("p-base", "Base", &["s-1", "s-2", "s-3"]);
+        let (target_a, _) = fx.register_target("sel_atomic_a");
+        let (target_b, _) = fx.register_target("sel_atomic_b");
+        let (target_c, _) = fx.register_target("sel_atomic_c");
+
+        // Trigger fails exclusion insert specifically on target_c after binding insert succeeds.
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(&format!(
+                    "CREATE TRIGGER fail_excl_target_c
+                     BEFORE INSERT ON target_preset_exclusions
+                     WHEN NEW.target_id = '{}'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated target_c exclusion abort');
+                     END;",
+                    target_c.id
+                ))
+            })
+            .unwrap();
+
+        let res = apply_selected_target_binding_suggestions_blocking(
+            &fx.store,
+            &[
+                // Target A fails validation because `s-missing` does not exist: binding must roll back!
+                SelectedTargetBindingSuggestionInput {
+                    target_id: target_a.id.clone(),
+                    preset_id: "p-base".into(),
+                    excluded_skill_ids: vec!["s-missing".into()],
+                },
+                // Target B is completely valid: commits cleanly even though A and C fail!
+                SelectedTargetBindingSuggestionInput {
+                    target_id: target_b.id.clone(),
+                    preset_id: "p-base".into(),
+                    excluded_skill_ids: vec!["s-3".into()],
+                },
+                // Target C fails on SQLite exclusion trigger: binding must roll back!
+                SelectedTargetBindingSuggestionInput {
+                    target_id: target_c.id.clone(),
+                    preset_id: "p-base".into(),
+                    excluded_skill_ids: vec!["s-2".into()],
+                },
+            ],
+        )
+        .unwrap();
+
+        assert!(!res.ok);
+        assert_eq!(res.applied_targets, 1);
+        assert_eq!(res.failed_targets, 2);
+        assert_eq!(res.applied_bindings, 1);
+        assert_eq!(res.applied_exclusions, 1);
+        assert_eq!(res.results.len(), 3);
+
+        assert_eq!(res.results[0].target_id, target_a.id);
+        assert!(!res.results[0].ok);
+        assert!(res.results[0].applied_preset_ids.is_empty());
+        assert!(res.results[0].error.as_deref().unwrap_or("").contains("s-missing"));
+
+        assert_eq!(res.results[1].target_id, target_b.id);
+        assert!(res.results[1].ok);
+        assert_eq!(res.results[1].applied_preset_ids, vec!["p-base"]);
+        assert_eq!(res.results[1].applied_excluded_skill_ids, vec!["s-3"]);
+
+        assert_eq!(res.results[2].target_id, target_c.id);
+        assert!(!res.results[2].ok);
+        assert!(res.results[2].applied_preset_ids.is_empty());
+        assert!(res.results[2]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("simulated target_c exclusion abort"));
+
+        // Verify SQLite state: ZERO bindings or exclusions persisted on A or C; B has both.
+        assert!(list_target_preset_bindings_blocking(&fx.store, Some(&target_a.id), None)
+            .unwrap()
+            .is_empty());
+        assert!(list_target_skill_exclusions_blocking(&fx.store, Some(&target_a.id), None)
+            .unwrap()
+            .is_empty());
+        assert!(list_target_preset_bindings_blocking(&fx.store, Some(&target_c.id), None)
+            .unwrap()
+            .is_empty());
+        assert!(list_target_skill_exclusions_blocking(&fx.store, Some(&target_c.id), None)
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(
+            list_target_preset_bindings_blocking(&fx.store, Some(&target_b.id), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_target_skill_exclusions_blocking(&fx.store, Some(&target_b.id), Some("s-3"))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

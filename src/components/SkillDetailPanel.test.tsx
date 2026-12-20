@@ -306,4 +306,92 @@ describe("SkillDetailPanel preset provenance and retired agent toggles", () => {
     expect(document.body.textContent).toContain("Codex");
     expect(document.body.textContent).toContain("Hermes · work");
   });
+
+  it("shows Unexclude on dormant exclusions over ad_hoc_extra rows and preserves library provenance with Retry banner on target drift load error", async () => {
+    let failDrifts = true;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_all_target_preset_drifts") {
+        if (failDrifts) {
+          failDrifts = false;
+          throw new Error("drift query failed");
+        }
+        return [
+          {
+            target_id: "global:codex",
+            target_display_name: "Codex Global",
+            target_kind: "global_agent",
+            target_enabled: true,
+            reachability: "online",
+            bound_presets: [{ id: "p-other", name: "Other" }],
+            desired_count: 1,
+            in_sync_count: 1,
+            missing_count: 0,
+            blocked_disabled_count: 0,
+            blocked_foreign_count: 0,
+            excluded_present_count: 0,
+            excluded_absent_count: 0,
+            ad_hoc_extra_count: 1,
+            is_drifted: false,
+            items: [{ skill_id: "demo", skill_name: "demo", status: "ad_hoc_extra" }],
+          },
+        ];
+      }
+      if (cmd === "list_target_skill_exclusions") {
+        return [
+          {
+            target_id: "global:codex",
+            skill_id: "demo",
+            reason: "dormant policy",
+            created_at: 1,
+          },
+        ];
+      }
+      if (cmd === "set_target_skill_exclusion") {
+        return { target_id: "global:codex", skill_id: "demo", excluded: false };
+      }
+      return null;
+    });
+
+    await act(async () =>
+      root.render(
+        <SkillDetailPanel
+          skill={skill}
+          onClose={() => {}}
+        />
+      )
+    );
+    await flush();
+
+    // Library preset provenance survives target-drift failure, and Retry banner is rendered (CODEX-W9-W3-13)
+    expect(document.body.querySelector('[data-testid="skill-direct-preset-p1"]')?.textContent).toBe("Core");
+    expect(document.body.querySelector('[data-testid="skill-preset-bindings-error"]')?.textContent).toContain(
+      "drift query failed"
+    );
+
+    // Retry recovers target rows; dormant exclusion on ad_hoc_extra row offers Unexclude (CODEX-W9-W3-14)
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="skill-preset-bindings-retry"]')!
+        .click();
+    });
+    await flush();
+
+    expect(
+      document.body.querySelector('[data-testid="skill-target-dormant-exclusion-global:codex"]')
+    ).not.toBeNull();
+    const unexclBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="skill-target-exclusion-btn-global:codex"]'
+    )!;
+    expect(unexclBtn.textContent).toContain("Unexclude on Target");
+
+    await act(async () => unexclBtn.click());
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("set_target_skill_exclusion", {
+      targetId: "global:codex",
+      skillId: "demo",
+      excluded: false,
+      reason: null,
+      reconcileNow: false,
+    });
+  });
 });

@@ -201,7 +201,9 @@ describe("PresetCompositionHeader", () => {
     await act(async () => {
       projectPill.click();
     });
-    expect(mocks.navigate).toHaveBeenCalledWith("/project/proj-1");
+    expect(mocks.navigate).toHaveBeenCalledWith(
+      "/project/proj-1?target=project%3Aproj-1%3A.claude%2Fskills",
+    );
 
     // Include picker excludes self ("cipher"), existing child ("core"), and ancestor ("parent").
     await act(async () => {
@@ -280,5 +282,44 @@ describe("PresetCompositionHeader", () => {
       "Cycle detected in preset_includes",
     );
     expect(mocks.toastError).toHaveBeenCalled();
+  });
+
+  it("keeps countsStrip additive (Effective = Direct + InheritedOnly) even when a skill is both direct and inherited", async () => {
+    const dualDetail: PresetCompositionDetailDto = {
+      ...detail,
+      direct_skill_ids: ["s-1", "s-2"],
+      effective_skill_ids: ["s-1", "s-2", "s-3"],
+      inherited_skills: [
+        { skill_id: "s-2", direct: true, via_chains: [[{ id: "core", name: "Core" }]] },
+        { skill_id: "s-3", direct: false, via_chains: [[{ id: "core", name: "Core" }]] },
+      ],
+    };
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_preset_composition") return dualDetail;
+      return null;
+    });
+
+    const node = mount(
+      <PresetCompositionHeader
+        preset={presets[1]}
+        presets={presets}
+        membershipFilter="all"
+        presetScopeActive={true}
+        inheritedFilterCount={2}
+        onSelectMembershipFilter={vi.fn()}
+        onCompositionLoaded={vi.fn()}
+        onSelectPreset={vi.fn()}
+        onOpenExtractCore={vi.fn()}
+        onCompositionMutated={vi.fn()}
+      />,
+    );
+    await act(async () => {});
+
+    expect(node.querySelector('[data-testid="preset-composition-counts"]')?.textContent).toContain(
+      "Effective: 3 · Direct: 2 · Inherited: 1",
+    );
+    expect(
+      node.querySelector('[data-testid="composition-filter-inherited"]')?.textContent,
+    ).toContain("Inherited (2)");
   });
 });

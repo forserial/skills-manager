@@ -48,17 +48,20 @@ export function ExtractCoreDialog({
   const previewSeqRef = useRef(0);
   const submittingRef = useRef(false);
   const wasOpenRef = useRef(false);
+  const presetsRef = useRef(presets);
+  presetsRef.current = presets;
   const tRef = useRef(t);
   tRef.current = t;
 
-  // Reset form only when transitioning from closed -> open.
+  // Reset draft only on closed -> open transition; preserve user edits across
+  // background `presets` refreshes (`CODEX-W9-W3-12`).
   useEffect(() => {
     const opening = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (!opening) return;
     previewSeqRef.current += 1;
     const validInitial =
-      initialPresetId && presets.some((p) => p.id === initialPresetId)
+      initialPresetId && presetsRef.current.some((p) => p.id === initialPresetId)
         ? [initialPresetId]
         : [];
     setSelectedIds(validInitial);
@@ -70,7 +73,17 @@ export function ExtractCoreDialog({
     setPreviewLoading(false);
     setPreviewError(null);
     setSubmitError(null);
-  }, [open, initialPresetId, presets]);
+  }, [open, initialPresetId]);
+
+  // While open, prune only deleted preset IDs from `selectedIds` without clearing drafts.
+  useEffect(() => {
+    if (!open) return;
+    const validIds = new Set(presets.map((p) => p.id));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [open, presets]);
 
   useEffect(() => {
     if (!open || submitting) return;

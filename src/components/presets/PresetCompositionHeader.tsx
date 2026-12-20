@@ -17,13 +17,12 @@ import { toast } from "sonner";
 import { cn } from "../../utils";
 import type { Preset } from "../../lib/tauri";
 import {
-  addPresetInclude,
-  getPresetComposition,
   getPresetDirectSkillCount,
   getPresetEffectiveSkillCount,
   getPresetInheritedSkillCount,
+  addPresetInclude,
+  getPresetComposition,
   removePresetInclude,
-  type PresetBoundTargetDriftSummary,
   type PresetCompositionDetailDto,
 } from "../../lib/presetBindingsApi";
 import { getPresetIconOption } from "../../lib/presetIcons";
@@ -31,6 +30,7 @@ import { getErrorMessage } from "../../lib/error";
 import {
   notifyPresetBindingsChanged,
   onPresetBindingsChanged,
+  resolveBoundTargetRoute,
 } from "../../lib/presetStatus";
 
 export type PresetMembershipFilter = "all" | "direct" | "inherited";
@@ -42,6 +42,8 @@ export interface PresetCompositionHeaderProps {
   membershipFilter: PresetMembershipFilter;
   /** Whether MySkills is currently narrowed to preset members (`filterMode === "enabled"`). */
   presetScopeActive: boolean;
+  /** Optional exact count of rows matching the `Inherited` filter pill (including dual-membership skills). */
+  inheritedFilterCount?: number;
   onSelectMembershipFilter: (filter: PresetMembershipFilter) => void;
   onCompositionLoaded: (detail: PresetCompositionDetailDto | null) => void;
   onSelectPreset: (presetId: string) => void;
@@ -97,28 +99,12 @@ export function wouldCreateIncludeCycle(
   return false;
 }
 
-function resolveBoundTargetRoute(target: PresetBoundTargetDriftSummary): string {
-  const isProjectTarget =
-    target.target_id.startsWith("project:") ||
-    target.target_id.startsWith("linked:") ||
-    target.target_kind === "project_dir" ||
-    target.target_kind === "linked_workspace";
-
-  if (isProjectTarget) {
-    const parts = target.target_id.split(":");
-    const projectId = parts[1]?.trim();
-    if (projectId) {
-      return `/project/${encodeURIComponent(projectId)}`;
-    }
-  }
-  return `/effective-load?target=${encodeURIComponent(target.target_id)}`;
-}
-
 export function PresetCompositionHeader({
   preset,
   presets,
   membershipFilter,
   presetScopeActive,
+  inheritedFilterCount,
   onSelectMembershipFilter,
   onCompositionLoaded,
   onSelectPreset,
@@ -229,9 +215,14 @@ export function PresetCompositionHeader({
   const effectiveCount = activeDetail
     ? activeDetail.effective_skill_ids.length
     : getPresetEffectiveSkillCount(preset);
-  const inheritedCount = activeDetail
-    ? activeDetail.inherited_skills.length
+  // Keep `countsStrip` strictly additive (`direct + inherited === effective`) so
+  // it matches `Sidebar`'s `N +M` badge with zero flicker on dual-membership skills (`AGY-W9-W3-9`).
+  const inheritedOnlyCount = activeDetail
+    ? activeDetail.inherited_skills.filter((skill) => !skill.direct).length
     : getPresetInheritedSkillCount(preset);
+  const inheritedPillCount =
+    inheritedFilterCount ??
+    (activeDetail ? activeDetail.inherited_skills.length : inheritedOnlyCount);
 
   const includedPresets = useMemo(() => {
     if (activeDetail) return activeDetail.included_presets;
@@ -344,7 +335,7 @@ export function PresetCompositionHeader({
             {t("presetComposition.countsStrip", {
               effective: effectiveCount,
               direct: directCount,
-              inherited: inheritedCount,
+              inherited: inheritedOnlyCount,
               defaultValue:
                 "Effective: {{effective}} · Direct: {{direct}} · Inherited: {{inherited}}",
             })}
@@ -378,7 +369,7 @@ export function PresetCompositionHeader({
                 {
                   key: "inherited" as const,
                   label: t("presetComposition.filterInherited", {
-                    count: inheritedCount,
+                    count: inheritedPillCount,
                     defaultValue: "Inherited ({{count}})",
                   }),
                 },
@@ -571,7 +562,7 @@ export function PresetCompositionHeader({
               target.missing_count === 0 &&
               target.excluded_present_count === 0 &&
               target.blocked_count === 0;
-            const route = resolveBoundTargetRoute(target);
+            const route = resolveBoundTargetRoute(target.target_id, target.target_kind);
 
             return (
               <button

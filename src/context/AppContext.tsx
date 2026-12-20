@@ -52,6 +52,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const AUTO_UPDATE_HELD_BACK_TOAST_ID = "skill-auto-update-held-back";
   const AUTO_UPDATE_FAILED_TOAST_ID = "skill-auto-update-failed";
   const [presets, setPresets] = useState<Preset[]>([]);
+  const [presetsLoaded, setPresetsLoaded] = useState(false);
   const [activePreset, setActivePreset] = useState<Preset | null>(null);
   const [viewedPresetId, setViewedPresetIdState] = useState<string | null>(() => {
     try {
@@ -85,6 +86,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         api.getActivePreset().catch(() => null),
       ]);
       setPresets(s);
+      setPresetsLoaded(true);
       setActivePreset(active);
       const previousActiveId = lastActivePresetIdRef.current;
       const nextActiveId = active?.id ?? null;
@@ -181,6 +183,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   })();
 
   useEffect(() => {
+    // Wait for a successful preset load before pruning a persisted ID so
+    // startup's initial empty `presets` state never erases the user's saved selection (`CODEX-W9-W3-7`).
+    if (!presetsLoaded) return;
     if (!viewedPreset) {
       if (viewedPresetId !== null && presets.length === 0) {
         setViewedPresetIdState(null);
@@ -201,7 +206,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // ignore
       }
     }
-  }, [presets.length, viewedPreset, viewedPresetId]);
+  }, [presetsLoaded, presets.length, viewedPreset, viewedPresetId]);
 
   useEffect(() => {
     return onPresetBindingsChanged(() => {

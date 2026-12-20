@@ -70,13 +70,36 @@ async function flush() {
 }
 
 describe("SuggestBindingsDialog", () => {
-  it("previews read-only suggestions and applies all via suggest_target_preset_bindings(apply: true)", async () => {
+  it("previews read-only suggestions and applies exact reviewed tuples via atomic apply_selected_target_binding_suggestions", async () => {
     const onClose = vi.fn();
-    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    invoke.mockImplementation(async (cmd: string) => {
       if (cmd === "suggest_target_preset_bindings") {
-        return args?.apply
-          ? { suggestions: SUGGESTIONS, applied_bindings: 2, applied_exclusions: 1 }
-          : { suggestions: SUGGESTIONS, applied_bindings: 0, applied_exclusions: 0 };
+        return { suggestions: SUGGESTIONS, applied_bindings: 0, applied_exclusions: 0 };
+      }
+      if (cmd === "apply_selected_target_binding_suggestions") {
+        return {
+          ok: true,
+          applied_targets: 2,
+          failed_targets: 0,
+          applied_bindings: 2,
+          applied_exclusions: 1,
+          results: [
+            {
+              target_id: "global:codex",
+              ok: true,
+              applied_preset_ids: ["p-default"],
+              applied_excluded_skill_ids: ["s-write"],
+              error: null,
+            },
+            {
+              target_id: "global:claude_code",
+              ok: true,
+              applied_preset_ids: ["p-work"],
+              applied_excluded_skill_ids: [],
+              error: null,
+            },
+          ],
+        };
       }
       return null;
     });
@@ -99,52 +122,105 @@ describe("SuggestBindingsDialog", () => {
     });
     await flush();
 
-    expect(invoke).toHaveBeenCalledWith("suggest_target_preset_bindings", {
+    // Never invokes suggest_target_preset_bindings(apply: true) so unreviewed targets cannot be mutated
+    expect(invoke).not.toHaveBeenCalledWith("suggest_target_preset_bindings", {
       targetId: null,
       apply: true,
+    });
+    expect(invoke).toHaveBeenCalledWith("apply_selected_target_binding_suggestions", {
+      selections: [
+        {
+          target_id: "global:codex",
+          preset_id: "p-default",
+          excluded_skill_ids: ["s-write"],
+        },
+        {
+          target_id: "global:claude_code",
+          preset_id: "p-work",
+          excluded_skill_ids: [],
+        },
+      ],
     });
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it("applies a user-selected subset via bind_preset_to_target and set_target_skill_exclusion", async () => {
+  it("applies a user-selected subset atomically, guards double-click, and preserves failed targets on partial failure while refreshing applied targets", async () => {
     const onClose = vi.fn();
-    invoke.mockImplementation(async (cmd: string) => {
+    const onApplied = vi.fn();
+    let resolveApply!: (val: unknown) => void;
+    invoke.mockImplementation((cmd: string) => {
       if (cmd === "suggest_target_preset_bindings") {
-        return { suggestions: SUGGESTIONS, applied_bindings: 0, applied_exclusions: 0 };
+        return Promise.resolve({
+          suggestions: SUGGESTIONS,
+          applied_bindings: 0,
+          applied_exclusions: 0,
+        });
       }
-      if (cmd === "bind_preset_to_target") return { binding: {} };
-      if (cmd === "set_target_skill_exclusion") return { excluded: true };
-      return null;
+      if (cmd === "apply_selected_target_binding_suggestions") {
+        return new Promise((resolve) => {
+          resolveApply = resolve;
+        });
+      }
+      return Promise.resolve(null);
     });
 
     const view = mount(
-      <SuggestBindingsDialog open={true} onClose={onClose} />
+      <SuggestBindingsDialog open={true} onClose={onClose} onApplied={onApplied} />
     );
     await flush();
 
-    // Uncheck second row so only first suggestion is applied
-    const secondCheckbox = view.querySelector<HTMLInputElement>(
-      '[data-testid="suggestion-row-global:claude_code-p-work"] input[type="checkbox"]'
-    )!;
-    await act(async () => secondCheckbox.click());
-
+    // Rapid double-click on Apply must send only 1 IPC request
+    const applyBtn = view.querySelector<HTMLButtonElement>('[data-testid="suggest-apply-btn"]')!;
     await act(async () => {
-      view.querySelector<HTMLButtonElement>('[data-testid="suggest-apply-btn"]')!.click();
+      applyBtn.click();
+      applyBtn.click();
+    });
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "apply_selected_target_binding_suggestions")
+    ).toHaveLength(1);
+
+    // Resolve with partial failure: codex applied, claude_code rolled back
+    await act(async () => {
+      resolveApply({
+        ok: false,
+        applied_targets: 1,
+        failed_targets: 1,
+        applied_bindings: 1,
+        applied_exclusions: 1,
+        results: [
+          {
+            target_id: "global:codex",
+            ok: true,
+            applied_preset_ids: ["p-default"],
+            applied_excluded_skill_ids: ["s-write"],
+            error: null,
+          },
+          {
+            target_id: "global:claude_code",
+            ok: false,
+            applied_preset_ids: [],
+            applied_excluded_skill_ids: [],
+            error: "target not found",
+          },
+        ],
+      });
     });
     await flush();
 
-    expect(invoke).toHaveBeenCalledWith("bind_preset_to_target", {
-      targetId: "global:codex",
-      presetId: "p-default",
-      reconcileNow: false,
-    });
-    expect(invoke).toHaveBeenCalledWith("set_target_skill_exclusion", {
-      targetId: "global:codex",
-      skillId: "s-write",
-      excluded: true,
-      reason: null,
-      reconcileNow: false,
-    });
-    expect(onClose).toHaveBeenCalledOnce();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(refreshPresets).toHaveBeenCalled();
+    expect(refreshManagedSkills).toHaveBeenCalled();
+    expect(onApplied).toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalled();
+    expect(view.querySelector('[data-testid="suggest-apply-failures"]')?.textContent).toContain(
+      "target not found"
+    );
+    // Applied target was removed from list, failed target remains selectable for retry
+    expect(
+      view.querySelector('[data-testid="suggestion-row-global:codex-p-default"]')
+    ).toBeNull();
+    expect(
+      view.querySelector('[data-testid="suggestion-row-global:claude_code-p-work"]')
+    ).not.toBeNull();
   });
 });

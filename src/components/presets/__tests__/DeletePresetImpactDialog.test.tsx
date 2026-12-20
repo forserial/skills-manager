@@ -208,10 +208,43 @@ describe("DeletePresetImpactDialog", () => {
     const errBox = node.querySelector('[data-testid="delete-preset-preview-error"]');
     expect(errBox?.textContent).toContain("db busy");
 
+    // Fail-closed: confirm delete button MUST stay disabled when preview errored
+    const confirmBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="delete-preset-confirm-btn"]',
+    )!;
+    expect(confirmBtn.disabled).toBe(true);
+    await act(async () => {
+      confirmBtn.click();
+    });
+    expect(mocks.invoke).not.toHaveBeenCalledWith("delete_preset", expect.anything());
+
     const retryBtn = errBox!.querySelector("button")!;
     await act(async () => {
       retryBtn.click();
     });
     expect(node.querySelector('[data-testid="delete-preset-impact-clean"]')).not.toBeNull();
+    expect(confirmBtn.disabled).toBe(false);
+  });
+
+  it("treats malformed or mismatched preview payloads as preview errors and keeps delete fail-closed", async () => {
+    mocks.invoke.mockResolvedValue({
+      preset_id: "wrong-id",
+      preset_name: "Wrong",
+      parent_presets: [],
+      bound_targets: [],
+    });
+
+    const node = mount(
+      <DeletePresetImpactDialog
+        preset={{ id: "core", name: "Core" }}
+        onClose={vi.fn()}
+      />,
+    );
+    await act(async () => {});
+
+    expect(node.querySelector('[data-testid="delete-preset-preview-error"]')).not.toBeNull();
+    expect(
+      node.querySelector<HTMLButtonElement>('[data-testid="delete-preset-confirm-btn"]')!.disabled,
+    ).toBe(true);
   });
 });

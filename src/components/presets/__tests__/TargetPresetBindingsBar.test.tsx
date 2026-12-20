@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import React, { act } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, mount } from "../../../test-utils/mount";
@@ -382,5 +382,306 @@ describe("TargetPresetBindingsBar", () => {
       '[data-testid="sync-presets-btn-instance:hermes:wsl:ubuntu"]'
     )!;
     expect(syncBtn.disabled).toBe(true);
+  });
+
+  it("clears state on targetId switch, drops delayed responses from target A, and validates adoptPresetChoice against target B", async () => {
+    let resolveTargetA!: (value: TargetPresetDriftReport) => void;
+    const reportA: TargetPresetDriftReport = {
+      ...DRIFT_REPORT,
+      target_id: "global:target-a",
+      target_display_name: "Target A",
+      bound_presets: [
+        { id: "p-core", name: "Core", icon: null },
+        { id: "p-work", name: "Work", icon: null },
+      ],
+      items: [{ skill_id: "s-extra", skill_name: "skill-extra", status: "ad_hoc_extra" }],
+      ad_hoc_extra_count: 1,
+      missing_count: 0,
+      blocked_disabled_count: 0,
+      excluded_present_count: 0,
+    };
+    const reportB: TargetPresetDriftReport = {
+      ...DRIFT_REPORT,
+      target_id: "global:target-b",
+      target_display_name: "Target B",
+      bound_presets: [{ id: "p-core", name: "Core", icon: null }],
+      items: [{ skill_id: "s-extra", skill_name: "skill-extra", status: "ad_hoc_extra" }],
+      ad_hoc_extra_count: 1,
+      missing_count: 0,
+      blocked_disabled_count: 0,
+      excluded_present_count: 0,
+    };
+
+    let targetAFetchCount = 0;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_target_preset_drift") {
+        if (args?.targetId === "global:target-a") {
+          targetAFetchCount += 1;
+          if (targetAFetchCount === 1) return Promise.resolve(reportA);
+          return new Promise<TargetPresetDriftReport>((resolve) => {
+            resolveTargetA = resolve;
+          });
+        }
+        if (args?.targetId === "global:target-b") return Promise.resolve(reportB);
+      }
+      if (cmd === "add_skill_to_preset") return Promise.resolve(null);
+      return Promise.resolve(null);
+    });
+
+    function Harness() {
+      const [tid, setTid] = React.useState("global:target-a");
+      return (
+        <MemoryRouter>
+          <button
+            type="button"
+            data-testid="harness-switch-target-b"
+            onClick={() => setTid("global:target-b")}
+          >
+            switch
+          </button>
+          <TargetPresetBindingsBar targetId={tid} />
+        </MemoryRouter>
+      );
+    }
+
+    const view = mount(<Harness />);
+    await flush();
+
+    // Select p-work in Target A's adopt dropdown and trigger a slow refresh on A
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="toggle-drift-drawer-global:target-a"]')!.click();
+    });
+    const selectA = view.querySelector<HTMLSelectElement>("select")!;
+    await act(async () => {
+      selectA.value = "p-work";
+      selectA.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("skills-manager:preset-bindings-changed"));
+    });
+
+    // Switch to Target B before A's delayed refresh settles
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="harness-switch-target-b"]')!.click();
+    });
+    await flush();
+
+    // Now resolve stale Target A response — it must be ignored
+    await act(async () => {
+      resolveTargetA(reportA);
+    });
+    await flush();
+
+    expect(view.querySelector('[data-testid="bound-preset-pill-p-work"]')).toBeNull();
+    expect(view.querySelector('[data-testid="drift-extras-drawer-global:target-b"]')).toBeNull();
+
+    // Open Target B drawer and adopt — must use p-core (bound on B), never stale p-work from A
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="toggle-drift-drawer-global:target-b"]')!.click();
+    });
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="adopt-extra-skill-s-extra"]')!.click();
+    });
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("add_skill_to_preset", {
+      skillId: "s-extra",
+      presetId: "p-core",
+    });
+  });
+
+  it("renders themed error strip with Retry on drift load failure and dismisses bind picker on Escape and outside click", async () => {
+    let failOnce = true;
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_target_preset_drift") {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("sqlite busy");
+        }
+        return DRIFT_REPORT;
+      }
+      return null;
+    });
+
+    const view = mount(
+      <MemoryRouter>
+        <TargetPresetBindingsBar targetId="global:codex" />
+      </MemoryRouter>
+    );
+    await flush();
+
+    const errBar = view.querySelector('[data-testid="target-bindings-error-global:codex"]');
+    expect(errBar).not.toBeNull();
+    expect(errBar!.textContent).toContain("sqlite busy");
+
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="target-bindings-retry-global:codex"]')!.click();
+    });
+    await flush();
+
+    expect(view.querySelector('[data-testid="target-preset-bindings-bar-global:codex"]')).not.toBeNull();
+
+    // Open picker and close via Escape
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="bind-preset-picker-btn-global:codex"]')!.click();
+    });
+    expect(view.querySelector('[data-testid="bind-preset-popover-global:codex"]')).not.toBeNull();
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(view.querySelector('[data-testid="bind-preset-popover-global:codex"]')).toBeNull();
+
+    // Open picker again and close via outside mousedown
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="bind-preset-picker-btn-global:codex"]')!.click();
+    });
+    expect(view.querySelector('[data-testid="bind-preset-popover-global:codex"]')).not.toBeNull();
+    await act(async () => {
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    });
+    expect(view.querySelector('[data-testid="bind-preset-popover-global:codex"]')).toBeNull();
+
+    // Drawer blocked_disabled item uses accurate per-target copy ("Disabled on this target")
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="toggle-drift-drawer-global:codex"]')!.click();
+    });
+    expect(view.textContent).toContain("Disabled on this target");
+    expect(view.textContent).not.toContain("Disabled in library");
+  });
+
+  it("surfaces warning toasts and reasons on ok:false sync, partial bind+sync, and non-conflict unbind error", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_target_preset_drift") return DRIFT_REPORT;
+      if (cmd === "reconcile_target_presets") {
+        return {
+          ok: false,
+          dry_run: false,
+          target_id: "global:codex",
+          target_display_name: "Codex Global",
+          status: "target_offline",
+          status_reason: "Target directory is unreachable",
+          deployed: [],
+          undeployed: [],
+          pruned: [],
+          blocked: [],
+          failed: [],
+        };
+      }
+      if (cmd === "bind_preset_to_target") {
+        return {
+          binding: { target_id: "global:codex", preset_id: "p-work", created_at: 1, updated_at: 1 },
+          reconcile: {
+            ok: false,
+            dry_run: false,
+            target_id: "global:codex",
+            target_display_name: "Codex Global",
+            status: "target_disabled",
+            status_reason: "Target was paused",
+            deployed: [],
+            undeployed: [],
+            pruned: [],
+            blocked: [],
+            failed: [],
+          },
+        };
+      }
+      if (cmd === "unbind_preset_from_target") {
+        return {
+          ok: false,
+          dry_run: false,
+          target_id: "global:codex",
+          preset_id: "p-core",
+          keep_deployed: false,
+          was_bound: true,
+          status: "error",
+          status_reason: "Permission denied deleting file",
+          binding_retained: true,
+          undeployed_skill_ids: ["s-ok"],
+          undeployed_paths: ["/p/s-ok"],
+          preserved_shared_skill_ids: ["s-shared"],
+          blocked: [],
+          failed: [
+            {
+              skill_id: "s-locked",
+              skill_name: "skill-locked",
+              action: "undeploy",
+              message: "EACCES",
+            },
+          ],
+        };
+      }
+      return null;
+    });
+
+    const view = mount(
+      <MemoryRouter>
+        <TargetPresetBindingsBar targetId="global:codex" />
+      </MemoryRouter>
+    );
+    await flush();
+
+    // 1. Sync returning ok: false (target_offline) warns and never toasts success
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="sync-presets-btn-global:codex"]')!.click();
+    });
+    await flush();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledWith(
+      expect.stringContaining("Target directory is unreachable")
+    );
+    expect(view.querySelector('[data-testid="sync-status-reason"]')?.textContent).toContain(
+      "Target directory is unreachable"
+    );
+
+    // 2. Bind & Sync where policy saved but reconcile failed warns instead of claiming synced
+    toast.warning.mockClear();
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="bind-preset-picker-btn-global:codex"]')!.click();
+    });
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="bind-and-sync-p-work"]')!.click();
+    });
+    await flush();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining("Target was paused"));
+
+    // 3. Unbind failing with I/O error renders failed items, partial summary, and safe retry (NOT discard copy edits)
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="unbind-preset-trigger-p-core"]')!.click();
+    });
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('[data-testid="unbind-smart-btn"]')!.click();
+    });
+    await flush();
+
+    expect(view.querySelector('[data-testid="unbind-blocked-warning"]')?.textContent).toContain(
+      "Removal could not complete"
+    );
+    expect(view.querySelector('[data-testid="unbind-partial-summary"]')?.textContent).toContain(
+      "Already removed: 1"
+    );
+    expect(view.querySelector('[data-testid="unbind-blocked-warning"]')?.textContent).toContain(
+      "skill-locked"
+    );
+    expect(view.querySelector('[data-testid="unbind-retry-discard-btn"]')).toBeNull();
+    expect(view.querySelector('[data-testid="unbind-retry-safe-btn"]')).not.toBeNull();
+  });
+
+  it("skips per-target drift fetches when driven via externalReport batched mode", async () => {
+    const onRequestRefresh = vi.fn();
+    const view = mount(
+      <MemoryRouter>
+        <TargetPresetBindingsBar
+          targetId="global:codex"
+          externalReport={DRIFT_REPORT}
+          externalLoading={false}
+          externalError={null}
+          onRequestRefresh={onRequestRefresh}
+        />
+      </MemoryRouter>
+    );
+    await flush();
+
+    expect(invoke).not.toHaveBeenCalledWith("get_target_preset_drift", expect.anything());
+    expect(view.querySelector('[data-testid="bound-preset-pill-p-core"]')?.textContent).toContain("Core");
   });
 });
