@@ -213,40 +213,109 @@ fn canonicalize_root_with_existing_prefix(root: &Path) -> Option<(PathBuf, Vec<s
 }
 
 #[cfg(all(test, windows))]
-fn windows_short_leaf_name_for_offline_guard(
-    path: &Path,
-    expected_long_name: &std::ffi::OsStr,
-) -> Option<std::ffi::OsString> {
+fn windows_entry_names_for_offline_guard(path: &Path) -> Vec<std::ffi::OsString> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
 
-    let wide = encode_windows_wide_checked(path)?;
+    let Some(wide) = encode_windows_wide_checked(path) else {
+        return Vec::new();
+    };
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
     // SAFETY: `wide` is a NUL-terminated UTF-16 string with no interior NULs;
-    // `FindFirstFileW` inspects only the parent directory entry without opening
-    // the child handle or hydrating cloud files.
+    // `FindFirstFileW` inspects only the directory entry in `path.parent()`
+    // without following a junction/symlink leaf or hydrating cloud files.
     let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
     if handle == INVALID_HANDLE_VALUE {
-        return None;
+        return Vec::new();
     }
     unsafe {
         FindClose(handle);
     }
 
-    let len = data
-        .cAlternateFileName
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(data.cAlternateFileName.len());
-    if len == 0 {
-        return None;
+    let decode = |buf: &[u16]| -> Option<std::ffi::OsString> {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len == 0 {
+            return None;
+        }
+        let name = std::ffi::OsString::from_wide(&buf[..len]);
+        if name == "." || name == ".." {
+            None
+        } else {
+            Some(name)
+        }
+    };
+
+    let mut names = Vec::with_capacity(2);
+    if let Some(long_name) = decode(&data.cFileName) {
+        names.push(long_name);
     }
-    let short_name = std::ffi::OsString::from_wide(&data.cAlternateFileName[..len]);
-    if short_name == "." || short_name == ".." || short_name == expected_long_name {
-        return None;
+    if let Some(short_name) = decode(&data.cAlternateFileName) {
+        if !names.iter().any(|existing| existing == &short_name) {
+            names.push(short_name);
+        }
     }
-    Some(short_name)
+    names
+}
+
+#[cfg(all(test, windows))]
+fn push_windows_entry_name_variants(
+    expanded: &mut Vec<PathBuf>,
+    parent: &Path,
+    entry_names: &[std::ffi::OsString],
+    tail: &[std::ffi::OsString],
+) {
+    for name in entry_names {
+        let mut candidate = parent.join(name);
+        for seg in tail {
+            candidate.push(seg);
+        }
+        push_unique_offline_root(expanded, candidate);
+    }
+}
+
+/// Register the long and Windows 8.3 alternate names of the deepest existing
+/// directory entry along `root` strictly under that entry's own parent
+/// directory (both raw and canonicalized parent), without following a leaf
+/// junction/symlink into its target's namespace.
+#[cfg(all(test, windows))]
+fn register_windows_entry_scoped_aliases(expanded: &mut Vec<PathBuf>, root: &Path) {
+    if path_contains_interior_nul(root)
+        || target_registry::is_wsl_unc_path(&root.to_string_lossy())
+    {
+        return;
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = root;
+    while let Some(seg) = cursor.file_name() {
+        let entry_names = windows_entry_names_for_offline_guard(cursor);
+        if !entry_names.is_empty() {
+            if let Some(raw_parent) = cursor.parent() {
+                let ordered_tail: Vec<std::ffi::OsString> = tail.into_iter().rev().collect();
+                push_windows_entry_name_variants(expanded, raw_parent, &entry_names, &ordered_tail);
+                if let Some((canon_parent_base, canon_parent_tail)) =
+                    canonicalize_root_with_existing_prefix(raw_parent)
+                {
+                    let mut canon_parent = canon_parent_base;
+                    for parent_seg in canon_parent_tail {
+                        canon_parent.push(parent_seg);
+                    }
+                    push_windows_entry_name_variants(
+                        expanded,
+                        &canon_parent,
+                        &entry_names,
+                        &ordered_tail,
+                    );
+                }
+            }
+            return;
+        }
+        tail.push(seg.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
 }
 
 #[cfg(test)]
@@ -261,11 +330,11 @@ fn push_unique_offline_root(expanded: &mut Vec<PathBuf>, candidate: PathBuf) {
 
 #[cfg(test)]
 fn expand_offline_root_aliases(roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut expanded = Vec::with_capacity(roots.len() * 3);
+    let mut expanded = Vec::with_capacity(roots.len() * 4);
     for root in roots {
         let canon_parts = canonicalize_root_with_existing_prefix(&root);
         #[cfg(windows)]
-        let raw_parent = root.parent().map(Path::to_path_buf);
+        register_windows_entry_scoped_aliases(&mut expanded, &root);
         push_unique_offline_root(&mut expanded, root);
         if let Some((existing_canon, tail)) = canon_parts {
             let mut canon_full = existing_canon.clone();
@@ -274,27 +343,13 @@ fn expand_offline_root_aliases(roots: Vec<PathBuf>) -> Vec<PathBuf> {
             }
             push_unique_offline_root(&mut expanded, canon_full);
 
-            // Capture the Windows 8.3 alternate leaf spelling during guard setup
-            // so matching a protected leaf by short name never issues a runtime
-            // `FindFirstFileW` or `symlink_metadata` probe on the protected path.
+            // Separately capture the canonical target entry's own long and 8.3
+            // alternate names strictly under `existing_canon.parent()` so target
+            // short names never leak into a junction's parent directory.
             #[cfg(windows)]
-            if let (Some(canon_parent), Some(existing_name)) =
-                (existing_canon.parent(), existing_canon.file_name())
-            {
-                if let Some(short_leaf) =
-                    windows_short_leaf_name_for_offline_guard(&existing_canon, existing_name)
-                {
-                    let mut short_under_canon = canon_parent.join(&short_leaf);
-                    for seg in &tail {
-                        short_under_canon.push(seg);
-                    }
-                    push_unique_offline_root(&mut expanded, short_under_canon);
-                    if tail.is_empty() {
-                        if let Some(ref parent) = raw_parent {
-                            push_unique_offline_root(&mut expanded, parent.join(&short_leaf));
-                        }
-                    }
-                }
+            if let Some(canon_parent) = existing_canon.parent() {
+                let target_names = windows_entry_names_for_offline_guard(&existing_canon);
+                push_windows_entry_name_variants(&mut expanded, canon_parent, &target_names, &tail);
             }
         }
     }
@@ -4062,5 +4117,168 @@ mod tests {
             "interior NUL paths must issue 0 Win32 filesystem probes: {:?}",
             fs_log.snapshot()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win83_offline_root_guard_scopes_junction_leaf_83_names_to_own_parent() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let targets_dir = scratch.path().join("targets");
+        let links_dir = scratch.path().join("links");
+        let alias_links_dir = scratch.path().join("alias-links");
+
+        let canonical_target = targets_dir.join("Canonical-Skills-Folder");
+        let target_sub = canonical_target.join("sub");
+        let unrelated_sibling = links_dir.join("Canonical-Skills-Sibling");
+        let junction_leaf = links_dir.join("Offline-Skills-Junction");
+
+        fs::create_dir_all(&target_sub).unwrap();
+        fs::create_dir_all(&unrelated_sibling).unwrap();
+        fs::write(target_sub.join("SKILL.md"), "---\nname: offline\n---\n").unwrap();
+        fs::write(unrelated_sibling.join("SKILL.md"), "---\nname: sibling\n---\n").unwrap();
+
+        junction::create(&canonical_target, &junction_leaf).unwrap();
+        if std::os::windows::fs::symlink_dir(&links_dir, &alias_links_dir).is_err() {
+            junction::create(&links_dir, &alias_links_dir).unwrap();
+        }
+
+        let Some(junction_short_full) = windows_short_path_for_test(&junction_leaf) else {
+            eprintln!(
+                "[win83] volume has 8dot3name disabled for {}; skipping junction-leaf guard test",
+                junction_leaf.display()
+            );
+            return;
+        };
+        let junction_short_leaf = junction_short_full
+            .file_name()
+            .expect("junction 8.3 short leaf")
+            .to_os_string();
+        let junction_short_lower = junction_short_leaf.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            junction_short_lower.contains('~'),
+            "expected junction 8.3 short leaf containing '~', got '{}'",
+            junction_short_leaf.to_string_lossy()
+        );
+
+        let target_short_full = windows_short_path_for_test(&canonical_target)
+            .expect("target 8.3 short path");
+        let target_short_leaf = target_short_full
+            .file_name()
+            .expect("target 8.3 short leaf")
+            .to_os_string();
+        let target_short_lower = target_short_leaf.to_string_lossy().to_ascii_lowercase();
+
+        let sibling_short_full = windows_short_path_for_test(&unrelated_sibling)
+            .expect("sibling 8.3 short path");
+        let sibling_short_leaf = sibling_short_full
+            .file_name()
+            .expect("sibling 8.3 short leaf")
+            .to_os_string();
+        assert!(
+            sibling_short_leaf
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&target_short_leaf.to_string_lossy()),
+            "expected sibling short leaf '{}' to match target short leaf '{}' so cross-parent leakage would be caught",
+            sibling_short_leaf.to_string_lossy(),
+            target_short_leaf.to_string_lossy()
+        );
+
+        let _guard = OfflineRootGuard::new(vec![junction_leaf.clone()]);
+
+        // (a) Protected junction leaf, its 8.3 short leaf, target long/short leaves,
+        // and descendants under both direct and aliased ancestors must block with 0 probes
+        // touching the junction or target.
+        let fs_log = FsAccessLogGuard::start();
+        let blocked_queries = [
+            links_dir.join("Offline-Skills-Junction"),
+            links_dir.join(&junction_short_leaf),
+            links_dir
+                .join(&junction_short_leaf)
+                .join("sub")
+                .join("SKILL.md"),
+            alias_links_dir.join("Offline-Skills-Junction"),
+            alias_links_dir.join(&junction_short_leaf),
+            alias_links_dir
+                .join(&junction_short_leaf)
+                .join("sub")
+                .join("SKILL.md"),
+            targets_dir.join("Canonical-Skills-Folder"),
+            targets_dir.join(&target_short_leaf),
+            targets_dir
+                .join(&target_short_leaf)
+                .join("sub")
+                .join("SKILL.md"),
+        ];
+        for q in &blocked_queries {
+            assert!(
+                is_offline_or_stopped_wsl_path(&q.to_string_lossy()).is_some(),
+                "OfflineRootGuard must block '{}'",
+                q.display()
+            );
+            assert!(
+                matches!(
+                    resolve_path_non_waking(q, false, false),
+                    NonWakingPathStatus::UnavailableOffline { .. }
+                ),
+                "resolve_path_non_waking(follow=false) must block '{}'",
+                q.display()
+            );
+            assert!(
+                matches!(
+                    resolve_path_non_waking(q, true, false),
+                    NonWakingPathStatus::UnavailableOffline { .. }
+                ),
+                "resolve_path_non_waking(follow=true) must block '{}'",
+                q.display()
+            );
+        }
+        let probed = fs_log.snapshot();
+        assert!(
+            !probed.iter().any(|p| {
+                let lower = p.to_string_lossy().to_ascii_lowercase();
+                lower.contains("offline-skills-junction")
+                    || lower.contains(&junction_short_lower)
+                    || lower.contains("canonical-skills-folder")
+                    || lower.contains(&target_short_lower)
+            }),
+            "zero FS accesses may touch protected junction or target under long or 8.3 spellings: {probed:?}"
+        );
+        drop(fs_log);
+
+        // (b) Unrelated sibling in `links\` (whose 8.3 name collides with `targets\`'s
+        // `CANONI~1`) MUST remain accessible by both long and 8.3 short paths.
+        let expected_sibling = dunce::canonicalize(&unrelated_sibling).unwrap();
+        for accessible in [
+            links_dir.join("Canonical-Skills-Sibling"),
+            links_dir.join(&sibling_short_leaf),
+            alias_links_dir.join(&sibling_short_leaf),
+        ] {
+            assert!(
+                is_offline_or_stopped_wsl_path(&accessible.to_string_lossy()).is_none(),
+                "unrelated sibling '{}' must NOT be blocked by OfflineRootGuard",
+                accessible.display()
+            );
+            match resolve_path_non_waking(&accessible, true, false) {
+                NonWakingPathStatus::Resolved {
+                    resolved_path,
+                    is_dir: true,
+                    ..
+                } => {
+                    assert!(
+                        target_registry::same_platform_path(
+                            &resolved_path.to_string_lossy(),
+                            &expected_sibling.to_string_lossy()
+                        ),
+                        "expected unrelated sibling to resolve to '{}', got '{}'",
+                        expected_sibling.display(),
+                        resolved_path.display()
+                    );
+                }
+                other => panic!(
+                    "unrelated sibling '{}' must resolve cleanly, got {other:?}",
+                    accessible.display()
+                ),
+            }
+        }
     }
 }
