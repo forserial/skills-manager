@@ -6,7 +6,7 @@ import { cn } from "../../utils";
 import { getErrorMessage } from "../../lib/error";
 import {
   listEffectiveLoadSurfaces,
-  loadSurfaceReadsetOverrides,
+  loadSurfaceReadsetOverridesSnapshot,
   resetSurfaceReadsetOverride,
   saveSurfaceReadsetOverrides,
   type AgentSurfaceSpec,
@@ -68,6 +68,10 @@ export function SurfaceOverridesModal({
   const [surfaces, setSurfaces] = useState<AgentSurfaceSpec[]>([]);
   const [existingOverrides, setExistingOverrides] =
     useState<SurfaceOverridesMap>({});
+  const [loadedRawOverridesJson, setLoadedRawOverridesJson] = useState<
+    string | null
+  >(null);
+  const [saveConflict, setSaveConflict] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, EditableSurfaceDraft>>({});
   const [activeSurfaceId, setActiveSurfaceId] = useState<string | null>(null);
   const [newRootLabel, setNewRootLabel] = useState("");
@@ -87,16 +91,18 @@ export function SurfaceOverridesModal({
     setLoading(true);
     setSnapshotValid(false);
     setLoadError(null);
+    setSaveConflict(false);
     resetDraftRootInputs();
     try {
-      const [allSurfaces, storedOverrides] = await Promise.all([
+      const [allSurfaces, storedSnapshot] = await Promise.all([
         listEffectiveLoadSurfaces(true),
-        loadSurfaceReadsetOverrides(),
+        loadSurfaceReadsetOverridesSnapshot(),
       ]);
       if (epoch !== loadEpochRef.current) return;
       setSurfaces(allSurfaces);
-      setExistingOverrides(storedOverrides);
-      setDrafts(buildInitialDrafts(allSurfaces, storedOverrides));
+      setExistingOverrides(storedSnapshot.overrides);
+      setLoadedRawOverridesJson(storedSnapshot.rawJson);
+      setDrafts(buildInitialDrafts(allSurfaces, storedSnapshot.overrides));
       const preferred =
         initialSurfaceId &&
         allSurfaces.some((s) => s.surface_id === initialSurfaceId)
@@ -148,6 +154,8 @@ export function SurfaceOverridesModal({
       loadEpochRef.current += 1;
       setSnapshotValid(false);
       setLoadError(null);
+      setLoadedRawOverridesJson(null);
+      setSaveConflict(false);
       resetDraftRootInputs();
       return;
     }
@@ -258,8 +266,12 @@ export function SurfaceOverridesModal({
     }
 
     setSaving(true);
+    setSaveConflict(false);
     try {
-      await saveSurfaceReadsetOverrides(nextOverrides);
+      await saveSurfaceReadsetOverrides(nextOverrides, {
+        checkExpectedRaw: true,
+        expectedRawJson: loadedRawOverridesJson,
+      });
       toast.success(
         t("effectiveLoad.overrides.saved", {
           defaultValue: "Surface read-set configuration saved.",
@@ -268,6 +280,7 @@ export function SurfaceOverridesModal({
       await onSaved();
       onClose();
     } catch (error) {
+      setSaveConflict(true);
       setValidationError(
         getErrorMessage(
           error,
@@ -285,16 +298,20 @@ export function SurfaceOverridesModal({
     const epoch = ++loadEpochRef.current;
     setSaving(true);
     setValidationError(null);
+    setSaveConflict(false);
     resetDraftRootInputs();
     try {
       const updatedSurfaces = await resetSurfaceReadsetOverride(surfaceId);
       if (epoch !== loadEpochRef.current) return;
       try {
-        const refreshedOverrides = await loadSurfaceReadsetOverrides();
+        const refreshedSnapshot = await loadSurfaceReadsetOverridesSnapshot();
         if (epoch !== loadEpochRef.current) return;
         setSurfaces(updatedSurfaces);
-        setExistingOverrides(refreshedOverrides);
-        setDrafts(buildInitialDrafts(updatedSurfaces, refreshedOverrides));
+        setExistingOverrides(refreshedSnapshot.overrides);
+        setLoadedRawOverridesJson(refreshedSnapshot.rawJson);
+        setDrafts(
+          buildInitialDrafts(updatedSurfaces, refreshedSnapshot.overrides)
+        );
         setSnapshotValid(true);
         setLoadError(null);
       } catch (reloadError) {
@@ -656,9 +673,23 @@ export function SurfaceOverridesModal({
           {validationError && (
             <div
               role="alert"
-              className="mt-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-700 dark:text-red-300"
+              data-testid="surface-overrides-validation-error"
+              className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-[12px] text-red-700 dark:text-red-300"
             >
-              {validationError}
+              <span className="min-w-0 flex-1 break-words">{validationError}</span>
+              {saveConflict && (
+                <button
+                  type="button"
+                  disabled={loading || saving}
+                  data-testid="reload-latest-overrides-btn"
+                  onClick={() => void loadSnapshot()}
+                  className="app-button-secondary shrink-0 px-2.5 py-1 text-[12px]"
+                >
+                  {t("effectiveLoad.overrides.reloadLatest", {
+                    defaultValue: "Reload Latest",
+                  })}
+                </button>
+              )}
             </div>
           )}
         </div>

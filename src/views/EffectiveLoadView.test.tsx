@@ -1010,6 +1010,8 @@ describe("EffectiveLoadView", () => {
         antigravity_cli: { ceiling_tokens_override: 18000 },
         antigravity_ide: { hidden: true },
       },
+      checkExpectedRaw: true,
+      expectedRawJson: JSON.stringify({ antigravity_ide: { hidden: true } }),
     });
   });
 
@@ -1313,6 +1315,11 @@ describe("EffectiveLoadView", () => {
         antigravity_ide: { hidden: true },
         unlisted_custom: { ceiling_tokens_override: 9000 },
       },
+      checkExpectedRaw: true,
+      expectedRawJson: JSON.stringify({
+        antigravity_ide: { hidden: true },
+        unlisted_custom: { ceiling_tokens_override: 9000 },
+      }),
     });
   });
 
@@ -1569,6 +1576,189 @@ describe("EffectiveLoadView", () => {
       });
 
       expect(inboxEvents.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("rejects stale SurfaceOverridesModal save on concurrent write, preserves persisted 9000 and drafts, and offers Reload Latest (CODEX-W8-W3-4)", async () => {
+    let persistedRaw = JSON.stringify({
+      codex: { ceiling_tokens_override: 1000 },
+    });
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_settings") {
+        return Promise.resolve(persistedRaw);
+      }
+      if (cmd === "save_surface_readset_overrides") {
+        if (args?.checkExpectedRaw && (args?.expectedRawJson ?? null) !== persistedRaw) {
+          return Promise.reject(
+            new Error(
+              "Surface overrides were modified concurrently; reload latest settings before saving"
+            )
+          );
+        }
+        persistedRaw = JSON.stringify(args?.overrides ?? {});
+        return Promise.resolve([...SURFACES, HIDDEN_SURFACE]);
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const node = await renderView("/effective-load");
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="configure-surfaces-btn"]')!
+        .click();
+    });
+    await act(async () => {});
+
+    // Select Codex surface (loaded at ceiling 1000) and edit draft to 2500
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="override-select-codex"]')!
+        .click();
+    });
+    const ceilingInput = node.querySelector<HTMLInputElement>(
+      '[data-testid="override-ceiling-input"]'
+    )!;
+    expect(ceilingInput.value).toBe("1000");
+
+    // Another writer updates persisted Codex ceiling to 9000 while modal is open!
+    persistedRaw = JSON.stringify({
+      codex: { ceiling_tokens_override: 9000 },
+    });
+
+    await act(async () => {
+      setInputValue(ceilingInput, "2500");
+    });
+
+    const saveBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="save-surface-overrides-btn"]'
+    )!;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await act(async () => {});
+
+    // Save rejected: persisted 9000 is preserved, modal stays open with draft 2500 intact,
+    // and Reload Latest is offered!
+    expect(JSON.parse(persistedRaw)).toEqual({
+      codex: { ceiling_tokens_override: 9000 },
+    });
+    expect(node.querySelector('[data-testid="surface-overrides-modal"]')).not.toBeNull();
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="override-ceiling-input"]')!.value
+    ).toBe("2500");
+    expect(
+      node.querySelector('[data-testid="surface-overrides-validation-error"]')?.textContent
+    ).toContain("modified concurrently");
+
+    const reloadLatestBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="reload-latest-overrides-btn"]'
+    )!;
+    expect(reloadLatestBtn).not.toBeNull();
+
+    await act(async () => {
+      reloadLatestBtn.click();
+    });
+    await act(async () => {});
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="override-select-codex"]')!
+        .click();
+    });
+    expect(
+      node.querySelector<HTMLInputElement>('[data-testid="override-ceiling-input"]')!.value
+    ).toBe("9000");
+  });
+
+  it("renders neutral incomplete comparison notice instead of Different for truncated 257 KiB SKILL.md files (CODEX-W8-W3-12)", async () => {
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "compare_effective_skill_paths") {
+        return Promise.resolve({
+          left_path: String(args?.leftPath ?? ""),
+          right_path: String(args?.rightPath ?? ""),
+          left_exists: true,
+          right_exists: true,
+          identical_content: false,
+          comparison_status: "incomplete",
+          left_bytes: 263168,
+          right_bytes: 263168,
+          left_name: "readable-code",
+          right_name: "readable-code",
+          left_excerpt: "---\nname: readable-code\n---\nLarge identical guide...",
+          right_excerpt: "---\nname: readable-code\n---\nLarge identical guide...",
+          warning: "SKILL.md exceeded 256 KB and was truncated for comparison",
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const node = await renderView("/effective-load");
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="action-inspect-diff-readable-code-shadow"]'
+        )!
+        .click();
+    });
+    await act(async () => {});
+
+    const verdict = node.querySelector<HTMLElement>('[data-testid="shadow-compare-verdict"]')!;
+    expect(verdict.getAttribute("data-status")).toBe("incomplete");
+    expect(verdict.textContent).toContain(
+      "Comparison incomplete (file unavailable or exceeds 256 KB preview limit)"
+    );
+    expect(verdict.textContent).not.toContain("Different SKILL.md content");
+  });
+
+  it("suppresses post-unmount toasts and surface re-evaluation when EffectiveLoadView unmounts mid-remediation while still emitting inbox invalidation (CODEX-W8-W3-20)", async () => {
+    const inboxEvents: number[] = [];
+    const unsubscribe = onSyncInboxChanged(() => {
+      inboxEvents.push(Date.now());
+    });
+
+    let resolveRemoveBroken!: (value: unknown) => void;
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "remove_broken_link_entry") {
+        return new Promise((resolve) => {
+          resolveRemoveBroken = resolve;
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    try {
+      const node = await renderView("/effective-load");
+      const evalCountBefore = invoke.mock.calls.filter(
+        ([cmd]) => cmd === "evaluate_effective_load_surface"
+      ).length;
+
+      await act(async () => {
+        node
+          .querySelector<HTMLButtonElement>('[data-testid="action-remove-broken-dead-link"]')!
+          .click();
+      });
+
+      // Unmount view while remove_broken_link_entry is still pending!
+      cleanup();
+
+      // Now resolve the IPC call.
+      await act(async () => {
+        resolveRemoveBroken({ ok: true, removed_from_disk: true, db_entry_removed: true });
+      });
+      await act(async () => {});
+
+      const evalCountAfter = invoke.mock.calls.filter(
+        ([cmd]) => cmd === "evaluate_effective_load_surface"
+      ).length;
+      expect(inboxEvents.length).toBe(1);
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(toast.warning).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(evalCountAfter).toBe(evalCountBefore);
     } finally {
       unsubscribe();
     }

@@ -1813,6 +1813,9 @@
       "undeployedToast": "已从 {{target}} 移除 {{skill}}",
       "batchPreflightErrorFallback": "批量部署冲突预检失败，未写入任何技能。",
       "batchPreflightErrorTitle": "{{target}} 预检失败",
+      "batchPreflightFailuresTitle": "{{count}} 个技能在 {{target}} 预检失败；未写入任何技能",
+      "batchPreflightSubsetWarnings": "有效子集中还检测到 {{count}} 条名称冲突警告：",
+      "deployValidSubset": "仅部署有效子集（{{count}}）",
       "batchUndeployNoneDeployed": "所选技能均未部署到 {{target}}",
       "batchUndeployPartial": "已从 {{target}} 卸载 {{removed}} 个技能；{{failed}} 个失败，{{skipped}} 个未部署",
       "batchUndeploySubtitle": "从单个共享目录或智能体实例目标中移除所选技能，同时保留副本编辑与外部归属保护。",
@@ -2173,6 +2176,7 @@
       "compareFailed": "无法对比 SKILL.md 文件。",
       "identicalContent": "SKILL.md 内容完全一致",
       "differentContent": "SKILL.md 内容存在差异",
+      "incompleteContent": "对比不完整（文件不可用或超过 256 KB 预览限制）",
       "missingFile": "此路径下未找到 SKILL.md。"
     },
     "overrides": {
@@ -2201,7 +2205,8 @@
       "resetAll": "所有运行面配置已重置为默认。",
       "resetFailed": "重置运行面配置失败。",
       "loadErrorTitle": "无法加载当前表面覆盖配置",
-      "loadErrorSaveBlocked": "在配置成功加载之前已禁用保存，以防止覆盖现有配置。"
+      "loadErrorSaveBlocked": "在配置成功加载之前已禁用保存，以防止覆盖现有配置。",
+      "reloadLatest": "重新加载最新配置"
     },
     "toasts": {
       "reconciled": "已校验 {{checked}} 条部署指针（更新 {{updated}} 条）。",

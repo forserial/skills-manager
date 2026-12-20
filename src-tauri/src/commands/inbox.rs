@@ -2712,6 +2712,7 @@ pub fn list_inbox_items_internal(
             );
         let (can_remove_broken_link, broken_link_blocked_reason) =
             evaluate_inbox_broken_link_removal_eligibility(
+                store,
                 &target_for_eval,
                 &entry,
                 &mut protection_guard_cache,
@@ -3075,8 +3076,9 @@ fn evaluate_inbox_link_eligibility(
 
     // Check live `.bundled_manifest` / `.hub/lock.json` on accessible local targets.
     let guard_entry = guard_cache.entry(target.id.clone()).or_insert_with(|| {
-        if hermes_profiles::check_target_root_accessibility(&target.skills_dir)
-            == TargetRootAccessibility::Accessible
+        if skill_identity::is_offline_or_stopped_wsl_path(&target.skills_dir).is_none()
+            && hermes_profiles::check_target_root_accessibility(&target.skills_dir)
+                == TargetRootAccessibility::Accessible
         {
             Some(
                 target_sync::TargetProtectionGuard::load(Path::new(&target.skills_dir))
@@ -3116,9 +3118,329 @@ fn evaluate_inbox_link_eligibility(
     (true, None, default_mode.to_string())
 }
 
+/// Shared read-only, non-waking eligibility check mirroring
+/// [`validate_broken_link_removal_plan`] across Sync Inbox (`list_inbox_items`)
+/// and Health (`DeploymentIntegrityReport`) (`CODEX-W8-W3-19`).
+pub(crate) fn evaluate_broken_link_removal_eligibility_readonly(
+    store: &SkillStore,
+    target_id: &str,
+    effective_root: &str,
+    entry: &TargetEntryRecord,
+    protection_guard: Option<Result<&target_sync::TargetProtectionGuard, &str>>,
+) -> (bool, Option<String>) {
+    if entry.ownership_class != OwnershipClass::BrokenLink {
+        return (false, None);
+    }
+
+    let root_trimmed = effective_root.trim();
+    if root_trimmed.is_empty() {
+        return (
+            false,
+            Some("Target root is empty; rescan target when configured".to_string()),
+        );
+    }
+
+    let recorded_found = entry.found_path.trim();
+    if recorded_found.is_empty() {
+        return (
+            false,
+            Some("Entry has no recorded placement path; rescan target to refresh".to_string()),
+        );
+    }
+
+    if hermes_profiles::ensure_wsl_path_running(root_trimmed).is_err()
+        || hermes_profiles::ensure_wsl_path_running(recorded_found).is_err()
+        || skill_identity::is_offline_or_stopped_wsl_path(root_trimmed).is_some()
+        || skill_identity::is_offline_or_stopped_wsl_path(recorded_found).is_some()
+    {
+        return (
+            false,
+            Some("Target is offline or its WSL distribution is stopped".to_string()),
+        );
+    }
+
+    let Ok(rel_path) = validate_relative_path(&entry.relative_path) else {
+        return (
+            false,
+            Some("Entry relative path is invalid; rescan target first".to_string()),
+        );
+    };
+
+    let root_path = Path::new(root_trimmed);
+    match skill_identity::resolve_path_non_waking(root_path, true, false) {
+        NonWakingPathStatus::Resolved { is_dir: true, .. } => {}
+        NonWakingPathStatus::UnavailableOffline { .. } => {
+            return (
+                false,
+                Some("Target is offline or its WSL distribution is stopped".to_string()),
+            );
+        }
+        _ => {
+            return (
+                false,
+                Some("Target root is currently inaccessible; rescan when available".to_string()),
+            );
+        }
+    }
+
+    let entry_path = match target_sync::safety::validated_target_path_under_root(
+        target_id,
+        "skills_dir",
+        root_trimmed,
+        &rel_path,
+        recorded_found,
+    ) {
+        Ok(path) => path,
+        Err(_) => {
+            return (
+                false,
+                Some(
+                    "Entry path is outside the current target root; rescan target first"
+                        .to_string(),
+                ),
+            );
+        }
+    };
+
+    if deployment_diagnostics::ensure_deploy_destination_outside_central_library(
+        &entry_path,
+        root_path,
+        None,
+    )
+    .is_err()
+        || deployment_diagnostics::ensure_removal_preserves_central_library(&entry_path, None)
+            .is_err()
+    {
+        return (
+            false,
+            Some("Entry overlaps central library storage; cannot remove automatically".to_string()),
+        );
+    }
+
+    match protection_guard {
+        Some(Ok(guard)) => {
+            if let Some(reason) =
+                guard.protected_reason(&rel_path, &entry_path, entry.frontmatter_name.as_deref())
+            {
+                return (
+                    false,
+                    Some(format!(
+                        "Protected entry ({reason}); cannot remove automatically"
+                    )),
+                );
+            }
+        }
+        Some(Err(err)) => {
+            return (
+                false,
+                Some(format!(
+                    "Target protection metadata could not be verified ({err})"
+                )),
+            );
+        }
+        None => {
+            return (
+                false,
+                Some("Target root is currently inaccessible; rescan when available".to_string()),
+            );
+        }
+    }
+
+    if let Ok(all_deployments) = skill_identity::list_all_deployments_from_store(store) {
+        let case_insensitive = target_registry::dir_uses_case_insensitive_fs(root_trimmed);
+        for dep in &all_deployments {
+            let same_physical = skill_identity::same_physical_entry_non_waking(
+                Path::new(&dep.target_path),
+                &entry_path,
+            );
+            let same_slot_on_target = dep.target_id == target_id
+                && target_registry::same_target_relative_path(
+                    Some(root_path),
+                    &dep.relative_path,
+                    &rel_path,
+                    case_insensitive,
+                );
+            if same_physical || same_slot_on_target {
+                return (
+                    false,
+                    Some(
+                        "Slot is owned by a managed deployment; use deployment Re-link, Forget, or Undeploy instead"
+                            .to_string(),
+                    ),
+                );
+            }
+        }
+    }
+
+    // Live slot witness: must still exist on disk as a symlink or junction.
+    let (leaf_resolved, live_entry_kind) =
+        match skill_identity::resolve_path_non_waking(&entry_path, false, true) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind,
+                ..
+            } if is_link_kind(entry_kind) => (resolved_path, entry_kind),
+            NonWakingPathStatus::UnavailableOffline { .. } => {
+                return (
+                    false,
+                    Some("Target is offline or its WSL distribution is stopped".to_string()),
+                );
+            }
+            _ => {
+                return (
+                    false,
+                    Some(
+                        "Entry changed on disk since last scan; rescan target to refresh"
+                            .to_string(),
+                    ),
+                );
+            }
+        };
+
+    let Some(parent_dir) = leaf_resolved.parent() else {
+        return (
+            false,
+            Some("Entry changed on disk since last scan; rescan target to refresh".to_string()),
+        );
+    };
+    let recorded_path = Path::new(recorded_found);
+    let recorded_parent_matches = recorded_path
+        .parent()
+        .is_some_and(|rec_parent| {
+            skill_identity::same_physical_dir_root_non_waking(rec_parent, parent_dir)
+        });
+    let recorded_leaf_matches =
+        skill_identity::same_physical_entry_non_waking(recorded_path, &entry_path);
+    if !recorded_parent_matches || !recorded_leaf_matches {
+        return (
+            false,
+            Some(
+                "Entry placement changed since last scan; rescan target to refresh".to_string(),
+            ),
+        );
+    }
+
+    // Live destination witness: link must STILL be dangling non-waking.
+    let live_link_target = match skill_identity::resolve_path_non_waking(&leaf_resolved, true, false)
+    {
+        NonWakingPathStatus::Broken {
+            first_leaf_link_target,
+        } => {
+            let raw_target = match first_leaf_link_target {
+                Some(t) => t,
+                None => match std::fs::read_link(&leaf_resolved) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        return (
+                            false,
+                            Some(
+                                "Entry changed on disk since last scan; rescan target to refresh"
+                                    .to_string(),
+                            ),
+                        );
+                    }
+                },
+            };
+            ownership_classifier::clean_link_target_display(&raw_target)
+        }
+        NonWakingPathStatus::UnavailableOffline { .. } => {
+            return (
+                false,
+                Some(
+                    "Link destination is on an offline target or stopped WSL distribution"
+                        .to_string(),
+                ),
+            );
+        }
+        _ => {
+            return (
+                false,
+                Some(
+                    "Entry changed on disk since last scan; rescan target to refresh".to_string(),
+                ),
+            );
+        }
+    };
+
+    // Recorded link_target must agree with live read_link destination.
+    let recorded_link_display = entry
+        .link_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ownership_classifier::clean_link_target_display(Path::new(s)));
+    if recorded_link_display.as_deref() != Some(live_link_target.as_str()) {
+        return (
+            false,
+            Some(
+                "Link destination changed since last scan; rescan target before removing"
+                    .to_string(),
+            ),
+        );
+    }
+
+    // Scan-time physical identity must match live parent/leaf/kind/target.
+    let stored_identity = match store.get_broken_link_identity(&entry.id) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return (
+                false,
+                Some(
+                    "Entry is missing scan-time physical link identity; rescan target before removing"
+                        .to_string(),
+                ),
+            );
+        }
+        Err(_) => {
+            return (
+                false,
+                Some(
+                    "Could not verify scan-time physical link identity; rescan target before removing"
+                        .to_string(),
+                ),
+            );
+        }
+    };
+
+    let (Some(live_parent_id), Some(live_leaf_id)) = (
+        skill_identity::physical_entry_id_no_follow(parent_dir),
+        skill_identity::physical_entry_id_no_follow(&leaf_resolved),
+    ) else {
+        return (
+            false,
+            Some(
+                "Could not verify physical link identity on disk; rescan target before removing"
+                    .to_string(),
+            ),
+        );
+    };
+
+    let live_parent_id_str = skill_identity::format_physical_entry_id(live_parent_id);
+    let live_leaf_id_str = skill_identity::format_physical_entry_id(live_leaf_id);
+    let live_kind_str = broken_link_kind_str(live_entry_kind);
+    if live_parent_id_str != stored_identity.parent_physical_id
+        || live_leaf_id_str != stored_identity.leaf_physical_id
+        || live_kind_str != stored_identity.entry_kind
+        || entry.found_path != stored_identity.found_path
+        || live_link_target != stored_identity.link_target
+        || entry.link_target.as_deref() != Some(stored_identity.link_target.as_str())
+    {
+        return (
+            false,
+            Some(
+                "Link destination changed since last scan; rescan target before removing"
+                    .to_string(),
+            ),
+        );
+    }
+
+    (true, None)
+}
+
 /// Authoritative non-waking eligibility check for `remove_broken_link_entry`
 /// surfaced on `InboxItemDto` (`CODEX-W8-W3-19`).
 fn evaluate_inbox_broken_link_removal_eligibility(
+    store: &SkillStore,
     target: &DeploymentTargetRecord,
     entry: &TargetEntryRecord,
     guard_cache: &mut HashMap<String, Option<Result<target_sync::TargetProtectionGuard, String>>>,
@@ -3127,41 +3449,10 @@ fn evaluate_inbox_broken_link_removal_eligibility(
         return (false, None);
     }
 
-    let expected_rel = validate_relative_path(&entry.relative_path).ok();
-    let lexically_in_current_root = expected_rel.as_deref().is_some_and(|rel| {
-        target_registry::strip_lexical_prefix(&entry.found_path, &target.skills_dir).is_some_and(
-            |stripped| {
-                let case_insensitive =
-                    target_registry::path_uses_case_insensitive_segments(&target.skills_dir);
-                if case_insensitive {
-                    stripped.eq_ignore_ascii_case(rel)
-                } else {
-                    stripped == rel
-                }
-            },
-        )
-    });
-    if !lexically_in_current_root {
-        return (
-            false,
-            Some("Entry path is outside the current target root; rescan target first".to_string()),
-        );
-    }
-
-    if hermes_profiles::ensure_wsl_path_running(&target.skills_dir).is_err()
-        || hermes_profiles::ensure_wsl_path_running(&entry.found_path).is_err()
-        || skill_identity::is_offline_or_stopped_wsl_path(&target.skills_dir).is_some()
-        || skill_identity::is_offline_or_stopped_wsl_path(&entry.found_path).is_some()
-    {
-        return (
-            false,
-            Some("Target is offline or its WSL distribution is stopped".to_string()),
-        );
-    }
-
     let guard_entry = guard_cache.entry(target.id.clone()).or_insert_with(|| {
-        if hermes_profiles::check_target_root_accessibility(&target.skills_dir)
-            == TargetRootAccessibility::Accessible
+        if skill_identity::is_offline_or_stopped_wsl_path(&target.skills_dir).is_none()
+            && hermes_profiles::check_target_root_accessibility(&target.skills_dir)
+                == TargetRootAccessibility::Accessible
         {
             Some(
                 target_sync::TargetProtectionGuard::load(Path::new(&target.skills_dir))
@@ -3171,34 +3462,19 @@ fn evaluate_inbox_broken_link_removal_eligibility(
             None
         }
     });
-    match guard_entry {
-        Some(Ok(guard)) => {
-            if let Some(reason) = guard.protected_reason(
-                &entry.relative_path,
-                Path::new(&entry.found_path),
-                entry.frontmatter_name.as_deref(),
-            ) {
-                (
-                    false,
-                    Some(format!(
-                        "Protected entry ({reason}); cannot remove automatically"
-                    )),
-                )
-            } else {
-                (true, None)
-            }
-        }
-        Some(Err(err)) => (
-            false,
-            Some(format!(
-                "Target protection metadata could not be verified ({err})"
-            )),
-        ),
-        None => (
-            false,
-            Some("Target root is currently inaccessible; rescan when available".to_string()),
-        ),
-    }
+    let guard_ref = match guard_entry.as_ref() {
+        Some(Ok(g)) => Some(Ok(g)),
+        Some(Err(e)) => Some(Err(e.as_str())),
+        None => None,
+    };
+
+    evaluate_broken_link_removal_eligibility_readonly(
+        store,
+        &target.id,
+        &target.skills_dir,
+        entry,
+        guard_ref,
+    )
 }
 
 /// Evaluate live ownership, disposition, and binding-mode policy using live
@@ -11520,6 +11796,119 @@ mod tests {
                 .contains(".bundled_manifest"),
             "expected .bundled_manifest protection reason, got: {:?}",
             prot_item.broken_link_blocked_reason
+        );
+    }
+
+    #[test]
+    fn w3_r2_inbox_broken_link_eligibility_rechecks_live_state_and_destination() {
+        let scratch = central_repo::Scratch::new();
+        fs::create_dir_all(central_repo::base_dir()).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let root = scratch.path().join("hermes-live-elig");
+        fs::create_dir_all(&root).unwrap();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:profile:liveelig".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("profile:liveelig".to_string()),
+                project_id: None,
+                display_name: "Hermes (liveelig)".to_string(),
+                skills_dir: root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let gone_fresh = scratch.path().join("gone-fresh");
+        let gone_restored = scratch.path().join("gone-restored");
+        let gone_repointed_old = scratch.path().join("gone-repointed-old");
+        let gone_repointed_new = scratch.path().join("gone-repointed-new");
+        for d in [&gone_fresh, &gone_restored, &gone_repointed_old, &gone_repointed_new] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let link_fresh = root.join("fresh-broken");
+        let link_restored = root.join("restored-broken");
+        let link_repointed = root.join("repointed-broken");
+        create_link_dir(&gone_fresh, &link_fresh);
+        create_link_dir(&gone_restored, &link_restored);
+        create_link_dir(&gone_repointed_old, &link_repointed);
+
+        fs::remove_dir_all(&gone_fresh).unwrap();
+        fs::remove_dir_all(&gone_restored).unwrap();
+        fs::remove_dir_all(&gone_repointed_old).unwrap();
+
+        scan_deployment_target_internal(&store, "instance:hermes:profile:liveelig").unwrap();
+
+        // Drift 1: restore `gone_restored` so `restored-broken` is no longer dangling.
+        fs::create_dir_all(&gone_restored).unwrap();
+
+        // Drift 2: repoint `repointed-broken` to a DIFFERENT missing destination.
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_repointed);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&link_repointed);
+        create_link_dir(&gone_repointed_new, &link_repointed);
+        fs::remove_dir_all(&gone_repointed_new).unwrap();
+
+        let list = list_inbox_items_internal(
+            &store,
+            Some("instance:hermes:profile:liveelig"),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let fresh = list
+            .items
+            .iter()
+            .find(|i| i.relative_path == "fresh-broken")
+            .expect("fresh broken link");
+        assert!(fresh.can_remove_broken_link);
+        assert!(fresh.broken_link_blocked_reason.is_none());
+
+        let restored = list
+            .items
+            .iter()
+            .find(|i| i.relative_path == "restored-broken")
+            .expect("restored broken link");
+        assert!(!restored.can_remove_broken_link);
+        assert!(
+            restored
+                .broken_link_blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("rescan"),
+            "restored link must include rescan reason, got: {:?}",
+            restored.broken_link_blocked_reason
+        );
+
+        let repointed = list
+            .items
+            .iter()
+            .find(|i| i.relative_path == "repointed-broken")
+            .expect("repointed broken link");
+        assert!(!repointed.can_remove_broken_link);
+        assert!(
+            repointed
+                .broken_link_blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("rescan"),
+            "repointed link must include rescan reason, got: {:?}",
+            repointed.broken_link_blocked_reason
         );
     }
 }

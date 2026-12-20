@@ -94,9 +94,17 @@ export function EffectiveLoadView() {
   );
   const busyResourceCountsRef = useRef<Map<string, number>>(new Map());
 
+  const mountedRef = useRef(true);
   const surfaceListEpochRef = useRef(0);
   const evalEpochRef = useRef(0);
   const searchParamsKey = searchParams.toString();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Always track the latest active selection so async post-mutation refreshes
   // never overwrite a newer surface/project/vendor selection (`CODEX-W8-W3-2`).
@@ -133,13 +141,13 @@ export function EffectiveLoadView() {
     setLoadingSurfaces(true);
     try {
       const list = await listEffectiveLoadSurfaces(false);
-      if (epoch !== surfaceListEpochRef.current) return [];
+      if (!mountedRef.current || epoch !== surfaceListEpochRef.current) return [];
       setSurfaces(list);
       setSurfacesLoaded(true);
       setLoadError(null);
       return list;
     } catch (error) {
-      if (epoch !== surfaceListEpochRef.current) return [];
+      if (!mountedRef.current || epoch !== surfaceListEpochRef.current) return [];
       setSurfacesLoaded(true);
       setReport(null);
       setReportQueryKey(null);
@@ -153,7 +161,7 @@ export function EffectiveLoadView() {
       );
       return [];
     } finally {
-      if (epoch === surfaceListEpochRef.current) {
+      if (mountedRef.current && epoch === surfaceListEpochRef.current) {
         setLoadingSurfaces(false);
       }
     }
@@ -217,12 +225,12 @@ export function EffectiveLoadView() {
           projectId: projectId || null,
           includeVendorTiers: withVendorTiers,
         });
-        if (epoch !== evalEpochRef.current) return;
+        if (!mountedRef.current || epoch !== evalEpochRef.current) return;
         setReport(nextReport);
         setReportQueryKey(queryKey);
         setLoadError(null);
       } catch (error) {
-        if (epoch !== evalEpochRef.current) return;
+        if (!mountedRef.current || epoch !== evalEpochRef.current) return;
         setReport(null);
         setReportQueryKey(null);
         setLoadError(
@@ -234,7 +242,7 @@ export function EffectiveLoadView() {
           )
         );
       } finally {
-        if (epoch === evalEpochRef.current) {
+        if (mountedRef.current && epoch === evalEpochRef.current) {
           setLoadingReport(false);
         }
       }
@@ -296,7 +304,9 @@ export function EffectiveLoadView() {
     setReconciling(true);
     try {
       const result = await reconcileGlobalPointersForEffectiveLoad();
+      // Shared cross-app invalidation survives unmount (`CODEX-W8-W3-20`).
       notifySyncInboxChanged();
+      if (!mountedRef.current) return;
 
       const skippedTargets = result.skipped_targets ?? [];
       const warnings = result.unverified_warnings ?? [];
@@ -336,16 +346,20 @@ export function EffectiveLoadView() {
         );
       }
     } catch (error) {
-      toast.error(
-        getErrorMessage(
-          error,
-          t("effectiveLoad.errors.reconcileFailed", {
-            defaultValue: "Failed to reconcile deployment pointers.",
-          })
-        )
-      );
+      if (mountedRef.current) {
+        toast.error(
+          getErrorMessage(
+            error,
+            t("effectiveLoad.errors.reconcileFailed", {
+              defaultValue: "Failed to reconcile deployment pointers.",
+            })
+          )
+        );
+      }
     } finally {
-      setReconciling(false);
+      if (mountedRef.current) {
+        setReconciling(false);
+      }
     }
   }, [reconciling, t, evaluateActiveSurface]);
 
@@ -397,6 +411,7 @@ export function EffectiveLoadView() {
 
       try {
         let shouldRefreshLibrary = false;
+        let showCompletionToast: (() => void) | null = null;
 
         switch (hint.action) {
           case "undeploy_from_target": {
@@ -406,26 +421,28 @@ export function EffectiveLoadView() {
             );
             notifySyncInboxChanged();
             shouldRefreshLibrary = true;
-            toast.success(
-              t("effectiveLoad.toasts.undeployed", {
-                skill: entry.frontmatter_name,
-                target: hint.target_label,
-                defaultValue: "Undeployed {{skill}} from {{target}}.",
-              })
-            );
+            showCompletionToast = () =>
+              toast.success(
+                t("effectiveLoad.toasts.undeployed", {
+                  skill: entry.frontmatter_name,
+                  target: hint.target_label,
+                  defaultValue: "Undeployed {{skill}} from {{target}}.",
+                })
+              );
             break;
           }
           case "forget_deployment_db_only": {
             await forgetDeploymentDbOnlyForEffectiveLoad(hint.deployment_id);
             notifySyncInboxChanged();
             shouldRefreshLibrary = true;
-            toast.success(
-              t("effectiveLoad.toasts.forgotten", {
-                skill: entry.frontmatter_name,
-                defaultValue:
-                  "Forgot deployment record for {{skill}} (disk untouched).",
-              })
-            );
+            showCompletionToast = () =>
+              toast.success(
+                t("effectiveLoad.toasts.forgotten", {
+                  skill: entry.frontmatter_name,
+                  defaultValue:
+                    "Forgot deployment record for {{skill}} (disk untouched).",
+                })
+              );
             break;
           }
           case "relink_deployment": {
@@ -437,23 +454,25 @@ export function EffectiveLoadView() {
             });
             notifySyncInboxChanged();
             shouldRefreshLibrary = true;
-            toast.success(
-              t("effectiveLoad.toasts.relinked", {
-                skill: entry.frontmatter_name,
-                defaultValue: "Re-linked {{skill}} to target.",
-              })
-            );
+            showCompletionToast = () =>
+              toast.success(
+                t("effectiveLoad.toasts.relinked", {
+                  skill: entry.frontmatter_name,
+                  defaultValue: "Re-linked {{skill}} to target.",
+                })
+              );
             break;
           }
           case "remove_broken_link": {
             await removeBrokenLinkForEffectiveLoad(hint.entry_id);
             notifySyncInboxChanged();
-            toast.success(
-              t("effectiveLoad.toasts.brokenLinkRemoved", {
-                skill: entry.frontmatter_name,
-                defaultValue: "Removed broken link for {{skill}}.",
-              })
-            );
+            showCompletionToast = () =>
+              toast.success(
+                t("effectiveLoad.toasts.brokenLinkRemoved", {
+                  skill: entry.frontmatter_name,
+                  defaultValue: "Removed broken link for {{skill}}.",
+                })
+              );
             break;
           }
           case "scan_target": {
@@ -461,33 +480,46 @@ export function EffectiveLoadView() {
             notifySyncInboxChanged();
             const targetLabel = summary?.display_name || hint.target_label;
             if (summary?.skipped_offline) {
-              toast.warning(
-                t("effectiveLoad.toasts.targetScanOffline", {
-                  target: targetLabel,
-                  reason: summary.skip_reason ?? "offline",
-                  defaultValue:
-                    "Skipped {{target}}: target is offline ({{reason}}).",
-                })
-              );
+              showCompletionToast = () =>
+                toast.warning(
+                  t("effectiveLoad.toasts.targetScanOffline", {
+                    target: targetLabel,
+                    reason: summary.skip_reason ?? "offline",
+                    defaultValue:
+                      "Skipped {{target}}: target is offline ({{reason}}).",
+                  })
+                );
             } else if (summary && summary.complete === false) {
-              toast.warning(
-                t("effectiveLoad.toasts.targetScanPartial", {
-                  target: targetLabel,
-                  reason: summary.skip_reason ?? "incomplete walk",
-                  defaultValue: "Partially scanned {{target}} ({{reason}}).",
-                })
-              );
+              showCompletionToast = () =>
+                toast.warning(
+                  t("effectiveLoad.toasts.targetScanPartial", {
+                    target: targetLabel,
+                    reason: summary.skip_reason ?? "incomplete walk",
+                    defaultValue: "Partially scanned {{target}} ({{reason}}).",
+                  })
+                );
             } else {
-              toast.success(
-                t("effectiveLoad.toasts.targetScanned", {
-                  target: targetLabel,
-                  defaultValue: "Scanned {{target}}.",
-                })
-              );
+              showCompletionToast = () =>
+                toast.success(
+                  t("effectiveLoad.toasts.targetScanned", {
+                    target: targetLabel,
+                    defaultValue: "Scanned {{target}}.",
+                  })
+                );
             }
             break;
           }
         }
+
+        // Cross-app library refresh survives unmount (`CODEX-W8-W3-20`);
+        // view-local toasts and surface re-evaluation run ONLY while mounted.
+        const libraryRefreshPromise = shouldRefreshLibrary
+          ? Promise.resolve(refreshManagedSkills?.()).catch(() => {})
+          : null;
+
+        if (!mountedRef.current) return;
+
+        showCompletionToast?.();
 
         const current = latestQueryRef.current;
         if (current.surfaceId) {
@@ -497,21 +529,22 @@ export function EffectiveLoadView() {
             current.includeVendorTiers
           );
         }
-        if (shouldRefreshLibrary) {
-          await refreshManagedSkills?.();
+        if (libraryRefreshPromise) {
+          await libraryRefreshPromise;
         }
       } catch (error) {
-        toast.error(
-          getErrorMessage(
-            error,
-            t("effectiveLoad.errors.remediationFailed", {
-              defaultValue: "Remediation action failed.",
-            })
-          )
-        );
+        if (mountedRef.current) {
+          toast.error(
+            getErrorMessage(
+              error,
+              t("effectiveLoad.errors.remediationFailed", {
+                defaultValue: "Remediation action failed.",
+              })
+            )
+          );
+        }
       } finally {
         busyActionKeysRef.current.delete(actionKey);
-        setBusyActionKeys(new Set(busyActionKeysRef.current));
         for (const k of resourceKeys) {
           const next = (busyResourceCountsRef.current.get(k) ?? 1) - 1;
           if (next <= 0) {
@@ -520,7 +553,10 @@ export function EffectiveLoadView() {
             busyResourceCountsRef.current.set(k, next);
           }
         }
-        setBusyResourceKeys(new Set(busyResourceCountsRef.current.keys()));
+        if (mountedRef.current) {
+          setBusyActionKeys(new Set(busyActionKeysRef.current));
+          setBusyResourceKeys(new Set(busyResourceCountsRef.current.keys()));
+        }
       }
     },
     [

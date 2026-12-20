@@ -208,12 +208,18 @@ export interface EffectiveSkillEntryDto {
   remediations?: EffectiveLoadActionHint[];
 }
 
+export type CompareEffectiveSkillStatus =
+  | "identical"
+  | "different"
+  | "incomplete";
+
 export interface CompareEffectiveSkillPathsDto {
   left_path: string;
   right_path: string;
   left_exists: boolean;
   right_exists: boolean;
   identical_content: boolean;
+  comparison_status?: CompareEffectiveSkillStatus;
   left_bytes?: number | null;
   right_bytes?: number | null;
   left_name?: string | null;
@@ -482,12 +488,24 @@ export function parseSurfaceReadsetOverrides(
   return parsed as SurfaceOverridesMap;
 }
 
-export const loadSurfaceReadsetOverrides = async (): Promise<SurfaceOverridesMap> => {
-  const raw = await invoke<string | null>("get_settings", {
-    key: SURFACE_READSET_OVERRIDES_SETTING_KEY,
-  });
-  return parseSurfaceReadsetOverrides(raw);
-};
+export interface SurfaceReadsetOverridesSnapshot {
+  rawJson: string | null;
+  overrides: SurfaceOverridesMap;
+}
+
+export const loadSurfaceReadsetOverridesSnapshot =
+  async (): Promise<SurfaceReadsetOverridesSnapshot> => {
+    const raw = await invoke<string | null>("get_settings", {
+      key: SURFACE_READSET_OVERRIDES_SETTING_KEY,
+    });
+    const overrides = parseSurfaceReadsetOverrides(raw);
+    const rawJson = typeof raw === "string" && raw.length > 0 ? raw : null;
+    return { rawJson, overrides };
+  };
+
+export const loadSurfaceReadsetOverrides =
+  async (): Promise<SurfaceOverridesMap> =>
+    (await loadSurfaceReadsetOverridesSnapshot()).overrides;
 
 export const compareEffectiveSkillPaths = (
   leftPath: string,
@@ -498,8 +516,25 @@ export const compareEffectiveSkillPaths = (
     rightPath,
   });
 
-export const saveSurfaceReadsetOverrides = (overrides: SurfaceOverridesMap) =>
-  invoke<AgentSurfaceSpec[]>("save_surface_readset_overrides", { overrides });
+export interface SaveSurfaceReadsetOverridesOptions {
+  checkExpectedRaw?: boolean;
+  expectedRawJson?: string | null;
+}
+
+export const saveSurfaceReadsetOverrides = (
+  overrides: SurfaceOverridesMap,
+  options?: SaveSurfaceReadsetOverridesOptions
+) =>
+  invoke<AgentSurfaceSpec[]>(
+    "save_surface_readset_overrides",
+    options?.checkExpectedRaw
+      ? {
+          overrides,
+          checkExpectedRaw: true,
+          expectedRawJson: options.expectedRawJson ?? null,
+        }
+      : { overrides }
+  );
 
 export const resetSurfaceReadsetOverride = (surfaceId?: string | null) =>
   invoke<AgentSurfaceSpec[]>("reset_surface_readset_override", {

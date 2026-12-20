@@ -1819,6 +1819,9 @@
       "undeployedToast": "Removed {{skill}} from {{target}}",
       "batchPreflightErrorFallback": "Dry-run collision preflight failed; no skills were written.",
       "batchPreflightErrorTitle": "Preflight check failed for {{target}}",
+      "batchPreflightFailuresTitle": "{{count}} skill(s) failed preflight for {{target}}; no skills were written",
+      "batchPreflightSubsetWarnings": "{{count}} name collision warning(s) also detected in the valid subset:",
+      "deployValidSubset": "Deploy Valid Subset ({{count}})",
       "batchUndeployNoneDeployed": "None of the selected skills are deployed to {{target}}",
       "batchUndeployPartial": "Removed {{removed}} skill(s) from {{target}}; {{failed}} failed, {{skipped}} not deployed",
       "batchUndeploySubtitle": "Remove selected skills from one Shared or agent instance target while preserving copy-edit and foreign-ownership guards.",
@@ -2179,6 +2182,7 @@
       "compareFailed": "Could not compare SKILL.md files.",
       "identicalContent": "Identical SKILL.md content",
       "differentContent": "Different SKILL.md content",
+      "incompleteContent": "Comparison incomplete (file unavailable or exceeds 256 KB preview limit)",
       "missingFile": "SKILL.md not found at this path."
     },
     "overrides": {
@@ -2207,7 +2211,8 @@
       "resetAll": "All surface overrides reset to defaults.",
       "resetFailed": "Failed to reset surface overrides.",
       "loadErrorTitle": "Could not load current surface overrides",
-      "loadErrorSaveBlocked": "Saving is disabled until configuration loads successfully so existing overrides are never overwritten."
+      "loadErrorSaveBlocked": "Saving is disabled until configuration loads successfully so existing overrides are never overwritten.",
+      "reloadLatest": "Reload Latest"
     },
     "toasts": {
       "reconciled": "Reconciled {{checked}} deployment pointers ({{updated}} updated).",

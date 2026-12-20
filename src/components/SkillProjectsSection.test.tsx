@@ -1129,4 +1129,177 @@ describe("SkillProjectsSection unified scope deployments", () => {
     expect(reachBadge.textContent).toBe("Offline");
     expect(reachBadge.getAttribute("data-reachability")).toBe("offline");
   });
+
+  it("suppresses witness-less Re-link on foreign_replaced rows in Skill Detail while keeping Forget Record (CODEX-W8-W3-7)", async () => {
+    const sharedTarget = {
+      id: "shared:user_agents",
+      kind: "shared_dir" as const,
+      agent_key: "agents_shared",
+      instance_key: null,
+      project_id: null,
+      display_name: "Shared (~/.agents/skills)",
+      skills_dir: "/home/.agents/skills",
+      disabled_dir: null,
+      recursive_scan: false,
+      sync_mode_override: null,
+      auto_link_identical: false,
+      discovery_source: "builtin_shared",
+      enabled: true,
+      hidden: false,
+      created_at: 1,
+      updated_at: 2,
+    };
+    const foreignSymlinkDep: SkillDeployment = {
+      id: "dep-shared-foreign-symlink",
+      target_id: "shared:user_agents",
+      target_kind: "shared_dir",
+      agent_key: "agents_shared",
+      instance_key: null,
+      display_name: "Shared (~/.agents/skills)",
+      project_id: null,
+      project_name: null,
+      relative_path: "smart-home-stack",
+      target_path: "/home/.agents/skills/smart-home-stack",
+      mode: "symlink",
+      enabled: true,
+      status: "foreign_replaced",
+      synced_at: 100,
+    };
+    targetApiMocks.listDeploymentTargets.mockResolvedValue([sharedTarget]);
+
+    await act(async () =>
+      root.render(
+        <SkillProjectsSection
+          skill={{ ...baseSkill, deployments: [foreignSymlinkDep] }}
+          projects={[]}
+        />,
+      ),
+    );
+
+    const row = container.querySelector<HTMLElement>('[data-testid="shared-target-row"]')!;
+    const relinkBtn = [...row.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Re-link"),
+    );
+    expect(relinkBtn).toBeUndefined();
+
+    const forgetBtn = [...row.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Forget Record"),
+    )!;
+    expect(forgetBtn).toBeDefined();
+  });
+
+  it("holds per-target lock until refreshManagedSkills settles on both conflict recovery and normal mutations (CODEX-W8-W3-9)", async () => {
+    const sharedTarget = {
+      id: "shared:user_agents",
+      kind: "shared_dir" as const,
+      agent_key: "agents_shared",
+      instance_key: null,
+      project_id: null,
+      display_name: "Shared (~/.agents/skills)",
+      skills_dir: "/home/.agents/skills",
+      disabled_dir: null,
+      recursive_scan: false,
+      sync_mode_override: null,
+      auto_link_identical: false,
+      discovery_source: "builtin_shared",
+      enabled: true,
+      hidden: false,
+      created_at: 1,
+      updated_at: 2,
+    };
+    const missingDep: SkillDeployment = {
+      id: "dep-missing-lock-test",
+      target_id: "shared:user_agents",
+      target_kind: "shared_dir",
+      agent_key: "agents_shared",
+      instance_key: null,
+      display_name: "Shared (~/.agents/skills)",
+      project_id: null,
+      project_name: null,
+      relative_path: "smart-home-stack",
+      target_path: "/home/.agents/skills/smart-home-stack",
+      mode: "symlink",
+      enabled: true,
+      status: "missing",
+      synced_at: 100,
+    };
+    targetApiMocks.listDeploymentTargets.mockResolvedValue([sharedTarget]);
+
+    // 1. Conflict path: forgetDeploymentDbOnly rejects, refreshManagedSkills is deferred.
+    let resolveConflictRefresh!: () => void;
+    targetApiMocks.forgetDeploymentDbOnly.mockRejectedValueOnce(
+      new Error("Slot is no longer missing on disk"),
+    );
+    apiMocks.refreshManagedSkills.mockImplementationOnce(
+      () => new Promise<void>((res) => { resolveConflictRefresh = res; }),
+    );
+
+    await act(async () =>
+      root.render(
+        <SkillProjectsSection skill={{ ...baseSkill, deployments: [missingDep] }} projects={[]} />,
+      ),
+    );
+
+    const row = container.querySelector<HTMLElement>('[data-testid="shared-target-row"]')!;
+    const removeBtn = [...row.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Remove Record"),
+    )!;
+    const redeployBtn = [...row.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Re-deploy"),
+    )!;
+
+    await act(async () => removeBtn.click());
+    // Conflict settled, but refreshManagedSkills is still pending -> BOTH buttons MUST stay disabled!
+    expect(removeBtn.disabled).toBe(true);
+    expect(redeployBtn.disabled).toBe(true);
+
+    await act(async () => {
+      resolveConflictRefresh();
+    });
+    expect(removeBtn.disabled).toBe(false);
+    expect(redeployBtn.disabled).toBe(false);
+
+    // 2. Normal mutation path: undeploy succeeds, refreshManagedSkills is deferred.
+    const okDep: SkillDeployment = { ...missingDep, id: "dep-ok-lock-test", status: "ok" };
+    let resolveSuccessRefresh!: () => void;
+    targetApiMocks.undeploySkillFromTarget.mockResolvedValueOnce({
+      ok: true,
+      dry_run: false,
+      changed: true,
+      removed_from_disk: true,
+      removed_db_record: true,
+      skill_id: "s-demo",
+      skill_name: "smart-home-stack",
+      target_id: "shared:user_agents",
+      target_display_name: "Shared (~/.agents/skills)",
+      target_kind: "shared_dir",
+      deployment_id: "dep-ok-lock-test",
+    });
+    apiMocks.refreshManagedSkills.mockImplementationOnce(
+      () => new Promise<void>((res) => { resolveSuccessRefresh = res; }),
+    );
+
+    await act(async () =>
+      root.render(
+        <SkillProjectsSection skill={{ ...baseSkill, deployments: [okDep] }} projects={[]} />,
+      ),
+    );
+
+    const row2 = container.querySelector<HTMLElement>('[data-testid="shared-target-row"]')!;
+    const undeployBtn = [...row2.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Undeploy"),
+    )!;
+    await act(async () => undeployBtn.click());
+
+    // After optimistic removal the row shows Deploy — it MUST stay disabled until refresh settles!
+    const deployAfterUndeploy = [...row2.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Deploy"),
+    )!;
+    expect(deployAfterUndeploy.disabled).toBe(true);
+
+    await act(async () => {
+      resolveSuccessRefresh();
+    });
+    expect(deployAfterUndeploy.disabled).toBe(false);
+  });
 });

@@ -451,46 +451,99 @@ pub fn forget_deployment_locked_checked(
 
         let rel_path = safety::validate_relative_path(&existing.relative_path)
             .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
-        let slot = safety::join_rel_segments(root_path, &rel_path);
-        match skill_identity::resolve_path_non_waking(&slot, false, true) {
-            NonWakingPathStatus::MissingTail { .. } => {
-                // Slot is genuinely absent on disk.
-            }
-            NonWakingPathStatus::Resolved { .. } => {
-                return Err(AppError::target_conflict(
-                    "Deployment slot is no longer missing on disk; refresh first",
+        let current_slot = safety::join_rel_segments(root_path, &rel_path);
+        let recorded_raw = existing.target_path.trim();
+        if recorded_raw.is_empty() || recorded_raw.starts_with("global://") {
+            return Err(AppError::target_conflict(
+                "Recorded deployment path differs from current target root or is no longer missing on disk; refresh first",
+                vec![TargetConflictDetail {
+                    path: existing.target_path.clone(),
+                    reason: "recorded deployment path is missing or unresolved".to_string(),
+                }],
+            ));
+        }
+        if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(recorded_raw) {
+            return Err(AppError::target_conflict(
+                format!(
+                    "Cannot verify missing deployment at recorded path '{recorded_raw}': {reason}"
+                ),
+                vec![TargetConflictDetail {
+                    path: recorded_raw.to_string(),
+                    reason,
+                }],
+            ));
+        }
+        let recorded_slot = Path::new(recorded_raw);
+
+        let verify_missing_slot = |slot_path: &Path, label: &str| -> std::result::Result<(PathBuf, PathBuf), AppError> {
+            match skill_identity::resolve_path_non_waking(slot_path, false, true) {
+                NonWakingPathStatus::MissingTail {
+                    existing_ancestor,
+                    tail,
+                } => Ok((existing_ancestor, tail)),
+                NonWakingPathStatus::Resolved { .. } => Err(AppError::target_conflict(
+                    "Recorded deployment path differs from current target root or is no longer missing on disk; refresh first",
                     vec![TargetConflictDetail {
-                        path: slot.to_string_lossy().to_string(),
-                        reason: "entry exists on disk".to_string(),
+                        path: slot_path.to_string_lossy().to_string(),
+                        reason: format!("{label} exists on disk"),
                     }],
-                ));
-            }
-            NonWakingPathStatus::UnavailableOffline { reason } => {
-                return Err(AppError::target_conflict(
+                )),
+                NonWakingPathStatus::UnavailableOffline { reason } => Err(AppError::target_conflict(
                     format!(
                         "Cannot verify missing deployment at '{}': {reason}",
-                        slot.display()
+                        slot_path.display()
                     ),
                     vec![TargetConflictDetail {
-                        path: slot.to_string_lossy().to_string(),
+                        path: slot_path.to_string_lossy().to_string(),
                         reason,
                     }],
-                ));
-            }
-            NonWakingPathStatus::Broken { .. }
-            | NonWakingPathStatus::HopLimitOrLoop { .. }
-            | NonWakingPathStatus::IoError(_) => {
-                return Err(AppError::target_conflict(
+                )),
+                NonWakingPathStatus::Broken { .. }
+                | NonWakingPathStatus::HopLimitOrLoop { .. }
+                | NonWakingPathStatus::IoError(_) => Err(AppError::target_conflict(
                     format!(
                         "Cannot verify missing deployment at '{}': path is inaccessible",
-                        slot.display()
+                        slot_path.display()
                     ),
                     vec![TargetConflictDetail {
-                        path: slot.to_string_lossy().to_string(),
+                        path: slot_path.to_string_lossy().to_string(),
                         reason: "path inaccessible".to_string(),
                     }],
-                ));
+                )),
             }
+        };
+
+        let (cur_anc, cur_tail) = verify_missing_slot(&current_slot, "current target slot")?;
+        let (rec_anc, rec_tail) = verify_missing_slot(recorded_slot, "recorded deployment slot")?;
+
+        let cur_joined = cur_anc.join(&cur_tail);
+        let rec_joined = rec_anc.join(&rec_tail);
+        let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&effective_root);
+        let cur_tail_norm = target_registry::normalize_relative_path(&cur_tail.to_string_lossy());
+        let rec_tail_norm = target_registry::normalize_relative_path(&rec_tail.to_string_lossy());
+        let slots_agree = target_registry::same_platform_path(
+            &cur_joined.to_string_lossy(),
+            &rec_joined.to_string_lossy(),
+        ) || (skill_identity::same_physical_dir_root_non_waking(&cur_anc, &rec_anc)
+            && target_registry::same_target_relative_path(
+                Some(&cur_anc),
+                &cur_tail_norm,
+                &rec_tail_norm,
+                case_insensitive,
+            ));
+
+        if !slots_agree {
+            return Err(AppError::target_conflict(
+                "Recorded deployment path differs from current target root or is no longer missing on disk; refresh first",
+                vec![TargetConflictDetail {
+                    path: recorded_raw.to_string(),
+                    reason: format!(
+                        "recorded path '{}' differs from current target slot '{}'",
+                        recorded_slot.display(),
+                        current_slot.display()
+                    ),
+                }],
+            ));
         }
     }
 

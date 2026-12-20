@@ -863,11 +863,208 @@ mod tests {
             })
             .unwrap();
 
-        let real_err = relink_tracked_deployment_internal(&store, "dep-real-dir", None, Some(false))
-            .expect_err("real directory slot must refuse re-link");
+        let real_err = relink_tracked_deployment_internal(
+            &store,
+            "dep-real-dir",
+            Some("/some/foreign/link"),
+            Some(false),
+        )
+        .expect_err("real directory slot must refuse re-link");
         assert_eq!(real_err.kind, ErrorKind::TargetConflict);
         assert!(real_err.message.contains("not a symlink or junction"));
         assert_eq!(fs::read_to_string(real_slot.join("user-note.txt")).unwrap(), "keep-me");
+    }
+
+    #[test]
+    fn w3_r2_forget_deployment_require_missing_refuses_reconfigured_root_with_restored_original() {
+        use crate::core::error::ErrorKind;
+        use crate::core::target_registry::{global_target_id, DeploymentTargetRecord, TargetKind};
+
+        let scratch = central_repo::Scratch::new();
+        fs::create_dir_all(central_repo::base_dir()).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let skill = seed_skill(&store, "reconf-forget", "reconf-forget");
+        let root_a = scratch.path().join("claude-root-a");
+        let root_b = scratch.path().join("claude-root-b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let global_id = global_target_id("claude_code");
+        // Target is currently configured to root B, while deployment was recorded at root A.
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: global_id.clone(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: root_b.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let slot_a = root_a.join("reconf-forget");
+        make_dir_link_for_test(Path::new(&skill.central_path), &slot_a);
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-root-a".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: global_id.clone(),
+                relative_path: "reconf-forget".to_string(),
+                target_path: slot_a.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "missing".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Root B's slot is empty, but recorded root A's placement exists on disk -> MUST refuse!
+        let err = forget_deployment_db_only_internal(&store, "dep-root-a", false, true)
+            .expect_err("reconfigured target root with restored root A placement must refuse");
+        assert_eq!(err.kind, ErrorKind::TargetConflict);
+        assert!(store.get_deployment("dep-root-a").unwrap().is_some());
+        assert!(slot_a.symlink_metadata().is_ok());
+
+        // Even if root A's placement is removed, root A != root B disagreement MUST still refuse!
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&slot_a);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&slot_a);
+        let root_mismatch_err =
+            forget_deployment_db_only_internal(&store, "dep-root-a", false, true)
+                .expect_err("recorded path at root A must refuse when target root is root B");
+        assert_eq!(root_mismatch_err.kind, ErrorKind::TargetConflict);
+        assert!(store.get_deployment("dep-root-a").unwrap().is_some());
+    }
+
+    #[test]
+    fn w3_r2_relink_tracked_deployment_enforces_mandatory_witnesses_paused_root_and_live_foreign() {
+        use crate::core::error::ErrorKind;
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let scratch = central_repo::Scratch::new();
+        fs::create_dir_all(central_repo::base_dir()).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let skill = seed_skill(&store, "strict-relink", "strict-relink");
+        let root_a = scratch.path().join("relink-root-a");
+        let root_b = scratch.path().join("relink-root-b");
+        let foreign_dir = scratch.path().join("foreign-strict");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        fs::create_dir_all(&foreign_dir).unwrap();
+        fs::write(foreign_dir.join("SKILL.md"), "---\nname: strict-relink\n---\n").unwrap();
+
+        let slot_a = root_a.join("strict-relink");
+        let slot_b = root_b.join("strict-relink");
+        make_dir_link_for_test(&foreign_dir, &slot_a);
+        make_dir_link_for_test(&foreign_dir, &slot_b);
+
+        let target_id = "global:claude_code".to_string();
+        let make_target = |dir: &Path, enabled: bool| DeploymentTargetRecord {
+            id: target_id.clone(),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "claude_code".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Claude Code".to_string(),
+            skills_dir: dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "builtin".to_string(),
+            enabled,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&make_target(&root_a, true)).unwrap();
+
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-strict".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: target_id.clone(),
+                relative_path: "strict-relink".to_string(),
+                target_path: slot_a.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "foreign_replaced".to_string(),
+                synced_at: Some(50),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let foreign_str = foreign_dir.to_string_lossy().to_string();
+
+        // (a) Missing/empty witnesses MUST be refused.
+        for (exp_target, exp_broken) in [
+            (None, Some(false)),
+            (Some(""), Some(false)),
+            (Some(foreign_str.as_str()), None),
+            (None, None),
+        ] {
+            let err = relink_tracked_deployment_internal(&store, "dep-strict", exp_target, exp_broken)
+                .expect_err("missing witness must refuse relink");
+            assert_eq!(err.kind, ErrorKind::TargetConflict);
+        }
+
+        // (b) Paused target (`enabled = false`) MUST be refused even with valid witnesses.
+        store.upsert_deployment_target(&make_target(&root_a, false)).unwrap();
+        let paused_err = relink_tracked_deployment_internal(
+            &store,
+            "dep-strict",
+            Some(&foreign_str),
+            Some(false),
+        )
+        .expect_err("paused target must refuse relink");
+        assert_eq!(paused_err.kind, ErrorKind::TargetConflict);
+        assert!(paused_err.message.to_ascii_lowercase().contains("paused"));
+
+        // (c) Reconfigured target root B vs recorded dep.target_path at root A MUST be refused
+        //     even when root B has a foreign link pointing to the same destination!
+        store.upsert_deployment_target(&make_target(&root_b, true)).unwrap();
+        let root_err = relink_tracked_deployment_internal(
+            &store,
+            "dep-strict",
+            Some(&foreign_str),
+            Some(false),
+        )
+        .expect_err("reconfigured target root must refuse relink");
+        assert_eq!(root_err.kind, ErrorKind::TargetConflict);
+
+        // (d) `expect_broken_link = Some(false)` MUST refuse when foreign destination disappeared.
+        store.upsert_deployment_target(&make_target(&root_a, true)).unwrap();
+        fs::remove_dir_all(&foreign_dir).unwrap();
+        let disappeared_err = relink_tracked_deployment_internal(
+            &store,
+            "dep-strict",
+            Some(&foreign_str),
+            Some(false),
+        )
+        .expect_err("live-foreign expectation must refuse when destination disappeared");
+        assert_eq!(disappeared_err.kind, ErrorKind::TargetConflict);
+        assert!(disappeared_err
+            .message
+            .to_ascii_lowercase()
+            .contains("no longer present"));
     }
 
     #[test]

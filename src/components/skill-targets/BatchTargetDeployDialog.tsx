@@ -57,6 +57,15 @@ interface BoundPreflightError {
   message: string;
 }
 
+interface BoundPreflightFailure {
+  skillIdsKey: string;
+  targetId: string;
+  targetLabel: string;
+  failed: BatchTargetDeployOutcome["failed"];
+  validSkillIds: string[];
+  warnings: IdentityCollisionWarningDto[];
+}
+
 interface BoundDeployOutcome {
   skillIdsKey: string;
   targetId: string;
@@ -126,12 +135,14 @@ export function BatchTargetDeployDialog({
   const [working, setWorking] = useState(false);
   const [preflightPreview, setPreflightPreview] = useState<BoundPreflightPreview | null>(null);
   const [preflightError, setPreflightError] = useState<BoundPreflightError | null>(null);
+  const [preflightFailure, setPreflightFailure] = useState<BoundPreflightFailure | null>(null);
   const [deployOutcome, setDeployOutcome] = useState<BoundDeployOutcome | null>(null);
   const [undeployOutcome, setUndeployOutcome] = useState<BoundUndeployOutcome | null>(null);
   const [dismissedWarnings, setDismissedWarnings] = useState(false);
 
   const loadEpochRef = useRef(0);
   const actionEpochRef = useRef(0);
+  const activeSubmitIdRef = useRef(0);
   const tRef = useRef(t);
   tRef.current = t;
   const skillsRef = useRef(skills);
@@ -170,6 +181,7 @@ export function BatchTargetDeployDialog({
     actionEpochRef.current += 1;
     setPreflightPreview(null);
     setPreflightError(null);
+    setPreflightFailure(null);
     setDeployOutcome(null);
     setUndeployOutcome(null);
     setDismissedWarnings(false);
@@ -178,6 +190,7 @@ export function BatchTargetDeployDialog({
   const loadTargets = useCallback((effectiveMode: BatchTargetMode) => {
     const epoch = ++loadEpochRef.current;
     actionEpochRef.current += 1;
+    activeSubmitIdRef.current += 1;
     setTargets([]);
     setDescriptorsById({});
     setSelectedTargetId("");
@@ -186,6 +199,7 @@ export function BatchTargetDeployDialog({
     setWorking(false);
     setPreflightPreview(null);
     setPreflightError(null);
+    setPreflightFailure(null);
     setDeployOutcome(null);
     setUndeployOutcome(null);
     setDismissedWarnings(false);
@@ -237,6 +251,9 @@ export function BatchTargetDeployDialog({
     if (!open) {
       loadEpochRef.current += 1;
       actionEpochRef.current += 1;
+      activeSubmitIdRef.current += 1;
+      setWorking(false);
+      setEnablingShared(false);
       return;
     }
     setMode(initialMode);
@@ -296,6 +313,13 @@ export function BatchTargetDeployDialog({
       ? preflightError
       : null;
 
+  const activePreflightFailure =
+    preflightFailure &&
+    preflightFailure.skillIdsKey === skillIdsKey &&
+    preflightFailure.targetId === selectedTargetId
+      ? preflightFailure
+      : null;
+
   const activeDeployOutcome =
     deployOutcome &&
     deployOutcome.skillIdsKey === skillIdsKey &&
@@ -317,8 +341,10 @@ export function BatchTargetDeployDialog({
 
   if (!open) return null;
 
+  const busy = working || enablingShared;
+
   const handleModeChange = (nextMode: BatchTargetMode) => {
-    if (nextMode === mode || working) return;
+    if (nextMode === mode || busy) return;
     setMode(nextMode);
     if (nextMode === "deploy") {
       const current = targets.find((item) => item.id === selectedTargetId);
@@ -329,6 +355,7 @@ export function BatchTargetDeployDialog({
   };
 
   const handleEnableShared = async () => {
+    if (busy) return;
     const epoch = loadEpochRef.current;
     setEnablingShared(true);
     try {
@@ -372,6 +399,7 @@ export function BatchTargetDeployDialog({
 
     setPreflightPreview(null);
     setPreflightError(null);
+    setPreflightFailure(null);
     setDeployOutcome({
       skillIdsKey: idsKey,
       targetId: target.id,
@@ -401,15 +429,21 @@ export function BatchTargetDeployDialog({
     }
   };
 
-  const handleDeployPreflightAndSubmit = async (skipPreflight = false) => {
-    if (!activeLoadedTarget || skills.length === 0 || working) return;
+  const handleDeployPreflightAndSubmit = async (
+    skipPreflight = false,
+    overrideSkillIds?: string[]
+  ) => {
+    if (!activeLoadedTarget || skills.length === 0 || busy) return;
     const target = activeLoadedTarget;
-    const ids = skills.map((skill) => skill.id);
+    const ids = overrideSkillIds ?? skills.map((skill) => skill.id);
+    if (ids.length === 0) return;
     const idsKey = skillIdsKey;
+    const submitId = ++activeSubmitIdRef.current;
     const epoch = ++actionEpochRef.current;
 
     setWorking(true);
     setPreflightError(null);
+    setPreflightFailure(null);
     setDeployOutcome(null);
     setDismissedWarnings(false);
     if (!skipPreflight) {
@@ -439,6 +473,18 @@ export function BatchTargetDeployDialog({
         if (epoch !== actionEpochRef.current) return;
 
         const warnings = preview.deployed.flatMap((item) => item.identity_warnings ?? []);
+        if (!preview.ok || preview.failed.length > 0) {
+          setPreflightFailure({
+            skillIdsKey: idsKey,
+            targetId: target.id,
+            targetLabel: target.display_name,
+            failed: preview.failed,
+            validSkillIds: preview.deployed.map((item) => item.skill_id),
+            warnings,
+          });
+          return;
+        }
+
         if (warnings.length > 0) {
           setPreflightPreview({
             skillIdsKey: idsKey,
@@ -456,17 +502,20 @@ export function BatchTargetDeployDialog({
         toast.error(getErrorMessage(error, t("common.error")));
       }
     } finally {
-      if (epoch === actionEpochRef.current) {
+      // Release busy lock independently of `actionEpochRef` so clearing feedback
+      // mid-flight can never leave the dialog deadlocked (`MAJOR regression`).
+      if (activeSubmitIdRef.current === submitId) {
         setWorking(false);
       }
     }
   };
 
   const handleBatchUndeploy = async () => {
-    if (!activeLoadedTarget || skills.length === 0 || working) return;
+    if (!activeLoadedTarget || skills.length === 0 || busy) return;
     const target = activeLoadedTarget;
     const ids = skills.map((skill) => skill.id);
     const idsKey = skillIdsKey;
+    const submitId = ++activeSubmitIdRef.current;
     const epoch = ++actionEpochRef.current;
 
     const deployedSkillIds =
@@ -532,7 +581,7 @@ export function BatchTargetDeployDialog({
         toast.error(getErrorMessage(error, t("common.error")));
       }
     } finally {
-      if (epoch === actionEpochRef.current) {
+      if (activeSubmitIdRef.current === submitId) {
         setWorking(false);
       }
     }
@@ -544,7 +593,7 @@ export function BatchTargetDeployDialog({
     const effectiveMode =
       descriptor?.effective_sync_mode || target.sync_mode_override || "inherited";
     const selected = selectedTargetId === target.id;
-    const optionDisabled = working || (mode === "deploy" && !target.enabled);
+    const optionDisabled = busy || (mode === "deploy" && !target.enabled);
     const deployedCount = deployedCountByTargetId?.get(target.id) ?? null;
 
     return (
@@ -636,7 +685,7 @@ export function BatchTargetDeployDialog({
   };
 
   const canSubmit =
-    !loading && !loadError && Boolean(activeLoadedTarget) && !working && skills.length > 0;
+    !loading && !loadError && Boolean(activeLoadedTarget) && !busy && skills.length > 0;
 
   return createPortal(
     <div
@@ -697,7 +746,7 @@ export function BatchTargetDeployDialog({
               role="tab"
               data-testid="batch-mode-deploy"
               aria-selected={mode === "deploy"}
-              disabled={working}
+              disabled={busy}
               onClick={() => handleModeChange("deploy")}
               className={cn(
                 "app-segmented-button px-3 py-1 text-[12px]",
@@ -711,7 +760,7 @@ export function BatchTargetDeployDialog({
               role="tab"
               data-testid="batch-mode-undeploy"
               aria-selected={mode === "undeploy"}
-              disabled={working}
+              disabled={busy}
               onClick={() => handleModeChange("undeploy")}
               className={cn(
                 "app-segmented-button px-3 py-1 text-[12px]",
@@ -817,7 +866,7 @@ export function BatchTargetDeployDialog({
                   <div className="mt-2 flex flex-wrap items-center gap-2 pl-5">
                     <button
                       type="button"
-                      disabled={working}
+                      disabled={busy}
                       onClick={() => void handleDeployPreflightAndSubmit(false)}
                       className="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-surface px-2.5 py-1 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
                     >
@@ -828,11 +877,105 @@ export function BatchTargetDeployDialog({
                 </div>
               )}
 
+              {activePreflightFailure && (
+                <div
+                  role="alert"
+                  data-testid="batch-preflight-failure"
+                  className="space-y-2 rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2.5 text-[12px]"
+                >
+                  <p className="flex items-center gap-1.5 font-semibold text-primary">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-500" />
+                    {t("deployments.picker.batchPreflightFailuresTitle", {
+                      defaultValue:
+                        "{{count}} skill(s) failed preflight for {{target}}; no skills were written",
+                      count: activePreflightFailure.failed.length,
+                      target: activePreflightFailure.targetLabel,
+                    })}
+                  </p>
+                  {activePreflightFailure.failed.length > 0 && (
+                    <ul className="space-y-1 pl-5 text-secondary">
+                      {activePreflightFailure.failed.map((failure) => (
+                        <li key={failure.skill_id} className="break-words">
+                          <span className="font-mono">
+                            {skillNamesById.get(failure.skill_id) ?? failure.skill_id}
+                          </span>
+                          : {failure.message}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {activePreflightFailure.warnings.length > 0 && (
+                    <div
+                      data-testid="batch-preflight-failure-warnings"
+                      className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200"
+                    >
+                      <p className="font-medium">
+                        {t("deployments.picker.batchPreflightSubsetWarnings", {
+                          defaultValue:
+                            "{{count}} name collision warning(s) also detected in the valid subset:",
+                          count: activePreflightFailure.warnings.length,
+                        })}
+                      </p>
+                      <ul className="mt-1 space-y-0.5">
+                        {activePreflightFailure.warnings.map((w, idx) => (
+                          <li
+                            key={`${w.candidate_skill_id}-${w.colliding_relative_path}-${idx}`}
+                            className="break-words"
+                          >
+                            {w.message}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {activePreflightFailure.validSkillIds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        data-testid="batch-preflight-deploy-subset-btn"
+                        onClick={() =>
+                          void handleDeployPreflightAndSubmit(
+                            true,
+                            activePreflightFailure.validSkillIds
+                          )
+                        }
+                        className="app-toolbar-button app-toolbar-button-primary px-2.5 py-1 text-[12px]"
+                      >
+                        {t("deployments.picker.deployValidSubset", {
+                          defaultValue: "Deploy Valid Subset ({{count}})",
+                          count: activePreflightFailure.validSkillIds.length,
+                        })}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy}
+                      data-testid="batch-preflight-retry-btn"
+                      onClick={() => void handleDeployPreflightAndSubmit(false)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-surface px-2.5 py-1 text-[12px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      {t("common.retry", { defaultValue: "Retry" })}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      data-testid="batch-preflight-cancel-btn"
+                      onClick={() => setPreflightFailure(null)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-surface px-2.5 py-1 text-[12px] font-medium text-muted transition-colors hover:bg-surface-hover hover:text-secondary disabled:opacity-50"
+                    >
+                      {t("common.cancel", { defaultValue: "Cancel" })}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {activePreflightPreview && (
                 <IdentityCollisionBanner
                   warnings={activePreflightPreview.warnings}
                   targetLabel={activePreflightPreview.targetLabel}
-                  busy={working}
+                  busy={busy}
                   onProceedAnyway={() => void handleDeployPreflightAndSubmit(true)}
                   onDismiss={() => setPreflightPreview(null)}
                 />
@@ -938,7 +1081,7 @@ export function BatchTargetDeployDialog({
           <button
             type="button"
             onClick={onClose}
-            disabled={working}
+            disabled={busy}
             className="app-toolbar-button app-toolbar-button-secondary px-3 text-[12px]"
           >
             {t("common.close")}

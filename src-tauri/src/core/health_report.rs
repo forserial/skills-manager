@@ -1031,15 +1031,24 @@ fn deployment_integrity_health(store: &SkillStore) -> DeploymentIntegrityReport 
                                 .as_deref()
                                 .map(ownership_classifier::clean_link_target_display)
                                 .or_else(|| entry.link_target.clone());
-                            let (can_remove, blocked_reason) = evaluate_protection_for_broken_link(
+                            let guard_ref = match cached_target_protection_guard(
                                 store,
                                 &target_by_id,
                                 &mut protection_guard_cache,
                                 &target.id,
-                                &entry.relative_path,
-                                &entry_path,
-                                entry.frontmatter_name.as_deref(),
-                            );
+                            ) {
+                                Some(Ok(g)) => Some(Ok(g)),
+                                Some(Err(e)) => Some(Err(e.as_str())),
+                                None => None,
+                            };
+                            let (can_remove, blocked_reason) =
+                                crate::commands::inbox::evaluate_broken_link_removal_eligibility_readonly(
+                                    store,
+                                    &target.id,
+                                    &effective_root,
+                                    entry,
+                                    guard_ref,
+                                );
                             report.broken_links.push(BrokenLinkIntegrityItem {
                                 entry_id: Some(entry.id.clone()),
                                 deployment_id: None,
@@ -2891,6 +2900,104 @@ mod local_edits_tests {
                 .contains(".bundled_manifest"),
             "got: {:?}",
             prot_broken.blocked_reason
+        );
+    }
+
+    #[test]
+    fn w3_r2_health_report_broken_link_eligibility_detects_repointed_dangling_link() {
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let lib = test_lib();
+        let store = &lib.store;
+        let home = lib._tmp.path().join("home");
+        let claude_skills = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_skills).unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_skills.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let make_link = |src: &Path, dst: &Path| {
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(src, dst).is_err() {
+                    junction::create(src, dst).unwrap();
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(src, dst).unwrap();
+            }
+        };
+
+        let gone_fresh = lib._tmp.path().join("gone-health-fresh");
+        let gone_old = lib._tmp.path().join("gone-health-old");
+        let gone_new = lib._tmp.path().join("gone-health-new");
+        for d in [&gone_fresh, &gone_old, &gone_new] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let link_fresh = claude_skills.join("fresh-dangling");
+        let link_repointed = claude_skills.join("repointed-dangling");
+        make_link(&gone_fresh, &link_fresh);
+        make_link(&gone_old, &link_repointed);
+        fs::remove_dir_all(&gone_fresh).unwrap();
+        fs::remove_dir_all(&gone_old).unwrap();
+
+        crate::commands::inbox::scan_deployment_target_internal(store, "global:claude_code")
+            .unwrap();
+
+        // Repoint `repointed-dangling` to a different missing destination after scan.
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_repointed);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&link_repointed);
+        make_link(&gone_new, &link_repointed);
+        fs::remove_dir_all(&gone_new).unwrap();
+
+        let report = build(store).unwrap();
+        let di = &report.deployment_integrity;
+
+        let fresh = di
+            .broken_links
+            .iter()
+            .find(|b| b.relative_path == "fresh-dangling")
+            .expect("fresh broken link");
+        assert!(fresh.can_remove);
+        assert!(fresh.blocked_reason.is_none());
+
+        let repointed = di
+            .broken_links
+            .iter()
+            .find(|b| b.relative_path == "repointed-dangling")
+            .expect("repointed broken link");
+        assert!(!repointed.can_remove);
+        assert!(
+            repointed
+                .blocked_reason
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("rescan"),
+            "repointed broken link in Health must require rescan, got: {:?}",
+            repointed.blocked_reason
         );
     }
 }

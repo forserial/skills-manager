@@ -321,8 +321,131 @@ pub(crate) fn clean_link_target_display(raw: &Path) -> String {
     trimmed.to_string()
 }
 
+#[cfg(test)]
+fn match_candidate_via_bounded_parent_aliases(
+    candidate: &Path,
+    matches: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    const MAX_GUARD_ALIAS_HOPS: usize = 4;
+
+    if target_registry::is_wsl_unc_path(&candidate.to_string_lossy()) {
+        return None;
+    }
+
+    let mut current = candidate.to_path_buf();
+    let mut hops = 0usize;
+
+    loop {
+        let components: Vec<Component<'_>> = current.components().collect();
+        let last_normal_idx = components
+            .iter()
+            .rposition(|c| matches!(c, Component::Normal(_)))?;
+
+        let mut resolved = PathBuf::new();
+        let mut expanded: Option<PathBuf> = None;
+
+        for (idx, comp) in components.iter().enumerate() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => resolved.push(comp),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !resolved.pop() {
+                        resolved.push(comp);
+                    }
+                }
+                Component::Normal(seg) => {
+                    let parent = resolved.clone();
+                    resolved.push(seg);
+
+                    if let Some(hit) = matches(&resolved.to_string_lossy()) {
+                        return Some(hit);
+                    }
+
+                    let is_last = idx == last_normal_idx
+                        && components[idx + 1..]
+                            .iter()
+                            .all(|c| matches!(c, Component::CurDir));
+
+                    let build_canon_with_tail = |base_parent: &Path, tail_comps: &[Component<'_>]| {
+                        let mut base = dunce::canonicalize(base_parent)
+                            .unwrap_or_else(|_| base_parent.to_path_buf());
+                        for c in tail_comps {
+                            if !matches!(c, Component::CurDir) {
+                                base.push(c);
+                            }
+                        }
+                        base
+                    };
+
+                    if is_last {
+                        let rebuilt = build_canon_with_tail(&parent, &components[idx..]);
+                        return matches(&rebuilt.to_string_lossy());
+                    }
+
+                    // Check canonicalized parent + current segment BEFORE probing
+                    // `resolved` so an existing offline root is never touched by syscalls.
+                    let canon_prefix = build_canon_with_tail(&parent, &[Component::Normal(seg)]);
+                    if let Some(hit) = matches(&canon_prefix.to_string_lossy()) {
+                        return Some(hit);
+                    }
+
+                    match std::fs::symlink_metadata(&resolved) {
+                        Ok(meta) => {
+                            let is_link = meta.file_type().is_symlink() || {
+                                #[cfg(windows)]
+                                {
+                                    use std::os::windows::fs::MetadataExt;
+                                    (meta.file_attributes() & 0x0400) != 0
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    false
+                                }
+                            };
+                            if is_link {
+                                if let Ok(raw_target) = std::fs::read_link(&resolved) {
+                                    hops += 1;
+                                    if hops > MAX_GUARD_ALIAS_HOPS {
+                                        return None;
+                                    }
+                                    let mut rebuilt =
+                                        resolve_link_target_lexical(&resolved, &raw_target);
+                                    for tail_comp in &components[idx + 1..] {
+                                        if !matches!(tail_comp, Component::CurDir) {
+                                            rebuilt.push(tail_comp);
+                                        }
+                                    }
+                                    if let Some(hit) = matches(&rebuilt.to_string_lossy()) {
+                                        return Some(hit);
+                                    }
+                                    expanded = Some(rebuilt);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let rebuilt = build_canon_with_tail(&parent, &components[idx..]);
+                            return matches(&rebuilt.to_string_lossy());
+                        }
+                    }
+                }
+            }
+        }
+
+        match expanded {
+            Some(next) => current = next,
+            None => return None,
+        }
+    }
+}
+
 /// Purely lexical check for whether `raw` falls inside a stopped WSL distro
-/// (or a `#[cfg(test)]` simulated offline root). Performs ZERO OS syscalls.
+/// (or a `#[cfg(test)]` simulated offline root). Performs ZERO OS syscalls
+/// in production; in `#[cfg(test)]` with an active `OfflineRootGuard`, falls
+/// back to bounded non-leaf ancestor alias resolution on local non-WSL paths
+/// so intermediate nested aliases (`outer_alias/real_home/...`) match
+/// deterministically without bypassing hop-limit checks or probing offline
+/// roots (`CODEX-W8-W3-17`).
 pub fn is_offline_or_stopped_wsl_path(raw: &str) -> Option<String> {
     if let Err(err) = hermes_profiles::ensure_wsl_path_running(raw) {
         return Some(format!("{err:#}"));
@@ -330,18 +453,28 @@ pub fn is_offline_or_stopped_wsl_path(raw: &str) -> Option<String> {
     #[cfg(test)]
     {
         let matched = TEST_OFFLINE_ROOTS.with(|slot| {
-            for root in slot.borrow().iter() {
-                let root_str = root.to_string_lossy();
-                if target_registry::same_platform_path(raw, &root_str)
-                    || target_registry::strip_lexical_prefix(raw, &root_str).is_some()
-                {
-                    return Some(format!(
-                        "Offline root '{}' is unavailable; refusing to access '{raw}'",
-                        root.display()
-                    ));
-                }
+            let roots = slot.borrow();
+            if roots.is_empty() {
+                return None;
             }
-            None
+            let check = |candidate: &str| -> Option<String> {
+                for root in roots.iter() {
+                    let root_str = root.to_string_lossy();
+                    if target_registry::same_platform_path(candidate, &root_str)
+                        || target_registry::strip_lexical_prefix(candidate, &root_str).is_some()
+                    {
+                        return Some(format!(
+                            "Offline root '{}' is unavailable; refusing to access '{raw}'",
+                            root.display()
+                        ));
+                    }
+                }
+                None
+            };
+            if let Some(hit) = check(raw) {
+                return Some(hit);
+            }
+            match_candidate_via_bounded_parent_aliases(Path::new(raw), &check)
         });
         if matched.is_some() {
             return matched;
@@ -3030,6 +3163,74 @@ mod tests {
         assert_eq!(
             discovered_via_alias[0].profile_dir,
             expected_unicode_home.join("profiles").join("用户-prof")
+        );
+    }
+
+    #[test]
+    fn w3_r2_offline_root_guard_matches_nested_aliased_temp_and_home() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let outer_real = scratch.path().join("outer-temp-real");
+        let outer_alias = scratch.path().join("outer-temp-alias");
+        let real_home = outer_real.join("real-home");
+        let alias_home_under_real = outer_real.join("alias-home");
+        fs::create_dir_all(&real_home).unwrap();
+
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&outer_real, &outer_alias).is_err() {
+                junction::create(&outer_real, &outer_alias).unwrap();
+            }
+            if std::os::windows::fs::symlink_dir(&real_home, &alias_home_under_real).is_err() {
+                junction::create(&real_home, &alias_home_under_real).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outer_real, &outer_alias).unwrap();
+            std::os::unix::fs::symlink(&real_home, &alias_home_under_real).unwrap();
+        }
+
+        let spelling_double_alias = outer_alias
+            .join("alias-home")
+            .join("offline-leaf")
+            .join("skills");
+        let spelling_intermediate = outer_alias
+            .join("real-home")
+            .join("offline-leaf")
+            .join("skills");
+        let spelling_canonical = dunce::canonicalize(&real_home)
+            .unwrap()
+            .join("offline-leaf")
+            .join("skills");
+
+        let _guard = OfflineRootGuard::new(vec![
+            spelling_double_alias.clone(),
+            PathBuf::from(r"\\wsl.localhost\NeverWakeNestedDistro\home\dev\.hermes\skills"),
+        ]);
+        let fs_log = FsAccessLogGuard::start();
+
+        assert!(
+            is_offline_or_stopped_wsl_path(&spelling_double_alias.to_string_lossy()).is_some(),
+            "outer_alias/alias_home spelling must match OfflineRootGuard"
+        );
+        assert!(
+            is_offline_or_stopped_wsl_path(&spelling_intermediate.to_string_lossy()).is_some(),
+            "intermediate outer_alias/real_home spelling must match OfflineRootGuard"
+        );
+        assert!(
+            is_offline_or_stopped_wsl_path(&spelling_canonical.to_string_lossy()).is_some(),
+            "canonical real_home spelling must match OfflineRootGuard"
+        );
+        assert!(
+            is_offline_or_stopped_wsl_path(
+                r"\\wsl.localhost\NeverWakeNestedDistro\home\dev\.hermes\skills\foo"
+            )
+            .is_some(),
+            "WSL UNC root must match OfflineRootGuard without canonicalization"
+        );
+        assert!(
+            fs_log.snapshot().is_empty(),
+            "OfflineRootGuard checks must not record probes in FsAccessLogGuard"
         );
     }
 }

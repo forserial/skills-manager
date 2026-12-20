@@ -700,4 +700,273 @@ describe("BatchTargetDeployDialog", () => {
     expect(reachBadge.textContent).toBe("Offline");
     expect(reachBadge.getAttribute("data-reachability")).toBe("offline");
   });
+
+  it("stops after dry_run:true on structured preflight failures (0 valid vs mixed subset) and requires explicit Deploy Valid Subset or Cancel (CODEX-W8-W3-6)", async () => {
+    const skillOk = makeSkill("s-ok", "valid-skill");
+    const skillBad = makeSkill("s-bad", "blocked-skill");
+
+    // Case A: deployed=[] + 1 failed -> stops after dry_run:true, zero live calls, no Deploy Valid Subset button
+    invoke.mockImplementation(async (cmd: string, args?: { skillIds?: string[]; opts?: { dry_run?: boolean } }) => {
+      if (cmd === "list_deployment_targets") return [SHARED_TARGET];
+      if (cmd === "list_target_deploy_descriptors") return [];
+      if (cmd === "batch_deploy_to_target" && args?.opts?.dry_run) {
+        return {
+          ok: false,
+          dry_run: true,
+          target_id: SHARED_TARGET.id,
+          deployed: [],
+          failed: [{ skill_id: "s-bad", message: "Protected by .bundled_manifest" }],
+        };
+      }
+      return {};
+    });
+
+    const onDeployedA = vi.fn();
+    mount(
+      <BatchTargetDeployDialog
+        open={true}
+        skills={[skillBad]}
+        onClose={vi.fn()}
+        onDeployed={onDeployedA}
+      />
+    );
+    await act(async () => {});
+
+    const dialogA = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    await act(async () => {
+      dialogA.querySelector<HTMLButtonElement>('[data-testid="batch-target-submit-btn"]')!.click();
+    });
+
+    const liveCallsA = invoke.mock.calls.filter(
+      ([cmd, args]) => cmd === "batch_deploy_to_target" && !args?.opts?.dry_run
+    );
+    expect(liveCallsA).toHaveLength(0);
+    expect(onDeployedA).not.toHaveBeenCalled();
+
+    const failBannerA = dialogA.querySelector<HTMLElement>('[data-testid="batch-preflight-failure"]')!;
+    expect(failBannerA.textContent).toContain("blocked-skill");
+    expect(failBannerA.textContent).toContain("Protected by .bundled_manifest");
+    expect(failBannerA.querySelector('[data-testid="batch-preflight-deploy-subset-btn"]')).toBeNull();
+
+    cleanup();
+    vi.clearAllMocks();
+
+    // Case B: mixed batch (1 valid + 1 failed) -> pauses after dry_run:true; Cancel = 0 live calls;
+    // explicit Deploy Valid Subset (1) deploys ONLY the valid skill ID with dry_run:false.
+    invoke.mockImplementation(async (cmd: string, args?: { skillIds?: string[]; opts?: { dry_run?: boolean } }) => {
+      if (cmd === "list_deployment_targets") return [SHARED_TARGET];
+      if (cmd === "list_target_deploy_descriptors") return [];
+      if (cmd === "batch_deploy_to_target") {
+        if (args?.opts?.dry_run) {
+          return {
+            ok: false,
+            dry_run: true,
+            target_id: SHARED_TARGET.id,
+            deployed: [
+              {
+                ok: true,
+                dry_run: true,
+                changed: false,
+                skill_id: "s-ok",
+                skill_name: "valid-skill",
+                target_id: SHARED_TARGET.id,
+                target_display_name: SHARED_TARGET.display_name,
+                target_kind: "shared_dir",
+                relative_path: "valid-skill",
+                target_path: "/home/.agents/skills/valid-skill",
+                mode: "symlink",
+                identity_warnings: [],
+              },
+            ],
+            failed: [{ skill_id: "s-bad", message: "Foreign directory occupies slot" }],
+          };
+        }
+        return {
+          ok: true,
+          dry_run: false,
+          target_id: SHARED_TARGET.id,
+          deployed: [
+            {
+              ok: true,
+              dry_run: false,
+              changed: true,
+              skill_id: "s-ok",
+              skill_name: "valid-skill",
+              target_id: SHARED_TARGET.id,
+              target_display_name: SHARED_TARGET.display_name,
+              target_kind: "shared_dir",
+              relative_path: "valid-skill",
+              target_path: "/home/.agents/skills/valid-skill",
+              mode: "symlink",
+              identity_warnings: [],
+            },
+          ],
+          failed: [],
+        };
+      }
+      return {};
+    });
+
+    const onDeployedB = vi.fn();
+    mount(
+      <BatchTargetDeployDialog
+        open={true}
+        skills={[skillOk, skillBad]}
+        onClose={vi.fn()}
+        onDeployed={onDeployedB}
+      />
+    );
+    await act(async () => {});
+
+    const dialogB = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    const submitB = dialogB.querySelector<HTMLButtonElement>('[data-testid="batch-target-submit-btn"]')!;
+    await act(async () => {
+      submitB.click();
+    });
+
+    // Stopped after dry_run:true; zero live writes
+    expect(
+      invoke.mock.calls.filter(([cmd, args]) => cmd === "batch_deploy_to_target" && !args?.opts?.dry_run)
+    ).toHaveLength(0);
+
+    // Cancel clears banner with zero live calls
+    await act(async () => {
+      dialogB.querySelector<HTMLButtonElement>('[data-testid="batch-preflight-cancel-btn"]')!.click();
+    });
+    expect(dialogB.querySelector('[data-testid="batch-preflight-failure"]')).toBeNull();
+    expect(
+      invoke.mock.calls.filter(([cmd, args]) => cmd === "batch_deploy_to_target" && !args?.opts?.dry_run)
+    ).toHaveLength(0);
+
+    // Re-run and click Deploy Valid Subset (1) -> sends ONLY ["s-ok"] with dry_run:false
+    await act(async () => {
+      submitB.click();
+    });
+    const subsetBtn = dialogB.querySelector<HTMLButtonElement>(
+      '[data-testid="batch-preflight-deploy-subset-btn"]'
+    )!;
+    expect(subsetBtn.textContent).toContain("Deploy Valid Subset (1)");
+    await act(async () => {
+      subsetBtn.click();
+    });
+
+    const liveCallsB = invoke.mock.calls.filter(
+      ([cmd, args]) => cmd === "batch_deploy_to_target" && !args?.opts?.dry_run
+    );
+    expect(liveCallsB).toHaveLength(1);
+    expect(liveCallsB[0][1]).toEqual({
+      skillIds: ["s-ok"],
+      targetId: SHARED_TARGET.id,
+      opts: { dry_run: false },
+    });
+    expect(onDeployedB).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces mutual exclusion between Enable Shared and Submit and never deadlocks working/Close/Escape across mid-flight resets (MAJOR regression)", async () => {
+    let resolveEnableShared!: (value: DeploymentTargetRecord) => void;
+    let resolveDryRun!: (value: unknown) => void;
+
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_deployment_targets") return Promise.resolve([INSTANCE_ALPHA]);
+      if (cmd === "list_target_deploy_descriptors") return Promise.resolve([]);
+      if (cmd === "ensure_shared_user_agents_target") {
+        return new Promise<DeploymentTargetRecord>((res) => {
+          resolveEnableShared = res;
+        });
+      }
+      if (cmd === "batch_deploy_to_target") {
+        return new Promise((res) => {
+          resolveDryRun = res;
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const onClose = vi.fn();
+    mount(
+      <BatchTargetDeployDialog
+        open={true}
+        skills={[demoSkill]}
+        onClose={onClose}
+        onDeployed={vi.fn()}
+      />
+    );
+    await act(async () => {});
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    const enableSharedBtn = [...dialog.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Enable Shared (~/.agents/skills) Target")
+    )!;
+    const submitBtn = dialog.querySelector<HTMLButtonElement>('[data-testid="batch-target-submit-btn"]')!;
+    const deployTab = dialog.querySelector<HTMLButtonElement>('[data-testid="batch-mode-deploy"]')!;
+    const undeployTab = dialog.querySelector<HTMLButtonElement>('[data-testid="batch-mode-undeploy"]')!;
+    const alphaOption = dialog.querySelector<HTMLButtonElement>(
+      `[data-testid="batch-target-option-${INSTANCE_ALPHA.id}"]`
+    )!;
+    const closeBtn = [...dialog.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "common.close"
+    )!;
+
+    // 1. Start Enable Shared -> Submit, tabs, target radios, and Close are ALL mutually excluded.
+    await act(async () => {
+      enableSharedBtn.click();
+    });
+    expect(submitBtn.disabled).toBe(true);
+    expect(deployTab.disabled).toBe(true);
+    expect(undeployTab.disabled).toBe(true);
+    expect(alphaOption.disabled).toBe(true);
+    expect(closeBtn.disabled).toBe(true);
+
+    // Resolve Enable Shared -> controls unlock cleanly.
+    await act(async () => {
+      resolveEnableShared(SHARED_TARGET);
+    });
+    await act(async () => {});
+    expect(submitBtn.disabled).toBe(false);
+    expect(closeBtn.disabled).toBe(false);
+
+    // 2. Start Submit dry-run, then force a skill-prop change mid-flight (bumping actionEpochRef
+    //    via clearActionFeedback), then resolve the dry-run -> working MUST STILL release so
+    //    both Close button and Escape work cleanly!
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(submitBtn.disabled).toBe(true);
+    expect(closeBtn.disabled).toBe(true);
+
+    const skillUpdated = makeSkill("s-2", "another-skill");
+    mount(
+      <BatchTargetDeployDialog
+        open={true}
+        skills={[skillUpdated]}
+        onClose={onClose}
+        onDeployed={vi.fn()}
+      />
+    );
+    await act(async () => {
+      resolveDryRun({
+        ok: true,
+        dry_run: true,
+        target_id: SHARED_TARGET.id,
+        deployed: [],
+        failed: [],
+      });
+    });
+    await act(async () => {});
+
+    expect(closeBtn.disabled).toBe(false);
+    expect(submitBtn.disabled).toBe(false);
+
+    // Escape closes cleanly
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Close button also closes cleanly
+    await act(async () => {
+      closeBtn.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
 });

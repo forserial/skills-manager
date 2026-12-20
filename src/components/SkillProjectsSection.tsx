@@ -7,7 +7,6 @@ import {
   FolderSync,
   Globe,
   Layers,
-  Link2,
   Loader2,
   Plus,
   RefreshCw,
@@ -28,7 +27,6 @@ import {
   isWslUncPath,
   listDeploymentTargets,
   listTargetDeployDescriptors,
-  relinkTrackedDeployment,
   SHARED_USER_AGENTS_TARGET_ID,
   undeploySkillFromTarget,
   type DeploymentTargetRecord,
@@ -416,54 +414,59 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     }
   };
 
-  const runDeployToTargetLocked = async (target: TargetActionSpec) => {
-    const outcome = await deploySkillToTarget(skill.id, target.id);
-    onChanged?.();
-    void app?.refreshManagedSkills();
-    if (!aliveRef.current) return;
-
-    const addedRow: SkillDeployment = {
-      id: outcome.deployment_id || `opt:${target.id}:${skill.id}`,
-      target_id: outcome.target_id,
-      target_kind: outcome.target_kind,
-      agent_key: target.agent_key,
-      instance_key: target.instance_key,
-      display_name: outcome.target_display_name || target.display_name,
-      project_id: null,
-      project_name: null,
-      relative_path: outcome.relative_path,
-      target_path: outcome.target_path,
-      mode: outcome.mode,
-      enabled: true,
-      target_enabled: true,
-      effectively_enabled: true,
-      status: "ok",
-      synced_at: Date.now(),
-    };
-    setOptimisticAdded((prev) => [
-      ...prev.filter((item) => item.target_id !== target.id),
-      addedRow,
+  const refreshSharedAfterMutation = () =>
+    Promise.allSettled([
+      Promise.resolve(onChanged?.()),
+      Promise.resolve(app?.refreshManagedSkills()),
     ]);
 
-    const warnings = outcome.identity_warnings ?? [];
-    if (warnings.length > 0) {
-      setCollisionPreview({
-        targetId: target.id,
-        targetLabel: outcome.target_display_name || target.display_name,
-        warnings,
-        pendingDeploy: false,
-      });
-    } else {
-      setCollisionPreview(null);
-    }
+  const runDeployToTargetLocked = async (target: TargetActionSpec) => {
+    const outcome = await deploySkillToTarget(skill.id, target.id);
+    if (aliveRef.current) {
+      const addedRow: SkillDeployment = {
+        id: outcome.deployment_id || `opt:${target.id}:${skill.id}`,
+        target_id: outcome.target_id,
+        target_kind: outcome.target_kind,
+        agent_key: target.agent_key,
+        instance_key: target.instance_key,
+        display_name: outcome.target_display_name || target.display_name,
+        project_id: null,
+        project_name: null,
+        relative_path: outcome.relative_path,
+        target_path: outcome.target_path,
+        mode: outcome.mode,
+        enabled: true,
+        target_enabled: true,
+        effectively_enabled: true,
+        status: "ok",
+        synced_at: Date.now(),
+      };
+      setOptimisticAdded((prev) => [
+        ...prev.filter((item) => item.target_id !== target.id),
+        addedRow,
+      ]);
 
-    toast.success(
-      t("deployments.picker.deployedToast", {
-        defaultValue: "Deployed {{skill}} to {{target}}",
-        skill: skill.name,
-        target: outcome.target_display_name || target.display_name,
-      }),
-    );
+      const warnings = outcome.identity_warnings ?? [];
+      if (warnings.length > 0) {
+        setCollisionPreview({
+          targetId: target.id,
+          targetLabel: outcome.target_display_name || target.display_name,
+          warnings,
+          pendingDeploy: false,
+        });
+      } else {
+        setCollisionPreview(null);
+      }
+
+      toast.success(
+        t("deployments.picker.deployedToast", {
+          defaultValue: "Deployed {{skill}} to {{target}}",
+          skill: skill.name,
+          target: outcome.target_display_name || target.display_name,
+        }),
+      );
+    }
+    await refreshSharedAfterMutation();
   };
 
   const handleDeployToTarget = async (
@@ -521,22 +524,22 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     if (!tryAcquireResource(resourceKey)) return;
     try {
       await undeploySkillFromTarget(skill.id, deployment.target_id);
-      onChanged?.();
-      void app?.refreshManagedSkills();
-      if (!aliveRef.current) return;
-      setOptimisticRemovedIds((prev) => {
-        const next = new Set(prev);
-        next.add(deployment.id);
-        return next;
-      });
-      setOptimisticAdded((prev) => prev.filter((item) => item.target_id !== deployment.target_id));
-      toast.success(
-        t("deployments.picker.undeployedToast", {
-          defaultValue: "Removed {{skill}} from {{target}}",
-          skill: skill.name,
-          target: targetLabel,
-        }),
-      );
+      if (aliveRef.current) {
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          next.add(deployment.id);
+          return next;
+        });
+        setOptimisticAdded((prev) => prev.filter((item) => item.target_id !== deployment.target_id));
+        toast.success(
+          t("deployments.picker.undeployedToast", {
+            defaultValue: "Removed {{skill}} from {{target}}",
+            skill: skill.name,
+            target: targetLabel,
+          }),
+        );
+      }
+      await refreshSharedAfterMutation();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
@@ -551,30 +554,29 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     if (!tryAcquireResource(resourceKey)) return;
     try {
       await forgetDeploymentDbOnly(deployment.id, false, { requireMissingOnDisk: true });
-      onChanged?.();
-      void app?.refreshManagedSkills();
-      if (!aliveRef.current) return;
-      setOptimisticRemovedIds((prev) => {
-        const next = new Set(prev);
-        next.add(deployment.id);
-        return next;
-      });
-      setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
-      toast.success(
-        t("deployments.picker.removedMissingToast", {
-          defaultValue: "Removed missing deployment record for {{skill}} on {{target}}",
-          skill: skill.name,
-          target: targetLabel,
-        }),
-      );
+      if (aliveRef.current) {
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          next.add(deployment.id);
+          return next;
+        });
+        setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
+        toast.success(
+          t("deployments.picker.removedMissingToast", {
+            defaultValue: "Removed missing deployment record for {{skill}} on {{target}}",
+            skill: skill.name,
+            target: targetLabel,
+          }),
+        );
+      }
+      await refreshSharedAfterMutation();
     } catch (error) {
       // Placement may have been restored on disk since inspection (`CODEX-W8-W3-1`):
-      // warn the operator and immediately refresh live state without touching disk.
-      onChanged?.();
-      void app?.refreshManagedSkills();
+      // warn the operator and hold the target lock until live state refreshes (`CODEX-W8-W3-9`).
       if (aliveRef.current) {
         toast.warning(getErrorMessage(error, t("common.error")));
       }
+      await refreshSharedAfterMutation();
     } finally {
       releaseResource(resourceKey);
     }
@@ -585,81 +587,25 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     if (!tryAcquireResource(resourceKey)) return;
     try {
       await forgetDeploymentDbOnly(deployment.id, true);
-      onChanged?.();
-      void app?.refreshManagedSkills();
-      if (!aliveRef.current) return;
-      setOptimisticRemovedIds((prev) => {
-        const next = new Set(prev);
-        next.add(deployment.id);
-        return next;
-      });
-      setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
-      toast.success(
-        t("deployments.picker.forgottenToast", {
-          defaultValue: "Forgot stale record for {{skill}} on {{target}}",
-          skill: skill.name,
-          target: targetLabel,
-        }),
-      );
+      if (aliveRef.current) {
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          next.add(deployment.id);
+          return next;
+        });
+        setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
+        toast.success(
+          t("deployments.picker.forgottenToast", {
+            defaultValue: "Forgot stale record for {{skill}} on {{target}}",
+            skill: skill.name,
+            target: targetLabel,
+          }),
+        );
+      }
+      await refreshSharedAfterMutation();
     } catch (error) {
       if (aliveRef.current) {
         toast.error(getErrorMessage(error, t("common.error")));
-      }
-    } finally {
-      releaseResource(resourceKey);
-    }
-  };
-
-  const handleRelinkTargetDeployment = async (deployment: SkillDeployment, targetLabel: string) => {
-    const resourceKey = `target:${deployment.target_id}`;
-    if (!tryAcquireResource(resourceKey)) return;
-    try {
-      const outcome = await relinkTrackedDeployment({ deploymentId: deployment.id });
-      onChanged?.();
-      void app?.refreshManagedSkills();
-      if (!aliveRef.current) return;
-
-      const relinkedRow: SkillDeployment = {
-        ...deployment,
-        id: outcome.deployment_id || deployment.id,
-        relative_path: outcome.relative_path || deployment.relative_path,
-        target_path: outcome.target_path || deployment.target_path,
-        mode: outcome.mode || deployment.mode,
-        status: "ok",
-        synced_at: Date.now(),
-      };
-      setOptimisticRemovedIds((prev) => {
-        const next = new Set(prev);
-        next.add(deployment.id);
-        return next;
-      });
-      setOptimisticAdded((prev) => [
-        ...prev.filter((item) => item.target_id !== deployment.target_id),
-        relinkedRow,
-      ]);
-
-      const warnings = outcome.identity_warnings ?? [];
-      if (warnings.length > 0) {
-        setCollisionPreview({
-          targetId: deployment.target_id,
-          targetLabel: outcome.target_display_name || targetLabel,
-          warnings,
-          pendingDeploy: false,
-        });
-      }
-
-      toast.success(
-        t("deployments.picker.relinkedToast", {
-          defaultValue: "Re-linked {{skill}} on {{target}} to library",
-          skill: skill.name,
-          target: outcome.target_display_name || targetLabel,
-        }),
-      );
-    } catch (error) {
-      onChanged?.();
-      void app?.refreshManagedSkills();
-      if (aliveRef.current) {
-        toast.warning(getErrorMessage(error, t("common.error")));
       }
     } finally {
       releaseResource(resourceKey);
@@ -679,41 +625,44 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
         project.id,
         project.workspace_type === "linked" ? undefined : [target.key],
       );
-      toast.success(
-        t("addFromLibrary.toastAddedToProject", {
-          skill: skill.name,
-          project: project.name,
-        }),
-      );
-      // Record only authoritative committed deployments returned by Rust
-      // (exact central directory basename, deployment_id, agent_key, and mode).
-      if (Array.isArray(committed) && committed.length > 0) {
-        const committedRows: SkillDeployment[] = committed.map((item) => ({
-          id: item.deployment_id,
-          target_id: `project:${project.id}:${item.agent_key}`,
-          target_kind: project.workspace_type === "linked" ? "linked_workspace" : "project_dir",
-          agent_key: item.agent_key,
-          instance_key: null,
-          display_name:
-            tools.find((tool) => tool.key === item.agent_key)?.display_name ||
-            target.display_name,
-          project_id: project.id,
-          project_name: project.name,
-          relative_path: item.relative_path,
-          target_path: item.target_path,
-          mode: item.mode,
-          enabled: true,
-          target_enabled: true,
-          effectively_enabled: true,
-          status: "ok",
-          synced_at: Date.now(),
-        }));
-        setOptimisticAdded((prev) => [...prev, ...committedRows]);
+      if (aliveRef.current) {
+        toast.success(
+          t("addFromLibrary.toastAddedToProject", {
+            skill: skill.name,
+            project: project.name,
+          }),
+        );
+        // Record only authoritative committed deployments returned by Rust
+        // (exact central directory basename, deployment_id, agent_key, and mode).
+        if (Array.isArray(committed) && committed.length > 0) {
+          const committedRows: SkillDeployment[] = committed.map((item) => ({
+            id: item.deployment_id,
+            target_id: `project:${project.id}:${item.agent_key}`,
+            target_kind: project.workspace_type === "linked" ? "linked_workspace" : "project_dir",
+            agent_key: item.agent_key,
+            instance_key: null,
+            display_name:
+              tools.find((tool) => tool.key === item.agent_key)?.display_name ||
+              target.display_name,
+            project_id: project.id,
+            project_name: project.name,
+            relative_path: item.relative_path,
+            target_path: item.target_path,
+            mode: item.mode,
+            enabled: true,
+            target_enabled: true,
+            effectively_enabled: true,
+            status: "ok",
+            synced_at: Date.now(),
+          }));
+          setOptimisticAdded((prev) => [...prev, ...committedRows]);
+        }
       }
-      onChanged?.();
-      void app?.refreshManagedSkills();
+      await refreshSharedAfterMutation();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
       releaseResource(resourceKey);
     }
@@ -724,22 +673,25 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     if (!tryAcquireResource(resourceKey)) return;
     try {
       await api.deleteProjectSkill(project.id, deployment.relative_path, deployment.agent_key);
-      toast.success(
-        t("addFromLibrary.toastRemovedFromProject", {
-          skill: skill.name,
-          project: project.name,
-        }),
-      );
-      setOptimisticRemovedIds((prev) => {
-        const next = new Set(prev);
-        next.add(deployment.id);
-        return next;
-      });
-      setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
-      onChanged?.();
-      void app?.refreshManagedSkills();
+      if (aliveRef.current) {
+        toast.success(
+          t("addFromLibrary.toastRemovedFromProject", {
+            skill: skill.name,
+            project: project.name,
+          }),
+        );
+        setOptimisticRemovedIds((prev) => {
+          const next = new Set(prev);
+          next.add(deployment.id);
+          return next;
+        });
+        setOptimisticAdded((prev) => prev.filter((item) => item.id !== deployment.id));
+      }
+      await refreshSharedAfterMutation();
     } catch (error) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      if (aliveRef.current) {
+        toast.error(getErrorMessage(error, t("common.error")));
+      }
     } finally {
       releaseResource(resourceKey);
     }
@@ -759,24 +711,11 @@ export function SkillProjectsSection({ skill, projects, onChanged }: Props) {
     const isForeignReplaced = deployment?.status === "foreign_replaced";
 
     if (isForeignReplaced && deployment) {
-      const canOfferRelink = deployment.mode !== "copy";
+      // Skill Detail deployments do not carry observed link witnesses (`actual_link_target` /
+      // `can_relink`), so Re-link stays in Health and Effective Load while Skill Detail offers
+      // DB-only Forget Record (`CODEX-W8-W3-7`).
       return (
         <div className="flex items-center gap-1.5">
-          {canOfferRelink && (
-            <button
-              type="button"
-              disabled={rowBusy}
-              onClick={() => void handleRelinkTargetDeployment(deployment, target.display_name)}
-              className="inline-flex h-7 items-center gap-1 rounded-md border border-accent-border bg-accent-dark px-2 text-[12px] font-medium text-white transition-colors hover:bg-accent disabled:opacity-50"
-            >
-              {rowBusy ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Link2 className="h-3 w-3" />
-              )}
-              <span>{t("deployments.picker.relink", { defaultValue: "Re-link" })}</span>
-            </button>
-          )}
           <button
             type="button"
             disabled={rowBusy}

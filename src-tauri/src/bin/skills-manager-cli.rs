@@ -3886,19 +3886,146 @@ fn is_cli_offline_or_stopped_wsl_path(path: &Path) -> bool {
 
     #[cfg(test)]
     {
-        let raw_key = app_lib::core::target_registry::normalize_platform_dir_key(&stripped_str);
         let matched = CLI_TEST_OFFLINE_ROOTS.with(|slot| {
-            slot.borrow().iter().any(|root| {
-                let root_stripped = strip_device_prefix_preserve_native_path(root);
-                let root_key = app_lib::core::target_registry::normalize_platform_dir_key(
-                    &root_stripped.to_string_lossy(),
+            let roots = slot.borrow();
+            if roots.is_empty() {
+                return false;
+            }
+            let matches_key = |candidate_key: &str| -> bool {
+                roots.iter().any(|root| {
+                    let root_stripped = strip_device_prefix_preserve_native_path(root);
+                    let root_key = app_lib::core::target_registry::normalize_platform_dir_key(
+                        &root_stripped.to_string_lossy(),
+                    );
+                    !root_key.is_empty()
+                        && (candidate_key == root_key
+                            || candidate_key
+                                .strip_prefix(&root_key)
+                                .is_some_and(|rest| rest.starts_with('/')))
+                })
+            };
+            let matches_path = |candidate: &Path| -> bool {
+                let s = strip_device_prefix_preserve_native_path(candidate);
+                let key = app_lib::core::target_registry::normalize_platform_dir_key(
+                    &s.to_string_lossy(),
                 );
-                !root_key.is_empty()
-                    && (raw_key == root_key
-                        || raw_key
-                            .strip_prefix(&root_key)
-                            .is_some_and(|rest| rest.starts_with('/')))
-            })
+                matches_key(&key)
+            };
+            if matches_path(&stripped) {
+                return true;
+            }
+            if app_lib::core::target_registry::is_wsl_unc_path(&stripped_str) {
+                return false;
+            }
+
+            // Bounded non-leaf ancestor alias check (max 4 hops, never following
+            // the leaf symlink or probing an offline root itself; `CODEX-W8-W3-17`).
+            const MAX_GUARD_ALIAS_HOPS: usize = 4;
+            let mut current = stripped.clone();
+            let mut hops = 0usize;
+            loop {
+                let components: Vec<std::path::Component<'_>> = current.components().collect();
+                let Some(last_normal_idx) = components
+                    .iter()
+                    .rposition(|c| matches!(c, std::path::Component::Normal(_)))
+                else {
+                    return false;
+                };
+                let mut resolved = PathBuf::new();
+                let mut expanded: Option<PathBuf> = None;
+                for (idx, comp) in components.iter().enumerate() {
+                    match comp {
+                        std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                            resolved.push(comp);
+                        }
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            if !resolved.pop() {
+                                resolved.push(comp);
+                            }
+                        }
+                        std::path::Component::Normal(seg) => {
+                            let parent = resolved.clone();
+                            resolved.push(seg);
+                            if matches_path(&resolved) {
+                                return true;
+                            }
+                            let is_last = idx == last_normal_idx
+                                && components[idx + 1..]
+                                    .iter()
+                                    .all(|c| matches!(c, std::path::Component::CurDir));
+                            let build_canon =
+                                |base_parent: &Path, tail: &[std::path::Component<'_>]| {
+                                    let mut base = dunce::canonicalize(base_parent)
+                                        .unwrap_or_else(|_| base_parent.to_path_buf());
+                                    for c in tail {
+                                        if !matches!(c, std::path::Component::CurDir) {
+                                            base.push(c);
+                                        }
+                                    }
+                                    base
+                                };
+                            if is_last {
+                                return matches_path(&build_canon(&parent, &components[idx..]));
+                            }
+                            if matches_path(&build_canon(
+                                &parent,
+                                &[std::path::Component::Normal(seg)],
+                            )) {
+                                return true;
+                            }
+                            match std::fs::symlink_metadata(&resolved) {
+                                Ok(meta) => {
+                                    let is_link = meta.file_type().is_symlink() || {
+                                        #[cfg(windows)]
+                                        {
+                                            use std::os::windows::fs::MetadataExt;
+                                            (meta.file_attributes() & 0x0400) != 0
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            false
+                                        }
+                                    };
+                                    if is_link {
+                                        if let Ok(raw_target) = std::fs::read_link(&resolved) {
+                                            hops += 1;
+                                            if hops > MAX_GUARD_ALIAS_HOPS {
+                                                return false;
+                                            }
+                                            let cleaned =
+                                                strip_device_prefix_preserve_native_path(&raw_target);
+                                            let mut rebuilt = if cleaned.is_absolute() {
+                                                cleaned
+                                            } else {
+                                                parent.join(cleaned)
+                                            };
+                                            for tail_comp in &components[idx + 1..] {
+                                                if !matches!(tail_comp, std::path::Component::CurDir)
+                                                {
+                                                    rebuilt.push(tail_comp);
+                                                }
+                                            }
+                                            if matches_path(&rebuilt) {
+                                                return true;
+                                            }
+                                            expanded = Some(rebuilt);
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    return matches_path(&build_canon(&parent, &components[idx..]));
+                                }
+                            }
+                        }
+                    }
+                }
+                match expanded {
+                    Some(next) => current = next,
+                    None => return false,
+                }
+            }
         });
         if matched {
             return true;
@@ -9525,36 +9652,57 @@ mod project_tests {
     #[test]
     fn w3_r1_cli_offline_root_guard_canonicalizes_missing_tail_under_aliased_home() {
         let scratch = tempfile::tempdir().unwrap();
-        let real_home = scratch.path().join("real-cli-home");
-        let alias_home = scratch.path().join("alias-cli-home");
+        let outer_real = scratch.path().join("outer-cli-temp-real");
+        let outer_alias = scratch.path().join("outer-cli-temp-alias");
+        let real_home = outer_real.join("real-cli-home");
+        let alias_home = outer_real.join("alias-cli-home");
         fs::create_dir_all(&real_home).unwrap();
 
         #[cfg(windows)]
         {
+            if std::os::windows::fs::symlink_dir(&outer_real, &outer_alias).is_err() {
+                junction::create(&outer_real, &outer_alias).unwrap();
+            }
             if std::os::windows::fs::symlink_dir(&real_home, &alias_home).is_err() {
                 junction::create(&real_home, &alias_home).unwrap();
             }
         }
         #[cfg(unix)]
         {
+            std::os::unix::fs::symlink(&outer_real, &outer_alias).unwrap();
             std::os::unix::fs::symlink(&real_home, &alias_home).unwrap();
         }
 
-        // Uncreated offline leaf below the aliased home.
-        let uncreated_via_alias = alias_home.join("never-created-dir").join("offline-leaf");
-        let uncreated_via_real = real_home.join("never-created-dir").join("offline-leaf");
+        // Uncreated offline leaf under two nested aliases (simulating an aliased runner
+        // TEMP like `/var -> /private/var` or `RUNNER~1 -> runneradmin` plus an aliased HOME).
+        let uncreated_double_alias = outer_alias
+            .join("alias-cli-home")
+            .join("never-created-dir")
+            .join("offline-leaf");
+        let uncreated_intermediate = outer_alias
+            .join("real-cli-home")
+            .join("never-created-dir")
+            .join("offline-leaf");
+        let uncreated_canonical = dunce::canonicalize(&real_home)
+            .unwrap()
+            .join("never-created-dir")
+            .join("offline-leaf");
 
         let _guard = CliOfflineRootGuard::new(vec![
-            uncreated_via_alias.clone(),
+            uncreated_double_alias.clone(),
             PathBuf::from(r"\\wsl.localhost\NeverWakeCliDistro\home\dev\.hermes\skills"),
         ]);
 
         assert!(
-            is_cli_offline_or_stopped_wsl_path(&uncreated_via_alias),
-            "alias spelling must be marked offline"
+            is_cli_offline_or_stopped_wsl_path(&uncreated_double_alias),
+            "outer_alias/alias_home spelling must be marked offline"
         );
         assert!(
-            is_cli_offline_or_stopped_wsl_path(&uncreated_via_real),
+            is_cli_offline_or_stopped_wsl_path(&uncreated_intermediate),
+            "intermediate outer_alias/real_home spelling must also be marked offline"
+        );
+        assert!(
+            is_cli_offline_or_stopped_wsl_path(&uncreated_canonical),
             "canonical real-home spelling must also be marked offline when leaf does not exist yet"
         );
         assert!(

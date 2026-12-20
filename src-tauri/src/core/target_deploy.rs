@@ -1335,6 +1335,32 @@ pub fn relink_tracked_deployment(
     }
 
     let target = &snapshot.target;
+    if !target.enabled {
+        return Err(conflict_single(
+            Path::new(&dep.target_path),
+            "target is paused",
+            "Target is paused; enable it before re-linking",
+        ));
+    }
+
+    let expected_link_target = expected_link_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            conflict_single(
+                Path::new(&dep.target_path),
+                "missing observed link target witness",
+                "Re-link requires observed link target and broken-state witnesses; refresh first",
+            )
+        })?;
+    let expect_broken_link = expect_broken_link.ok_or_else(|| {
+        conflict_single(
+            Path::new(&dep.target_path),
+            "missing broken-state witness",
+            "Re-link requires observed link target and broken-state witnesses; refresh first",
+        )
+    })?;
+
     let effective_skills_dir =
         preflight_and_resolve_target_skills_dir(&snapshot.tool_settings, target, false)?;
     let skills_root = Path::new(&effective_skills_dir);
@@ -1343,15 +1369,38 @@ pub fn relink_tracked_deployment(
     let central_dir = safety::validated_library_dir(&skill.name, &skill.central_path)
         .map_err(|err| AppError::io(format!("{err:#}")))?;
 
-    let raw_slot = safety::join_rel_segments(skills_root, &relative_path);
+    let recorded_raw = dep.target_path.trim();
+    if recorded_raw.is_empty() || recorded_raw.starts_with("global://") {
+        return Err(conflict_single(
+            Path::new(&dep.target_path),
+            "recorded deployment path is missing or unresolved",
+            "Recorded deployment path differs from current target root; refresh first",
+        ));
+    }
+    if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(recorded_raw) {
+        return Err(conflict_single(
+            Path::new(recorded_raw),
+            "recorded path offline",
+            reason,
+        ));
+    }
+
+    let current_slot = safety::join_rel_segments(skills_root, &relative_path);
+    let recorded_slot = Path::new(recorded_raw);
     let slot = safety::validated_target_path_under_root(
         &target.id,
         "skills_dir",
         &effective_skills_dir,
         &relative_path,
-        &raw_slot.to_string_lossy(),
+        recorded_raw,
     )
-    .map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+    .map_err(|err| {
+        conflict_single(
+            recorded_slot,
+            "recorded deployment path differs from current target root",
+            format!("Recorded deployment path differs from current target root; refresh first ({err:#})"),
+        )
+    })?;
 
     deployment_diagnostics::ensure_deploy_destination_outside_central_library(
         &slot,
@@ -1375,36 +1424,49 @@ pub fn relink_tracked_deployment(
         },
     )?;
 
-    // Non-waking leaf check: slot MUST currently be a symlink or junction.
-    let resolved_link_path = match skill_identity::resolve_path_non_waking(&slot, false, true) {
-        NonWakingPathStatus::Resolved {
-            resolved_path,
-            entry_kind: sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction,
-            ..
-        } => resolved_path,
-        NonWakingPathStatus::Resolved { .. } | NonWakingPathStatus::MissingTail { .. } => {
-            return Err(conflict_single(
-                &slot,
-                "slot is not a symlink or junction",
-                "Slot is not a symlink or junction on disk; move any real directory aside or Forget Record",
-            ));
-        }
-        NonWakingPathStatus::UnavailableOffline { reason } => {
-            return Err(conflict_single(&slot, "target offline", reason));
-        }
-        NonWakingPathStatus::Broken { .. }
-        | NonWakingPathStatus::HopLimitOrLoop { .. }
-        | NonWakingPathStatus::IoError(_) => {
-            return Err(conflict_single(
-                &slot,
+    // Non-waking leaf check: BOTH current target slot and recorded deployment
+    // path MUST currently resolve to the exact same symlink/junction on disk.
+    let resolve_link_slot = |path: &Path| -> Result<PathBuf, AppError> {
+        match skill_identity::resolve_path_non_waking(path, false, true) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                entry_kind: sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction,
+                ..
+            } => Ok(resolved_path),
+            NonWakingPathStatus::Resolved { .. } | NonWakingPathStatus::MissingTail { .. } => {
+                Err(conflict_single(
+                    path,
+                    "slot is not a symlink or junction",
+                    "Slot is not a symlink or junction on disk; move any real directory aside or Forget Record",
+                ))
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                Err(conflict_single(path, "target offline", reason))
+            }
+            NonWakingPathStatus::Broken { .. }
+            | NonWakingPathStatus::HopLimitOrLoop { .. }
+            | NonWakingPathStatus::IoError(_) => Err(conflict_single(
+                path,
                 "slot path inaccessible",
-                format!(
-                    "Cannot re-link '{}': slot path is inaccessible",
-                    slot.display()
-                ),
-            ));
+                format!("Cannot re-link '{}': slot path is inaccessible", path.display()),
+            )),
         }
     };
+
+    let resolved_link_path = resolve_link_slot(&slot)?;
+    let resolved_recorded_path = resolve_link_slot(recorded_slot)?;
+    let same_slot = skill_identity::same_physical_entry_non_waking(&current_slot, recorded_slot)
+        || target_registry::same_platform_path(
+            &resolved_link_path.to_string_lossy(),
+            &resolved_recorded_path.to_string_lossy(),
+        );
+    if !same_slot {
+        return Err(conflict_single(
+            recorded_slot,
+            "recorded deployment path differs from current target root",
+            "Recorded deployment path differs from current target root; refresh first",
+        ));
+    }
 
     // Enforce protection guard on this target and any physically sharing roots.
     check_target_protection_guard(
@@ -1445,29 +1507,24 @@ pub fn relink_tracked_deployment(
         }
     }
 
-    // Verify observed link destination witness under lock.
+    // Verify mandatory observed link destination witness under lock.
     let raw_link_target = std::fs::read_link(&resolved_link_path)
         .map_err(|err| AppError::io(format!("Failed to read link '{}': {err}", slot.display())))?;
     let raw_link_str = raw_link_target.to_string_lossy().to_string();
     let clean_link_str =
         crate::core::ownership_classifier::clean_link_target_display(&raw_link_target);
 
-    if let Some(expected) = expected_link_target
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !link_target_matches_witness(expected, &raw_link_str, &clean_link_str) {
-            return Err(conflict_single(
-                &slot,
-                "observed link target changed",
-                "Observed link target changed since inspection; refresh first",
-            ));
-        }
+    if !link_target_matches_witness(expected_link_target, &raw_link_str, &clean_link_str) {
+        return Err(conflict_single(
+            &slot,
+            "observed link target changed",
+            "Observed link target changed since inspection; refresh first",
+        ));
     }
 
     let follow_status = skill_identity::resolve_path_non_waking(&resolved_link_path, true, false);
-    match expect_broken_link {
-        Some(true) => match follow_status {
+    if expect_broken_link {
+        match follow_status {
             NonWakingPathStatus::Broken { .. } => {}
             NonWakingPathStatus::Resolved { .. } => {
                 return Err(conflict_single(
@@ -1488,14 +1545,14 @@ pub fn relink_tracked_deployment(
                     "Could not verify broken link state; refresh first",
                 ));
             }
-        },
-        Some(false) => {
-            if let NonWakingPathStatus::Resolved {
+        }
+    } else {
+        match follow_status {
+            NonWakingPathStatus::Resolved {
                 resolved_path: target_dest,
                 ..
-            } = &follow_status
-            {
-                if skill_identity::same_physical_entry_non_waking(target_dest, &central_dir) {
+            } => {
+                if skill_identity::same_physical_entry_non_waking(&target_dest, &central_dir) {
                     return Err(conflict_single(
                         &slot,
                         "already pointing to central skill directory",
@@ -1503,8 +1560,24 @@ pub fn relink_tracked_deployment(
                     ));
                 }
             }
+            NonWakingPathStatus::Broken { .. } | NonWakingPathStatus::MissingTail { .. } => {
+                return Err(conflict_single(
+                    &slot,
+                    "foreign link destination is no longer present",
+                    "Foreign link destination is no longer present; refresh first",
+                ));
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return Err(conflict_single(&slot, "link target offline", reason));
+            }
+            NonWakingPathStatus::HopLimitOrLoop { .. } | NonWakingPathStatus::IoError(_) => {
+                return Err(conflict_single(
+                    &slot,
+                    "foreign link destination could not be verified",
+                    "Foreign link destination could not be verified; refresh first",
+                ));
+            }
         }
-        None => {}
     }
 
     // Preserve the recorded mode when supported; enforce copy-only targets.
@@ -1541,7 +1614,7 @@ pub fn relink_tracked_deployment(
 
     let sibling_target_ids: Vec<String> =
         sibling_deps.iter().map(|s| s.target_id.clone()).collect();
-    let fences = build_target_fences_from_snapshot(&snapshot, false, &sibling_target_ids)?;
+    let fences = build_target_fences_from_snapshot(&snapshot, true, &sibling_target_ids)?;
 
     // Phase 1: stage & atomically swap ONLY the link at `slot`.
     // Passing `TargetState::ForeignLink` guarantees finalization deletes only

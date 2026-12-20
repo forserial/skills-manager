@@ -255,6 +255,8 @@ pub struct CompareEffectiveSkillPathsDto {
     pub left_exists: bool,
     pub right_exists: bool,
     pub identical_content: bool,
+    /// Tri-state verdict: `"identical"`, `"different"`, or `"incomplete"`.
+    pub comparison_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4594,7 +4596,9 @@ fn read_skill_md_for_compare(raw_dir: &str) -> CompareSkillSide {
     }
     let total_bytes = file_len.unwrap_or(buf.len() as u64);
     let content = String::from_utf8_lossy(&buf);
-    let name = skill_metadata::parse_skill_md(&resolved_dir).name;
+    // Parse frontmatter strictly from the already-read bounded buffer so we
+    // never open or read past MAX_COMPARE_SKILL_MD_BYTES + 1 (`CODEX-W8-W3-12`).
+    let name = skill_metadata::parse_frontmatter(&content).name;
     let excerpt = Some(build_compare_excerpt(&content));
     let warning = if truncated {
         Some(format!(
@@ -4626,11 +4630,21 @@ pub fn compare_effective_skill_paths(
     let left = read_skill_md_for_compare(left_path);
     let right = read_skill_md_for_compare(right_path);
 
-    let identical_content = left.exists
-        && right.exists
-        && !left.truncated
-        && !right.truncated
-        && left.raw_content == right.raw_content;
+    let (comparison_status, identical_content) = if !left.exists || !right.exists {
+        ("incomplete", false)
+    } else if !left.truncated && !right.truncated {
+        if left.raw_content == right.raw_content {
+            ("identical", true)
+        } else {
+            ("different", false)
+        }
+    } else if left.raw_content != right.raw_content || left.truncated != right.truncated {
+        // Even with truncation, differing bounded prefixes or one file fitting
+        // within the cap while the other exceeds it proves the files differ.
+        ("different", false)
+    } else {
+        ("incomplete", false)
+    };
 
     let mut warnings = Vec::new();
     if let Some(w) = left.warning {
@@ -4651,6 +4665,7 @@ pub fn compare_effective_skill_paths(
         left_exists: left.exists,
         right_exists: right.exists,
         identical_content,
+        comparison_status: comparison_status.to_string(),
         left_bytes: left.bytes,
         right_bytes: right.bytes,
         left_name: left.name,
@@ -6412,6 +6427,97 @@ fn effective_deployment_path(dep: &DeploymentRecord, target_effective_dir: &str)
     }
 }
 
+#[inline]
+fn is_path_sep_for_os(byte: u8, is_windows: bool) -> bool {
+    if is_windows {
+        byte == b'/' || byte == b'\\'
+    } else {
+        byte == b'/'
+    }
+}
+
+fn strip_verbatim_slice_for_os(raw: &str, is_windows: bool) -> &str {
+    if is_windows {
+        let stripped = if raw.starts_with(r"\\?\") && !raw.starts_with(r"\\?\UNC\") {
+            &raw[4..]
+        } else {
+            raw
+        };
+        stripped.trim_end_matches(['/', '\\'])
+    } else {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            "/"
+        } else {
+            trimmed
+        }
+    }
+}
+
+/// Platform-accurate exact codepoint path equality (never folds ASCII or Unicode
+/// case; on POSIX `\` is an ordinary literal filename byte and `\\?\` is never
+/// stripped) (`CODEX-W8-W3-3`).
+fn paths_lexically_exact_same_for_os(a: &str, b: &str, is_windows: bool) -> bool {
+    let sa = strip_verbatim_slice_for_os(a, is_windows);
+    let sb = strip_verbatim_slice_for_os(b, is_windows);
+    if sa.len() != sb.len() {
+        return false;
+    }
+    if !is_windows {
+        return sa.as_bytes() == sb.as_bytes();
+    }
+    sa.bytes().zip(sb.bytes()).all(|(x, y)| {
+        let nx = if x == b'\\' { b'/' } else { x };
+        let ny = if y == b'\\' { b'/' } else { y };
+        nx == ny
+    })
+}
+
+/// Platform-accurate exact codepoint prefix strip returning the relative tail
+/// below `root` (`CODEX-W8-W3-3`). Never folds case and preserves literal `\`
+/// bytes on POSIX.
+fn strip_exact_codepoint_root_prefix_for_os<'a>(
+    path: &'a str,
+    root: &str,
+    is_windows: bool,
+) -> Option<&'a str> {
+    let cleaned_path = strip_verbatim_slice_for_os(path, is_windows);
+    let cleaned_root = strip_verbatim_slice_for_os(root, is_windows);
+    if cleaned_root.is_empty() {
+        return None;
+    }
+    if !is_windows && cleaned_root == "/" {
+        return cleaned_path
+            .strip_prefix('/')
+            .filter(|tail| !tail.is_empty());
+    }
+    let path_bytes = cleaned_path.as_bytes();
+    let root_bytes = cleaned_root.as_bytes();
+    if path_bytes.len() <= root_bytes.len() + 1 {
+        return None;
+    }
+    if !is_path_sep_for_os(path_bytes[root_bytes.len()], is_windows) {
+        return None;
+    }
+    let prefix_matches = if is_windows {
+        path_bytes[..root_bytes.len()]
+            .iter()
+            .zip(root_bytes.iter())
+            .all(|(&a, &b)| {
+                let na = if a == b'\\' { b'/' } else { a };
+                let nb = if b == b'\\' { b'/' } else { b };
+                na == nb
+            })
+    } else {
+        &path_bytes[..root_bytes.len()] == root_bytes
+    };
+    if !prefix_matches {
+        return None;
+    }
+    let tail = &cleaned_path[root_bytes.len() + 1..];
+    (!tail.is_empty()).then_some(tail)
+}
+
 /// Exact case-preserving lexical comparison for two paths already known to live
 /// under the same evaluated root (used only to avoid an extra physical-ID query
 /// when exact spellings are byte-identical).
@@ -6419,26 +6525,11 @@ fn paths_lexically_exact_same(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    fn strip_prefix(raw: &str) -> &str {
-        let stripped = if raw.starts_with(r"\\?\") && !raw.starts_with(r"\\?\UNC\") {
-            &raw[4..]
-        } else {
-            raw
-        };
-        stripped.trim_end_matches(['/', '\\'])
-    }
-    let a_lossy = a.to_string_lossy();
-    let b_lossy = b.to_string_lossy();
-    let sa = strip_prefix(a_lossy.as_ref());
-    let sb = strip_prefix(b_lossy.as_ref());
-    if sa.len() != sb.len() {
-        return false;
-    }
-    sa.bytes().zip(sb.bytes()).all(|(x, y)| {
-        let nx = if x == b'\\' { b'/' } else { x };
-        let ny = if y == b'\\' { b'/' } else { y };
-        nx == ny
-    })
+    paths_lexically_exact_same_for_os(
+        a.to_string_lossy().as_ref(),
+        b.to_string_lossy().as_ref(),
+        cfg!(windows),
+    )
 }
 
 enum IndexSlot {
@@ -6487,12 +6578,7 @@ struct RootRowIndex<'a> {
 }
 
 fn strip_verbatim_slice(raw: &str) -> &str {
-    let stripped = if raw.starts_with(r"\\?\") && !raw.starts_with(r"\\?\UNC\") {
-        &raw[4..]
-    } else {
-        raw
-    };
-    stripped.trim_end_matches(['/', '\\'])
+    strip_verbatim_slice_for_os(raw, cfg!(windows))
 }
 
 impl<'a> RootRowIndex<'a> {
@@ -6604,7 +6690,7 @@ impl<'a> RootRowIndex<'a> {
             for alias in &self.alias_prefixes {
                 let alias_bytes = alias.as_bytes();
                 if stored_raw.len() == alias_bytes.len() + 1 + rel_bytes.len()
-                    && matches!(stored_raw[alias_bytes.len()], b'/' | b'\\')
+                    && is_path_sep_for_os(stored_raw[alias_bytes.len()], cfg!(windows))
                     && &stored_raw[..alias_bytes.len()] == alias_bytes
                     && &stored_raw[alias_bytes.len() + 1..] == rel_bytes
                 {
@@ -6619,40 +6705,26 @@ impl<'a> RootRowIndex<'a> {
             return false;
         }
         let stored_lossy = stored_path.to_string_lossy();
-        let stored = strip_verbatim_slice(stored_lossy.as_ref());
-        let stored_bytes = stored.as_bytes();
-
         for alias in &self.alias_prefixes {
-            let alias_bytes = alias.as_bytes();
-            if stored_bytes.len() != alias_bytes.len() + 1 + rel_bytes.len() {
+            let Some(tail) = strip_exact_codepoint_root_prefix_for_os(
+                stored_lossy.as_ref(),
+                alias,
+                cfg!(windows),
+            ) else {
+                continue;
+            };
+            let tail_bytes = tail.as_bytes();
+            if tail_bytes.len() != rel_bytes.len() {
                 continue;
             }
-            let sep = stored_bytes[alias_bytes.len()];
-            if sep != b'/' && sep != b'\\' {
-                continue;
-            }
-            // Component-exact UTF-8 codepoint equality on the parent alias prefix
-            // (normalizing only `\` vs `/`, never folding ASCII or Unicode case so
-            // distinct sibling dirs like `Key` vs Kelvin `Key` never alias;
-            // `CODEX-W8-W3-3`).
-            let prefix_matches = stored_bytes[..alias_bytes.len()]
-                .iter()
-                .zip(alias_bytes.iter())
-                .all(|(&a, &b)| {
-                    let na = if a == b'\\' { b'/' } else { a };
-                    let nb = if b == b'\\' { b'/' } else { b };
-                    na == nb
-                });
-            if !prefix_matches {
-                continue;
-            }
-            let tail_matches = stored_bytes[alias_bytes.len() + 1..]
-                .iter()
-                .zip(rel_bytes.iter())
-                .all(|(&a, &b)| {
+            let tail_matches = if cfg!(windows) {
+                tail_bytes.iter().zip(rel_bytes.iter()).all(|(&a, &b)| {
                     let na = if a == b'\\' { b'/' } else { a };
                     na == b
-                });
+                })
+            } else {
+                tail_bytes == rel_bytes
+            };
             if tail_matches {
                 return true;
             }
@@ -6665,33 +6737,16 @@ impl<'a> RootRowIndex<'a> {
             return None;
         }
         let stored_lossy = stored_path.to_string_lossy();
-        let stored = strip_verbatim_slice(stored_lossy.as_ref());
-        let stored_bytes = stored.as_bytes();
         for alias in &self.alias_prefixes {
-            let alias_bytes = alias.as_bytes();
-            if stored_bytes.len() <= alias_bytes.len() + 1 {
+            let Some(tail) = strip_exact_codepoint_root_prefix_for_os(
+                stored_lossy.as_ref(),
+                alias,
+                cfg!(windows),
+            ) else {
                 continue;
-            }
-            if !matches!(stored_bytes[alias_bytes.len()], b'/' | b'\\') {
-                continue;
-            }
-            // Require component-exact codepoint equality on the parent prefix
-            // before rebasing onto `validated_root` (`CODEX-W8-W3-3`).
-            let prefix_matches = stored_bytes[..alias_bytes.len()]
-                .iter()
-                .zip(alias_bytes.iter())
-                .all(|(&a, &b)| {
-                    let na = if a == b'\\' { b'/' } else { a };
-                    let nb = if b == b'\\' { b'/' } else { b };
-                    na == nb
-                });
-            if !prefix_matches {
-                continue;
-            }
-            let tail = &stored[alias_bytes.len() + 1..];
+            };
             if !tail.is_empty()
-                && !tail.contains('/')
-                && !tail.contains('\\')
+                && !tail.bytes().any(|b| is_path_sep_for_os(b, cfg!(windows)))
                 && tail != "."
                 && tail != ".."
             {
@@ -14620,10 +14675,137 @@ stamp = 2026-12-19T08:30Z
         .unwrap();
         let probed = fs_log.snapshot();
         assert!(!offline_res.right_exists);
+        assert_eq!(offline_res.comparison_status, "incomplete");
         assert!(offline_res.warning.is_some());
         assert!(
             !probed.iter().any(|p| p.starts_with(&offline_path)),
             "compare_effective_skill_paths must not probe offline root: {probed:?}"
         );
+    }
+
+    #[test]
+    fn w3_r2_posix_literal_backslash_does_not_alias_slash_components() {
+        // POSIX (`is_windows = false`): `\` is a literal filename character, never a separator,
+        // and `\\?\` is NOT stripped.
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os(
+                r"/tmp/a\b/root/skill",
+                "/tmp/a/b/root",
+                false
+            ),
+            None,
+            "POSIX path with literal backslash component must NOT match slash-separated root"
+        );
+        assert!(!paths_lexically_exact_same_for_os(
+            r"/tmp/a\b/root/skill",
+            "/tmp/a/b/root/skill",
+            false
+        ));
+        assert!(!paths_lexically_exact_same_for_os(
+            r"\\?\tmp/root/skill",
+            "tmp/root/skill",
+            false
+        ));
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os("/tmp/a/b/root/skill", "/tmp/a/b/root", false),
+            Some("skill")
+        );
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os(
+                r"/tmp/a\b/root/skill",
+                r"/tmp/a\b/root",
+                false
+            ),
+            Some("skill")
+        );
+
+        // Windows (`is_windows = true`): `/` and `\` are interchangeable, `\\?\` is stripped,
+        // and case/Kelvin sign (`K` vs `K`) are NEVER folded.
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os(
+                r"\\?\C:\Users\dev\root\skill",
+                "C:/Users/dev/root",
+                true
+            ),
+            Some("skill")
+        );
+        assert_eq!(
+            strip_exact_codepoint_root_prefix_for_os(
+                r"C:\Users\dev\Key\skill",
+                r"C:\Users\dev\Key",
+                true
+            ),
+            None,
+            "Windows helper must never fold Kelvin sign U+212A to ASCII K"
+        );
+        assert!(paths_lexically_exact_same_for_os(
+            r"\\?\C:\Users\dev\root\skill",
+            "C:/Users/dev/root/skill",
+            true
+        ));
+    }
+
+    #[test]
+    fn w3_r2_compare_effective_skill_paths_tri_state_and_single_bounded_read() {
+        let scratch = central_repo::Scratch::new();
+        let left_big = scratch.path().join("big-left");
+        let right_big = scratch.path().join("big-right");
+        let diff_big = scratch.path().join("big-diff");
+        let small_same_a = scratch.path().join("small-a");
+        let small_same_b = scratch.path().join("small-b");
+        for d in [&left_big, &right_big, &diff_big, &small_same_a, &small_same_b] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Two byte-identical 257 KiB SKILL.md files -> comparison_status == "incomplete" (NOT "different").
+        let header = "---\nname: giant-skill\ndescription: huge guide\n---\n";
+        let padding = "x".repeat(257 * 1024);
+        let big_body = format!("{header}{padding}");
+        fs::write(left_big.join("SKILL.md"), &big_body).unwrap();
+        fs::write(right_big.join("SKILL.md"), &big_body).unwrap();
+
+        let big_identical = compare_effective_skill_paths(
+            &left_big.to_string_lossy(),
+            &right_big.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(big_identical.left_exists && big_identical.right_exists);
+        assert!(!big_identical.identical_content);
+        assert_eq!(big_identical.comparison_status, "incomplete");
+        assert_eq!(big_identical.left_name.as_deref(), Some("giant-skill"));
+        assert_eq!(big_identical.right_name.as_deref(), Some("giant-skill"));
+        assert!(big_identical.warning.is_some());
+
+        // Two 257 KiB files that already differ in the first 256 KiB -> "different".
+        let diff_body = format!("---\nname: giant-skill-alt\ndescription: huge guide\n---\n{padding}");
+        fs::write(diff_big.join("SKILL.md"), &diff_body).unwrap();
+        let big_diff = compare_effective_skill_paths(
+            &left_big.to_string_lossy(),
+            &diff_big.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(!big_diff.identical_content);
+        assert_eq!(big_diff.comparison_status, "different");
+
+        // Small identical files -> "identical".
+        fs::write(small_same_a.join("SKILL.md"), header).unwrap();
+        fs::write(small_same_b.join("SKILL.md"), header).unwrap();
+        let small_eq = compare_effective_skill_paths(
+            &small_same_a.to_string_lossy(),
+            &small_same_b.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(small_eq.identical_content);
+        assert_eq!(small_eq.comparison_status, "identical");
+        assert!(small_eq.warning.is_none());
+
+        // Missing file -> "incomplete".
+        let missing = compare_effective_skill_paths(
+            &small_same_a.to_string_lossy(),
+            &scratch.path().join("does-not-exist").to_string_lossy(),
+        )
+        .unwrap();
+        assert!(!missing.identical_content);
+        assert_eq!(missing.comparison_status, "incomplete");
     }
 }

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+use super::error::{AppError, TargetConflictDetail};
 use super::hermes_profiles;
 use super::skill_store::SkillStore;
 use super::target_registry::{
@@ -308,6 +309,49 @@ pub fn save_surface_overrides(
     let serialized = serde_json::to_string(overrides)
         .context("Failed to serialize surface_readset_overrides")?;
     store.set_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, &serialized)
+}
+
+/// Validate and atomically persist device-local surface read-set overrides in
+/// SQLite `settings` using an optional expected-snapshot compare-and-swap
+/// (`CODEX-W8-W3-4`).
+///
+/// When `check_expected_raw` is `true`, reads `settings["surface_readset_overrides"]`
+/// inside an atomic `BEGIN IMMEDIATE` write transaction (`SkillStore::update_setting`),
+/// normalizes absent (`None` or `Some("")`) -> `None`, and refuses with
+/// `ErrorKind::TargetConflict` without writing if another writer modified the setting.
+pub fn save_surface_overrides_checked(
+    store: &SkillStore,
+    overrides: &SurfaceOverridesMap,
+    check_expected_raw: bool,
+    expected_raw_json: Option<&str>,
+) -> std::result::Result<(), AppError> {
+    validate_surface_overrides(overrides).map_err(|err| AppError::invalid_input(format!("{err:#}")))?;
+    let serialized = serde_json::to_string(overrides)
+        .map_err(|err| AppError::internal(format!("Failed to serialize surface_readset_overrides: {err}")))?;
+
+    if !check_expected_raw {
+        return store
+            .set_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, &serialized)
+            .map_err(AppError::db);
+    }
+
+    let expected_norm = expected_raw_json.filter(|s| !s.is_empty());
+    let outcome = store
+        .update_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, |current| {
+            let current_norm = current.as_deref().filter(|s| !s.is_empty());
+            if current_norm != expected_norm {
+                return Err(AppError::target_conflict(
+                    "Surface overrides were modified concurrently; reload latest settings before saving",
+                    vec![TargetConflictDetail {
+                        path: SURFACE_READSET_OVERRIDES_SETTING_KEY.to_string(),
+                        reason: "concurrent modification detected".to_string(),
+                    }],
+                ));
+            }
+            Ok((Some(serialized.clone()), ()))
+        })
+        .map_err(AppError::db)?;
+    outcome
 }
 
 /// Reset surface read-set overrides for a single `surface_id`, or clear all overrides

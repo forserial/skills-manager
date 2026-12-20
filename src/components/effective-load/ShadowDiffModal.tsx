@@ -245,39 +245,58 @@ export function ShadowDiffModal({ target, onClose }: ShadowDiffModalProps) {
               <span>{compareError}</span>
             </div>
           ) : comparison ? (
-            <div className="space-y-2">
-              <div
-                data-testid="shadow-compare-verdict"
-                className={
-                  comparison.identical_content
-                    ? "inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[12px] font-medium text-emerald-700 dark:text-emerald-300"
-                    : "inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[12px] font-medium text-amber-700 dark:text-amber-300"
-                }
-              >
-                {comparison.identical_content ? (
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                ) : (
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {comparison.identical_content
-                    ? t("effectiveLoad.shadowDiff.identicalContent", {
-                        defaultValue: "Identical SKILL.md content",
-                      })
-                    : t("effectiveLoad.shadowDiff.differentContent", {
+            (() => {
+              const comparisonStatus =
+                comparison.comparison_status ??
+                (!comparison.left_exists || !comparison.right_exists
+                  ? "incomplete"
+                  : comparison.identical_content
+                    ? "identical"
+                    : "different");
+              const verdictClass =
+                comparisonStatus === "identical"
+                  ? "inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[12px] font-medium text-emerald-700 dark:text-emerald-300"
+                  : comparisonStatus === "different"
+                    ? "inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[12px] font-medium text-amber-700 dark:text-amber-300"
+                    : "inline-flex items-center gap-1.5 rounded-full border border-border-subtle bg-bg-secondary px-2.5 py-1 text-[12px] font-medium text-secondary";
+              const verdictText =
+                comparisonStatus === "identical"
+                  ? t("effectiveLoad.shadowDiff.identicalContent", {
+                      defaultValue: "Identical SKILL.md content",
+                    })
+                  : comparisonStatus === "different"
+                    ? t("effectiveLoad.shadowDiff.differentContent", {
                         defaultValue: "Different SKILL.md content",
-                      })}
-                </span>
-              </div>
-              {comparison.warning && (
-                <p
-                  data-testid="shadow-compare-warning"
-                  className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300"
-                >
-                  {comparison.warning}
-                </p>
-              )}
-            </div>
+                      })
+                    : t("effectiveLoad.shadowDiff.incompleteContent", {
+                        defaultValue:
+                          "Comparison incomplete (file unavailable or exceeds 256 KB preview limit)",
+                      });
+              return (
+                <div className="space-y-2">
+                  <div
+                    data-testid="shadow-compare-verdict"
+                    data-status={comparisonStatus}
+                    className={verdictClass}
+                  >
+                    {comparisonStatus === "identical" ? (
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                    )}
+                    <span>{verdictText}</span>
+                  </div>
+                  {comparison.warning && (
+                    <p
+                      data-testid="shadow-compare-warning"
+                      className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300"
+                    >
+                      {comparison.warning}
+                    </p>
+                  )}
+                </div>
+              );
+            })()
           ) : null}
 
           <div className="grid gap-3 md:grid-cols-2">
