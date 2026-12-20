@@ -607,4 +607,74 @@ describe("WorkspaceView Hermes profiles & agent instances", () => {
     });
     expect(refreshManagedSkills).toHaveBeenCalledTimes(1);
   });
+
+  it("renders Suggest Bindings button and shared:user_agents TargetPresetBindingsBar in overview mode", async () => {
+    const sharedTarget: DeploymentTargetRecord = {
+      ...CADENCE_PROFILE,
+      id: "shared:user_agents",
+      kind: "shared_dir",
+      agent_key: "shared",
+      instance_key: null,
+      display_name: "Shared (~/.agents/skills)",
+      skills_dir: "C:\\Users\\me\\.agents\\skills",
+    };
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_deployment_targets") {
+        return args?.kind === "agent_instance" ? [] : [sharedTarget];
+      }
+      if (cmd === "get_global_local_skills") return [];
+      if (cmd === "get_target_preset_drift" && args?.targetId === "shared:user_agents") {
+        return {
+          target_id: "shared:user_agents",
+          target_display_name: "Shared (~/.agents/skills)",
+          target_kind: "shared_dir",
+          target_enabled: true,
+          reachability: "online",
+          bound_presets: [{ id: "p-core", name: "Core" }],
+          desired_count: 1,
+          in_sync_count: 1,
+          missing_count: 0,
+          blocked_disabled_count: 0,
+          blocked_foreign_count: 0,
+          excluded_present_count: 0,
+          excluded_absent_count: 0,
+          ad_hoc_extra_count: 0,
+          is_drifted: false,
+          items: [],
+        };
+      }
+      if (cmd === "suggest_target_preset_bindings") {
+        return { suggestions: [], applied_bindings: 0, applied_exclusions: 0 };
+      }
+      return null;
+    });
+
+    const node = mount(
+      <MemoryRouter initialEntries={["/lobster-workspace"]}>
+        <Routes>
+          <Route
+            path="/lobster-workspace"
+            element={<WorkspaceView config={LOBSTER_WORKSPACE_CONFIG} />}
+          />
+        </Routes>
+      </MemoryRouter>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(
+      node.querySelector('[data-testid="target-preset-bindings-bar-shared:user_agents"]')
+    ).not.toBeNull();
+    const suggestBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="workspace-suggest-bindings-btn"]'
+    )!;
+    expect(suggestBtn).not.toBeNull();
+    await act(async () => suggestBtn.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(node.querySelector('[data-testid="suggest-bindings-dialog"]')).not.toBeNull();
+  });
 });

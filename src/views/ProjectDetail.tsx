@@ -56,11 +56,13 @@ import {
   removeRedundantProjectSkill,
   scanDeploymentTarget,
   type DeploymentOverlapDto,
+  type DeploymentTargetRecord,
   type NameCollisionDto,
   type ProjectSkillWithSync,
   type TargetFileResolution,
   type TargetSyncState,
 } from "../lib/targetSyncApi";
+import { TargetPresetBindingsBar } from "../components/presets/TargetPresetBindingsBar";
 import {
   notifySyncInboxChanged,
   onSyncInboxChanged,
@@ -208,6 +210,8 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
     targetLabel?: string | null;
   } | null>(null);
   const [projectAgentTargets, setProjectAgentTargets] = useState<ProjectAgentTarget[]>([]);
+  const [projectDeploymentTargets, setProjectDeploymentTargets] = useState<DeploymentTargetRecord[]>([]);
+  const [selectedProjectTargetId, setSelectedProjectTargetId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useSkillViewMode();
   const [filterMode, setFilterMode] = useState<"all" | "enabled" | "disabled">("all");
@@ -309,6 +313,30 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
   useEffect(() => {
     void loadSkills();
   }, [loadSkills]);
+
+  useEffect(() => {
+    let active = true;
+    listDeploymentTargets()
+      .then((targets) => {
+        if (!active || !Array.isArray(targets)) return;
+        const matching = targets.filter((target) => target.project_id === id);
+        setProjectDeploymentTargets(matching);
+        setSelectedProjectTargetId((prev) =>
+          prev && matching.some((target) => target.id === prev)
+            ? prev
+            : matching[0]?.id ?? null
+        );
+      })
+      .catch(() => {
+        if (active) {
+          setProjectDeploymentTargets([]);
+          setSelectedProjectTargetId(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [id]);
 
   useEffect(() => {
     return onSyncInboxChanged(() => {
@@ -1966,6 +1994,49 @@ function ProjectDetailInner({ projectId }: { projectId: string }) {
             confirmRemove={confirmPresetRemoval}
           />
         )}
+
+        {projectDeploymentTargets.length > 0 && (() => {
+          const activeTarget =
+            projectDeploymentTargets.find((target) => target.id === selectedProjectTargetId) ??
+            projectDeploymentTargets[0];
+          return (
+            <div className="space-y-1.5">
+              {projectDeploymentTargets.length > 1 && (
+                <div
+                  data-testid="project-target-selector"
+                  className="flex flex-wrap items-center gap-1.5"
+                >
+                  <span className="text-[12px] text-muted">
+                    {t("presetBindings.bar.targetDirectory", {
+                      defaultValue: "Target:",
+                    })}
+                  </span>
+                  {projectDeploymentTargets.map((target) => (
+                    <button
+                      key={target.id}
+                      type="button"
+                      data-testid={`project-target-pill-${target.id}`}
+                      onClick={() => setSelectedProjectTargetId(target.id)}
+                      className={cn(
+                        "rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
+                        target.id === activeTarget.id
+                          ? "border-accent bg-accent text-white"
+                          : "border-border-subtle bg-surface text-secondary hover:bg-surface-hover"
+                      )}
+                    >
+                      {target.display_name}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <TargetPresetBindingsBar
+                targetId={activeTarget.id}
+                targetDisplayName={activeTarget.display_name}
+                onChanged={handlePresetActionComplete}
+              />
+            </div>
+          );
+        })()}
       </div>
 
       {isProjectReady && (

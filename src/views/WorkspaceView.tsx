@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Search,
   CircleSlash,
+  Sparkles,
   Square,
   SquareCheck,
   Trash2,
@@ -40,6 +41,9 @@ import { AddSkillsSheet } from "../components/AddSkillsSheet";
 import { useMultiSelect } from "../hooks/useMultiSelect";
 import { MultiSelectToolbar } from "../components/MultiSelectToolbar";
 import { openSyncInbox } from "../components/sync-inbox/inboxEvents";
+import { listDeploymentTargets, type DeploymentTargetRecord } from "../lib/targetSyncApi";
+import { TargetPresetBindingsBar } from "../components/presets/TargetPresetBindingsBar";
+import { SuggestBindingsDialog } from "../components/presets/SuggestBindingsDialog";
 import { AgentInstancesSection } from "./workspace/AgentInstancesSection";
 import type { WorkspaceConfig } from "./workspaceConfigs";
 
@@ -267,7 +271,23 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
   const [batchUnsyncConfirm, setBatchUnsyncConfirm] = useState(false);
   const [batchDeleteConfirm, setBatchDeleteConfirm] = useState(false);
   const [batchRunning, setBatchRunning] = useState(false);
+  const [suggestAllOpen, setSuggestAllOpen] = useState(false);
+  const [deploymentTargets, setDeploymentTargets] = useState<DeploymentTargetRecord[]>([]);
   const localDetailRequestRef = useRef(0);
+
+  useEffect(() => {
+    let active = true;
+    listDeploymentTargets()
+      .then((list) => {
+        if (active && Array.isArray(list)) setDeploymentTargets(list);
+      })
+      .catch(() => {
+        if (active) setDeploymentTargets([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [agentKey]);
 
   // Cross-category redirect: a deep link like /global-workspace/openclaw should
   // land on /lobster-workspace/openclaw. Compute it before any filtering so a
@@ -324,6 +344,17 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
     [currentTool, installedTools]
   );
   const currentToolKey = currentTool?.key ?? null;
+  const sharedAgentsTarget = useMemo(
+    () => deploymentTargets.find((target) => target.id === "shared:user_agents") ?? null,
+    [deploymentTargets]
+  );
+  const currentGlobalTargetId = useMemo(() => {
+    if (!currentTool) return null;
+    const match = deploymentTargets.find(
+      (target) => target.kind === "global_agent" && target.agent_key === currentTool.key
+    );
+    return match?.id ?? `global:${currentTool.key}`;
+  }, [currentTool, deploymentTargets]);
 
   const localSkillsRequestRef = useRef(0);
   const loadLocalSkills = useCallback(async () => {
@@ -845,6 +876,17 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                data-testid="workspace-suggest-bindings-btn"
+                onClick={() => setSuggestAllOpen(true)}
+                className="app-toolbar-button app-toolbar-button-secondary px-3"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {t("presetBindings.bar.suggestBindings", {
+                  defaultValue: "Suggest Bindings…",
+                })}
+              </button>
+              <button
+                type="button"
                 data-testid="workspace-effective-load-btn"
                 onClick={() => navigate("/effective-load")}
                 className="app-toolbar-button app-toolbar-button-secondary px-3"
@@ -876,6 +918,14 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
               onComplete={handlePresetComplete}
             />
           )}
+
+          {sharedAgentsTarget && (
+            <TargetPresetBindingsBar
+              targetId="shared:user_agents"
+              targetDisplayName={sharedAgentsTarget.display_name}
+              onChanged={handlePresetComplete}
+            />
+          )}
         </div>
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
@@ -903,6 +953,12 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
         </div>
 
         <AgentInstancesSection />
+
+        <SuggestBindingsDialog
+          open={suggestAllOpen}
+          onClose={() => setSuggestAllOpen(false)}
+          onApplied={handlePresetComplete}
+        />
       </div>
     );
   }
@@ -1099,6 +1155,14 @@ export function WorkspaceView({ config }: { config: WorkspaceConfig }) {
             onAddSkill={handlePresetAdd}
             onRemoveSkill={handlePresetRemove}
             onComplete={handlePresetComplete}
+          />
+        )}
+
+        {currentGlobalTargetId && (
+          <TargetPresetBindingsBar
+            targetId={currentGlobalTargetId}
+            targetDisplayName={currentTool.display_name}
+            onChanged={handlePresetComplete}
           />
         )}
       </div>
