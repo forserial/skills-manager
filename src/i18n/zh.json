@@ -430,7 +430,13 @@
       "subtitle": "检查外部替换、悬空链接、缺失的目标槽位以及重复的 Frontmatter 名称。",
       "title": "部署完整性与身份标识",
       "trackedDeploymentBadge": "已跟踪部署",
-      "unmanagedEntryBadge": "未纳管条目"
+      "unmanagedEntryBadge": "未纳管条目",
+      "brokenLinkBlockedFallback": "受保护的失效链接无法自动移除或重新链接。",
+      "reconciledPartialToast": "已核对 {{checked}} 条部署并存在警告（更新 {{updated}}，外部替换 {{foreign}}，缺失 {{missing}}）：{{details}}",
+      "reconciledSkippedDetail": "已跳过 {{count}} 个目标：{{targets}}",
+      "relinkBlockedFallback": "该位置被真实目录或受保护条目占用，无法自动重新链接。请先在磁盘上手动移走，或使用“仅遗忘数据库记录”。",
+      "relinkToLibrary": "重新链接到技能库",
+      "relinkedToast": "已将 {{target}} 上的 {{skill}} 重新链接到技能库"
     },
     "identity": {
       "duplicateFrontmatter": "重复的 Frontmatter 名称: {{name}} ({{count}} 个技能)",
@@ -1775,7 +1781,8 @@
     "mode": {
       "symlink": "符号链接",
       "junction": "目录联接",
-      "copy": "副本"
+      "copy": "副本",
+      "inherited": "继承默认"
     },
     "status": {
       "missing": "缺失",
@@ -1803,7 +1810,31 @@
       "sharedEnabledToast": "已启用共享目录 (~/.agents/skills) 目标",
       "sharedOptInHint": "按需启用以将跨代理技能统一部署到 ~/.agents/skills。",
       "undeploy": "取消部署",
-      "undeployedToast": "已从 {{target}} 移除 {{skill}}"
+      "undeployedToast": "已从 {{target}} 移除 {{skill}}",
+      "batchPreflightErrorFallback": "批量部署冲突预检失败，未写入任何技能。",
+      "batchPreflightErrorTitle": "{{target}} 预检失败",
+      "batchUndeployNoneDeployed": "所选技能均未部署到 {{target}}",
+      "batchUndeployPartial": "已从 {{target}} 卸载 {{removed}} 个技能；{{failed}} 个失败，{{skipped}} 个未部署",
+      "batchUndeploySubtitle": "从单个共享目录或智能体实例目标中移除所选技能，同时保留副本编辑与外部归属保护。",
+      "batchUndeploySuccess": "已从 {{target}} 卸载 {{count}} 个技能",
+      "batchUndeploySummary": "{{target}} 卸载结果：已移除 {{removed}} 个，未部署 {{skipped}} 个，受保护/失败 {{failed}} 个",
+      "batchUndeployTitle": "从目标卸载 {{count}} 个技能",
+      "deployedCountRatio": "已部署 {{deployed}}/{{total}}",
+      "modeTabsLabel": "批量目标操作",
+      "outcomeNotDeployed": "未部署到此目标",
+      "outcomeRemoved": "已移除",
+      "preflightErrorFallback": "无法检查目标上的 frontmatter 名称冲突。",
+      "preflightErrorTitle": "{{target}} 冲突预检失败",
+      "relink": "重新链接",
+      "relinkedToast": "已将 {{target}} 上的 {{skill}} 重新链接到技能库",
+      "removedMissingToast": "已移除 {{target}} 上 {{skill}} 的缺失部署记录",
+      "sharedNotEnabled": "尚未启用共享 (~/.agents/skills) 目标。",
+      "undeployFromTarget": "从目标卸载 ({{count}})",
+      "undeploySelected": "卸载 ({{count}})"
+    },
+    "reachability": {
+      "offline": "离线",
+      "unknown": "未知"
     }
   },
   "syncInbox": {
@@ -1911,7 +1942,8 @@
     },
     "removedBrokenLinkToast": "已移除失效链接 {{path}}",
     "scanReasonPartialCount": "{{count}} 次部分扫描",
-    "scanReasonStaleCount": "{{count}} 次被新扫描取代"
+    "scanReasonStaleCount": "{{count}} 次被新扫描取代",
+    "brokenLinkProtectedFallback": "受保护的失效链接无法自动移除。"
   },
   "workspaceInstances": {
     "addForm": {
@@ -2075,7 +2107,9 @@
       "shadowedBy": "被 {{path}} 覆盖",
       "linkTarget": "指向 -> {{target}}",
       "emptyFiltered": "当前筛选条件下无匹配技能条目。",
-      "emptySurface": "此运行面的读取集中未发现技能。"
+      "emptySurface": "此运行面的读取集中未发现技能。",
+      "alsoLoadedFrom": "同时加载自 {{path}}",
+      "coexistsWithUser": "与用户技能共存于 {{path}}"
     },
     "status": {
       "active": "生效",
@@ -2104,7 +2138,8 @@
       "thirdParty": "第三方",
       "libraryMatch": "匹配中央库",
       "libraryDiverged": "与中央库分歧",
-      "unmanaged": "未托管"
+      "unmanaged": "未托管",
+      "staleDbRecord": "过期数据库记录"
     },
     "remediation": {
       "undeploy": "取消部署",
@@ -2122,7 +2157,23 @@
       "shadowedLabel": "被覆盖路径（已忽略）",
       "copyPath": "复制路径",
       "copied": "路径已复制到剪贴板。",
-      "copyFailed": "无法复制路径。"
+      "copyFailed": "无法复制路径。",
+      "duplicateTitle": "两份副本均已加载 · {{name}}",
+      "duplicateDescription": "此表面会将共享该 frontmatter 名称的所有重复副本加载到会话提示中。",
+      "firstLoadedLabel": "首个加载副本",
+      "alsoLoadedLabel": "同时加载副本",
+      "coexistTitle": "命名空间共存技能 · {{name}}",
+      "coexistDescription": "供应商技能在此表面采用命名空间隔离，与 {{root}} 中的用户根目录副本共存。",
+      "userCopyLabel": "用户根目录副本",
+      "vendorCopyLabel": "命名空间供应商副本",
+      "dmiWinnerTitle": "被 DMI 隐藏优先项遮蔽 · {{name}}",
+      "dmiWinnerDescription": "更高优先级根目录中设置了 disable-model-invocation: true 的技能先占用了此名称，遮蔽了 {{root}} 中的副本。",
+      "dmiWinnerLabel": "优先路径（已通过 DMI 隐藏）",
+      "comparing": "正在对比 SKILL.md 文件...",
+      "compareFailed": "无法对比 SKILL.md 文件。",
+      "identicalContent": "SKILL.md 内容完全一致",
+      "differentContent": "SKILL.md 内容存在差异",
+      "missingFile": "此路径下未找到 SKILL.md。"
     },
     "overrides": {
       "title": "配置运行面与预算覆盖",
@@ -2148,7 +2199,9 @@
       "saveFailed": "保存运行面配置失败。",
       "resetOne": "该运行面配置已重置为默认。",
       "resetAll": "所有运行面配置已重置为默认。",
-      "resetFailed": "重置运行面配置失败。"
+      "resetFailed": "重置运行面配置失败。",
+      "loadErrorTitle": "无法加载当前表面覆盖配置",
+      "loadErrorSaveBlocked": "在配置成功加载之前已禁用保存，以防止覆盖现有配置。"
     },
     "toasts": {
       "reconciled": "已校验 {{checked}} 条部署指针（更新 {{updated}} 条）。",
@@ -2156,7 +2209,10 @@
       "forgotten": "已遗忘 {{skill}} 的部署记录（未修改磁盘）。",
       "relinked": "已重新链接 {{skill}} 到目标。",
       "brokenLinkRemoved": "已移除 {{skill}} 的损坏链接。",
-      "targetScanned": "已扫描 {{target}}。"
+      "targetScanned": "已扫描 {{target}}。",
+      "targetScanOffline": "已跳过 {{target}}：目标离线（{{reason}}）。",
+      "targetScanPartial": "仅部分扫描了 {{target}}（{{reason}}）。",
+      "reconciledWithWarnings": "已核对 {{checked}} 个部署指针（更新 {{updated}} 个），另有 {{skipped}} 个跳过目标和 {{warnings}} 条警告：{{details}}"
     },
     "errors": {
       "bannerTitle": "无法加载实际加载报告",

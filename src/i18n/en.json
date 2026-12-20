@@ -430,7 +430,13 @@
       "subtitle": "Pointer checks for external replacements, dangling links, missing target slots, and duplicate frontmatter names.",
       "title": "Deployment Integrity & Identity",
       "trackedDeploymentBadge": "Tracked Deployment",
-      "unmanagedEntryBadge": "Unmanaged Entry"
+      "unmanagedEntryBadge": "Unmanaged Entry",
+      "brokenLinkBlockedFallback": "Protected broken link cannot be removed or re-linked automatically.",
+      "reconciledPartialToast": "Reconciled {{checked}} deployment(s) with warnings ({{updated}} updated, {{foreign}} replaced externally, {{missing}} missing): {{details}}",
+      "reconciledSkippedDetail": "Skipped {{count}} target(s): {{targets}}",
+      "relinkBlockedFallback": "Re-link is unavailable because this slot is occupied by a real folder or protected entry. Move it aside manually on disk, or use Forget Record (DB-only).",
+      "relinkToLibrary": "Re-link to Library",
+      "relinkedToast": "Re-linked {{skill}} on {{target}} to library"
     },
     "identity": {
       "duplicateFrontmatter": "Duplicate frontmatter name: {{name}} ({{count}} skills)",
@@ -1781,7 +1787,8 @@
     "mode": {
       "symlink": "symlink",
       "junction": "junction",
-      "copy": "copy"
+      "copy": "copy",
+      "inherited": "inherited"
     },
     "status": {
       "missing": "Missing",
@@ -1809,7 +1816,31 @@
       "sharedEnabledToast": "Enabled Shared (~/.agents/skills) target",
       "sharedOptInHint": "Opt in to deploy cross-agent skills once into ~/.agents/skills.",
       "undeploy": "Undeploy",
-      "undeployedToast": "Removed {{skill}} from {{target}}"
+      "undeployedToast": "Removed {{skill}} from {{target}}",
+      "batchPreflightErrorFallback": "Dry-run collision preflight failed; no skills were written.",
+      "batchPreflightErrorTitle": "Preflight check failed for {{target}}",
+      "batchUndeployNoneDeployed": "None of the selected skills are deployed to {{target}}",
+      "batchUndeployPartial": "Removed {{removed}} skill(s) from {{target}}; {{failed}} failed, {{skipped}} not deployed",
+      "batchUndeploySubtitle": "Remove selected skills from one Shared or agent instance target while preserving copy-edit and foreign-ownership guards.",
+      "batchUndeploySuccess": "Removed {{count}} skill(s) from {{target}}",
+      "batchUndeploySummary": "Undeploy summary for {{target}}: {{removed}} removed, {{skipped}} not deployed, {{failed}} protected/failed",
+      "batchUndeployTitle": "Undeploy {{count}} Skill(s) from Target",
+      "deployedCountRatio": "{{deployed}}/{{total}} deployed",
+      "modeTabsLabel": "Batch target action",
+      "outcomeNotDeployed": "Not deployed to this target",
+      "outcomeRemoved": "Removed",
+      "preflightErrorFallback": "Could not check target for frontmatter name collisions.",
+      "preflightErrorTitle": "Collision preflight check failed for {{target}}",
+      "relink": "Re-link",
+      "relinkedToast": "Re-linked {{skill}} on {{target}} to library",
+      "removedMissingToast": "Removed missing deployment record for {{skill}} on {{target}}",
+      "sharedNotEnabled": "Shared (~/.agents/skills) target is not enabled.",
+      "undeployFromTarget": "Undeploy from Target ({{count}})",
+      "undeploySelected": "Undeploy ({{count}})"
+    },
+    "reachability": {
+      "offline": "Offline",
+      "unknown": "Unknown"
     }
   },
   "syncInbox": {
@@ -1917,7 +1948,8 @@
     },
     "removedBrokenLinkToast": "Removed broken link {{path}}",
     "scanReasonPartialCount": "{{count}} partial walk",
-    "scanReasonStaleCount": "{{count}} superseded"
+    "scanReasonStaleCount": "{{count}} superseded",
+    "brokenLinkProtectedFallback": "Protected broken link cannot be removed automatically."
   },
   "workspaceInstances": {
     "addForm": {
@@ -2081,7 +2113,9 @@
       "shadowedBy": "Shadowed by {{path}}",
       "linkTarget": "Link -> {{target}}",
       "emptyFiltered": "No skill entries match the current filter.",
-      "emptySurface": "No skills were found in this surface's read-set."
+      "emptySurface": "No skills were found in this surface's read-set.",
+      "alsoLoadedFrom": "Also loaded from {{path}}",
+      "coexistsWithUser": "Coexists with user skill at {{path}}"
     },
     "status": {
       "active": "Active",
@@ -2110,7 +2144,8 @@
       "thirdParty": "Third-Party",
       "libraryMatch": "Library Match",
       "libraryDiverged": "Library Diverged",
-      "unmanaged": "Unmanaged"
+      "unmanaged": "Unmanaged",
+      "staleDbRecord": "Stale DB Record"
     },
     "remediation": {
       "undeploy": "Undeploy",
@@ -2128,7 +2163,23 @@
       "shadowedLabel": "Shadowed Path (Ignored)",
       "copyPath": "Copy Path",
       "copied": "Path copied to clipboard.",
-      "copyFailed": "Could not copy path."
+      "copyFailed": "Could not copy path.",
+      "duplicateTitle": "Both Copies Loaded · {{name}}",
+      "duplicateDescription": "This surface loads all duplicate copies sharing this frontmatter name into the session prompt.",
+      "firstLoadedLabel": "First Loaded Copy",
+      "alsoLoadedLabel": "Also Loaded Copy",
+      "coexistTitle": "Coexisting Namespaced Skill · {{name}}",
+      "coexistDescription": "Vendor skills are namespaced on this surface and coexist alongside the user-root copy in {{root}}.",
+      "userCopyLabel": "User Root Copy",
+      "vendorCopyLabel": "Namespaced Vendor Copy",
+      "dmiWinnerTitle": "Shadowed by DMI-Hidden Winner · {{name}}",
+      "dmiWinnerDescription": "A higher-precedence skill with disable-model-invocation: true claimed this frontmatter name first, shadowing the copy in {{root}}.",
+      "dmiWinnerLabel": "Winning Path (Hidden · DMI)",
+      "comparing": "Comparing SKILL.md files...",
+      "compareFailed": "Could not compare SKILL.md files.",
+      "identicalContent": "Identical SKILL.md content",
+      "differentContent": "Different SKILL.md content",
+      "missingFile": "SKILL.md not found at this path."
     },
     "overrides": {
       "title": "Configure Surfaces & Budget Overrides",
@@ -2154,7 +2205,9 @@
       "saveFailed": "Failed to save surface overrides.",
       "resetOne": "Surface overrides reset to defaults.",
       "resetAll": "All surface overrides reset to defaults.",
-      "resetFailed": "Failed to reset surface overrides."
+      "resetFailed": "Failed to reset surface overrides.",
+      "loadErrorTitle": "Could not load current surface overrides",
+      "loadErrorSaveBlocked": "Saving is disabled until configuration loads successfully so existing overrides are never overwritten."
     },
     "toasts": {
       "reconciled": "Reconciled {{checked}} deployment pointers ({{updated}} updated).",
@@ -2162,7 +2215,10 @@
       "forgotten": "Forgot deployment record for {{skill}} (disk untouched).",
       "relinked": "Re-linked {{skill}} to target.",
       "brokenLinkRemoved": "Removed broken link for {{skill}}.",
-      "targetScanned": "Scanned {{target}}."
+      "targetScanned": "Scanned {{target}}.",
+      "targetScanOffline": "Skipped {{target}}: target is offline ({{reason}}).",
+      "targetScanPartial": "Partially scanned {{target}} ({{reason}}).",
+      "reconciledWithWarnings": "Reconciled {{checked}} deployment pointers ({{updated}} updated), with {{skipped}} skipped target(s) and {{warnings}} warning(s): {{details}}"
     },
     "errors": {
       "bannerTitle": "Could not load effective-load report",
