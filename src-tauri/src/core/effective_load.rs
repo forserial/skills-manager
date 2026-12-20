@@ -5911,11 +5911,11 @@ fn scan_user_dir_non_waking(
             continue;
         }
 
-        let rel_path = if depth == 0 && !name.contains('\\') && !name.contains('/') {
+        let rel_path = if depth == 0 && !name.contains('/') && (!cfg!(windows) || !name.contains('\\')) {
             name
         } else {
             match path.strip_prefix(root) {
-                Ok(rel) => target_registry::normalize_relative_path(&rel.to_string_lossy()),
+                Ok(rel) => normalize_relative_path_for_os(&rel.to_string_lossy(), cfg!(windows)),
                 Err(_) => continue,
             }
         };
@@ -6348,7 +6348,9 @@ fn scan_linked_skill_subskills(
             SkillMdProbe::Found(skill_md, skill_md_stat) => {
                 let logical_entry_path = link_entry_path.join("subskills").join(&name);
                 let rel_path = match logical_entry_path.strip_prefix(root) {
-                    Ok(rel) => target_registry::normalize_relative_path(&rel.to_string_lossy()),
+                    Ok(rel) => {
+                        normalize_relative_path_for_os(&rel.to_string_lossy(), cfg!(windows))
+                    }
                     Err(_) => continue,
                 };
                 let child_id = skill_identity::physical_dir_id_validated(&valid_child);
@@ -6434,6 +6436,132 @@ fn is_path_sep_for_os(byte: u8, is_windows: bool) -> bool {
     } else {
         byte == b'/'
     }
+}
+
+/// Platform-accurate relative path normalization preserving literal `\` bytes
+/// inside POSIX filename components while normalizing `\` -> `/` on Windows
+/// (`CODEX-W8-W3-3`).
+fn normalize_relative_path_for_os(rel: &str, is_windows: bool) -> String {
+    let trimmed = rel.trim();
+    if is_windows {
+        return target_registry::normalize_relative_path(trimmed);
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+fn normalize_relative_path_cow_for_os<'a>(
+    rel: &'a str,
+    is_windows: bool,
+) -> std::borrow::Cow<'a, str> {
+    if is_windows {
+        return target_registry::normalize_relative_path_cow(rel);
+    }
+    if !rel.is_empty()
+        && rel.trim() == rel
+        && !rel.starts_with('/')
+        && !rel.ends_with('/')
+        && !rel.contains("//")
+        && rel != "."
+        && !rel.starts_with("./")
+        && !rel.ends_with("/.")
+        && !rel.contains("/./")
+    {
+        std::borrow::Cow::Borrowed(rel)
+    } else {
+        std::borrow::Cow::Owned(normalize_relative_path_for_os(rel, false))
+    }
+}
+
+/// Exact suffix match for an aliased root comparing the candidate's ACTUAL
+/// path suffix below `validated_root_prefix` against the stored path suffix
+/// below any verified root alias (`CODEX-W8-W3-3`). Never folds case and
+/// preserves literal `\` bytes on POSIX.
+fn matches_entry_exact_for_os(
+    validated_root_prefix: &str,
+    alias_prefixes: &[String],
+    entry_path: &Path,
+    stored_path: &Path,
+    is_windows: bool,
+) -> bool {
+    if entry_path == stored_path {
+        return true;
+    }
+    if !alias_prefixes.is_empty() {
+        // Fast raw-byte slice match (`memcmp` only, zero UTF-8 conversion
+        // or heap allocations) for aliased roots such as macOS `/var -> /private/var`,
+        // Windows 8.3 short paths, or home junctions/symlinks.
+        let val_prefix_bytes = validated_root_prefix.as_bytes();
+        let entry_raw = entry_path.as_os_str().as_encoded_bytes();
+        if !val_prefix_bytes.is_empty()
+            && val_prefix_bytes != b"/"
+            && entry_raw.len() > val_prefix_bytes.len() + 1
+            && &entry_raw[..val_prefix_bytes.len()] == val_prefix_bytes
+            && is_path_sep_for_os(entry_raw[val_prefix_bytes.len()], is_windows)
+        {
+            let entry_tail = &entry_raw[val_prefix_bytes.len() + 1..];
+            let stored_raw = stored_path.as_os_str().as_encoded_bytes();
+            for alias in alias_prefixes {
+                let alias_bytes = alias.as_bytes();
+                if stored_raw.len() == alias_bytes.len() + 1 + entry_tail.len()
+                    && is_path_sep_for_os(stored_raw[alias_bytes.len()], is_windows)
+                    && &stored_raw[..alias_bytes.len()] == alias_bytes
+                    && &stored_raw[alias_bytes.len() + 1..] == entry_tail
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let entry_lossy = entry_path.to_string_lossy();
+    let stored_lossy = stored_path.to_string_lossy();
+    if paths_lexically_exact_same_for_os(entry_lossy.as_ref(), stored_lossy.as_ref(), is_windows) {
+        return true;
+    }
+    if alias_prefixes.is_empty() {
+        return false;
+    }
+    let Some(entry_tail) = strip_exact_codepoint_root_prefix_for_os(
+        entry_lossy.as_ref(),
+        validated_root_prefix,
+        is_windows,
+    ) else {
+        return false;
+    };
+    let entry_tail_bytes = entry_tail.as_bytes();
+    for alias in alias_prefixes {
+        let Some(stored_tail) =
+            strip_exact_codepoint_root_prefix_for_os(stored_lossy.as_ref(), alias, is_windows)
+        else {
+            continue;
+        };
+        let stored_tail_bytes = stored_tail.as_bytes();
+        if stored_tail_bytes.len() != entry_tail_bytes.len() {
+            continue;
+        }
+        let tail_matches = if is_windows {
+            stored_tail_bytes
+                .iter()
+                .zip(entry_tail_bytes.iter())
+                .all(|(&a, &b)| {
+                    let na = if a == b'\\' { b'/' } else { a };
+                    let nb = if b == b'\\' { b'/' } else { b };
+                    na == nb
+                })
+        } else {
+            stored_tail_bytes == entry_tail_bytes
+        };
+        if tail_matches {
+            return true;
+        }
+    }
+    false
 }
 
 fn strip_verbatim_slice_for_os(raw: &str, is_windows: bool) -> &str {
@@ -6563,6 +6691,7 @@ impl IndexSlot {
 /// (`CODEX-W8-W2-18`, `CODEX-W8-W2-5`).
 struct RootRowIndex<'a> {
     validated_root: &'a Path,
+    validated_root_prefix: String,
     alias_prefixes: Vec<String>,
     case_insensitive: bool,
     deployments: &'a [(&'a DeploymentRecord, PathBuf)],
@@ -6589,6 +6718,8 @@ impl<'a> RootRowIndex<'a> {
         target_entries: &'a [&'a TargetEntryRecord],
         case_insensitive: bool,
     ) -> Self {
+        let validated_root_prefix =
+            strip_verbatim_slice(&validated_root.to_string_lossy()).to_string();
         let alias_prefixes: Vec<String> = verified_root_aliases
             .iter()
             .filter_map(|p| {
@@ -6601,7 +6732,7 @@ impl<'a> RootRowIndex<'a> {
             HashMap::with_capacity(deployments.len());
         let mut dep_needs_case_fold = false;
         for (idx, (dep, _)) in deployments.iter().enumerate() {
-            let norm = target_registry::normalize_relative_path_cow(&dep.relative_path);
+            let norm = normalize_relative_path_cow_for_os(&dep.relative_path, cfg!(windows));
             if !dep_needs_case_fold && norm.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii())
             {
                 dep_needs_case_fold = true;
@@ -6616,7 +6747,7 @@ impl<'a> RootRowIndex<'a> {
             HashMap::with_capacity(target_entries.len());
         let mut te_needs_case_fold = false;
         for (idx, te) in target_entries.iter().enumerate() {
-            let norm = target_registry::normalize_relative_path_cow(&te.relative_path);
+            let norm = normalize_relative_path_cow_for_os(&te.relative_path, cfg!(windows));
             if !te_needs_case_fold && norm.bytes().any(|b| b.is_ascii_uppercase() || !b.is_ascii()) {
                 te_needs_case_fold = true;
             }
@@ -6628,6 +6759,7 @@ impl<'a> RootRowIndex<'a> {
 
         Self {
             validated_root,
+            validated_root_prefix,
             alias_prefixes,
             case_insensitive,
             deployments,
@@ -6674,62 +6806,16 @@ impl<'a> RootRowIndex<'a> {
     /// `validated_root` without per-skill OS ancestor walks or heap allocations
     /// when the row was persisted through a verified root alias (e.g. macOS
     /// `/var -> /private/var`, Windows 8.3 short paths, or a home
-    /// junction/symlink) and its relative tail matches `relative_path`
-    /// case-sensitively.
-    fn matches_entry_exact(&self, entry_path: &Path, relative_path: &str, stored_path: &Path) -> bool {
-        if entry_path == stored_path {
-            return true;
-        }
-        let rel_bytes = relative_path.as_bytes();
-        if !self.alias_prefixes.is_empty() {
-            // Fast raw-byte slice match (`memcmp` only, zero UTF-8 conversion
-            // or per-byte closures in debug builds) for aliased roots such as
-            // macOS `/var -> /private/var`, Windows 8.3 short paths, or home
-            // junctions/symlinks.
-            let stored_raw = stored_path.as_os_str().as_encoded_bytes();
-            for alias in &self.alias_prefixes {
-                let alias_bytes = alias.as_bytes();
-                if stored_raw.len() == alias_bytes.len() + 1 + rel_bytes.len()
-                    && is_path_sep_for_os(stored_raw[alias_bytes.len()], cfg!(windows))
-                    && &stored_raw[..alias_bytes.len()] == alias_bytes
-                    && &stored_raw[alias_bytes.len() + 1..] == rel_bytes
-                {
-                    return true;
-                }
-            }
-        }
-        if paths_lexically_exact_same(entry_path, stored_path) {
-            return true;
-        }
-        if self.alias_prefixes.is_empty() {
-            return false;
-        }
-        let stored_lossy = stored_path.to_string_lossy();
-        for alias in &self.alias_prefixes {
-            let Some(tail) = strip_exact_codepoint_root_prefix_for_os(
-                stored_lossy.as_ref(),
-                alias,
-                cfg!(windows),
-            ) else {
-                continue;
-            };
-            let tail_bytes = tail.as_bytes();
-            if tail_bytes.len() != rel_bytes.len() {
-                continue;
-            }
-            let tail_matches = if cfg!(windows) {
-                tail_bytes.iter().zip(rel_bytes.iter()).all(|(&a, &b)| {
-                    let na = if a == b'\\' { b'/' } else { a };
-                    na == b
-                })
-            } else {
-                tail_bytes == rel_bytes
-            };
-            if tail_matches {
-                return true;
-            }
-        }
-        false
+    /// junction/symlink) and the candidate's actual suffix below `validated_root`
+    /// matches the stored suffix below the verified alias (`CODEX-W8-W3-3`).
+    fn matches_entry_exact(&self, entry_path: &Path, stored_path: &Path) -> bool {
+        matches_entry_exact_for_os(
+            &self.validated_root_prefix,
+            &self.alias_prefixes,
+            entry_path,
+            stored_path,
+            cfg!(windows),
+        )
     }
 
     fn resolve_direct_child_under_validated_root(&self, stored_path: &Path) -> Option<PathBuf> {
@@ -6814,7 +6900,7 @@ impl<'a> RootRowIndex<'a> {
             let mut needs_phys_fallback = false;
             for &idx in indices {
                 let (dep, dep_path) = &self.deployments[idx];
-                if self.matches_entry_exact(entry_path, relative_path, dep_path) {
+                if self.matches_entry_exact(entry_path, dep_path) {
                     if primary_target_id.is_some_and(|pid| dep.target_id == pid) {
                         return Some(&self.deployments[idx]);
                     }
@@ -6833,7 +6919,7 @@ impl<'a> RootRowIndex<'a> {
                 let cloned = indices.to_vec();
                 for idx in cloned {
                     let (dep, dep_path) = &self.deployments[idx];
-                    let confirmed = self.matches_entry_exact(entry_path, relative_path, dep_path)
+                    let confirmed = self.matches_entry_exact(entry_path, dep_path)
                         || {
                             let cand_id = Self::candidate_phys_id(entry_path, candidate_phys_cache);
                             match (cand_id, self.dep_phys_id(idx)) {
@@ -6926,7 +7012,7 @@ impl<'a> RootRowIndex<'a> {
             for &idx in indices {
                 let te = self.target_entries[idx];
                 let te_path = Path::new(&te.found_path);
-                if self.matches_entry_exact(entry_path, relative_path, te_path) {
+                if self.matches_entry_exact(entry_path, te_path) {
                     return Some(te);
                 }
                 needs_phys_fallback = true;
@@ -7327,8 +7413,9 @@ fn scan_vendor_dir_bounded(
                                     .strip_prefix(base_root)
                                     .ok()
                                     .map(|r| {
-                                        target_registry::normalize_relative_path(
+                                        normalize_relative_path_for_os(
                                             &r.to_string_lossy(),
+                                            cfg!(windows),
                                         )
                                     })
                                     .unwrap_or_else(|| name.clone());
@@ -7359,7 +7446,10 @@ fn scan_vendor_dir_bounded(
                                 .strip_prefix(base_root)
                                 .ok()
                                 .map(|r| {
-                                    target_registry::normalize_relative_path(&r.to_string_lossy())
+                                    normalize_relative_path_for_os(
+                                        &r.to_string_lossy(),
+                                        cfg!(windows),
+                                    )
                                 })
                                 .unwrap_or_else(|| name.clone());
                             push_vendor_entry(
@@ -14743,6 +14833,160 @@ stamp = 2026-12-19T08:30Z
             "C:/Users/dev/root/skill",
             true
         ));
+
+        // Relative-path normalizer & alias fast-path suffix matcher (`CODEX-W8-W3-3`):
+        // on POSIX, direct child `a\b` stays `a\b` and NEVER matches nested `a/b`.
+        assert_eq!(normalize_relative_path_for_os(r"a\b", false), r"a\b");
+        assert_eq!(normalize_relative_path_for_os("a/b", false), "a/b");
+        assert_eq!(normalize_relative_path_for_os(r"dir/a\b", false), r"dir/a\b");
+        assert_eq!(normalize_relative_path_for_os(r"a\b", true), "a/b");
+        assert_eq!(normalize_relative_path_cow_for_os(r"a\b", false).as_ref(), r"a\b");
+
+        let posix_aliases = vec!["/alias/root".to_string()];
+        assert!(
+            !matches_entry_exact_for_os(
+                "/real/root",
+                &posix_aliases,
+                Path::new(r"/real/root/a\b"),
+                Path::new("/alias/root/a/b"),
+                false
+            ),
+            "POSIX direct child `a\\b` must NEVER match nested stored `/alias/root/a/b`"
+        );
+        assert!(
+            !matches_entry_exact_for_os(
+                "/real/root",
+                &posix_aliases,
+                Path::new("/real/root/a/b"),
+                Path::new(r"/alias/root/a\b"),
+                false
+            ),
+            "POSIX nested child `a/b` must NEVER match literal stored `/alias/root/a\\b`"
+        );
+        assert!(matches_entry_exact_for_os(
+            "/real/root",
+            &posix_aliases,
+            Path::new(r"/real/root/a\b"),
+            Path::new(r"/alias/root/a\b"),
+            false
+        ));
+        assert!(matches_entry_exact_for_os(
+            "/real/root",
+            &posix_aliases,
+            Path::new("/real/root/a/b"),
+            Path::new("/alias/root/a/b"),
+            false
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w3_r3_posix_literal_backslash_child_does_not_match_nested_deployment_under_aliased_root() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let real_root = scratch.path().join("real-codex-skills");
+        let alias_root = scratch.path().join("alias-codex-skills");
+        let literal_child = real_root.join(r"a\b");
+        let nested_child = real_root.join("a").join("b");
+        fs::create_dir_all(&literal_child).unwrap();
+        fs::create_dir_all(&nested_child).unwrap();
+        std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
+
+        write_skill(&literal_child, "literal-backslash-skill", "direct child with backslash", "");
+        write_skill(&nested_child, "nested-slash-skill", "nested skill a/b", "");
+
+        let central_dir = scratch.path().join("central-nested");
+        write_skill(&central_dir, "nested-slash-skill", "nested skill a/b", "");
+        let skill = SkillRecord {
+            id: "sk-nested-ab".to_string(),
+            name: "nested-slash-skill".to_string(),
+            description: Some("nested skill a/b".to_string()),
+            source_type: "local".to_string(),
+            source_ref: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: central_dir.to_string_lossy().to_string(),
+            content_hash: None,
+            created_at: 1,
+            updated_at: 1,
+            last_sync_at: None,
+            last_seen_at: None,
+            status: "ok".to_string(),
+            update_status: "local_only".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        };
+        store.upsert_skill(&skill).unwrap();
+
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:codex".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "codex".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Codex".to_string(),
+                skills_dir: alias_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-nested-ab".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: "global:codex".to_string(),
+                relative_path: "a/b".to_string(),
+                target_path: alias_root.join("a").join("b").to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let report = evaluate_surface(
+            &store,
+            "codex",
+            &EffectiveLoadOptions {
+                project_id: None,
+                include_vendor_tiers: false,
+            },
+        )
+        .unwrap();
+
+        let literal_entry = report
+            .entries
+            .iter()
+            .find(|e| e.frontmatter_name == "literal-backslash-skill")
+            .expect("literal a\\b skill discovered");
+        assert_eq!(literal_entry.relative_path, r"a\b");
+        assert!(
+            literal_entry.deployment_id.is_none(),
+            "literal a\\b skill must NOT match nested a/b deployment: {literal_entry:?}"
+        );
+
+        let nested_entry = report
+            .entries
+            .iter()
+            .find(|e| e.frontmatter_name == "nested-slash-skill")
+            .expect("nested a/b skill discovered");
+        assert_eq!(nested_entry.relative_path, "a/b");
+        assert_eq!(nested_entry.deployment_id.as_deref(), Some("dep-nested-ab"));
     }
 
     #[test]

@@ -356,6 +356,10 @@ pub fn save_surface_overrides_checked(
 
 /// Reset surface read-set overrides for a single `surface_id`, or clear all overrides
 /// when `surface_id` is `None`.
+///
+/// Executes atomically inside `SkillStore::update_setting` (`BEGIN IMMEDIATE`) so
+/// resetting one surface cannot lose a concurrent override written to a sibling
+/// surface (`CODEX-W8-W3-4`).
 pub fn reset_surface_overrides(store: &SkillStore, surface_id: Option<&str>) -> Result<()> {
     match surface_id {
         Some(id) => {
@@ -363,11 +367,26 @@ pub fn reset_surface_overrides(store: &SkillStore, surface_id: Option<&str>) -> 
             if trimmed.is_empty() || id != trimmed || trimmed.chars().any(char::is_control) {
                 bail!("Invalid surface_id in reset_surface_overrides: {id:?}");
             }
-            let mut overrides = load_surface_overrides(store)?;
-            overrides.remove(trimmed);
-            save_surface_overrides(store, &overrides)
+            store
+                .update_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, |current| {
+                    let mut overrides = match current.as_deref().map(str::trim) {
+                        Some(raw) if !raw.is_empty() => parse_surface_overrides_json(raw)?,
+                        _ => SurfaceOverridesMap::new(),
+                    };
+                    overrides.remove(trimmed);
+                    let serialized = serde_json::to_string(&overrides)
+                        .context("Failed to serialize surface_readset_overrides")?;
+                    Ok::<_, anyhow::Error>((Some(serialized), ()))
+                })??;
+            Ok(())
         }
-        None => store.set_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, "{}"),
+        None => {
+            store
+                .update_setting(SURFACE_READSET_OVERRIDES_SETTING_KEY, |_current| {
+                    Ok::<_, anyhow::Error>((Some("{}".to_string()), ()))
+                })??;
+            Ok(())
+        }
     }
 }
 

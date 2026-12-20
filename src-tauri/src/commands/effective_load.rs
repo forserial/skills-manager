@@ -389,4 +389,67 @@ mod tests {
         assert_eq!(loaded["codex"].ceiling_tokens_override, Some(9_000));
         assert_eq!(loaded["gemini_cli"].hidden, Some(true));
     }
+
+    #[test]
+    fn w3_r3_reset_surface_override_is_atomic_and_preserves_concurrent_sibling_write() {
+        use crate::core::agent_surfaces::SURFACE_READSET_OVERRIDES_SETTING_KEY;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let scratch = Scratch::new();
+        let db_path = scratch.path().join("skills.db");
+        let store = SkillStore::new(&db_path).unwrap();
+
+        let mut initial = SurfaceOverridesMap::new();
+        initial.insert(
+            "codex".to_string(),
+            SurfaceOverrideConfig {
+                hidden: Some(true),
+                ceiling_tokens_override: Some(1_000),
+                extra_read_roots: Vec::new(),
+            },
+        );
+        save_surface_readset_overrides_internal(&store, &initial).unwrap();
+
+        // Hold a BEGIN IMMEDIATE write transaction on a second connection that adds
+        // a sibling surface (`gemini_cli`) while `reset_surface_readset_override_internal`
+        // runs concurrently to reset `codex`. Because reset runs inside `update_setting`
+        // (`BEGIN IMMEDIATE`), it serializes behind the sibling write and preserves it.
+        let (tx_locked, rx_locked) = mpsc::channel();
+        let db_path_writer = db_path.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path_writer).unwrap();
+            conn.busy_timeout(Duration::from_secs(5)).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+            let merged = serde_json::json!({
+                "codex": { "hidden": true, "ceiling_tokens_override": 1000 },
+                "gemini_cli": { "ceiling_tokens_override": 12000 }
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![SURFACE_READSET_OVERRIDES_SETTING_KEY, merged],
+            )
+            .unwrap();
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+
+        rx_locked.recv().unwrap();
+        reset_surface_readset_override_internal(&store, Some("codex")).unwrap();
+        writer.join().unwrap();
+
+        let loaded = agent_surfaces::load_surface_overrides(&store).unwrap();
+        assert!(
+            !loaded.contains_key("codex"),
+            "reset surface must be removed: {loaded:?}"
+        );
+        assert_eq!(
+            loaded.get("gemini_cli").and_then(|c| c.ceiling_tokens_override),
+            Some(12_000),
+            "concurrent sibling override written under BEGIN IMMEDIATE must be preserved: {loaded:?}"
+        );
+    }
 }

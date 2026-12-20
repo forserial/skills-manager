@@ -1763,4 +1763,63 @@ describe("EffectiveLoadView", () => {
       unsubscribe();
     }
   });
+
+  it("derives SurfaceOverridesModal hidden draft exclusively from getSettings snapshot so stale surface list never re-hides Codex on Save (CODEX-W8-W3-4)", async () => {
+    let persistedRaw = "{}";
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_effective_load_surfaces" && args?.includeHidden) {
+        // Stale split read: Codex was hidden just before another writer cleared it.
+        return Promise.resolve(
+          [...SURFACES, HIDDEN_SURFACE].map((s) =>
+            s.surface_id === "codex" ? { ...s, hidden: true } : s
+          )
+        );
+      }
+      if (cmd === "get_settings") {
+        // Authoritative snapshot after the concurrent writer cleared all overrides.
+        return Promise.resolve(persistedRaw);
+      }
+      if (cmd === "save_surface_readset_overrides") {
+        if (args?.checkExpectedRaw && (args?.expectedRawJson ?? null) !== persistedRaw) {
+          return Promise.reject(
+            new Error(
+              "Surface overrides were modified concurrently; reload latest settings before saving"
+            )
+          );
+        }
+        persistedRaw = JSON.stringify(args?.overrides ?? {});
+        return Promise.resolve([...SURFACES, HIDDEN_SURFACE]);
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const node = await renderView("/effective-load");
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="configure-surfaces-btn"]')!
+        .click();
+    });
+    await act(async () => {});
+
+    // Edit an unrelated surface's ceiling and click Save.
+    const ceilingInput = node.querySelector<HTMLInputElement>(
+      '[data-testid="override-ceiling-input"]'
+    )!;
+    await act(async () => {
+      setInputValue(ceilingInput, "20000");
+    });
+
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="save-surface-overrides-btn"]')!
+        .click();
+    });
+    await act(async () => {});
+
+    const saved = JSON.parse(persistedRaw) as Record<string, { hidden?: boolean; ceiling_tokens_override?: number }>;
+    expect(saved.codex?.hidden).toBeFalsy();
+    expect(saved.codex).toBeUndefined();
+    expect(saved.antigravity_cli?.ceiling_tokens_override).toBe(20000);
+  });
 });

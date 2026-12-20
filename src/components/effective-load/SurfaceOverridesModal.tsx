@@ -36,8 +36,10 @@ function buildInitialDrafts(
   const drafts: Record<string, EditableSurfaceDraft> = {};
   for (const surface of surfaces) {
     const existing = overrides[surface.surface_id];
+    // Derive all mutable override fields exclusively from the single atomic
+    // `getSettings()` snapshot backing `loadedRawOverridesJson` (`CODEX-W8-W3-4`).
     drafts[surface.surface_id] = {
-      hidden: existing?.hidden ?? surface.hidden,
+      hidden: Boolean(existing?.hidden ?? false),
       ceilingInput:
         existing?.ceiling_tokens_override !== undefined &&
         existing.ceiling_tokens_override !== null

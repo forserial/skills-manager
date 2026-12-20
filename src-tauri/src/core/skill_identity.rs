@@ -328,14 +328,34 @@ fn match_candidate_via_bounded_parent_aliases(
 ) -> Option<String> {
     const MAX_GUARD_ALIAS_HOPS: usize = 4;
 
-    if target_registry::is_wsl_unc_path(&candidate.to_string_lossy()) {
-        return None;
-    }
+    let check_wsl_policy_lexical = |path_str: &str| -> Option<Option<String>> {
+        if target_registry::is_wsl_unc_path(path_str)
+            || is_any_wsl_path_lexical(path_str).is_some()
+        {
+            return Some(
+                hermes_profiles::ensure_wsl_path_running(path_str)
+                    .err()
+                    .map(|err| format!("{err:#}")),
+            );
+        }
+        None
+    };
 
     let mut current = candidate.to_path_buf();
     let mut hops = 0usize;
 
     loop {
+        // Re-check registered offline roots AND WSL UNC policy at the start of
+        // every traversal step so expanding a local link to a WSL UNC target
+        // never issues any OS filesystem call on the UNC path (`CODEX-W8-W3-17`).
+        let current_str = current.to_string_lossy();
+        if let Some(hit) = matches(&current_str) {
+            return Some(hit);
+        }
+        if let Some(wsl_verdict) = check_wsl_policy_lexical(&current_str) {
+            return wsl_verdict;
+        }
+
         let components: Vec<Component<'_>> = current.components().collect();
         let last_normal_idx = components
             .iter()
@@ -357,8 +377,12 @@ fn match_candidate_via_bounded_parent_aliases(
                     let parent = resolved.clone();
                     resolved.push(seg);
 
-                    if let Some(hit) = matches(&resolved.to_string_lossy()) {
+                    let resolved_str = resolved.to_string_lossy();
+                    if let Some(hit) = matches(&resolved_str) {
                         return Some(hit);
+                    }
+                    if let Some(wsl_verdict) = check_wsl_policy_lexical(&resolved_str) {
+                        return wsl_verdict;
                     }
 
                     let is_last = idx == last_normal_idx
@@ -367,8 +391,17 @@ fn match_candidate_via_bounded_parent_aliases(
                             .all(|c| matches!(c, Component::CurDir));
 
                     let build_canon_with_tail = |base_parent: &Path, tail_comps: &[Component<'_>]| {
-                        let mut base = dunce::canonicalize(base_parent)
-                            .unwrap_or_else(|_| base_parent.to_path_buf());
+                        let base_str = base_parent.to_string_lossy();
+                        let mut base = if base_parent.as_os_str().is_empty()
+                            || target_registry::is_wsl_unc_path(&base_str)
+                            || is_any_wsl_path_lexical(&base_str).is_some()
+                        {
+                            base_parent.to_path_buf()
+                        } else {
+                            record_test_fs_access(base_parent);
+                            dunce::canonicalize(base_parent)
+                                .unwrap_or_else(|_| base_parent.to_path_buf())
+                        };
                         for c in tail_comps {
                             if !matches!(c, Component::CurDir) {
                                 base.push(c);
@@ -389,6 +422,7 @@ fn match_candidate_via_bounded_parent_aliases(
                         return Some(hit);
                     }
 
+                    record_test_fs_access(&resolved);
                     match std::fs::symlink_metadata(&resolved) {
                         Ok(meta) => {
                             let is_link = meta.file_type().is_symlink() || {
@@ -403,6 +437,7 @@ fn match_candidate_via_bounded_parent_aliases(
                                 }
                             };
                             if is_link {
+                                record_test_fs_access(&resolved);
                                 if let Ok(raw_target) = std::fs::read_link(&resolved) {
                                     hops += 1;
                                     if hops > MAX_GUARD_ALIAS_HOPS {
@@ -415,8 +450,14 @@ fn match_candidate_via_bounded_parent_aliases(
                                             rebuilt.push(tail_comp);
                                         }
                                     }
-                                    if let Some(hit) = matches(&rebuilt.to_string_lossy()) {
+                                    let rebuilt_str = rebuilt.to_string_lossy();
+                                    if let Some(hit) = matches(&rebuilt_str) {
                                         return Some(hit);
+                                    }
+                                    if let Some(wsl_verdict) =
+                                        check_wsl_policy_lexical(&rebuilt_str)
+                                    {
+                                        return wsl_verdict;
                                     }
                                     expanded = Some(rebuilt);
                                     break;
@@ -433,7 +474,16 @@ fn match_candidate_via_bounded_parent_aliases(
         }
 
         match expanded {
-            Some(next) => current = next,
+            Some(next) => {
+                let next_str = next.to_string_lossy();
+                if let Some(hit) = matches(&next_str) {
+                    return Some(hit);
+                }
+                if let Some(wsl_verdict) = check_wsl_policy_lexical(&next_str) {
+                    return wsl_verdict;
+                }
+                current = next;
+            }
             None => return None,
         }
     }
@@ -3221,6 +3271,7 @@ mod tests {
             is_offline_or_stopped_wsl_path(&spelling_canonical.to_string_lossy()).is_some(),
             "canonical real_home spelling must match OfflineRootGuard"
         );
+        let wsl_log = FsAccessLogGuard::start();
         assert!(
             is_offline_or_stopped_wsl_path(
                 r"\\wsl.localhost\NeverWakeNestedDistro\home\dev\.hermes\skills\foo"
@@ -3229,8 +3280,75 @@ mod tests {
             "WSL UNC root must match OfflineRootGuard without canonicalization"
         );
         assert!(
-            fs_log.snapshot().is_empty(),
-            "OfflineRootGuard checks must not record probes in FsAccessLogGuard"
+            wsl_log.snapshot().is_empty(),
+            "WSL UNC OfflineRootGuard check must issue 0 FS probes: {:?}",
+            wsl_log.snapshot()
+        );
+        drop(wsl_log);
+
+        let probed = fs_log.snapshot();
+        assert!(
+            !probed.iter().any(|p| {
+                let s = p.to_string_lossy();
+                s.contains("offline-leaf")
+                    || target_registry::is_wsl_unc_path(&s)
+                    || is_any_wsl_path_lexical(&s).is_some()
+            }),
+            "OfflineRootGuard checks must never probe offline roots or WSL UNC paths: {probed:?}"
+        );
+    }
+
+    #[test]
+    fn w3_r3_offline_root_guard_stops_before_wsl_unc_after_local_link_expansion() {
+        let scratch = crate::core::central_repo::Scratch::new();
+        let unrelated_offline = scratch.path().join("unrelated-offline");
+        fs::create_dir_all(&unrelated_offline).unwrap();
+
+        let local_bridge = scratch.path().join("local-wsl-bridge");
+        let wsl_target = Path::new(r"\\wsl.localhost\unregistered-stopped-distro\home\user");
+
+        #[cfg(windows)]
+        {
+            if let Err(err) = std::os::windows::fs::symlink_dir(wsl_target, &local_bridge) {
+                if err.raw_os_error() == Some(1314) {
+                    // Symlink privilege not held on this runner; skip OS-link step.
+                    return;
+                }
+                panic!("failed to create local WSL UNC symlink: {err}");
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(wsl_target, &local_bridge).unwrap();
+        }
+
+        let _guard = OfflineRootGuard::new(vec![unrelated_offline.clone()]);
+        hermes_profiles::set_test_running_wsl_distros(Some(vec![]));
+        let fs_log = FsAccessLogGuard::start();
+
+        let candidate = local_bridge.join("skills").join("foo");
+        let guard_verdict = is_offline_or_stopped_wsl_path(&candidate.to_string_lossy());
+        let resolve_verdict = resolve_path_non_waking(&candidate, false, false);
+        let probed = fs_log.snapshot();
+        hermes_profiles::set_test_running_wsl_distros(None);
+
+        assert!(
+            guard_verdict.is_some(),
+            "expanding local link to stopped WSL UNC must return offline verdict"
+        );
+        assert!(
+            matches!(resolve_verdict, NonWakingPathStatus::UnavailableOffline { .. }),
+            "non-waking resolve through local WSL bridge must fail closed as UnavailableOffline, got: {resolve_verdict:?}"
+        );
+        assert!(
+            !probed.iter().any(|p| {
+                let s = p.to_string_lossy();
+                let lower = s.to_ascii_lowercase();
+                lower.contains("wsl.localhost")
+                    || lower.contains("wsl$")
+                    || target_registry::is_wsl_unc_path(&s)
+            }),
+            "zero filesystem calls may target any WSL UNC path after local link expansion: {probed:?}"
         );
     }
 }

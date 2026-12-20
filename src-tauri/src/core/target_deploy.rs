@@ -1284,17 +1284,37 @@ pub fn list_target_deploy_descriptors(
     Ok(out)
 }
 
-fn link_target_matches_witness(expected: &str, raw_link: &str, clean_link: &str) -> bool {
-    let expected_trimmed = expected.trim();
-    if expected_trimmed == raw_link || expected_trimmed == clean_link {
-        return true;
+fn normalize_witness_path_exact(raw: &str, is_windows: bool) -> String {
+    let trimmed = raw.trim();
+    if is_windows {
+        let cleaned =
+            crate::core::ownership_classifier::clean_link_target_display(Path::new(trimmed));
+        let slashed = cleaned.replace('\\', "/");
+        let is_unc = slashed.starts_with("//");
+        let stripped = slashed.trim_end_matches('/');
+        if stripped.is_empty() {
+            return if is_unc { "//".to_string() } else { "/".to_string() };
+        }
+        let bytes = stripped.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return format!("{stripped}/");
+        }
+        stripped.to_string()
+    } else {
+        let stripped = trimmed.trim_end_matches('/');
+        if stripped.is_empty() && trimmed.starts_with('/') {
+            "/".to_string()
+        } else {
+            stripped.to_string()
+        }
     }
-    let expected_clean = crate::core::ownership_classifier::clean_link_target_display(Path::new(
-        expected_trimmed,
-    ));
-    expected_clean == clean_link
-        || target_registry::same_platform_path(expected_trimmed, raw_link)
-        || target_registry::same_platform_path(&expected_clean, clean_link)
+}
+
+fn link_target_matches_witness(expected: &str, raw_link: &str, clean_link: &str) -> bool {
+    let expected_norm = normalize_witness_path_exact(expected, cfg!(windows));
+    let raw_norm = normalize_witness_path_exact(raw_link, cfg!(windows));
+    let clean_norm = normalize_witness_path_exact(clean_link, cfg!(windows));
+    expected_norm == raw_norm || expected_norm == clean_norm
 }
 
 /// Safely repair a tracked deployment whose on-disk slot is currently a
@@ -1453,13 +1473,18 @@ pub fn relink_tracked_deployment(
         }
     };
 
-    let resolved_link_path = resolve_link_slot(&slot)?;
+    let resolved_link_path = resolve_link_slot(&current_slot)?;
     let resolved_recorded_path = resolve_link_slot(recorded_slot)?;
-    let same_slot = skill_identity::same_physical_entry_non_waking(&current_slot, recorded_slot)
-        || target_registry::same_platform_path(
-            &resolved_link_path.to_string_lossy(),
-            &resolved_recorded_path.to_string_lossy(),
-        );
+    // Fail closed (`CODEX-W8-W3-7`): require affirmative no-follow OS
+    // `PhysicalEntryId` equality for the occupied link slot itself (zero
+    // case-folded path-string fallback).
+    let same_slot = matches!(
+        (
+            skill_identity::physical_entry_id_no_follow(&resolved_recorded_path),
+            skill_identity::physical_entry_id_no_follow(&resolved_link_path),
+        ),
+        (Some(rec_link_id), Some(cur_link_id)) if rec_link_id == cur_link_id
+    );
     if !same_slot {
         return Err(conflict_single(
             recorded_slot,
@@ -1552,6 +1577,30 @@ pub fn relink_tracked_deployment(
                 resolved_path: target_dest,
                 ..
             } => {
+                let expected_dest_path = skill_identity::resolve_link_target_lexical(
+                    &resolved_link_path,
+                    Path::new(expected_link_target),
+                );
+                if let NonWakingPathStatus::Resolved {
+                    resolved_path: expected_resolved,
+                    ..
+                } = skill_identity::resolve_path_non_waking(&expected_dest_path, true, false)
+                {
+                    let live_target_matches = matches!(
+                        (
+                            skill_identity::physical_entry_id_no_follow(&target_dest),
+                            skill_identity::physical_entry_id_no_follow(&expected_resolved),
+                        ),
+                        (Some(live_id), Some(exp_id)) if live_id == exp_id
+                    );
+                    if !live_target_matches {
+                        return Err(conflict_single(
+                            &slot,
+                            "observed link target changed",
+                            "Observed link target changed since inspection; refresh first",
+                        ));
+                    }
+                }
                 if skill_identity::same_physical_entry_non_waking(&target_dest, &central_dir) {
                     return Err(conflict_single(
                         &slot,

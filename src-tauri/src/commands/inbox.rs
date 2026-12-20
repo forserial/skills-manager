@@ -3246,29 +3246,37 @@ pub(crate) fn evaluate_broken_link_removal_eligibility_readonly(
         }
     }
 
-    if let Ok(all_deployments) = skill_identity::list_all_deployments_from_store(store) {
-        let case_insensitive = target_registry::dir_uses_case_insensitive_fs(root_trimmed);
-        for dep in &all_deployments {
-            let same_physical = skill_identity::same_physical_entry_non_waking(
-                Path::new(&dep.target_path),
-                &entry_path,
-            );
-            let same_slot_on_target = dep.target_id == target_id
-                && target_registry::same_target_relative_path(
-                    Some(root_path),
-                    &dep.relative_path,
-                    &rel_path,
-                    case_insensitive,
+    match skill_identity::list_all_deployments_from_store(store) {
+        Ok(all_deployments) => {
+            let case_insensitive = target_registry::dir_uses_case_insensitive_fs(root_trimmed);
+            for dep in &all_deployments {
+                let same_physical = skill_identity::same_physical_entry_non_waking(
+                    Path::new(&dep.target_path),
+                    &entry_path,
                 );
-            if same_physical || same_slot_on_target {
-                return (
-                    false,
-                    Some(
-                        "Slot is owned by a managed deployment; use deployment Re-link, Forget, or Undeploy instead"
-                            .to_string(),
-                    ),
-                );
+                let same_slot_on_target = dep.target_id == target_id
+                    && target_registry::same_target_relative_path(
+                        Some(root_path),
+                        &dep.relative_path,
+                        &rel_path,
+                        case_insensitive,
+                    );
+                if same_physical || same_slot_on_target {
+                    return (
+                        false,
+                        Some(
+                            "Slot is owned by a managed deployment; use deployment Re-link, Forget, or Undeploy instead"
+                                .to_string(),
+                        ),
+                    );
+                }
             }
+        }
+        Err(_) => {
+            return (
+                false,
+                Some("Could not verify deployment ownership; refresh and retry".to_string()),
+            );
         }
     }
 
@@ -11909,6 +11917,87 @@ mod tests {
                 .contains("rescan"),
             "repointed link must include rescan reason, got: {:?}",
             repointed.broken_link_blocked_reason
+        );
+    }
+
+    #[test]
+    fn w3_r3_inbox_broken_link_eligibility_fails_closed_when_deployment_list_errors() {
+        let scratch = central_repo::Scratch::new();
+        fs::create_dir_all(central_repo::base_dir()).unwrap();
+        let db_path = central_repo::db_path();
+        let store = SkillStore::new(&db_path).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let root = scratch.path().join("hermes-ownership-err");
+        fs::create_dir_all(&root).unwrap();
+        let target_id = "instance:hermes:profile:ownerr";
+        let target = DeploymentTargetRecord {
+            id: target_id.to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("profile:ownerr".to_string()),
+            project_id: None,
+            display_name: "Hermes (ownerr)".to_string(),
+            skills_dir: root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_deployment_target(&target).unwrap();
+
+        let gone_dir = scratch.path().join("gone-ownership-err");
+        fs::create_dir_all(&gone_dir).unwrap();
+        let link_slot = root.join("broken-ownerr");
+        create_link_dir(&gone_dir, &link_slot);
+        fs::remove_dir_all(&gone_dir).unwrap();
+
+        scan_deployment_target_internal(&store, target_id).unwrap();
+        let entries = store.list_target_entries(Some(target_id)).unwrap();
+        let entry = entries
+            .iter()
+            .find(|e| e.relative_path == "broken-ownerr")
+            .expect("scanned broken link entry");
+
+        let guard = crate::core::target_sync::TargetProtectionGuard::load(&root)
+            .map_err(|err| format!("{err:#}"));
+
+        // Healthy DB -> eligible for removal.
+        let (can_before, reason_before) = evaluate_broken_link_removal_eligibility_readonly(
+            &store,
+            target_id,
+            &target.skills_dir,
+            entry,
+            Some(guard.as_ref().map_err(String::as_str)),
+        );
+        assert!(can_before, "healthy broken link should be removable: {reason_before:?}");
+        assert!(reason_before.is_none());
+
+        // Break `deployments` queries so `store.list_all_deployments()` returns `Err`.
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn.execute_batch("DROP TABLE deployments;").unwrap();
+        drop(raw_conn);
+
+        // Must fail closed with disabled Remove and clear ownership reason (`CODEX-W8-W3-19`).
+        let (can_after, reason_after) = evaluate_broken_link_removal_eligibility_readonly(
+            &store,
+            target_id,
+            &target.skills_dir,
+            entry,
+            Some(guard.as_ref().map_err(String::as_str)),
+        );
+        assert!(
+            !can_after,
+            "broken link removal eligibility must fail closed when deployment enumeration errors"
+        );
+        assert_eq!(
+            reason_after.as_deref(),
+            Some("Could not verify deployment ownership; refresh and retry")
         );
     }
 }

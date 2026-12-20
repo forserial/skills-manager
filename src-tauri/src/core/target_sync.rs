@@ -516,21 +516,25 @@ pub fn forget_deployment_locked_checked(
         let (cur_anc, cur_tail) = verify_missing_slot(&current_slot, "current target slot")?;
         let (rec_anc, rec_tail) = verify_missing_slot(recorded_slot, "recorded deployment slot")?;
 
-        let cur_joined = cur_anc.join(&cur_tail);
-        let rec_joined = rec_anc.join(&rec_tail);
-        let case_insensitive = target_registry::dir_uses_case_insensitive_fs(&effective_root);
-        let cur_tail_norm = target_registry::normalize_relative_path(&cur_tail.to_string_lossy());
-        let rec_tail_norm = target_registry::normalize_relative_path(&rec_tail.to_string_lossy());
-        let slots_agree = target_registry::same_platform_path(
-            &cur_joined.to_string_lossy(),
-            &rec_joined.to_string_lossy(),
-        ) || (skill_identity::same_physical_dir_root_non_waking(&cur_anc, &rec_anc)
-            && target_registry::same_target_relative_path(
-                Some(&cur_anc),
-                &cur_tail_norm,
-                &rec_tail_norm,
-                case_insensitive,
-            ));
+        // Fail closed (`CODEX-W8-W3-1`): require affirmative OS physical identity
+        // equality of the deepest existing ancestor directories AND component-exact
+        // codepoint equality of their missing tails (zero Unicode/ASCII case-folding,
+        // so distinct NTFS siblings like `Key` vs Kelvin `Key` never equate).
+        let ancestors_agree = matches!(
+            (
+                skill_identity::physical_entry_id_non_waking(&cur_anc),
+                skill_identity::physical_entry_id_non_waking(&rec_anc),
+            ),
+            (Some(cur_anc_id), Some(rec_anc_id)) if cur_anc_id == rec_anc_id
+        );
+        let tails_agree = match (
+            exact_missing_tail_components(&cur_tail),
+            exact_missing_tail_components(&rec_tail),
+        ) {
+            (Some(cur_comps), Some(rec_comps)) => cur_comps == rec_comps,
+            _ => false,
+        };
+        let slots_agree = ancestors_agree && tails_agree;
 
         if !slots_agree {
             return Err(AppError::target_conflict(
@@ -554,6 +558,18 @@ pub fn forget_deployment_locked_checked(
         baseline::forget_deployment_tree(&dep.id);
     }
     Ok(removed)
+}
+
+fn exact_missing_tail_components(tail: &Path) -> Option<Vec<std::ffi::OsString>> {
+    let mut comps = Vec::new();
+    for comp in tail.components() {
+        match comp {
+            std::path::Component::Normal(seg) => comps.push(seg.to_os_string()),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    (!comps.is_empty()).then_some(comps)
 }
 
 fn ensure_target_wsl_running(target: &DeploymentTargetRecord, target_path: &str) -> Result<()> {

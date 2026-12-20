@@ -949,6 +949,235 @@ mod tests {
                 .expect_err("recorded path at root A must refuse when target root is root B");
         assert_eq!(root_mismatch_err.kind, ErrorKind::TargetConflict);
         assert!(store.get_deployment("dep-root-a").unwrap().is_some());
+
+        // Distinguish sibling roots `Key` vs Kelvin `Key` (U+212A) whose lowercase
+        // strings collide on Windows, while STILL accepting a real aliased junction root
+        // (`CODEX-W8-W3-1`).
+        let root_ascii_key = scratch.path().join("Key");
+        let root_kelvin_key = scratch.path().join("\u{212A}ey");
+        fs::create_dir_all(&root_ascii_key).unwrap();
+        if fs::create_dir_all(&root_kelvin_key).is_ok()
+            && crate::core::skill_identity::physical_entry_id_for_test(&root_ascii_key)
+                != crate::core::skill_identity::physical_entry_id_for_test(&root_kelvin_key)
+        {
+            store
+                .upsert_deployment_target(&DeploymentTargetRecord {
+                    id: global_id.clone(),
+                    kind: TargetKind::GlobalAgent,
+                    agent_key: "claude_code".to_string(),
+                    instance_key: None,
+                    project_id: None,
+                    display_name: "Claude Code".to_string(),
+                    skills_dir: root_kelvin_key.to_string_lossy().to_string(),
+                    disabled_dir: None,
+                    recursive_scan: false,
+                    sync_mode_override: None,
+                    auto_link_identical: false,
+                    discovery_source: "builtin".to_string(),
+                    enabled: true,
+                    hidden: false,
+                    created_at: 1,
+                    updated_at: 2,
+                })
+                .unwrap();
+
+            let recorded_under_ascii = root_ascii_key.join("skill-a");
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: "dep-kelvin-mismatch".to_string(),
+                    skill_id: skill.id.clone(),
+                    target_id: global_id.clone(),
+                    relative_path: "skill-a".to_string(),
+                    target_path: recorded_under_ascii.to_string_lossy().to_string(),
+                    mode: "symlink".to_string(),
+                    enabled: true,
+                    status: "missing".to_string(),
+                    synced_at: Some(100),
+                    last_error: None,
+                    source_hash: skill.content_hash.clone(),
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+
+            let kelvin_err =
+                forget_deployment_db_only_internal(&store, "dep-kelvin-mismatch", false, true)
+                    .expect_err("Key vs Kelvin Key sibling roots must refuse with TargetConflict");
+            assert_eq!(kelvin_err.kind, ErrorKind::TargetConflict);
+            assert!(store.get_deployment("dep-kelvin-mismatch").unwrap().is_some());
+        }
+
+        // Aliased junction/symlink root pointing to the same physical dir with identical
+        // absent tail `["skill-a"]` MUST succeed.
+        let alias_skill = seed_skill(&store, "alias-forget", "alias-forget");
+        let real_root = scratch.path().join("real-forget-root");
+        let alias_root = scratch.path().join("alias-forget-root");
+        fs::create_dir_all(&real_root).unwrap();
+        make_dir_link_for_test(&real_root, &alias_root);
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: global_id.clone(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: alias_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 3,
+            })
+            .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-alias-match".to_string(),
+                skill_id: alias_skill.id.clone(),
+                target_id: global_id.clone(),
+                relative_path: "skill-a".to_string(),
+                target_path: real_root.join("skill-a").to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "missing".to_string(),
+                synced_at: Some(100),
+                last_error: None,
+                source_hash: alias_skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        let forgotten = forget_deployment_db_only_internal(&store, "dep-alias-match", false, true)
+            .expect("aliased root sharing physical ancestor ID and exact missing tail must succeed");
+        assert!(forgotten.is_some());
+        assert!(store.get_deployment("dep-alias-match").unwrap().is_none());
+    }
+
+    #[test]
+    fn w3_r3_relink_tracked_deployment_refuses_kelvin_sibling_slot_and_repointed_destination() {
+        use crate::core::error::ErrorKind;
+        use crate::core::target_registry::{DeploymentTargetRecord, TargetKind};
+
+        let scratch = central_repo::Scratch::new();
+        fs::create_dir_all(central_repo::base_dir()).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+
+        let skill = seed_skill(&store, "kelvin-relink", "kelvin-relink");
+        let root_ascii_key = scratch.path().join("Key");
+        let root_kelvin_key = scratch.path().join("\u{212A}ey");
+        fs::create_dir_all(&root_ascii_key).unwrap();
+        if fs::create_dir_all(&root_kelvin_key).is_err()
+            || crate::core::skill_identity::physical_entry_id_for_test(&root_ascii_key)
+                == crate::core::skill_identity::physical_entry_id_for_test(&root_kelvin_key)
+        {
+            return;
+        }
+
+        let dest_parent = scratch.path().join("dest");
+        let dest_ascii_key = dest_parent.join("Key");
+        let dest_kelvin_key = dest_parent.join("\u{212A}ey");
+        fs::create_dir_all(&dest_ascii_key).unwrap();
+        fs::create_dir_all(&dest_kelvin_key).unwrap();
+        fs::write(dest_ascii_key.join("SKILL.md"), "---\nname: kelvin-relink\n---\n").unwrap();
+        fs::write(dest_kelvin_key.join("SKILL.md"), "---\nname: kelvin-relink\n---\n").unwrap();
+
+        let slot_ascii = root_ascii_key.join("skill-a");
+        let slot_kelvin = root_kelvin_key.join("skill-a");
+        make_dir_link_for_test(&dest_ascii_key, &slot_ascii);
+        make_dir_link_for_test(&dest_ascii_key, &slot_kelvin);
+
+        let target_id = "global:claude_code".to_string();
+        let make_target = |dir: &Path| DeploymentTargetRecord {
+            id: target_id.clone(),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "claude_code".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Claude Code".to_string(),
+            skills_dir: dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: None,
+            auto_link_identical: false,
+            discovery_source: "builtin".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // Case 1: Deployment recorded at `Key/skill-a`, target reconfigured to `Key`,
+        // where `Key/skill-a` is a distinct physical link pointing to the same foreign dir.
+        store
+            .upsert_deployment_target(&make_target(&root_kelvin_key))
+            .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-kelvin-slot".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: target_id.clone(),
+                relative_path: "skill-a".to_string(),
+                target_path: slot_ascii.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "foreign_replaced".to_string(),
+                synced_at: Some(50),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let dest_ascii_str = dest_ascii_key.to_string_lossy().to_string();
+        let slot_err = relink_tracked_deployment_internal(
+            &store,
+            "dep-kelvin-slot",
+            Some(&dest_ascii_str),
+            Some(false),
+        )
+        .expect_err("distinct physical links under Key vs Key must refuse relink");
+        assert_eq!(slot_err.kind, ErrorKind::TargetConflict);
+        assert_eq!(
+            crate::core::ownership_classifier::clean_link_target_display(
+                &fs::read_link(&slot_ascii).unwrap()
+            ),
+            dest_ascii_str
+        );
+        assert_eq!(
+            crate::core::ownership_classifier::clean_link_target_display(
+                &fs::read_link(&slot_kelvin).unwrap()
+            ),
+            dest_ascii_str
+        );
+
+        // Case 2: Link under `Key/skill-a` was repointed from `dest/Key` to `dest/Key`
+        // after inspection; witness still says `dest/Key` -> MUST refuse with TargetConflict!
+        store
+            .upsert_deployment_target(&make_target(&root_ascii_key))
+            .unwrap();
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&slot_ascii);
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(&slot_ascii);
+        make_dir_link_for_test(&dest_kelvin_key, &slot_ascii);
+
+        let dest_kelvin_str = dest_kelvin_key.to_string_lossy().to_string();
+        let witness_err = relink_tracked_deployment_internal(
+            &store,
+            "dep-kelvin-slot",
+            Some(&dest_ascii_str),
+            Some(false),
+        )
+        .expect_err("link repointed from dest/Key to dest/Key must refuse relink");
+        assert_eq!(witness_err.kind, ErrorKind::TargetConflict);
+        assert_eq!(
+            crate::core::ownership_classifier::clean_link_target_display(
+                &fs::read_link(&slot_ascii).unwrap()
+            ),
+            dest_kelvin_str
+        );
     }
 
     #[test]
