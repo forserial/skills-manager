@@ -28,6 +28,10 @@ import {
 } from "../../lib/presetBindingsApi";
 import { getPresetIconOption } from "../../lib/presetIcons";
 import { getErrorMessage } from "../../lib/error";
+import {
+  notifyPresetBindingsChanged,
+  onPresetBindingsChanged,
+} from "../../lib/presetStatus";
 
 export type PresetMembershipFilter = "all" | "direct" | "inherited";
 
@@ -186,13 +190,9 @@ export function PresetCompositionHeader({
   }, [presetId, compositionSignature, fetchComposition]);
 
   useEffect(() => {
-    const onBindingsChanged = () => {
+    return onPresetBindingsChanged(() => {
       setReloadNonce((n) => n + 1);
-    };
-    window.addEventListener("skills-manager:preset-bindings-changed", onBindingsChanged);
-    return () => {
-      window.removeEventListener("skills-manager:preset-bindings-changed", onBindingsChanged);
-    };
+    });
   }, []);
 
   useEffect(() => {
@@ -271,6 +271,7 @@ export function PresetCompositionHeader({
     try {
       await addPresetInclude(preset.id, childId);
       await onCompositionMutated();
+      notifyPresetBindingsChanged();
       setReloadNonce((n) => n + 1);
     } catch (error) {
       const message = getErrorMessage(
@@ -295,6 +296,7 @@ export function PresetCompositionHeader({
     try {
       await removePresetInclude(preset.id, childId);
       await onCompositionMutated();
+      notifyPresetBindingsChanged();
       setReloadNonce((n) => n + 1);
     } catch (error) {
       const message = getErrorMessage(

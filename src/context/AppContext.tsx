@@ -7,6 +7,7 @@ import i18n from "../i18n";
 import { applyTextSize } from "../lib/textScale";
 import { toast } from "sonner";
 import { useEvaluationRuns, type EvaluationContextState } from "./useEvaluationRuns";
+import { onPresetBindingsChanged } from "../lib/presetStatus";
 
 interface AppState extends EvaluationContextState {
   presets: Preset[];
@@ -203,13 +204,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [presets.length, viewedPreset, viewedPresetId]);
 
   useEffect(() => {
-    const onPresetBindingsChanged = () => {
+    return onPresetBindingsChanged(() => {
       void refreshPresets();
-    };
-    window.addEventListener("skills-manager:preset-bindings-changed", onPresetBindingsChanged);
-    return () => {
-      window.removeEventListener("skills-manager:preset-bindings-changed", onPresetBindingsChanged);
-    };
+    });
   }, [refreshPresets]);
 
   useEffect(() => {

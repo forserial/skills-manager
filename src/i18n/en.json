@@ -2396,5 +2396,82 @@
     "unifiedScan": {
       "note": "Scans reachable registered targets only; bundled, ignored, external-owned, and stopped WSL entries are excluded."
     }
+  },
+  "presetComposition": {
+    "countsStrip": "Effective: {{effective}} · Direct: {{direct}} · Inherited: {{inherited}}",
+    "membershipFilterGroup": "Filter preset membership",
+    "filterAll": "All ({{count}})",
+    "filterDirect": "Direct ({{count}})",
+    "filterInherited": "Inherited ({{count}})",
+    "includesLabel": "Includes:",
+    "noIncludes": "None",
+    "includePresetButton": "Include preset",
+    "noEligibleIncludes": "No eligible presets to include.",
+    "removeIncludeAria": "Remove included preset {{name}}",
+    "includedByLabel": "Included by:",
+    "boundTargetsLabel": "Bound targets:",
+    "openWorkspace": "Manage in Workspace",
+    "sidebarCountTooltip": "{{effective}} effective ({{direct}} direct + {{inherited}} inherited)",
+    "boundTargetsTooltip": "Bound to {{count}} target(s)",
+    "viaPreset": "via {{preset}}",
+    "alsoViaPreset": "+ via {{preset}}",
+    "inheritedToggleHint": "Inherited via {{preset}} — edit membership in that preset",
+    "targetStatus": {
+      "offline": "Offline",
+      "inSync": "in sync",
+      "missing": "{{count}} missing",
+      "excludedPresent": "{{count}} excluded deployed",
+      "blocked": "{{count}} blocked",
+      "adHocExtra": "+{{count}} ad-hoc"
+    },
+    "errors": {
+      "addIncludeFailed": "Could not include preset.",
+      "removeIncludeFailed": "Could not remove included preset."
+    },
+    "deleteImpact": {
+      "title": "Delete preset \"{{name}}\"?",
+      "loading": "Checking parent presets and bound targets...",
+      "previewError": "Could not inspect delete impact.",
+      "retryPreview": "Retry check",
+      "parentsHeading": "Included by {{count}} preset(s)",
+      "parentsDescription": "Their include link to this preset will be removed, reducing their inherited skills.",
+      "targetsHeading": "Bound to {{count}} target(s)",
+      "targetsDescription": "Target bindings to this preset will be removed, while existing deployed skill files on disk remain untouched.",
+      "cleanConfirm": "No other presets include \"{{name}}\" and no targets are bound to it. Deleting this preset will not remove any skill files from your library or targets.",
+      "deleteError": "Failed to delete preset."
+    }
+  },
+  "extractCore": {
+    "button": "Extract Core…",
+    "title": "Extract Shared Core Preset",
+    "subtitle": "Move shared direct skills into a new base preset and include it from the selected presets without changing their effective skills.",
+    "needTwoPresets": "Create at least two presets to extract shared skills into a reusable core preset.",
+    "sourcePresetsLabel": "Source presets ({{count}} selected)",
+    "selectAtLeastTwo": "Select at least 2",
+    "presetDirectCount": "{{direct}} direct · {{effective}} effective",
+    "newNameLabel": "New core preset name",
+    "newNamePlaceholder": "e.g. persona-core",
+    "descriptionLabel": "Description (optional)",
+    "descriptionPlaceholder": "Shared baseline skills",
+    "minOverlapLabel": "Min overlap (optional)",
+    "minOverlapPlaceholder": "All ({{count}})",
+    "previewHeading": "Dry-run preview",
+    "previewButton": "Refresh preview",
+    "previewPrompt": "Select at least 2 presets and enter a name to preview shared skills.",
+    "previewLoading": "Computing shared skills...",
+    "previewFailed": "Failed to preview shared core extraction.",
+    "noSharedSkills": "No shared direct skills meet the overlap threshold across the selected presets.",
+    "sharedSkillsCount": "{{count}} shared skill(s) will move into \"{{name}}\":",
+    "effectiveUnchangedNote": "Effective skill membership stays unchanged for every updated source preset.",
+    "sourceSkipped": "Skipped (no matching shared skills)",
+    "sourceBeforeAfter": "Direct {{beforeDirect}} -> {{afterDirect}} · Effective {{effective}} (unchanged)",
+    "submitButton": "Extract Core",
+    "extractFailed": "Failed to extract shared core preset.",
+    "successToast": "Extracted {{count}} shared skill(s) into \"{{name}}\".",
+    "validation": {
+      "minOverlapInteger": "Minimum overlap must be a whole number of at least 2.",
+      "minOverlapMin": "Minimum overlap must be at least 2.",
+      "minOverlapMax": "Minimum overlap cannot exceed selected presets ({{max}})."
+    }
   }
 }

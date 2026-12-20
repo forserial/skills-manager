@@ -11,6 +11,7 @@ import {
   type ExtractCorePresetResult,
 } from "../../lib/presetBindingsApi";
 import { getErrorMessage } from "../../lib/error";
+import { notifyPresetBindingsChanged } from "../../lib/presetStatus";
 import { useOptionalApp } from "../../context/AppContext";
 
 export interface ExtractCoreDialogProps {
@@ -254,6 +255,7 @@ export function ExtractCoreDialog({
           app.setViewedPresetId(result.created_preset_id);
         }
       }
+      notifyPresetBindingsChanged();
       onClose();
     } catch (error) {
       setSubmitError(

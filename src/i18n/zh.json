@@ -2390,5 +2390,82 @@
     "unifiedScan": {
       "note": "仅扫描可达的已注册目标；已自动排除内置、已忽略、外部托管和已停止的 WSL 条目。"
     }
+  },
+  "presetComposition": {
+    "countsStrip": "生效：{{effective}} · 直接：{{direct}} · 继承：{{inherited}}",
+    "membershipFilterGroup": "按预设成员来源筛选",
+    "filterAll": "全部 ({{count}})",
+    "filterDirect": "直接 ({{count}})",
+    "filterInherited": "继承 ({{count}})",
+    "includesLabel": "包含：",
+    "noIncludes": "无",
+    "includePresetButton": "包含预设",
+    "noEligibleIncludes": "没有可包含的预设。",
+    "removeIncludeAria": "移除包含的预设 {{name}}",
+    "includedByLabel": "被以下预设包含：",
+    "boundTargetsLabel": "已绑定目标：",
+    "openWorkspace": "在工作区中管理",
+    "sidebarCountTooltip": "共 {{effective}} 个生效技能（{{direct}} 个直接 + {{inherited}} 个继承）",
+    "boundTargetsTooltip": "已绑定到 {{count}} 个目标",
+    "viaPreset": "来自 {{preset}}",
+    "alsoViaPreset": "+ 来自 {{preset}}",
+    "inheritedToggleHint": "继承自 {{preset}} — 请在该预设中编辑成员",
+    "targetStatus": {
+      "offline": "离线",
+      "inSync": "已同步",
+      "missing": "缺少 {{count}} 个",
+      "excludedPresent": "{{count}} 个已排除但仍部署",
+      "blocked": "{{count}} 个受阻",
+      "adHocExtra": "+{{count}} 个额外技能"
+    },
+    "errors": {
+      "addIncludeFailed": "无法包含该预设。",
+      "removeIncludeFailed": "无法移除包含的预设。"
+    },
+    "deleteImpact": {
+      "title": "删除预设“{{name}}”？",
+      "loading": "正在检查父预设和已绑定目标...",
+      "previewError": "无法检查删除影响。",
+      "retryPreview": "重新检查",
+      "parentsHeading": "被 {{count}} 个预设包含",
+      "parentsDescription": "这些预设指向此预设的包含关系将被移除，其继承技能数量会相应减少。",
+      "targetsHeading": "已绑定到 {{count}} 个目标",
+      "targetsDescription": "这些目标对此预设的绑定关系将被移除，但磁盘上已部署的技能文件不会被删除。",
+      "cleanConfirm": "没有其他预设包含“{{name}}”，也没有目标绑定到它。删除此预设不会删除技能库或目标中的任何技能文件。",
+      "deleteError": "删除预设失败。"
+    }
+  },
+  "extractCore": {
+    "button": "提取核心…",
+    "title": "提取共享核心预设",
+    "subtitle": "将所选预设中共享的直接技能移动到新的基础预设，并由所选预设包含它，各预设的生效技能集合保持不变。",
+    "needTwoPresets": "至少需要创建两个预设，才能将共享技能提取到可复用的核心预设中。",
+    "sourcePresetsLabel": "源预设（已选 {{count}} 个）",
+    "selectAtLeastTwo": "至少选择 2 个",
+    "presetDirectCount": "{{direct}} 直接 · {{effective}} 生效",
+    "newNameLabel": "新核心预设名称",
+    "newNamePlaceholder": "例如 persona-core",
+    "descriptionLabel": "描述（可选）",
+    "descriptionPlaceholder": "共享基础技能",
+    "minOverlapLabel": "最小重合数（可选）",
+    "minOverlapPlaceholder": "全部 ({{count}})",
+    "previewHeading": "预览变更（仅试运行）",
+    "previewButton": "刷新预览",
+    "previewPrompt": "请至少选择 2 个预设并输入名称以预览共享技能。",
+    "previewLoading": "正在计算共享技能...",
+    "previewFailed": "预览共享核心提取失败。",
+    "noSharedSkills": "所选预设中没有满足重合阈值的共享直接技能。",
+    "sharedSkillsCount": "将有 {{count}} 个共享技能移动到“{{name}}”：",
+    "effectiveUnchangedNote": "每个更新后的源预设生效技能集合保持完全不变。",
+    "sourceSkipped": "已跳过（无匹配的共享技能）",
+    "sourceBeforeAfter": "直接 {{beforeDirect}} -> {{afterDirect}} · 生效 {{effective}}（不变）",
+    "submitButton": "提取核心",
+    "extractFailed": "提取共享核心预设失败。",
+    "successToast": "已将 {{count}} 个共享技能提取到“{{name}}”。",
+    "validation": {
+      "minOverlapInteger": "最小重合数必须是大于等于 2 的整数。",
+      "minOverlapMin": "最小重合数必须至少为 2。",
+      "minOverlapMax": "最小重合数不能超过所选预设数量（{{max}}）。"
+    }
   }
 }

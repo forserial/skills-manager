@@ -8,6 +8,7 @@ import {
   type PresetDeleteImpact,
 } from "../../lib/presetBindingsApi";
 import { getErrorMessage } from "../../lib/error";
+import { notifyPresetBindingsChanged } from "../../lib/presetStatus";
 import { useOptionalApp } from "../../context/AppContext";
 
 export interface DeletePresetImpactDialogProps {
@@ -127,6 +128,7 @@ export function DeletePresetImpactDialog({
       } else if (app) {
         await Promise.all([app.refreshPresets(), app.refreshManagedSkills()]);
       }
+      notifyPresetBindingsChanged();
       onClose();
     } catch (error) {
       setDeleteError(
