@@ -888,12 +888,95 @@ enum IncludeMutationOp<'a> {
     Remove(&'a str),
 }
 
+/// Returns true when `meta` (obtained via `fs::symlink_metadata`) represents
+/// a symlink or, on Windows, any NTFS reparse point (including directory
+/// junctions).
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Verify that a metadata directory, if present, is a plain real directory
+/// (never a symlink, Windows junction/reparse point, or non-directory),
+/// propagating any unexpected I/O error other than `NotFound`.
+/// Returns `Ok(true)` if the real directory exists, `Ok(false)` if absent.
+fn preflight_real_metadata_dir(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                bail!(
+                    "Refusing metadata operation: '{}' is a symlink, junction, or non-directory",
+                    path.display()
+                );
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("Failed to inspect '{}'", path.display())),
+    }
+}
+
+/// Remove a regular file without following symlinks or reparse points.
+/// Refuses to remove a symlink, junction, or directory.
+fn remove_regular_file_no_follow(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                bail!(
+                    "Refusing rollback removal: '{}' is not a regular file",
+                    path.display()
+                );
+            }
+            remove_if_present(path)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("Failed to inspect '{}'", path.display())),
+    }
+}
+
+/// Remove a real empty directory without following symlinks or reparse points.
+fn remove_empty_dir_no_follow(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Ok(());
+            }
+            match fs::remove_dir(path) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Ok(()),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("Failed to inspect '{}'", path.display())),
+    }
+}
+
 /// Snapshot raw file bytes for rollback if a multi-step metadata write fails
 /// (`CODEX-W9-W1-1`). Missing files are recorded as `None` (removed on rollback).
+/// Rejects symlinks, junctions/reparse points, and non-regular files fail-closed.
 fn snapshot_regular_file(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(fs::read(path)?)),
-        Ok(_) => Ok(None),
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                bail!(
+                    "Refusing metadata operation: '{}' is a symlink, junction, or non-regular file",
+                    path.display()
+                );
+            }
+            Ok(Some(fs::read(path)?))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -910,7 +993,7 @@ fn restore_snapshot_file(path: &Path, prior: Option<&[u8]>) -> Result<()> {
             fs::rename(&tmp, path)?;
             Ok(())
         }
-        None => remove_if_present(path),
+        None => remove_regular_file_no_follow(path),
     }
 }
 
@@ -1323,31 +1406,43 @@ pub fn extract_shared_core_preset(
         let deferred_path = sync_metadata::deferred_edits_path();
         let prior_deferred = snapshot_regular_file(&deferred_path)?;
 
-        // Recursively snapshot every existing regular file and directory under
-        // `.skills-manager/scenarios/` and `.skills-manager/scenario-skills/`
-        // (including non-canonical 2-level membership paths such as
-        // `scenario-skills/imported/member.json`) plus all affected
-        // `fork-preset-includes.*.json` files so rollback restores exact pre-op
-        // state byte-for-byte without losing any portable record (`CODEX-W9-W1-1`).
+        // Fail-closed no-follow preflight on `.skills-manager`, `scenarios/`,
+        // `scenario-skills/`, and every entry inside them BEFORE mutating SQLite
+        // or writing any file. Rejects symlinks, Windows junctions/reparse points,
+        // non-directories, and unreadable trees cleanly.
+        let meta_dir_existed = preflight_real_metadata_dir(&meta_dir)?;
+        let scenarios_dir = meta_dir.join("scenarios");
+        let scenario_skills_dir = meta_dir.join("scenario-skills");
+        let snapshot_roots = [scenarios_dir.clone(), scenario_skills_dir.clone()];
+
         let mut prior_tree_files: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
         let mut prior_tree_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-        let snapshot_roots = [
-            meta_dir.join("scenarios"),
-            meta_dir.join("scenario-skills"),
-        ];
         for root in &snapshot_roots {
-            if let Ok(meta) = fs::symlink_metadata(root) {
-                if meta.is_dir() {
-                    prior_tree_dirs.insert(root.clone());
-                    for entry in walkdir::WalkDir::new(root) {
-                        let entry = entry?;
-                        let path = entry.path().to_path_buf();
-                        let ft = entry.file_type();
-                        if ft.is_dir() {
-                            prior_tree_dirs.insert(path);
-                        } else if ft.is_file() {
-                            prior_tree_files.insert(path.clone(), fs::read(&path)?);
-                        }
+            if preflight_real_metadata_dir(root)? {
+                prior_tree_dirs.insert(root.clone());
+                for entry in walkdir::WalkDir::new(root)
+                    .follow_links(false)
+                    .follow_root_links(false)
+                {
+                    let entry = entry?;
+                    let path = entry.path().to_path_buf();
+                    let meta = fs::symlink_metadata(&path)
+                        .with_context(|| format!("Failed to inspect '{}'", path.display()))?;
+                    if is_symlink_or_reparse(&meta) {
+                        bail!(
+                            "Refusing metadata operation: '{}' is a symlink or junction",
+                            path.display()
+                        );
+                    }
+                    if meta.is_dir() {
+                        prior_tree_dirs.insert(path);
+                    } else if meta.is_file() {
+                        prior_tree_files.insert(path.clone(), fs::read(&path)?);
+                    } else {
+                        bail!(
+                            "Refusing metadata operation: '{}' is not a regular file or directory",
+                            path.display()
+                        );
                     }
                 }
             }
@@ -1361,17 +1456,15 @@ pub fn extract_shared_core_preset(
             }
             Ok(())
         };
-        if let Ok(meta) = fs::symlink_metadata(&meta_dir) {
-            if meta.is_dir() {
-                for entry in fs::read_dir(&meta_dir)? {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    if name_str.starts_with(INCLUDES_FILE_PREFIX)
-                        && name_str.ends_with(INCLUDES_FILE_SUFFIX)
-                    {
-                        record_include_path(entry.path())?;
-                    }
+        if meta_dir_existed {
+            for entry in fs::read_dir(&meta_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(INCLUDES_FILE_PREFIX)
+                    && name_str.ends_with(INCLUDES_FILE_SUFFIX)
+                {
+                    record_include_path(entry.path())?;
                 }
             }
         }
@@ -1379,6 +1472,52 @@ pub fn extract_shared_core_preset(
         for sid in &planned.eligible_source_ids {
             record_include_path(includes_file_path(sid)?)?;
         }
+        for pid in before_snapshot.presets_by_id.keys() {
+            if let Ok(path) = includes_file_path(pid) {
+                record_include_path(path)?;
+            }
+        }
+
+        // Exact set of canonical `.json` files and directories that this
+        // operation (including `sync_metadata::write_all_from_db_unlocked`) may
+        // create if absent from the pre-snapshot. Rollback removes ONLY these
+        // proven operation-created paths (never walking arbitrary trees).
+        let mut operation_created_files: Vec<PathBuf> = Vec::new();
+        let mut record_created_file = |p: PathBuf| {
+            if !prior_tree_files.contains_key(&p) && !operation_created_files.contains(&p) {
+                operation_created_files.push(p);
+            }
+        };
+        record_created_file(scenarios_dir.join(format!("{new_core_id}.json")));
+        for pid in before_snapshot.presets_by_id.keys() {
+            record_created_file(scenarios_dir.join(format!("{pid}.json")));
+        }
+        for skid in &planned.extracted_skill_ids {
+            record_created_file(
+                scenario_skills_dir
+                    .join(&new_core_id)
+                    .join(format!("{skid}.json")),
+            );
+        }
+        for (pid, skills) in &before_snapshot.direct_skills {
+            for skid in skills {
+                record_created_file(scenario_skills_dir.join(pid).join(format!("{skid}.json")));
+            }
+        }
+
+        // Child directories first, then top-level roots, only if absent pre-op.
+        let mut operation_created_dirs: Vec<PathBuf> = Vec::new();
+        let mut record_created_dir = |d: PathBuf| {
+            if !prior_tree_dirs.contains(&d) && !operation_created_dirs.contains(&d) {
+                operation_created_dirs.push(d);
+            }
+        };
+        record_created_dir(scenario_skills_dir.join(&new_core_id));
+        for pid in before_snapshot.presets_by_id.keys() {
+            record_created_dir(scenario_skills_dir.join(pid));
+        }
+        record_created_dir(scenario_skills_dir.clone());
+        record_created_dir(scenarios_dir.clone());
 
         store.in_write_transaction(|conn| {
             let next_preset_sort: i32 = conn.query_row(
@@ -1527,30 +1666,19 @@ pub fn extract_shared_core_preset(
                     rollback_errs.push(format!("restore {} failed: {err:#}", path.display()));
                 }
             }
-            // Remove any files and newly-created empty directories introduced
-            // under `scenarios/` and `scenario-skills/` during the failed publish.
-            for root in &snapshot_roots {
-                if !root.is_dir() {
-                    continue;
+            // Remove ONLY proven operation-created canonical files and empty
+            // directories, using no-follow metadata checks (never walking
+            // arbitrary trees or deleting un-snapshotted paths).
+            for path in &operation_created_files {
+                if let Err(err) = remove_regular_file_no_follow(path) {
+                    rollback_errs
+                        .push(format!("remove created {} failed: {err:#}", path.display()));
                 }
-                let mut extra_dirs: Vec<PathBuf> = Vec::new();
-                for entry in walkdir::WalkDir::new(root).contents_first(true) {
-                    let Ok(entry) = entry else {
-                        continue;
-                    };
-                    let path = entry.path().to_path_buf();
-                    let ft = entry.file_type();
-                    if ft.is_file() && !prior_tree_files.contains_key(&path) {
-                        if let Err(err) = remove_if_present(&path) {
-                            rollback_errs
-                                .push(format!("remove extra {} failed: {err:#}", path.display()));
-                        }
-                    } else if ft.is_dir() && !prior_tree_dirs.contains(&path) {
-                        extra_dirs.push(path);
-                    }
-                }
-                for dir in extra_dirs {
-                    let _ = fs::remove_dir(&dir);
+            }
+            for dir in &operation_created_dirs {
+                if let Err(err) = remove_empty_dir_no_follow(dir) {
+                    rollback_errs
+                        .push(format!("remove created dir {} failed: {err:#}", dir.display()));
                 }
             }
             for (path, prior) in &prior_include_files {
@@ -3073,5 +3201,129 @@ mod tests {
             config_panic.is_err(),
             "config_path override must be reset after setup panic unwind"
         );
+    }
+
+    fn create_dir_link_for_test(src: &Path, dst: &Path) {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(src, dst).is_err() {
+                junction::create(src, dst).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst).unwrap();
+        }
+    }
+
+    #[test]
+    fn r2_part3_extract_rejects_linked_metadata_roots_and_preserves_outside_files() {
+        struct FaultGuard;
+        impl Drop for FaultGuard {
+            fn drop(&mut self) {
+                TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(None));
+                TEST_PUBLISH_STEP_COUNTER.with(|c| c.set(0));
+            }
+        }
+        let _fault_guard = FaultGuard;
+
+        // Exercise linked `scenario-skills`, linked `scenarios`, AND a nested
+        // linked subdirectory inside `scenario-skills`.
+        for case in ["scenario-skills", "scenarios", "nested-subdir"] {
+            let fx = CompositionFixture::new();
+            for s in ["shared-1", "shared-2", "only-a", "only-b"] {
+                fx.add_skill(s);
+            }
+            fx.add_preset("p-a", "Persona A", 0, &["shared-1", "shared-2", "only-a"]);
+            fx.add_preset("p-b", "Persona B", 1, &["shared-1", "shared-2", "only-b"]);
+            sync_metadata::write_all_from_db(&fx.store).unwrap();
+
+            let outside_dir = fx._tmp.path().join(format!("outside-{case}"));
+            fs::create_dir_all(&outside_dir).unwrap();
+            let outside_txt = outside_dir.join("outside.txt");
+            let outside_json = outside_dir.join("outside.json");
+            let txt_bytes = b"do not delete external text\n";
+            let json_bytes = br#"{"external":true}"#;
+            fs::write(&outside_txt, txt_bytes).unwrap();
+            fs::write(&outside_json, json_bytes).unwrap();
+
+            let meta_dir = sync_metadata::metadata_dir();
+            let link_path = match case {
+                "scenario-skills" => {
+                    let p = meta_dir.join("scenario-skills");
+                    fs::remove_dir_all(&p).unwrap();
+                    p
+                }
+                "scenarios" => {
+                    let p = meta_dir.join("scenarios");
+                    fs::remove_dir_all(&p).unwrap();
+                    p
+                }
+                "nested-subdir" => meta_dir.join("scenario-skills").join("linked-sub"),
+                _ => unreachable!(),
+            };
+            create_dir_link_for_test(&outside_dir, &link_path);
+            let link_meta_before = fs::symlink_metadata(&link_path).unwrap();
+            assert!(
+                is_symlink_or_reparse(&link_meta_before),
+                "case {case}: fixture link must be symlink or reparse point"
+            );
+
+            // Even with step-1 publish fault armed, preflight must fail BEFORE
+            // touching SQLite or entering publication (`counter == 0`).
+            TEST_PUBLISH_STEP_COUNTER.with(|c| c.set(0));
+            TEST_FAIL_PUBLISH_AT_STEP.with(|c| c.set(Some(1)));
+            let err = extract_shared_core_preset(
+                &fx.store,
+                &ExtractCorePresetOptions {
+                    name: "shared-core".to_string(),
+                    description: None,
+                    icon: None,
+                    source_preset_ids: vec!["p-a".into(), "p-b".into()],
+                    min_overlap: None,
+                    dry_run: false,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.message.contains("symlink") || err.message.contains("junction"),
+                "case {case}: expected linked-root refusal, got: {err}"
+            );
+            assert_eq!(
+                TEST_PUBLISH_STEP_COUNTER.with(|c| c.get()),
+                0,
+                "case {case}: preflight must fail before SQLite commit or publish step"
+            );
+
+            // Link itself, external files behind it, and all SQLite tables stay 100% intact.
+            let link_meta_after = fs::symlink_metadata(&link_path).unwrap();
+            assert!(
+                is_symlink_or_reparse(&link_meta_after),
+                "case {case}: link must remain intact"
+            );
+            assert_eq!(fs::read(&outside_txt).unwrap(), txt_bytes);
+            assert_eq!(fs::read(&outside_json).unwrap(), json_bytes);
+            assert_eq!(fx.store.get_all_scenarios().unwrap().len(), 2);
+            assert!(list_all_preset_includes(&fx.store).unwrap().is_empty());
+            assert_eq!(
+                fx.store
+                    .get_skill_ids_for_scenario("p-a")
+                    .unwrap()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["shared-1".into(), "shared-2".into(), "only-a".into()])
+            );
+            assert_eq!(
+                fx.store
+                    .get_skill_ids_for_scenario("p-b")
+                    .unwrap()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["shared-1".into(), "shared-2".into(), "only-b".into()])
+            );
+        }
     }
 }
