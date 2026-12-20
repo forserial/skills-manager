@@ -7,39 +7,17 @@ use super::*;
 use app_lib::core::skill_store::{ScenarioRecord, SkillRecord};
 use app_lib::core::target_registry::{self, DeploymentTargetRecord, TargetKind};
 use std::fs;
-use std::sync::MutexGuard;
 use tempfile::TempDir;
-
-struct CliTestOverridesGuard {
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl CliTestOverridesGuard {
-    fn acquire() -> Self {
-        let lock = crate::CLI_RUNTIME_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Self { _lock: lock }
-    }
-}
-
-impl Drop for CliTestOverridesGuard {
-    fn drop(&mut self) {
-        central_repo::set_runtime_base_dir_override(None);
-        central_repo::set_runtime_home_dir_override(None);
-        central_repo::set_runtime_skills_dir_override(None);
-    }
-}
 
 struct CliPresetsFixture {
     store: SkillStore,
     tmp: TempDir,
-    _guard: CliTestOverridesGuard,
+    _guard: crate::CliRuntimeOverrideGuard,
 }
 
 impl CliPresetsFixture {
     fn new() -> Self {
-        let guard = CliTestOverridesGuard::acquire();
+        let guard = crate::CliRuntimeOverrideGuard::acquire();
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("library");
         let skills = base.join("skills");
@@ -495,10 +473,13 @@ fn w2_r1_codex4_presets_tree_bounds_20_layer_diamond_and_300_deep_chain() {
     );
     let diamond_text = preset_bindings_cli::render_preset_tree_text(&diamond_report);
     assert!(diamond_text.contains("(shared, already expanded)"));
-    let diamond_json = serde_json::to_string(&diamond_report).unwrap();
-    assert!(diamond_json.contains("\"already_expanded\":true"));
+    let diamond_json = serde_json::to_string_pretty(&diamond_report).unwrap();
+    assert!(diamond_json.contains("\"already_expanded\": true"));
 
-    // 2. 300-node deep linear chain must build and render iteratively with zero stack overflow.
+    // 2. 300-node deep linear chain must serialize via `serde_json::to_string_pretty`
+    //    (below serde_json's 128-level recursion ceiling), keep text size strictly
+    //    linear `O(N)`, represent all 300 nodes across `roots` + `continuations`,
+    //    and drop cleanly without deep stack recursion (`CODEX-W9-W2-4`).
     for i in 0..300 {
         let id = format!("chain-{i:03}");
         if i == 299 {
@@ -520,10 +501,51 @@ fn w2_r1_codex4_presets_tree_bounds_20_layer_diamond_and_300_deep_chain() {
 
     let chain_report =
         preset_bindings_cli::build_preset_tree_report(&fx.store, Some("chain-000")).unwrap();
-    let (chain_nodes, _) = count_nodes_iter(&chain_report.roots);
-    assert_eq!(chain_nodes, 300);
+    fn max_inline_depth(roots: &[preset_bindings_cli::PresetTreeNode]) -> usize {
+        let mut stack: Vec<(&preset_bindings_cli::PresetTreeNode, usize)> =
+            roots.iter().map(|n| (n, 0usize)).collect();
+        let mut max_d = 0usize;
+        while let Some((n, d)) = stack.pop() {
+            max_d = max_d.max(d);
+            for c in &n.children {
+                stack.push((c, d + 1));
+            }
+        }
+        max_d
+    }
+    let (root_nodes, _) = count_nodes_iter(&chain_report.roots);
+    let (cont_nodes, _) = count_nodes_iter(&chain_report.continuations);
+    assert_eq!(
+        root_nodes + cont_nodes,
+        300,
+        "all 300 chain presets must be represented across roots + continuations"
+    );
+    assert!(
+        !chain_report.continuations.is_empty(),
+        "300-node chain must split into bounded depth continuations"
+    );
+    assert!(
+        max_inline_depth(&chain_report.roots) <= preset_bindings_cli::MAX_TREE_INLINE_DEPTH
+            && max_inline_depth(&chain_report.continuations)
+                <= preset_bindings_cli::MAX_TREE_INLINE_DEPTH,
+        "inline nesting depth must stay <= MAX_TREE_INLINE_DEPTH"
+    );
+
+    // Pretty JSON serialization must succeed well below serde_json's 128 recursion limit!
+    let chain_json = serde_json::to_string_pretty(&chain_report)
+        .expect("300-node chain must serialize via serde_json::to_string_pretty");
+    assert!(chain_json.contains("\"chain-299\""));
+    assert!(chain_json.contains("\"depth_truncated\": true"));
+
     let chain_text = preset_bindings_cli::render_preset_tree_text(&chain_report);
     assert!(chain_text.contains("Chain 299"));
+    assert!(chain_text.contains("[depth=299]"));
+    assert!(
+        chain_text.len() < 40_000,
+        "300-node chain text output must stay linear O(N), got {} bytes",
+        chain_text.len()
+    );
+    drop(chain_report);
 }
 
 #[test]
@@ -940,4 +962,213 @@ fn w2_r1_codex10_bind_exclude_unexclude_sync_dry_run_projects_reconcile_and_atom
             .len(),
         1
     );
+}
+
+#[test]
+fn w2_r2_codex3_multi_target_hard_errors_preserve_receipts_and_continue_in_both_orders() {
+    let fx = CliPresetsFixture::new();
+    fx.add_skill("s-1");
+    fx.add_preset("p-batch", "Batch Preset", &["s-1"]);
+
+    let (t_a, dir_a) = fx.register_target("batch_a");
+    let (t_b, _dir_b) = fx.register_target("batch_b");
+    let (t_c, dir_c) = fx.register_target("batch_c");
+
+    // 1. Target-scoped SQLite trigger aborting ONLY target `B` on `target_preset_bindings`
+    //    insert: in BOTH `[A, B, C]` and `[B, A, C]` orders, `bind` must commit A & C,
+    //    record `ok: false, policy_written: false, error: Some(...)` for B, emit all 3
+    //    receipts, and exit non-zero!
+    {
+        let conn = rusqlite::Connection::open(central_repo::db_path()).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER abort_bind_b
+             BEFORE INSERT ON target_preset_bindings
+             WHEN NEW.target_id = '{}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'target B bind aborted');
+             END;",
+            t_b.id
+        ))
+        .unwrap();
+    }
+
+    for order in [
+        vec![t_a.id.clone(), t_b.id.clone(), t_c.id.clone()],
+        vec![t_b.id.clone(), t_a.id.clone(), t_c.id.clone()],
+    ] {
+        // Clear any prior bindings on A and C before each order check.
+        for tid in [&t_a.id, &t_c.id] {
+            let _ = app_lib::core::preset_bindings::unbind_preset_from_target(
+                &fx.store, tid, "p-batch", true, false, false,
+            );
+        }
+        let report =
+            preset_bindings_cli::execute_presets_bind(&fx.store, "Batch Preset", &order, false, false)
+                .unwrap();
+        assert_eq!(report.len(), 3, "must return receipts for all 3 targets");
+        let rec_a = report.iter().find(|r| r.target_id == t_a.id).unwrap();
+        let rec_b = report.iter().find(|r| r.target_id == t_b.id).unwrap();
+        let rec_c = report.iter().find(|r| r.target_id == t_c.id).unwrap();
+        assert!(rec_a.ok && rec_a.policy_written && rec_a.error.is_none());
+        assert!(
+            !rec_b.ok
+                && !rec_b.policy_written
+                && rec_b
+                    .error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("target B bind aborted"))
+        );
+        assert!(rec_c.ok && rec_c.policy_written && rec_c.error.is_none());
+
+        // Stored DB reflects A & C bound, B unbound.
+        assert_eq!(
+            app_lib::core::preset_bindings::list_target_preset_bindings(&fx.store, Some(&t_a.id), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            app_lib::core::preset_bindings::list_target_preset_bindings(&fx.store, Some(&t_b.id), None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            app_lib::core::preset_bindings::list_target_preset_bindings(&fx.store, Some(&t_c.id), None)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // CLI runner emits JSON and returns non-zero Err!
+        let cli = Cli::try_parse_from([
+            "skills-manager-cli",
+            "--json",
+            "presets",
+            "bind",
+            "Batch Preset",
+            "--target",
+            &order[0],
+            &order[1],
+            &order[2],
+        ])
+        .unwrap();
+        if let Commands::Presets(args) = cli.command {
+            assert!(run_presets(args, &fx.store, true).is_err());
+        }
+    }
+
+    // 2. Policy-write succeeds, then requested `--sync` reconcile hits a hard SQLite
+    //    error on target B (trigger on `deployments` insert for B): receipt for B must
+    //    record `policy_written: true`, `ok: false`, `error: Some(...)`, while A & C
+    //    finish binding + deploying on disk!
+    {
+        let conn = rusqlite::Connection::open(central_repo::db_path()).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TRIGGER abort_bind_b;
+             CREATE TRIGGER abort_deploy_b
+             BEFORE INSERT ON deployments
+             WHEN NEW.target_id = '{}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'target B deploy aborted');
+             END;",
+            t_b.id
+        ))
+        .unwrap();
+    }
+
+    let sync_bind_report = preset_bindings_cli::execute_presets_bind(
+        &fx.store,
+        "Batch Preset",
+        &[t_a.id.clone(), t_b.id.clone(), t_c.id.clone()],
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(sync_bind_report.len(), 3);
+    let sb_a = sync_bind_report.iter().find(|r| r.target_id == t_a.id).unwrap();
+    let sb_b = sync_bind_report.iter().find(|r| r.target_id == t_b.id).unwrap();
+    let sb_c = sync_bind_report.iter().find(|r| r.target_id == t_c.id).unwrap();
+    assert!(sb_a.ok && sb_a.policy_written && dir_a.join("s-1/SKILL.md").is_file());
+    assert!(
+        sb_b.policy_written && !sb_b.ok,
+        "target B must show policy_written=true and ok=false when reconcile fails: {sb_b:?}"
+    );
+    assert!(sb_c.ok && sb_c.policy_written && dir_c.join("s-1/SKILL.md").is_file());
+
+    // 3. Target-scoped SQLite trigger aborting `target_preset_exclusions` on B in
+    //    `presets exclude --target A B C`: A & C persist exclusions, B records error,
+    //    all 3 receipts returned, and CLI exits non-zero.
+    {
+        let conn = rusqlite::Connection::open(central_repo::db_path()).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TRIGGER abort_deploy_b;
+             CREATE TRIGGER abort_excl_b
+             BEFORE INSERT ON target_preset_exclusions
+             WHEN NEW.target_id = '{}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'target B exclude aborted');
+             END;",
+            t_b.id
+        ))
+        .unwrap();
+    }
+    let excl_report = preset_bindings_cli::execute_presets_exclude(
+        &fx.store,
+        "s-1",
+        &[t_a.id.clone(), t_b.id.clone(), t_c.id.clone()],
+        true,
+        Some("test"),
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(excl_report.len(), 3);
+    assert!(excl_report[0].ok && excl_report[0].policy_written);
+    assert!(!excl_report[1].ok && !excl_report[1].policy_written && excl_report[1].error.is_some());
+    assert!(excl_report[2].ok && excl_report[2].policy_written);
+
+    // 4. Target-scoped SQLite trigger aborting `DELETE ON target_preset_bindings` on B
+    //    in `presets unbind --target A B C --keep-deployed`: A & C unbind, B records
+    //    `status: "error", binding_retained: true`, all 3 receipts emitted, and CLI exits non-zero.
+    {
+        let conn = rusqlite::Connection::open(central_repo::db_path()).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TRIGGER abort_excl_b;
+             CREATE TRIGGER abort_unbind_b
+             BEFORE DELETE ON target_preset_bindings
+             WHEN OLD.target_id = '{}'
+             BEGIN
+                 SELECT RAISE(ABORT, 'target B unbind aborted');
+             END;",
+            t_b.id
+        ))
+        .unwrap();
+    }
+    let unbind_report = preset_bindings_cli::execute_presets_unbind(
+        &fx.store,
+        "Batch Preset",
+        &[t_a.id.clone(), t_b.id.clone(), t_c.id.clone()],
+        true,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(unbind_report.len(), 3);
+    assert!(unbind_report[0].ok && !unbind_report[0].binding_retained);
+    assert!(!unbind_report[1].ok && unbind_report[1].binding_retained && unbind_report[1].status == "error");
+    assert!(unbind_report[2].ok && !unbind_report[2].binding_retained);
+    let cli_unbind = Cli::try_parse_from([
+        "skills-manager-cli",
+        "--json",
+        "presets",
+        "unbind",
+        "Batch Preset",
+        "--target",
+        &t_b.id,
+        "--keep-deployed",
+    ])
+    .unwrap();
+    if let Commands::Presets(args) = cli_unbind.command {
+        assert!(run_presets(args, &fx.store, true).is_err());
+    }
 }

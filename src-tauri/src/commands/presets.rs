@@ -156,16 +156,24 @@ fn preset_dto(store: &SkillStore, scenario: ScenarioRecord) -> PresetDto {
 }
 
 pub(crate) fn list_presets_blocking(store: &SkillStore) -> Result<Vec<PresetDto>, AppError> {
-    let scenarios = store.get_all_scenarios().map_err(AppError::db)?;
-    let graph = PresetGraphSnapshot::load(store)?;
-    let all_bindings = preset_bindings::list_target_preset_bindings(store, None, None)?;
-    let mut bound_target_counts: HashMap<String, usize> = HashMap::new();
-    for binding in all_bindings {
-        *bound_target_counts.entry(binding.preset_id).or_insert(0) += 1;
-    }
-    Ok(scenarios
+    let items = preset_composition::load_preset_list_snapshot(store)?;
+    Ok(items
         .into_iter()
-        .map(|s| preset_dto_from_snapshot(s, &graph, &bound_target_counts))
+        .map(|item| PresetDto {
+            id: item.scenario.id,
+            name: item.scenario.name,
+            description: item.scenario.description,
+            icon: item.scenario.icon,
+            sort_order: item.scenario.sort_order,
+            skill_count: item.direct_skill_count as i64,
+            direct_skill_count: item.direct_skill_count,
+            effective_skill_count: item.effective_skill_count,
+            included_preset_ids: item.included_preset_ids,
+            included_by_preset_ids: item.included_by_preset_ids,
+            bound_target_count: item.bound_target_count,
+            created_at: item.scenario.created_at,
+            updated_at: item.scenario.updated_at,
+        })
         .collect())
 }
 

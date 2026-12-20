@@ -170,38 +170,37 @@ fn collect_tray_menu_data(store: &core::skill_store::SkillStore) -> TrayMenuData
         .map(|target| (target.skill_id, target.tool))
         .collect();
 
-    let scenarios = store.get_all_scenarios().unwrap_or_default();
-    let graph = core::preset_composition::PresetGraphSnapshot::load(store).ok();
-    let mut presets = Vec::with_capacity(scenarios.len());
-    for scenario in scenarios {
-        let skill_ids = graph
-            .as_ref()
-            .and_then(|g| g.resolve_single(&scenario.id).ok())
-            .map(|r| r.effective_skill_ids)
-            .unwrap_or_else(|| {
-                store
-                    .get_skill_ids_for_scenario(&scenario.id)
-                    .unwrap_or_default()
-            });
-        let skill_count = skill_ids.len();
-        let total_pairs = skill_count * coding_agent_count;
-        let mut synced_pairs = 0usize;
-        if total_pairs > 0 {
-            for sid in &skill_ids {
-                for tk in &coding_keys {
-                    if synced_pairs_set.contains(&(sid.clone(), tk.clone())) {
-                        synced_pairs += 1;
+    let mut presets = Vec::new();
+    if let Ok(graph) = core::preset_composition::PresetGraphSnapshot::load(store) {
+        presets.reserve(graph.scenario_order.len());
+        for pid in &graph.scenario_order {
+            let Some(scenario) = graph.presets_by_id.get(pid) else {
+                continue;
+            };
+            let skill_ids = graph
+                .resolve_single(pid)
+                .map(|r| r.effective_skill_ids)
+                .unwrap_or_default();
+            let skill_count = skill_ids.len();
+            let total_pairs = skill_count * coding_agent_count;
+            let mut synced_pairs = 0usize;
+            if total_pairs > 0 {
+                for sid in &skill_ids {
+                    for tk in &coding_keys {
+                        if synced_pairs_set.contains(&(sid.clone(), tk.clone())) {
+                            synced_pairs += 1;
+                        }
                     }
                 }
             }
+            presets.push(TrayPresetEntry {
+                id: scenario.id.clone(),
+                name: scenario.name.clone(),
+                skill_count,
+                synced_pairs,
+                total_pairs,
+            });
         }
-        presets.push(TrayPresetEntry {
-            id: scenario.id,
-            name: scenario.name,
-            skill_count,
-            synced_pairs,
-            total_pairs,
-        });
     }
 
     TrayMenuData {

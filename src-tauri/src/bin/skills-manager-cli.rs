@@ -6916,46 +6916,26 @@ fn run_preset_mixed_target_and_agent_deployment(
 }
 
 fn list_presets(store: &SkillStore) -> anyhow::Result<Vec<PresetInfo>> {
-    let active = store.get_active_scenario_id()?;
-    let scenarios = store.get_all_scenarios()?;
-    let all_bindings =
-        app_lib::core::preset_bindings::list_target_preset_bindings(store, None, None)
-            .map_err(map_app_err)?;
-    let mut bound_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for b in all_bindings {
-        *bound_counts.entry(b.preset_id).or_insert(0) += 1;
-    }
-    // Load the full composition graph ONCE instead of per-preset queries and
-    // surface any SQLite read error (`AGY-W9-W2-7`, `CODEX-W9-W2-8`).
-    let graphs =
-        app_lib::core::preset_composition::resolve_all_preset_graphs(store).map_err(map_app_err)?;
-
-    Ok(scenarios
+    // Load active marker, scenarios, direct/effective counts, edges, and target
+    // binding counts in ONE atomic SQLite read transaction so concurrent preset
+    // deletions never yield phantom zero-skill entries (`CODEX-W9-W2-8`).
+    let items = app_lib::core::preset_composition::load_preset_list_snapshot(store)
+        .map_err(map_app_err)?;
+    Ok(items
         .into_iter()
-        .map(|scenario| {
-            let graph = graphs.get(&scenario.id);
-            let direct_count = graph.map(|g| g.direct_skill_ids.len()).unwrap_or(0);
-            PresetInfo {
-                skill_count: direct_count,
-                direct_skill_count: direct_count,
-                effective_skill_count: graph
-                    .map(|g| g.effective_skill_ids.len())
-                    .unwrap_or(direct_count),
-                included_preset_ids: graph
-                    .map(|g| g.included_preset_ids.clone())
-                    .unwrap_or_default(),
-                included_by_preset_ids: graph
-                    .map(|g| g.included_by_preset_ids.clone())
-                    .unwrap_or_default(),
-                bound_target_count: bound_counts.get(&scenario.id).copied().unwrap_or(0),
-                active: active.as_deref() == Some(scenario.id.as_str()),
-                id: scenario.id,
-                name: scenario.name,
-                description: scenario.description,
-                icon: scenario.icon,
-                sort_order: scenario.sort_order,
-            }
+        .map(|item| PresetInfo {
+            skill_count: item.direct_skill_count,
+            direct_skill_count: item.direct_skill_count,
+            effective_skill_count: item.effective_skill_count,
+            included_preset_ids: item.included_preset_ids,
+            included_by_preset_ids: item.included_by_preset_ids,
+            bound_target_count: item.bound_target_count,
+            active: item.active,
+            id: item.scenario.id,
+            name: item.scenario.name,
+            description: item.scenario.description,
+            icon: item.scenario.icon,
+            sort_order: item.scenario.sort_order,
         })
         .collect())
 }
@@ -8917,10 +8897,35 @@ mod health_tests;
 #[path = "../cli/tests/cli_contracts.rs"]
 mod cli_contracts_tests;
 
-/// Binary-wide mutex serializing runtime base/home/skills dir overrides across
-/// CLI tests when running under single-process `cargo test --bin` (`AGY-W9-W2-8`).
+/// Binary-wide mutex and RAII guard serializing runtime base/home/skills dir
+/// overrides across ALL in-process tests in `skills-manager-cli` when running
+/// under single-process `cargo test --bin` (`AGY-W9-W2-8`).
 #[cfg(test)]
 pub(crate) static CLI_RUNTIME_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct CliRuntimeOverrideGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl CliRuntimeOverrideGuard {
+    pub(crate) fn acquire() -> Self {
+        let lock = CLI_RUNTIME_OVERRIDE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for CliRuntimeOverrideGuard {
+    fn drop(&mut self) {
+        app_lib::core::central_repo::set_runtime_skills_dir_override(None);
+        app_lib::core::central_repo::set_runtime_base_dir_override(None);
+        app_lib::core::central_repo::set_runtime_home_dir_override(None);
+    }
+}
 
 // Stage 2 Track 2 Wave 2: composable presets & preset-to-target bindings CLI.
 #[cfg(test)]
@@ -9866,19 +9871,12 @@ mod project_tests {
             SHARED_USER_AGENTS_TARGET_ID,
         };
 
-        struct HomeOverrideGuard;
-        impl Drop for HomeOverrideGuard {
-            fn drop(&mut self) {
-                central_repo::set_runtime_home_dir_override(None);
-            }
-        }
-
+        let _home_guard = crate::CliRuntimeOverrideGuard::acquire();
         let fx = fixture();
         let home = fx.tmp.path().join("home");
         let shared_dir = home.join(".agents/skills");
         std::fs::create_dir_all(&shared_dir).unwrap();
         central_repo::set_runtime_home_dir_override(Some(home.clone()));
-        let _home_guard = HomeOverrideGuard;
 
         fx.store
             .upsert_deployment_target(&DeploymentTargetRecord {
@@ -10053,13 +10051,7 @@ mod project_tests {
         };
         use app_lib::core::tool_adapters::{CustomToolDef, ToolCategory};
 
-        struct HomeOverrideGuard;
-        impl Drop for HomeOverrideGuard {
-            fn drop(&mut self) {
-                central_repo::set_runtime_home_dir_override(None);
-            }
-        }
-
+        let _home_guard = crate::CliRuntimeOverrideGuard::acquire();
         let fx = fixture();
         let home = fx.tmp.path().join("home");
         let shared_dir = home.join(".agents").join("skills");
@@ -10067,7 +10059,6 @@ mod project_tests {
         std::fs::create_dir_all(&skill_path).unwrap();
         std::fs::write(skill_path.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
         central_repo::set_runtime_home_dir_override(Some(home.clone()));
-        let _home_guard = HomeOverrideGuard;
 
         let custom_alias_dir = home.join(".alias-custom-agent").join("skills");
         std::fs::create_dir_all(custom_alias_dir.parent().unwrap()).unwrap();
