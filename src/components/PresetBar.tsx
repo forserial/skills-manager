@@ -3,7 +3,11 @@ import { Check, Loader2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { cn } from "../utils";
-import { computePresetStatus, type PresetStatusMode } from "../lib/presetStatus";
+import {
+  computePresetStatus,
+  getEffectiveSkillsForPreset,
+  type PresetStatusMode,
+} from "../lib/presetStatus";
 import { getPresetIconOption } from "../lib/presetIcons";
 import type { ManagedSkill, Preset } from "../lib/tauri";
 import { getErrorMessage } from "../lib/error";
@@ -41,7 +45,14 @@ export function PresetBar({
     for (const preset of presets) {
       map.set(
         preset.id,
-        computePresetStatus(preset, managedSkills, agentKeys, existsInWorkspace, statusMode)
+        computePresetStatus(
+          preset,
+          managedSkills,
+          agentKeys,
+          existsInWorkspace,
+          statusMode,
+          presets
+        )
       );
     }
     return map;
@@ -55,7 +66,7 @@ export function PresetBar({
   const handleActivate = useCallback(async (preset: Preset) => {
     setLoadingKey(`${preset.id}-add`);
     try {
-      const presetSkills = managedSkills.filter((s) => s.preset_ids.includes(preset.id));
+      const presetSkills = getEffectiveSkillsForPreset(preset, managedSkills, presets);
       let added = 0, skipped = 0, failed = 0;
       const failures: string[] = [];
       for (const skill of presetSkills) {
@@ -83,11 +94,10 @@ export function PresetBar({
     } finally {
       setLoadingKey(null);
     }
-  }, [agentKeys, existsInWorkspace, managedSkills, onAddSkill, onComplete, t]);
+  }, [agentKeys, existsInWorkspace, managedSkills, onAddSkill, onComplete, presets, t]);
 
   const handleDeactivate = useCallback(async (preset: Preset) => {
-    const pairs = managedSkills
-      .filter((s) => s.preset_ids.includes(preset.id))
+    const pairs = getEffectiveSkillsForPreset(preset, managedSkills, presets)
       .flatMap((skill) =>
         agentKeys
           .filter((agentKey) => existsInWorkspace(skill, agentKey))
@@ -121,7 +131,7 @@ export function PresetBar({
     } finally {
       setLoadingKey(null);
     }
-  }, [agentKeys, confirmRemove, existsInWorkspace, managedSkills, onComplete, onRemoveSkill, t]);
+  }, [agentKeys, confirmRemove, existsInWorkspace, managedSkills, onComplete, onRemoveSkill, presets, t]);
 
   if (visiblePresets.length === 0) return null;
 

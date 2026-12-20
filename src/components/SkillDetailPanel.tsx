@@ -24,7 +24,7 @@ import {
 import { SkillSourceDiffViewer } from "./SkillSourceDiffViewer";
 import { DetailSheet } from "./DetailSheet";
 import { SkillMarkdown } from "./SkillMarkdown";
-import { AgentToggleSection, type AgentToggleItem } from "./AgentToggleSection";
+import { SkillPresetBindingsSection } from "./skill-detail/SkillPresetBindingsSection";
 import { SkillProjectsSection } from "./SkillProjectsSection";
 import { SkillEvaluationSection } from "./SkillEvaluationSection";
 import { SkillBorrowedFromSection } from "./SkillBorrowedFromSection";
@@ -51,13 +51,19 @@ export function SkillDetailPanel({
   skill,
   onClose,
   tools,
-  toolToggles,
-  togglingTool,
-  onToggleTool,
-  isActivePreset,
+  toolToggles: _legacyToolToggles,
+  togglingTool: _legacyTogglingTool,
+  onToggleTool: _legacyOnToggleTool,
+  isActivePreset: _legacyIsActivePreset,
   projects,
   onProjectsChanged,
 }: Props) {
+  // Legacy scenario_skill_tools toggle props are preserved on SkillDetailPanelProps
+  // for cross-lane caller compatibility; target bindings now replace per-preset toggles.
+  void _legacyToolToggles;
+  void _legacyTogglingTool;
+  void _legacyOnToggleTool;
+  void _legacyIsActivePreset;
   if (!skill) return null;
 
   const panelKey = [
@@ -75,10 +81,6 @@ export function SkillDetailPanel({
       skill={skill}
       onClose={onClose}
       tools={tools}
-      toolToggles={toolToggles}
-      togglingTool={togglingTool}
-      onToggleTool={onToggleTool}
-      isActivePreset={isActivePreset}
       projects={projects}
       onProjectsChanged={onProjectsChanged}
     />
@@ -89,21 +91,12 @@ function SkillDetailPanelContent({
   skill,
   onClose,
   tools,
-  toolToggles,
-  togglingTool,
-  onToggleTool,
-  isActivePreset,
   projects,
   onProjectsChanged,
 }: {
   skill: ManagedSkill;
   onClose: () => void;
   tools?: ToolInfo[];
-  toolToggles?: SkillToolToggle[] | null;
-  togglingTool?: string | null;
-  onToggleTool?: (tool: string, enabled: boolean) => void;
-  /** Whether `toolToggles` belong to the active preset, the only one that deploys. */
-  isActivePreset: boolean;
   projects?: Project[];
   onProjectsChanged?: () => void;
 }) {
@@ -224,19 +217,6 @@ function SkillDetailPanelContent({
   const activeSourceDiff = sourceDiff?.skill_id === skill.id ? sourceDiff : null;
   const sourceDiffLoading =
     contentTab === "diff" && supportsSourceDiff && !activeSourceDiff && !sourceDiffFailed;
-  const toggleItems: AgentToggleItem[] = (toolToggles ?? []).map((toggle) => ({
-    key: toggle.tool,
-    displayName: toggle.display_name,
-    enabled: toggle.enabled,
-    deployed: toggle.deployed,
-    isAvailable: toggle.installed && toggle.globally_enabled,
-    disabled: !toggle.installed || !toggle.globally_enabled,
-    badgeLabel: !toggle.installed
-      ? t("mySkills.agentToggleNotInstalled")
-      : !toggle.globally_enabled
-        ? t("mySkills.agentToggleDisabledGlobally")
-        : null,
-  }));
 
   const meta = (
     <>
@@ -325,15 +305,7 @@ function SkillDetailPanelContent({
       meta={meta}
       onClose={onClose}
     >
-      {toolToggles && onToggleTool && (
-        <AgentToggleSection
-          items={toggleItems}
-          togglingKey={togglingTool}
-          onToggle={onToggleTool}
-          showPendingSync={isActivePreset}
-          className="mb-4"
-        />
-      )}
+      <SkillPresetBindingsSection skill={skill} className="mb-4" />
 
       <SkillProjectsSection
         skill={skill}

@@ -23,9 +23,11 @@ import {
   type SkillState,
 } from "../lib/healthApi";
 import { onSyncInboxChanged, openSyncInbox } from "../components/sync-inbox/inboxEvents";
+import { onPresetBindingsChanged } from "../lib/presetStatus";
 import { OwnerGroupCard } from "../components/health/OwnerGroupCard";
 import { BackupCard, RemotesCard, RoundsCard } from "../components/health/HealthCards";
 import { DeploymentIntegrityCard } from "../components/health/DeploymentIntegrityCard";
+import { PresetDriftCard } from "../components/health/PresetDriftCard";
 import { BUTTON_CLASS, formatTime } from "../components/health/format";
 
 /** Whether anything needs the owner (sm-2eo.7): the report
@@ -75,6 +77,12 @@ export function Health() {
 
   useEffect(() => {
     return onSyncInboxChanged(() => {
+      void load();
+    });
+  }, [load]);
+
+  useEffect(() => {
+    return onPresetBindingsChanged(() => {
       void load();
     });
   }, [load]);
@@ -196,6 +204,14 @@ function HealthPage({
               onOpenSkill={onOpenSkill}
             />
           )}
+          {report.preset_drift && (
+            <PresetDriftCard
+              presetDrift={report.preset_drift}
+              locked={locked}
+              onActing={onActing}
+              onRefresh={onChanged}
+            />
+          )}
           <section className="app-panel border border-border p-4">
             <h2 className="text-[14px] font-semibold text-secondary">
               {t("health.updates.title")} · {t("health.updates.skillCount", { count: updates.total })}
@@ -281,6 +297,8 @@ function Headline({ report }: { report: HealthReport }) {
   }
   const groups = report.updates.groups.length;
   const unrecorded = report.updates.unrecorded_checks.length;
+  const presetDiagCount = report.preset_drift?.composition_diagnostics?.length ?? 0;
+  const presetInspectionError = Boolean(report.preset_drift?.inspection_error);
   return (
     <section className="app-panel flex items-start gap-3 border border-red-500/40 bg-red-500/10 p-4">
       <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-500" />
@@ -292,6 +310,21 @@ function Headline({ report }: { report: HealthReport }) {
         )}
         {report.backup.needs_owner && <p className="text-[13px] text-muted">{t("health.needsOwnerBackup")}</p>}
         {report.legacy_adoption && <p className="text-[13px] text-muted">{t("health.needsOwnerLegacy")}</p>}
+        {presetDiagCount > 0 && (
+          <p className="text-[13px] text-muted">
+            {t("health.needsOwnerPresetDiagnostics", {
+              defaultValue: "{{count}} preset composition diagnostic(s) need review.",
+              count: presetDiagCount,
+            })}
+          </p>
+        )}
+        {presetInspectionError && (
+          <p className="text-[13px] text-muted">
+            {t("health.needsOwnerPresetInspection", {
+              defaultValue: "Preset binding inspection reported an error.",
+            })}
+          </p>
+        )}
       </div>
     </section>
   );

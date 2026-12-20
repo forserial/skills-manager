@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ExternalLink,
   GitCompare,
+  Layers,
   Link2,
   Loader2,
   ScanSearch,
@@ -340,6 +341,35 @@ function EntryTableGroup({
                         >
                           {t("effectiveLoad.owner.staleDbRecord", {
                             defaultValue: "Stale DB Record",
+                          })}
+                        </span>
+                      )}
+                      {(entry.preset_provenance?.length ?? 0) > 0 &&
+                        entry.preset_provenance!.map((chain, chainIdx) => (
+                          <span
+                            key={`${chain}-${chainIdx}`}
+                            data-testid={`preset-provenance-chip-${entry.normalized_key}-${chainIdx}`}
+                            title={t("effectiveLoad.presetProvenance.chipTitle", {
+                              defaultValue: "Supplied by preset: {{chain}}",
+                              chain,
+                            })}
+                            className="inline-flex items-center gap-1 rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent"
+                          >
+                            <Layers className="h-3 w-3 shrink-0" />
+                            <span>{chain}</span>
+                          </span>
+                        ))}
+                      {entry.is_ad_hoc_on_bound_target && (
+                        <span
+                          data-testid={`ad-hoc-badge-${entry.normalized_key}`}
+                          title={t("effectiveLoad.presetProvenance.adHocTitle", {
+                            defaultValue:
+                              "Deployed ad-hoc outside this target's bound presets",
+                          })}
+                          className="inline-flex items-center rounded-full border border-border-subtle bg-bg-secondary px-2 py-0.5 text-[11px] font-medium text-secondary"
+                        >
+                          {t("effectiveLoad.presetProvenance.adHocBadge", {
+                            defaultValue: "Ad-hoc",
                           })}
                         </span>
                       )}

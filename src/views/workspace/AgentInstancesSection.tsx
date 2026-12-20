@@ -34,6 +34,7 @@ import {
   type WslDiscoveryReportDto,
 } from "../../lib/targetSyncApi";
 import { notifySyncInboxChanged, openSyncInbox } from "../../components/sync-inbox/inboxEvents";
+import { TargetPresetBindingsBar } from "../../components/presets/TargetPresetBindingsBar";
 import { AddInstanceDialog } from "./AddInstanceDialog";
 
 interface AgentInstancesSectionProps {
@@ -684,6 +685,12 @@ export function AgentInstancesSection({ agentKeyFilter = null }: AgentInstancesS
                     </button>
                   </div>
                 </div>
+
+                <TargetPresetBindingsBar
+                  targetId={target.id}
+                  targetDisplayName={target.display_name}
+                  compact
+                />
 
                 <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border-faint pt-2.5 text-[12px]">
                   <div className="flex items-center gap-2 text-secondary">

@@ -20,6 +20,11 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 vi.mock("sonner", () => ({ toast }));
 vi.mock("../context/AppContext", () => ({
   useApp: () => ({ refreshManagedSkills, openSkillDetailById }),
+  useOptionalApp: () => ({
+    refreshManagedSkills,
+    refreshPresets: vi.fn(async () => {}),
+    openSkillDetailById,
+  }),
 }));
 vi.mock("react-i18next", () => {
   // `key` alone, or `key(value, …)` with the values it interpolates.
@@ -1489,4 +1494,107 @@ it("enforces relink eligibility on foreign_replaced and broken_links, blocks pro
   expect(toast.success).not.toHaveBeenCalled();
   expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining("Hermes (ubuntu)"));
   expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining("wsl_distro_stopped"));
+});
+
+it("renders PresetDriftCard owner diagnostics in Headline and supports quiet drifted target Sync & Effective Load", async () => {
+  const withPresetDrift: HealthReport = {
+    ...healthy,
+    needs_owner: true,
+    preset_drift: {
+      bound_targets_count: 2,
+      drifted_targets_count: 1,
+      missing_count: 2,
+      excluded_present_count: 1,
+      blocked_count: 0,
+      inspection_error: "Could not read fork-preset-includes.json",
+      composition_diagnostics: [
+        {
+          preset_id: "p-work",
+          included_preset_id: "p-missing",
+          kind: "dangling_preset",
+          message: "Included preset p-missing does not exist",
+        },
+      ],
+      drifted_targets: [
+        {
+          target_id: "global:codex",
+          target_display_name: "Codex Global",
+          target_kind: "global_agent",
+          reachability: "online",
+          bound_preset_count: 1,
+          in_sync_count: 3,
+          missing_count: 2,
+          excluded_present_count: 1,
+          blocked_count: 0,
+          ad_hoc_extra_count: 1,
+        },
+      ],
+    },
+  };
+
+  invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "get_health_report") return withPresetDrift;
+    if (cmd === "reconcile_target_presets") {
+      return {
+        ok: true,
+        dry_run: false,
+        target_id: "global:codex",
+        target_display_name: "Codex Global",
+        status: "reconciled",
+        deployed: [{ skill_id: "s1", skill_name: "s1", action: "deploy" }],
+        undeployed: [],
+        pruned: [],
+        blocked: [],
+        failed: [],
+      };
+    }
+    return null;
+  });
+
+  const node = mount(
+    <MemoryRouter initialEntries={["/health"]}>
+      <Routes>
+        <Route path="/health" element={<Health />} />
+        <Route path="/effective-load" element={<div data-testid="effective-load-dest">effective-load</div>} />
+      </Routes>
+    </MemoryRouter>
+  );
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  expect(node.textContent).toContain("health.needsOwnerPresetDiagnostics");
+  expect(node.textContent).toContain("health.needsOwnerPresetInspection");
+  expect(node.querySelector('[data-testid="health-preset-drift-card"]')).not.toBeNull();
+  expect(node.querySelector('[data-testid="preset-drift-owner-badge"]')).not.toBeNull();
+  expect(node.querySelector('[data-testid="preset-drift-inspection-error"]')?.textContent).toContain(
+    "Could not read fork-preset-includes.json"
+  );
+  expect(node.querySelector('[data-testid="preset-drift-composition-diagnostics"]')?.textContent).toContain(
+    "Included preset p-missing does not exist"
+  );
+
+  // Per-target Sync calls reconcile_target_presets with pruneExtras: false
+  const syncBtn = node.querySelector<HTMLButtonElement>(
+    '[data-testid="health-sync-target-global:codex"]'
+  )!;
+  await act(async () => syncBtn.click());
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(invoke).toHaveBeenCalledWith("reconcile_target_presets", {
+    targetId: "global:codex",
+    pruneExtras: false,
+    allowDiscardCopyEdits: false,
+    dryRun: false,
+  });
+
+  // Inspect Effective Load navigates cleanly
+  const inspectBtn = node.querySelector<HTMLButtonElement>(
+    '[data-testid="health-effective-load-target-global:codex"]'
+  )!;
+  await act(async () => inspectBtn.click());
+  expect(node.querySelector('[data-testid="effective-load-dest"]')).not.toBeNull();
 });

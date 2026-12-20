@@ -2,6 +2,23 @@ import type { ManagedSkill, Preset } from "./tauri";
 
 export type PresetStatus = "active" | "partial" | "inactive" | "empty";
 
+export const PRESET_BINDINGS_CHANGED_EVENT =
+  "skills-manager:preset-bindings-changed";
+
+/** Broadcasts a cross-view refresh signal whenever bindings, exclusions, or reconciles mutate state. */
+export function notifyPresetBindingsChanged(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(PRESET_BINDINGS_CHANGED_EVENT));
+}
+
+/** Subscribes to cross-view preset-binding mutations and returns an unsubscribe callback. */
+export function onPresetBindingsChanged(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = () => listener();
+  window.addEventListener(PRESET_BINDINGS_CHANGED_EVENT, handler);
+  return () => window.removeEventListener(PRESET_BINDINGS_CHANGED_EVENT, handler);
+}
+
 export interface PresetStatusResult {
   status: PresetStatus;
   installed: number;
@@ -11,15 +28,62 @@ export interface PresetStatusResult {
 /** Granularity of the preset status tally. */
 export type PresetStatusMode = "agent-pair" | "logical-skill";
 
-/** How much of a preset is installed in the current workspace. */
+/** Collects `presetId` and every transitively included child preset ID without looping on cycles. */
+export function collectEffectivePresetIds(
+  presetId: string,
+  allPresets?: readonly Preset[]
+): Set<string> {
+  const byId = new Map<string, Preset>();
+  if (allPresets) {
+    for (const preset of allPresets) {
+      byId.set(preset.id, preset);
+    }
+  }
+
+  const visited = new Set<string>([presetId]);
+  const stack: string[] = [presetId];
+
+  while (stack.length > 0) {
+    const currentId = stack.pop()!;
+    const current = byId.get(currentId);
+    const children = current?.included_preset_ids;
+    if (!children || children.length === 0) continue;
+
+    for (const childId of children) {
+      if (visited.has(childId)) continue;
+      visited.add(childId);
+      stack.push(childId);
+    }
+  }
+
+  return visited;
+}
+
+/** Returns every skill belonging directly to `preset` or transitively via `included_preset_ids`. */
+export function getEffectiveSkillsForPreset(
+  preset: Preset,
+  skills: readonly ManagedSkill[],
+  allPresets?: readonly Preset[]
+): ManagedSkill[] {
+  const effectiveIds = collectEffectivePresetIds(
+    preset.id,
+    allPresets && allPresets.length > 0 ? allPresets : [preset]
+  );
+  return skills.filter((skill) =>
+    skill.preset_ids.some((id) => effectiveIds.has(id))
+  );
+}
+
+/** How much of a preset (including any transitively included child presets) is installed in the current workspace. */
 export function computePresetStatus(
   preset: Preset,
   skills: ManagedSkill[],
   agentKeys: string[],
   existsInWorkspace: (skill: ManagedSkill, agentKey: string) => boolean,
-  mode: PresetStatusMode = "agent-pair"
+  mode: PresetStatusMode = "agent-pair",
+  allPresets?: readonly Preset[]
 ): PresetStatusResult {
-  const presetSkills = skills.filter((s) => s.preset_ids.includes(preset.id));
+  const presetSkills = getEffectiveSkillsForPreset(preset, skills, allPresets);
   if (presetSkills.length === 0 || agentKeys.length === 0) {
     return { status: "empty", installed: 0, total: 0 };
   }

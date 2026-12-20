@@ -128,4 +128,42 @@ describe("PresetBar baseline behavior", () => {
     expect(props.onComplete).toHaveBeenCalledOnce();
     expect(container.querySelector<HTMLButtonElement>("button")!.disabled).toBe(false);
   });
+
+  it("expands transitive included_preset_ids for status, activate, and deactivate", async () => {
+    const corePreset: Preset = {
+      ...preset,
+      id: "core",
+      name: "Core",
+      skill_count: 1,
+    };
+    const appPreset: Preset = {
+      ...preset,
+      id: "app",
+      name: "App",
+      skill_count: 1,
+      included_preset_ids: ["core"],
+    };
+    const coreSkill: ManagedSkill = { ...skills[0], id: "core-skill", name: "core-skill", preset_ids: ["core"] };
+    const appSkill: ManagedSkill = { ...skills[1], id: "app-skill", name: "app-skill", preset_ids: ["app"] };
+
+    props.presets = [corePreset, appPreset];
+    props.managedSkills = [coreSkill, appSkill];
+    props.existsInWorkspace = (s) => s.id === "core-skill";
+    await render();
+
+    const appButton = container.querySelector<HTMLButtonElement>('[title="App"]');
+    expect(appButton).not.toBeNull();
+    expect(appButton!.textContent).toContain("1/2");
+
+    await act(async () => appButton!.click());
+    expect(props.onAddSkill).toHaveBeenCalledExactlyOnceWith(appSkill, "codex");
+
+    props.existsInWorkspace = () => true;
+    await render();
+    const activeAppButton = container.querySelector<HTMLButtonElement>('[title="App"]');
+    await act(async () => activeAppButton!.click());
+    expect(props.onRemoveSkill).toHaveBeenCalledTimes(2);
+    expect(props.onRemoveSkill).toHaveBeenCalledWith(coreSkill, "codex");
+    expect(props.onRemoveSkill).toHaveBeenCalledWith(appSkill, "codex");
+  });
 });
