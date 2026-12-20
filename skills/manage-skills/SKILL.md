@@ -836,13 +836,13 @@ Presets are composable (`preset_includes` monotonic DAG, cycle-checked, portable
 "$SM" presets deploy <preset> --agent codex
 "$SM" presets deploy <preset> --target shared:user_agents --dry-run
 "$SM" presets undeploy <preset> --agent claude_code
-"$SM" presets undeploy <preset> --target <target-ref> [--dry-run]
+"$SM" presets undeploy <preset> --target <target-ref>... [--dry-run]
 "$SM" presets undeploy <preset>                  # every agent with target rows for this preset
-"$SM" --json presets status <preset> [--agent <key>... | --target <target-ref>...]
+"$SM" --json presets status <preset> [--agent <key> | --target <target-ref>...]
 ```
 
-- **Additive reconcile by default:** `presets sync` deploys `missing` skills and undeploys `excluded_present` skills while preserving `ad_hoc_extra` deployments, `disabled_dir` entries, and `foreign_replaced` slots untouched. Pass `--prune-extras` only when explicitly asked to remove ad-hoc skills (still respecting unpushed copy-edit safety unless `--allow-discard-copy-edits` is passed). Pass `--impact` to include Effective Load surface token/shadow previews.
-- **Zero-footprint read-only & `--dry-run`:** `presets list`, `show`, `tree`, `status`, `drift`, `current`, `suggest-bindings` (without `--apply`), and every `--dry-run` preset command run strictly read-only with zero `.skills-manager.lock`, WAL, or disk mutations.
+- **Additive reconcile by default:** `presets sync` deploys `missing` skills and undeploys `excluded_present` skills while preserving `ad_hoc_extra` deployments, `disabled_dir` entries, and `foreign_replaced` slots untouched. Pass `--prune-extras` only when explicitly asked to remove ad-hoc skills (still respecting unpushed copy-edit safety unless `--allow-discard-copy-edits` is passed). Pass `--impact` to include Effective Load surface token/shadow previews. `--target`, `--preset`, and `--all` are mutually exclusive scope selectors.
+- **Zero-footprint read-only & `--dry-run`:** `presets list`, `show`, `tree`, `preview`, `status`, `drift`, `current`, `suggest-bindings` (without `--apply`), and every `--dry-run` preset command (including projected reconcile previews on `bind`/`exclude`/`unexclude --sync --dry-run`) run strictly read-only with zero `.skills-manager.lock`, WAL, or disk mutations.
 - **Deprecated legacy active-preset commands:** `presets current` returns `{"active": null, "deprecated": true, "replacement": "presets drift"}` in `--json` mode. `presets apply` and `presets deactivate` are deprecated compatibility shims (emitting a stderr deprecation notice, serialized under `RepoLock`, and leaving `active_scenario` empty); use `presets bind --sync` / `presets unbind` instead.
 - Preset create/update/delete, add-skill/remove-skill, and include/uninclude/extract-core are organization-only operations; they never deploy or undeploy target files until you run `presets sync` or `presets deploy`.
 

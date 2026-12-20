@@ -534,10 +534,27 @@ pub(crate) fn write_preset_includes_edit_unlocked(
     preset_id: &str,
     edit_op: PresetIncludeEditOp,
 ) -> Result<()> {
+    write_preset_includes_edits_unlocked(store, preset_id, vec![edit_op])
+}
+
+/// Persist one preset's ordered batch of `preset_includes` edits to
+/// `.skills-manager/fork-preset-includes.<preset_id>.json`, or buffer every
+/// ordered operation atomically in `DeferredEdits` while reindex is deferred
+/// (or retained edits exist) so incoming sibling includes on disk are never
+/// overwritten before reindex replays over them (`AGY-W9-W1-4`,
+/// `CODEX-W9-W1-17`, `CODEX-W9-W2-1`).
+/// Caller holds `RepoLock`.
+pub(crate) fn write_preset_includes_edits_unlocked(
+    store: &SkillStore,
+    preset_id: &str,
+    edit_ops: Vec<PresetIncludeEditOp>,
+) -> Result<()> {
     let keeps_edits = super::reindex_guard::is_reindex_deferred() || DeferredEdits::are_kept();
     if keeps_edits {
         DeferredEdits::keep(|edits| {
-            edits.note_preset_include_op(preset_id, edit_op);
+            for op in edit_ops {
+                edits.note_preset_include_op(preset_id, op);
+            }
         })?;
         return Ok(());
     }

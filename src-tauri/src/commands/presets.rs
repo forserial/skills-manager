@@ -591,22 +591,7 @@ pub(crate) fn get_preset_composition_blocking(
     let resolved = graph.resolve_single(preset_id)?;
     let preset_name = graph.display_name(preset_id).to_string();
 
-    let mut supplying_preset_ids_by_skill: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for item in &resolved.inherited_skills {
-        let entry = supplying_preset_ids_by_skill
-            .entry(item.skill_id.clone())
-            .or_default();
-        if item.direct && !entry.iter().any(|id| id == preset_id) {
-            entry.push(preset_id.to_string());
-        }
-        for chain in &item.via_chains {
-            if let Some(owner) = chain.last() {
-                if !entry.iter().any(|id| id == &owner.id) {
-                    entry.push(owner.id.clone());
-                }
-            }
-        }
-    }
+    let supplying_preset_ids_by_skill = graph.supplying_preset_ids_by_skill(preset_id);
 
     let included_presets: Vec<PresetSummaryRef> = resolved
         .included_preset_ids
@@ -620,23 +605,22 @@ pub(crate) fn get_preset_composition_blocking(
         .collect();
 
     let bindings = preset_bindings::list_target_preset_bindings(store, None, Some(preset_id))?;
-    let mut bound_targets = Vec::with_capacity(bindings.len());
-    for binding in bindings {
-        if let Ok(drift) = preset_bindings::evaluate_target_preset_drift(store, &binding.target_id)
-        {
-            bound_targets.push(PresetBoundTargetDriftSummary {
-                target_id: drift.target_id,
-                target_display_name: drift.target_display_name,
-                target_kind: drift.target_kind.as_str().to_string(),
-                reachability: drift.reachability,
-                in_sync_count: drift.in_sync_count,
-                missing_count: drift.missing_count,
-                excluded_present_count: drift.excluded_present_count,
-                blocked_count: drift.blocked_disabled_count + drift.blocked_foreign_count,
-                ad_hoc_extra_count: drift.ad_hoc_extra_count,
-            });
-        }
-    }
+    let bound_target_ids: Vec<String> = bindings.into_iter().map(|b| b.target_id).collect();
+    let drifts = preset_bindings::evaluate_target_preset_drifts_for_targets(store, &bound_target_ids)?;
+    let bound_targets: Vec<PresetBoundTargetDriftSummary> = drifts
+        .into_iter()
+        .map(|drift| PresetBoundTargetDriftSummary {
+            target_id: drift.target_id,
+            target_display_name: drift.target_display_name,
+            target_kind: drift.target_kind.as_str().to_string(),
+            reachability: drift.reachability,
+            in_sync_count: drift.in_sync_count,
+            missing_count: drift.missing_count,
+            excluded_present_count: drift.excluded_present_count,
+            blocked_count: drift.blocked_disabled_count + drift.blocked_foreign_count,
+            ad_hoc_extra_count: drift.ad_hoc_extra_count,
+        })
+        .collect();
 
     Ok(PresetCompositionDetailDto {
         preset_id: resolved.preset_id,
@@ -1442,5 +1426,72 @@ mod tests {
         delete_preset_blocking(&repo.store, &core_id).unwrap();
         let after = get_preset_composition_blocking(&repo.store, "p-a").unwrap();
         assert!(after.included_presets.is_empty());
+    }
+
+    #[test]
+    fn w2_r1_composition_supplying_presets_includes_direct_only_and_over_8_descendant_owners() {
+        let repo = metadata_test_repo();
+        let skills_root = crate::core::central_repo::skills_dir();
+        for sid in ["s-direct-only", "s-common-10"] {
+            let dir = write_skill_dir(&skills_root, sid);
+            repo.store
+                .insert_skill(&sample_skill(sid, sid, &dir))
+                .unwrap();
+        }
+
+        repo.store
+            .insert_scenario(&ScenarioRecord {
+                id: "p-root".into(),
+                name: "Root".into(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        repo.store
+            .add_skill_to_scenario("p-root", "s-direct-only")
+            .unwrap();
+
+        let mut child_ids = Vec::new();
+        for i in 0..10 {
+            let cid = format!("p-child-{i:02}");
+            repo.store
+                .insert_scenario(&ScenarioRecord {
+                    id: cid.clone(),
+                    name: format!("Child {i:02}"),
+                    description: None,
+                    icon: None,
+                    sort_order: (i + 1) as i32,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            repo.store
+                .add_skill_to_scenario(&cid, "s-common-10")
+                .unwrap();
+            child_ids.push(cid);
+        }
+        preset_composition::set_preset_includes(&repo.store, "p-root", &child_ids).unwrap();
+
+        let detail = get_preset_composition_blocking(&repo.store, "p-root").unwrap();
+        // Direct-only skill must map to `[p-root]`!
+        assert_eq!(
+            detail.supplying_preset_ids_by_skill.get("s-direct-only"),
+            Some(&vec!["p-root".to_string()])
+        );
+        // Skill owned by 10 children must list ALL 10 owners without 8-chain truncation,
+        // while illustrative `via_chains` stays bounded at 8!
+        assert_eq!(
+            detail.supplying_preset_ids_by_skill.get("s-common-10"),
+            Some(&child_ids)
+        );
+        let inherited_common = detail
+            .inherited_skills
+            .iter()
+            .find(|item| item.skill_id == "s-common-10")
+            .expect("inherited s-common-10");
+        assert_eq!(inherited_common.via_chains.len(), 8);
     }
 }

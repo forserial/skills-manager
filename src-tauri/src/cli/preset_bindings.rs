@@ -189,6 +189,11 @@ pub(crate) struct PresetTreeNode {
     pub direct_skill_count: usize,
     pub effective_skill_count: usize,
     pub bound_target_count: usize,
+    /// True when this preset's subtree was already expanded earlier in the
+    /// same tree output (diamond/shared descendant reference), bounding tree
+    /// size linearly to `O(|V| + |E|)` (`CODEX-W9-W2-4`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already_expanded: bool,
     pub children: Vec<PresetTreeNode>,
 }
 
@@ -265,13 +270,22 @@ pub(crate) struct PresetSuggestBindingsCliReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub(crate) struct PresetTargetUndeployFailure {
+    pub skill_id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct PresetTargetDeployItem {
+    pub ok: bool,
     pub target_id: String,
     pub target_display_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deploy: Option<BatchTargetDeployOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undeploy: Vec<TargetUndeployOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<PresetTargetUndeployFailure>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -283,6 +297,8 @@ pub(crate) struct PresetTargetDeployReport {
     pub preset_name: String,
     pub effective_skill_count: usize,
     pub targets: Vec<PresetTargetDeployItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_agents: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -355,22 +371,23 @@ pub(crate) fn build_preset_show_report(
     let bindings =
         preset_bindings::list_target_preset_bindings(store, None, Some(&preset.id))
             .map_err(map_err)?;
-    let mut bound_targets = Vec::with_capacity(bindings.len());
-    for b in bindings {
-        if let Ok(drift) = preset_bindings::evaluate_target_preset_drift(store, &b.target_id) {
-            bound_targets.push(PresetBoundTargetSummary {
-                target_id: drift.target_id,
-                target_display_name: drift.target_display_name,
-                target_kind: drift.target_kind.as_str().to_string(),
-                reachability: drift.reachability,
-                in_sync_count: drift.in_sync_count,
-                missing_count: drift.missing_count,
-                excluded_present_count: drift.excluded_present_count,
-                blocked_count: drift.blocked_disabled_count + drift.blocked_foreign_count,
-                ad_hoc_extra_count: drift.ad_hoc_extra_count,
-            });
-        }
-    }
+    let bound_target_ids: Vec<String> = bindings.into_iter().map(|b| b.target_id).collect();
+    let drifts = preset_bindings::evaluate_target_preset_drifts_for_targets(store, &bound_target_ids)
+        .map_err(map_err)?;
+    let bound_targets: Vec<PresetBoundTargetSummary> = drifts
+        .into_iter()
+        .map(|drift| PresetBoundTargetSummary {
+            target_id: drift.target_id,
+            target_display_name: drift.target_display_name,
+            target_kind: drift.target_kind.as_str().to_string(),
+            reachability: drift.reachability,
+            in_sync_count: drift.in_sync_count,
+            missing_count: drift.missing_count,
+            excluded_present_count: drift.excluded_present_count,
+            blocked_count: drift.blocked_disabled_count + drift.blocked_foreign_count,
+            ad_hoc_extra_count: drift.ad_hoc_extra_count,
+        })
+        .collect();
 
     let active = store.get_active_scenario_id()?.as_deref() == Some(preset.id.as_str());
     Ok(PresetShowReport {
@@ -408,45 +425,14 @@ pub(crate) fn build_preset_tree_report(
         *bound_counts.entry(b.preset_id).or_insert(0) += 1;
     }
 
-    let mut graphs: HashMap<String, ResolvedPresetGraph> = HashMap::with_capacity(scenarios.len());
-    let mut names: HashMap<String, String> = HashMap::with_capacity(scenarios.len());
-    for s in &scenarios {
-        names.insert(s.id.clone(), s.name.clone());
-        if let Ok(g) = preset_composition::resolve_preset_graph(store, &s.id) {
-            graphs.insert(s.id.clone(), g);
-        }
-    }
-
-    fn build_node(
-        id: &str,
-        names: &HashMap<String, String>,
-        graphs: &HashMap<String, ResolvedPresetGraph>,
-        bound_counts: &HashMap<String, usize>,
-        stack: &mut HashSet<String>,
-    ) -> PresetTreeNode {
-        let name = names.get(id).cloned().unwrap_or_else(|| id.to_string());
-        let g = graphs.get(id);
-        let direct_skill_count = g.map(|r| r.direct_skill_ids.len()).unwrap_or(0);
-        let effective_skill_count = g.map(|r| r.effective_skill_ids.len()).unwrap_or(0);
-        let bound_target_count = bound_counts.get(id).copied().unwrap_or(0);
-        let mut children = Vec::new();
-        if stack.insert(id.to_string()) {
-            if let Some(resolved) = g {
-                for child_id in &resolved.included_preset_ids {
-                    children.push(build_node(child_id, names, graphs, bound_counts, stack));
-                }
-            }
-            stack.remove(id);
-        }
-        PresetTreeNode {
-            preset_id: id.to_string(),
-            name,
-            direct_skill_count,
-            effective_skill_count,
-            bound_target_count,
-            children,
-        }
-    }
+    // Load the composition graph ONCE for all presets (`AGY-W9-W2-7`,
+    // `CODEX-W9-W2-8`).
+    let graphs: HashMap<String, ResolvedPresetGraph> =
+        preset_composition::resolve_all_preset_graphs(store).map_err(map_err)?;
+    let names: HashMap<String, String> = scenarios
+        .iter()
+        .map(|s| (s.id.clone(), s.name.clone()))
+        .collect();
 
     let root_ids: Vec<String> = if let Some(r) = reference {
         vec![resolve_preset_ref(store, r)?.id]
@@ -468,34 +454,117 @@ pub(crate) fn build_preset_tree_report(
         }
     };
 
+    // Iterative explicit-stack tree builder with DAG deduplication
+    // (`CODEX-W9-W2-4`): every preset expands its children at most once across
+    // the report; subsequent diamond/shared occurrences emit a compact
+    // `already_expanded: true` reference node, keeping memory and time strictly
+    // `O(|V| + |E|)` and immune to stack overflow on deep chains.
+    struct BuildFrame {
+        preset_id: String,
+        already_expanded: bool,
+        child_ids: Vec<String>,
+        next_child_idx: usize,
+        built_children: Vec<PresetTreeNode>,
+    }
+
+    let mut expanded_globally: HashSet<String> = HashSet::new();
+    let make_frame = |id: &str, expanded: &mut HashSet<String>| -> BuildFrame {
+        let first_time = expanded.insert(id.to_string());
+        let child_ids = if first_time {
+            graphs
+                .get(id)
+                .map(|g| g.included_preset_ids.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        BuildFrame {
+            preset_id: id.to_string(),
+            already_expanded: !first_time,
+            child_ids,
+            next_child_idx: 0,
+            built_children: Vec::new(),
+        }
+    };
+
+    let finish_frame = |frame: BuildFrame| -> PresetTreeNode {
+        let g = graphs.get(&frame.preset_id);
+        let name = names
+            .get(&frame.preset_id)
+            .cloned()
+            .unwrap_or_else(|| frame.preset_id.clone());
+        PresetTreeNode {
+            preset_id: frame.preset_id.clone(),
+            name,
+            direct_skill_count: g.map(|r| r.direct_skill_ids.len()).unwrap_or(0),
+            effective_skill_count: g.map(|r| r.effective_skill_ids.len()).unwrap_or(0),
+            bound_target_count: bound_counts.get(&frame.preset_id).copied().unwrap_or(0),
+            already_expanded: frame.already_expanded,
+            children: frame.built_children,
+        }
+    };
+
     let mut roots = Vec::with_capacity(root_ids.len());
     for rid in root_ids {
-        let mut stack = HashSet::new();
-        roots.push(build_node(&rid, &names, &graphs, &bound_counts, &mut stack));
+        let mut stack: Vec<BuildFrame> = vec![make_frame(&rid, &mut expanded_globally)];
+        while let Some(top) = stack.last_mut() {
+            if top.next_child_idx < top.child_ids.len() {
+                let child_id = top.child_ids[top.next_child_idx].clone();
+                top.next_child_idx += 1;
+                stack.push(make_frame(&child_id, &mut expanded_globally));
+            } else {
+                let finished = finish_frame(stack.pop().expect("non-empty tree stack"));
+                if let Some(parent) = stack.last_mut() {
+                    parent.built_children.push(finished);
+                } else {
+                    roots.push(finished);
+                }
+            }
+        }
     }
+
     Ok(PresetTreeReport { roots })
 }
 
-fn render_tree_node(node: &PresetTreeNode, indent: usize, out: &mut String) {
+pub(crate) fn render_preset_tree_text(report: &PresetTreeReport) -> String {
     use std::fmt::Write;
-    let pad = "  ".repeat(indent);
-    let prefix = if indent == 0 { "" } else { "└─ " };
-    let bound_part = if node.bound_target_count > 0 {
-        format!(" · {} bound target(s)", node.bound_target_count)
-    } else {
-        String::new()
-    };
-    let _ = writeln!(
-        out,
-        "{pad}{prefix}{} [{}] ({} direct, {} effective{bound_part})",
-        node.name,
-        node.preset_id,
-        node.direct_skill_count,
-        node.effective_skill_count
-    );
-    for child in &node.children {
-        render_tree_node(child, indent + 1, out);
+    if report.roots.is_empty() {
+        return "No presets found.\n".to_string();
     }
+    let mut out = String::new();
+    // Explicit-stack iterative preorder traversal (`CODEX-W9-W2-4`).
+    let mut stack: Vec<(&PresetTreeNode, usize)> = report
+        .roots
+        .iter()
+        .rev()
+        .map(|node| (node, 0usize))
+        .collect();
+    while let Some((node, indent)) = stack.pop() {
+        let pad = "  ".repeat(indent);
+        let prefix = if indent == 0 { "" } else { "└─ " };
+        let bound_part = if node.bound_target_count > 0 {
+            format!(" · {} bound target(s)", node.bound_target_count)
+        } else {
+            String::new()
+        };
+        let shared_part = if node.already_expanded {
+            " (shared, already expanded)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "{pad}{prefix}{} [{}] ({} direct, {} effective{bound_part}){shared_part}",
+            node.name,
+            node.preset_id,
+            node.direct_skill_count,
+            node.effective_skill_count
+        );
+        for child in node.children.iter().rev() {
+            stack.push((child, indent + 1));
+        }
+    }
+    out
 }
 
 pub(crate) fn run_presets_tree(
@@ -506,14 +575,8 @@ pub(crate) fn run_presets_tree(
     let report = build_preset_tree_report(store, reference)?;
     if json {
         println!("{}", serde_json::to_string(&report)?);
-    } else if report.roots.is_empty() {
-        println!("No presets found.");
     } else {
-        let mut out = String::new();
-        for node in &report.roots {
-            render_tree_node(node, 0, &mut out);
-        }
-        print!("{out}");
+        print!("{}", render_preset_tree_text(&report));
     }
     Ok(())
 }
@@ -527,68 +590,23 @@ pub(crate) fn run_presets_include(
     json: bool,
 ) -> Result<()> {
     let parent = resolve_preset_ref(store, preset_ref)?;
-    let mut children = Vec::with_capacity(child_refs.len());
+    let mut child_ids = Vec::with_capacity(child_refs.len());
     let mut seen = HashSet::new();
     for raw in child_refs {
         let child = resolve_preset_ref(store, raw)?;
         if seen.insert(child.id.clone()) {
-            children.push(child);
+            child_ids.push(child.id);
         }
     }
 
-    let before_graph =
-        preset_composition::resolve_preset_graph(store, &parent.id).map_err(map_err)?;
-    let mut next_includes = before_graph.included_preset_ids.clone();
-    let mut changed_ids = Vec::new();
-
-    if include {
-        for child in &children {
-            if child.id == parent.id {
-                bail!("Cycle detected: preset '{}' cannot include itself", parent.name);
-            }
-            let child_graph =
-                preset_composition::resolve_preset_graph(store, &child.id).map_err(map_err)?;
-            if child_graph.included_preset_ids.contains(&parent.id)
-                || child_reaches_parent(store, &child.id, &parent.id)?
-            {
-                bail!(
-                    "Cycle detected: including '{}' in '{}' would create a cycle",
-                    child.name,
-                    parent.name
-                );
-            }
-            if !next_includes.contains(&child.id) {
-                next_includes.push(child.id.clone());
-                changed_ids.push(child.id.clone());
-            }
-        }
-    } else {
-        let remove_set: HashSet<&str> = children.iter().map(|c| c.id.as_str()).collect();
-        for child in &children {
-            if next_includes.contains(&child.id) {
-                changed_ids.push(child.id.clone());
-            }
-        }
-        next_includes.retain(|id| !remove_set.contains(id.as_str()));
-    }
-
-    let effective_after = if dry_run {
-        // Compute projected effective skill count cleanly in memory:
-        // direct(parent) ∪ union(next_includes).
-        let mut eff: BTreeSet<String> = before_graph.direct_skill_ids.iter().cloned().collect();
-        if !next_includes.is_empty() {
-            let union =
-                preset_composition::resolve_presets_union_with_provenance(store, &next_includes)
-                    .map_err(map_err)?;
-            eff.extend(union.effective_skill_ids);
-        }
-        eff.len()
-    } else {
-        preset_composition::set_preset_includes(store, &parent.id, &next_includes)
-            .map_err(map_err)?;
-        preset_composition::resolve_preset_effective_skills(store, &parent.id)
+    // Perform read-validate-write under ONE RepoLock with incremental
+    // `PresetIncludeEditOp::Add` / `Remove` deferred semantics (`CODEX-W9-W2-1`).
+    let outcome = if include {
+        preset_composition::add_preset_includes(store, &parent.id, &child_ids, dry_run)
             .map_err(map_err)?
-            .len()
+    } else {
+        preset_composition::remove_preset_includes(store, &parent.id, &child_ids, dry_run)
+            .map_err(map_err)?
     };
 
     let report = PresetIncludeMutationReport {
@@ -597,30 +615,12 @@ pub(crate) fn run_presets_include(
         dry_run,
         preset_id: parent.id,
         preset_name: parent.name,
-        changed_preset_ids: changed_ids,
-        included_preset_ids: next_includes,
-        effective_skill_count_before: before_graph.effective_skill_ids.len(),
-        effective_skill_count_after: effective_after,
+        changed_preset_ids: outcome.changed_preset_ids,
+        included_preset_ids: outcome.included_preset_ids,
+        effective_skill_count_before: outcome.effective_skill_count_before,
+        effective_skill_count_after: outcome.effective_skill_count_after,
     };
     emit_json(&report, json)
-}
-
-fn child_reaches_parent(store: &SkillStore, child_id: &str, parent_id: &str) -> Result<bool> {
-    let mut visited = HashSet::new();
-    let mut stack = vec![child_id.to_string()];
-    while let Some(cur) = stack.pop() {
-        if cur == parent_id {
-            return Ok(true);
-        }
-        if !visited.insert(cur.clone()) {
-            continue;
-        }
-        let inc = preset_composition::list_preset_includes(store, &cur).map_err(map_err)?;
-        for edge in inc {
-            stack.push(edge.included_preset_id);
-        }
-    }
-    Ok(false)
 }
 
 pub(crate) fn preview_delete_impact(
@@ -682,11 +682,42 @@ pub(crate) fn run_presets_bind(
 
     for target in targets {
         ensure_shared_target_if_live(store, &target, dry_run)?;
-        let existing =
-            preset_bindings::list_target_preset_bindings(store, Some(&target.id), Some(&preset.id))
+        let existing_all =
+            preset_bindings::list_target_preset_bindings(store, Some(&target.id), None)
                 .map_err(map_err)?;
-        let already_bound = !existing.is_empty();
+        let existing_for_preset = existing_all
+            .iter()
+            .find(|b| b.preset_id == preset.id)
+            .cloned();
+        let already_bound = existing_for_preset.is_some();
         if dry_run {
+            // Project reconcile against the post-bind desired state with zero
+            // DB/lock/disk writes (`CODEX-W9-W2-10`).
+            let reconcile = if sync {
+                let mut projected_bindings: Vec<String> =
+                    existing_all.into_iter().map(|b| b.preset_id).collect();
+                if !projected_bindings.iter().any(|id| id == &preset.id) {
+                    projected_bindings.push(preset.id.clone());
+                }
+                let projected_exclusions: Vec<(String, Option<String>)> =
+                    preset_bindings::list_target_preset_exclusions(store, Some(&target.id))
+                        .map_err(map_err)?
+                        .into_iter()
+                        .map(|e| (e.skill_id, e.reason))
+                        .collect();
+                Some(
+                    preset_bindings::preview_reconcile_target_with_projected_policy(
+                        store,
+                        &target.id,
+                        &projected_bindings,
+                        &projected_exclusions,
+                        TargetReconcileOptions::default(),
+                    )
+                    .map_err(map_err)?,
+                )
+            } else {
+                None
+            };
             results.push(PresetBindItemReport {
                 target_id: target.id,
                 target_display_name: target.display_name,
@@ -694,8 +725,8 @@ pub(crate) fn run_presets_bind(
                 preset_name: preset.name.clone(),
                 dry_run: true,
                 already_bound,
-                binding: existing.into_iter().next(),
-                reconcile: None,
+                binding: existing_for_preset,
+                reconcile,
             });
         } else {
             let binding = preset_bindings::bind_preset_to_target(store, &target.id, &preset.id)
@@ -724,7 +755,17 @@ pub(crate) fn run_presets_bind(
             });
         }
     }
-    emit_json(&results, json)
+    emit_json(&results, json)?;
+    if !dry_run {
+        let failed = results
+            .iter()
+            .filter(|r| r.reconcile.as_ref().is_some_and(|rec| !rec.ok))
+            .count();
+        if failed > 0 {
+            bail!("preset bind --sync failed to reconcile {failed} target(s)");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run_presets_unbind(
@@ -751,7 +792,17 @@ pub(crate) fn run_presets_unbind(
         .map_err(map_err)?;
         results.push(res);
     }
-    emit_json(&results, json)
+    emit_json(&results, json)?;
+    if !dry_run {
+        let failed = results
+            .iter()
+            .filter(|r| !r.ok || r.binding_retained)
+            .count();
+        if failed > 0 {
+            bail!("preset unbind failed or retained binding for {failed} target(s)");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run_presets_exclude(
@@ -771,7 +822,38 @@ pub(crate) fn run_presets_exclude(
     for target in targets {
         ensure_shared_target_if_live(store, &target, dry_run)?;
         let reconcile = if dry_run {
-            None
+            // Project reconcile against the post-exclude/unexclude policy with
+            // zero DB/lock/disk writes (`CODEX-W9-W2-10`).
+            if sync {
+                let current_bindings: Vec<String> =
+                    preset_bindings::list_target_preset_bindings(store, Some(&target.id), None)
+                        .map_err(map_err)?
+                        .into_iter()
+                        .map(|b| b.preset_id)
+                        .collect();
+                let mut projected_exclusions: Vec<(String, Option<String>)> =
+                    preset_bindings::list_target_preset_exclusions(store, Some(&target.id))
+                        .map_err(map_err)?
+                        .into_iter()
+                        .filter(|e| e.skill_id != skill.id)
+                        .map(|e| (e.skill_id, e.reason))
+                        .collect();
+                if excluded {
+                    projected_exclusions.push((skill.id.clone(), reason.map(str::to_string)));
+                }
+                Some(
+                    preset_bindings::preview_reconcile_target_with_projected_policy(
+                        store,
+                        &target.id,
+                        &current_bindings,
+                        &projected_exclusions,
+                        TargetReconcileOptions::default(),
+                    )
+                    .map_err(map_err)?,
+                )
+            } else {
+                None
+            }
         } else {
             preset_bindings::set_target_skill_exclusion(
                 store,
@@ -805,7 +887,18 @@ pub(crate) fn run_presets_exclude(
             reconcile,
         });
     }
-    emit_json(&results, json)
+    emit_json(&results, json)?;
+    if !dry_run {
+        let failed = results
+            .iter()
+            .filter(|r| r.reconcile.as_ref().is_some_and(|rec| !rec.ok))
+            .count();
+        if failed > 0 {
+            let verb = if excluded { "exclude" } else { "unexclude" };
+            bail!("preset {verb} --sync failed to reconcile {failed} target(s)");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn run_presets_drift(
@@ -814,27 +907,30 @@ pub(crate) fn run_presets_drift(
     preset_ref: Option<&str>,
     json: bool,
 ) -> Result<()> {
+    if !target_refs.is_empty() && preset_ref.is_some() {
+        bail!("--target and --preset cannot be combined on `presets drift`");
+    }
+
     let reports: Vec<TargetPresetDriftReport> = if !target_refs.is_empty() {
-        let targets = resolve_target_refs(store, target_refs, false)?;
-        let mut out = Vec::with_capacity(targets.len());
-        for target in targets {
-            out.push(
-                preset_bindings::evaluate_target_preset_drift(store, &target.id)
-                    .map_err(map_err)?,
-            );
-        }
-        out
+        let target_ids: Vec<String> = resolve_target_refs(store, target_refs, false)?
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        preset_bindings::evaluate_target_preset_drifts_for_targets(store, &target_ids)
+            .map_err(map_err)?
     } else if let Some(pref) = preset_ref {
         let preset = resolve_preset_ref(store, pref)?;
         let bindings =
             preset_bindings::list_target_preset_bindings(store, None, Some(&preset.id))
                 .map_err(map_err)?;
-        let mut target_ids: BTreeSet<String> = bindings.into_iter().map(|b| b.target_id).collect();
-        let mut out = Vec::with_capacity(target_ids.len());
-        for tid in std::mem::take(&mut target_ids) {
-            out.push(preset_bindings::evaluate_target_preset_drift(store, &tid).map_err(map_err)?);
-        }
-        out
+        let target_ids: Vec<String> = bindings
+            .into_iter()
+            .map(|b| b.target_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        preset_bindings::evaluate_target_preset_drifts_for_targets(store, &target_ids)
+            .map_err(map_err)?
     } else {
         preset_bindings::evaluate_all_target_preset_drifts(store).map_err(map_err)?
     };
@@ -870,13 +966,19 @@ pub(crate) fn run_presets_sync(
     store: &SkillStore,
     target_refs: &[String],
     preset_ref: Option<&str>,
-    _all: bool,
+    all: bool,
     prune_extras: bool,
     allow_discard_copy_edits: bool,
     impact: bool,
     dry_run: bool,
     json: bool,
 ) -> Result<()> {
+    let selector_count =
+        usize::from(!target_refs.is_empty()) + usize::from(preset_ref.is_some()) + usize::from(all);
+    if selector_count > 1 {
+        bail!("--target, --preset, and --all are mutually exclusive on `presets sync`");
+    }
+
     let target_ids: Vec<String> = if !target_refs.is_empty() {
         resolve_target_refs(store, target_refs, false)?
             .into_iter()
@@ -927,6 +1029,7 @@ pub(crate) fn run_presets_sync(
     }
 
     let ok = results.iter().all(|r| r.ok);
+    let failed_count = results.iter().filter(|r| !r.ok).count();
     let report = PresetSyncReport {
         ok,
         dry_run,
@@ -934,7 +1037,11 @@ pub(crate) fn run_presets_sync(
         results,
         impacts,
     };
-    emit_json(&report, json)
+    emit_json(&report, json)?;
+    if !dry_run && !ok {
+        bail!("preset sync failed for {failed_count} target(s)");
+    }
+    Ok(())
 }
 
 pub(crate) fn run_presets_suggest_bindings(
@@ -944,45 +1051,45 @@ pub(crate) fn run_presets_suggest_bindings(
     dry_run: bool,
     json: bool,
 ) -> Result<()> {
-    let suggestions: Vec<SuggestedTargetPresetBinding> = if target_refs.is_empty() {
-        preset_bindings::suggest_target_preset_bindings(store, None).map_err(map_err)?
+    let target_ids: Option<Vec<String>> = if target_refs.is_empty() {
+        None
     } else {
-        let targets = resolve_target_refs(store, target_refs, false)?;
-        let mut out = Vec::new();
-        for target in targets {
-            out.extend(
-                preset_bindings::suggest_target_preset_bindings(store, Some(&target.id))
-                    .map_err(map_err)?,
-            );
-        }
-        out
+        Some(
+            resolve_target_refs(store, target_refs, false)?
+                .into_iter()
+                .map(|t| t.id)
+                .collect(),
+        )
     };
 
-    let mut applied_bindings = 0usize;
-    let mut applied_exclusions = 0usize;
     let do_apply = apply && !dry_run;
-    if do_apply {
-        for suggestion in &suggestions {
-            preset_bindings::bind_preset_to_target(
-                store,
-                &suggestion.target_id,
-                &suggestion.preset_id,
-            )
-            .map_err(map_err)?;
-            applied_bindings += 1;
-            for skill_id in &suggestion.suggested_exclusions {
-                preset_bindings::set_target_skill_exclusion(
-                    store,
-                    &suggestion.target_id,
-                    skill_id,
-                    true,
-                    Some("suggested from existing target deployments"),
-                )
-                .map_err(map_err)?;
-                applied_exclusions += 1;
+    let (suggestions, applied_bindings, applied_exclusions) = if do_apply {
+        let applied = preset_bindings::apply_suggested_target_preset_bindings_for_targets(
+            store,
+            target_ids.as_deref(),
+        )
+        .map_err(map_err)?;
+        (
+            applied.suggestions,
+            applied.applied_bindings,
+            applied.applied_exclusions,
+        )
+    } else {
+        let suggestions = match target_ids.as_deref() {
+            None => preset_bindings::suggest_target_preset_bindings(store, None).map_err(map_err)?,
+            Some(ids) => {
+                let mut out = Vec::new();
+                for tid in ids {
+                    out.extend(
+                        preset_bindings::suggest_target_preset_bindings(store, Some(tid))
+                            .map_err(map_err)?,
+                    );
+                }
+                out
             }
-        }
-    }
+        };
+        (suggestions, 0, 0)
+    };
 
     let report = PresetSuggestBindingsCliReport {
         dry_run,
@@ -994,47 +1101,80 @@ pub(crate) fn run_presets_suggest_bindings(
     emit_json(&report, json)
 }
 
-pub(crate) fn run_preset_deploy_to_targets(
+pub(crate) fn execute_preset_deploy_to_resolved_targets(
     store: &SkillStore,
-    preset_ref: &str,
-    target_refs: &[String],
+    preset: &ScenarioRecord,
+    skill_ids: &[String],
+    targets: Vec<DeploymentTargetRecord>,
     deploy: bool,
     dry_run: bool,
-    json: bool,
-) -> Result<()> {
-    let preset = resolve_preset_ref(store, preset_ref)?;
-    let skill_ids =
-        preset_composition::resolve_preset_effective_skills(store, &preset.id).map_err(map_err)?;
-    let targets = resolve_target_refs(store, target_refs, deploy)?;
-
+    fallback_agents: Option<(serde_json::Value, bool)>,
+) -> Result<PresetTargetDeployReport> {
     let mut items = Vec::with_capacity(targets.len());
-    let mut all_ok = true;
+    let mut all_ok = fallback_agents.as_ref().map(|(_, ok)| *ok).unwrap_or(true);
 
     for target in targets {
-        ensure_shared_target_if_live(store, &target, dry_run)?;
+        if let Err(err) = ensure_shared_target_if_live(store, &target, dry_run) {
+            all_ok = false;
+            items.push(PresetTargetDeployItem {
+                ok: false,
+                target_id: target.id,
+                target_display_name: target.display_name,
+                deploy: None,
+                undeploy: Vec::new(),
+                failed: vec![PresetTargetUndeployFailure {
+                    skill_id: String::new(),
+                    message: format!("{err:#}"),
+                }],
+            });
+            continue;
+        }
         if deploy {
-            let outcome = target_deploy::batch_deploy_to_target(
+            match target_deploy::batch_deploy_to_target(
                 store,
-                &skill_ids,
+                skill_ids,
                 &target.id,
                 TargetDeployOptions {
                     dry_run,
                     ..Default::default()
                 },
-            )
-            .map_err(map_err)?;
-            if !outcome.ok {
-                all_ok = false;
+            ) {
+                Ok(outcome) => {
+                    let target_ok = outcome.ok;
+                    if !target_ok {
+                        all_ok = false;
+                    }
+                    items.push(PresetTargetDeployItem {
+                        ok: target_ok,
+                        target_id: target.id,
+                        target_display_name: target.display_name,
+                        deploy: Some(outcome),
+                        undeploy: Vec::new(),
+                        failed: Vec::new(),
+                    });
+                }
+                Err(err) => {
+                    all_ok = false;
+                    items.push(PresetTargetDeployItem {
+                        ok: false,
+                        target_id: target.id,
+                        target_display_name: target.display_name,
+                        deploy: None,
+                        undeploy: Vec::new(),
+                        failed: vec![PresetTargetUndeployFailure {
+                            skill_id: String::new(),
+                            message: err.message,
+                        }],
+                    });
+                }
             }
-            items.push(PresetTargetDeployItem {
-                target_id: target.id,
-                target_display_name: target.display_name,
-                deploy: Some(outcome),
-                undeploy: Vec::new(),
-            });
         } else {
+            // Never short-circuit mid-batch on a single skill/target undeploy
+            // failure; preserve every completed receipt before returning
+            // non-zero (`AGY-W9-W2-4`, `CODEX-W9-W2-3`).
             let mut outcomes = Vec::new();
-            for sid in &skill_ids {
+            let mut failures = Vec::new();
+            for sid in skill_ids {
                 match target_deploy::undeploy_skill_from_target(
                     store,
                     sid,
@@ -1050,29 +1190,81 @@ pub(crate) fn run_preset_deploy_to_targets(
                         }
                     }
                     Err(err) => {
-                        return Err(map_err(err));
+                        all_ok = false;
+                        failures.push(PresetTargetUndeployFailure {
+                            skill_id: sid.clone(),
+                            message: err.message,
+                        });
                     }
                 }
             }
+            let target_ok = failures.is_empty();
             items.push(PresetTargetDeployItem {
+                ok: target_ok,
                 target_id: target.id,
                 target_display_name: target.display_name,
                 deploy: None,
                 undeploy: outcomes,
+                failed: failures,
             });
         }
     }
 
-    let report = PresetTargetDeployReport {
+    Ok(PresetTargetDeployReport {
         ok: all_ok,
         action: if deploy { "deploy" } else { "undeploy" }.to_string(),
         dry_run,
-        preset_id: preset.id,
-        preset_name: preset.name,
+        preset_id: preset.id.clone(),
+        preset_name: preset.name.clone(),
         effective_skill_count: skill_ids.len(),
         targets: items,
-    };
-    emit_json(&report, json)
+        fallback_agents: fallback_agents.map(|(v, _)| v),
+    })
+}
+
+pub(crate) fn run_preset_deploy_to_resolved_targets(
+    store: &SkillStore,
+    preset: &ScenarioRecord,
+    skill_ids: &[String],
+    targets: Vec<DeploymentTargetRecord>,
+    deploy: bool,
+    dry_run: bool,
+    fallback_agents: Option<(serde_json::Value, bool)>,
+    json: bool,
+) -> Result<()> {
+    let report = execute_preset_deploy_to_resolved_targets(
+        store,
+        preset,
+        skill_ids,
+        targets,
+        deploy,
+        dry_run,
+        fallback_agents,
+    )?;
+    let ok = report.ok;
+    let action = report.action.clone();
+    emit_json(&report, json)?;
+    if !dry_run && !ok {
+        bail!("preset {action} failed for one or more targets");
+    }
+    Ok(())
+}
+
+pub(crate) fn run_preset_deploy_to_targets(
+    store: &SkillStore,
+    preset_ref: &str,
+    target_refs: &[String],
+    deploy: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
+    let preset = resolve_preset_ref(store, preset_ref)?;
+    let skill_ids =
+        preset_composition::resolve_preset_effective_skills(store, &preset.id).map_err(map_err)?;
+    let targets = resolve_target_refs(store, target_refs, deploy)?;
+    run_preset_deploy_to_resolved_targets(
+        store, &preset, &skill_ids, targets, deploy, dry_run, None, json,
+    )
 }
 
 pub(crate) fn collect_preset_target_statuses(

@@ -123,6 +123,13 @@ pub struct PresetDriftHealthSummary {
     pub drifted_targets: Vec<TargetPresetDriftSummaryItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub composition_diagnostics: Vec<PresetCompositionDiagnostic>,
+    /// Populated when reading preset composition diagnostics or evaluating
+    /// target preset drift fails (e.g. corrupted diagnostics JSON or SQLite
+    /// query error). Flips `needs_owner = true` so `/health` fails closed
+    /// instead of reporting an unevaluated section as healthy
+    /// (`AGY-W9-W2-8`, `CODEX-W9-W2-7`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection_error: Option<String>,
 }
 
 /// One global/shared deployment whose live pointer status is `foreign_replaced`
@@ -641,7 +648,8 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
             || !updates.unrecorded_checks.is_empty()
             || backup.needs_owner
             || legacy_adoption.is_some()
-            || !preset_drift.composition_diagnostics.is_empty(),
+            || !preset_drift.composition_diagnostics.is_empty()
+            || preset_drift.inspection_error.is_some(),
         updates,
         backup,
         remotes,
@@ -655,16 +663,39 @@ fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthRepo
 
 /// Strictly read-only preset-to-target drift and composition diagnostics
 /// summary (`Wave 2`). Ordinary drift is informational only (never trips
-/// `needs_owner`); non-empty `composition_diagnostics` DOES flip `needs_owner`.
+/// `needs_owner`); non-empty `composition_diagnostics` or any read/decode
+/// failure (`inspection_error`) DOES flip `needs_owner` (`AGY-W9-W2-8`,
+/// `CODEX-W9-W2-7`).
 fn preset_drift_health(store: &SkillStore) -> PresetDriftHealthSummary {
     let mut summary = PresetDriftHealthSummary::default();
-    if let Ok(diagnostics) = preset_composition::list_composition_diagnostics(store) {
-        summary.composition_diagnostics = diagnostics;
+    let mut errors: Vec<String> = Vec::new();
+
+    match preset_composition::list_composition_diagnostics(store) {
+        Ok(diagnostics) => {
+            summary.composition_diagnostics = diagnostics;
+        }
+        Err(err) => {
+            let msg = format!("could not read preset composition diagnostics: {}", err.message);
+            log::warn!("health report: {msg}");
+            summary
+                .composition_diagnostics
+                .push(PresetCompositionDiagnostic {
+                    preset_id: String::new(),
+                    included_preset_id: None,
+                    kind: "unreadable_diagnostics".to_string(),
+                    message: err.message,
+                });
+            errors.push(msg);
+        }
     }
+
     let reports = match preset_bindings::evaluate_all_target_preset_drifts(store) {
         Ok(reports) => reports,
         Err(err) => {
-            log::warn!("health report: could not evaluate preset drift: {err}");
+            let msg = format!("could not evaluate preset drift: {}", err.message);
+            log::warn!("health report: {msg}");
+            errors.push(msg);
+            summary.inspection_error = Some(errors.join("; "));
             return summary;
         }
     };
@@ -690,6 +721,9 @@ fn preset_drift_health(store: &SkillStore) -> PresetDriftHealthSummary {
         }
     }
     summary.drifted_targets_count = summary.drifted_targets.len();
+    if !errors.is_empty() {
+        summary.inspection_error = Some(errors.join("; "));
+    }
     summary
 }
 
@@ -3201,6 +3235,86 @@ mod local_edits_tests {
         assert_eq!(
             report_after.preset_drift.composition_diagnostics[0].kind,
             "cycle_skipped"
+        );
+    }
+
+    #[test]
+    fn w2_r1_health_fails_closed_on_malformed_diagnostics_and_drift_query_failure() {
+        let lib = test_lib();
+        let store = &lib.store;
+
+        // 1. Corrupted `preset_composition_diagnostics` JSON must flip `needs_owner`
+        //    and surface visibly in JSON and plain text instead of failing open.
+        store
+            .set_setting("preset_composition_diagnostics", "{not valid json")
+            .unwrap();
+        let report = build(store).unwrap();
+        assert!(
+            report.needs_owner,
+            "malformed composition diagnostics JSON must flip needs_owner"
+        );
+        assert!(
+            report.preset_drift.inspection_error.is_some(),
+            "inspection_error must be set on unreadable diagnostics JSON"
+        );
+        assert!(report
+            .preset_drift
+            .composition_diagnostics
+            .iter()
+            .any(|d| d.kind == "unreadable_diagnostics"));
+        let plain = super::tests::health_cli::render_plain(&report);
+        assert!(plain.contains("Preset inspection failed"), "{plain}");
+        let rendered = super::tests::health_cli::run(store, false, true).unwrap();
+        let exit_code = match rendered.finish() {
+            Ok(()) => 0,
+            Err(err) => super::tests::health_cli::exit_code_for(&err),
+        };
+        assert_eq!(exit_code, 3, "malformed diagnostics must exit with code 3");
+
+        // 2. Clear diagnostics and break `target_preset_bindings` schema so drift
+        //    query returns an actual SQLite error (distinct from a pre-v12 absent table).
+        store
+            .set_setting("preset_composition_diagnostics", "[]")
+            .unwrap();
+        store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE target_preset_bindings;
+                     CREATE TABLE target_preset_bindings (broken_col INTEGER);",
+                )
+            })
+            .unwrap();
+        let drift_err_report = build(store).unwrap();
+        assert!(
+            drift_err_report.needs_owner,
+            "actual drift query error must flip needs_owner"
+        );
+        assert!(
+            drift_err_report
+                .preset_drift
+                .inspection_error
+                .as_deref()
+                .is_some_and(|m| m.contains("could not evaluate preset drift")),
+            "expected drift error in inspection_error: {:?}",
+            drift_err_report.preset_drift.inspection_error
+        );
+        let drift_plain = super::tests::health_cli::render_plain(&drift_err_report);
+        assert!(
+            drift_plain.contains("Preset inspection failed"),
+            "{drift_plain}"
+        );
+        assert!(
+            drift_plain.contains("preset drift inspection failed"),
+            "{drift_plain}"
+        );
+        let drift_rendered = super::tests::health_cli::run(store, false, true).unwrap();
+        let drift_exit_code = match drift_rendered.finish() {
+            Ok(()) => 0,
+            Err(err) => super::tests::health_cli::exit_code_for(&err),
+        };
+        assert_eq!(
+            drift_exit_code, 3,
+            "failed drift query must exit with code 3"
         );
     }
 }

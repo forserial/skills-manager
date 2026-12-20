@@ -733,11 +733,20 @@ enum PresetCommand {
     },
     /// Reconcile bound presets and per-target exclusions (additive by default).
     Sync {
-        #[arg(long = "target", value_name = "TARGET", num_args = 1..)]
+        #[arg(
+            long = "target",
+            value_name = "TARGET",
+            num_args = 1..,
+            conflicts_with_all = ["preset", "all"]
+        )]
         targets: Vec<String>,
-        #[arg(long = "preset", value_name = "PRESET")]
+        #[arg(
+            long = "preset",
+            value_name = "PRESET",
+            conflicts_with_all = ["targets", "all"]
+        )]
         preset: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["targets", "preset"])]
         all: bool,
         #[arg(long)]
         prune_extras: bool,
@@ -750,9 +759,14 @@ enum PresetCommand {
     },
     /// Show live drift between bound presets/exclusions and deployed skills on targets.
     Drift {
-        #[arg(long = "target", value_name = "TARGET", num_args = 1..)]
+        #[arg(
+            long = "target",
+            value_name = "TARGET",
+            num_args = 1..,
+            conflicts_with = "preset"
+        )]
         targets: Vec<String>,
-        #[arg(long = "preset", value_name = "PRESET")]
+        #[arg(long = "preset", value_name = "PRESET", conflicts_with = "targets")]
         preset: Option<String>,
     },
     /// Suggest preset bindings & exclusions matching current deployments on unbound targets.
@@ -804,7 +818,7 @@ enum PresetCommand {
         reference: String,
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
-        #[arg(long = "target", value_name = "TARGET")]
+        #[arg(long = "target", value_name = "TARGET", num_args = 1..)]
         targets: Vec<String>,
         #[arg(long)]
         dry_run: bool,
@@ -815,7 +829,7 @@ enum PresetCommand {
         reference: String,
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
-        #[arg(long = "target", value_name = "TARGET")]
+        #[arg(long = "target", value_name = "TARGET", num_args = 1..)]
         targets: Vec<String>,
         #[arg(long)]
         dry_run: bool,
@@ -824,7 +838,7 @@ enum PresetCommand {
         reference: String,
         #[arg(long = "agent", value_name = "AGENT")]
         agents: Vec<String>,
-        #[arg(long = "target", value_name = "TARGET")]
+        #[arg(long = "target", value_name = "TARGET", num_args = 1..)]
         targets: Vec<String>,
     },
     AddSkill {
@@ -6423,12 +6437,8 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
                 );
             }
             if !targets.is_empty() {
-                let mut combined = targets;
-                for agent in agents {
-                    combined.push(format!("global:{agent}"));
-                }
-                return preset_bindings_cli::run_preset_deploy_to_targets(
-                    store, &reference, &combined, true, dry_run, json,
+                return run_preset_mixed_target_and_agent_deployment(
+                    store, &reference, &agents, &targets, true, dry_run, json,
                 );
             }
             let report = run_preset_deployment(store, &reference, &agents, true, dry_run)?;
@@ -6447,12 +6457,8 @@ fn run_presets(args: PresetArgs, store: &SkillStore, json: bool) -> anyhow::Resu
                 );
             }
             if !targets.is_empty() {
-                let mut combined = targets;
-                for agent in agents {
-                    combined.push(format!("global:{agent}"));
-                }
-                return preset_bindings_cli::run_preset_deploy_to_targets(
-                    store, &reference, &combined, false, dry_run, json,
+                return run_preset_mixed_target_and_agent_deployment(
+                    store, &reference, &agents, &targets, false, dry_run, json,
                 );
             }
             let report = run_preset_deployment(store, &reference, &agents, false, dry_run)?;
@@ -6817,39 +6823,129 @@ fn run_preset_deployment(
     })
 }
 
+/// Validate, deduplicate, and execute mixed `--target` + `--agent` preset
+/// deployment/undeployment cleanly without naive `global:` double-prefixing or
+/// failing on unseeded global agents (`AGY-W9-W2-4`, `CODEX-W9-W2-3`).
+fn run_preset_mixed_target_and_agent_deployment(
+    store: &SkillStore,
+    reference: &str,
+    requested_agents: &[String],
+    requested_targets: &[String],
+    deploy: bool,
+    dry_run: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    use app_lib::core::{skill_identity, target_registry};
+
+    let preset = preset_bindings_cli::resolve_preset_ref(store, reference)?;
+    let skill_ids =
+        app_lib::core::preset_composition::resolve_preset_effective_skills(store, &preset.id)
+            .map_err(map_app_err)?;
+    let mut resolved_targets =
+        preset_bindings_cli::resolve_target_refs(store, requested_targets, deploy)?;
+
+    let normalized_agents: Vec<String> = requested_agents
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim();
+            trimmed
+                .strip_prefix("global:")
+                .unwrap_or(trimmed)
+                .to_string()
+        })
+        .collect();
+    let validated_agents = select_preset_agents(store, &normalized_agents, deploy)?;
+
+    let mut target_dirs: Vec<(String, String)> = resolved_targets
+        .iter()
+        .map(|t| (t.id.clone(), skill_identity::effective_target_skills_dir(store, t)))
+        .collect();
+    let mut fallback_agent_keys: Vec<String> = Vec::new();
+    let mut seen_fallback: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for agent in validated_agents {
+        let global_id = target_registry::global_target_id(&agent.key);
+        let agent_dir = agent.skills_dir.clone();
+        let covered = target_dirs.iter().any(|(tid, tdir)| {
+            tid == &global_id
+                || (!agent_dir.trim().is_empty()
+                    && !tdir.trim().is_empty()
+                    && skill_identity::same_physical_dir_root_non_waking(
+                        Path::new(tdir),
+                        Path::new(&agent_dir),
+                    ))
+        });
+        if covered {
+            continue;
+        }
+        if let Some(target_rec) = store.get_deployment_target(&global_id)? {
+            let eff_dir = skill_identity::effective_target_skills_dir(store, &target_rec);
+            target_dirs.push((target_rec.id.clone(), eff_dir));
+            resolved_targets.push(target_rec);
+        } else if seen_fallback.insert(agent.key.clone()) {
+            fallback_agent_keys.push(agent.key);
+        }
+    }
+
+    let fallback_agents = if fallback_agent_keys.is_empty() {
+        None
+    } else {
+        match run_preset_deployment(store, &preset.id, &fallback_agent_keys, deploy, dry_run) {
+            Ok(agent_report) => Some((serde_json::to_value(agent_report)?, true)),
+            Err(err) => Some((
+                serde_json::json!({
+                    "ok": false,
+                    "agents": fallback_agent_keys,
+                    "error": format!("{err:#}")
+                }),
+                false,
+            )),
+        }
+    };
+
+    preset_bindings_cli::run_preset_deploy_to_resolved_targets(
+        store,
+        &preset,
+        &skill_ids,
+        resolved_targets,
+        deploy,
+        dry_run,
+        fallback_agents,
+        json,
+    )
+}
+
 fn list_presets(store: &SkillStore) -> anyhow::Result<Vec<PresetInfo>> {
     let active = store.get_active_scenario_id()?;
     let scenarios = store.get_all_scenarios()?;
     let all_bindings =
         app_lib::core::preset_bindings::list_target_preset_bindings(store, None, None)
-            .unwrap_or_default();
+            .map_err(map_app_err)?;
     let mut bound_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for b in all_bindings {
         *bound_counts.entry(b.preset_id).or_insert(0) += 1;
     }
+    // Load the full composition graph ONCE instead of per-preset queries and
+    // surface any SQLite read error (`AGY-W9-W2-7`, `CODEX-W9-W2-8`).
+    let graphs =
+        app_lib::core::preset_composition::resolve_all_preset_graphs(store).map_err(map_app_err)?;
+
     Ok(scenarios
         .into_iter()
         .map(|scenario| {
-            let direct_count = store
-                .get_skill_ids_for_scenario(&scenario.id)
-                .unwrap_or_default()
-                .len();
-            let graph =
-                app_lib::core::preset_composition::resolve_preset_graph(store, &scenario.id).ok();
+            let graph = graphs.get(&scenario.id);
+            let direct_count = graph.map(|g| g.direct_skill_ids.len()).unwrap_or(0);
             PresetInfo {
                 skill_count: direct_count,
                 direct_skill_count: direct_count,
                 effective_skill_count: graph
-                    .as_ref()
                     .map(|g| g.effective_skill_ids.len())
                     .unwrap_or(direct_count),
                 included_preset_ids: graph
-                    .as_ref()
                     .map(|g| g.included_preset_ids.clone())
                     .unwrap_or_default(),
                 included_by_preset_ids: graph
-                    .as_ref()
                     .map(|g| g.included_by_preset_ids.clone())
                     .unwrap_or_default(),
                 bound_target_count: bound_counts.get(&scenario.id).copied().unwrap_or(0),
@@ -8820,6 +8916,11 @@ mod health_tests;
 #[cfg(test)]
 #[path = "../cli/tests/cli_contracts.rs"]
 mod cli_contracts_tests;
+
+/// Binary-wide mutex serializing runtime base/home/skills dir overrides across
+/// CLI tests when running under single-process `cargo test --bin` (`AGY-W9-W2-8`).
+#[cfg(test)]
+pub(crate) static CLI_RUNTIME_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Stage 2 Track 2 Wave 2: composable presets & preset-to-target bindings CLI.
 #[cfg(test)]

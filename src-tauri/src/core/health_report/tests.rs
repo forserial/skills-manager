@@ -27,7 +27,7 @@ use std::sync::{Arc, MutexGuard};
 use tempfile::{tempdir, TempDir};
 
 #[path = "../../cli/health.rs"]
-mod health_cli;
+pub(super) mod health_cli;
 
 mod backup;
 mod checks;

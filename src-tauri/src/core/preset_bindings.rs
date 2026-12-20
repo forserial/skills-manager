@@ -19,7 +19,7 @@
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::agent_surfaces;
@@ -697,6 +697,215 @@ fn classify_skill_deployments_on_target<'a>(
     SkillDeploymentBucket::Absent
 }
 
+/// Bulk read-only context shared across multi-target preset drift evaluations
+/// (`AGY-W9-W2-7`, `CODEX-W9-W2-8`). Loads scenarios, composition graph, skill
+/// names, bindings, exclusions, targets, deployments, and adapter paths once
+/// instead of repeating full-table scans per target.
+struct PresetDriftBatchContext {
+    graph: preset_composition::PresetGraphSnapshot,
+    all_presets: HashMap<String, PresetSummaryRef>,
+    skill_names: HashMap<String, String>,
+    bindings_by_target: HashMap<String, Vec<TargetPresetBindingRecord>>,
+    exclusions_by_target: HashMap<String, Vec<TargetPresetExclusionRecord>>,
+    targets_by_id: HashMap<String, DeploymentTargetRecord>,
+    deployments_by_target: HashMap<String, Vec<DeploymentRecord>>,
+    adapter_dirs_by_key: HashMap<String, String>,
+}
+
+impl PresetDriftBatchContext {
+    fn load(store: &SkillStore) -> Result<Self, AppError> {
+        let (
+            graph,
+            skill_names,
+            bindings_by_target,
+            exclusions_by_target,
+            targets_by_id,
+            deployments_by_target,
+        ) = store
+            .in_read_transaction(|conn| {
+                let graph = preset_composition::PresetGraphSnapshot::load_in_conn(conn)?;
+
+                let mut skill_names = HashMap::new();
+                if sqlite_table_exists(conn, "skills")? {
+                    let mut stmt = conn.prepare_cached("SELECT id, name FROM skills")?;
+                    let rows = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (id, name) = row?;
+                        skill_names.insert(id, name);
+                    }
+                }
+
+                let mut bindings_by_target: HashMap<String, Vec<TargetPresetBindingRecord>> =
+                    HashMap::new();
+                for b in list_bindings_in_conn(conn, None, None)? {
+                    bindings_by_target
+                        .entry(b.target_id.clone())
+                        .or_default()
+                        .push(b);
+                }
+
+                let mut exclusions_by_target: HashMap<String, Vec<TargetPresetExclusionRecord>> =
+                    HashMap::new();
+                for e in list_exclusions_in_conn(conn, None)? {
+                    exclusions_by_target
+                        .entry(e.target_id.clone())
+                        .or_default()
+                        .push(e);
+                }
+
+                let mut targets_by_id = HashMap::new();
+                if sqlite_table_exists(conn, "deployment_targets")? {
+                    for t in target_registry::list_deployment_targets_in_conn(conn)? {
+                        targets_by_id.insert(t.id.clone(), t);
+                    }
+                }
+
+                let mut deployments_by_target: HashMap<String, Vec<DeploymentRecord>> =
+                    HashMap::new();
+                if sqlite_table_exists(conn, "deployments")? {
+                    for d in target_registry::list_all_deployments_in_conn(conn)? {
+                        deployments_by_target
+                            .entry(d.target_id.clone())
+                            .or_default()
+                            .push(d);
+                    }
+                }
+
+                Ok((
+                    graph,
+                    skill_names,
+                    bindings_by_target,
+                    exclusions_by_target,
+                    targets_by_id,
+                    deployments_by_target,
+                ))
+            })
+            .map_err(AppError::db)?;
+
+        let all_presets: HashMap<String, PresetSummaryRef> = graph
+            .presets_by_id
+            .values()
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    PresetSummaryRef {
+                        id: s.id.clone(),
+                        name: s.name.clone(),
+                        icon: s.icon.clone(),
+                    },
+                )
+            })
+            .collect();
+
+        let adapter_dirs_by_key: HashMap<String, String> =
+            super::tool_adapters::all_tool_adapters(store)
+                .into_iter()
+                .map(|a| (a.key.clone(), a.skills_dir().to_string_lossy().to_string()))
+                .collect();
+
+        Ok(Self {
+            graph,
+            all_presets,
+            skill_names,
+            bindings_by_target,
+            exclusions_by_target,
+            targets_by_id,
+            deployments_by_target,
+            adapter_dirs_by_key,
+        })
+    }
+
+    fn effective_target_skills_dir(&self, target: &DeploymentTargetRecord) -> String {
+        if target.kind == TargetKind::GlobalAgent
+            && target.instance_key.is_none()
+            && target.skills_dir.trim().starts_with("global://")
+        {
+            if let Some(dir) = self.adapter_dirs_by_key.get(&target.agent_key) {
+                return dir.clone();
+            }
+        }
+        target.skills_dir.clone()
+    }
+
+    fn target_non_waking_reachability(
+        &self,
+        target: &DeploymentTargetRecord,
+    ) -> (String, Option<String>) {
+        let effective_dir = self.effective_target_skills_dir(target);
+        if effective_dir.trim().is_empty() {
+            return ("online".to_string(), None);
+        }
+        if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(&effective_dir) {
+            return ("offline".to_string(), Some(reason));
+        }
+        ("online".to_string(), None)
+    }
+
+    fn evaluate_target(
+        &self,
+        target: &DeploymentTargetRecord,
+        policy_override: Option<ProjectedTargetPolicyOverride<'_>>,
+    ) -> TargetPresetDriftReport {
+        let (reachability, reachability_reason) = self.target_non_waking_reachability(target);
+        let bound_preset_ids: Vec<String> = match policy_override {
+            Some(ov) => ov.bound_preset_ids.to_vec(),
+            None => self
+                .bindings_by_target
+                .get(&target.id)
+                .map(|rows| rows.iter().map(|b| b.preset_id.clone()).collect())
+                .unwrap_or_default(),
+        };
+        let bound_presets: Vec<PresetSummaryRef> = bound_preset_ids
+            .iter()
+            .filter_map(|pid| self.all_presets.get(pid).cloned())
+            .collect();
+
+        let union = self.graph.resolve_union(&bound_preset_ids);
+        let exclusion_map: HashMap<String, Option<String>> = match policy_override {
+            Some(ov) => ov
+                .exclusions
+                .iter()
+                .map(|(sid, reason)| (sid.clone(), reason.clone()))
+                .collect(),
+            None => self
+                .exclusions_by_target
+                .get(&target.id)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|e| (e.skill_id.clone(), e.reason.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+
+        let deployments = self
+            .deployments_by_target
+            .get(&target.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        evaluate_drift_with_inputs(
+            target,
+            reachability,
+            reachability_reason,
+            bound_presets,
+            &union,
+            &exclusion_map,
+            &self.skill_names,
+            deployments,
+        )
+    }
+}
+
+/// Optional in-memory policy override for zero-footprint dry-run reconcile
+/// previews on `bind`/`exclude`/`unexclude --sync --dry-run` (`CODEX-W9-W2-10`).
+#[derive(Clone, Copy)]
+struct ProjectedTargetPolicyOverride<'a> {
+    bound_preset_ids: &'a [String],
+    exclusions: &'a [(String, Option<String>)],
+}
+
 /// Pure SQLite read-only drift evaluation for one `deployment_targets.id`.
 /// Performs zero disk I/O and never wakes stopped WSL distros.
 pub fn evaluate_target_preset_drift(
@@ -707,33 +916,53 @@ pub fn evaluate_target_preset_drift(
         .get_deployment_target(target_id)
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))?;
-    evaluate_drift_for_target_record(store, &target)
+    evaluate_drift_for_target_record(store, &target, None)
 }
 
 /// Pure SQLite read-only drift evaluation across every target that has at least
-/// one bound preset (ordered deterministically by `target_id`). Targets holding
-/// only dormant exclusions with zero bound presets are omitted (`CODEX-W9-W1-3`).
+/// one bound preset (ordered deterministically by `target_id`), sharing a single
+/// bulk snapshot (`AGY-W9-W2-7`, `CODEX-W9-W2-8`). Targets holding only dormant
+/// exclusions with zero bound presets are omitted (`CODEX-W9-W1-3`).
 pub fn evaluate_all_target_preset_drifts(
     store: &SkillStore,
 ) -> Result<Vec<TargetPresetDriftReport>, AppError> {
-    let all_bindings = list_target_preset_bindings(store, None, None)?;
-    let mut target_ids: BTreeSet<String> = BTreeSet::new();
-    for b in all_bindings {
-        target_ids.insert(b.target_id);
-    }
+    let ctx = PresetDriftBatchContext::load(store)?;
+    let target_ids: BTreeSet<String> = ctx.bindings_by_target.keys().cloned().collect();
 
     let mut reports = Vec::with_capacity(target_ids.len());
     for tid in target_ids {
-        if let Some(target) = store.get_deployment_target(&tid).map_err(AppError::db)? {
-            reports.push(evaluate_drift_for_target_record(store, &target)?);
+        if let Some(target) = ctx.targets_by_id.get(&tid) {
+            reports.push(ctx.evaluate_target(target, None));
         }
+    }
+    Ok(reports)
+}
+
+/// Pure SQLite read-only drift evaluation for a specific ordered list of
+/// `target_ids`, sharing one bulk snapshot (`AGY-W9-W2-7`, `CODEX-W9-W2-8`).
+/// Returns `NotFound` if any requested `target_id` does not exist.
+pub fn evaluate_target_preset_drifts_for_targets(
+    store: &SkillStore,
+    target_ids: &[String],
+) -> Result<Vec<TargetPresetDriftReport>, AppError> {
+    if target_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ctx = PresetDriftBatchContext::load(store)?;
+    let mut reports = Vec::with_capacity(target_ids.len());
+    for tid in target_ids {
+        let target = ctx.targets_by_id.get(tid).ok_or_else(|| {
+            AppError::not_found(format!("Deployment target not found: {tid}"))
+        })?;
+        reports.push(ctx.evaluate_target(target, None));
     }
     Ok(reports)
 }
 
 /// Fast SQLite-only lookup returning preset provenance for every skill deployed
 /// on `target_id` (consumed by Effective Load in Wave 2 with zero disk I/O).
-/// Uses complete uncapped supplying root IDs (`CODEX-W9-W1-13`).
+/// Uses complete uncapped supplying root IDs (`CODEX-W9-W1-13`) and ignores
+/// dormant exclusions (`AGY-W9-W2-5`, `CODEX-W9-W2-9`).
 pub fn preset_provenance_for_target_skills(
     store: &SkillStore,
     target_id: &str,
@@ -753,6 +982,7 @@ pub fn preset_provenance_for_target_skills(
     let exclusions: HashSet<String> = list_target_preset_exclusions(store, Some(target_id))?
         .into_iter()
         .map(|e| e.skill_id)
+        .filter(|sid| union.supplying_root_preset_ids_by_skill.contains_key(sid))
         .collect();
     let deployments = store
         .list_deployments_for_target(target_id)
@@ -806,7 +1036,9 @@ pub(crate) struct TargetPresetProvenanceSnapshot {
     pub bound_target_ids: HashSet<String>,
     /// `target_id -> skill_id -> (bound_preset_ids, bound_preset_display_names)`
     pub supplied_by_target: HashMap<String, HashMap<String, (Vec<String>, Vec<String>)>>,
-    /// `target_id -> excluded skill_ids`
+    /// `target_id -> ACTIVE excluded skill_ids` (intersected with the target's
+    /// bound preset union so dormant exclusions never suppress `is_ad_hoc_on_bound_target`,
+    /// matching `evaluate_drift_for_target_record` — `AGY-W9-W2-5`, `CODEX-W9-W2-9`).
     pub excluded_by_target: HashMap<String, HashSet<String>>,
 }
 
@@ -837,7 +1069,7 @@ pub(crate) fn load_all_target_preset_provenance_in_conn(
         return Ok(TargetPresetProvenanceSnapshot::default());
     }
 
-    let mut excluded_by_target: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut raw_excluded_by_target: HashMap<String, HashSet<String>> = HashMap::new();
     if sqlite_table_exists(conn, "target_preset_exclusions")? {
         let mut stmt = conn.prepare_cached(
             "SELECT target_id, skill_id FROM target_preset_exclusions",
@@ -847,7 +1079,7 @@ pub(crate) fn load_all_target_preset_provenance_in_conn(
         })?;
         for row in rows {
             let (tid, sid) = row?;
-            excluded_by_target.entry(tid).or_default().insert(sid);
+            raw_excluded_by_target.entry(tid).or_default().insert(sid);
         }
     }
 
@@ -855,15 +1087,18 @@ pub(crate) fn load_all_target_preset_provenance_in_conn(
     let mut bound_target_ids = HashSet::with_capacity(bindings_by_target.len());
     let mut supplied_by_target: HashMap<String, HashMap<String, (Vec<String>, Vec<String>)>> =
         HashMap::with_capacity(bindings_by_target.len());
+    let mut active_excluded_by_target: HashMap<String, HashSet<String>> = HashMap::new();
 
     for (tid, preset_ids) in bindings_by_target {
         bound_target_ids.insert(tid.clone());
         let union = graph.resolve_union(&preset_ids);
-        let excluded = excluded_by_target.get(&tid);
+        let raw_excluded = raw_excluded_by_target.get(&tid);
+        let mut active_excluded = HashSet::new();
         let mut per_skill: HashMap<String, (Vec<String>, Vec<String>)> =
             HashMap::with_capacity(union.supplying_root_preset_ids_by_skill.len());
         for (skill_id, root_ids) in union.supplying_root_preset_ids_by_skill {
-            if excluded.is_some_and(|set| set.contains(&skill_id)) {
+            if raw_excluded.is_some_and(|set| set.contains(&skill_id)) {
+                active_excluded.insert(skill_id);
                 continue;
             }
             let mut names: Vec<String> = root_ids
@@ -874,64 +1109,99 @@ pub(crate) fn load_all_target_preset_provenance_in_conn(
             names.dedup();
             per_skill.insert(skill_id, (root_ids, names));
         }
+        if !active_excluded.is_empty() {
+            active_excluded_by_target.insert(tid.clone(), active_excluded);
+        }
         supplied_by_target.insert(tid, per_skill);
     }
 
     Ok(TargetPresetProvenanceSnapshot {
         bound_target_ids,
         supplied_by_target,
-        excluded_by_target,
+        excluded_by_target: active_excluded_by_target,
     })
 }
 
 fn evaluate_drift_for_target_record(
     store: &SkillStore,
     target: &DeploymentTargetRecord,
+    policy_override: Option<ProjectedTargetPolicyOverride<'_>>,
 ) -> Result<TargetPresetDriftReport, AppError> {
     let (reachability, reachability_reason) = target_non_waking_reachability(store, target);
-    let bindings = list_target_preset_bindings(store, Some(&target.id), None)?;
-    let exclusions = list_target_preset_exclusions(store, Some(&target.id))?;
-    let all_presets: HashMap<String, PresetSummaryRef> = store
-        .get_all_scenarios()
-        .map_err(AppError::db)?
-        .into_iter()
-        .map(|s| {
-            (
-                s.id.clone(),
-                PresetSummaryRef {
-                    id: s.id,
-                    name: s.name,
-                    icon: s.icon,
-                },
-            )
-        })
-        .collect();
+    let bound_preset_ids: Vec<String> = match policy_override {
+        Some(ov) => ov.bound_preset_ids.to_vec(),
+        None => list_target_preset_bindings(store, Some(&target.id), None)?
+            .into_iter()
+            .map(|b| b.preset_id)
+            .collect(),
+    };
+    let exclusion_map: HashMap<String, Option<String>> = match policy_override {
+        Some(ov) => ov
+            .exclusions
+            .iter()
+            .map(|(sid, reason)| (sid.clone(), reason.clone()))
+            .collect(),
+        None => list_target_preset_exclusions(store, Some(&target.id))?
+            .into_iter()
+            .map(|e| (e.skill_id, e.reason))
+            .collect(),
+    };
 
-    let bound_preset_ids: Vec<String> = bindings.iter().map(|b| b.preset_id.clone()).collect();
+    let (graph, skill_names, deployments) = store
+        .in_read_transaction(|conn| {
+            let graph = preset_composition::PresetGraphSnapshot::load_in_conn(conn)?;
+            let mut skill_names = HashMap::new();
+            let mut stmt = conn.prepare_cached("SELECT id, name FROM skills")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, name) = row?;
+                skill_names.insert(id, name);
+            }
+            let deployments =
+                target_registry::list_deployments_for_target_in_conn(conn, &target.id)?;
+            Ok((graph, skill_names, deployments))
+        })
+        .map_err(AppError::db)?;
+
     let bound_presets: Vec<PresetSummaryRef> = bound_preset_ids
         .iter()
-        .filter_map(|pid| all_presets.get(pid).cloned())
+        .filter_map(|pid| {
+            graph.presets_by_id.get(pid).map(|s| PresetSummaryRef {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                icon: s.icon.clone(),
+            })
+        })
         .collect();
+    let union = graph.resolve_union(&bound_preset_ids);
 
-    let union =
-        preset_composition::resolve_presets_union_with_provenance(store, &bound_preset_ids)?;
-    let exclusion_map: HashMap<String, Option<String>> = exclusions
-        .iter()
-        .map(|e| (e.skill_id.clone(), e.reason.clone()))
-        .collect();
+    Ok(evaluate_drift_with_inputs(
+        target,
+        reachability,
+        reachability_reason,
+        bound_presets,
+        &union,
+        &exclusion_map,
+        &skill_names,
+        &deployments,
+    ))
+}
 
-    let skill_names: HashMap<String, String> = store
-        .get_all_skills()
-        .map_err(AppError::db)?
-        .into_iter()
-        .map(|s| (s.id, s.name))
-        .collect();
-
-    let deployments = store
-        .list_deployments_for_target(&target.id)
-        .map_err(AppError::db)?;
+#[allow(clippy::too_many_arguments)]
+fn evaluate_drift_with_inputs(
+    target: &DeploymentTargetRecord,
+    reachability: String,
+    reachability_reason: Option<String>,
+    bound_presets: Vec<PresetSummaryRef>,
+    union: &preset_composition::PresetUnionProvenance,
+    exclusion_map: &HashMap<String, Option<String>>,
+    skill_names: &HashMap<String, String>,
+    deployments: &[DeploymentRecord],
+) -> TargetPresetDriftReport {
     let mut deps_by_skill: HashMap<&str, Vec<&DeploymentRecord>> = HashMap::new();
-    for dep in &deployments {
+    for dep in deployments {
         deps_by_skill
             .entry(dep.skill_id.as_str())
             .or_default()
@@ -1081,7 +1351,7 @@ fn evaluate_drift_for_target_record(
         || blocked_disabled_count > 0
         || blocked_foreign_count > 0;
 
-    Ok(TargetPresetDriftReport {
+    TargetPresetDriftReport {
         target_id: target.id.clone(),
         target_display_name: target.display_name.clone(),
         target_kind: target.kind,
@@ -1099,7 +1369,7 @@ fn evaluate_drift_for_target_record(
         ad_hoc_extra_count,
         is_drifted,
         items,
-    })
+    }
 }
 
 // ── Pre-Reconcile Effective Load Surface Impact Preview ──
@@ -1148,11 +1418,26 @@ pub fn preview_target_reconcile_impact(
     target_id: &str,
     prune_extras: bool,
 ) -> Result<TargetReconcileImpactPreview, AppError> {
+    preview_target_reconcile_impact_with_options(store, target_id, prune_extras, true)
+}
+
+/// Unified pre-reconcile preview used by both lightweight previews
+/// (`include_surface_impact = false`) and full Effective Load surface impact
+/// previews (`include_surface_impact = true`), guaranteeing identical
+/// non-waking source checks, physical-only `planned_removal_paths`, and
+/// `blocked_additions`/`blocked_removals` classification (`AGY-W9-W2-2`,
+/// `CODEX-W9-W2-6`).
+pub fn preview_target_reconcile_impact_with_options(
+    store: &SkillStore,
+    target_id: &str,
+    prune_extras: bool,
+    include_surface_impact: bool,
+) -> Result<TargetReconcileImpactPreview, AppError> {
     let target = store
         .get_deployment_target(target_id)
         .map_err(AppError::db)?
         .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))?;
-    let drift = evaluate_drift_for_target_record(store, &target)?;
+    let drift = evaluate_drift_for_target_record(store, &target, None)?;
 
     if !target.enabled {
         return Ok(TargetReconcileImpactPreview {
@@ -1418,162 +1703,168 @@ pub fn preview_target_reconcile_impact(
         }
     }
 
-    // Parse metadata ONLY for validated, preflight-passing additions (`CODEX-W9-W1-16`).
-    let mut parsed_additions: Vec<(&SkillRecord, String, Option<String>, usize, bool)> =
-        Vec::with_capacity(planned_additions.len());
-    for sid in &planned_additions {
-        let Some(skill) = skills_by_id.get(sid) else {
-            continue;
-        };
-        let Some(resolved_central) = validated_source_paths.get(sid) else {
-            continue;
-        };
-        let slug = deploy_rel_by_skill
-            .get(sid)
-            .cloned()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                skill_identity::folder_slug_from_path(&skill.central_path, &skill.name)
-            });
-        let parsed = skill_metadata::parse_skill_md(resolved_central);
-        let frontmatter_name = parsed
-            .name
-            .filter(|n| !n.trim().is_empty())
-            .or_else(|| Some(skill.name.clone()));
-        let description_len = parsed
-            .description
-            .as_deref()
-            .or(skill.description.as_deref())
-            .map(|d| d.trim().chars().count())
-            .unwrap_or(0);
-        parsed_additions.push((
-            skill,
-            slug,
-            frontmatter_name,
-            description_len,
-            parsed.disable_model_invocation,
-        ));
-    }
-
-    let effective_dir = skill_identity::effective_target_skills_dir(store, &target);
-    let norm_target_dir = target_registry::normalize_platform_dir_key(&effective_dir);
-    let project_root: Option<PathBuf> = target.project_id.as_deref().and_then(|pid| {
-        store
-            .get_all_projects()
-            .ok()
-            .and_then(|projects| projects.into_iter().find(|p| p.id == pid))
-            .map(|p| PathBuf::from(p.path))
-    });
-
-    let eval_opts = EffectiveLoadOptions {
-        project_id: target.project_id.clone(),
-        include_vendor_tiers: true,
-    };
-    let all_surfaces = agent_surfaces::list_agent_surfaces(store, true)
-        .map_err(|err| AppError::internal(format!("{err:#}")))?;
-
     let mut surface_impacts = Vec::new();
     let mut surface_errors = Vec::new();
 
-    for surface in all_surfaces {
-        if !surface_reads_target_in_context(
-            store,
-            &surface,
-            &target,
-            &norm_target_dir,
-            project_root.as_deref(),
-        ) {
-            continue;
+    if include_surface_impact {
+        // Parse metadata ONLY for validated, preflight-passing additions (`CODEX-W9-W1-16`).
+        let mut parsed_additions: Vec<(&SkillRecord, String, Option<String>, usize, bool)> =
+            Vec::with_capacity(planned_additions.len());
+        for sid in &planned_additions {
+            let Some(skill) = skills_by_id.get(sid) else {
+                continue;
+            };
+            let Some(resolved_central) = validated_source_paths.get(sid) else {
+                continue;
+            };
+            let slug = deploy_rel_by_skill
+                .get(sid)
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    skill_identity::folder_slug_from_path(&skill.central_path, &skill.name)
+                });
+            let parsed = skill_metadata::parse_skill_md(resolved_central);
+            let frontmatter_name = parsed
+                .name
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| Some(skill.name.clone()));
+            let description_len = parsed
+                .description
+                .as_deref()
+                .or(skill.description.as_deref())
+                .map(|d| d.trim().chars().count())
+                .unwrap_or(0);
+            parsed_additions.push((
+                skill,
+                slug,
+                frontmatter_name,
+                description_len,
+                parsed.disable_model_invocation,
+            ));
         }
-        let base = match effective_load::evaluate_surface(store, &surface.surface_id, &eval_opts) {
-            Ok(report) => report,
-            Err(err) => {
-                surface_errors.push(SurfaceImpactErrorItem {
+
+        let effective_dir = skill_identity::effective_target_skills_dir(store, &target);
+        let norm_target_dir = target_registry::normalize_platform_dir_key(&effective_dir);
+        let project_root: Option<PathBuf> = target.project_id.as_deref().and_then(|pid| {
+            store
+                .get_all_projects()
+                .ok()
+                .and_then(|projects| projects.into_iter().find(|p| p.id == pid))
+                .map(|p| PathBuf::from(p.path))
+        });
+
+        let eval_opts = EffectiveLoadOptions {
+            project_id: target.project_id.clone(),
+            include_vendor_tiers: true,
+        };
+        let all_surfaces = agent_surfaces::list_agent_surfaces(store, true)
+            .map_err(|err| AppError::internal(format!("{err:#}")))?;
+
+        for surface in all_surfaces {
+            if !surface_reads_target_in_context(
+                store,
+                &surface,
+                &target,
+                &norm_target_dir,
+                project_root.as_deref(),
+            ) {
+                continue;
+            }
+            let base =
+                match effective_load::evaluate_surface(store, &surface.surface_id, &eval_opts) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        surface_errors.push(SurfaceImpactErrorItem {
+                            surface_id: surface.surface_id,
+                            display_name: surface.display_name,
+                            reason: err.message,
+                        });
+                        continue;
+                    }
+                };
+
+            let matched_root = base.roots.iter().find(|r| {
+                r.target_id.as_deref() == Some(target.id.as_str())
+                    || (!norm_target_dir.is_empty()
+                        && r.path.as_deref().is_some_and(|p| {
+                            target_registry::normalize_platform_dir_key(p) == norm_target_dir
+                        }))
+            });
+
+            if let Some(root) = matched_root {
+                if let Some(ref skip) = root.skip_reason {
+                    surface_errors.push(SurfaceImpactErrorItem {
+                        surface_id: surface.surface_id,
+                        display_name: surface.display_name,
+                        reason: format!(
+                            "Root '{}' unavailable ({}): {}",
+                            root.label, skip.kind, skip.message
+                        ),
+                    });
+                    continue;
+                }
+            }
+
+            let sim_target_id = match matched_root {
+                Some(r) => r.target_id.clone(),
+                None => Some(target.id.clone()),
+            };
+            let sim_root_path = matched_root
+                .and_then(|r| r.path.clone())
+                .or_else(|| (!effective_dir.is_empty()).then(|| effective_dir.clone()));
+
+            let additions_sim: Vec<SimulatedSkillAddition> = parsed_additions
+                .iter()
+                .map(
+                    |(skill, slug, fm_name, desc_len, dmi)| SimulatedSkillAddition {
+                        target_id: sim_target_id.clone(),
+                        root_path: sim_root_path.clone(),
+                        skill_id: Some(skill.id.clone()),
+                        slug: slug.clone(),
+                        frontmatter_name: fm_name.clone(),
+                        description_len: *desc_len,
+                        disable_model_invocation: *dmi,
+                    },
+                )
+                .collect();
+
+            // Scope each simulated removal strictly to the selected target root
+            // (`sim_target_id` + `sim_root_path`) so multi-root surfaces carrying
+            // the same skill on multiple roots never pick an entry from another root
+            // (`CODEX-W9-W1-6`).
+            let removals_sim: Vec<SimulatedSkillRemoval> = removal_slots_for_sim
+                .iter()
+                .map(|(sid, rel)| {
+                    let slug_or_id = if !rel.is_empty() {
+                        rel.clone()
+                    } else {
+                        sid.clone()
+                    };
+                    SimulatedSkillRemoval {
+                        target_id: sim_target_id.clone(),
+                        root_path: sim_root_path.clone(),
+                        slug_or_skill_id: slug_or_id,
+                    }
+                })
+                .collect();
+
+            let sim_input = EffectiveLoadSimulationInput {
+                additions: additions_sim,
+                removals: removals_sim,
+            };
+            match effective_load::preview_surface_with_delta(&base, &sim_input) {
+                Ok(delta) => surface_impacts.push(SurfaceImpactPreviewItem {
+                    surface_id: surface.surface_id,
+                    display_name: surface.display_name,
+                    delta,
+                }),
+                Err(err) => surface_errors.push(SurfaceImpactErrorItem {
                     surface_id: surface.surface_id,
                     display_name: surface.display_name,
                     reason: err.message,
-                });
-                continue;
+                }),
             }
-        };
-
-        let matched_root = base.roots.iter().find(|r| {
-            r.target_id.as_deref() == Some(target.id.as_str())
-                || (!norm_target_dir.is_empty()
-                    && r.path.as_deref().is_some_and(|p| {
-                        target_registry::normalize_platform_dir_key(p) == norm_target_dir
-                    }))
-        });
-
-        if let Some(root) = matched_root {
-            if let Some(ref skip) = root.skip_reason {
-                surface_errors.push(SurfaceImpactErrorItem {
-                    surface_id: surface.surface_id,
-                    display_name: surface.display_name,
-                    reason: format!("Root '{}' unavailable ({}): {}", root.label, skip.kind, skip.message),
-                });
-                continue;
-            }
-        }
-
-        let sim_target_id = match matched_root {
-            Some(r) => r.target_id.clone(),
-            None => Some(target.id.clone()),
-        };
-        let sim_root_path = matched_root
-            .and_then(|r| r.path.clone())
-            .or_else(|| (!effective_dir.is_empty()).then(|| effective_dir.clone()));
-
-        let additions_sim: Vec<SimulatedSkillAddition> = parsed_additions
-            .iter()
-            .map(
-                |(skill, slug, fm_name, desc_len, dmi)| SimulatedSkillAddition {
-                    target_id: sim_target_id.clone(),
-                    root_path: sim_root_path.clone(),
-                    skill_id: Some(skill.id.clone()),
-                    slug: slug.clone(),
-                    frontmatter_name: fm_name.clone(),
-                    description_len: *desc_len,
-                    disable_model_invocation: *dmi,
-                },
-            )
-            .collect();
-
-        // Scope each simulated removal strictly to the selected target root
-        // (`sim_target_id` + `sim_root_path`) so multi-root surfaces carrying
-        // the same skill on multiple roots never pick an entry from another root
-        // (`CODEX-W9-W1-6`).
-        let removals_sim: Vec<SimulatedSkillRemoval> = removal_slots_for_sim
-            .iter()
-            .map(|(sid, rel)| {
-                let slug_or_id = if !rel.is_empty() {
-                    rel.clone()
-                } else {
-                    sid.clone()
-                };
-                SimulatedSkillRemoval {
-                    target_id: sim_target_id.clone(),
-                    root_path: sim_root_path.clone(),
-                    slug_or_skill_id: slug_or_id,
-                }
-            })
-            .collect();
-
-        let sim_input = EffectiveLoadSimulationInput {
-            additions: additions_sim,
-            removals: removals_sim,
-        };
-        match effective_load::preview_surface_with_delta(&base, &sim_input) {
-            Ok(delta) => surface_impacts.push(SurfaceImpactPreviewItem {
-                surface_id: surface.surface_id,
-                display_name: surface.display_name,
-                delta,
-            }),
-            Err(err) => surface_errors.push(SurfaceImpactErrorItem {
-                surface_id: surface.surface_id,
-                display_name: surface.display_name,
-                reason: err.message,
-            }),
         }
     }
 
@@ -1617,19 +1908,50 @@ pub fn reconcile_target_presets(
     } else {
         None
     };
-    reconcile_target_presets_locked(store, target_id, opts)
+    reconcile_target_presets_locked(store, target_id, opts, None)
+}
+
+/// Zero-footprint lock-free dry-run reconcile evaluated against a projected
+/// `(bound_preset_ids, exclusions)` policy without writing SQLite or disk
+/// (`CODEX-W9-W2-10`). Used by `presets bind / exclude / unexclude --sync --dry-run`.
+pub fn preview_reconcile_target_with_projected_policy(
+    store: &SkillStore,
+    target_id: &str,
+    projected_bound_preset_ids: &[String],
+    projected_exclusions: &[(String, Option<String>)],
+    mut opts: TargetReconcileOptions,
+) -> Result<TargetReconcileResult, AppError> {
+    opts.dry_run = true;
+    reconcile_target_presets_locked(
+        store,
+        target_id,
+        opts,
+        Some(ProjectedTargetPolicyOverride {
+            bound_preset_ids: projected_bound_preset_ids,
+            exclusions: projected_exclusions,
+        }),
+    )
 }
 
 fn reconcile_target_presets_locked(
     store: &SkillStore,
     target_id: &str,
     opts: TargetReconcileOptions,
+    policy_override: Option<ProjectedTargetPolicyOverride<'_>>,
 ) -> Result<TargetReconcileResult, AppError> {
-    let target = store
-        .get_deployment_target(target_id)
-        .map_err(AppError::db)?
-        .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))?;
-    let drift = evaluate_drift_for_target_record(store, &target)?;
+    let target = match store.get_deployment_target(target_id).map_err(AppError::db)? {
+        Some(t) => t,
+        None if opts.dry_run && target_id == SHARED_USER_AGENTS_TARGET_ID => {
+            target_registry::preview_shared_user_agents_target()
+                .map_err(|err| AppError::io(format!("{err:#}")))?
+        }
+        None => {
+            return Err(AppError::not_found(format!(
+                "Deployment target not found: {target_id}"
+            )));
+        }
+    };
+    let drift = evaluate_drift_for_target_record(store, &target, policy_override)?;
 
     if !target.enabled {
         return Ok(TargetReconcileResult {
@@ -1943,7 +2265,12 @@ pub fn reconcile_all_bound_targets(
 
     let mut results = Vec::with_capacity(target_ids.len());
     for tid in target_ids {
-        results.push(reconcile_target_presets_locked(store, &tid, opts.clone())?);
+        results.push(reconcile_target_presets_locked(
+            store,
+            &tid,
+            opts.clone(),
+            None,
+        )?);
     }
     Ok(results)
 }
@@ -2344,6 +2671,120 @@ pub fn suggest_target_preset_bindings(
     }
 
     Ok(suggestions)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppliedSuggestedBindingsResult {
+    pub suggestions: Vec<SuggestedTargetPresetBinding>,
+    pub applied_bindings: usize,
+    pub applied_exclusions: usize,
+}
+
+/// Atomically compute and apply suggested preset bindings and exclusions under
+/// one `RepoLock` and one SQLite write transaction per target (`CODEX-W9-W2-2`),
+/// so an exclusion write failure rolls back the corresponding binding cleanly
+/// without leaving a half-applied policy window and retries converge.
+pub fn apply_suggested_target_preset_bindings(
+    store: &SkillStore,
+    target_id: Option<&str>,
+) -> Result<AppliedSuggestedBindingsResult, AppError> {
+    let single = target_id.map(|id| vec![id.to_string()]);
+    apply_suggested_target_preset_bindings_for_targets(store, single.as_deref())
+}
+
+/// Atomically compute and apply suggested preset bindings and exclusions across
+/// all targets (`None`) or a specific slice of `target_ids` under one `RepoLock`.
+pub fn apply_suggested_target_preset_bindings_for_targets(
+    store: &SkillStore,
+    target_ids: Option<&[String]>,
+) -> Result<AppliedSuggestedBindingsResult, AppError> {
+    let _repo_lock = RepoLock::acquire_foreground("apply suggested target preset bindings")
+        .map_err(|err| AppError::io(format!("{err:#}")))?;
+
+    let suggestions: Vec<SuggestedTargetPresetBinding> = match target_ids {
+        None => suggest_target_preset_bindings(store, None)?,
+        Some(ids) => {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for tid in ids {
+                if seen.insert(tid.clone()) {
+                    out.extend(suggest_target_preset_bindings(store, Some(tid))?);
+                }
+            }
+            out
+        }
+    };
+
+    if suggestions.is_empty() {
+        return Ok(AppliedSuggestedBindingsResult {
+            suggestions,
+            applied_bindings: 0,
+            applied_exclusions: 0,
+        });
+    }
+
+    let now = chrono::Utc::now().timestamp_millis();
+    let reason = "suggested from existing target deployments";
+    let mut applied_bindings = 0usize;
+    let mut applied_exclusions = 0usize;
+
+    // Group by target_id so each target's entire suggested binding + exclusion
+    // set commits atomically in one SQLite write transaction.
+    let mut by_target: BTreeMap<&str, Vec<&SuggestedTargetPresetBinding>> = BTreeMap::new();
+    for suggestion in &suggestions {
+        by_target
+            .entry(suggestion.target_id.as_str())
+            .or_default()
+            .push(suggestion);
+    }
+
+    for (tid, group) in by_target {
+        let (target_bindings, target_exclusions) = store
+            .in_write_transaction(|conn| {
+                let mut b_count = 0usize;
+                let mut e_count = 0usize;
+                for suggestion in &group {
+                    conn.execute(
+                        "INSERT INTO target_preset_bindings (target_id, preset_id, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?3)
+                         ON CONFLICT(target_id, preset_id) DO UPDATE SET updated_at = excluded.updated_at",
+                        params![tid, suggestion.preset_id, now],
+                    )?;
+                    b_count += 1;
+                    for skill_id in &suggestion.suggested_exclusions {
+                        let exists: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM skills WHERE id = ?1)",
+                                params![skill_id],
+                                |row| row.get(0),
+                            )?;
+                        if !exists {
+                            return Err(rusqlite::Error::SqliteFailure(
+                                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+                                Some(format!("Skill not found for suggested exclusion: {skill_id}")),
+                            ));
+                        }
+                        conn.execute(
+                            "INSERT INTO target_preset_exclusions (target_id, skill_id, reason, created_at)
+                             VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(target_id, skill_id) DO UPDATE SET reason = excluded.reason",
+                            params![tid, skill_id, reason, now],
+                        )?;
+                        e_count += 1;
+                    }
+                }
+                Ok((b_count, e_count))
+            })
+            .map_err(AppError::db)?;
+        applied_bindings += target_bindings;
+        applied_exclusions += target_exclusions;
+    }
+
+    Ok(AppliedSuggestedBindingsResult {
+        suggestions,
+        applied_bindings,
+        applied_exclusions,
+    })
 }
 
 #[cfg(test)]
@@ -4196,5 +4637,35 @@ mod tests {
         assert!(fs::read_to_string(dir.join("same-slot/SKILL.md"))
             .unwrap()
             .contains("s-stale-new"));
+    }
+
+    #[test]
+    fn w2_r1_batch_drift_loads_graph_once_regardless_of_target_and_preset_count() {
+        let fx = BindingsFixture::new();
+        fx.add_skill("s-bulk");
+        for i in 0..12 {
+            let pid = format!("p-bulk-{i:02}");
+            fx.add_preset(&pid, &format!("Bulk {i:02}"), &["s-bulk"]);
+            let (target, _) = fx.register_global_target(&format!("bulk_agent_{i:02}"), &format!("Bulk Agent {i:02}"));
+            bind_preset_to_target(&fx.store, &target.id, &pid).unwrap();
+        }
+
+        preset_composition::reset_test_graph_load_count();
+        let reports = evaluate_all_target_preset_drifts(&fx.store).unwrap();
+        assert_eq!(reports.len(), 12);
+        assert_eq!(
+            preset_composition::test_graph_load_count(),
+            1,
+            "evaluate_all_target_preset_drifts must load PresetGraphSnapshot once across all targets"
+        );
+
+        preset_composition::reset_test_graph_load_count();
+        let all_graphs = preset_composition::resolve_all_preset_graphs(&fx.store).unwrap();
+        assert_eq!(all_graphs.len(), 12);
+        assert_eq!(
+            preset_composition::test_graph_load_count(),
+            1,
+            "resolve_all_preset_graphs must load PresetGraphSnapshot once across all presets"
+        );
     }
 }

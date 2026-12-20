@@ -90,15 +90,18 @@ pub(crate) fn unbind_preset_from_target_blocking(
     store: &SkillStore,
     target_id: &str,
     preset_id: &str,
-    keep_deployed: bool,
+    keep_deployed: Option<bool>,
     allow_discard_copy_edits: bool,
     dry_run: bool,
 ) -> Result<UnbindPresetResult, AppError> {
+    // Match CLI smart-unbind default (`false`: undeploy exclusive skills while
+    // preserving shared skills unless `keep_deployed: Some(true)` is requested,
+    // `CODEX-W9-W2-12`).
     preset_bindings::unbind_preset_from_target(
         store,
         target_id,
         preset_id,
-        keep_deployed,
+        keep_deployed.unwrap_or(false),
         allow_discard_copy_edits,
         dry_run,
     )
@@ -136,74 +139,12 @@ pub(crate) fn preview_target_preset_reconcile_blocking(
     prune_extras: bool,
     include_surface_impact: bool,
 ) -> Result<TargetReconcileImpactPreview, AppError> {
-    if include_surface_impact {
-        return preset_bindings::preview_target_reconcile_impact(store, target_id, prune_extras);
-    }
-
-    let drift = preset_bindings::evaluate_target_preset_drift(store, target_id)?;
-    let dry = preset_bindings::reconcile_target_presets(
+    preset_bindings::preview_target_reconcile_impact_with_options(
         store,
         target_id,
-        TargetReconcileOptions {
-            prune_extras,
-            allow_discard_copy_edits: false,
-            dry_run: true,
-        },
-    )?;
-
-    if dry.status == "target_disabled" || dry.status == "target_offline" {
-        return Ok(TargetReconcileImpactPreview {
-            target_id: dry.target_id,
-            target_status: dry.status,
-            target_status_reason: dry.status_reason,
-            drift,
-            planned_additions: Vec::new(),
-            planned_removals: Vec::new(),
-            planned_removal_paths: Vec::new(),
-            blocked_additions: Vec::new(),
-            blocked_removals: Vec::new(),
-            surface_impacts: Vec::new(),
-            surface_errors: Vec::new(),
-            identity_warnings: Vec::new(),
-        });
-    }
-
-    let planned_additions = dry.deployed.iter().map(|i| i.skill_id.clone()).collect();
-    let mut planned_removals = Vec::new();
-    let mut planned_removal_paths = Vec::new();
-    let mut seen_removals = std::collections::HashSet::new();
-    for item in dry.undeployed.iter().chain(dry.pruned.iter()) {
-        if seen_removals.insert(item.skill_id.clone()) {
-            planned_removals.push(item.skill_id.clone());
-        }
-        if let Some(ref p) = item.target_path {
-            planned_removal_paths.push(p.clone());
-        }
-    }
-    let mut blocked_additions = Vec::new();
-    let mut blocked_removals = Vec::new();
-    for item in dry.blocked.into_iter().chain(dry.failed.into_iter()) {
-        if item.deployment_id.is_some() {
-            blocked_removals.push(item);
-        } else {
-            blocked_additions.push(item);
-        }
-    }
-
-    Ok(TargetReconcileImpactPreview {
-        target_id: dry.target_id,
-        target_status: "ready".to_string(),
-        target_status_reason: None,
-        drift,
-        planned_additions,
-        planned_removals,
-        planned_removal_paths,
-        blocked_additions,
-        blocked_removals,
-        surface_impacts: Vec::new(),
-        surface_errors: Vec::new(),
-        identity_warnings: dry.identity_warnings,
-    })
+        prune_extras,
+        include_surface_impact,
+    )
 }
 
 pub(crate) fn suggest_target_preset_bindings_blocking(
@@ -211,33 +152,19 @@ pub(crate) fn suggest_target_preset_bindings_blocking(
     target_id: Option<&str>,
     apply: bool,
 ) -> Result<SuggestTargetBindingsResponse, AppError> {
-    let suggestions = preset_bindings::suggest_target_preset_bindings(store, target_id)?;
-    let mut applied_bindings = 0usize;
-    let mut applied_exclusions = 0usize;
     if apply {
-        for suggestion in &suggestions {
-            preset_bindings::bind_preset_to_target(
-                store,
-                &suggestion.target_id,
-                &suggestion.preset_id,
-            )?;
-            applied_bindings += 1;
-            for skill_id in &suggestion.suggested_exclusions {
-                preset_bindings::set_target_skill_exclusion(
-                    store,
-                    &suggestion.target_id,
-                    skill_id,
-                    true,
-                    Some("suggested from existing target deployments"),
-                )?;
-                applied_exclusions += 1;
-            }
-        }
+        let applied = preset_bindings::apply_suggested_target_preset_bindings(store, target_id)?;
+        return Ok(SuggestTargetBindingsResponse {
+            suggestions: applied.suggestions,
+            applied_bindings: applied.applied_bindings,
+            applied_exclusions: applied.applied_exclusions,
+        });
     }
+    let suggestions = preset_bindings::suggest_target_preset_bindings(store, target_id)?;
     Ok(SuggestTargetBindingsResponse {
         suggestions,
-        applied_bindings,
-        applied_exclusions,
+        applied_bindings: 0,
+        applied_exclusions: 0,
     })
 }
 
@@ -310,7 +237,7 @@ pub async fn unbind_preset_from_target(
             &store,
             &target_id,
             &preset_id,
-            keep_deployed.unwrap_or(true),
+            keep_deployed,
             allow_discard_copy_edits.unwrap_or(false),
             is_dry,
         )
@@ -656,11 +583,17 @@ mod tests {
         assert!(preview.planned_additions.is_empty());
         assert!(preview.planned_removals.is_empty());
 
-        // Unbind with keep_deployed = true leaves 4/5 (80%) on disk, then
+        // Unbind with keep_deployed = Some(true) leaves 4/5 (80%) on disk, then
         // suggest_bindings recovers `p-base` minus `s-5`!
-        let unbind =
-            unbind_preset_from_target_blocking(&fx.store, &target.id, "p-base", true, false, false)
-                .unwrap();
+        let unbind = unbind_preset_from_target_blocking(
+            &fx.store,
+            &target.id,
+            "p-base",
+            Some(true),
+            false,
+            false,
+        )
+        .unwrap();
         assert!(unbind.ok && !unbind.binding_retained);
         assert!(dir.join("s-1/SKILL.md").is_file());
 
@@ -680,5 +613,218 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn w2_r1_codex2_apply_suggested_bindings_is_atomic_on_exclusion_failure_and_retry_converges() {
+        let fx = IpcBindingsFixture::new();
+        for sid in ["s-1", "s-2", "s-3", "s-4", "s-5"] {
+            fx.add_skill(sid);
+        }
+        fx.add_preset("p-base", "Base", &["s-1", "s-2", "s-3", "s-4", "s-5"]);
+        let (target, _) = fx.register_target("ipc_atomic_agent");
+
+        // Deploy 4/5 skills so suggestion will propose binding `p-base` + excluding `s-5`.
+        for sid in ["s-1", "s-2", "s-3", "s-4"] {
+            crate::core::target_deploy::deploy_skill_to_target(
+                &fx.store,
+                sid,
+                &target.id,
+                crate::core::target_deploy::TargetDeployOptions::default(),
+            )
+            .unwrap();
+        }
+
+        // Inject a real SQLite failure on exclusion insert: the transaction
+        // MUST roll back the binding so no half-applied policy window exists!
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_excl_insert
+                     BEFORE INSERT ON target_preset_exclusions
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated exclusion failure');
+                     END;",
+                )
+            })
+            .unwrap();
+
+        let err = suggest_target_preset_bindings_blocking(&fx.store, Some(&target.id), true)
+            .unwrap_err();
+        assert!(
+            err.message.contains("simulated exclusion failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            list_target_preset_bindings_blocking(&fx.store, Some(&target.id), None)
+                .unwrap()
+                .is_empty(),
+            "failed exclusion must roll back the suggested binding cleanly"
+        );
+        assert!(
+            list_target_skill_exclusions_blocking(&fx.store, Some(&target.id), None)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Clear the fault and retry: converges cleanly to 1 binding + 1 exclusion!
+        fx.store
+            .in_write_transaction(|conn| conn.execute_batch("DROP TRIGGER fail_excl_insert;"))
+            .unwrap();
+        let retried =
+            suggest_target_preset_bindings_blocking(&fx.store, Some(&target.id), true).unwrap();
+        assert_eq!(retried.applied_bindings, 1);
+        assert_eq!(retried.applied_exclusions, 1);
+        assert_eq!(
+            list_target_preset_bindings_blocking(&fx.store, Some(&target.id), None)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            list_target_skill_exclusions_blocking(&fx.store, Some(&target.id), Some("s-5"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn w2_r1_preview_reconcile_matches_with_and_without_surface_impact_on_blocked_and_db_only_removals() {
+        let fx = IpcBindingsFixture::new();
+        for sid in ["s-missing", "s-blocked-dis", "s-blocked-for", "s-excl-phys", "s-excl-dbonly"] {
+            fx.add_skill(sid);
+        }
+        fx.add_preset(
+            "p-mix",
+            "Mix",
+            &[
+                "s-missing",
+                "s-blocked-dis",
+                "s-blocked-for",
+                "s-excl-phys",
+                "s-excl-dbonly",
+            ],
+        );
+        let (target, dir) = fx.register_target("ipc_preview_agent");
+
+        // Deploy the two excluded skills, then remove `s-excl-dbonly` on disk so
+        // its dry-run undeploy is a DB-only release (`removed_from_disk == false`).
+        for sid in ["s-excl-phys", "s-excl-dbonly"] {
+            crate::core::target_deploy::deploy_skill_to_target(
+                &fx.store,
+                sid,
+                &target.id,
+                crate::core::target_deploy::TargetDeployOptions::default(),
+            )
+            .unwrap();
+        }
+        fs::remove_dir_all(dir.join("s-excl-dbonly")).unwrap();
+
+        // Seed a disabled deployment row and a foreign_replaced deployment row.
+        let now = chrono::Utc::now().timestamp_millis();
+        fx.store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "INSERT INTO deployments (id, skill_id, target_id, relative_path, target_path, mode, status, enabled, synced_at)
+                     VALUES (?1, 's-blocked-dis', ?2, 's-blocked-dis', ?3, 'copy', 'ok', 0, ?4)",
+                    rusqlite::params![
+                        "dep-dis",
+                        target.id,
+                        dir.join("s-blocked-dis").to_string_lossy().to_string(),
+                        now
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT INTO deployments (id, skill_id, target_id, relative_path, target_path, mode, status, enabled, synced_at)
+                     VALUES (?1, 's-blocked-for', ?2, 's-blocked-for', ?3, 'copy', 'foreign_replaced', 1, ?4)",
+                    rusqlite::params![
+                        "dep-for",
+                        target.id,
+                        dir.join("s-blocked-for").to_string_lossy().to_string(),
+                        now
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        bind_preset_to_target_blocking(&fx.store, &target.id, "p-mix", false).unwrap();
+        set_target_skill_exclusion_blocking(&fx.store, &target.id, "s-excl-phys", true, None, false)
+            .unwrap();
+        set_target_skill_exclusion_blocking(
+            &fx.store,
+            &target.id,
+            "s-excl-dbonly",
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let light =
+            preview_target_preset_reconcile_blocking(&fx.store, &target.id, false, false).unwrap();
+        let full =
+            preview_target_preset_reconcile_blocking(&fx.store, &target.id, false, true).unwrap();
+
+        assert_eq!(light.target_status, full.target_status);
+        assert_eq!(light.planned_additions, full.planned_additions);
+        assert_eq!(light.planned_removals, full.planned_removals);
+        assert_eq!(light.planned_removal_paths, full.planned_removal_paths);
+        assert_eq!(light.blocked_additions.len(), full.blocked_additions.len());
+        assert_eq!(light.blocked_removals.len(), full.blocked_removals.len());
+        assert_eq!(light.identity_warnings, full.identity_warnings);
+        // Only the physical removal path is reported; DB-only release is excluded;
+        // blocked_disabled & blocked_foreign are NOT misclassified into blocked_removals!
+        assert_eq!(light.planned_removal_paths.len(), 1);
+        assert!(light.planned_removal_paths[0].contains("s-excl-phys"));
+        assert!(light.blocked_removals.is_empty());
+        assert!(light.surface_impacts.is_empty());
+    }
+
+    #[test]
+    fn w2_r1_codex12_ipc_unbind_defaults_to_smart_unbind_false_and_preserves_shared() {
+        let fx = IpcBindingsFixture::new();
+        fx.add_skill("s-only-p1");
+        fx.add_skill("s-shared");
+        fx.add_preset("p1", "P1", &["s-only-p1", "s-shared"]);
+        fx.add_preset("p2", "P2", &["s-shared"]);
+        let (target, dir) = fx.register_target("ipc_unbind_default_agent");
+
+        bind_preset_to_target_blocking(&fx.store, &target.id, "p1", false).unwrap();
+        bind_preset_to_target_blocking(&fx.store, &target.id, "p2", true).unwrap();
+        assert!(dir.join("s-only-p1/SKILL.md").is_file());
+        assert!(dir.join("s-shared/SKILL.md").is_file());
+
+        // Omitted `keep_deployed` (`None`) defaults to smart unbind (`false`):
+        // undeploys exclusive `s-only-p1`, preserves shared `s-shared`!
+        let smart = unbind_preset_from_target_blocking(
+            &fx.store,
+            &target.id,
+            "p1",
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(smart.ok && !smart.keep_deployed);
+        assert!(!dir.join("s-only-p1").exists());
+        assert!(dir.join("s-shared/SKILL.md").is_file());
+        assert_eq!(smart.preserved_shared_skill_ids, vec!["s-shared"]);
+
+        // Re-bind & reconcile, then explicit `Some(true)` keeps `s-only-p1` on disk.
+        bind_preset_to_target_blocking(&fx.store, &target.id, "p1", true).unwrap();
+        assert!(dir.join("s-only-p1/SKILL.md").is_file());
+        let kept = unbind_preset_from_target_blocking(
+            &fx.store,
+            &target.id,
+            "p1",
+            Some(true),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(kept.ok && kept.keep_deployed);
+        assert!(dir.join("s-only-p1/SKILL.md").is_file());
     }
 }

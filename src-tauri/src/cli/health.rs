@@ -104,6 +104,8 @@ fn owner_summary(report: &HealthReport) -> String {
             "{} preset composition issue(s)",
             report.preset_drift.composition_diagnostics.len()
         ));
+    } else if report.preset_drift.inspection_error.is_some() {
+        parts.push("preset drift inspection failed".to_string());
     }
     parts.join(" and ")
 }
@@ -591,10 +593,16 @@ fn render_deployment_integrity(out: &mut String, report: &HealthReport) {
 
 fn render_preset_drift(out: &mut String, report: &HealthReport) {
     let pd = &report.preset_drift;
-    if pd.bound_targets_count == 0 && pd.composition_diagnostics.is_empty() {
+    if pd.bound_targets_count == 0
+        && pd.composition_diagnostics.is_empty()
+        && pd.inspection_error.is_none()
+    {
         return;
     }
     out.push_str("\nPresets:\n");
+    if let Some(ref err) = pd.inspection_error {
+        let _ = writeln!(out, "  ! Preset inspection failed: {err}");
+    }
     if pd.bound_targets_count > 0 {
         let _ = writeln!(
             out,

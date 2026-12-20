@@ -4198,7 +4198,10 @@ fn evaluate_surface_with_snapshot(
                                 .excluded_by_target
                                 .get(tid)
                                 .is_some_and(|set| set.contains(sid));
-                            let is_ad_hoc = raw.deployment_id.is_some() && !is_excluded;
+                            let is_ad_hoc = raw.deployment_id.is_some()
+                                && !raw.is_foreign_replaced
+                                && !raw.is_broken
+                                && !is_excluded;
                             (Vec::new(), Vec::new(), is_ad_hoc)
                         }
                     }
@@ -15565,5 +15568,232 @@ stamp = 2026-12-19T08:30Z
             .expect("unbound shared s-shadow entry");
         assert!(unbound_entry.preset_provenance.is_empty());
         assert!(!unbound_entry.is_ad_hoc_on_bound_target);
+    }
+
+    #[test]
+    fn w2_r1_effective_load_ad_hoc_parity_on_dormant_exclusion_and_broken_foreign() {
+        let scratch = Scratch::new();
+        clear_frontmatter_cache();
+        let home = scratch.path().join("home");
+        let shared_dir = home.join(".agents").join("skills");
+        let gemini_dir = home.join(".gemini").join("skills");
+        fs::create_dir_all(&shared_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::create_dir_all(central_repo::skills_dir()).unwrap();
+
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+        store.set_setting("disabled_tools", "[]").unwrap();
+
+        insert_target(
+            &store,
+            SHARED_USER_AGENTS_TARGET_ID,
+            TargetKind::SharedDir,
+            "shared_agents",
+            None,
+            None,
+            &shared_dir,
+            false,
+        );
+        let gemini_tid = global_target_id("gemini_cli");
+        insert_target(
+            &store,
+            &gemini_tid,
+            TargetKind::GlobalAgent,
+            "gemini_cli",
+            None,
+            None,
+            &gemini_dir,
+            false,
+        );
+
+        for sid in ["s-keep", "s-excl", "s-foreign", "s-broken"] {
+            let dir = central_repo::skills_dir().join(sid);
+            fs::create_dir_all(&dir).unwrap();
+            write_skill(&dir, sid, &format!("Skill {sid}"), "");
+            store
+                .insert_skill(&crate::core::skill_store::SkillRecord {
+                    id: sid.into(),
+                    name: sid.into(),
+                    description: Some(format!("Skill {sid}")),
+                    source_type: "local".into(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: crate::core::content_hash::hash_directory(&dir).ok(),
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".into(),
+                    update_status: "local_only".into(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        }
+
+        // Preset `p-main` initially owns `s-keep` + `s-excl`.
+        store
+            .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                id: "p-main".into(),
+                name: "Main".into(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store.add_skill_to_scenario("p-main", "s-keep").unwrap();
+        store.add_skill_to_scenario("p-main", "s-excl").unwrap();
+
+        // Bind `p-main` to BOTH `shared:user_agents` (rank 0, active) and
+        // `global:gemini_cli` (rank 1, shadowed), and exclude `s-excl` on BOTH.
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, gemini_tid.as_str()] {
+            crate::core::preset_bindings::bind_preset_to_target(&store, tid, "p-main").unwrap();
+            crate::core::preset_bindings::set_target_skill_exclusion(
+                &store,
+                tid,
+                "s-excl",
+                true,
+                Some("excluded while in preset"),
+            )
+            .unwrap();
+        }
+
+        // Deploy `s-keep` + `s-excl` to BOTH roots so `s-excl` has an Active
+        // entry on `shared` and a Shadowed entry on `gemini_cli`.
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, gemini_tid.as_str()] {
+            for sid in ["s-keep", "s-excl"] {
+                crate::core::target_deploy::deploy_skill_to_target(
+                    &store,
+                    sid,
+                    tid,
+                    crate::core::target_deploy::TargetDeployOptions::default(),
+                )
+                .unwrap();
+            }
+        }
+
+        // Deploy `s-foreign` to `gemini_cli` and replace its directory with a
+        // foreign symlink/junction pointing outside central skills_dir!
+        let foreign_outside = scratch.path().join("outside-foreign-skill");
+        fs::create_dir_all(&foreign_outside).unwrap();
+        write_skill(&foreign_outside, "s-foreign", "Outside foreign", "");
+        crate::core::target_deploy::deploy_skill_to_target(
+            &store,
+            "s-foreign",
+            &gemini_tid,
+            crate::core::target_deploy::TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let foreign_slot = gemini_dir.join("s-foreign");
+        fs::remove_dir_all(&foreign_slot).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&foreign_outside, &foreign_slot).is_err() {
+                junction::create(&foreign_outside, &foreign_slot).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&foreign_outside, &foreign_slot).unwrap();
+        }
+
+        // Deploy `s-broken` to `gemini_cli` and replace it with a dangling symlink!
+        let dangling_target = scratch.path().join("nonexistent-broken-target");
+        crate::core::target_deploy::deploy_skill_to_target(
+            &store,
+            "s-broken",
+            &gemini_tid,
+            crate::core::target_deploy::TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let broken_slot = gemini_dir.join("s-broken");
+        fs::remove_dir_all(&broken_slot).unwrap();
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&dangling_target, &broken_slot).is_err() {
+                junction::create(&dangling_target, &broken_slot).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dangling_target, &broken_slot).unwrap();
+        }
+
+        // 1. Warm evaluation while `s-excl` is an ACTIVE exclusion: `is_ad_hoc == false`
+        //    on both active & shadowed `s-excl`, AND `false` on foreign/broken slots.
+        let before = evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        for tid in [SHARED_USER_AGENTS_TARGET_ID, gemini_tid.as_str()] {
+            let entry = before
+                .entries
+                .iter()
+                .find(|e| e.skill_id.as_deref() == Some("s-excl") && e.target_id.as_deref() == Some(tid))
+                .expect("s-excl entry before");
+            assert!(
+                !entry.is_ad_hoc_on_bound_target,
+                "active exclusion on {tid} must not be marked ad-hoc"
+            );
+        }
+        let foreign_entry = before
+            .entries
+            .iter()
+            .find(|e| e.target_id.as_deref() == Some(&gemini_tid) && e.slug == "s-foreign")
+            .expect("s-foreign entry");
+        assert!(foreign_entry.is_foreign_replaced);
+        assert!(
+            !foreign_entry.is_ad_hoc_on_bound_target,
+            "foreign_replaced entry must not be marked ad-hoc"
+        );
+        if let Some(broken_entry) = before
+            .entries
+            .iter()
+            .find(|e| e.target_id.as_deref() == Some(&gemini_tid) && e.slug == "s-broken")
+        {
+            assert_eq!(broken_entry.status, EffectiveEntryStatus::BrokenLink);
+            assert!(
+                !broken_entry.is_ad_hoc_on_bound_target,
+                "broken link entry must not be marked ad-hoc"
+            );
+        }
+
+        // 2. Remove `s-excl` from `p-main` -> exclusion becomes DORMANT while
+        //    targets stay bound via `s-keep`. Warm cache must invalidate and
+        //    classify BOTH active (`shared`) and shadowed (`gemini_cli`) `s-excl`
+        //    as `is_ad_hoc_on_bound_target == true` (matching drift!).
+        store.remove_skill_from_scenario("p-main", "s-excl").unwrap();
+        let after = evaluate_surface(&store, "gemini_cli", &EffectiveLoadOptions::default()).unwrap();
+        let active_excl = after
+            .entries
+            .iter()
+            .find(|e| {
+                e.skill_id.as_deref() == Some("s-excl")
+                    && e.target_id.as_deref() == Some(SHARED_USER_AGENTS_TARGET_ID)
+            })
+            .expect("active s-excl after");
+        assert_eq!(active_excl.status, EffectiveEntryStatus::Active);
+        assert!(
+            active_excl.is_ad_hoc_on_bound_target,
+            "dormant exclusion on active entry must be marked ad-hoc"
+        );
+
+        let shadowed_excl = after
+            .entries
+            .iter()
+            .find(|e| {
+                e.skill_id.as_deref() == Some("s-excl")
+                    && e.target_id.as_deref() == Some(&gemini_tid)
+            })
+            .expect("shadowed s-excl after");
+        assert_eq!(shadowed_excl.status, EffectiveEntryStatus::Shadowed);
+        assert!(
+            shadowed_excl.is_ad_hoc_on_bound_target,
+            "dormant exclusion on shadowed entry must be marked ad-hoc"
+        );
     }
 }

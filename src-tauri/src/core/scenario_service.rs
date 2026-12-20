@@ -72,9 +72,42 @@ pub fn enabled_installed_adapters_for_scenario_skill(
         .collect())
 }
 
+/// Read-only equivalent of `enabled_installed_adapters_for_scenario_skill` for
+/// `preview_scenario_sync` and read-only CLI routes (`AGY-W9-W2-1`): reads
+/// explicit toggle rows without seeding defaults into `scenario_skill_tools`,
+/// treating any absent row for an enabled installed adapter as enabled (`true`)
+/// in memory.
+pub fn read_enabled_installed_adapters_for_scenario_skill(
+    store: &SkillStore,
+    scenario_id: &str,
+    skill_id: &str,
+) -> Result<Vec<tool_adapters::ToolAdapter>, AppError> {
+    let adapters = tool_adapters::enabled_installed_adapters(store);
+    let toggles = store
+        .get_scenario_skill_tool_toggles(scenario_id, skill_id)
+        .map_err(AppError::db)?;
+    let explicit: HashMap<String, bool> = toggles
+        .into_iter()
+        .map(|row| (row.tool, row.enabled))
+        .collect();
+
+    Ok(adapters
+        .into_iter()
+        .filter(|adapter| explicit.get(&adapter.key).copied().unwrap_or(true))
+        .collect())
+}
+
 pub fn collect_scenario_sync_targets(
     store: &SkillStore,
     scenario_id: &str,
+) -> Result<Vec<ScenarioSyncTarget>, AppError> {
+    collect_scenario_sync_targets_inner(store, scenario_id, false)
+}
+
+fn collect_scenario_sync_targets_inner(
+    store: &SkillStore,
+    scenario_id: &str,
+    read_only: bool,
 ) -> Result<Vec<ScenarioSyncTarget>, AppError> {
     let effective_ids =
         super::preset_composition::resolve_preset_effective_skills(store, scenario_id)?;
@@ -91,7 +124,11 @@ pub fn collect_scenario_sync_targets(
     for skill in &skills {
         let source = PathBuf::from(&skill.central_path);
         let target_name = sync_engine::target_dir_name(&source, &skill.name);
-        let adapters = enabled_installed_adapters_for_scenario_skill(store, scenario_id, &skill.id)?;
+        let adapters = if read_only {
+            read_enabled_installed_adapters_for_scenario_skill(store, scenario_id, &skill.id)?
+        } else {
+            enabled_installed_adapters_for_scenario_skill(store, scenario_id, &skill.id)?
+        };
         for adapter in &adapters {
             let target = deployment_target(adapter, &target_name, &skill.id, &existing_targets);
             let mode = sync_engine::sync_mode_for_tool(&adapter.key, configured_mode.as_deref());
@@ -138,7 +175,7 @@ pub fn preview_scenario_sync(
     store: &SkillStore,
     scenario_id: &str,
 ) -> Result<Vec<SyncPreviewTarget>, AppError> {
-    collect_scenario_sync_targets(store, scenario_id).map(|targets| {
+    collect_scenario_sync_targets_inner(store, scenario_id, true).map(|targets| {
         targets
             .into_iter()
             .map(|target| SyncPreviewTarget {
@@ -3736,5 +3773,119 @@ mod skip_check_mode_tests {
         assert!(agent_dir.join("core-skill").exists());
         assert!(agent_dir.join("leaf-skill").exists());
         drop(store);
+    }
+
+    #[test]
+    fn r1_agy1_preview_scenario_sync_works_on_read_only_store_without_seeding_tool_toggles() {
+        struct ScopedGuard {
+            tmp: tempfile::TempDir,
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for ScopedGuard {
+            fn drop(&mut self) {
+                crate::core::central_repo::set_test_base_dir_override(None);
+                crate::core::central_repo::set_test_home_dir_override(None);
+                crate::core::central_repo::set_test_config_path_override(None);
+            }
+        }
+
+        let lock = crate::core::central_repo::test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = ScopedGuard { tmp, _lock: lock };
+        crate::core::central_repo::set_test_home_dir_override(Some(guard.tmp.path().join("home")));
+        crate::core::central_repo::set_test_config_path_override(Some(
+            guard.tmp.path().join("config/repo.json"),
+        ));
+        crate::core::central_repo::set_test_base_dir_override(Some(
+            guard.tmp.path().join("library"),
+        ));
+
+        let db_path = crate::core::central_repo::db_path();
+        std::fs::create_dir_all(crate::core::central_repo::skills_dir()).unwrap();
+        let store = crate::core::skill_store::SkillStore::new(&db_path).unwrap();
+
+        let agent_dir = guard.tmp.path().join("ro-preview-agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let custom_tools = vec![crate::core::tool_adapters::CustomToolDef {
+            key: "ro_preview_agent".to_string(),
+            display_name: "RO Preview Agent".to_string(),
+            skills_dir: agent_dir.to_string_lossy().to_string(),
+            project_relative_skills_dir: None,
+            category: Default::default(),
+            icon: None,
+        }];
+        let disabled_tools: Vec<String> = crate::core::tool_adapters::default_tool_adapters()
+            .into_iter()
+            .map(|a| a.key)
+            .collect();
+        store
+            .set_setting("custom_tools", &serde_json::to_string(&custom_tools).unwrap())
+            .unwrap();
+        store
+            .set_setting(
+                "disabled_tools",
+                &serde_json::to_string(&disabled_tools).unwrap(),
+            )
+            .unwrap();
+
+        let skill_dir = crate::core::central_repo::skills_dir().join("preview-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: preview-skill\n---\n").unwrap();
+        store
+            .insert_skill(&crate::core::skill_store::SkillRecord {
+                id: "preview-skill".to_string(),
+                name: "preview-skill".to_string(),
+                description: None,
+                source_type: "local".to_string(),
+                source_ref: None,
+                source_ref_resolved: None,
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: skill_dir.to_string_lossy().to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "local_only".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            })
+            .unwrap();
+        store
+            .insert_scenario(&crate::core::skill_store::ScenarioRecord {
+                id: "p-ro".to_string(),
+                name: "RO Preview".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .add_skill_to_scenario("p-ro", "preview-skill")
+            .unwrap();
+        // Deliberately leave `scenario_skill_tools` empty (unseeded).
+        assert!(store
+            .get_scenario_skill_tool_toggles("p-ro", "preview-skill")
+            .unwrap()
+            .is_empty());
+        drop(store);
+
+        let before_bytes = std::fs::read(&db_path).unwrap();
+        let ro_store = crate::core::skill_store::SkillStore::open_read_only(&db_path).unwrap();
+        let preview = super::preview_scenario_sync(&ro_store, "p-ro").unwrap();
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].skill_id, "preview-skill");
+        assert_eq!(preview[0].tool, "ro_preview_agent");
+        assert_eq!(std::fs::read(&db_path).unwrap(), before_bytes);
+        assert!(
+            !crate::core::central_repo::base_dir()
+                .join(".skills-manager.lock")
+                .exists()
+        );
     }
 }
