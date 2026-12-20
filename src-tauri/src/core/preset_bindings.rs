@@ -2478,20 +2478,40 @@ pub fn unbind_preset_from_target(
         }
     }
 
-    let ok = blocked.is_empty() && failed.is_empty();
+    let mut ok = blocked.is_empty() && failed.is_empty();
+    let mut status = if ok {
+        "ok".to_string()
+    } else {
+        "partial".to_string()
+    };
+    let mut status_reason = (!ok).then(|| {
+        "Binding retained because one or more exclusive placements could not be removed"
+            .to_string()
+    });
     let binding_retained = if dry_run {
         true
     } else if ok {
-        store
-            .in_write_transaction(|conn| {
-                conn.execute(
-                    "DELETE FROM target_preset_bindings WHERE target_id = ?1 AND preset_id = ?2",
-                    params![target.id, preset_id],
-                )?;
-                Ok(())
-            })
-            .map_err(AppError::db)?;
-        false
+        match store.in_write_transaction(|conn| {
+            conn.execute(
+                "DELETE FROM target_preset_bindings WHERE target_id = ?1 AND preset_id = ?2",
+                params![target.id, preset_id],
+            )?;
+            Ok(())
+        }) {
+            Ok(()) => false,
+            Err(err) => {
+                // Preserve already-completed exclusive removals alongside
+                // `binding_retained: true` instead of propagating `?` and
+                // dropping `undeployed_skill_ids` / `undeployed_paths`
+                // (`CODEX-W9-W2-3`).
+                ok = false;
+                status = "error".to_string();
+                status_reason = Some(format!(
+                    "Failed to remove preset binding after unbind: {err}"
+                ));
+                true
+            }
+        }
     } else {
         true
     };
@@ -2503,15 +2523,8 @@ pub fn unbind_preset_from_target(
         preset_id: preset_id.to_string(),
         keep_deployed,
         was_bound: true,
-        status: if ok {
-            "ok".to_string()
-        } else {
-            "partial".to_string()
-        },
-        status_reason: (!ok).then(|| {
-            "Binding retained because one or more exclusive placements could not be removed"
-                .to_string()
-        }),
+        status,
+        status_reason,
         binding_retained,
         undeployed_skill_ids,
         undeployed_paths,

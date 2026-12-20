@@ -442,6 +442,40 @@ pub(crate) fn run_presets_show(store: &SkillStore, reference: &str, json: bool) 
     emit_json(&report, json)
 }
 
+fn resolve_preset_ref_in_snapshot<'a>(
+    items: &'a [PresetListSnapshotItem],
+    reference: &str,
+) -> Result<&'a PresetListSnapshotItem> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        bail!("preset reference must not be empty");
+    }
+    if let Some(exact_id) = items.iter().find(|it| it.scenario.id == trimmed) {
+        return Ok(exact_id);
+    }
+    if let Some(exact_name) = items.iter().find(|it| it.scenario.name == trimmed) {
+        return Ok(exact_name);
+    }
+    let ci_matches: Vec<&PresetListSnapshotItem> = items
+        .iter()
+        .filter(|it| it.scenario.name.eq_ignore_ascii_case(trimmed))
+        .collect();
+    match ci_matches.len() {
+        1 => Ok(ci_matches[0]),
+        0 => bail!("preset not found: {trimmed}"),
+        _ => {
+            let names: Vec<String> = ci_matches
+                .iter()
+                .map(|it| format!("{} ({})", it.scenario.name, it.scenario.id))
+                .collect();
+            bail!(
+                "ambiguous preset reference '{trimmed}'; matches: {}",
+                names.join(", ")
+            )
+        }
+    }
+}
+
 pub(crate) fn build_preset_tree_report(
     store: &SkillStore,
     reference: Option<&str>,
@@ -456,8 +490,13 @@ pub(crate) fn build_preset_tree_report(
         .map(|item| (item.scenario.id.as_str(), item))
         .collect();
 
+    // Resolve any requested preset reference directly against the captured
+    // snapshot rows instead of issuing a second store read.
     let root_ids: Vec<String> = if let Some(r) = reference {
-        vec![resolve_preset_ref(store, r)?.id]
+        vec![resolve_preset_ref_in_snapshot(&snapshot_items, r)?
+            .scenario
+            .id
+            .clone()]
     } else {
         let top_level: Vec<String> = snapshot_items
             .iter()

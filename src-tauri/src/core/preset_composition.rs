@@ -749,16 +749,36 @@ impl PresetGraphSnapshot {
         owners_by_skill
     }
 
-    /// Compute every preset's effective skill count iteratively without
-    /// building `all_ancestor_preset_ids` (`O(|V|^2)` on deep chains) or
-    /// `via_chains` provenance paths (`CODEX-W9-W2-4`).
+    /// Compute every preset's effective skill count iteratively over condensed
+    /// SCCs with reference-counted child-set release and zero-copy ownership
+    /// transfer (`CODEX-W9-W2-4`).
+    ///
+    /// On an `n`-preset chain with 1 distinct direct skill per preset, each
+    /// child's `HashSet<u32>` is moved in `O(1)` into its sole parent and
+    /// immediately released from `memo`, bounding peak retained elements to
+    /// `O(n)` instead of `n(n + 1) / 2` and total runtime to `O(n)`.
     pub(crate) fn effective_skill_counts(&self) -> HashMap<String, usize> {
+        self.effective_skill_counts_with_peak_memo().0
+    }
+
+    pub(crate) fn effective_skill_counts_with_peak_memo(&self) -> (HashMap<String, usize>, usize) {
+        let n = self.scenario_order.len();
+        if n == 0 {
+            return (HashMap::new(), 0);
+        }
+
+        let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+        for (idx, pid) in self.scenario_order.iter().enumerate() {
+            id_to_idx.insert(pid.as_str(), idx);
+        }
+
         let mut skill_intern: HashMap<&str, u32> = HashMap::new();
         let mut next_skill_idx = 0u32;
-
-        let mut direct_interned: HashMap<&str, Vec<u32>> =
-            HashMap::with_capacity(self.direct_skills.len());
+        let mut direct_interned: Vec<Vec<u32>> = vec![Vec::new(); n];
         for (pid, skills) in &self.direct_skills {
+            let Some(&node_idx) = id_to_idx.get(pid.as_str()) else {
+                continue;
+            };
             let mut ids: Vec<u32> = Vec::with_capacity(skills.len());
             for s in skills {
                 let idx = if let Some(&existing) = skill_intern.get(s.as_str()) {
@@ -773,64 +793,145 @@ impl PresetGraphSnapshot {
             }
             ids.sort_unstable();
             ids.dedup();
-            direct_interned.insert(pid.as_str(), ids);
+            direct_interned[node_idx] = ids;
         }
 
-        // Memoized iterative post-order DFS with defensive cycle protection.
-        let mut memo: HashMap<&str, Vec<u32>> = HashMap::with_capacity(self.presets_by_id.len());
-        let mut counts: HashMap<String, usize> = HashMap::with_capacity(self.presets_by_id.len());
-
-        for root in &self.scenario_order {
-            if memo.contains_key(root.as_str()) {
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (pid, children) in &self.includes {
+            let Some(&u) = id_to_idx.get(pid.as_str()) else {
                 continue;
-            }
-            struct Frame<'a> {
-                id: &'a str,
-                next_child: usize,
-            }
-            let mut stack: Vec<Frame<'_>> = vec![Frame {
-                id: root.as_str(),
-                next_child: 0,
-            }];
-            let mut active: HashSet<&str> = HashSet::from([root.as_str()]);
-
-            while let Some(top) = stack.last_mut() {
-                let child_opt = self
-                    .includes
-                    .get(top.id)
-                    .and_then(|children| children.get(top.next_child))
-                    .map(String::as_str);
-                if let Some(child) = child_opt {
-                    top.next_child += 1;
-                    if !memo.contains_key(child) && active.insert(child) {
-                        stack.push(Frame {
-                            id: child,
-                            next_child: 0,
-                        });
-                    }
-                } else {
-                    let finished = stack.pop().expect("non-empty post-order stack");
-                    active.remove(finished.id);
-                    let mut merged: Vec<u32> = direct_interned
-                        .get(finished.id)
-                        .cloned()
-                        .unwrap_or_default();
-                    if let Some(children) = self.includes.get(finished.id) {
-                        for child in children {
-                            if let Some(child_skills) = memo.get(child.as_str()) {
-                                merged.extend_from_slice(child_skills);
-                            }
-                        }
-                    }
-                    merged.sort_unstable();
-                    merged.dedup();
-                    counts.insert(finished.id.to_string(), merged.len());
-                    memo.insert(finished.id, merged);
+            };
+            for child in children {
+                if let Some(&v) = id_to_idx.get(child.as_str()) {
+                    adj[u].push(v);
                 }
             }
         }
 
-        counts
+        // Iterative Tarjan SCC emits strongly connected components in reverse
+        // topological order (children SCCs before parent SCCs), handling both
+        // valid DAGs and any defensive raw-SQL cycle without recursion.
+        let mut disc: Vec<usize> = vec![usize::MAX; n];
+        let mut low: Vec<usize> = vec![0; n];
+        let mut on_stack: Vec<bool> = vec![false; n];
+        let mut tarjan_stack: Vec<usize> = Vec::new();
+        let mut scc_of: Vec<usize> = vec![usize::MAX; n];
+        let mut sccs: Vec<Vec<usize>> = Vec::new();
+        let mut timer = 0usize;
+
+        for start in 0..n {
+            if disc[start] != usize::MAX {
+                continue;
+            }
+            let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+            disc[start] = timer;
+            low[start] = timer;
+            timer += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+
+            while let Some((u, next_edge)) = call_stack.last_mut() {
+                let u = *u;
+                if *next_edge < adj[u].len() {
+                    let v = adj[u][*next_edge];
+                    *next_edge += 1;
+                    if disc[v] == usize::MAX {
+                        disc[v] = timer;
+                        low[v] = timer;
+                        timer += 1;
+                        tarjan_stack.push(v);
+                        on_stack[v] = true;
+                        call_stack.push((v, 0));
+                    } else if on_stack[v] {
+                        low[u] = low[u].min(disc[v]);
+                    }
+                } else {
+                    if low[u] == disc[u] {
+                        let scc_id = sccs.len();
+                        let mut members = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            scc_of[w] = scc_id;
+                            members.push(w);
+                            if w == u {
+                                break;
+                            }
+                        }
+                        sccs.push(members);
+                    }
+                    call_stack.pop();
+                    if let Some(&(parent, _)) = call_stack.last() {
+                        low[parent] = low[parent].min(low[u]);
+                    }
+                }
+            }
+        }
+
+        // Build deduplicated condensed DAG edges (`scc_children`) and exact
+        // parent-consumer reference counts (`remaining_consumers`).
+        let scc_count = sccs.len();
+        let mut scc_children: Vec<Vec<usize>> = vec![Vec::new(); scc_count];
+        let mut remaining_consumers: Vec<usize> = vec![0; scc_count];
+        for (scc_id, members) in sccs.iter().enumerate() {
+            let mut children = Vec::new();
+            for &u in members {
+                for &v in &adj[u] {
+                    let child_scc = scc_of[v];
+                    if child_scc != scc_id {
+                        children.push(child_scc);
+                    }
+                }
+            }
+            children.sort_unstable();
+            children.dedup();
+            for &c in &children {
+                remaining_consumers[c] += 1;
+            }
+            scc_children[scc_id] = children;
+        }
+
+        // Consume SCCs in bottom-up topological order (`0..scc_count`), moving
+        // the largest last-referenced child set in O(1) and freeing every child
+        // set as soon as its last parent consumer reads it.
+        let mut memo: HashMap<usize, HashSet<u32>> = HashMap::new();
+        let mut current_memo_elements = 0usize;
+        let mut peak_memo_elements = 0usize;
+        let mut counts: HashMap<String, usize> = HashMap::with_capacity(n);
+
+        for (scc_id, members) in sccs.iter().enumerate() {
+            let mut merged: HashSet<u32> = HashSet::new();
+            for &child_scc in &scc_children[scc_id] {
+                remaining_consumers[child_scc] -= 1;
+                if remaining_consumers[child_scc] == 0 {
+                    if let Some(mut child_set) = memo.remove(&child_scc) {
+                        current_memo_elements = current_memo_elements.saturating_sub(child_set.len());
+                        if child_set.len() > merged.len() {
+                            std::mem::swap(&mut merged, &mut child_set);
+                        }
+                        merged.extend(child_set);
+                    }
+                } else if let Some(child_set) = memo.get(&child_scc) {
+                    merged.reserve(child_set.len());
+                    merged.extend(child_set.iter().copied());
+                }
+            }
+            for &u in members {
+                merged.extend(direct_interned[u].iter().copied());
+            }
+
+            let eff_count = merged.len();
+            for &u in members {
+                counts.insert(self.scenario_order[u].clone(), eff_count);
+            }
+
+            if remaining_consumers[scc_id] > 0 {
+                current_memo_elements += merged.len();
+                peak_memo_elements = peak_memo_elements.max(current_memo_elements);
+                memo.insert(scc_id, merged);
+            }
+        }
+
+        (counts, peak_memo_elements)
     }
 }
 
@@ -3893,5 +3994,61 @@ mod tests {
 
         let after = load_preset_list_snapshot(&fx.store).unwrap();
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn w2_r3_codex4_effective_skill_counts_keeps_linear_peak_memory_on_2048_distinct_skill_chain() {
+        let n = 2048usize;
+        let mut scenario_order = Vec::with_capacity(n);
+        let mut presets_by_id = HashMap::with_capacity(n);
+        let mut direct_skills = HashMap::with_capacity(n);
+        let mut includes = HashMap::with_capacity(n);
+        let mut parents = HashMap::with_capacity(n);
+
+        for i in 0..n {
+            let pid = format!("chain-{i:04}");
+            let sid = format!("skill-{i:04}");
+            scenario_order.push(pid.clone());
+            presets_by_id.insert(
+                pid.clone(),
+                ScenarioRecord {
+                    id: pid.clone(),
+                    name: format!("Chain {i:04}"),
+                    description: None,
+                    icon: None,
+                    sort_order: i as i32,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            );
+            direct_skills.insert(pid.clone(), vec![sid]);
+            if i + 1 < n {
+                let child = format!("chain-{:04}", i + 1);
+                includes.insert(pid.clone(), vec![child.clone()]);
+                parents.insert(child, vec![pid]);
+            }
+        }
+
+        let snapshot = PresetGraphSnapshot {
+            scenario_order,
+            presets_by_id,
+            direct_skills,
+            includes,
+            parents,
+        };
+        let (counts, peak_memo_elements) = snapshot.effective_skill_counts_with_peak_memo();
+        assert_eq!(counts.len(), n);
+        for i in 0..n {
+            let pid = format!("chain-{i:04}");
+            assert_eq!(
+                counts.get(&pid).copied(),
+                Some(n - i),
+                "wrong effective count at {pid}"
+            );
+        }
+        assert!(
+            peak_memo_elements <= n,
+            "peak retained memo elements on {n}-node distinct-skill chain must stay O(n) <= {n}, got {peak_memo_elements}"
+        );
     }
 }

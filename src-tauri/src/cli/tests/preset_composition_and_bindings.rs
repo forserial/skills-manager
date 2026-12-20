@@ -476,31 +476,51 @@ fn w2_r1_codex4_presets_tree_bounds_20_layer_diamond_and_300_deep_chain() {
     let diamond_json = serde_json::to_string_pretty(&diamond_report).unwrap();
     assert!(diamond_json.contains("\"already_expanded\": true"));
 
-    // 2. 300-node deep linear chain must serialize via `serde_json::to_string_pretty`
-    //    (below serde_json's 128-level recursion ceiling), keep text size strictly
-    //    linear `O(N)`, represent all 300 nodes across `roots` + `continuations`,
-    //    and drop cleanly without deep stack recursion (`CODEX-W9-W2-4`).
-    for i in 0..300 {
-        let id = format!("chain-{i:03}");
-        if i == 299 {
-            fx.add_preset(&id, &format!("Chain {i:03}"), &["s-leaf"]);
-        } else {
-            fx.add_preset(&id, &format!("Chain {i:03}"), &[]);
+    // 2. 300-node deep linear chain with 1 distinct direct skill per preset must
+    //    compute exact counts (300 down to 1) with linear working memory,
+    //    serialize via `serde_json::to_string_pretty` (below serde_json's 128-level
+    //    recursion ceiling), keep text size strictly linear `O(N)`, represent all
+    //    300 nodes across `roots` + `continuations`, and drop cleanly (`CODEX-W9-W2-4`).
+    {
+        let conn = rusqlite::Connection::open(central_repo::db_path()).unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..300 {
+            let id = format!("chain-{i:03}");
+            let sid = format!("chain-skill-{i:03}");
+            tx.execute(
+                "INSERT INTO skills (id, name, source_type, central_path, enabled, created_at, updated_at, status, update_status)
+                 VALUES (?1, ?1, 'local', ?2, 1, 1, 1, 'ok', 'local_only')",
+                rusqlite::params![sid, format!("skills/{sid}")],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO scenarios (id, name, sort_order, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 1)",
+                rusqlite::params![id, format!("Chain {i:03}"), i as i32],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO scenario_skills (scenario_id, skill_id, sort_order, added_at)
+                 VALUES (?1, ?2, 0, 1)",
+                rusqlite::params![id, sid],
+            )
+            .unwrap();
         }
+        for i in 0..299 {
+            tx.execute(
+                "INSERT INTO preset_includes (preset_id, included_preset_id, sort_order, created_at)
+                 VALUES (?1, ?2, 0, 1)",
+                rusqlite::params![format!("chain-{i:03}"), format!("chain-{:03}", i + 1)],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
     }
-    let conn = rusqlite::Connection::open(central_repo::db_path()).unwrap();
-    for i in 0..299 {
-        conn.execute(
-            "INSERT INTO preset_includes (preset_id, included_preset_id, sort_order, created_at)
-             VALUES (?1, ?2, 0, 1)",
-            rusqlite::params![format!("chain-{i:03}"), format!("chain-{:03}", i + 1)],
-        )
-        .unwrap();
-    }
-    drop(conn);
 
     let chain_report =
         preset_bindings_cli::build_preset_tree_report(&fx.store, Some("chain-000")).unwrap();
+    assert_eq!(chain_report.roots[0].direct_skill_count, 1);
+    assert_eq!(chain_report.roots[0].effective_skill_count, 300);
     fn max_inline_depth(roots: &[preset_bindings_cli::PresetTreeNode]) -> usize {
         let mut stack: Vec<(&preset_bindings_cli::PresetTreeNode, usize)> =
             roots.iter().map(|n| (n, 0usize)).collect();
@@ -971,7 +991,7 @@ fn w2_r2_codex3_multi_target_hard_errors_preserve_receipts_and_continue_in_both_
     fx.add_preset("p-batch", "Batch Preset", &["s-1"]);
 
     let (t_a, dir_a) = fx.register_target("batch_a");
-    let (t_b, _dir_b) = fx.register_target("batch_b");
+    let (t_b, dir_b) = fx.register_target("batch_b");
     let (t_c, dir_c) = fx.register_target("batch_c");
 
     // 1. Target-scoped SQLite trigger aborting ONLY target `B` on `target_preset_bindings`
@@ -1169,6 +1189,85 @@ fn w2_r2_codex3_multi_target_hard_errors_preserve_receipts_and_continue_in_both_
     ])
     .unwrap();
     if let Commands::Presets(args) = cli_unbind.command {
+        assert!(run_presets(args, &fx.store, true).is_err());
+    }
+
+    // 5. Smart unbind (`keep_deployed = false`) across `[A, B, C]` where B has 1
+    //    exclusive deployed skill on disk AND `abort_unbind_b` fails the final
+    //    binding DELETE on B: B's receipt MUST preserve `undeployed_skill_ids: ["s-1"]`
+    //    and `undeployed_paths` alongside `binding_retained: true`, `status: "error"`,
+    //    and error message, while A & C complete unbinding + undeploying and CLI exits non-zero!
+    for (tid, dir) in [(&t_a.id, &dir_a), (&t_b.id, &dir_b), (&t_c.id, &dir_c)] {
+        app_lib::core::preset_bindings::bind_preset_to_target(&fx.store, tid, "p-batch").unwrap();
+        let _ = app_lib::core::preset_bindings::set_target_skill_exclusion(
+            &fx.store, tid, "s-1", false, None,
+        );
+        app_lib::core::target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-1",
+            tid,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        assert!(dir.join("s-1/SKILL.md").is_file());
+    }
+
+    let smart_unbind = preset_bindings_cli::execute_presets_unbind(
+        &fx.store,
+        "Batch Preset",
+        &[t_a.id.clone(), t_b.id.clone(), t_c.id.clone()],
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(smart_unbind.len(), 3);
+    assert!(smart_unbind[0].ok && !smart_unbind[0].binding_retained);
+    assert_eq!(smart_unbind[0].undeployed_skill_ids, vec!["s-1"]);
+    assert!(!dir_a.join("s-1").exists());
+
+    // Target B: exclusive skill WAS undeployed on disk and MUST appear in receipt
+    // alongside `binding_retained: true`, `status: "error"`, and DB error message!
+    assert!(!smart_unbind[1].ok);
+    assert!(smart_unbind[1].binding_retained);
+    assert_eq!(smart_unbind[1].status, "error");
+    assert!(smart_unbind[1]
+        .status_reason
+        .as_deref()
+        .is_some_and(|m| m.contains("target B unbind aborted")));
+    assert_eq!(smart_unbind[1].undeployed_skill_ids, vec!["s-1"]);
+    assert_eq!(smart_unbind[1].undeployed_paths.len(), 1);
+    assert!(!dir_b.join("s-1").exists());
+    assert_eq!(
+        app_lib::core::preset_bindings::list_target_preset_bindings(&fx.store, Some(&t_b.id), None)
+            .unwrap()
+            .len(),
+        1,
+        "binding row on B must remain retained in SQLite"
+    );
+
+    // Target C still completed both undeploy and unbind!
+    assert!(smart_unbind[2].ok && !smart_unbind[2].binding_retained);
+    assert_eq!(smart_unbind[2].undeployed_skill_ids, vec!["s-1"]);
+    assert!(!dir_c.join("s-1").exists());
+    assert!(
+        app_lib::core::preset_bindings::list_target_preset_bindings(&fx.store, Some(&t_c.id), None)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Verify CLI smart-unbind exits non-zero when B fails binding delete!
+    let cli_smart_unbind = Cli::try_parse_from([
+        "skills-manager-cli",
+        "--json",
+        "presets",
+        "unbind",
+        "Batch Preset",
+        "--target",
+        &t_b.id,
+    ])
+    .unwrap();
+    if let Commands::Presets(args) = cli_smart_unbind.command {
         assert!(run_presets(args, &fx.store, true).is_err());
     }
 }
