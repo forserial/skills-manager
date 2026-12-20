@@ -5,6 +5,23 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.52.0] - 2026-12-20
+
+### 发布概览
+- 引入**可组合预设**（支持 DFS 环检测的单调 `preset_includes` DAG、来源链路、`提取核心…` 重构助手与便携式 Git 备份同步）以及基于设备本地 SQLite `v12` 的**声明式多预设目标绑定**与按目标排除规则；新增实时 7 态漂移追踪、默认增量同步与智能解绑（Smart Unbind）、多表面有效加载影响预览（`ReconcileImpactModal`）以及可选的「推荐绑定」覆盖引导；同时退役旧版启动 `active_scenario` 自动部署与全局开关矩阵，全面升级为按目标来源展示、`/health` 漂移诊断、19 个新 Tauri IPC 命令、完整 `--json`/`--dry-run` 的 CLI `presets` 子命令与 `+203` 组 100% 对等的中英文 i18n 词条。
+
+### 用户可见更新
+
+- **可组合预设（`preset_includes` DAG 与共享核心提取）** — 通过单调递增的预设包含 DAG 组合共享基础预设，内置 DFS 防循环校验、完整来源链路（`via <preset>`），并在侧边栏、「我的 Skills」与系统托盘中清晰区分直接技能数与生效技能数。可通过 `提取核心…`（`Extract Core…`）弹窗或 `presets extract-core` CLI 助手一键抽离公共技能，通过 fail-closed 的「删除预设」影响弹窗预览受牵连的子预设与绑定目标，并通过 `.skills-manager/fork-preset-includes.<id>.json` 在多设备 Git 备份中便携同步包含关系（首次克隆重映射 ID 时完整保留本地目标绑定）。
+- **声明式多预设目标绑定与按目标排除** — 在 `TargetPresetBindingsBar` 或 CLI 中为任意统一部署目标（全局 Agent、共享 `~/.agents/skills`、Hermes 命名配置、非唤醒 WSL 实例及多目录项目）声明式绑定一个或多个预设，并配置按目标粒度的技能排除项（设备本地 SQLite `v12` 的 `target_preset_bindings` 与 `target_preset_exclusions` 表）。
+- **7 态漂移追踪、增量同步与多表面有效加载影响预览** — 实时按目标展示 7 态绑定漂移摘要（`in_sync`、`missing`、`excluded_present`、`excluded_absent`、`blocked_disabled`、`blocked_foreign` 与中性的 `+N ad-hoc` 计数）。同步默认采用增量策略，保留手动临时部署的技能，除非显式勾选「清理额外项」（`Prune Extras`）；智能解绑（Smart Unbind）会自动保留同目标下其他已绑定预设共享的技能，并明确区分可丢弃的副本编辑冲突与外部所有者槽位。执行同步前可在 `ReconcileImpactModal` 中模拟所有受影响 Agent 表面的 Token 变化、遮蔽与命名冲突；并提供可选的「推荐绑定」（`Suggest Bindings`）覆盖度引导（`v11 -> v12` 升级时写入 `0` 条猜测绑定）。
+- **旧版活跃预设退役、来源展示与 CLI / i18n 补齐** — 退役启动时 `active_scenario` 自动部署，并将 `SkillDetailPanel` 中的旧版全局工具开关矩阵替换为 `SkillPresetBindingsSection` 按目标来源与排除控制区。有效加载视图新增预设来源标签，`/health` 页面新增 `PresetDriftCard` 预设漂移卡片；交付 19 个新 Tauri IPC 命令、全套支持 `--json`/`--dry-run` 的 CLI `presets` 子命令（`include`、`uninclude`、`tree`、`extract-core`、`bind`、`unbind`、`exclude`、`unexclude`、`drift`、`sync`、`suggest-bindings`，同时升级 `deploy`/`undeploy`/`status` 的组合 `--target` 能力并保留经 `RepoLock` 串行化的已弃用 `current`/`apply`/`deactivate` 兼容层），以及 100% 对等的 `+203` 组中英文 i18n 词条。
+
+### 开发者与治理更新
+- 可组合预设 DAG 与 SQLite `v12` 核心（`sm-88v.1`、`sm-0c6`、`sm-4bv`）：将设备本地 SQLite 架构迁移至 `v12`（`LATEST_VERSION = 12`：新增 `preset_includes`、`target_preset_bindings`、`target_preset_exclusions` 表，退役启动 `active_scenario` 自动部署且不自动猜测绑定）；实现 DFS 环检测、`O(n)` 生效技能解析与来源链、原子化 `Extract Core` 重构、`.skills-manager/fork-preset-includes.<id>.json` 便携备份与克隆 ID 重映射、7 态漂移评估、增量/清理核对、智能解绑及覆盖率驱动的 `Suggest Bindings`。
+- IPC、健康/有效加载来源与 CLI（`sm-88v.2`）：新增 19 个 Tauri IPC 命令，在 `core::effective_load` 与 `core::health_report` 中补充预设来源与漂移摘要；新增支持 `--json`/`--dry-run` 的 CLI `presets` 子命令（`include`、`uninclude`、`tree`、`extract-core`、`bind`、`unbind`、`exclude`、`unexclude`、`drift`、`sync`、`suggest-bindings`），升级 `deploy`/`undeploy`/`status` 的组合 `--target` 绑定支持，并保留经 `RepoLock` 串行化的已弃用 `current`/`apply`/`deactivate` 兼容层。
+- 可组合预设与目标绑定 UI 及 i18n（`sm-88v.3`）：新增强类型 IPC 客户端与 DTO、可组合预设 DAG 头部、`Extract Core…` 与 fail-closed `Delete Preset` 影响弹窗、`TargetPresetBindingsBar`、`ReconcileImpactModal`、`Suggest Bindings` 弹窗、替换旧版全局开关矩阵的 `SkillPresetBindingsSection`、有效加载预设来源徽标、`/health` `PresetDriftCard`、侧边栏/我的 Skills/托盘的直接与生效计数，以及 100% 对等的 `+203` 组中英文 i18n 词条。
+
 ## [1.51.0] - 2026-12-20
 
 ### 发布概览
