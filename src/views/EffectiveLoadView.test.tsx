@@ -1764,15 +1764,18 @@ describe("EffectiveLoadView", () => {
     }
   });
 
-  it("derives SurfaceOverridesModal hidden draft exclusively from getSettings snapshot so stale surface list never re-hides Codex on Save (CODEX-W8-W3-4)", async () => {
+  it("derives SurfaceOverridesModal hidden draft exclusively from getSettings snapshot and default_hidden so stale surface list never re-hides Codex on Save (CODEX-W8-W3-4)", async () => {
     let persistedRaw = "{}";
     const baseImpl = invoke.getMockImplementation()!;
     invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "list_effective_load_surfaces" && args?.includeHidden) {
-        // Stale split read: Codex was hidden just before another writer cleared it.
+        // Stale split read: Codex was hidden just before another writer cleared it,
+        // while its unoverridden base visibility (`default_hidden`) remains false.
         return Promise.resolve(
           [...SURFACES, HIDDEN_SURFACE].map((s) =>
-            s.surface_id === "codex" ? { ...s, hidden: true } : s
+            s.surface_id === "codex"
+              ? { ...s, default_hidden: false, hidden: true }
+              : { ...s, default_hidden: false }
           )
         );
       }
@@ -1802,7 +1805,23 @@ describe("EffectiveLoadView", () => {
     });
     await act(async () => {});
 
-    // Edit an unrelated surface's ceiling and click Save.
+    // Selecting Codex confirms the switch reflects unoverridden default_hidden=false.
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="override-select-codex"]')!
+        .click();
+    });
+    const codexSwitch = node.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Hide surface from tab bar"]'
+    )!;
+    expect(codexSwitch.getAttribute("aria-checked")).toBe("false");
+
+    // Switch back to Antigravity CLI, edit an unrelated surface's ceiling, and click Save.
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="override-select-antigravity_cli"]')!
+        .click();
+    });
     const ceilingInput = node.querySelector<HTMLInputElement>(
       '[data-testid="override-ceiling-input"]'
     )!;
@@ -1817,9 +1836,147 @@ describe("EffectiveLoadView", () => {
     });
     await act(async () => {});
 
-    const saved = JSON.parse(persistedRaw) as Record<string, { hidden?: boolean; ceiling_tokens_override?: number }>;
+    const saved = JSON.parse(persistedRaw) as Record<
+      string,
+      { hidden?: boolean; ceiling_tokens_override?: number }
+    >;
     expect(saved.codex?.hidden).toBeFalsy();
     expect(saved.codex).toBeUndefined();
     expect(saved.antigravity_cli?.ceiling_tokens_override).toBe(20000);
+  });
+
+  it("displays target-hidden Hermes profile as Hidden by default, keeps untouched visibility implicit on Save, and writes hidden: false when toggled visible (CODEX-W8-W3-4)", async () => {
+    const targetHiddenHermes: AgentSurfaceSpec = {
+      surface_id: "hermes:profile:bot-hidden",
+      display_name: "Hermes · bot-hidden",
+      primary_agent_key: "hermes",
+      instance_target_id: "instance:hermes:profile:bot-hidden",
+      read_roots: [
+        {
+          label: "Hermes · bot-hidden",
+          root: {
+            kind: "instance_target_dir",
+            target_id: "instance:hermes:profile:bot-hidden",
+            recursive: true,
+          },
+          is_vendor_tier: false,
+          resolved_path: "C:\\Users\\dev\\.hermes\\profiles\\bot-hidden\\skills",
+          target_id: "instance:hermes:profile:bot-hidden",
+        },
+      ],
+      collision_policy: "first_wins_by_name",
+      prompt_format: "name_desc_path",
+      honors_disable_model_invocation: false,
+      token_budget: null,
+      default_hidden: true,
+      hidden: true,
+      is_builtin: false,
+    };
+
+    let persistedRaw = "{}";
+    const savedPayloads: Array<Record<string, { hidden?: boolean }>> = [];
+    const baseImpl = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_effective_load_surfaces") {
+        const all = [
+          ...SURFACES.map((s) => ({ ...s, default_hidden: false })),
+          targetHiddenHermes,
+        ];
+        if (args?.includeHidden) {
+          return Promise.resolve(all);
+        }
+        return Promise.resolve(all.filter((s) => !s.hidden));
+      }
+      if (cmd === "get_settings") {
+        return Promise.resolve(persistedRaw);
+      }
+      if (cmd === "save_surface_readset_overrides") {
+        const overrides = (args?.overrides ?? {}) as Record<string, { hidden?: boolean }>;
+        savedPayloads.push(overrides);
+        persistedRaw = JSON.stringify(overrides);
+        return Promise.resolve([
+          ...SURFACES.map((s) => ({ ...s, default_hidden: false })),
+          {
+            ...targetHiddenHermes,
+            hidden:
+              overrides[targetHiddenHermes.surface_id]?.hidden !== undefined
+                ? Boolean(overrides[targetHiddenHermes.surface_id]?.hidden)
+                : targetHiddenHermes.default_hidden,
+          },
+        ]);
+      }
+      return baseImpl(cmd, args);
+    });
+
+    const node = await renderView("/effective-load");
+
+    // 1. Open Configure Surfaces and select the target-hidden Hermes profile.
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="configure-surfaces-btn"]')!
+        .click();
+    });
+    await act(async () => {});
+
+    const profileBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="override-select-hermes:profile:bot-hidden"]'
+    )!;
+    expect(profileBtn.textContent).toContain("Hidden");
+
+    await act(async () => {
+      profileBtn.click();
+    });
+
+    const hideSwitch = node.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Hide surface from tab bar"]'
+    )!;
+    expect(hideSwitch.getAttribute("aria-checked")).toBe("true");
+
+    // 2. Save without toggling -> inherited visibility remains implicit (no hidden: true written).
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="save-surface-overrides-btn"]')!
+        .click();
+    });
+    await act(async () => {});
+
+    expect(savedPayloads).toHaveLength(1);
+    expect(savedPayloads[0]["hermes:profile:bot-hidden"]).toBeUndefined();
+
+    // 3. Re-open, toggle the switch once to unhide, and save -> writes explicit hidden: false.
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="configure-surfaces-btn"]')!
+        .click();
+    });
+    await act(async () => {});
+
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="override-select-hermes:profile:bot-hidden"]'
+        )!
+        .click();
+    });
+
+    const hideSwitchReopened = node.querySelector<HTMLButtonElement>(
+      'button[role="switch"][aria-label="Hide surface from tab bar"]'
+    )!;
+    expect(hideSwitchReopened.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      hideSwitchReopened.click();
+    });
+    expect(hideSwitchReopened.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      node
+        .querySelector<HTMLButtonElement>('[data-testid="save-surface-overrides-btn"]')!
+        .click();
+    });
+    await act(async () => {});
+
+    expect(savedPayloads).toHaveLength(2);
+    expect(savedPayloads[1]["hermes:profile:bot-hidden"]).toEqual({ hidden: false });
   });
 });

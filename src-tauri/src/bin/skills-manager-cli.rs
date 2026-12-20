@@ -9768,6 +9768,7 @@ mod project_tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn w3_r3_cli_offline_root_guard_stops_before_wsl_unc_after_local_link_expansion() {
         let scratch = tempfile::tempdir().unwrap();
@@ -9777,18 +9778,11 @@ mod project_tests {
         let local_bridge = scratch.path().join("cli-local-wsl-bridge");
         let wsl_target = Path::new(r"\\wsl.localhost\unregistered-stopped-distro\home\user");
 
-        #[cfg(windows)]
-        {
-            if let Err(err) = std::os::windows::fs::symlink_dir(wsl_target, &local_bridge) {
-                if err.raw_os_error() == Some(1314) {
-                    return;
-                }
-                panic!("failed to create local WSL UNC symlink: {err}");
+        if let Err(err) = std::os::windows::fs::symlink_dir(wsl_target, &local_bridge) {
+            if err.raw_os_error() == Some(1314) {
+                return;
             }
-        }
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(wsl_target, &local_bridge).unwrap();
+            panic!("failed to create local WSL UNC symlink: {err}");
         }
 
         let _guard = CliOfflineRootGuard::new(vec![unrelated_offline.clone()]);
@@ -9817,6 +9811,50 @@ mod project_tests {
                     || app_lib::core::target_registry::is_wsl_unc_path(&s)
             }),
             "zero CLI filesystem calls may touch any WSL UNC path after local link expansion: {probed:?}"
+        );
+    }
+
+    #[test]
+    fn w3_r4_cli_offline_root_guard_stops_after_local_link_expands_into_offline_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        let offline_root = scratch.path().join("offline-mount").join("skills-root");
+        fs::create_dir_all(offline_root.join("sub").join("foo")).unwrap();
+
+        let local_bridge = scratch.path().join("cli-local-offline-bridge");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&offline_root, &local_bridge).is_err() {
+                junction::create(&offline_root, &local_bridge).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&offline_root, &local_bridge).unwrap();
+        }
+
+        let _guard = CliOfflineRootGuard::new(vec![offline_root.clone()]);
+        let fs_log = CliFsAccessLogGuard::start();
+
+        let candidate = local_bridge.join("sub").join("foo");
+        let is_offline = is_cli_offline_or_stopped_wsl_path(&candidate);
+        let presence = probe_slot_presence_non_waking(&candidate);
+        let probed = fs_log.snapshot();
+
+        assert!(
+            is_offline,
+            "CLI guard must classify local link expanding into registered offline root as offline"
+        );
+        assert_eq!(
+            presence,
+            NonWakingSlotPresence::Unverified,
+            "non-waking CLI slot probe through local link to offline root must fail closed as Unverified"
+        );
+        assert!(
+            !probed.iter().any(|p| {
+                let s = p.to_string_lossy();
+                s.contains("offline-mount") || s.contains("skills-root")
+            }),
+            "zero CLI filesystem calls may touch offline_root or any path beneath it after local link expansion: {probed:?}"
         );
     }
 }

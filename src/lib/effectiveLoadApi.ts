@@ -72,6 +72,7 @@ export interface AgentSurfaceSpec {
   prompt_format: PromptListingFormat;
   honors_disable_model_invocation: boolean;
   token_budget?: TokenBudgetSpec | null;
+  default_hidden?: boolean;
   hidden: boolean;
   is_builtin: boolean;
 }

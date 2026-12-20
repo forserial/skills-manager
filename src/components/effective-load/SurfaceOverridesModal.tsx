@@ -29,6 +29,10 @@ interface EditableSurfaceDraft {
   extraRoots: ExtraReadRootOverride[];
 }
 
+function getBaseHidden(surface: AgentSurfaceSpec): boolean {
+  return Boolean(surface.default_hidden ?? false);
+}
+
 function buildInitialDrafts(
   surfaces: AgentSurfaceSpec[],
   overrides: SurfaceOverridesMap
@@ -36,10 +40,15 @@ function buildInitialDrafts(
   const drafts: Record<string, EditableSurfaceDraft> = {};
   for (const surface of surfaces) {
     const existing = overrides[surface.surface_id];
-    // Derive all mutable override fields exclusively from the single atomic
-    // `getSettings()` snapshot backing `loadedRawOverridesJson` (`CODEX-W8-W3-4`).
+    const baseHidden = getBaseHidden(surface);
+    // Derive override state from the atomic `getSettings()` snapshot backing
+    // `loadedRawOverridesJson` and fall back to unoverridden `default_hidden`
+    // (never `surface.hidden`), avoiding split-read skew (`CODEX-W8-W3-4`).
     drafts[surface.surface_id] = {
-      hidden: Boolean(existing?.hidden ?? false),
+      hidden:
+        existing?.hidden !== undefined && existing?.hidden !== null
+          ? Boolean(existing.hidden)
+          : baseHidden,
       ceilingInput:
         existing?.ceiling_tokens_override !== undefined &&
         existing.ceiling_tokens_override !== null
@@ -174,9 +183,10 @@ export function SurfaceOverridesModal({
     surfaceId: string,
     updater: (draft: EditableSurfaceDraft) => EditableSurfaceDraft
   ) => {
+    const surface = surfaces.find((s) => s.surface_id === surfaceId);
     setDrafts((prev) => {
       const current = prev[surfaceId] ?? {
-        hidden: false,
+        hidden: surface ? getBaseHidden(surface) : false,
         ceilingInput: "",
         extraRoots: [],
       };
@@ -243,11 +253,10 @@ export function SurfaceOverridesModal({
         ceilingOverride = parsed;
       }
 
+      const baseHidden = getBaseHidden(surface);
       const cfg: SurfaceOverrideConfig = {};
-      if (draft.hidden) {
-        cfg.hidden = true;
-      } else if (existingOverrides[surface.surface_id]?.hidden) {
-        cfg.hidden = false;
+      if (draft.hidden !== baseHidden) {
+        cfg.hidden = draft.hidden;
       }
       if (ceilingOverride !== null) {
         cfg.ceiling_tokens_override = ceilingOverride;
@@ -257,7 +266,7 @@ export function SurfaceOverridesModal({
       }
 
       const hasOverrideFields =
-        cfg.hidden === true ||
+        cfg.hidden !== undefined ||
         cfg.ceiling_tokens_override !== undefined ||
         (cfg.extra_read_roots?.length ?? 0) > 0;
       if (hasOverrideFields) {

@@ -14879,85 +14879,37 @@ stamp = 2026-12-19T08:30Z
         ));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn w3_r3_posix_literal_backslash_child_does_not_match_nested_deployment_under_aliased_root() {
-        let scratch = central_repo::Scratch::new();
-        let store = SkillStore::new(&central_repo::db_path()).unwrap();
-
-        let real_root = scratch.path().join("real-codex-skills");
-        let alias_root = scratch.path().join("alias-codex-skills");
-        let literal_child = real_root.join(r"a\b");
-        let nested_child = real_root.join("a").join("b");
-        fs::create_dir_all(&literal_child).unwrap();
-        fs::create_dir_all(&nested_child).unwrap();
-        std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
-
-        write_skill(&literal_child, "literal-backslash-skill", "direct child with backslash", "");
-        write_skill(&nested_child, "nested-slash-skill", "nested skill a/b", "");
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn assert_posix_literal_backslash_vs_nested_deployment(
+        scratch: &Scratch,
+        alias_root: &Path,
+    ) {
+        clear_frontmatter_cache();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
 
         let central_dir = scratch.path().join("central-nested");
         write_skill(&central_dir, "nested-slash-skill", "nested skill a/b", "");
-        let skill = SkillRecord {
-            id: "sk-nested-ab".to_string(),
-            name: "nested-slash-skill".to_string(),
-            description: Some("nested skill a/b".to_string()),
-            source_type: "local".to_string(),
-            source_ref: None,
-            source_subpath: None,
-            source_branch: None,
-            source_revision: None,
-            remote_revision: None,
-            central_path: central_dir.to_string_lossy().to_string(),
-            content_hash: None,
-            created_at: 1,
-            updated_at: 1,
-            last_sync_at: None,
-            last_seen_at: None,
-            status: "ok".to_string(),
-            update_status: "local_only".to_string(),
-            last_checked_at: None,
-            last_check_error: None,
-        };
-        store.upsert_skill(&skill).unwrap();
+        insert_skill(&store, "sk-nested-ab", "nested-slash-skill", &central_dir);
 
-        store
-            .upsert_deployment_target(&DeploymentTargetRecord {
-                id: "global:codex".to_string(),
-                kind: TargetKind::GlobalAgent,
-                agent_key: "codex".to_string(),
-                instance_key: None,
-                project_id: None,
-                display_name: "Codex".to_string(),
-                skills_dir: alias_root.to_string_lossy().to_string(),
-                disabled_dir: None,
-                recursive_scan: true,
-                sync_mode_override: None,
-                auto_link_identical: false,
-                discovery_source: "builtin".to_string(),
-                enabled: true,
-                hidden: false,
-                created_at: 1,
-                updated_at: 1,
-            })
-            .unwrap();
-
-        store
-            .upsert_deployment(&DeploymentRecord {
-                id: "dep-nested-ab".to_string(),
-                skill_id: skill.id.clone(),
-                target_id: "global:codex".to_string(),
-                relative_path: "a/b".to_string(),
-                target_path: alias_root.join("a").join("b").to_string_lossy().to_string(),
-                mode: "copy".to_string(),
-                enabled: true,
-                status: "ok".to_string(),
-                synced_at: Some(1),
-                last_error: None,
-                source_hash: None,
-                deployed_tree_oid: None,
-            })
-            .unwrap();
+        insert_target(
+            &store,
+            "global:codex",
+            TargetKind::GlobalAgent,
+            "codex",
+            None,
+            None,
+            alias_root,
+            true,
+        );
+        insert_deployment(
+            &store,
+            "dep-nested-ab",
+            "sk-nested-ab",
+            "global:codex",
+            "a/b",
+            &alias_root.join("a").join("b"),
+            "copy",
+        );
 
         let report = evaluate_surface(
             &store,
@@ -14987,6 +14939,29 @@ stamp = 2026-12-19T08:30Z
             .expect("nested a/b skill discovered");
         assert_eq!(nested_entry.relative_path, "a/b");
         assert_eq!(nested_entry.deployment_id.as_deref(), Some("dep-nested-ab"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w3_r3_posix_literal_backslash_child_does_not_match_nested_deployment_under_aliased_root() {
+        let scratch = Scratch::new();
+        let real_root = scratch.path().join("real-codex-skills");
+        let alias_root = scratch.path().join("alias-codex-skills");
+        let literal_child = real_root.join(r"a\b");
+        let nested_child = real_root.join("a").join("b");
+        fs::create_dir_all(&literal_child).unwrap();
+        fs::create_dir_all(&nested_child).unwrap();
+        std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
+
+        write_skill(
+            &literal_child,
+            "literal-backslash-skill",
+            "direct child with backslash",
+            "",
+        );
+        write_skill(&nested_child, "nested-slash-skill", "nested skill a/b", "");
+
+        assert_posix_literal_backslash_vs_nested_deployment(&scratch, &alias_root);
     }
 
     #[test]
