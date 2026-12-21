@@ -2324,7 +2324,8 @@
       "tags": "Tags"
     },
     "files": {
-      "referencedFileMissing": "Referenced file \"{{path}}\" was not found in this skill directory."
+      "referencedFileMissing": "Referenced file \"{{path}}\" was not found in this skill directory.",
+      "enumerationError": "Could not check \"{{path}}\": {{error}}"
     }
   },
   "presetBindings": {

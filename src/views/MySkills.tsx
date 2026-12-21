@@ -2082,7 +2082,12 @@ export function MySkills() {
 
       </div>
 
-      <OrphanedFoldersNotice skills={skills} onAdopted={refreshManagedSkills} />
+      <OrphanedFoldersNotice
+        skills={skills}
+        onAdopted={async () => {
+          await refreshManagedSkills();
+        }}
+      />
 
       {viewedPreset && (
         <PresetCompositionHeader

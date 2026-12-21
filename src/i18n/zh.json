@@ -2318,7 +2318,8 @@
       "tags": "标签"
     },
     "files": {
-      "referencedFileMissing": "此技能目录中未找到引用的文件“{{path}}”。"
+      "referencedFileMissing": "此技能目录中未找到引用的文件“{{path}}”。",
+      "enumerationError": "无法检查“{{path}}”：{{error}}"
     }
   },
   "presetBindings": {

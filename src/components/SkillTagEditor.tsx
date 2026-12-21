@@ -17,8 +17,8 @@ export interface SkillTagEditorProps {
   disabled?: boolean;
   /** Optional custom persistence callback; defaults to `setSkillTags(skillId, nextTags)`. */
   onSaveTags?: (nextTags: string[]) => Promise<void> | void;
-  /** Called after tags persist for the active `skillId`. */
-  onChanged?: (nextTags: string[]) => Promise<void> | void;
+  /** Called after tags persist for the active `skillId`. Return `true` (or a Promise resolving to `true`) once an authoritative parent refresh has committed. */
+  onChanged?: (nextTags: string[]) => Promise<boolean | void> | boolean | void;
   className?: string;
 }
 
@@ -201,8 +201,13 @@ export function SkillTagEditor({
       const changedResult = onChanged?.(nextTags);
       if (isPromiseLike(changedResult)) {
         void Promise.resolve(changedResult).then(
-          () => {
-            if (activeSkillIdRef.current !== reqSkillId) return;
+          (settledValue) => {
+            // Prune only when the parent explicitly confirms an authoritative
+            // snapshot committed (`=== true`). A failed refresh returning `false`
+            // (or void/rejected callbacks) keeps pending edits safe (`CODEX-W10-W3-1`).
+            if (settledValue !== true || activeSkillIdRef.current !== reqSkillId) {
+              return;
+            }
             let pruned = false;
             for (const [tag, entrySeq] of Array.from(pendingAddedRef.current.entries())) {
               if (entrySeq <= saveSeq) {

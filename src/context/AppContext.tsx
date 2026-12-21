@@ -43,7 +43,7 @@ interface AppState extends EvaluationContextState {
   refreshAppData: () => Promise<void>;
   refreshPresets: () => Promise<void>;
   refreshTools: () => Promise<void>;
-  refreshManagedSkills: () => Promise<void>;
+  refreshManagedSkills: () => Promise<boolean>;
   refreshProjects: () => Promise<void>;
   refreshHermesUsageSignals: () => Promise<void>;
   setViewedPresetId: (id: string) => void;
@@ -200,18 +200,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const refreshManagedSkills = useCallback(async () => {
+  const refreshManagedSkills = useCallback(async (): Promise<boolean> => {
     const reqSeq = ++skillsFetchSeqRef.current;
+    let committed = false;
     try {
       const skills = await api.getManagedSkills();
-      commitManagedSkillsSnapshot(reqSeq, skills);
-      setAppError(null);
+      const merged = commitManagedSkillsSnapshot(reqSeq, skills);
+      if (merged !== null) {
+        setAppError(null);
+      }
+      committed = skillsCommittedSeqRef.current >= reqSeq;
     } catch (e) {
       console.error("Failed to load managed skills:", e);
       setTranslatedError("common.skills");
+      committed = skillsCommittedSeqRef.current >= reqSeq;
     }
     // Managed skill changes affect project sync health badges
     refreshProjects();
+    return committed;
   }, [commitManagedSkillsSnapshot, setTranslatedError, refreshProjects]);
 
   const refreshAppData = useCallback(async () => {

@@ -306,3 +306,61 @@ it("never lets a delayed pre-save get_managed_skills response overwrite a newer 
   });
   expect(node.querySelector('[data-testid="note"]')?.textContent).toBe("Final Note");
 });
+
+it("returns true from refreshManagedSkills on commit and false when get_managed_skills fails (CODEX-W10-W3-1)", async () => {
+  let failReads = false;
+  const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+  mocks.invoke.mockImplementation((cmd: string) => {
+    if (cmd === "get_managed_skills") {
+      if (failReads) return Promise.reject(new Error("sqlite busy"));
+      return Promise.resolve([gitSkill]);
+    }
+    if (cmd === "get_hermes_usage_signals") return Promise.resolve({});
+    if (cmd === "check_app_update") return Promise.resolve({ has_update: false });
+    if (cmd === "get_settings" || cmd === "get_active_preset") return Promise.resolve(null);
+    return Promise.resolve([]);
+  });
+
+  const results: boolean[] = [];
+  function Probe() {
+    const { refreshManagedSkills, appError } = useApp();
+    return (
+      <div>
+        <span data-testid="app-error">{appError ?? ""}</span>
+        <button
+          type="button"
+          data-testid="run-refresh"
+          onClick={() => {
+            void refreshManagedSkills().then((committed) => {
+              results.push(committed);
+            });
+          }}
+        >
+          refresh
+        </button>
+      </div>
+    );
+  }
+
+  const node = mount(
+    <AppProvider>
+      <Probe />
+    </AppProvider>,
+  );
+  await act(async () => {});
+
+  await act(async () => {
+    node.querySelector<HTMLButtonElement>('[data-testid="run-refresh"]')!.click();
+  });
+  expect(results).toEqual([true]);
+  expect(node.querySelector('[data-testid="app-error"]')?.textContent).toBe("");
+
+  failReads = true;
+  await act(async () => {
+    node.querySelector<HTMLButtonElement>('[data-testid="run-refresh"]')!.click();
+  });
+  expect(results).toEqual([true, false]);
+  expect(node.querySelector('[data-testid="app-error"]')?.textContent).not.toBe("");
+  errSpy.mockRestore();
+});

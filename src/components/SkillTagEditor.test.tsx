@@ -254,12 +254,12 @@ describe("SkillTagEditor", () => {
     expect([...submitted].sort()).toEqual(["a", "b", "c", "z"]);
   });
 
-  it("clears pending local deltas once an async onChanged refresh settles even if a tag was externally reverted (CODEX-W10-W3-1)", async () => {
+  it("clears pending local deltas once an async onChanged refresh settles with true even if a tag was externally reverted (CODEX-W10-W3-1)", async () => {
     setSkillTagsMock.mockResolvedValue(undefined);
-    let resolveRefresh!: () => void;
+    let resolveRefresh!: (committed: boolean) => void;
     const onChanged = vi.fn(
       () =>
-        new Promise<void>((res) => {
+        new Promise<boolean>((res) => {
           resolveRefresh = res;
         }),
     );
@@ -285,12 +285,51 @@ describe("SkillTagEditor", () => {
     // Optimistic chip visible while parent refresh is still pending.
     expect(container.querySelector('[data-testid="skill-tag-chip-temp-tag"]')).not.toBeNull();
 
-    // Parent refresh settles with server state still ["z"] (external revert): pending delta clears.
+    // Parent refresh commits authoritatively (`true`) with server state still ["z"] (external revert): pending delta clears.
     await act(async () => {
-      resolveRefresh();
+      resolveRefresh(true);
       await Promise.resolve();
     });
     expect(container.querySelector('[data-testid="skill-tag-chip-temp-tag"]')).toBeNull();
     expect(container.querySelector('[data-testid="skill-tag-chip-z"]')).not.toBeNull();
+  });
+
+  it("preserves pending tag edits when onChanged refresh fails (resolves false) so a second save keeps both edits (CODEX-W10-W3-1)", async () => {
+    setSkillTagsMock.mockResolvedValue(undefined);
+    const onChanged = vi.fn(async () => false);
+
+    await act(async () =>
+      root.render(
+        <SkillTagEditor skillId="s-fail-refresh" tags={["z"]} allTags={[]} onChanged={onChanged} />,
+      ),
+    );
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-tag-add-btn"]')!
+        .click();
+    });
+    const input = container.querySelector("input")!;
+    const addConfirm = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Add",
+    )!;
+    await act(async () => setInputValue(input, "a"));
+    await act(async () => addConfirm.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Even after the failed refresh fulfilled with `false`, "a" MUST remain pending/visible.
+    expect(setSkillTagsMock).toHaveBeenNthCalledWith(1, "s-fail-refresh", ["z", "a"]);
+    expect(container.querySelector('[data-testid="skill-tag-chip-a"]')).not.toBeNull();
+
+    // Second tag write while parent props are still stale ["z"] MUST submit ["z", "a", "c"].
+    const input2 = container.querySelector("input")!;
+    const addConfirm2 = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Add",
+    )!;
+    await act(async () => setInputValue(input2, "c"));
+    await act(async () => addConfirm2.click());
+    expect(setSkillTagsMock).toHaveBeenNthCalledWith(2, "s-fail-refresh", ["z", "a", "c"]);
   });
 });
